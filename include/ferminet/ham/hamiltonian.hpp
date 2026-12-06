@@ -120,6 +120,10 @@ class LocalEnergyEvaluator {
   const GenMassTable& gen_mass_table() const noexcept { return gen_mass_table_; }
   const FDEEvaluator& fde() const noexcept { return fde_eval_; }
 
+  /// Hot-swap Frozen Density Embedding potential (including smooth B-spline, spin, & polarizable)
+  /// without rebuilding wavefunction or ECP/Ewald tables.
+  void update_fde(const FDEPotentialSpec& spec);
+
   /// Evaluate local potential terms `(v_ee, v_ei_or_local, v_ii)` without touching the wavefunction.
   void eval_local_potentials(core::ConstMatrixView R,
                              core::Arena& arena,

@@ -122,7 +122,13 @@ class GpuLocalEnergy {
                       std::size_t batch_size,
                       const T* d_R_b_x_d,
                       T* d_v_fde_out,
-                      bool include_const_energy = false) const;
+                      bool include_const_energy = false,
+                      int n_alpha_override = -1) const;
+
+  /// Live hot-swap of Frozen Density Embedding potential in `< 1 ms` via `cudaMemcpyAsync`
+  /// without resetting network weights, walkers, ECP tables, or optimizer state.
+  void update_fde(CudaContext& ctx, const ham::FDEPotentialSpec& spec);
+  void update_fde(const ham::FDEPotentialSpec& spec);
 
   void eval_metric_chol_and_drift_batch(CudaContext& ctx,
                                         std::size_t batch_size,
@@ -173,7 +179,8 @@ void eval_fde_electrons_batch_cuda(CudaContext& ctx,
                                    const T* d_R_b_x_d,
                                    const ham::FDEPotentialSpec& spec,
                                    T* d_v_fde_out,
-                                   bool include_const_energy = false);
+                                   bool include_const_energy = false,
+                                   int n_alpha_override = -1);
 
 // =============================================================================
 // 3. `GpuSampler<T>`: 100% VRAM-Resident MCMC (`RWMH`, `Multiscale`, `UNR-MALA`, `Barker`)

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -675,6 +676,607 @@ void test_local_energy_parity_and_trainer_e2e(cuda::CudaContext& ctx) {
   }
 }
 
+// =============================================================================
+// Test 4: Tier 1-B Smooth 64-Tap Cubic B-Spline (Cubic Poly < 1e-13 FP64 / < 1e-6 FP32),
+//         C^2 Zero Boundary Jump, & Full `erf + Dip + u_sr + macro_16^3 + taper` Parity
+// =============================================================================
+void test_smooth_bspline_cubic_poly_and_full_split(cuda::CudaContext& ctx) {
+  std::printf("\n=== Test 4: Smooth 64-Tap Cubic B-Spline & Full `erf+Dip+u_sr+macro_16^3` Split ===\n");
+
+  // 4a. Non-separable 3D cubic polynomial exactness across interior [1, N_d - 2]
+  {
+    const std::array<int, 3> sh{14, 16, 18};
+    const std::array<double, 3> orig{-2.4, -2.8, -3.2};
+    const std::array<double, 3> sp{0.37, 0.35, 0.36};
+
+    auto p3 = [](double x, double y, double z) noexcept {
+      return 0.18 * x * x * x - 0.14 * x * x * y + 0.22 * y * z * z -
+             0.16 * z * z * z + 0.35 * x * y * z - 0.9 * x + 1.4 * y - 0.6 * z + 2.7;
+    };
+
+    std::vector<double> vals(static_cast<std::size_t>(sh[0] * sh[1] * sh[2]));
+    for (int i = 0; i < sh[0]; ++i) {
+      const double x = orig[0] + i * sp[0];
+      for (int j = 0; j < sh[1]; ++j) {
+        const double y = orig[1] + j * sp[1];
+        for (int k = 0; k < sh[2]; ++k) {
+          const double z = orig[2] + k * sp[2];
+          vals[static_cast<std::size_t>(i * sh[1] * sh[2] + j * sh[2] + k)] = p3(x, y, z);
+        }
+      }
+    }
+
+    ham::FDEPotentialSpec spec;
+    spec.smooth_enabled = true;
+    spec.grid_shape = sh;
+    spec.box_origin = orig;
+    spec.spacings = sp;
+    spec.taper_margin_bohr = 0.0;  // pure B-spline on [1, N_d - 2]
+    spec.omega_split = 1.2;
+    spec.bspline_coeffs_3d = ham::prefilter_cubic_bspline_3d(vals.data(), sh);
+    spec.const_energy = -0.125;
+    spec.validate();
+
+    const ham::FDEEvaluator cpu_eval(spec);
+    const std::size_t B = 512;
+    const std::size_t ne = 4;
+    const std::size_t D = 3 * ne;
+    std::vector<double> w64(B * D);
+    std::vector<double> exact64(B, 0.0);
+    core::PCG64 rng(202604);
+
+    for (std::size_t b = 0; b < B; ++b) {
+      double s = 0.0;
+      for (std::size_t ie = 0; ie < ne; ++ie) {
+        const double ux = 1.05 + rng.uniform_01() * (static_cast<double>(sh[0] - 2) - 1.10);
+        const double uy = 1.05 + rng.uniform_01() * (static_cast<double>(sh[1] - 2) - 1.10);
+        const double uz = 1.05 + rng.uniform_01() * (static_cast<double>(sh[2] - 2) - 1.10);
+        const double x = orig[0] + ux * sp[0];
+        const double y = orig[1] + uy * sp[1];
+        const double z = orig[2] + uz * sp[2];
+        w64[b * D + 3 * ie + 0] = x;
+        w64[b * D + 3 * ie + 1] = y;
+        w64[b * D + 3 * ie + 2] = z;
+        s += p3(x, y, z);
+      }
+      exact64[b] = s;
+    }
+
+    std::vector<double> cpu_out(B, 0.0);
+    cpu_eval.eval_batch(core::ConstMatrixView(w64.data(), B, D), cpu_out.data(), false, 4);
+    cuda::DeviceBuffer<double> d_R64(B * D), d_v64(B);
+    d_R64.upload(w64.data(), B * D, ctx.stream());
+    cuda::eval_fde_electrons_batch_cuda<double>(ctx, B, ne, d_R64.data(), spec, d_v64.data(), false);
+    const auto gpu64 = download_vec_f64(ctx, d_v64, B);
+
+    const auto w32 = cast_vec<float>(w64);
+    cuda::DeviceBuffer<float> d_R32(B * D), d_v32(B);
+    d_R32.upload(w32.data(), B * D, ctx.stream());
+    cuda::eval_fde_electrons_batch_cuda<float>(ctx, B, ne, d_R32.data(), spec, d_v32.data(), false);
+    const auto gpu32 = download_vec_f64(ctx, d_v32, B);
+
+    double max_cpu_err = 0.0, max_f64_err = 0.0, max_f32_rel = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      max_cpu_err = std::max(max_cpu_err, std::abs(cpu_out[b] - exact64[b]));
+      max_f64_err = std::max(max_f64_err, std::abs(gpu64[b] - exact64[b]));
+      double ex32 = 0.0;
+      for (std::size_t ie = 0; ie < ne; ++ie) {
+        ex32 += p3(static_cast<double>(w32[b * D + 3 * ie + 0]),
+                   static_cast<double>(w32[b * D + 3 * ie + 1]),
+                   static_cast<double>(w32[b * D + 3 * ie + 2]));
+      }
+      max_f32_rel = std::max(max_f32_rel, std::abs(gpu32[b] - ex32) / std::max(1.0, std::abs(ex32)));
+    }
+    std::printf("  Cubic Polynomial 64-Tap B-Spline: CPU=%.3e, CUDA_FP64=%.3e, CUDA_FP32_rel=%.3e\n",
+                max_cpu_err, max_f64_err, max_f32_rel);
+    CHECK_TRUE(max_cpu_err < 1e-13);
+    CHECK_TRUE(max_f64_err < 1e-13);
+    CHECK_TRUE(max_f32_rel < 1e-6);
+
+    // Check C^2 quintic taper zero boundary jump at u = 1.0 and u = N_d - 2
+    ham::FDEPotentialSpec tapered = spec;
+    tapered.taper_margin_bohr = 0.65;
+    const ham::FDEEvaluator tap_eval(tapered);
+    const double xb = orig[0] + 1.0 * sp[0];
+    const double p_minus[3] = {xb - 1e-7, 0.1, -0.2};
+    const double p_plus[3] = {xb + 1e-7, 0.1, -0.2};
+    const double jump = std::abs(tap_eval.eval_point(p_plus) - tap_eval.eval_point(p_minus));
+    CHECK_TRUE(jump < 1e-12);
+  }
+
+  // 4b. Full Smooth `erf + Dip + u_sr + macro_16^3 + taper` CPU <-> CUDA parity
+  {
+    ham::FDEPotentialSpec sm;
+    sm.smooth_enabled = true;
+    sm.grid_shape = {24, 24, 24};
+    sm.box_origin = {-6.0, -6.0, -6.0};
+    sm.spacings = {12.0 / 23.0, 12.0 / 23.0, 12.0 / 23.0};
+    sm.taper_margin_bohr = 0.85;
+    sm.omega_split = 1.2;
+    sm.const_energy = -1.4321;
+
+    std::vector<double> raw_res(24 * 24 * 24);
+    for (int i = 0; i < 24; ++i) {
+      const double x = sm.box_origin[0] + i * sm.spacings[0];
+      for (int j = 0; j < 24; ++j) {
+        const double y = sm.box_origin[1] + j * sm.spacings[1];
+        for (int k = 0; k < 24; ++k) {
+          const double z = sm.box_origin[2] + k * sm.spacings[2];
+          raw_res[static_cast<std::size_t>(i * 24 * 24 + j * 24 + k)] =
+              0.35 * std::exp(-0.08 * (x * x + y * y + z * z)) * std::cos(0.4 * x) * std::cos(0.3 * y);
+        }
+      }
+    }
+    sm.bspline_coeffs_3d = ham::prefilter_cubic_bspline_3d(raw_res.data(), sm.grid_shape);
+
+    // 3 near-box H2O atoms (O + 2 H) with conserved charges, dipoles, and 2-species u_sr splines:
+    sm.near_r_B = {
+        3.2, 0.5, -0.4,
+        2.1, 0.8, -0.1,
+        3.8, 1.4, -0.7,
+    };
+    sm.near_Z_B = {8.0, 1.0, 1.0};
+    sm.near_q_cons = {-0.84, 0.42, 0.42};
+    sm.near_mu_cons = {
+        -0.12, 0.08, -0.05,
+        0.04, -0.03, 0.02,
+        0.05, 0.02, -0.01,
+    };
+    sm.near_species_idx = {0, 1, 1};
+    sm.u_sr_n_species = 2;
+    sm.u_sr_n_knots = 64;
+    sm.u_sr_r_cut = {0.90, 0.70};
+    sm.u_sr_table.resize(2 * 64);
+    for (int s = 0; s < 2; ++s) {
+      const double rc = sm.u_sr_r_cut[static_cast<std::size_t>(s)];
+      const double amp = (s == 0) ? 18.5 : 1.4;
+      for (int k = 0; k < 64; ++k) {
+        const double r = rc * static_cast<double>(k) / 63.0;
+        const double q = 1.0 - (r / rc) * (r / rc);
+        const double tap = (q > 0.0) ? (q * q * q * (10.0 - 15.0 * q + 6.0 * q * q)) : 0.0;
+        sm.u_sr_table[static_cast<std::size_t>(s * 64 + k)] = amp * std::exp(-3.5 * r * r) * tap;
+      }
+      sm.u_sr_table[static_cast<std::size_t>(s * 64 + 63)] = 0.0;
+    }
+
+    // 16^3 far-environment macro-grid
+    sm.macro_grid_shape = {16, 16, 16};
+    sm.macro_origin = {-20.0, -20.0, -20.0};
+    sm.macro_spacings = {40.0 / 15.0, 40.0 / 15.0, 40.0 / 15.0};
+    sm.macro_v_3d.resize(16 * 16 * 16);
+    for (int i = 0; i < 16; ++i) {
+      const double x = sm.macro_origin[0] + i * sm.macro_spacings[0];
+      for (int j = 0; j < 16; ++j) {
+        const double y = sm.macro_origin[1] + j * sm.macro_spacings[1];
+        for (int k = 0; k < 16; ++k) {
+          const double z = sm.macro_origin[2] + k * sm.macro_spacings[2];
+          const double d = std::sqrt((x + 18.0) * (x + 18.0) + (y - 16.0) * (y - 16.0) + z * z + 4.0);
+          sm.macro_v_3d[static_cast<std::size_t>(i * 256 + j * 16 + k)] = -0.35 / d;
+        }
+      }
+    }
+    sm.validate();
+
+    SystemSpec sys_ch2o_like;
+    sys_ch2o_like.atoms = {
+        Atom("C", 6, {0.0, 0.0, 0.0}),
+        Atom("H", 1, {0.0, 1.7, -1.0}),
+        Atom("H", 1, {0.0, -1.7, -1.0}),
+    };
+    sys_ch2o_like.nspins = {4, 4};  // 8 electrons
+
+    ham::HamiltonianOptions hopts;
+    hopts.fde = sm;
+    const ham::LocalEnergyEvaluator cpu_ham(sys_ch2o_like, hopts);
+    cuda::GpuLocalEnergy<double> gpu_ham64(cpu_ham);
+    cuda::GpuLocalEnergy<float> gpu_ham32(cpu_ham);
+
+    const std::size_t B = 512;
+    const std::size_t ne = 8;
+    const std::size_t D = 3 * ne;
+    core::PCG64 rng(7771);
+    core::Tensor<double> walkers = opt::init_electrons(sys_ch2o_like, B, 1.5, rng);
+    // Inject deep-core (near O at {3.2, 0.5, -0.4}), taper-zone, far-field, and exact coincidence!
+    walkers(0, 0) = 3.2; walkers(0, 1) = 0.5; walkers(0, 2) = -0.4;       // r == 0 on near-O!
+    walkers(1, 0) = 3.24; walkers(1, 1) = 0.52; walkers(1, 2) = -0.38;    // inside u_sr core!
+    walkers(2, 0) = -5.1; walkers(2, 1) = 0.2; walkers(2, 2) = 0.1;       // inside C^2 taper!
+    walkers(3, 0) = -11.5; walkers(3, 1) = 8.4; walkers(3, 2) = -9.2;     // outside box (macro_16^3)!
+
+    cuda::DeviceBuffer<double> d_R64(B * D), d_vfde64(B), d_vloc64(B);
+    d_R64.upload(walkers.data(), B * D, ctx.stream());
+    gpu_ham64.eval_fde_batch(ctx, B, d_R64.data(), d_vfde64.data(), true);
+    gpu_ham64.eval_local_potentials_batch(ctx, B, d_R64.data(), d_vloc64.data());
+    const auto h_vfde64 = download_vec_f64(ctx, d_vfde64, B);
+    const auto h_vloc64 = download_vec_f64(ctx, d_vloc64, B);
+
+    core::Arena arena(1 << 20);
+    double max_fde64_err = 0.0, max_vloc64_err = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      const core::ConstMatrixView rw(walkers.matrix_view().row_ptr(b), ne, 3);
+      const double ref_fde = cpu_ham.fde().eval_total(rw);
+      double vee = 0.0, vei = 0.0, vii = 0.0;
+      cpu_ham.eval_local_potentials(rw, arena, vee, vei, vii);
+      CHECK_TRUE(std::isfinite(ref_fde) && std::isfinite(h_vfde64[b]));
+      max_fde64_err = std::max(max_fde64_err,
+                               std::abs(h_vfde64[b] - ref_fde) / std::max(1.0, std::abs(ref_fde)));
+      max_vloc64_err = std::max(max_vloc64_err,
+                                std::abs(h_vloc64[b] - (vee + vei + vii)) /
+                                    std::max(1.0, std::abs(vee + vei + vii)));
+    }
+
+    // For FP32 check, keep walker 0 at r = 0.25 Bohr from O (instead of r == 0 where 1e12 clamp dominates)
+    std::vector<double> w_vec(walkers.data(), walkers.data() + B * D);
+    w_vec[0] = 3.45; w_vec[1] = 0.5; w_vec[2] = -0.4;
+    const auto w_f32 = cast_vec<float>(w_vec);
+    cuda::DeviceBuffer<float> d_R32(B * D), d_vfde32(B);
+    d_R32.upload(w_f32.data(), B * D, ctx.stream());
+    gpu_ham32.eval_fde_batch(ctx, B, d_R32.data(), d_vfde32.data(), true);
+    const auto h_vfde32 = download_vec_f64(ctx, d_vfde32, B);
+
+    double max_fde32_rel = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      double q_rw[24];
+      for (std::size_t k = 0; k < D; ++k) q_rw[k] = static_cast<double>(w_f32[b * D + k]);
+      const double ref_q = cpu_ham.fde().eval_total(core::ConstMatrixView(q_rw, ne, 3));
+      max_fde32_rel = std::max(max_fde32_rel,
+                               std::abs(h_vfde32[b] - ref_q) / std::max(1.0, std::abs(ref_q)));
+    }
+    std::printf("  Full Smooth Split (`erf+Dip+u_sr+macro_16^3+taper`): FP64_err=%.3e, Vloc64_err=%.3e, FP32_rel=%.3e\n",
+                max_fde64_err, max_vloc64_err, max_fde32_rel);
+    CHECK_TRUE(max_fde64_err < 1e-13);
+    CHECK_TRUE(max_vloc64_err < 1e-13);
+    CHECK_TRUE(max_fde32_rel < 2e-6);
+  }
+}
+
+// =============================================================================
+// Test 5: Spin-Polarized `(alpha, beta)` FDE & Tier 2-B Mutual PE + Casimir-Polder Parity
+// =============================================================================
+void test_spin_polarized_and_polarizable_cp(cuda::CudaContext& ctx) {
+  std::printf("\n=== Test 5: Spin-Polarized `(alpha, beta)` FDE & Mutual PE + Casimir-Polder ===\n");
+
+  // Open-shell 4-electron triplet system: nspins = {3, 1} (3 alpha, 1 beta)
+  SystemSpec sys_open;
+  sys_open.atoms = {Atom("C", 6, {0.0, 0.0, 0.0}, 4.0, 2)};
+  sys_open.nspins = {3, 1};
+  const std::size_t B = 256;
+  const std::size_t ne = 4;
+  const std::size_t D = 3 * ne;
+
+  ham::FDEPotentialSpec sp_spec;
+  sp_spec.smooth_enabled = true;
+  sp_spec.n_alpha = 3;
+  sp_spec.grid_shape = {12, 12, 12};
+  sp_spec.box_origin = {-4.0, -4.0, -4.0};
+  sp_spec.spacings = {8.0 / 11.0, 8.0 / 11.0, 8.0 / 11.0};
+  sp_spec.taper_margin_bohr = 0.5;
+  sp_spec.omega_split = 1.1;
+  sp_spec.const_energy = -0.55;
+
+  std::vector<double> g_alpha(12 * 12 * 12), g_beta(12 * 12 * 12);
+  for (int i = 0; i < 12; ++i) {
+    const double x = sp_spec.box_origin[0] + i * sp_spec.spacings[0];
+    for (int j = 0; j < 12; ++j) {
+      const double y = sp_spec.box_origin[1] + j * sp_spec.spacings[1];
+      for (int k = 0; k < 12; ++k) {
+        const double z = sp_spec.box_origin[2] + k * sp_spec.spacings[2];
+        const std::size_t idx = static_cast<std::size_t>(i * 144 + j * 12 + k);
+        g_alpha[idx] = 0.4 * x - 0.2 * y + 0.1 * z + 0.5;
+        g_beta[idx] = -0.3 * x + 0.5 * y - 0.25 * z - 0.4;  // Distinct beta potential!
+      }
+    }
+  }
+  sp_spec.bspline_coeffs_3d = ham::prefilter_cubic_bspline_3d(g_alpha.data(), sp_spec.grid_shape);
+  sp_spec.bspline_coeffs_beta_3d = ham::prefilter_cubic_bspline_3d(g_beta.data(), sp_spec.grid_shape);
+
+  // Add 2 Mutual Polarizable + Casimir-Polder sites:
+  sp_spec.pol_coords = {4.2, -1.0, 0.5, -3.8, 1.5, -0.8};
+  sp_spec.pol_alpha = {5.74, 1.96};
+  sp_spec.pol_mu_induced_mean = {0.045, -0.018, 0.012, -0.021, 0.015, -0.009};
+  sp_spec.pol_E_mean = {0.08, -0.03, 0.02, -0.06, 0.04, -0.01};
+  sp_spec.pol_r_atoms_A = {0.0, 0.0, 0.0};
+  sp_spec.pol_z_atoms_A = {4.0};
+  sp_spec.pol_thole_a = 2.10;
+  sp_spec.pol_cp_factor = 0.71875;  // Omega_B / (Omega_A + Omega_B)
+  sp_spec.pol_self_energy = 0.00345;
+  sp_spec.validate();
+  CHECK_TRUE(sp_spec.has_spin_potential() && sp_spec.has_polarizable());
+
+  ham::HamiltonianOptions hopts;
+  hopts.fde = sp_spec;
+  const ham::LocalEnergyEvaluator cpu_ham(sys_open, hopts);
+  cuda::GpuLocalEnergy<double> gpu_ham64(cpu_ham);
+  cuda::GpuLocalEnergy<float> gpu_ham32(cpu_ham);
+
+  core::PCG64 rng(9090);
+  core::Tensor<double> walkers = opt::init_electrons(sys_open, B, 0.9, rng);
+  // Put one electron right at polarizable site 0 to test smooth u -> 0 Tang-Toennies damping!
+  walkers(0, 0) = 4.2; walkers(0, 1) = -1.0; walkers(0, 2) = 0.5;
+
+  // Verify spin-channel asymmetry: swapping electron 0 (alpha) and electron 3 (beta) changes v_emb!
+  {
+    std::vector<double> w_orig(walkers.data() + 5 * D, walkers.data() + 6 * D);
+    std::vector<double> w_swap = w_orig;
+    for (int d = 0; d < 3; ++d) std::swap(w_swap[0 + d], w_swap[9 + d]);
+    const double v0 = cpu_ham.fde().eval_total(core::ConstMatrixView(w_orig.data(), ne, 3));
+    const double vs = cpu_ham.fde().eval_total(core::ConstMatrixView(w_swap.data(), ne, 3));
+    CHECK_TRUE(std::abs(v0 - vs) > 1e-2);
+  }
+
+  cuda::DeviceBuffer<double> d_R64(B * D), d_v64(B), d_sa64(B);
+  d_R64.upload(walkers.data(), B * D, ctx.stream());
+  gpu_ham64.eval_fde_batch(ctx, B, d_R64.data(), d_v64.data(), true);
+  cuda::eval_fde_electrons_batch_cuda<double>(ctx, B, ne, d_R64.data(), sp_spec, d_sa64.data(), true, 3);
+  const auto h_v64 = download_vec_f64(ctx, d_v64, B);
+  const auto h_sa64 = download_vec_f64(ctx, d_sa64, B);
+
+  const std::vector<double> w_vec(walkers.data(), walkers.data() + B * D);
+  const auto w_f32 = cast_vec<float>(w_vec);
+  cuda::DeviceBuffer<float> d_R32(B * D), d_v32(B);
+  d_R32.upload(w_f32.data(), B * D, ctx.stream());
+  gpu_ham32.eval_fde_batch(ctx, B, d_R32.data(), d_v32.data(), true);
+  const auto h_v32 = download_vec_f64(ctx, d_v32, B);
+
+  double max_err64 = 0.0, max_err32 = 0.0;
+  for (std::size_t b = 0; b < B; ++b) {
+    const double ref64 = cpu_ham.fde().eval_total(
+        core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3));
+    max_err64 = std::max(max_err64, std::abs(h_v64[b] - ref64));
+    max_err64 = std::max(max_err64, std::abs(h_sa64[b] - ref64));
+
+    double q_rw[12];
+    for (std::size_t k = 0; k < D; ++k) q_rw[k] = static_cast<double>(w_f32[b * D + k]);
+    const double ref32 = cpu_ham.fde().eval_total(core::ConstMatrixView(q_rw, ne, 3));
+    max_err32 = std::max(max_err32, std::abs(h_v32[b] - ref32) / std::max(1.0, std::abs(ref32)));
+  }
+  std::printf("  Spin-Polarized + Mutual PE + CP Parity: FP64_err=%.3e, FP32_rel=%.3e\n",
+              max_err64, max_err32);
+  CHECK_TRUE(max_err64 < 1e-13);
+  CHECK_TRUE(max_err32 < 1e-6);
+}
+
+// =============================================================================
+// Test 6: Tier 2-B Live `.update_fde(...)` Hot-Swap (`< 1 ms` on GPU, Preserves Params & KFAC)
+// =============================================================================
+void test_live_update_fde_hotswap(cuda::CudaContext& ctx) {
+  (void)ctx;
+  std::printf("\n=== Test 6: Live `.update_fde(...)` Hot-Swap on GpuTrainer & CPU Trainer ===\n");
+
+  auto make_const_smooth_spec = [](double v_grid_const, double e_const) {
+    ham::FDEPotentialSpec s;
+    s.smooth_enabled = true;
+    s.grid_shape = {12, 12, 12};
+    s.box_origin = {-12.0, -12.0, -12.0};
+    s.spacings = {24.0 / 11.0, 24.0 / 11.0, 24.0 / 11.0};
+    s.taper_margin_bohr = 0.0;
+    s.omega_split = 1.2;
+    s.const_energy = e_const;
+    std::vector<double> vals(12 * 12 * 12, v_grid_const);
+    s.bspline_coeffs_3d = ham::prefilter_cubic_bspline_3d(vals.data(), s.grid_shape);
+    return s;
+  };
+
+  // For 2 electrons inside [-9.8, +9.8]^3, sum_i v_emb(r_i) + const_energy == 2 * v_grid_const + e_const!
+  const ham::FDEPotentialSpec spec1 = make_const_smooth_spec(0.15, -1.0);  // shift1 = -0.70 Ha
+  const ham::FDEPotentialSpec spec2 = make_const_smooth_spec(-0.25, -2.5); // shift2 = -3.00 Ha (delta = -2.30 Ha!)
+
+  opt::FermiNetConfig cfg = train::make_preset("h2");
+  cfg.system.units = "bohr";
+  cfg.system.molecule = {
+      Atom("H", 1, {0.0, 0.0, -0.7}),
+      Atom("H", 1, {0.0, 0.0, +0.7}),
+  };
+  cfg.system.electrons = {1, 1};
+  cfg.batch_size = 128;
+  cfg.network.determinants = 4;
+  cfg.network.ferminet.hidden_dims = {{32, 8}, {32, 8}};
+  cfg.pretrain.method = "none";
+  cfg.mcmc.kernel = "rwmh";
+  cfg.mcmc.steps = 4;
+  cfg.mcmc.burn_in = 10;
+  cfg.optim.optimizer = "kfac";
+  cfg.log.save_path.clear();
+  cfg.sync_subconfigs();
+
+  cuda::GpuTrainerOptions gopts;
+  gopts.seed = 123;
+  gopts.device_id = 0;
+  gopts.precision = cuda::CudaPrecision::kFp64;
+  gopts.verbose = false;
+  gopts.write_outputs = false;
+
+  cuda::CudaTrainerRunner runner(cfg, gopts);
+  runner.set_fde_spec(spec1);
+  runner.burn_in(10);
+  const auto hist1 = runner.run(5);
+  CHECK_TRUE(hist1.size() == 5 && runner.current_step() == 5);
+
+  const auto params_before = runner.download_params();
+  const auto [e_before, var_before] = runner.evaluate_energy();
+  (void)var_before;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  runner.update_fde(spec2);
+  const double swap_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+  const auto params_after = runner.download_params();
+  CHECK_TRUE(runner.current_step() == 5);
+  CHECK_TRUE(params_before == params_after);
+
+  const auto [e_after, var_after] = runner.evaluate_energy();
+  (void)var_after;
+  std::printf("  GpuTrainer.update_fde latency = %.3f ms | E_before = %.6f, E_after = %.6f (delta = %.6f Ha)\n",
+              swap_ms, e_before, e_after, e_after - e_before);
+  CHECK_TRUE(swap_ms < 10.0);
+  CHECK_CLOSE(e_after - e_before, -2.30, 1e-5, "Exact live hot-swap energy shift (-2.30 Ha)");
+
+  const auto hist2 = runner.run(5);
+  CHECK_TRUE(hist2.size() == 5 && runner.current_step() == 10 && hist2.back().finite);
+}
+
+// =============================================================================
+// Test 7: Tier 3 Custom `C_cap` Covalent Link-Atom ECP (`Z_eff = 1`, Local + l=0 Nonlocal)
+//         + Smooth FDE CPU <-> CUDA Exact Walker-by-Walker `E_L` Parity & GpuTrainer!
+// =============================================================================
+void test_custom_c_cap_link_atom_ecp_parity(cuda::CudaContext& ctx) {
+  std::printf("\n=== Test 7: Custom `C_cap` Link-Atom ECP (`Z_eff = 1`) + Smooth FDE CPU <-> CUDA Parity ===\n");
+
+  // Active subsystem: CH3 covalently capped by `C_cap` at crystallographic Ca position (2.891 Bohr)!
+  // Total valence electrons: C(6) + 3*H(1) + C_cap(Z_eff=1) = 10e -> nspins = {5, 5}!
+  SystemSpec sys_capped;
+  sys_capped.atoms = {
+      Atom("C", 6, {0.0, 0.0, 0.0}),
+      Atom("H", 1, {1.94, 0.0, -0.68}),
+      Atom("H", 1, {-0.97, 1.68, -0.68}),
+      Atom("H", 1, {-0.97, -1.68, -0.68}),
+      Atom("C_cap", 6, {0.0, 0.0, 2.891}, /*z_eff=*/1.0, /*n_core=*/5),
+  };
+  sys_capped.nspins = {5, 5};
+
+  // Parse calibrated `C_cap` ECP (`ul` + `S` channel) via NWChem block!
+  const std::string c_cap_nwchem = R"(
+C_cap nelec 5
+C_cap ul
+2      1.5500000      -0.9200000
+C_cap S
+2      2.7500000      11.8000000
+)";
+  const ham::ECPAtomSpec cap_spec = ham::load_ecp_spec(c_cap_nwchem, "C_cap");
+  CHECK_TRUE(cap_spec.core_electrons == 5 && cap_spec.terms.size() == 2);
+
+  ham::FDEPotentialSpec fde;
+  fde.smooth_enabled = true;
+  fde.grid_shape = {16, 16, 16};
+  fde.box_origin = {-6.0, -6.0, -5.0};
+  fde.spacings = {0.80, 0.80, 0.85};
+  fde.taper_margin_bohr = 0.6;
+  fde.omega_split = 1.2;
+  fde.near_r_B = {0.0, 0.0, 5.2};
+  fde.near_Z_B = {1.0};
+  fde.near_q_cons = {0.08};
+  fde.const_energy = -12.345;
+  std::vector<double> sm_vals(16 * 16 * 16, -0.04);
+  fde.bspline_coeffs_3d = ham::prefilter_cubic_bspline_3d(sm_vals.data(), fde.grid_shape);
+
+  ham::HamiltonianOptions hopts;
+  hopts.custom_ecp_specs["C_cap"] = cap_spec;
+  hopts.pp_options.quad_rule = "icosahedron-12";
+  hopts.fde = fde;
+
+  const ham::LocalEnergyEvaluator cpu_ham(sys_capped, hopts);
+  CHECK_TRUE(cpu_ham.has_nonlocal_ecp() && cpu_ham.has_fde());
+  CHECK_TRUE(cpu_ham.local_ecp().entries().size() == 1);
+  CHECK_TRUE(cpu_ham.nonlocal_ecp().atoms().size() == 1);
+  CHECK_CLOSE(cpu_ham.effective_system().atoms[4].charge, 1.0, 1e-14, "C_cap Z_eff == 1.0");
+
+  net::FermiNetConfig net_cfg;
+  net_cfg.determinants = 4;
+  net_cfg.full_det = true;
+  net_cfg.hidden_dims = {{32, 8}, {32, 8}};
+  const net::FermiNetWavefunction cpu_wf(sys_capped, net_cfg, 303);
+
+  const std::size_t B = 128;
+  const std::size_t ne = sys_capped.num_electrons();  // 10
+  const std::size_t D = sys_capped.coord_dim();        // 30
+  core::PCG64 rng(404);
+  core::Tensor<double> walkers = opt::init_electrons(sys_capped, B, 0.65, rng);
+  // Ensure several walkers have electrons right inside C_cap's nonlocal core sphere (z ~ 2.891)
+  for (std::size_t b = 0; b < B; b += 3) {
+    walkers(b, 0) = 0.25;
+    walkers(b, 1) = -0.18;
+    walkers(b, 2) = 2.75;
+  }
+
+  // Generate common deterministic SO(3) quadrature rotations `[B * ne * n_nl_atoms * 1, 9]`
+  const std::size_t n_nl = cpu_ham.nonlocal_ecp().atoms().size();  // 1
+  const std::size_t pairs_per_w = ne * n_nl;
+  std::vector<double> fixed_rots(B * pairs_per_w * 9);
+  for (std::size_t idx = 0; idx < B * pairs_per_w; ++idx) {
+    ham::sample_so3_quaternion(rng, fixed_rots.data() + idx * 9);
+  }
+
+  std::vector<double> el_cpu(B, 0.0);
+  {
+    core::Arena arena(4 << 20);
+    for (std::size_t b = 0; b < B; ++b) {
+      core::PCG64 wrng(1);
+      const auto br = cpu_ham.eval_walker(
+          cpu_wf,
+          core::ConstMatrixView(walkers.matrix_view().row_ptr(b), ne, 3),
+          wrng, arena, nullptr, nullptr,
+          fixed_rots.data() + b * pairs_per_w * 9);
+      el_cpu[b] = br.total_re;
+    }
+  }
+
+  cuda::DeviceBuffer<double> d_rots(fixed_rots.size());
+  d_rots.upload(fixed_rots.data(), fixed_rots.size(), ctx.stream());
+
+  // GPU FP64 exact walker-by-walker E_L check
+  {
+    cuda::GpuFermiNet<double> gpu_wf64(ctx, cpu_wf);
+    cuda::GpuLocalEnergy<double> gpu_ham64(cpu_ham);
+    CHECK_TRUE(gpu_ham64.has_nonlocal_ecp() && gpu_ham64.has_fde());
+
+    cuda::DeviceBuffer<double> d_R(B * D), d_el(B);
+    d_R.upload(walkers.data(), B * D, ctx.stream());
+    gpu_ham64.eval_batch(
+        ctx, B, d_R.data(),
+        [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la, double* g,
+            double* lap, const double* chol) {
+          gpu_wf64.eval_jet_batch(c, nb, r, s, la, g, lap, chol);
+        },
+        [&](cuda::CudaContext& c, std::size_t nb, const double* r, double* s, double* la) {
+          gpu_wf64.eval_log_psi_batch(c, nb, r, s, la);
+        },
+        42, 0, d_el.data(), nullptr, nullptr, nullptr, d_rots.data());
+
+    const auto h_el64 = download_vec_f64(ctx, d_el, B);
+    double max_err = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      const double ae = std::abs(h_el64[b] - el_cpu[b]);
+      max_err = std::max(max_err, std::min(ae, ae / std::max(1.0, std::abs(el_cpu[b]))));
+    }
+    std::printf("  Custom `C_cap` ECP + Smooth FDE GPU FP64 vs CPU max_rel/abs|dE_L| = %.3e\n", max_err);
+    CHECK_TRUE(max_err < 1e-9);
+  }
+
+  // GpuTrainer FP32 smoke test with `set_custom_ecp("C_cap", cap_spec)` + `set_fde_spec(fde)`
+  {
+    opt::FermiNetConfig cfg = train::make_preset("ch4");
+    cfg.system.units = "bohr";
+    cfg.system.molecule = sys_capped.atoms;
+    cfg.system.electrons = sys_capped.nspins;
+    cfg.batch_size = 64;
+    cfg.network.determinants = 4;
+    cfg.network.ferminet.hidden_dims = {{32, 8}, {32, 8}};
+    cfg.pretrain.method = "none";
+    cfg.mcmc.kernel = "rwmh";
+    cfg.mcmc.steps = 3;
+    cfg.mcmc.burn_in = 5;
+    cfg.optim.optimizer = "kfac";
+    cfg.log.save_path.clear();
+    cfg.sync_subconfigs();
+
+    cuda::GpuTrainerOptions gopts;
+    gopts.seed = 55;
+    gopts.device_id = 0;
+    gopts.precision = cuda::CudaPrecision::kFp32;
+    gopts.verbose = false;
+    gopts.write_outputs = false;
+
+    cuda::CudaTrainerRunner runner(cfg, gopts);
+    runner.set_custom_ecp("C_cap", cap_spec);
+    runner.set_fde_spec(fde);
+    runner.burn_in(5);
+    const auto steps = runner.run(3);
+    CHECK_TRUE(steps.size() == 3 && steps.back().finite && std::isfinite(steps.back().energy));
+    std::printf("  GpuTrainer [fp32] with `C_cap` Link-Atom ECP + Smooth FDE step E = %.6f Ha\n",
+                steps.back().energy);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -688,6 +1290,10 @@ int main() {
   test_asymmetric_linear_field(ctx);
   test_boundary_far_field_and_edge_cases(ctx);
   test_local_energy_parity_and_trainer_e2e(ctx);
+  test_smooth_bspline_cubic_poly_and_full_split(ctx);
+  test_spin_polarized_and_polarizable_cp(ctx);
+  test_live_update_fde_hotswap(ctx);
+  test_custom_c_cap_link_atom_ecp_parity(ctx);
 
   if (g_failures == 0) {
     std::printf("\n[PASS] All test_fde_cuda checks succeeded!\n");

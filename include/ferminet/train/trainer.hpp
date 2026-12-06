@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ferminet/core/parallel.hpp"
@@ -86,6 +87,15 @@ class Trainer {
 
   /// Provide Frozen Density Embedding (FDE) external potential specification before `initialize()`.
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+
+  /// Live hot-swap of Frozen Density Embedding (FDE) external potential (callable before or after
+  /// `initialize()`, preserving wavefunction weights, walkers, and optimizer state).
+  void update_fde(const ham::FDEPotentialSpec& spec);
+
+  /// Register custom ECP specification (e.g. pseudized covalent link atom `C_cap`) before `initialize()`.
+  void set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec);
+  void set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs);
+  void set_pp_per_element(std::unordered_map<std::string, std::string> pp_map);
 
   /// Provide frozen reference wavefunctions for `basis_anchor` (`k` anchors) or `maxmin_anchor`
   /// (`P` subspace references). Must outlive the Trainer (shared ownership).
@@ -180,6 +190,8 @@ class Trainer {
 
   std::shared_ptr<ham::ScfWavefunction> scf_wf_;
   std::optional<ham::FDEPotentialSpec> fde_spec_;
+  std::unordered_map<std::string, ham::ECPAtomSpec> custom_ecp_specs_;
+  std::unordered_map<std::string, std::string> pp_per_element_;
   std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
 
   std::unique_ptr<vmc::QmcSampler> sampler_;

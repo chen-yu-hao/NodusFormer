@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -78,6 +79,10 @@ class GpuTrainer {
 
   void set_scf_spec(ham::ScfSpec spec);
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+  void update_fde(const ham::FDEPotentialSpec& spec);
+  void set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec);
+  void set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs);
+  void set_pp_per_element(std::unordered_map<std::string, std::string> pp_map);
 
   void initialize();
   bool initialized() const noexcept { return initialized_; }
@@ -146,6 +151,8 @@ class GpuTrainer {
   ham::ScfSpec scf_spec_;
   std::unique_ptr<GpuScfTarget<T>> scf_target_;
   std::optional<ham::FDEPotentialSpec> fde_spec_;
+  std::unordered_map<std::string, ham::ECPAtomSpec> custom_ecp_specs_;
+  std::unordered_map<std::string, std::string> pp_per_element_;
 
   std::unique_ptr<GpuSampler<T>> sampler_;
   GpuSamplerState<T> sampler_state_;
@@ -187,6 +194,10 @@ class CudaTrainerRunner {
 
   void set_scf_spec(ham::ScfSpec spec);
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+  void update_fde(const ham::FDEPotentialSpec& spec);
+  void set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec);
+  void set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs);
+  void set_pp_per_element(std::unordered_map<std::string, std::string> pp_map);
   void initialize();
   bool initialized() const noexcept;
 

@@ -3,6 +3,7 @@
 #include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/ham/pseudo_hamiltonian.hpp"
+#include "ferminet/ham/units.hpp"
 
 #include <algorithm>
 #include <array>
@@ -184,13 +185,7 @@ struct ExtractedHamTables {
   std::vector<double> nl_shifts;
 
   bool fde_enabled = false;
-  std::array<int, 3> fde_grid_shape{0, 0, 0};
-  std::array<double, 3> fde_box_origin{0.0, 0.0, 0.0};
-  std::array<double, 3> fde_spacings{1.0, 1.0, 1.0};
-  double fde_const_energy = 0.0;
-  std::vector<double> fde_v_emb_3d;
-  std::vector<double> fde_r_atoms_B;
-  std::vector<double> fde_q_eff_B;
+  ham::FDEPotentialSpec fde_spec{};
 };
 
 namespace {
@@ -372,15 +367,17 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
   std::vector<const ham::GenECPElementSpec*> gen_ptrs(static_cast<std::size_t>(na), nullptr);
   auto symbol_selected = [&](const std::string& atom_sym) -> bool {
     if (opts.pp_symbols.empty()) return true;
-    const std::string canon_a = ham::element_by_symbol(atom_sym).symbol;
+    const std::string canon_a = ham::canonical_element_symbol(atom_sym);
     for (const auto& s : opts.pp_symbols) {
-      if (s == atom_sym || ham::element_by_symbol(s).symbol == canon_a) return true;
+      if (s == atom_sym || ham::canonical_element_symbol(s) == canon_a) return true;
     }
     return false;
   };
   for (int ia = 0; ia < na; ++ia) {
     const Atom& atom = eff.atoms[ia];
-    const std::string canon = ham::element_by_symbol(atom.symbol).symbol;
+    const std::string canon = atom.atomic_number > 0
+                                  ? ham::element_by_atomic_number(atom.atomic_number).symbol
+                                  : ham::canonical_element_symbol(atom.symbol);
     auto it_cg = opts.custom_gen_ecp_specs.find(atom.symbol);
     if (it_cg == opts.custom_gen_ecp_specs.end()) it_cg = opts.custom_gen_ecp_specs.find(canon);
     if (it_cg != opts.custom_gen_ecp_specs.end() && symbol_selected(atom.symbol)) {
@@ -746,15 +743,8 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
 
   // 6. Frozen Density Embedding (FDE)
   if (cpu_eval.has_fde()) {
-    const auto& fs = cpu_eval.fde().spec();
     out.fde_enabled = true;
-    out.fde_grid_shape = fs.grid_shape;
-    out.fde_box_origin = fs.box_origin;
-    out.fde_spacings = fs.spacings;
-    out.fde_const_energy = fs.const_energy;
-    out.fde_v_emb_3d = fs.v_emb_3d;
-    out.fde_r_atoms_B = fs.r_atoms_B;
-    out.fde_q_eff_B = fs.q_eff_B;
+    out.fde_spec = cpu_eval.fde().spec();
   }
 
   return out_ptr.release();
@@ -788,6 +778,13 @@ ExtractedHamTables* make_extracted_from_eval(const ham::LocalEnergyEvaluator& cp
 
 void free_extracted_tables(ExtractedHamTables* p) noexcept {
   delete p;
+}
+
+void update_erased_cpu_eval_fde(std::shared_ptr<void>& cpu_eval_erased,
+                                const ham::FDEPotentialSpec& spec) {
+  if (cpu_eval_erased) {
+    static_cast<ham::LocalEnergyEvaluator*>(cpu_eval_erased.get())->update_fde(spec);
+  }
 }
 
 }  // namespace ferminet::cuda::detail

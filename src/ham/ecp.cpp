@@ -196,6 +196,16 @@ std::string normalize_rule_key(const std::string& raw) {
 
 ECPAtomSpec parse_nwchem_ecp_text(const std::string& text, const std::string& symbol) {
   const std::string target_sym = canonical_element_symbol(symbol);
+  auto iequals = [](const std::string& a, const std::string& b) -> bool {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (std::tolower(static_cast<unsigned char>(a[i])) !=
+          std::tolower(static_cast<unsigned char>(b[i]))) {
+        return false;
+      }
+    }
+    return true;
+  };
   auto l_from_label = [](const std::string& tok) -> int {
     std::string u;
     for (unsigned char c : tok) u.push_back(static_cast<char>(std::toupper(c)));
@@ -210,54 +220,84 @@ ECPAtomSpec parse_nwchem_ecp_text(const std::string& text, const std::string& sy
     return -99;
   };
 
-  ECPAtomSpec spec;
-  spec.symbol = target_sym;
-  int current_l = -99;
-  bool found_any = false;
+  auto run_pass = [&](bool match_any_single_elem) -> std::pair<bool, ECPAtomSpec> {
+    ECPAtomSpec spec;
+    spec.symbol = symbol.empty() ? target_sym : symbol;
+    int current_l = -99;
+    bool found_any = false;
+    std::string locked_elem;
 
-  std::istringstream iss(text);
-  std::string line;
-  while (std::getline(iss, line)) {
-    const auto hash_pos = line.find('#');
-    if (hash_pos != std::string::npos) line.erase(hash_pos);
-    std::istringstream ls(line);
-    std::vector<std::string> toks;
-    std::string tk;
-    while (ls >> tk) toks.push_back(tk);
-    if (toks.empty()) continue;
+    auto sym_matches = [&](const std::string& tok0) -> bool {
+      if (iequals(tok0, symbol) || canonical_element_symbol(tok0) == target_sym) {
+        return true;
+      }
+      if (match_any_single_elem) {
+        if (locked_elem.empty()) {
+          locked_elem = canonical_element_symbol(tok0);
+          return !locked_elem.empty();
+        }
+        return canonical_element_symbol(tok0) == locked_elem || iequals(tok0, locked_elem);
+      }
+      return false;
+    };
 
-    std::string t0_up;
-    for (unsigned char c : toks[0]) t0_up.push_back(static_cast<char>(std::toupper(c)));
-    if (t0_up == "ECP" || t0_up == "END") continue;
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+      const auto hash_pos = line.find('#');
+      if (hash_pos != std::string::npos) line.erase(hash_pos);
+      std::istringstream ls(line);
+      std::vector<std::string> toks;
+      std::string tk;
+      while (ls >> tk) toks.push_back(tk);
+      if (toks.empty()) continue;
 
-    if (toks.size() >= 3) {
-      std::string t1_up;
-      for (unsigned char c : toks[1]) t1_up.push_back(static_cast<char>(std::toupper(c)));
-      if (t1_up == "NELEC" && canonical_element_symbol(toks[0]) == target_sym) {
-        spec.core_electrons = std::stoi(toks[2]);
-        found_any = true;
-        continue;
+      std::string t0_up;
+      for (unsigned char c : toks[0]) t0_up.push_back(static_cast<char>(std::toupper(c)));
+      if (t0_up == "ECP" || t0_up == "END") continue;
+
+      if (toks.size() >= 3) {
+        std::string t1_up;
+        for (unsigned char c : toks[1]) t1_up.push_back(static_cast<char>(std::toupper(c)));
+        if (t1_up == "NELEC") {
+          if (sym_matches(toks[0])) {
+            spec.core_electrons = std::stoi(toks[2]);
+            found_any = true;
+          } else {
+            current_l = -99;
+          }
+          continue;
+        }
+      }
+      if (toks.size() == 2) {
+        const int lv = l_from_label(toks[1]);
+        if (lv >= -1) {
+          if (sym_matches(toks[0])) {
+            current_l = lv;
+            found_any = true;
+          } else {
+            current_l = -99;
+          }
+          continue;
+        }
+      }
+      if (toks.size() == 3 && current_l >= -1) {
+        try {
+          const int n_pow = std::stoi(toks[0]);
+          const double alpha = std::stod(toks[1]);
+          const double coeff = std::stod(toks[2]);
+          spec.terms.push_back(ECPGaussianTerm{current_l, n_pow, alpha, coeff});
+        } catch (...) {
+        }
       }
     }
-    if (toks.size() == 2 && canonical_element_symbol(toks[0]) == target_sym) {
-      const int lv = l_from_label(toks[1]);
-      if (lv >= -1) {
-        current_l = lv;
-        found_any = true;
-        continue;
-      }
-    }
-    if (toks.size() == 3 && current_l >= -1) {
-      try {
-        const int n_pow = std::stoi(toks[0]);
-        const double alpha = std::stod(toks[1]);
-        const double coeff = std::stod(toks[2]);
-        spec.terms.push_back(ECPGaussianTerm{current_l, n_pow, alpha, coeff});
-      } catch (...) {
-      }
-    }
-  }
-  if (!found_any) {
+    return {found_any, std::move(spec)};
+  };
+
+  auto [ok, spec] = run_pass(/*match_any_single_elem=*/false);
+  if (!ok) {
+    auto [ok_any, spec_any] = run_pass(/*match_any_single_elem=*/true);
+    if (ok_any) return spec_any;
     throw std::invalid_argument("Failed to parse NWChem ECP block for element " + symbol);
   }
   return spec;
