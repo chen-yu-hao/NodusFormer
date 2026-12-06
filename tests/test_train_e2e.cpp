@@ -317,6 +317,56 @@ void test_hf_pretrain() {
   CHECK(e0.first < er.first - 0.5, "pretraining did not lower energy: %.5f vs %.5f", e0.first, er.first);
 }
 
+void test_nodusformer_e2e() {
+  std::printf("=== 11. NodusFormer HF pretrain + KFAC + SPRING smoke test (Li) ===\n");
+  auto c = small_config("li", 64, "kfac");
+  opt::presets::apply_nodusformer_preset(c);
+  c.network.determinants = 4;
+  c.network.nodusformer.num_layers = 2;
+  c.network.nodusformer.embed_dim = 32;
+  c.network.nodusformer.num_heads = 2;
+  c.network.nodusformer.heads_dim = 8;
+  c.network.nodusformer.qk_dim = 4;
+  c.network.nodusformer.mlp_hidden_dims = {32};
+  c.network.nodusformer.dense_steps = {1};
+  c.network.nodusformer.lowrank_rank = 4;
+  c.network.nodusformer.pair_jastrow_ctx_dim = 8;
+  c.network.nodusformer.pair_jastrow_hidden_dim = 16;
+  c.pretrain.method = "hf";
+  c.pretrain.iterations = 20;
+  c.optim.lr = {0.02, 1.0, 1000.0};
+  c.sync_subconfigs();
+
+  // Verify JSON serialization round-trip preserves NodusFormer fields
+  const auto c_rt = opt::FermiNetConfig::from_json(c.to_json());
+  CHECK(c_rt.network.network_type == "nodusformer" &&
+            c_rt.network.nodusformer.embed_dim == 32 &&
+            c_rt.network.nodusformer.lowrank_rank == 4 &&
+            c_rt.network.nodusformer.dense_steps.size() == 1,
+        "NodusFormer JSON round-trip mismatch");
+
+  train::Trainer tr(c_rt, quiet_opts(81));
+  tr.initialize();
+  const auto ph = tr.pretrain();
+  CHECK(!ph.losses.empty() && ph.losses.back() < ph.losses.front(),
+        "NodusFormer CPU pretrain loss did not decrease");
+  tr.burn_in(20);
+  const auto hk = tr.run(5);
+  std::printf("  NodusFormer/KFAC: E = %.5f Ha, pmove = %.3f (pretrain %.3e -> %.3e)\n",
+              hk.back().energy, hk.back().pmove, ph.losses.front(), ph.losses.back());
+  CHECK(std::isfinite(hk.back().energy), "NodusFormer KFAC non-finite");
+
+  auto cs = c_rt;
+  cs.pretrain.method = "none";
+  cs.optim.optimizer = "spring";
+  cs.sync_subconfigs();
+  train::Trainer trs(cs, quiet_opts(82));
+  trs.burn_in(10);
+  const auto hs = trs.run(5);
+  std::printf("  NodusFormer/SPRING: E = %.5f Ha, pmove = %.3f\n", hs.back().energy, hs.back().pmove);
+  CHECK(std::isfinite(hs.back().energy), "NodusFormer SPRING non-finite");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -327,7 +377,8 @@ int main(int argc, char** argv) {
       {"he_spring", test_he_spring}, {"he_kfac", test_he_kfac},       {"li", test_li_spring},
       {"c_ccecp", test_c_ccecp},     {"ckpt", test_checkpoint_continuity},
       {"excited", test_excited_ensemble}, {"wqmc", test_wqmc},       {"anchors", test_anchors},
-      {"psiformer", test_psiformer_modern_sampler}, {"pretrain", test_hf_pretrain}};
+      {"psiformer", test_psiformer_modern_sampler}, {"pretrain", test_hf_pretrain},
+      {"nodusformer", test_nodusformer_e2e}};
   const auto t0 = Clock::now();
   for (const auto& [name, fn] : tests) {
     if (!only.empty() && only != name) continue;

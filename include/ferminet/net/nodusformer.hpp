@@ -1,0 +1,231 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+#include "ferminet/net/envelopes.hpp"
+#include "ferminet/net/features.hpp"
+#include "ferminet/net/jastrow.hpp"
+#include "ferminet/net/orbital_det.hpp"
+#include "ferminet/system.hpp"
+#include "ferminet/wavefunction.hpp"
+
+namespace ferminet::net {
+
+/// Configuration for the sub-quartic O(N^3) NodusFormer neural wavefunction.
+struct NodusFormerConfig {
+  std::size_t determinants = 16;
+  std::size_t states = 0;  ///< `0` -> single ground state (`num_states() == 1`); `>0` -> excited states
+  bool bias_orbitals = false;
+
+  FeatureLayerConfig feature_layer{FeatureLayerKind::kStandard, /*rescale_inputs=*/true, true};
+  EnvelopeConfig envelope{};  ///< Default `Isotropic` (`PRE_DETERMINANT` only)
+  JastrowKind jastrow = JastrowKind::kSimpleEE;  ///< Post-determinant analytic `simple_ee`
+
+  std::size_t num_layers = 4;
+  std::size_t embed_dim = 256;
+  std::size_t num_heads = 4;
+  std::size_t heads_dim = 16;   ///< Value dim per head (`many_body_dim = num_heads * heads_dim`)
+  std::size_t qk_dim = 8;       ///< Query/key dim per head
+  std::vector<std::size_t> mlp_hidden_dims{256};
+  std::vector<std::size_t> dense_steps{1, 3};  ///< Empty -> auto-derive `(max(1, L/2-1), L-1)`
+  bool use_layer_norm = true;   ///< Analytic RMSNorm on 1e and many-body streams
+
+  std::size_t lowrank_rank = 16;
+
+  bool use_neural_pair_jastrow = true;
+  std::size_t pair_jastrow_ctx_dim = 16;
+  std::size_t pair_jastrow_hidden_dim = 48;
+  double pair_jastrow_scale = 0.2;
+  double pair_jastrow_r0 = 3.5;
+
+  std::vector<double> state_scale{};
+};
+
+/// High-performance C++17 NodusFormer Wavefunction (O(N^3) low-rank backflow determinant,
+/// Fast-Slow Loop Transformer with 5-plane 1e-sparse backbone, 8-plane pair-sparse smooth RBF
+/// & bounded short-range neural pair Jastrow, and single-pass KFAC-aware reverse-mode VJP).
+class NodusFormerWavefunction final : public Wavefunction {
+ public:
+  NodusFormerWavefunction(SystemSpec sys,
+                          NodusFormerConfig cfg = {},
+                          std::uint64_t init_seed = 42ULL);
+
+  const SystemSpec& system() const noexcept override { return sys_; }
+  std::size_t num_states() const noexcept override { return num_states_; }
+  bool is_complex() const noexcept override { return false; }
+  std::size_t num_params() const noexcept override { return theta_.size(); }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
+
+  void get_params(double* out) const override;
+  void set_params(const double* in) override;
+  const double* params_data() const noexcept { return theta_.data(); }
+
+  void set_state_scale(std::vector<double> scale) { cfg_.state_scale = std::move(scale); }
+  void set_spins(std::vector<double> spins);
+  const std::vector<double>& spins() const noexcept { return spins_; }
+  const NodusFormerConfig& config() const noexcept { return cfg_; }
+
+  std::vector<core::Tensor<double>> eval_orbitals(core::ConstMatrixView R,
+                                                  core::Arena& arena) const;
+
+  void eval_orbitals_vjp(
+      core::ConstMatrixView R,
+      std::vector<core::Tensor<double>>& orbitals_out,
+      const std::function<void(const std::vector<core::Tensor<double>>&,
+                               std::vector<core::Tensor<double>>&)>& make_cotangent,
+      double* dtheta_acc,
+      core::Arena& arena) const;
+
+  PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const override;
+
+  JetEvalResult eval_jet(core::ConstMatrixView R,
+                         double* grad_log_abs_out,
+                         double* grad_phase_out,
+                         core::Arena& arena,
+                         const double* metric_chol_LT = nullptr) const override;
+
+  PsiVal eval_param_grad(core::ConstMatrixView R,
+                         double* dtheta_log_abs_out,
+                         double* dtheta_phase_out,
+                         core::Arena& arena,
+                         KfacBlockAccumulator* kfac_acc = nullptr) const override;
+
+  void eval_states_log_psi(core::ConstMatrixView R,
+                           PsiVal* states_out,
+                           core::Arena& arena) const override;
+
+  void eval_states_jet(core::ConstMatrixView R,
+                       JetEvalResult* jets_out,
+                       core::MatrixView<double> grad_log_abs_s_x_d,
+                       core::MatrixView<double> grad_phase_s_x_d,
+                       core::Arena& arena,
+                       const double* metric_chol_LT = nullptr) const override;
+
+  void eval_states_param_grad(core::ConstMatrixView R,
+                              PsiVal* states_out,
+                              core::MatrixView<double> dtheta_log_abs_s_x_p,
+                              core::MatrixView<double> dtheta_phase_s_x_p,
+                              core::Arena& arena,
+                              KfacBlockAccumulator* kfac_acc = nullptr) const override;
+
+  bool supports_single_electron() const noexcept override { return false; }
+
+  // Public parameter layout structs (shared with GpuNodusFormer<T>)
+  struct LinearRef {
+    std::size_t in_dim = 0;
+    std::size_t out_dim = 0;
+    bool has_bias = false;
+    std::size_t off_b = 0;
+    std::size_t off_w = 0;
+    std::size_t blk_idx = 0;
+  };
+
+  struct ScaleRef {
+    std::size_t dim = 0;
+    std::size_t off = 0;
+    std::size_t blk_idx = 0;
+  };
+
+  struct AttnL0Ref {
+    LinearRef k_w;
+    LinearRef pair_w;
+    LinearRef q_w;
+    LinearRef v_w;
+  };
+
+  struct DenseAttnRef {
+    LinearRef k_w;
+    LinearRef pair_w;
+    LinearRef q_w;
+    LinearRef q_w_a;
+    LinearRef v_w;
+  };
+
+  struct DenseMlpRef {
+    std::size_t off_b_a = 0;
+    LinearRef w_aa;
+    LinearRef w_ga;  ///< `has_bias = true`, `off_b = off_b_a`
+  };
+
+  struct NeuralJastrowRef {
+    bool enabled = false;
+    std::size_t off_b1 = 0;
+    LinearRef w1;   ///< `has_bias = true`, `off_b = off_b1`
+    LinearRef w2;
+    LinearRef w_u;
+  };
+
+  struct Layout {
+    FeatureLayerSpec feat_spec;
+    EnvelopeSpec env_1e_spec;
+    EnvelopeSpec env_lr_spec;
+    JastrowSpec jas_spec;
+    std::vector<std::size_t> active_spin_counts;
+    std::vector<std::size_t> active_spin_offsets;
+    std::size_t num_states = 1;
+    std::size_t k_tot = 16;
+    std::size_t many_body_dim = 64;
+    std::vector<std::size_t> dense_steps;
+
+    AttnL0Ref attn_l0;
+    std::vector<DenseAttnRef> dense_attn;
+    std::vector<DenseMlpRef> dense_mlp;
+    std::vector<ScaleRef> dense_norm_a;
+    LinearRef embed;
+    std::vector<ScaleRef> g0_scale;
+    std::vector<std::vector<LinearRef>> mlp;
+    ScaleRef norm_a0;
+    std::vector<ScaleRef> norm_g;
+
+    std::size_t off_lowrank_v = 0;
+    std::size_t blk_lowrank_v = 0;
+    NeuralJastrowRef nj;
+    std::vector<LinearRef> orbital_1e;
+    std::vector<LinearRef> orbital_lr;
+  };
+
+  const Layout& layout() const noexcept { return lay_; }
+
+ private:
+  void eval_backbone_primal(const RawCoordFeatures& raw,
+                            core::MatrixView<double> g_out,
+                            core::MatrixView<double> a_out,
+                            core::Arena& arena) const;
+
+  void eval_factors_primal(const RawCoordFeatures& raw,
+                           core::MatrixView<double> g_out,
+                           core::TensorView<double> a1e_k_n_n,
+                           core::TensorView<double> plr_k_n_r,
+                           core::Arena& arena) const;
+
+  double eval_neural_jastrow_primal(const RawCoordFeatures& raw,
+                                    core::ConstMatrixView g,
+                                    core::Arena& arena) const;
+
+  void run_vjp_impl(
+      core::ConstMatrixView R,
+      bool orbitals_mode,
+      std::vector<core::Tensor<double>>* orbitals_out,
+      const std::function<void(const std::vector<core::Tensor<double>>&,
+                               std::vector<core::Tensor<double>>&)>& make_orb_cot,
+      PsiVal* states_out,
+      core::MatrixView<double> dtheta_s_x_p,
+      double* dtheta_orb_acc,
+      KfacBlockAccumulator* kfac_acc,
+      core::Arena& arena) const;
+
+  SystemSpec sys_;
+  NodusFormerConfig cfg_;
+  core::Tensor<double> atoms_tensor_;
+  std::vector<double> spins_;
+  std::size_t num_states_ = 1;
+
+  Layout lay_;
+  std::vector<ParamBlockMeta> blocks_;
+  std::vector<double> theta_;
+};
+
+}  // namespace ferminet::net

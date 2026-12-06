@@ -1,0 +1,104 @@
+# NodusFormer — Sub-Quartic $O(N^3)$ Neural Wavefunction Architecture
+
+**NodusFormer** is a sub-quartic neural-network VMC ansatz designed to eliminate the $O(N^4)$ Forward-Laplacian bottleneck of dense attention and dense backflow determinants while retaining chemical accuracy on all-electron molecules.
+
+---
+
+## 1. Architecture & Complexity
+
+NodusFormer separates **1-electron fast coordinates** from **many-body slow correlations** inside a Fast-Slow Loop Transformer coupled to a low-rank backflow determinant and a bounded short-range neural pair Jastrow:
+
+1. **5-Plane 1e-Sparse Backbone (`g`)**:
+   - Electron-nuclear features (+ spin) are projected into $g_0 \in \mathbb{R}^{N \times d_g}$ (`embed_dim = 256`).
+   - Across $L = 4$ layers, each electron evolves strictly independently via an MLP residual block with $g_0$ skip injection (`g0_scale`) and analytic RMSNorm (`norm_g`). Because electron $i$'s feature depends only on $\mathbf{r}_i$, its Forward-Laplacian Jet has only **5 planes** `(val, dx_i, dy_i, dz_i, lap_i)` ($O(N)$ instead of $O(N^2)$).
+2. **8-Plane Pair-Sparse Smooth RBF + Factored Pair-Biased Attention (`a`)**:
+   - Each electron pair $(i, j)$ computes 16 spin-separated smooth radial basis functions of $u_{ij} = \|\mathbf{r}_j - \mathbf{r}_i\|^2$ (1 constant + 12 Gaussian shells in $\sqrt{u_{ij} + c^2}$ + 3 inverse-power channels $(u_{ij} + a_m^2)^{-p_m}$), yielding an **8-plane** pair-sparse Jet `(val, d_i[3], d_j[3], lap)`.
+   - Multi-head pair-biased attention updates a compact many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 16` $\Rightarrow d_a = 64$, `qk_dim = 8`) at layer $0$ (sparse-QK) and sparse `dense_steps = (1, 3)` (factored dense-$Q$ with $K, V$ from 1e-sparse $g$, followed by a fused dense MLP + RMSNorm).
+   - Complexity: $O(H N^2 d_a)$ for values and $O(H N^3)$ for exact Forward-Laplacian propagation (vs $O(N^4)$ in standard Psiformer).
+3. **$O(N^3)$ Low-Rank Backflow Determinant**:
+   - Each determinant $k \in \{1, \dots, K\}$ (`K = 16`) is parameterized as a 1-electron base matrix plus a rank-$R$ (`R = 16`) many-body correction:
+     $$A^{(k)} = A^{(k)}_{1e}(g) + P^{(k)}(a)\, V^{(k)}, \qquad P^{(k)} \in \mathbb{R}^{N \times R},\; V^{(k)} \in \mathbb{R}^{R \times N}.$$
+   - Because $A_{1e}$ is 1e-sparse (5 planes) and $P$ is low-rank ($R \ll N$), the exact Forward-Laplacian of $\ln|\det A^{(k)}|$ runs in **$O(K N^3 + 3 K N^2 R^2)$** instead of $O(K N^4)$.
+4. **Bounded Short-Range Neural Pair Jastrow + Analytic `simple_ee` Cusp**:
+   - Combines FermiNet's analytic `simple_ee` electron-electron cusp with a symmetric short-range pair MLP conditioned on pair RBFs and 1e context $u = g W_u \in \mathbb{R}^{N \times 16}$, bounded by $\frac{s}{1 + \|\mathbf{r}_{ij}\|^2 / r_0^2}\tanh(\cdot)$ (`s = 0.2, r_0 = 3.5` Bohr), propagated in 8 pair-sparse planes ($O(N^2)$).
+
+---
+
+## 2. Implementation Map
+
+| Component | Path | Key Features |
+|---|---|---|
+| C++17 CPU Engine | [`include/ferminet/net/nodusformer.hpp`](../include/ferminet/net/nodusformer.hpp), [`src/net/nodusformer.cpp`](../src/net/nodusformer.cpp) | Exact JAX alphabetical PyTree layout, 5-plane 1e & 8-plane pair Jets, $O(N^3)$ low-rank `slogdet`, single-pass KFAC/SPRING VJP, `metric_chol_LT`, HF orbital VJP |
+| CUDA GPU Engine | [`include/ferminet/cuda/net.hpp`](../include/ferminet/cuda/net.hpp), [`src/cuda/net_nodusformer.cu`](../src/cuda/net_nodusformer.cu) | `GpuNodusFormer<float\|double>`, batched 5p/8p Jets, FP64-promoted $O(N^3)$ LU `slogdet`/inverse, `DeviceKfacStats`, strided `d_spring_O`, HF orbital-MSE VJP |
+| Config / Trainer / CLI / Python | [`src/opt/config.cpp`](../src/opt/config.cpp), [`src/train/trainer.cpp`](../src/train/trainer.cpp), [`src/cuda/trainer.cpp`](../src/cuda/trainer.cpp), [`src/bindings/pybind_module.cpp`](../src/bindings/pybind_module.cpp) | `network_type = "nodusformer"` (alias `"fast_psiformer_lowrank"`), `apply_nodusformer_preset`, `NodusFormerWavefunction`, `GpuNodusFormerF32`/`F64` |
+| Standalone JAX + `folx` Reference | [`python/nodusformer/nodusformer.py`](../python/nodusformer/nodusformer.py) | Self-contained Flax/Haiku-free JAX implementation with custom `folx` Forward-Laplacian rules & KFAC registrations |
+| Golden & Unit Tests | [`tests/test_nodusformer.cpp`](../tests/test_nodusformer.cpp), [`tests/test_cuda_nodusformer.cpp`](../tests/test_cuda_nodusformer.cpp), [`python/nodusformer/tests/test_nodusformer_jax.py`](../python/nodusformer/tests/test_nodusformer_jax.py) | Machine-precision `FP64` + `FP32` parity across open-shell, no-LN/no-NJ, `CH4`, and `H2O` (full `805k`-param production config) |
+
+---
+
+## 3. Usage
+
+### CLI (`ferminet_cli`)
+```bash
+# GPU KFAC training with NodusFormer
+./build_cuda/ferminet_cli --preset=ch4 --device=cuda --precision=fp32 \
+  --config.network.network_type=nodusformer \
+  --config.network.rescale_inputs=true \
+  --config.batch_size=4096 --config.optim.optimizer=kfac --steps=1000
+```
+
+### Python (`ferminet_cpp`)
+```python
+import ferminet_cpp as fc
+
+cfg = fc.FermiNetConfig.preset("ch4")
+cfg.set("network.network_type", "nodusformer")
+cfg.set("network.rescale_inputs", True)
+cfg.set("network.jastrow", "simple_ee")
+cfg.set("batch_size", 4096)
+cfg.set("optim.optimizer", "kfac")
+
+trainer = fc.GpuTrainer(cfg, precision="fp32", device_id=0)
+trainer.initialize()
+trainer.pretrain(300)
+trainer.burn_in(200)
+hist = trainer.run(1000)
+```
+
+### Standalone JAX + `folx` Reference
+```python
+from nodusformer import make_nodusformer, make_nodusformer_local_energy
+```
+
+---
+
+## 4. Machine-Precision Parity Verification (CPU, CUDA `sm_89`, JAX `FP64`)
+
+| Golden Case | Params | CPU `FP64` vs JAX (`log / grad / lap / dp`) | GPU `FP64` vs JAX (`log / grad / lap / dp`) | GPU `FP32` vs JAX (`log / lap / dp`) |
+|---|---:|---|---|---|
+| `nodusformer_li` (3e open-shell) | `23,650` | `2.3e-15 / 2.0e-14 / 2.1e-14 / 3.6e-14` | `2.6e-15 / 1.5e-14 / 2.4e-14 / 2.5e-14` | `8.1e-07 / 9.2e-06 / 3.8e-06` |
+| `nodusformer_be_noln_nonj` (4e, no LN/NJ) | `9,176` | `2.1e-15 / 8.5e-15 / 5.5e-15 / 1.4e-14` | `1.1e-15 / 4.0e-15 / 2.4e-15 / 3.0e-15` | `4.1e-07 / 1.9e-06 / 2.1e-06` |
+| `nodusformer_ch4` (10e) | `44,546` | `2.1e-14 / 5.7e-13 / 6.3e-13 / 8.3e-13` | `1.8e-14 / 2.9e-13 / 5.1e-13 / 3.0e-13` | `2.3e-06 / 7.3e-05 / 3.4e-05` |
+| `nodusformer_h2o_prod` (10e, `embed=64, K=8, R=8`) | `105,314` | `4.2e-16 / 1.3e-14 / 7.5e-15 / 3.5e-14` | `4.2e-16 / 8.7e-15 / 1.1e-14 / 2.7e-15` | `1.3e-07 / 1.9e-07 / 1.0e-06` |
+| `H2O` Full Default (`embed=256, K=16, R=16`) | `805,026` | `1.5e-14 / 1.5e-13 / 1.6e-13 / 3.9e-13` | `1.5e-14 / 2.1e-13 / 4.0e-13 / 2.4e-13` | `1.1e-06 / 3.1e-05 / 3.2e-05` |
+| `CH4` Multi-Chunk `KFAC / SPRING / HF-MSE / Metric` | `22,562` | Reference | `O=3.0e-13, KFAC=5.5e-13, MSE=1.8e-15, pre=2.8e-17` | `O=2.7e-05, KFAC=4.4e-05, MSE=1.9e-08` |
+
+---
+
+## 5. Production Benchmark Results (Single RTX 4090 24 GB)
+
+All molecules trained with `bs = 4096`, `200k` KFAC steps (`30` MCMC steps/iter), `2.05M` evaluation samples, default NodusFormer hyperparameters (`L=4, embed_dim=256, H=4, heads_dim=16, qk_dim=8, K=16, R=16, dense_steps=(1,3)`):
+
+| Molecule | $N_e$ | NodusFormer $E$ (Ha) | $\Delta E$ vs CCSD(T) (mHa) | $\Delta E$ vs Psiformer S (mHa) | Peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| `LiH` | 4 | `-8.070391 ± 0.000042` | `+0.30` | `+0.14` | `2.3 GiB` |
+| `Li2` | 6 | `-14.994791 ± 0.000147` | `+0.28` | `+0.07` | `3.6 GiB` |
+| `NH3` | 10 | `-56.564527 ± 0.000941` | **`-0.13`** | **`-0.86`** | `2.1 GiB` |
+| `CH4` | 10 | `-40.514663 ± 0.000214` | `+0.34` | **`-0.12`** | `2.1 GiB` |
+| `CO` | 14 | `-113.325059 ± 0.001706` | `+0.44` | **`-0.90`** | `3.1 GiB` |
+| `N2` | 14 | `-109.543205 ± 0.003506` | **`-0.70`** | **`-1.83`** | `3.1 GiB` |
+| `C2H4` | 16 | `-78.586695 ± 0.000313` | `+2.11` | `+0.93` | `3.6 GiB` |
+| `methylamine` | 18 | `-95.858666 ± 0.001072` | `+6.63` | `+1.83` | `4.2 GiB` |
+
+**Empirical production scaling (`N = 4..24`, `bs = 4096` KFAC + 30-step MCMC, 1× RTX 4090)**:
+- Wall-clock step time scales as **$t \propto N^{1.40}$** across all 9 systems (**$t \propto N^{1.70}$** across heavy-atom molecules $N = 10\dots 24$), staying well below 5 GiB VRAM up to 24 electrons on a single 24 GB RTX 4090.

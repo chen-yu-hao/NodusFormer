@@ -11,6 +11,7 @@
 
 #include "ferminet/ham/observables.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/net/symmetry.hpp"
 #include "ferminet/opt/gram.hpp"
@@ -236,13 +237,42 @@ void Trainer::build_wavefunction() {
   env.kind = envelope_kind(nc.envelope, pbc);
 
   const std::string jas = lower(nc.jastrow);
-  const bool psiformer = lower(nc.network_type) == "psiformer";
+  const std::string ntype = lower(nc.network_type);
+  const bool psiformer = (ntype == "psiformer");
+  const bool nodusformer = (ntype == "nodusformer" || ntype == "fast_psiformer_lowrank");
   net::JastrowKind jkind = net::JastrowKind::kNone;
-  if (jas == "simple_ee" || (jas == "default" && psiformer)) jkind = net::JastrowKind::kSimpleEE;
+  if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer))) {
+    jkind = net::JastrowKind::kSimpleEE;
+  }
 
   const std::size_t states = static_cast<std::size_t>(std::max(cfg_.system.states, 0));
   std::shared_ptr<Wavefunction> base;
-  if (psiformer) {
+  if (nodusformer) {
+    net::NodusFormerConfig nf;
+    nf.determinants = static_cast<std::size_t>(nc.determinants);
+    nf.states = states;
+    nf.bias_orbitals = nc.bias_orbitals;
+    nf.feature_layer = feat;
+    nf.envelope = env;
+    nf.jastrow = jkind;
+    nf.num_layers = static_cast<std::size_t>(nc.nodusformer.num_layers);
+    nf.embed_dim = static_cast<std::size_t>(nc.nodusformer.embed_dim);
+    nf.num_heads = static_cast<std::size_t>(nc.nodusformer.num_heads);
+    nf.heads_dim = static_cast<std::size_t>(nc.nodusformer.heads_dim);
+    nf.qk_dim = static_cast<std::size_t>(nc.nodusformer.qk_dim);
+    nf.mlp_hidden_dims.assign(nc.nodusformer.mlp_hidden_dims.begin(),
+                              nc.nodusformer.mlp_hidden_dims.end());
+    nf.dense_steps.assign(nc.nodusformer.dense_steps.begin(),
+                          nc.nodusformer.dense_steps.end());
+    nf.use_layer_norm = nc.nodusformer.use_layer_norm;
+    nf.lowrank_rank = static_cast<std::size_t>(nc.nodusformer.lowrank_rank);
+    nf.use_neural_pair_jastrow = nc.nodusformer.use_neural_pair_jastrow;
+    nf.pair_jastrow_ctx_dim = static_cast<std::size_t>(nc.nodusformer.pair_jastrow_ctx_dim);
+    nf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.nodusformer.pair_jastrow_hidden_dim);
+    nf.pair_jastrow_scale = nc.nodusformer.pair_jastrow_scale;
+    nf.pair_jastrow_r0 = nc.nodusformer.pair_jastrow_r0;
+    base = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
+  } else if (psiformer) {
     net::PsiformerConfig pc;
     pc.determinants = static_cast<std::size_t>(nc.determinants);
     pc.states = states;
@@ -626,10 +656,13 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   // Preferred path (`pretrain.py`): exact orbital-MSE matching with the analytic network-orbital VJP.
   const bool orbital_vjp = !wf_->is_complex() &&
                            (dynamic_cast<const net::FermiNetWavefunction*>(wf_.get()) != nullptr ||
-                            dynamic_cast<const net::PsiformerWavefunction*>(wf_.get()) != nullptr);
+                            dynamic_cast<const net::PsiformerWavefunction*>(wf_.get()) != nullptr ||
+                            dynamic_cast<const net::NodusFormerWavefunction*>(wf_.get()) != nullptr);
   if (orbital_vjp) {
     const std::size_t na = sys_.n_alpha(), nb = sys_.n_beta();
-    const bool full_det = lower(cfg_.network.network_type) == "psiformer" || cfg_.network.full_det;
+    const std::string nt_lc = lower(cfg_.network.network_type);
+    const bool full_det = nt_lc == "psiformer" || nt_lc == "nodusformer" ||
+                          nt_lc == "fast_psiformer_lowrank" || cfg_.network.full_det;
     const std::size_t ndet = static_cast<std::size_t>(cfg_.network.determinants);
     const ham::ScfWavefunction* scf = scf_wf_.get();
     const std::size_t kdet = scf->num_dets();
@@ -684,6 +717,8 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
       }
       if (const auto* f = dynamic_cast<const net::FermiNetWavefunction*>(&wf)) {
         f->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
+      } else if (const auto* nf = dynamic_cast<const net::NodusFormerWavefunction*>(&wf)) {
+        nf->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       } else {
         dynamic_cast<const net::PsiformerWavefunction&>(wf).eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       }

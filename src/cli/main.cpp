@@ -1,4 +1,4 @@
-// ferminet_cli: standalone C++ FermiNet / Psiformer VMC driver (CPU AVX-512 & CUDA GPU).
+// ferminet_cli: standalone C++ FermiNet / Psiformer / NodusFormer VMC driver (CPU AVX-512 & CUDA GPU).
 //
 //   ferminet_cli --preset=he --device=cuda --precision=fp32 --config.batch_size=1024 --steps=500
 //   ferminet_cli --config=run.json --device=cpu --config.optim.optimizer=spring --threads=56

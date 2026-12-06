@@ -139,8 +139,25 @@ struct PsiformerArchConfig {
   bool use_layer_norm = true;
 };
 
+struct NodusFormerArchConfig {
+  int num_layers = 4;
+  int embed_dim = 256;
+  int num_heads = 4;
+  int heads_dim = 16;
+  int qk_dim = 8;
+  std::vector<int> mlp_hidden_dims{256};
+  std::vector<int> dense_steps{1, 3};
+  bool use_layer_norm = true;
+  int lowrank_rank = 16;
+  bool use_neural_pair_jastrow = true;
+  int pair_jastrow_ctx_dim = 16;
+  int pair_jastrow_hidden_dim = 48;
+  double pair_jastrow_scale = 0.2;
+  double pair_jastrow_r0 = 3.5;
+};
+
 struct NetworkConfig {
-  std::string network_type = "ferminet";  ///< `"ferminet"` or `"psiformer"`
+  std::string network_type = "ferminet";  ///< `"ferminet"`, `"psiformer"`, or `"nodusformer"`
   bool complex_output = false;
   int determinants = 16;
   bool full_det = true;
@@ -152,6 +169,7 @@ struct NetworkConfig {
   std::string make_envelope_fn;
   FermiNetArchConfig ferminet{};
   PsiformerArchConfig psiformer{};
+  NodusFormerArchConfig nodusformer{};
   SymmetrySubConfig symmetry_projection{};
 };
 
@@ -298,6 +316,7 @@ FermiNetConfig make_li_wqmc();
 
 // Excited-state benchmark suite (`configs/excited/*`):
 void apply_psiformer_preset(FermiNetConfig& cfg);
+void apply_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);
 void apply_ekspring_preset(FermiNetConfig& cfg);

@@ -15,6 +15,7 @@
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/ham/scf.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/opt/config.hpp"
 #include "ferminet/opt/optimizers.hpp"
@@ -186,6 +187,9 @@ template <typename T>
 struct PyGpuPsiformer final : PyGpuWavefunction<T> {};
 
 template <typename T>
+struct PyGpuNodusFormer final : PyGpuWavefunction<T> {};
+
+template <typename T>
 struct PyGpuLocalEnergy {
   std::shared_ptr<cuda::CudaContext> ctx;
   std::unique_ptr<cuda::GpuLocalEnergy<T>> ham;
@@ -226,6 +230,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
   const std::string wf_base_name = "GpuWavefunction" + sfx;
   const std::string fn_name = "GpuFermiNet" + sfx;
   const std::string ps_name = "GpuPsiformer" + sfx;
+  const std::string nf_name = "GpuNodusFormer" + sfx;
   const std::string ham_name = "GpuLocalEnergy" + sfx;
   const std::string samp_name = "GpuSampler" + sfx;
   const std::string spr_name = "GpuSpringOptimizer" + sfx;
@@ -389,6 +394,60 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("mlp_hidden_dims") = std::vector<int>{256}, py::arg("use_layer_norm") = true,
            py::arg("determinants") = 16, py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = false, py::arg("seed") = 42, py::arg("ctx") = nullptr,
+           py::arg("device_id") = 0);
+
+  py::class_<PyGpuNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuNodusFormer<T>>>(m, nf_name.c_str())
+      .def(py::init([](const net::NodusFormerWavefunction& cpu_wf,
+                       std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuNodusFormer<T>>(*h->ctx, cpu_wf);
+             return h;
+           }),
+           py::arg("cpu_wf"), py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+      .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
+                       int qk_dim, std::vector<int> mlp_hidden_dims, std::vector<int> dense_steps,
+                       bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
+                       int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
+                       double pair_jastrow_r0, int determinants, bool bias_orbitals,
+                       const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
+                       std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             net::NodusFormerConfig c;
+             c.num_layers = static_cast<std::size_t>(num_layers);
+             c.embed_dim = static_cast<std::size_t>(embed_dim);
+             c.num_heads = static_cast<std::size_t>(num_heads);
+             c.heads_dim = static_cast<std::size_t>(heads_dim);
+             c.qk_dim = static_cast<std::size_t>(qk_dim);
+             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.dense_steps.assign(dense_steps.begin(), dense_steps.end());
+             c.use_layer_norm = use_layer_norm;
+             c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
+             c.use_neural_pair_jastrow = use_neural_pair_jastrow;
+             c.pair_jastrow_ctx_dim = static_cast<std::size_t>(pair_jastrow_ctx_dim);
+             c.pair_jastrow_hidden_dim = static_cast<std::size_t>(pair_jastrow_hidden_dim);
+             c.pair_jastrow_scale = pair_jastrow_scale;
+             c.pair_jastrow_r0 = pair_jastrow_r0;
+             c.determinants = static_cast<std::size_t>(determinants);
+             c.bias_orbitals = bias_orbitals;
+             c.envelope.kind = parse_envelope(envelope);
+             c.jastrow = parse_jastrow(jastrow);
+             c.feature_layer.rescale_inputs = rescale_inputs;
+             if (sys.pbc.enabled) c.feature_layer.kind = net::FeatureLayerKind::kPbc;
+             auto h = std::make_shared<PyGpuNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuNodusFormer<T>>(*h->ctx, sys, c, seed);
+             return h;
+           }),
+           py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("mlp_hidden_dims") = std::vector<int>{256},
+           py::arg("dense_steps") = std::vector<int>{1, 3}, py::arg("use_layer_norm") = true,
+           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
+           py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
+           py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
+           py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
+           py::arg("rescale_inputs") = true, py::arg("seed") = 42, py::arg("ctx") = nullptr,
            py::arg("device_id") = 0);
 
   py::class_<PyGpuLocalEnergy<T>, std::shared_ptr<PyGpuLocalEnergy<T>>>(m, ham_name.c_str())
@@ -857,6 +916,56 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("determinants") = 16, py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("complex_output") = false, py::arg("rescale_inputs") = false, py::arg("states") = 0,
            py::arg("seed") = 42);
+
+  py::class_<net::NodusFormerWavefunction, Wavefunction, std::shared_ptr<net::NodusFormerWavefunction>>(
+      m, "NodusFormerWavefunction")
+      .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
+                       int qk_dim, std::vector<int> mlp_hidden_dims, std::vector<int> dense_steps,
+                       bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
+                       int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
+                       double pair_jastrow_r0, int determinants, bool bias_orbitals,
+                       const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
+                       int states, std::uint64_t seed) {
+             net::NodusFormerConfig c;
+             c.num_layers = static_cast<std::size_t>(num_layers);
+             c.embed_dim = static_cast<std::size_t>(embed_dim);
+             c.num_heads = static_cast<std::size_t>(num_heads);
+             c.heads_dim = static_cast<std::size_t>(heads_dim);
+             c.qk_dim = static_cast<std::size_t>(qk_dim);
+             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.dense_steps.assign(dense_steps.begin(), dense_steps.end());
+             c.use_layer_norm = use_layer_norm;
+             c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
+             c.use_neural_pair_jastrow = use_neural_pair_jastrow;
+             c.pair_jastrow_ctx_dim = static_cast<std::size_t>(pair_jastrow_ctx_dim);
+             c.pair_jastrow_hidden_dim = static_cast<std::size_t>(pair_jastrow_hidden_dim);
+             c.pair_jastrow_scale = pair_jastrow_scale;
+             c.pair_jastrow_r0 = pair_jastrow_r0;
+             c.determinants = static_cast<std::size_t>(determinants);
+             c.bias_orbitals = bias_orbitals;
+             c.envelope.kind = parse_envelope(envelope);
+             c.jastrow = parse_jastrow(jastrow);
+             c.feature_layer.rescale_inputs = rescale_inputs;
+             if (sys.pbc.enabled) c.feature_layer.kind = net::FeatureLayerKind::kPbc;
+             c.states = static_cast<std::size_t>(states);
+             return std::make_shared<net::NodusFormerWavefunction>(sys, c, seed);
+           }),
+           py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("mlp_hidden_dims") = std::vector<int>{256},
+           py::arg("dense_steps") = std::vector<int>{1, 3}, py::arg("use_layer_norm") = true,
+           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
+           py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
+           py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
+           py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
+           py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42)
+      .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
+        core::Arena arena(1 << 20);
+        std::vector<F64Array> out;
+        for (const auto& t : wf.eval_orbitals(as_matrix(R, 3), arena)) out.push_back(tensor_to_np(t));
+        return out;
+      });
 
   py::class_<ham::ScfWavefunction, Wavefunction, std::shared_ptr<ham::ScfWavefunction>>(m, "ScfWavefunction")
       .def(py::init([](const SystemSpec& sys, F64Array mo_alpha, py::object mo_beta) {
