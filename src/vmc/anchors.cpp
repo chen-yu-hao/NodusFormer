@@ -2192,8 +2192,993 @@ MultiplierResult estimate_guided_multiplier_squared(
 }
 
 // =============================================================================
-// 3. Basis-Anchored Excited-State VMC (`basis_anchored_vmc.py`)
+// 3. Point-Group Symmetry Constraints & Basis-Anchored Excited-State VMC
 // =============================================================================
+
+namespace {
+
+std::array<double, 3> normalize_vec3_pg(const std::array<double, 3>& v, const char* label) {
+  const double nrm = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+  if (!std::isfinite(nrm) || nrm <= 1.0e-12) {
+    throw std::invalid_argument(std::string(label) + ": axis vector must be finite and non-zero");
+  }
+  return {v[0] / nrm, v[1] / nrm, v[2] / nrm};
+}
+
+std::array<double, 9> mirror_mat3_pg(const std::array<double, 3>& axis_in) {
+  const auto u = normalize_vec3_pg(axis_in, "PointGroupOpSpec::mirror");
+  return {
+      1.0 - 2.0 * u[0] * u[0], -2.0 * u[0] * u[1],      -2.0 * u[0] * u[2],
+      -2.0 * u[1] * u[0],      1.0 - 2.0 * u[1] * u[1], -2.0 * u[1] * u[2],
+      -2.0 * u[2] * u[0],      -2.0 * u[2] * u[1],      1.0 - 2.0 * u[2] * u[2],
+  };
+}
+
+std::array<double, 9> rodrigues_mat3_pg(const std::array<double, 3>& axis_in, double theta) {
+  if (!std::isfinite(theta)) {
+    throw std::invalid_argument("PointGroupOpSpec::rotation: angle must be finite");
+  }
+  const auto u = normalize_vec3_pg(axis_in, "PointGroupOpSpec::rotation");
+  const double c = std::cos(theta);
+  const double s = std::sin(theta);
+  const double omc = 1.0 - c;
+  const double ux = u[0], uy = u[1], uz = u[2];
+  return {
+      c + omc * ux * ux,      omc * ux * uy - s * uz, omc * ux * uz + s * uy,
+      omc * uy * ux + s * uz, c + omc * uy * uy,      omc * uy * uz - s * ux,
+      omc * uz * ux - s * uy, omc * uz * uy + s * ux, c + omc * uz * uz,
+  };
+}
+
+std::array<double, 9> matmul3_pg(const std::array<double, 9>& A, const std::array<double, 9>& B) noexcept {
+  std::array<double, 9> C{};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) {
+      C[3 * i + j] = A[3 * i + 0] * B[0 * 3 + j] +
+                     A[3 * i + 1] * B[1 * 3 + j] +
+                     A[3 * i + 2] * B[2 * 3 + j];
+    }
+  }
+  return C;
+}
+
+void transform_walker_coords_pg(const double* r_in,
+                                std::size_t ne,
+                                const std::array<double, 9>& R_mat,
+                                const std::array<double, 3>& orig,
+                                double* r_out) noexcept {
+  for (std::size_t i = 0; i < ne; ++i) {
+    const double dx = r_in[3 * i + 0] - orig[0];
+    const double dy = r_in[3 * i + 1] - orig[1];
+    const double dz = r_in[3 * i + 2] - orig[2];
+    r_out[3 * i + 0] = orig[0] + R_mat[0] * dx + R_mat[1] * dy + R_mat[2] * dz;
+    r_out[3 * i + 1] = orig[1] + R_mat[3] * dx + R_mat[4] * dy + R_mat[5] * dz;
+    r_out[3 * i + 2] = orig[2] + R_mat[6] * dx + R_mat[7] * dy + R_mat[8] * dz;
+  }
+}
+
+bool passes_nuclear_op_pg(const SystemSpec& sys,
+                          const std::array<double, 9>& R_mat,
+                          const std::array<double, 3>& orig,
+                          double tol,
+                          double* worst_err_out = nullptr) noexcept {
+  const std::size_t na = sys.atoms.size();
+  if (na == 0) {
+    if (worst_err_out != nullptr) *worst_err_out = 0.0;
+    return true;
+  }
+  const double q_tol = std::max(1.0e-6, tol);
+  std::vector<bool> matched(na, false);
+  double worst = 0.0;
+  for (std::size_t i = 0; i < na; ++i) {
+    const auto& ai = sys.atoms[i];
+    const double dx = ai.coords[0] - orig[0];
+    const double dy = ai.coords[1] - orig[1];
+    const double dz = ai.coords[2] - orig[2];
+    const double tx = orig[0] + R_mat[0] * dx + R_mat[1] * dy + R_mat[2] * dz;
+    const double ty = orig[1] + R_mat[3] * dx + R_mat[4] * dy + R_mat[5] * dz;
+    const double tz = orig[2] + R_mat[6] * dx + R_mat[7] * dy + R_mat[8] * dz;
+
+    double best_d = kPosInf;
+    std::size_t best_j = na;
+    for (std::size_t j = 0; j < na; ++j) {
+      if (std::abs(ai.charge - sys.atoms[j].charge) > q_tol) continue;
+      const double ex = tx - sys.atoms[j].coords[0];
+      const double ey = ty - sys.atoms[j].coords[1];
+      const double ez = tz - sys.atoms[j].coords[2];
+      const double d = std::sqrt(ex * ex + ey * ey + ez * ez);
+      if (d < best_d) {
+        best_d = d;
+        best_j = j;
+      }
+    }
+    if (best_j >= na || !std::isfinite(best_d) || best_d > tol || matched[best_j]) {
+      if (worst_err_out != nullptr) *worst_err_out = best_d;
+      return false;
+    }
+    matched[best_j] = true;
+    worst = std::max(worst, best_d);
+  }
+  if (worst_err_out != nullptr) *worst_err_out = worst;
+  return true;
+}
+
+std::vector<std::array<double, 3>> deduplicate_unit_dirs_pg(
+    const std::vector<std::array<double, 3>>& cands, double tol = 1.0e-5) {
+  std::vector<std::array<double, 3>> uniq;
+  for (const auto& c : cands) {
+    const double nrm = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+    if (!std::isfinite(nrm) || nrm <= 1.0e-10) continue;
+    std::array<double, 3> u{c[0] / nrm, c[1] / nrm, c[2] / nrm};
+    for (int a = 0; a < 3; ++a) {
+      if (std::abs(u[a]) > 1.0e-6) {
+        if (u[a] < 0.0) u = {-u[0], -u[1], -u[2]};
+        break;
+      }
+    }
+    bool dup = false;
+    for (const auto& p : uniq) {
+      const double dot = std::abs(u[0] * p[0] + u[1] * p[1] + u[2] * p[2]);
+      if (dot > 1.0 - tol) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) uniq.push_back(u);
+  }
+  return uniq;
+}
+
+int cartesian_axis_index_pg(const std::array<double, 3>& u, double tol = 1.0e-6) noexcept {
+  for (int a = 0; a < 3; ++a) {
+    if (std::abs(std::abs(u[a]) - 1.0) < tol) return a;
+  }
+  return -1;
+}
+
+std::vector<std::array<double, 3>> collect_candidate_dirs_pg(const SystemSpec& sys,
+                                                             const std::array<double, 3>& orig) {
+  std::vector<std::array<double, 3>> cands = {
+      {1.0, 0.0, 0.0},
+      {0.0, 1.0, 0.0},
+      {0.0, 0.0, 1.0},
+  };
+  const std::size_t na = sys.atoms.size();
+  if (na > 0) {
+    core::Tensor<double> cov({3, 3}, true);
+    for (const auto& a : sys.atoms) {
+      const double r[3] = {a.coords[0] - orig[0], a.coords[1] - orig[1], a.coords[2] - orig[2]};
+      cands.push_back({r[0], r[1], r[2]});
+      for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+          cov(static_cast<std::size_t>(i), static_cast<std::size_t>(j)) += a.charge * r[i] * r[j];
+        }
+      }
+    }
+    std::vector<double> evals(3, 0.0);
+    core::Tensor<double> evecs({3, 3}, false);
+    core::linalg::eigh_symmetric(cov.matrix_view(), evals.data(), evecs.matrix_view());
+    for (std::size_t k = 0; k < 3; ++k) {
+      cands.push_back({evecs(0, k), evecs(1, k), evecs(2, k)});
+    }
+    for (std::size_t i = 0; i < na; ++i) {
+      for (std::size_t j = i + 1; j < na; ++j) {
+        const auto& ai = sys.atoms[i];
+        const auto& aj = sys.atoms[j];
+        cands.push_back({ai.coords[0] - aj.coords[0],
+                         ai.coords[1] - aj.coords[1],
+                         ai.coords[2] - aj.coords[2]});
+        const double ri[3] = {ai.coords[0] - orig[0], ai.coords[1] - orig[1], ai.coords[2] - orig[2]};
+        const double rj[3] = {aj.coords[0] - orig[0], aj.coords[1] - orig[1], aj.coords[2] - orig[2]};
+        cands.push_back({ri[0] + rj[0], ri[1] + rj[1], ri[2] + rj[2]});
+        cands.push_back({ri[1] * rj[2] - ri[2] * rj[1],
+                         ri[2] * rj[0] - ri[0] * rj[2],
+                         ri[0] * rj[1] - ri[1] * rj[0]});
+      }
+    }
+  }
+  return deduplicate_unit_dirs_pg(cands);
+}
+
+std::string strip_state_spin_prefix_pg(std::string s) {
+  std::string up;
+  for (char c : s) {
+    if (!std::isspace(static_cast<unsigned char>(c)) && c != '_') {
+      up.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+  }
+  // Strip optional spectroscopic prefixes like "S1", "X1", "A1", "B'1", "1", "2", "3":
+  // e.g. "B1DG" -> if ends with DG/DU/SG+/SG-/SU+/SU-/PG/PU; or leading digits:
+  for (const char* lin_sfx : {"SG+", "SG-", "SU+", "SU-", "DG", "DU", "PG", "PU"}) {
+    const std::string sfx(lin_sfx);
+    if (up.size() > sfx.size() && up.compare(up.size() - sfx.size(), sfx.size(), sfx) == 0) {
+      return sfx;
+    }
+  }
+  while (!up.empty() && std::isdigit(static_cast<unsigned char>(up.front()))) {
+    up.erase(up.begin());
+  }
+  return up;
+}
+
+void robust_clip_symm_ratios_pg(std::vector<double>& o_eff,
+                                const std::vector<std::uint8_t>& fin_mask,
+                                double clip_scale,
+                                bool clip_from_median) {
+  if (clip_scale <= 0.0 || o_eff.empty()) return;
+  const std::size_t n = o_eff.size();
+  if (clip_from_median) {
+    std::vector<double> safe(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) safe[i] = fin_mask[i] ? o_eff[i] : 0.0;
+    const double center = exact_quantile(safe, 0.5);
+    std::vector<double> abs_dev(n, 0.0);
+    double tv = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      abs_dev[i] = std::abs(safe[i] - center);
+      tv += abs_dev[i];
+    }
+    tv /= static_cast<double>(n);
+    const double p95 = exact_quantile(abs_dev, 0.95);
+    const double width = (p95 > 0.0) ? std::min(tv, 2.0 * p95) : tv;
+    const double lo = center - clip_scale * width;
+    const double hi = center + clip_scale * width;
+    for (std::size_t i = 0; i < n; ++i) o_eff[i] = std::clamp(o_eff[i], lo, hi);
+  } else {
+    double sum = 0.0;
+    std::size_t n_fin = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (fin_mask[i]) {
+        sum += o_eff[i];
+        ++n_fin;
+      }
+    }
+    const double denom = static_cast<double>(std::max<std::size_t>(n_fin, 1));
+    const double center = sum / denom;
+    double width = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (fin_mask[i]) width += std::abs(o_eff[i] - center);
+    }
+    width /= denom;
+    const double lo = center - clip_scale * width;
+    const double hi = center + clip_scale * width;
+    for (std::size_t i = 0; i < n; ++i) o_eff[i] = std::clamp(o_eff[i], lo, hi);
+  }
+}
+
+void resolve_effective_symm_weights_pg(const std::vector<double>& symm_mean,
+                                       const std::vector<double>& targets,
+                                       const std::vector<double>& base_wm,
+                                       const std::vector<double>& base_wv,
+                                       bool equalize_residuals,
+                                       std::vector<double>& wm_out,
+                                       std::vector<double>& wv_out) {
+  const std::size_t n_ops = symm_mean.size();
+  wm_out = base_wm;
+  wv_out = base_wv;
+  if (!equalize_residuals || n_ops == 0) return;
+  double max_res = 0.0;
+  for (std::size_t g = 0; g < n_ops; ++g) {
+    max_res = std::max(max_res, std::abs(symm_mean[g] - targets[g]));
+  }
+  if (max_res <= 1.0e-12) return;
+  for (std::size_t g = 0; g < n_ops; ++g) {
+    const double sc = std::abs(symm_mean[g] - targets[g]) / max_res;
+    wm_out[g] *= sc;
+    wv_out[g] *= sc;
+  }
+}
+
+}  // namespace
+
+std::array<double, 9> PointGroupOpSpec::orthogonal_matrix() const {
+  switch (kind) {
+    case PointGroupOpKind::kMirror:
+      return mirror_mat3_pg(axis);
+    case PointGroupOpKind::kInversion:
+      return {-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0};
+    case PointGroupOpKind::kRotation:
+      return rodrigues_mat3_pg(axis, angle);
+    case PointGroupOpKind::kImproperRotation:
+      return matmul3_pg(mirror_mat3_pg(axis), rodrigues_mat3_pg(axis, angle));
+    case PointGroupOpKind::kMatrix: {
+      double err_sq = 0.0;
+      for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+          const double dot = matrix[3 * i + 0] * matrix[3 * j + 0] +
+                             matrix[3 * i + 1] * matrix[3 * j + 1] +
+                             matrix[3 * i + 2] * matrix[3 * j + 2];
+          const double diff = dot - ((i == j) ? 1.0 : 0.0);
+          err_sq += diff * diff;
+        }
+      }
+      if (!std::isfinite(err_sq) || std::sqrt(err_sq) > 1.0e-4) {
+        throw std::invalid_argument("PointGroupOpSpec::orthogonal_matrix: matrix is not orthogonal");
+      }
+      return matrix;
+    }
+  }
+  return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+}
+
+std::array<double, 3> PointGroupOpSpec::resolved_origin(
+    const std::array<double, 3>& default_origin) const noexcept {
+  return origin.has_value() ? *origin : default_origin;
+}
+
+PointGroupOpSpec PointGroupOpSpec::mirror(int axis_idx,
+                                          double target,
+                                          std::string name,
+                                          double weight,
+                                          double var_weight) {
+  if (axis_idx < 0 || axis_idx > 2) {
+    throw std::invalid_argument("PointGroupOpSpec::mirror: axis_idx must be 0, 1, or 2");
+  }
+  std::array<double, 3> ax{0.0, 0.0, 0.0};
+  ax[static_cast<std::size_t>(axis_idx)] = 1.0;
+  constexpr const char* kNames[3] = {"mirror_x", "mirror_y", "mirror_z"};
+  if (name.empty()) name = kNames[axis_idx];
+  return mirror_vec(ax, target, std::move(name), weight, var_weight);
+}
+
+PointGroupOpSpec PointGroupOpSpec::mirror_vec(const std::array<double, 3>& axis_vec,
+                                              double target,
+                                              std::string name,
+                                              double weight,
+                                              double var_weight) {
+  PointGroupOpSpec op;
+  op.kind = PointGroupOpKind::kMirror;
+  op.target = target;
+  op.axis = normalize_vec3_pg(axis_vec, "PointGroupOpSpec::mirror_vec");
+  op.name = name.empty() ? "mirror_vec" : std::move(name);
+  op.weight = weight;
+  op.var_weight = var_weight;
+  return op;
+}
+
+PointGroupOpSpec PointGroupOpSpec::inversion(double target,
+                                             std::string name,
+                                             double weight,
+                                             double var_weight) {
+  PointGroupOpSpec op;
+  op.kind = PointGroupOpKind::kInversion;
+  op.target = target;
+  op.name = name.empty() ? "inversion" : std::move(name);
+  op.weight = weight;
+  op.var_weight = var_weight;
+  return op;
+}
+
+PointGroupOpSpec PointGroupOpSpec::rotation(int axis_idx,
+                                            double angle_rad,
+                                            double target,
+                                            std::string name,
+                                            double weight,
+                                            double var_weight) {
+  if (axis_idx < 0 || axis_idx > 2) {
+    throw std::invalid_argument("PointGroupOpSpec::rotation: axis_idx must be 0, 1, or 2");
+  }
+  std::array<double, 3> ax{0.0, 0.0, 0.0};
+  ax[static_cast<std::size_t>(axis_idx)] = 1.0;
+  if (name.empty()) {
+    constexpr const char* kAx[3] = {"x", "y", "z"};
+    const int deg = static_cast<int>(std::llround(angle_rad * 180.0 / kPi));
+    name = std::string("rot_") + kAx[axis_idx] + "_" + std::to_string(deg) + "deg";
+  }
+  return rotation_vec(ax, angle_rad, target, std::move(name), weight, var_weight);
+}
+
+PointGroupOpSpec PointGroupOpSpec::rotation_vec(const std::array<double, 3>& axis_vec,
+                                                double angle_rad,
+                                                double target,
+                                                std::string name,
+                                                double weight,
+                                                double var_weight) {
+  PointGroupOpSpec op;
+  op.kind = PointGroupOpKind::kRotation;
+  op.target = target;
+  op.axis = normalize_vec3_pg(axis_vec, "PointGroupOpSpec::rotation_vec");
+  op.angle = angle_rad;
+  if (name.empty()) {
+    const int deg = static_cast<int>(std::llround(angle_rad * 180.0 / kPi));
+    name = "rot_vec_" + std::to_string(deg) + "deg";
+  } else {
+    op.name = std::move(name);
+  }
+  if (op.name.empty()) op.name = std::move(name);
+  op.weight = weight;
+  op.var_weight = var_weight;
+  return op;
+}
+
+PointGroupOpSpec PointGroupOpSpec::improper_rotation_vec(const std::array<double, 3>& axis_vec,
+                                                         double angle_rad,
+                                                         double target,
+                                                         std::string name,
+                                                         double weight,
+                                                         double var_weight) {
+  PointGroupOpSpec op;
+  op.kind = PointGroupOpKind::kImproperRotation;
+  op.target = target;
+  op.axis = normalize_vec3_pg(axis_vec, "PointGroupOpSpec::improper_rotation_vec");
+  op.angle = angle_rad;
+  op.name = name.empty() ? "srot_vec" : std::move(name);
+  op.weight = weight;
+  op.var_weight = var_weight;
+  return op;
+}
+
+std::vector<double> PointGroupSymmetryConfig::resolved_mean_weights() const {
+  const std::size_t n = ops.size();
+  std::vector<double> out(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double base = (i < per_op_omega_symm.size()) ? per_op_omega_symm[i] : omega_symm;
+    if (!std::isfinite(base) || base < 0.0 || !std::isfinite(ops[i].weight) || ops[i].weight < 0.0) {
+      throw std::invalid_argument("PointGroupSymmetryConfig: negative or non-finite omega_symm weight");
+    }
+    out[i] = base * ops[i].weight;
+  }
+  return out;
+}
+
+std::vector<double> PointGroupSymmetryConfig::resolved_var_weights() const {
+  const std::size_t n = ops.size();
+  std::vector<double> out(n, 0.0);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double base = (i < per_op_omega_symm_var.size()) ? per_op_omega_symm_var[i] : omega_symm_var;
+    if (!std::isfinite(base) || base < 0.0 || !std::isfinite(ops[i].var_weight) ||
+        ops[i].var_weight < 0.0) {
+      throw std::invalid_argument("PointGroupSymmetryConfig: negative or non-finite omega_symm_var weight");
+    }
+    out[i] = base * ops[i].var_weight;
+  }
+  return out;
+}
+
+std::array<double, 3> nuclear_center_of_charge(const SystemSpec& sys) noexcept {
+  if (sys.atoms.empty()) return {0.0, 0.0, 0.0};
+  double sx = 0.0, sy = 0.0, sz = 0.0, sq = 0.0;
+  for (const auto& a : sys.atoms) {
+    const double w = (a.charge > 0.0) ? a.charge : 1.0;
+    sx += w * a.coords[0];
+    sy += w * a.coords[1];
+    sz += w * a.coords[2];
+    sq += w;
+  }
+  if (sq <= 0.0) return {0.0, 0.0, 0.0};
+  return {sx / sq, sy / sq, sz / sq};
+}
+
+std::vector<double> verify_nuclear_invariance(const SystemSpec& sys,
+                                              const PointGroupSymmetryConfig& cfg,
+                                              double tol) {
+  std::vector<double> errs(cfg.ops.size(), 0.0);
+  for (std::size_t g = 0; g < cfg.ops.size(); ++g) {
+    const auto& op = cfg.ops[g];
+    const auto R_mat = op.orthogonal_matrix();
+    const auto orig = op.resolved_origin(cfg.origin);
+    double worst = 0.0;
+    if (!passes_nuclear_op_pg(sys, R_mat, orig, tol, &worst)) {
+      throw std::invalid_argument(
+          "verify_nuclear_invariance FAILED for op '" + op.name + "' (max error = " +
+          std::to_string(worst) + " Bohr)");
+    }
+    errs[g] = worst;
+  }
+  return errs;
+}
+
+PointGroupSymmetryConfig build_c2v_symmetry(const SystemSpec& sys,
+                                            const std::string& irrep,
+                                            double omega_symm,
+                                            double omega_symm_var,
+                                            bool equalize_residuals,
+                                            double tol) {
+  const std::string key = strip_state_spin_prefix_pg(irrep);
+  double c_c2 = 1.0, c_s1 = 1.0, c_s2 = 1.0;
+  if (key == "A1") {
+    c_c2 = +1.0; c_s1 = +1.0; c_s2 = +1.0;
+  } else if (key == "A2") {
+    c_c2 = +1.0; c_s1 = -1.0; c_s2 = -1.0;
+  } else if (key == "B1") {
+    c_c2 = -1.0; c_s1 = +1.0; c_s2 = -1.0;
+  } else if (key == "B2") {
+    c_c2 = -1.0; c_s1 = -1.0; c_s2 = +1.0;
+  } else {
+    throw std::invalid_argument("build_c2v_symmetry: unknown C2v irrep '" + irrep + "'");
+  }
+
+  const auto orig = nuclear_center_of_charge(sys);
+  const auto cands = collect_candidate_dirs_pg(sys, orig);
+
+  std::vector<std::array<double, 3>> valid_c2;
+  for (const auto& u : cands) {
+    if (passes_nuclear_op_pg(sys, rodrigues_mat3_pg(u, kPi), orig, tol)) {
+      valid_c2.push_back(u);
+    }
+  }
+  std::sort(valid_c2.begin(), valid_c2.end(), [](const auto& a, const auto& b) {
+    const int ca = cartesian_axis_index_pg(a);
+    const int cb = cartesian_axis_index_pg(b);
+    if ((ca >= 0) != (cb >= 0)) return ca >= 0;
+    return ca > cb;  // Prefer z (2) over y (1) over x (0)
+  });
+
+  for (const auto& c2_u : valid_c2) {
+    std::vector<std::array<double, 3>> perp_mirrors;
+    for (const auto& n : cands) {
+      const double dot = std::abs(n[0] * c2_u[0] + n[1] * c2_u[1] + n[2] * c2_u[2]);
+      if (dot < 1.0e-4 && passes_nuclear_op_pg(sys, mirror_mat3_pg(n), orig, tol)) {
+        perp_mirrors.push_back(n);
+      }
+    }
+    for (std::size_t i = 0; i < perp_mirrors.size(); ++i) {
+      for (std::size_t j = i + 1; j < perp_mirrors.size(); ++j) {
+        const double d12 = std::abs(perp_mirrors[i][0] * perp_mirrors[j][0] +
+                                    perp_mirrors[i][1] * perp_mirrors[j][1] +
+                                    perp_mirrors[i][2] * perp_mirrors[j][2]);
+        if (d12 < 1.0e-4) {
+          // Order (n1, n2) consistently: for C2 along z, sigma_v(xz) has normal y (1) and sigma_v'(yz) has normal x (0);
+          // in PySCF/Mulliken convention for planar C2v (e.g. H2O in yz plane, x perpendicular to molecular plane):
+          // B1 is antisymmetric wrt molecular plane (normal along out-of-plane axis -> fewer atoms off plane -> sigma_v(xz) normal = y has atoms off plane, normal = x has all atoms in plane).
+          // Specifically, in standard C2v Mulliken convention: sigma_v(xz) is perpendicular to y (normal = y) if molecule lies in yz!
+          // Wait: in Mulliken convention for H2O in yz plane: x is perpendicular to molecular plane, so sigma_v(xz) has normal y, sigma_v(yz) [molecular plane] has normal x:
+          //   B1 transforms like x: C2(z)=-1, sigma_v(xz)[y -> -y] = +1, sigma_v(yz)[x -> -x] = -1!
+          // That means `n1` (`c_s1 = +1` for B1) is the IN-PLANE mirror normal (larger atomic spread `max|rel . n|`),
+          // and `n2` (`c_s2 = -1` for B1) is the MOLECULAR-PLANE normal (smaller `max|rel . n|`, i.e., `x` when H2O is in `yz`)!
+          auto spread = [&](const std::array<double, 3>& n) {
+            double mx = 0.0;
+            for (const auto& a : sys.atoms) {
+              const double proj = (a.coords[0] - orig[0]) * n[0] +
+                                  (a.coords[1] - orig[1]) * n[1] +
+                                  (a.coords[2] - orig[2]) * n[2];
+              mx = std::max(mx, std::abs(proj));
+            }
+            return mx;
+          };
+          auto n1 = perp_mirrors[i];
+          auto n2 = perp_mirrors[j];
+          if (spread(n1) + 1.0e-6 < spread(n2)) {
+            std::swap(n1, n2);
+          } else if (std::abs(spread(n1) - spread(n2)) <= 1.0e-6 &&
+                     cartesian_axis_index_pg(n1) < cartesian_axis_index_pg(n2)) {
+            std::swap(n1, n2);
+          }
+
+          PointGroupSymmetryConfig cfg;
+          cfg.origin = orig;
+          cfg.omega_symm = omega_symm;
+          cfg.omega_symm_var = omega_symm_var;
+          cfg.equalize_residuals = equalize_residuals;
+          cfg.point_group = "C2v";
+          cfg.irrep = key;
+          cfg.ops = {
+              PointGroupOpSpec::rotation_vec(c2_u, kPi, c_c2, "C2"),
+              PointGroupOpSpec::mirror_vec(n1, c_s1, "sigma_v1"),
+              PointGroupOpSpec::mirror_vec(n2, c_s2, "sigma_v2"),
+          };
+          verify_nuclear_invariance(sys, cfg, tol);
+          return cfg;
+        }
+      }
+    }
+  }
+  throw std::invalid_argument("build_c2v_symmetry: could not detect valid C2v frame for molecule");
+}
+
+PointGroupSymmetryConfig build_d2h_symmetry(const SystemSpec& sys,
+                                            const std::string& irrep,
+                                            double omega_symm,
+                                            double omega_symm_var,
+                                            bool equalize_residuals,
+                                            double tol) {
+  const std::string key = strip_state_spin_prefix_pg(irrep);
+  const auto orig = nuclear_center_of_charge(sys);
+  if (!passes_nuclear_op_pg(sys, PointGroupOpSpec::inversion(1.0).orthogonal_matrix(), orig, tol)) {
+    throw std::invalid_argument("build_d2h_symmetry: molecule does not possess inversion symmetry");
+  }
+  const auto cands = collect_candidate_dirs_pg(sys, orig);
+
+  // Detect linear cylindrical axis (`C4(pi/2)` invariance) if present (e.g. C2, N2):
+  std::optional<std::array<double, 3>> cyl_axis;
+  for (const auto& u : cands) {
+    if (passes_nuclear_op_pg(sys, rodrigues_mat3_pg(u, 0.5 * kPi), orig, tol)) {
+      cyl_axis = u;
+      break;
+    }
+  }
+
+  // Handle linear D_inf_h irreps (`SG+`, `SG-`, `SU+`, `SU-`, `DG`, `DU`, `PG`, `PU`):
+  if (key == "SG+" || key == "SG-" || key == "SU+" || key == "SU-" ||
+      key == "DG" || key == "DU" || key == "PG" || key == "PU") {
+    if (!cyl_axis.has_value()) {
+      throw std::invalid_argument("build_d2h_symmetry: linear irrep '" + irrep + "' requires cylindrical axis");
+    }
+    const auto ez = *cyl_axis;
+    // Build orthonormal `(ex, ey)` perpendicular to `ez`
+    std::array<double, 3> ref{1.0, 0.0, 0.0};
+    if (std::abs(ez[0]) > 0.9) ref = {0.0, 1.0, 0.0};
+    const double proj = ref[0] * ez[0] + ref[1] * ez[1] + ref[2] * ez[2];
+    const auto ex = normalize_vec3_pg({ref[0] - proj * ez[0], ref[1] - proj * ez[1], ref[2] - proj * ez[2]}, "d_inf_h_ex");
+    const std::array<double, 3> ey{
+        ez[1] * ex[2] - ez[2] * ex[1],
+        ez[2] * ex[0] - ez[0] * ex[2],
+        ez[0] * ex[1] - ez[1] * ex[0],
+    };
+
+    const double c_inv = (key.find('G') != std::string::npos) ? +1.0 : -1.0;
+    PointGroupSymmetryConfig cfg;
+    cfg.origin = orig;
+    cfg.omega_symm = omega_symm;
+    cfg.omega_symm_var = omega_symm_var;
+    cfg.equalize_residuals = equalize_residuals;
+    cfg.point_group = "D_inf_h";
+    cfg.irrep = key;
+    cfg.ops.push_back(PointGroupOpSpec::inversion(c_inv, "inversion"));
+    cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ez, c_inv * ((key == "PG" || key == "PU") ? -1.0 : +1.0), "sigma_h"));
+    if (key == "SG+" || key == "SU+") {
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ex, +1.0, "sigma_v1"));
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ey, +1.0, "sigma_v2"));
+      cfg.ops.push_back(PointGroupOpSpec::rotation_vec(ez, 0.5 * kPi, +1.0, "C4_z"));
+    } else if (key == "SG-" || key == "SU-") {
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ex, -1.0, "sigma_v1"));
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ey, -1.0, "sigma_v2"));
+      cfg.ops.push_back(PointGroupOpSpec::rotation_vec(ez, 0.5 * kPi, +1.0, "C4_z"));
+    } else if (key == "DG" || key == "DU") {
+      // Real `x^2 - y^2` component of Delta: even under sigma_xz/sigma_yz, ODD (-1) under C4(90 deg)!
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ex, +1.0, "sigma_v1"));
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ey, +1.0, "sigma_v2"));
+      cfg.ops.push_back(PointGroupOpSpec::rotation_vec(ez, 0.5 * kPi, -1.0, "C4_z"));
+      // Fix sigma_h character for Delta_u (-1 under inversion, +1 under C2_z => sigma_h = inv * C2_z = -1):
+      cfg.ops[1] = PointGroupOpSpec::mirror_vec(ez, c_inv, "sigma_h");
+    } else {
+      // Real `Pi_x` component: C2_z = -1, sigma_xz (normal ey) = +1, sigma_yz (normal ex) = -1, sigma_h = -c_inv
+      cfg.ops[1] = PointGroupOpSpec::mirror_vec(ez, -c_inv, "sigma_h");
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ey, +1.0, "sigma_xz"));
+      cfg.ops.push_back(PointGroupOpSpec::mirror_vec(ex, -1.0, "sigma_yz"));
+      cfg.ops.push_back(PointGroupOpSpec::rotation_vec(ez, kPi, -1.0, "C2_z"));
+    }
+    verify_nuclear_invariance(sys, cfg, tol);
+    return cfg;
+  }
+
+  // Standard 3D `D2h` irreps (`AG, B1G, B2G, B3G, AU, B1U, B2U, B3U`) along Cartesian/principal axes `(x, y, z)`:
+  struct D2hChars { double inv, sx, sy, sz; };
+  std::map<std::string, D2hChars> table = {
+      {"AG",  {+1.0, +1.0, +1.0, +1.0}},
+      {"B1G", {+1.0, -1.0, -1.0, +1.0}},
+      {"B2G", {+1.0, -1.0, +1.0, -1.0}},
+      {"B3G", {+1.0, +1.0, -1.0, -1.0}},
+      {"AU",  {-1.0, -1.0, -1.0, -1.0}},
+      {"B1U", {-1.0, +1.0, +1.0, -1.0}},
+      {"B2U", {-1.0, +1.0, -1.0, +1.0}},
+      {"B3U", {-1.0, -1.0, +1.0, +1.0}},
+  };
+  auto it = table.find(key);
+  if (it == table.end()) {
+    throw std::invalid_argument("build_d2h_symmetry: unknown D2h/D_inf_h irrep '" + irrep + "'");
+  }
+
+  std::vector<std::array<double, 3>> mirrors;
+  for (const auto& n : cands) {
+    if (passes_nuclear_op_pg(sys, mirror_mat3_pg(n), orig, tol)) mirrors.push_back(n);
+  }
+  for (std::size_t i = 0; i < mirrors.size(); ++i) {
+    for (std::size_t j = i + 1; j < mirrors.size(); ++j) {
+      if (std::abs(mirrors[i][0] * mirrors[j][0] + mirrors[i][1] * mirrors[j][1] +
+                   mirrors[i][2] * mirrors[j][2]) > 1.0e-4) continue;
+      for (std::size_t k = j + 1; k < mirrors.size(); ++k) {
+        if (std::abs(mirrors[i][0] * mirrors[k][0] + mirrors[i][1] * mirrors[k][1] +
+                     mirrors[i][2] * mirrors[k][2]) > 1.0e-4) continue;
+        if (std::abs(mirrors[j][0] * mirrors[k][0] + mirrors[j][1] * mirrors[k][1] +
+                     mirrors[j][2] * mirrors[k][2]) > 1.0e-4) continue;
+        std::array<std::array<double, 3>, 3> axes{mirrors[i], mirrors[j], mirrors[k]};
+        std::sort(axes.begin(), axes.end(), [](const auto& a, const auto& b) {
+          const int ca = cartesian_axis_index_pg(a);
+          const int cb = cartesian_axis_index_pg(b);
+          if (ca >= 0 && cb >= 0) return ca < cb;
+          return ca > cb;
+        });
+        const auto ch = it->second;
+        PointGroupSymmetryConfig cfg;
+        cfg.origin = orig;
+        cfg.omega_symm = omega_symm;
+        cfg.omega_symm_var = omega_symm_var;
+        cfg.equalize_residuals = equalize_residuals;
+        cfg.point_group = "D2h";
+        cfg.irrep = key;
+        cfg.ops = {
+            PointGroupOpSpec::inversion(ch.inv, "inversion"),
+            PointGroupOpSpec::mirror_vec(axes[0], ch.sx, "sigma_yz"),
+            PointGroupOpSpec::mirror_vec(axes[1], ch.sy, "sigma_xz"),
+            PointGroupOpSpec::mirror_vec(axes[2], ch.sz, "sigma_xy"),
+        };
+        verify_nuclear_invariance(sys, cfg, tol);
+        return cfg;
+      }
+    }
+  }
+  throw std::invalid_argument("build_d2h_symmetry: could not detect 3 orthogonal mirror planes");
+}
+
+PointGroupSymmetryConfig build_c3v_symmetry(const SystemSpec& sys,
+                                            const std::string& irrep,
+                                            double omega_symm,
+                                            double omega_symm_var,
+                                            bool equalize_residuals,
+                                            double tol) {
+  const std::string key = strip_state_spin_prefix_pg(irrep);
+  double c_c3 = 1.0, c_sv = 1.0;
+  if (key == "A1") {
+    c_c3 = +1.0; c_sv = +1.0;
+  } else if (key == "A2") {
+    c_c3 = +1.0; c_sv = -1.0;
+  } else {
+    throw std::invalid_argument("build_c3v_symmetry: expected 1D C3v irrep 'A1' or 'A2', got '" + irrep + "'");
+  }
+
+  const auto orig = nuclear_center_of_charge(sys);
+  auto cands = collect_candidate_dirs_pg(sys, orig);
+  const std::size_t na = sys.atoms.size();
+  for (std::size_t i = 0; i < na; ++i) {
+    for (std::size_t j = i + 1; j < na; ++j) {
+      if (std::abs(sys.atoms[i].charge - sys.atoms[j].charge) > 1.0e-5) continue;
+      for (std::size_t k = j + 1; k < na; ++k) {
+        if (std::abs(sys.atoms[i].charge - sys.atoms[k].charge) > 1.0e-5) continue;
+        const double u[3] = {sys.atoms[j].coords[0] - sys.atoms[i].coords[0],
+                             sys.atoms[j].coords[1] - sys.atoms[i].coords[1],
+                             sys.atoms[j].coords[2] - sys.atoms[i].coords[2]};
+        const double v[3] = {sys.atoms[k].coords[0] - sys.atoms[i].coords[0],
+                             sys.atoms[k].coords[1] - sys.atoms[i].coords[1],
+                             sys.atoms[k].coords[2] - sys.atoms[i].coords[2]};
+        cands.push_back({u[1] * v[2] - u[2] * v[1],
+                         u[2] * v[0] - u[0] * v[2],
+                         u[0] * v[1] - u[1] * v[0]});
+      }
+    }
+  }
+  cands = deduplicate_unit_dirs_pg(cands);
+
+  for (const auto& c3_u : cands) {
+    if (!passes_nuclear_op_pg(sys, rodrigues_mat3_pg(c3_u, 2.0 * kPi / 3.0), orig, tol)) continue;
+    for (const auto& sv_n : cands) {
+      const double dot = std::abs(sv_n[0] * c3_u[0] + sv_n[1] * c3_u[1] + sv_n[2] * c3_u[2]);
+      if (dot < 1.0e-4 && passes_nuclear_op_pg(sys, mirror_mat3_pg(sv_n), orig, tol)) {
+        PointGroupSymmetryConfig cfg;
+        cfg.origin = orig;
+        cfg.omega_symm = omega_symm;
+        cfg.omega_symm_var = omega_symm_var;
+        cfg.equalize_residuals = equalize_residuals;
+        cfg.point_group = "C3v";
+        cfg.irrep = key;
+        cfg.ops = {
+            PointGroupOpSpec::rotation_vec(c3_u, 2.0 * kPi / 3.0, c_c3, "C3"),
+            PointGroupOpSpec::mirror_vec(sv_n, c_sv, "sigma_v"),
+        };
+        verify_nuclear_invariance(sys, cfg, tol);
+        return cfg;
+      }
+    }
+  }
+  throw std::invalid_argument("build_c3v_symmetry: could not detect valid C3 axis and sigma_v plane");
+}
+
+PointGroupSymmetryConfig build_cs_symmetry(const SystemSpec& sys,
+                                           const std::string& irrep,
+                                           double omega_symm,
+                                           double omega_symm_var,
+                                           bool equalize_residuals,
+                                           double tol) {
+  std::string key = strip_state_spin_prefix_pg(irrep);
+  double target = 1.0;
+  if (key == "A'" || key == "AP") {
+    target = +1.0;
+    key = "A'";
+  } else if (key == "A''" || key == "A\"" || key == "APP") {
+    target = -1.0;
+    key = "A''";
+  } else {
+    throw std::invalid_argument("build_cs_symmetry: expected \"A'\" or \"A''\", got '" + irrep + "'");
+  }
+
+  const auto orig = nuclear_center_of_charge(sys);
+  const auto cands = collect_candidate_dirs_pg(sys, orig);
+  std::vector<std::array<double, 3>> valid;
+  for (const auto& n : cands) {
+    if (passes_nuclear_op_pg(sys, mirror_mat3_pg(n), orig, tol)) valid.push_back(n);
+  }
+  if (valid.empty()) {
+    throw std::invalid_argument("build_cs_symmetry: could not detect valid mirror plane");
+  }
+  auto spread = [&](const std::array<double, 3>& n) {
+    double mx = 0.0;
+    for (const auto& a : sys.atoms) {
+      const double proj = (a.coords[0] - orig[0]) * n[0] +
+                          (a.coords[1] - orig[1]) * n[1] +
+                          (a.coords[2] - orig[2]) * n[2];
+      mx = std::max(mx, std::abs(proj));
+    }
+    return mx;
+  };
+  std::sort(valid.begin(), valid.end(), [&](const auto& a, const auto& b) {
+    const double sa = spread(a), sb = spread(b);
+    if (std::abs(sa - sb) > 1.0e-6) return sa < sb;
+    return (cartesian_axis_index_pg(a) >= 0) > (cartesian_axis_index_pg(b) >= 0);
+  });
+
+  PointGroupSymmetryConfig cfg;
+  cfg.origin = orig;
+  cfg.omega_symm = omega_symm;
+  cfg.omega_symm_var = omega_symm_var;
+  cfg.equalize_residuals = equalize_residuals;
+  cfg.point_group = "Cs";
+  cfg.irrep = key;
+  cfg.ops = {PointGroupOpSpec::mirror_vec(valid.front(), target, "sigma_h")};
+  verify_nuclear_invariance(sys, cfg, tol);
+  return cfg;
+}
+
+PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(
+    const Wavefunction& wf,
+    core::ConstMatrixView samples_n_x_d,
+    const PointGroupSymmetryConfig& cfg,
+    int n_blocks,
+    core::ThreadArenaPool& pool) {
+  PointGroupSymmetryReport rep;
+  rep.point_group = cfg.point_group;
+  rep.irrep = cfg.irrep;
+  const std::size_t n = samples_n_x_d.rows();
+  const std::size_t n_ops = cfg.n_ops();
+  if (n == 0 || n_ops == 0) return rep;
+
+  const std::size_t ne = wf.system().num_electrons();
+  const std::size_t D = ne * 3;
+  std::vector<double> s_base(n, 0.0);
+  std::vector<double> la_base(n, kNegInf);
+
+  core::parallel_for_walkers(
+      n, 0ULL, 0x511ULL,
+      [&](std::size_t m, core::Arena& arena, core::PCG64&) {
+        core::ConstMatrixView r(samples_n_x_d.row_ptr(m), ne, 3);
+        const PsiVal pv = wf.eval_log_psi(r, arena);
+        s_base[m] = pv.sign_or_phase;
+        la_base[m] = pv.log_abs;
+      },
+      pool);
+
+  const int blk_sz = std::max(1, static_cast<int>(n / static_cast<std::size_t>(std::max(n_blocks, 2))));
+  for (std::size_t g = 0; g < n_ops; ++g) {
+    const auto& op = cfg.ops[g];
+    const auto R_mat = op.orthogonal_matrix();
+    const auto orig = op.resolved_origin(cfg.origin);
+    std::vector<double> o_vals(n, op.target);
+    std::vector<double> s_o(n, (op.target >= 0.0) ? 1.0 : -1.0);
+    std::vector<double> la_o(n, std::log(std::max(std::abs(op.target), 1.0e-30)));
+
+    core::parallel_for_walkers(
+        n, 0ULL, 0x522ULL + g,
+        [&](std::size_t m, core::Arena& arena, core::PCG64&) {
+          core::ArenaScope scope(arena);
+          double* rg = arena.alloc<double>(D);
+          transform_walker_coords_pg(samples_n_x_d.row_ptr(m), ne, R_mat, orig, rg);
+          const PsiVal pg = wf.eval_log_psi(core::ConstMatrixView(rg, ne, 3), arena);
+          const double lr = pg.log_abs - la_base[m];
+          if (s_base[m] != 0.0 && pg.sign_or_phase != 0.0 && std::isfinite(lr)) {
+            const double lr_c = (cfg.clip_log_ratio > 0.0)
+                                    ? std::clamp(lr, -cfg.clip_log_ratio, cfg.clip_log_ratio)
+                                    : std::clamp(lr, -80.0, 80.0);
+            const double sgn = s_base[m] * pg.sign_or_phase;
+            o_vals[m] = sgn * std::exp(lr_c);
+            s_o[m] = sgn;
+            la_o[m] = lr_c;
+          }
+        },
+        pool);
+
+    const EstimateWithError est = blocking_estimate_log_domain(s_o.data(), la_o.data(), n, blk_sz);
+    double sum_o = 0.0;
+    for (double v : o_vals) sum_o += v;
+    const double mean_o = sum_o / static_cast<double>(n);
+    double var_o = 0.0;
+    double msd_o = 0.0;
+    for (double v : o_vals) {
+      const double dv = v - mean_o;
+      const double dt = v - op.target;
+      var_o += dv * dv;
+      msd_o += dt * dt;
+    }
+    var_o /= static_cast<double>(n);
+    msd_o /= static_cast<double>(n);
+
+    PointGroupOpDiagnostic d;
+    d.name = op.name;
+    d.target = op.target;
+    d.mean = mean_o;
+    d.std_err = std::isfinite(est.std_err) ? est.std_err : std::sqrt(var_o / static_cast<double>(n));
+    d.abs_err = std::abs(mean_o - op.target);
+    d.variance = var_o;
+    d.target_msd = msd_o;
+    rep.max_abs_err = std::max(rep.max_abs_err, d.abs_err);
+    rep.max_target_msd = std::max(rep.max_target_msd, d.target_msd);
+    rep.ops.push_back(std::move(d));
+  }
+  return rep;
+}
+
+RydbergExtentStats evaluate_rydberg_extent_stats(const SystemSpec& sys,
+                                                 core::ConstMatrixView samples_n_x_d) {
+  RydbergExtentStats st;
+  const std::size_t n = samples_n_x_d.rows();
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t nd = static_cast<std::size_t>(sys.ndim);
+  if (n == 0 || ne == 0 || samples_n_x_d.cols() < ne * nd) return st;
+
+  const auto orig = nuclear_center_of_charge(sys);
+  std::vector<double> sum_r2(n, 0.0);
+  std::vector<double> r_max(n, 0.0);
+  double mean_r2 = 0.0;
+  double mean_rm = 0.0;
+
+  for (std::size_t m = 0; m < n; ++m) {
+    const double* row = samples_n_x_d.row_ptr(m);
+    double sr2 = 0.0;
+    double rmx = 0.0;
+    for (std::size_t i = 0; i < ne; ++i) {
+      double d2 = 0.0;
+      for (std::size_t a = 0; a < nd; ++a) {
+        const double c = (a < 3) ? orig[a] : 0.0;
+        const double diff = row[i * nd + a] - c;
+        d2 += diff * diff;
+      }
+      sr2 += d2;
+      rmx = std::max(rmx, std::sqrt(d2));
+    }
+    sum_r2[m] = sr2;
+    r_max[m] = rmx;
+    mean_r2 += sr2;
+    mean_rm += rmx;
+  }
+  st.mean_sum_r2 = mean_r2 / static_cast<double>(n);
+  st.mean_r_max = mean_rm / static_cast<double>(n);
+  st.p95_r_max = exact_quantile(r_max, 0.95);
+
+  // Blocking SE on `sum_r2` (positive observable):
+  std::vector<double> s_pos(n, 1.0);
+  std::vector<double> la_r2(n, kNegInf);
+  for (std::size_t m = 0; m < n; ++m) {
+    if (sum_r2[m] > 0.0) la_r2[m] = std::log(sum_r2[m]);
+  }
+  const EstimateWithError r2_est = blocking_estimate_log_domain(s_pos.data(), la_r2.data(), n);
+  st.se_sum_r2 = std::isfinite(r2_est.std_err) ? r2_est.std_err : 0.0;
+  return st;
+}
+
+void clamp_jastrow_params_host(Wavefunction& wf, double min_alpha) {
+  const std::size_t np = wf.num_params();
+  if (np == 0) return;
+  bool any_jastrow = false;
+  for (const auto& blk : wf.param_blocks()) {
+    if (blk.name.rfind("jastrow", 0) == 0) {
+      any_jastrow = true;
+      break;
+    }
+  }
+  if (!any_jastrow) return;
+  std::vector<double> theta(np, 0.0);
+  wf.get_params(theta.data());
+  bool modified = false;
+  for (const auto& blk : wf.param_blocks()) {
+    if (blk.name.rfind("jastrow", 0) == 0) {
+      for (std::size_t k = 0; k < blk.size; ++k) {
+        double& v = theta[blk.offset + k];
+        if (v < min_alpha) {
+          v = min_alpha;
+          modified = true;
+        }
+      }
+    }
+  }
+  if (modified) wf.set_params(theta.data());
+}
 
 double pretrain_to_reference_wf(Wavefunction& wf,
                                 const AnchorCache& target_cache,
@@ -2201,7 +3186,8 @@ double pretrain_to_reference_wf(Wavefunction& wf,
                                 int iterations,
                                 std::size_t batch_size,
                                 double learning_rate,
-                                core::ThreadArenaPool& pool) {
+                                core::ThreadArenaPool& pool,
+                                double max_grad_norm) {
   const std::size_t n_cache = target_cache.signs.size();
   const std::size_t bsz = std::min(batch_size, n_cache);
   if (bsz == 0 || iterations <= 0) return 0.0;
@@ -2297,7 +3283,7 @@ double pretrain_to_reference_wf(Wavefunction& wf,
     const double u_mean = u_sum / static_cast<double>(bsz);
     const double u2_mean = u2_sum / static_cast<double>(bsz);
     const double denom_cs = u2_mean + 1.0e-30;
-    last_fid = (u_mean * u_mean) / denom_cs;
+    const double step_fid = (u_mean * u_mean) / denom_cs;
 
     const double inv_nfin = 1.0 / static_cast<double>(std::max<std::size_t>(n_fin, 1));
     std::vector<double> dl_dla(bsz, 0.0);
@@ -2314,7 +3300,6 @@ double pretrain_to_reference_wf(Wavefunction& wf,
       double g_fid = 0.0;
       const double z = diff_la[m] - shift;
       if (z > -80.0 && z < 0.0) {
-        // d(0.5 * (1 - fid)) / d(u_m) * d(u_m) / d(la_psi_m)
         const double dloss_du =
             -(u_mean / (static_cast<double>(bsz) * denom_cs * denom_cs)) *
             (denom_cs - u_mean * u[m]);
@@ -2333,6 +3318,27 @@ double pretrain_to_reference_wf(Wavefunction& wf,
       }
     }
 
+    bool all_fin = std::isfinite(step_fid) && std::isfinite(grad_log_c);
+    double gnorm_sq = grad_log_c * grad_log_c;
+    for (std::size_t i = 0; i < np; ++i) {
+      if (!std::isfinite(grad_p[i])) {
+        all_fin = false;
+        break;
+      }
+      gnorm_sq += grad_p[i] * grad_p[i];
+    }
+    if (!all_fin) continue;  // NaN-safe rollback: skip corrupted batch
+
+    if (max_grad_norm > 0.0) {
+      const double gnorm = std::sqrt(gnorm_sq);
+      if (gnorm > max_grad_norm) {
+        const double sc = max_grad_norm / gnorm;
+        for (double& g : grad_p) g *= sc;
+        grad_log_c *= sc;
+      }
+    }
+
+    last_fid = step_fid;
     b1_pow *= kB1;
     b2_pow *= kB2;
     const double inv_bc1 = 1.0 / (1.0 - b1_pow);
@@ -2352,7 +3358,11 @@ double pretrain_to_reference_wf(Wavefunction& wf,
       const double vh = adam_v[np] * inv_bc2;
       log_c -= learning_rate * mh / (std::sqrt(vh) + kEps);
     }
-    if (np > 0) wf.set_params(params.data());
+    if (np > 0) {
+      wf.set_params(params.data());
+      clamp_jastrow_params_host(wf, 1.0e-2);
+      wf.get_params(params.data());
+    }
   }
 
   return last_fid;
@@ -2363,7 +3373,7 @@ BasisAnchorEvaluator::BasisAnchorEvaluator(RealLocalEnergyFn local_energy_fn,
                                            BasisAnchoredLossConfig cfg)
     : local_energy_fn_(std::move(local_energy_fn)),
       anchors_(std::move(anchors)),
-      cfg_(cfg) {}
+      cfg_(std::move(cfg)) {}
 
 BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
     const Wavefunction& wf,
@@ -2379,6 +3389,7 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
     core::ThreadArenaPool& pool) const {
   const std::size_t B = walkers_b_x_d.rows();
   const std::size_t k_anc = anchors_.size();
+  const std::size_t n_symm = cfg_.symmetry_config.has_value() ? cfg_.symmetry_config->n_ops() : 0;
   const std::size_t P = wf.num_params();
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t ndim = static_cast<std::size_t>(wf.system().ndim);
@@ -2386,9 +3397,14 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
 
   BasisAnchoredAuxData aux;
   aux.fidelities.assign(k_anc, 0.0);
+  aux.symm_mean.assign(n_symm, 0.0);
+  aux.symm_err.assign(n_symm, 0.0);
+  aux.symm_var.assign(n_symm, 0.0);
+  aux.symm_target_msd.assign(n_symm, 0.0);
   if (B == 0) return aux;
   aux.local_energy.resize({B}, true);
   aux.local_fidelities.resize({B, k_anc}, true);
+  aux.local_symm_ratios.resize({B, n_symm}, true);
 
   // 1. Evaluate `E_L` and `(s_psi, ln|psi|)` + `phi_j(R_n)` on main `|psi|^2` batch in parallel
   std::vector<double> s_psi_main(B, 0.0);
@@ -2401,9 +3417,11 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
       [&](std::size_t n, core::Arena& arena, core::PCG64& rng) {
         core::ConstMatrixView r(walkers_b_x_d.row_ptr(n), ne, ndim);
         aux.local_energy[n] = local_energy_fn_(r, rng, arena);
-        const PsiVal pv = wf.eval_log_psi(r, arena);
-        s_psi_main[n] = pv.sign_or_phase;
-        la_psi_main[n] = pv.log_abs;
+        if (k_anc > 0 || n_symm > 0) {
+          const PsiVal pv = wf.eval_log_psi(r, arena);
+          s_psi_main[n] = pv.sign_or_phase;
+          la_psi_main[n] = pv.log_abs;
+        }
         for (std::size_t j = 0; j < k_anc; ++j) {
           const PsiVal ph = anchors_[j].phi_wf->eval_log_psi(r, arena);
           s_phi_main(n, j) = ph.sign_or_phase;
@@ -2480,9 +3498,92 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
     pen_loss += anchors_[j].penalty_lambda * fid_j;
   }
   aux.penalty_loss = pen_loss;
-  aux.loss = mean_e + pen_loss;
 
-  // 3. Clip `E_L` and each `P_j`, merge into `total_diff`, and run ONE reverse-mode VJP on `|psi|^2`!
+  // 2b. Optional Point-Group Symmetry Constraints (`symmetry_constraints.py`)
+  std::vector<std::array<double, 9>> symm_mats(n_symm);
+  std::vector<std::array<double, 3>> symm_origs(n_symm);
+  std::vector<double> symm_targets(n_symm, 0.0);
+  std::vector<double> symm_w_mean_eff;
+  std::vector<double> symm_w_var_eff;
+  core::Tensor<double> symm_c_all;
+
+  if (n_symm > 0) {
+    if (ndim != 3) {
+      throw std::invalid_argument("BasisAnchorEvaluator: point-group symmetry requires 3D systems");
+    }
+    const auto& scfg = *cfg_.symmetry_config;
+    const auto base_wm = scfg.resolved_mean_weights();
+    const auto base_wv = scfg.resolved_var_weights();
+
+    for (std::size_t g = 0; g < n_symm; ++g) {
+      symm_mats[g] = scfg.ops[g].orthogonal_matrix();
+      symm_origs[g] = scfg.ops[g].resolved_origin(scfg.origin);
+      symm_targets[g] = scfg.ops[g].target;
+
+      std::vector<double> o_eff(B, 0.0);
+      std::vector<std::uint8_t> fin_mask(B, 0);
+
+      core::parallel_for_walkers(
+          B, base_seed ^ 0x57AAULL, step_idx * 17ULL + g,
+          [&](std::size_t n, core::Arena& arena, core::PCG64&) {
+            core::ArenaScope scope(arena);
+            double* rg = arena.alloc<double>(D);
+            transform_walker_coords_pg(walkers_b_x_d.row_ptr(n), ne, symm_mats[g], symm_origs[g], rg);
+            const PsiVal pg = wf.eval_log_psi(core::ConstMatrixView(rg, ne, 3), arena);
+            const double lr = pg.log_abs - la_psi_main[n];
+            if (s_psi_main[n] != 0.0 && pg.sign_or_phase != 0.0 && std::isfinite(lr)) {
+              fin_mask[n] = 1;
+              const double lr_s = (scfg.clip_log_ratio > 0.0)
+                                      ? std::clamp(lr, -scfg.clip_log_ratio, scfg.clip_log_ratio)
+                                      : std::clamp(lr, -80.0, 80.0);
+              double val = s_psi_main[n] * pg.sign_or_phase * std::exp(lr_s);
+              if (scfg.clip_symm_abs_max > 0.0) {
+                val = std::clamp(val, -scfg.clip_symm_abs_max, scfg.clip_symm_abs_max);
+              }
+              o_eff[n] = val;
+            }
+          },
+          pool);
+
+      if (scfg.clip_symm_ratio > 0.0) {
+        robust_clip_symm_ratios_pg(o_eff, fin_mask, scfg.clip_symm_ratio, scfg.clip_from_median);
+      }
+
+      const double c_g = symm_targets[g];
+      double mean_g = 0.0;
+      for (std::size_t n = 0; n < B; ++n) {
+        if (!fin_mask[n]) o_eff[n] = c_g;
+        aux.local_symm_ratios(n, g) = o_eff[n];
+        mean_g += (has_smc ? p_norm[n] : inv_b) * o_eff[n];
+      }
+      double var_g = 0.0;
+      double msd_g = 0.0;
+      for (std::size_t n = 0; n < B; ++n) {
+        const double wn = has_smc ? p_norm[n] : inv_b;
+        const double dc = o_eff[n] - mean_g;
+        const double dt = o_eff[n] - c_g;
+        var_g += wn * (dc * dc);
+        msd_g += wn * (dt * dt);
+      }
+      aux.symm_mean[g] = mean_g;
+      aux.symm_err[g] = std::abs(mean_g - c_g);
+      aux.symm_var[g] = std::max(var_g, 0.0);
+      aux.symm_target_msd[g] = msd_g;
+    }
+
+    resolve_effective_symm_weights_pg(aux.symm_mean, symm_targets, base_wm, base_wv,
+                                      scfg.equalize_residuals, symm_w_mean_eff, symm_w_var_eff);
+    double sloss = 0.0;
+    for (std::size_t g = 0; g < n_symm; ++g) {
+      const double dm = aux.symm_mean[g] - symm_targets[g];
+      sloss += 0.5 * (symm_w_mean_eff[g] * (dm * dm) + symm_w_var_eff[g] * aux.symm_target_msd[g]);
+    }
+    aux.symm_loss = sloss;
+  }
+
+  aux.loss = mean_e + pen_loss + aux.symm_loss;
+
+  // 3. Clip `E_L` and each `P_j`, merge live symmetry `(d_all - c_all)`, and run ONE reverse-mode VJP on `|psi|^2`!
   std::vector<double> e_diff(B, 0.0);
   if (cfg_.clip_local_energy > 0.0) {
     aux.clipped_energy = clip_local_values(
@@ -2497,6 +3598,7 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
   std::vector<double> col_p(B, 0.0);
   std::vector<double> p_diff(B, 0.0);
   for (std::size_t j = 0; j < k_anc; ++j) {
+    if (anchors_[j].penalty_lambda == 0.0) continue;
     for (std::size_t n = 0; n < B; ++n) col_p[n] = aux.local_fidelities(n, j);
     if (cfg_.clip_overlap > 0.0) {
       clip_local_values(col_p.data(), B, aux.fidelities[j], cfg_.clip_overlap,
@@ -2508,6 +3610,29 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
     const double lam = anchors_[j].penalty_lambda;
     for (std::size_t n = 0; n < B; ++n) {
       total_diff[n] += lam * p_diff[n];
+    }
+  }
+
+  if (n_symm > 0) {
+    symm_c_all.resize({B, n_symm}, true);
+    for (std::size_t g = 0; g < n_symm; ++g) {
+      const double wm = symm_w_mean_eff[g];
+      const double wv = symm_w_var_eff[g];
+      if (wm <= 0.0 && wv <= 0.0) continue;
+      const double c_g = symm_targets[g];
+      const double mean_g = aux.symm_mean[g];
+      const double msd_g = aux.symm_target_msd[g];
+      const double dm = mean_g - c_g;
+      for (std::size_t n = 0; n < B; ++n) {
+        const double o_ng = aux.local_symm_ratios(n, g);
+        const double r_b = o_ng - c_g;
+        const double o_cen = o_ng - mean_g;
+        const double r2_cen = (r_b * r_b) - msd_g;
+        const double c_ng = 0.5 * (wm * dm + wv * r_b) * o_ng;
+        const double d_ng = wm * dm * o_cen + 0.5 * wv * r2_cen;
+        symm_c_all(n, g) = c_ng;
+        total_diff[n] += (d_ng - c_ng);
+      }
     }
   }
 
@@ -2546,6 +3671,30 @@ BasisAnchoredAuxData BasisAnchorEvaluator::evaluate(
       const double w_n = (has_smc ? p_norm[n] : inv_b) * total_diff[n];
       if (P > 0) {
         core::linalg::axpy(P, w_n, O_mat.row_ptr(n), grad_params_out);
+      }
+    }
+
+    // Add rotated symmetry `c_all[:, g] * nabla_theta ln|psi(g R_n)|` WITHOUT polluting KFAC Fisher!
+    if (n_symm > 0 && P > 0) {
+      core::Tensor<double> O_rot({B, P}, false);
+      for (std::size_t g = 0; g < n_symm; ++g) {
+        if (symm_w_mean_eff[g] <= 0.0 && symm_w_var_eff[g] <= 0.0) continue;
+        core::parallel_for_walkers(
+            B, base_seed ^ 0x5EBULL, step_idx * 19ULL + g,
+            [&](std::size_t n, core::Arena& arena, core::PCG64&) {
+              core::ArenaScope scope(arena);
+              double* rg = arena.alloc<double>(D);
+              transform_walker_coords_pg(walkers_b_x_d.row_ptr(n), ne, symm_mats[g], symm_origs[g], rg);
+              wf.eval_param_grad(core::ConstMatrixView(rg, ne, 3),
+                                 O_rot.matrix_view().row_ptr(n), nullptr, arena, /*kfac_acc=*/nullptr);
+            },
+            pool);
+        for (std::size_t n = 0; n < B; ++n) {
+          const double w_rot = (has_smc ? p_norm[n] : inv_b) * symm_c_all(n, g);
+          if (w_rot != 0.0) {
+            core::linalg::axpy(P, w_rot, O_rot.matrix_view().row_ptr(n), grad_params_out);
+          }
+        }
       }
     }
   }
@@ -2640,7 +3789,8 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
     int burn_in_steps,
     int thin_steps,
     double step_size,
-    core::ThreadArenaPool& pool) {
+    core::ThreadArenaPool& pool,
+    const std::optional<PointGroupSymmetryConfig>& symmetry_config) {
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t ndim = static_cast<std::size_t>(wf.system().ndim);
   const std::size_t D = ne * ndim;
@@ -2666,6 +3816,12 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
 
   PostConvergenceReport rep;
   rep.final_energy = blocking_estimate_log_domain(el_s.data(), el_la.data(), n_energy_samples);
+  const core::ConstMatrixView e_flat(e_pos_3d.data(), n_energy_samples, D);
+  rep.rydberg_extent = evaluate_rydberg_extent_stats(wf.system(), e_flat);
+  if (symmetry_config.has_value() && symmetry_config->n_ops() > 0) {
+    rep.symmetry_report =
+        evaluate_point_group_symmetry_diagnostics(wf, e_flat, *symmetry_config, 32, pool);
+  }
   const double e_star = rep.final_energy.value;
 
   bool all_have_delta = true;

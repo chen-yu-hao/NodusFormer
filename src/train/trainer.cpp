@@ -132,6 +132,31 @@ void mean_var(const std::vector<double>& v, double& mean, double& var) {
   var /= static_cast<double>(n);
 }
 
+std::optional<vmc::PointGroupSymmetryConfig> build_point_group_from_subconfig(
+    const SystemSpec& sys,
+    const opt::SymmetrySubConfig& sc) {
+  if (!sc.enabled || sc.group.empty() || sc.irrep.empty()) return std::nullopt;
+  const std::string g = lower(sc.group);
+  const double ws = (sc.weight > 0.0) ? sc.weight : 1.0;
+  const double wv = (sc.omega_symm_var > 0.0) ? sc.omega_symm_var : ws;
+  vmc::PointGroupSymmetryConfig pg;
+  if (g == "c2v") {
+    pg = vmc::build_c2v_symmetry(sys, sc.irrep, ws, wv, sc.equalize_residuals);
+  } else if (g == "d2h" || g == "d_inf_h" || g == "dinfh") {
+    pg = vmc::build_d2h_symmetry(sys, sc.irrep, ws, wv, sc.equalize_residuals);
+  } else if (g == "c3v") {
+    pg = vmc::build_c3v_symmetry(sys, sc.irrep, ws, wv, sc.equalize_residuals);
+  } else if (g == "cs") {
+    pg = vmc::build_cs_symmetry(sys, sc.irrep, ws, wv, sc.equalize_residuals);
+  } else {
+    throw std::invalid_argument(
+        "optim.symmetry.group must be one of {'c2v','d2h','d_inf_h','c3v','cs'}, got: " + sc.group);
+  }
+  pg.clip_log_ratio = sc.clip_log_ratio;
+  pg.clip_symm_ratio = sc.clip_symm_ratio;
+  return pg;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -167,6 +192,10 @@ void Trainer::set_scf_spec(ham::ScfSpec spec) {
 
 void Trainer::set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs) {
   anchor_refs_ = std::move(refs);
+}
+
+void Trainer::set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg) {
+  explicit_symm_cfg_ = std::move(symm_cfg);
 }
 
 double Trainer::mcmc_width() const noexcept {
@@ -379,8 +408,9 @@ void Trainer::build_optimizer() {
   }
 
   const bool spring_family = optb_->spring || optb_->kspring || optb_->ekspring;
+  const bool has_symm_obj = explicit_symm_cfg_.has_value() || oc.symmetry.enabled;
   const bool special_objective = oc.objective != "vmc" || oc.basis_anchor.enabled ||
-                                 oc.maxmin_anchor.enabled;
+                                 oc.maxmin_anchor.enabled || has_symm_obj;
   if (spring_family && special_objective) {
     throw std::invalid_argument(
         "SPRING-family optimizers support only objective='vmc' without anchors; "
@@ -423,14 +453,21 @@ void Trainer::build_optimizer() {
 
 void Trainer::build_anchor_objectives() {
   const auto& oc = cfg_.optim;
-  if (!oc.basis_anchor.enabled && !oc.maxmin_anchor.enabled) return;
+  std::optional<vmc::PointGroupSymmetryConfig> symm_cfg = explicit_symm_cfg_;
+  if (!symm_cfg.has_value() && oc.symmetry.enabled) {
+    symm_cfg = build_point_group_from_subconfig(sys_, oc.symmetry);
+  }
+
+  if (!oc.basis_anchor.enabled && !oc.maxmin_anchor.enabled && !symm_cfg.has_value()) return;
   if (cfg_.system.states > 0) {
-    throw std::invalid_argument("basis_anchor / maxmin_anchor operate on a single target state (system.states = 0)");
+    throw std::invalid_argument("basis_anchor / maxmin_anchor / optim.symmetry operate on a single target state (system.states = 0)");
   }
 
   std::vector<std::shared_ptr<const Wavefunction>> refs = anchor_refs_;
-  if (refs.empty() && scf_wf_) refs.push_back(scf_wf_);
-  if (refs.empty()) {
+  if ((oc.basis_anchor.enabled || oc.maxmin_anchor.enabled) && refs.empty() && scf_wf_) {
+    refs.push_back(scf_wf_);
+  }
+  if ((oc.basis_anchor.enabled || oc.maxmin_anchor.enabled) && refs.empty()) {
     throw std::invalid_argument(
         "basis_anchor / maxmin_anchor require reference states: call set_anchor_references() "
         "or set_scf_spec() (or build with the C++ Hartree-Fock solver)");
@@ -441,28 +478,35 @@ void Trainer::build_anchor_objectives() {
       static_cast<std::size_t>(oc.basis_anchor.enabled ? oc.basis_anchor.anchor_batch_size
                                                        : oc.maxmin_anchor.anchor_batch_size);
   std::vector<vmc::AnchorCache> caches;
-  for (std::size_t j = 0; j < refs.size(); ++j) {
-    caches.push_back(vmc::sample_wavefunction_anchor_cache(
-        *refs[j], std::max<std::size_t>(n_cache, 64), opts_.seed + 1000 + j, 128, 300, 10, 0.35,
-        "reference_" + std::to_string(j), pool_));
+  if (oc.basis_anchor.enabled || oc.maxmin_anchor.enabled) {
+    for (std::size_t j = 0; j < refs.size(); ++j) {
+      caches.push_back(vmc::sample_wavefunction_anchor_cache(
+          *refs[j], std::max<std::size_t>(n_cache, 64), opts_.seed + 1000 + j, 128, 300, 10, 0.35,
+          "reference_" + std::to_string(j), pool_));
+    }
   }
 
-  if (oc.basis_anchor.enabled) {
+  if (oc.basis_anchor.enabled || symm_cfg.has_value()) {
     std::vector<vmc::AnchorSpec> anchors;
-    for (std::size_t j = 0; j < refs.size(); ++j) {
-      vmc::AnchorSpec a;
-      a.name = "anchor_" + std::to_string(j);
-      a.penalty_lambda = (j < oc.basis_anchor.penalty_weights.size())
-                             ? oc.basis_anchor.penalty_weights[j] : 10.0;
-      a.phi_wf = refs[j].get();
-      a.cache = caches[j];
-      anchors.push_back(std::move(a));
+    if (oc.basis_anchor.enabled) {
+      for (std::size_t j = 0; j < refs.size(); ++j) {
+        vmc::AnchorSpec a;
+        a.name = "anchor_" + std::to_string(j);
+        a.penalty_lambda = (j < oc.basis_anchor.penalty_weights.size())
+                               ? oc.basis_anchor.penalty_weights[j] : 10.0;
+        a.phi_wf = refs[j].get();
+        a.cache = caches[j];
+        anchors.push_back(std::move(a));
+      }
     }
     vmc::BasisAnchoredLossConfig bc;
-    bc.anchor_batch_size = std::min<std::size_t>(256, caches[0].signs.size());
+    bc.anchor_batch_size =
+        caches.empty() ? 256 : std::min<std::size_t>(256, caches[0].signs.size());
     bc.clip_local_energy = oc.clip_local_energy;
+    bc.clip_overlap = oc.basis_anchor.clip_overlap;
     bc.clip_from_median = oc.clip_median;
     bc.center_at_clipped_energy = oc.center_at_clip;
+    bc.symmetry_config = std::move(symm_cfg);
     anchor_loss_ = std::make_unique<vmc::BasisAnchorEvaluator>(make_real_local_energy_fn(),
                                                                std::move(anchors), bc);
   } else {
@@ -873,7 +917,7 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
       const auto aux = anchor_loss_->evaluate(*opt_wf_, W, opts_.seed, step_idx, g, kacc, {},
                                               nullptr, nullptr, smc_weights, pool_);
       std::copy(aux.local_energy.data(), aux.local_energy.data() + B, el_re_.begin());
-      st.penalty = aux.penalty_loss;
+      st.penalty = aux.penalty_loss + aux.symm_loss;
       st.energy_time_ms = ms_since(t0);
       apply_grad(aux.loss, aux.variance);
     } else {

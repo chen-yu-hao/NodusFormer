@@ -543,6 +543,23 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   auto as_i64 = [&]() { return static_cast<std::int64_t>(std::stoll(raw_val)); };
   auto as_u64 = [&]() { return static_cast<std::size_t>(std::stoull(raw_val)); };
   auto as_dbl = [&]() { return std::stod(raw_val); };
+  auto as_dbl_vec = [&]() {
+    std::vector<double> out;
+    std::string cur;
+    for (char ch : raw_val) {
+      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ' || ch == '\t') continue;
+      if (ch == ',') {
+        if (!cur.empty()) {
+          out.push_back(std::stod(cur));
+          cur.clear();
+        }
+      } else {
+        cur.push_back(ch);
+      }
+    }
+    if (!cur.empty()) out.push_back(std::stod(cur));
+    return out;
+  };
 
   if (key == "batch_size") cfg.batch_size = as_u64();
   else if (key == "use_x64") cfg.use_x64 = as_bool();
@@ -589,6 +606,9 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.psiformer.num_heads") cfg.network.psiformer.num_heads = as_int();
   else if (key == "network.psiformer.heads_dim") cfg.network.psiformer.heads_dim = as_int();
   else if (key == "network.psiformer.use_layer_norm") cfg.network.psiformer.use_layer_norm = as_bool();
+  else if (key == "network.symmetry_projection.enabled") cfg.network.symmetry_projection.enabled = as_bool();
+  else if (key == "network.symmetry_projection.group") cfg.network.symmetry_projection.group = raw_val;
+  else if (key == "network.symmetry_projection.irrep") cfg.network.symmetry_projection.irrep = raw_val;
   // Optim:
   else if (key == "optim.objective") cfg.optim.objective = raw_val;
   else if (key == "optim.iterations") cfg.optim.iterations = as_i64();
@@ -636,7 +656,40 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
   else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
+  else if (key == "optim.basis_anchor.target_state") cfg.optim.basis_anchor.target_state = as_int();
+  else if (key == "optim.basis_anchor.basis") cfg.optim.basis_anchor.basis = raw_val;
+  else if (key == "optim.basis_anchor.estimator") cfg.optim.basis_anchor.estimator = raw_val;
+  else if (key == "optim.basis_anchor.guiding_weight") cfg.optim.basis_anchor.guiding_weight = as_dbl();
+  else if (key == "optim.basis_anchor.anchor_batch_size") cfg.optim.basis_anchor.anchor_batch_size = as_int();
+  else if (key == "optim.basis_anchor.pretrain_orbital_iterations") cfg.optim.basis_anchor.pretrain_orbital_iterations = as_int();
+  else if (key == "optim.basis_anchor.pretrain_iterations") cfg.optim.basis_anchor.pretrain_iterations = as_int();
+  else if (key == "optim.basis_anchor.pretrain_lr") cfg.optim.basis_anchor.pretrain_lr = as_dbl();
+  else if (key == "optim.basis_anchor.pretrain_wf_lr") cfg.optim.basis_anchor.pretrain_wf_lr = as_dbl();
+  else if (key == "optim.basis_anchor.clip_overlap") cfg.optim.basis_anchor.clip_overlap = as_dbl();
+  else if (key == "optim.basis_anchor.penalty_weights") cfg.optim.basis_anchor.penalty_weights = as_dbl_vec();
   else if (key == "optim.maxmin_anchor.enabled") cfg.optim.maxmin_anchor.enabled = as_bool();
+  else if (key == "optim.maxmin_anchor.subspace_dim") cfg.optim.maxmin_anchor.subspace_dim = as_int();
+  else if (key == "optim.maxmin_anchor.num_targets") cfg.optim.maxmin_anchor.num_targets = as_int();
+  else if (key == "optim.maxmin_anchor.stiefel_lr") cfg.optim.maxmin_anchor.stiefel_lr = as_dbl();
+  else if (key == "optim.maxmin_anchor.stiefel_steps") cfg.optim.maxmin_anchor.stiefel_steps = as_int();
+  else if (key == "optim.maxmin_anchor.retraction") cfg.optim.maxmin_anchor.retraction = raw_val;
+  else if (key == "optim.maxmin_anchor.penalty_weight") cfg.optim.maxmin_anchor.penalty_weight = as_dbl();
+  else if (key == "optim.maxmin_anchor.m_clip") cfg.optim.maxmin_anchor.m_clip = as_dbl();
+  else if (key == "optim.maxmin_anchor.anchor_batch_size") cfg.optim.maxmin_anchor.anchor_batch_size = as_int();
+  else if (key == "optim.vmc_overlap.overlap_penalty") cfg.optim.vmc_overlap.overlap_penalty = as_dbl();
+  else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = as_dbl_vec();
+  else if (key == "optim.symmetry.enabled") cfg.optim.symmetry.enabled = as_bool();
+  else if (key == "optim.symmetry.weight") cfg.optim.symmetry.weight = as_dbl();
+  else if (key == "optim.symmetry.omega_symm_var") cfg.optim.symmetry.omega_symm_var = as_dbl();
+  else if (key == "optim.symmetry.equalize_residuals") cfg.optim.symmetry.equalize_residuals = as_bool();
+  else if (key == "optim.symmetry.clip_log_ratio") cfg.optim.symmetry.clip_log_ratio = as_dbl();
+  else if (key == "optim.symmetry.clip_symm_ratio") cfg.optim.symmetry.clip_symm_ratio = as_dbl();
+  else if (key == "optim.symmetry.rollback_threshold") cfg.optim.symmetry.rollback_threshold = as_dbl();
+  else if (key == "optim.symmetry.rollback_interval") cfg.optim.symmetry.rollback_interval = as_int();
+  else if (key == "optim.symmetry.group") cfg.optim.symmetry.group = raw_val;
+  else if (key == "optim.symmetry.irrep") cfg.optim.symmetry.irrep = raw_val;
+  else if (key == "optim.symmetry.spin_flip") cfg.optim.symmetry.spin_flip = as_bool();
+  else if (key == "optim.symmetry.spin_parity") cfg.optim.symmetry.spin_parity = as_int();
   // Log, Pretrain, Observables, Debug:
   else if (key == "log.stats_frequency") cfg.log.stats_frequency = as_int();
   else if (key == "log.save_frequency") cfg.log.save_frequency = as_dbl();
@@ -699,6 +752,16 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
   if (prefix == "network.psiformer.mlp_hidden_dims" && v.type == JsonVal::kArr) {
     cfg.network.psiformer.mlp_hidden_dims.clear();
     for (const auto& x : v.arr) cfg.network.psiformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
+    return;
+  }
+  if (prefix == "optim.basis_anchor.penalty_weights" && v.type == JsonVal::kArr) {
+    cfg.optim.basis_anchor.penalty_weights.clear();
+    for (const auto& x : v.arr) cfg.optim.basis_anchor.penalty_weights.push_back(x.num);
+    return;
+  }
+  if (prefix == "optim.vmc_overlap.weights" && v.type == JsonVal::kArr) {
+    cfg.optim.vmc_overlap.weights.clear();
+    for (const auto& x : v.arr) cfg.optim.vmc_overlap.weights.push_back(x.num);
     return;
   }
 
@@ -834,8 +897,22 @@ std::string FermiNetConfig::to_json() const {
     << ", \"alpha\": " << optim.ekspring.alpha.alpha
     << ", \"damping\": " << optim.ekspring.damping.damping
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false") << "},\n";
-  o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false") << "},\n";
-  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false") << "}\n  },\n";
+  o << "    \"symmetry\": {\"enabled\": " << (optim.symmetry.enabled ? "true" : "false")
+    << ", \"weight\": " << optim.symmetry.weight
+    << ", \"omega_symm_var\": " << optim.symmetry.omega_symm_var
+    << ", \"equalize_residuals\": " << (optim.symmetry.equalize_residuals ? "true" : "false")
+    << ", \"group\": " << json_escape(optim.symmetry.group)
+    << ", \"irrep\": " << json_escape(optim.symmetry.irrep) << "},\n";
+  o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false")
+    << ", \"target_state\": " << optim.basis_anchor.target_state
+    << ", \"anchor_batch_size\": " << optim.basis_anchor.anchor_batch_size
+    << ", \"pretrain_orbital_iterations\": " << optim.basis_anchor.pretrain_orbital_iterations
+    << ", \"pretrain_iterations\": " << optim.basis_anchor.pretrain_iterations
+    << ", \"clip_overlap\": " << optim.basis_anchor.clip_overlap << "},\n";
+  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false")
+    << ", \"subspace_dim\": " << optim.maxmin_anchor.subspace_dim
+    << ", \"num_targets\": " << optim.maxmin_anchor.num_targets
+    << ", \"penalty_weight\": " << optim.maxmin_anchor.penalty_weight << "}\n  },\n";
 
   o << "  \"log\": {\"stats_frequency\": " << log.stats_frequency
     << ", \"save_frequency\": " << log.save_frequency

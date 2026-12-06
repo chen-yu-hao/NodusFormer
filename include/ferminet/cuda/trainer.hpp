@@ -17,6 +17,7 @@
 #include "ferminet/cuda/wavefunction.hpp"
 
 #if !defined(__CUDACC__)
+#include "ferminet/cuda/excited.hpp"
 #include "ferminet/train/trainer.hpp"
 #endif
 
@@ -76,6 +77,9 @@ class GpuTrainer {
   GpuTrainer& operator=(const GpuTrainer&) = delete;
 
   void set_scf_spec(ham::ScfSpec spec);
+  void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
+                             std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);
+  void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
 
   void initialize();
   bool initialized() const noexcept { return initialized_; }
@@ -89,6 +93,9 @@ class GpuTrainer {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
+                                                        std::size_t n_guide_samples = 2048,
+                                                        bool promote_fp64 = true);
 
   std::string save_checkpoint(const std::string& dir = "");
   bool restore_checkpoint(const std::string& npz_path);
@@ -120,6 +127,7 @@ class GpuTrainer {
   void build_system_and_hamiltonian();
   void build_wavefunction();
   void build_sampler_and_loss();
+  void build_excited_objectives();
   void build_optimizer();
   void init_walkers();
   double run_mcmc_step(std::uint64_t step_idx, bool should_adapt, bool reuse_cached_psi);
@@ -132,17 +140,31 @@ class GpuTrainer {
   bool initialized_ = false;
 
   SystemSpec sys_;
+  std::size_t num_states_ = 1;
+  std::size_t sample_coord_dim_ = 0;
   std::unique_ptr<ham::LocalEnergyEvaluator> cpu_ham_;
   std::unique_ptr<GpuLocalEnergy<T>> ham_;
 
   std::shared_ptr<Wavefunction> cpu_wf_init_;
-  std::unique_ptr<GpuWavefunction<T>> wf_;
+  std::shared_ptr<GpuWavefunction<T>> base_wf_;
+  std::shared_ptr<GpuWavefunction<T>> wf_;
   GpuLogPsiBatchFn<T> log_psi_fn_;
   GpuJetBatchFn<T> jet_fn_;
 
   bool has_scf_spec_ = false;
   ham::ScfSpec scf_spec_;
   std::unique_ptr<GpuScfTarget<T>> scf_target_;
+
+  std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
+  std::shared_ptr<const Wavefunction> pretrain_target_ref_;
+  std::optional<vmc::PointGroupSymmetryConfig> explicit_symm_cfg_;
+  std::optional<vmc::PointGroupSymmetryConfig> active_symm_cfg_;
+  std::vector<std::shared_ptr<const void>> gpu_anchor_owners_;
+  std::shared_ptr<GpuRefWavefunction<T>> gpu_pretrain_ref_;
+  std::unique_ptr<GpuBasisAnchoredEvaluator<T>> anchor_eval_;
+  std::unique_ptr<GpuMaxMinEvaluator<T>> maxmin_eval_;
+  std::unique_ptr<vmc::MaxMinAnchorOptimizer> maxmin_opt_;
+  std::unique_ptr<GpuEnergyOverlapEvaluator<T>> overlap_eval_;
 
   std::unique_ptr<GpuSampler<T>> sampler_;
   GpuSamplerState<T> sampler_state_;
@@ -157,13 +179,16 @@ class GpuTrainer {
   bool spring_use_sharded_ = false;
 
   // Persistent VRAM buffers (zero per-step cudaMalloc / PCIe copy):
-  DeviceBuffer<T> d_R_;               ///< `[B * D]`
+  DeviceBuffer<T> d_R_;               ///< `[B * sample_coord_dim_]`
   DeviceBuffer<T> d_E_L_;             ///< `[B]`
   DeviceBuffer<T> d_grad_weights_;    ///< `[B]` `(E_clip - center) / B`
   DeviceBuffer<T> d_spring_eps_bar_;  ///< `[B]` `(E_clip - center) / sqrt(B)`
   DeviceBuffer<T> d_uniform_w_b_;     ///< `[B]` uniform `1.0` walker weights
   DeviceBuffer<T> d_grad_;            ///< `[P]` parameter gradient
   DeviceBuffer<T> d_spring_O_;        ///< `[B * P]` reused score matrix when `<= spring_max_dense_bytes`
+  DeviceBuffer<T> d_last_good_params_;///< `[P]` NaN / symmetry rollback snapshot
+  DeviceBuffer<T> d_last_good_R_;     ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
+  bool has_good_snapshot_ = false;
 
   std::int64_t t_ = 0;
   ferminet::opt::EwStats ew_{0.1};
@@ -183,6 +208,9 @@ class CudaTrainerRunner {
   CudaTrainerRunner& operator=(const CudaTrainerRunner&) = delete;
 
   void set_scf_spec(ham::ScfSpec spec);
+  void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
+                             std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);
+  void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
   void initialize();
   bool initialized() const noexcept;
 
@@ -195,6 +223,9 @@ class CudaTrainerRunner {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
+                                                        std::size_t n_guide_samples = 2048,
+                                                        bool promote_fp64 = true);
 
   std::string save_checkpoint(const std::string& dir = "");
   bool restore_checkpoint(const std::string& npz_path);

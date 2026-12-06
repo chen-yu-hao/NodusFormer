@@ -317,7 +317,8 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
                                                 const T* d_ee,
                                                 const T* d_r_ee,
                                                 T* d_sign_out,
-                                                T* d_log_abs_out);
+                                                T* d_log_abs_out,
+                                                std::size_t state_idx = 0);
 
 template <typename T>
 void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
@@ -336,9 +337,10 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
                                              T* d_sign_out,
                                              T* d_log_abs_out,
                                              T* d_grad_r_out,
-                                             T* d_lap_r_out);
+                                             T* d_lap_r_out,
+                                             std::size_t state_idx = 0);
 
-/// Evaluate orbital heads + Warp-Slater + Jastrow VJP for state `0` down to `dh_to_orb_out` (`[B_c * N_e, d_orb_in]`),
+/// Evaluate orbital heads + Warp-Slater + Jastrow VJP for `state_idx` down to `dh_to_orb_out` (`[B_c * N_e, d_orb_in]`),
 /// accumulating `orbital`, `envelope`, and `jastrow` parameter gradients (`+=` into `d_grad_params_acc`),
 /// `spring_dO` (`[B_c, P]`), and `kfac_stats`!
 template <typename T>
@@ -362,7 +364,8 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
                                              DeviceMatrixView<T> spring_dO,
                                              DeviceKfacStats<T>* kfac_stats,
                                              T* d_sign_out,
-                                             T* d_log_abs_out);
+                                             T* d_log_abs_out,
+                                             std::size_t state_idx = 0);
 
 /// Evaluate batched HF orbital-MSE loss + VJP down to `dh_to_orb_out` (`[B_c * N_e, d_orb_in]`),
 /// accumulating `orbital`, `envelope`, and `jastrow` parameter gradients (`+=` into `d_grad_params_acc`),

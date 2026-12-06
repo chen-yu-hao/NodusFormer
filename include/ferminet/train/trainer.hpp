@@ -88,6 +88,9 @@ class Trainer {
   /// (`P` subspace references). Must outlive the Trainer (shared ownership).
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs);
 
+  /// Provide an explicit `PointGroupSymmetryConfig` (`symmetry_constraints.py`) for soft dual-penalty VMC.
+  void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
+
   // ---------------------------------------------------------------------------
   // Lifecycle
   // ---------------------------------------------------------------------------
@@ -176,6 +179,7 @@ class Trainer {
 
   std::shared_ptr<ham::ScfWavefunction> scf_wf_;
   std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
+  std::optional<vmc::PointGroupSymmetryConfig> explicit_symm_cfg_;
 
   std::unique_ptr<vmc::QmcSampler> sampler_;
   vmc::SamplerState sampler_state_{};

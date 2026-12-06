@@ -116,6 +116,12 @@ struct SmcConfig {
 struct SymmetrySubConfig {
   bool enabled = false;
   double weight = 0.0;
+  double omega_symm_var = 0.0;
+  bool equalize_residuals = false;
+  double clip_log_ratio = 10.0;
+  double clip_symm_ratio = 5.0;
+  double rollback_threshold = 0.5;
+  int rollback_interval = 0;
   std::string group;
   std::string irrep;
   bool spin_flip = false;
@@ -174,7 +180,11 @@ struct BasisAnchorConfig {
   std::string estimator = "guiding";  ///< `"guiding"` or `"two_chain"`
   double guiding_weight = 0.25;
   int anchor_batch_size = 4096;
+  int pretrain_orbital_iterations = 500;
   int pretrain_iterations = 1000;
+  double pretrain_lr = 1.0e-3;
+  double pretrain_wf_lr = 1.0e-4;
+  double clip_overlap = 5.0;
 };
 
 struct MaxMinAnchorConfig {
