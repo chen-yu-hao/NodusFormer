@@ -1,0 +1,2714 @@
+#include "ferminet/net/nodusformer.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+
+#include "ferminet/core/jet.hpp"
+#include "ferminet/core/linalg.hpp"
+#include "ferminet/core/rng.hpp"
+#include "ferminet/core/vjp.hpp"
+
+namespace ferminet::net {
+
+namespace {
+
+constexpr double kRmsNormEps = 1e-5;
+constexpr double kRbfCoreC = 0.3;
+constexpr std::size_t kNumRbfShells = 12;
+constexpr std::size_t kNumRbfInvPow = 3;
+constexpr std::size_t kNumRbfPerSpin = 1 + kNumRbfShells + kNumRbfInvPow;  // 16
+constexpr std::size_t kPairFeatDim = 2 * kNumRbfPerSpin;                   // 32
+
+constexpr double kRbfShellMus[kNumRbfShells] = {
+    0.30, 0.50, 0.75, 1.05, 1.40, 1.80, 2.30, 2.90, 3.60, 4.40, 5.40, 6.60};
+constexpr double kRbfShellSigmas[kNumRbfShells] = {
+    0.25, 0.28, 0.32, 0.38, 0.45, 0.52, 0.62, 0.72, 0.85, 1.00, 1.15, 1.35};
+constexpr double kRbfInvPowAs[kNumRbfInvPow] = {0.30, 0.50, 1.00};
+constexpr double kRbfInvPowPs[kNumRbfInvPow] = {0.50, 1.00, 0.50};
+
+// Evaluate 16 smooth C^infinity RBF values (and optionally d1, d2 wrt u = r^2).
+inline void eval_rbf_16(double u, double* vals, double* d1 = nullptr, double* d2 = nullptr) noexcept {
+  vals[0] = 1.0;
+  if (d1) d1[0] = 0.0;
+  if (d2) d2[0] = 0.0;
+
+  const double s = std::sqrt(u + kRbfCoreC * kRbfCoreC);
+  const double inv_s = 1.0 / s;
+  const double s_prime = 0.5 * inv_s;
+  const double s_dprime = -0.25 * (inv_s * inv_s * inv_s);
+
+  for (std::size_t m = 0; m < kNumRbfShells; ++m) {
+    const double inv_sig2 = 1.0 / (kRbfShellSigmas[m] * kRbfShellSigmas[m]);
+    const double ds = s - kRbfShellMus[m];
+    const double g = std::exp(-0.5 * inv_sig2 * ds * ds);
+    vals[1 + m] = g;
+    if (d1 || d2) {
+      const double f_s = -inv_sig2 * ds * g;
+      if (d1) d1[1 + m] = f_s * s_prime;
+      if (d2) {
+        const double f_ss = inv_sig2 * (inv_sig2 * ds * ds - 1.0) * g;
+        d2[1 + m] = f_ss * (s_prime * s_prime) + f_s * s_dprime;
+      }
+    }
+  }
+
+  for (std::size_t m = 0; m < kNumRbfInvPow; ++m) {
+    const double a = kRbfInvPowAs[m];
+    const double p = kRbfInvPowPs[m];
+    const double w = 1.0 / (u + a * a);
+    const double ip = std::pow(w, p);
+    vals[1 + kNumRbfShells + m] = ip;
+    if (d1) d1[1 + kNumRbfShells + m] = -p * ip * w;
+    if (d2) d2[1 + kNumRbfShells + m] = p * (p + 1.0) * ip * (w * w);
+  }
+}
+
+// Primal RMSNorm: y = scale * x * rsqrt(mean(x^2) + eps)
+void apply_rmsnorm_primal(core::ConstMatrixView X,
+                          const double* scale,
+                          core::MatrixView<double> Y) noexcept {
+  const std::size_t T = X.rows();
+  const std::size_t C = X.cols();
+  const double inv_c = 1.0 / static_cast<double>(C);
+  for (std::size_t t = 0; t < T; ++t) {
+    const double* xr = X.row_ptr(t);
+    double* yr = Y.row_ptr(t);
+    double ms = 0.0;
+    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
+    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
+    for (std::size_t c = 0; c < C; ++c) yr[c] = scale[c] * xr[c] * s;
+  }
+}
+
+// Exact Forward-Laplacian RMSNorm for any JetView (5-plane 1e or full (3N+2)-plane).
+// Matches `_rms_norm_forward_laplacian` in `nodusformer.py`.
+void apply_rmsnorm_jet(core::jet::ConstJetView X,
+                       const double* scale,
+                       core::jet::JetView<double> Y,
+                       core::Arena& arena) noexcept {
+  core::ArenaScope scope(arena);
+  const std::size_t D = X.coord_dim();
+  const std::size_t T = X.num_tokens();
+  const std::size_t C = X.channels();
+  const double inv_c = 1.0 / static_cast<double>(C);
+
+  double* y_unit = arena.alloc<double>(C);
+  double* alpha_k = arena.alloc<double>(D);
+  double* g_msq_k = arena.alloc<double>(D);
+
+  for (std::size_t t = 0; t < T; ++t) {
+    const double* x = X.val_matrix().row_ptr(t);
+    const double* lx = X.lap_matrix().row_ptr(t);
+    double* y_out = Y.val_matrix().row_ptr(t);
+    double* ly_out = Y.lap_matrix().row_ptr(t);
+
+    double ms = 0.0;
+    for (std::size_t c = 0; c < C; ++c) ms += x[c] * x[c];
+    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
+
+    double beta = 0.0;
+    for (std::size_t c = 0; c < C; ++c) {
+      const double yu = x[c] * s;
+      y_unit[c] = yu;
+      y_out[c] = scale[c] * yu;
+      beta += yu * lx[c];
+    }
+    beta *= inv_c;
+
+    double sum_quad = 0.0;
+    for (std::size_t k = 0; k < D; ++k) {
+      const double* gk = X.grad_matrix(k).row_ptr(t);
+      double a = 0.0;
+      double g2 = 0.0;
+      for (std::size_t c = 0; c < C; ++c) {
+        a += y_unit[c] * gk[c];
+        g2 += gk[c] * gk[c];
+      }
+      a *= inv_c;
+      g2 *= inv_c;
+      alpha_k[k] = a;
+      g_msq_k[k] = g2;
+      sum_quad += 3.0 * a * a - g2;
+
+      double* dyk = Y.grad_matrix(k).row_ptr(t);
+      for (std::size_t c = 0; c < C; ++c) {
+        dyk[c] = scale[c] * s * (gk[c] - y_unit[c] * a);
+      }
+    }
+
+    const double s2 = s * s;
+    for (std::size_t c = 0; c < C; ++c) {
+      double sum_ag = 0.0;
+      for (std::size_t k = 0; k < D; ++k) {
+        sum_ag += alpha_k[k] * X.grad_matrix(k)(t, c);
+      }
+      const double lu =
+          s * (lx[c] - y_unit[c] * beta) + s2 * (y_unit[c] * sum_quad - 2.0 * sum_ag);
+      ly_out[c] = scale[c] * lu;
+    }
+  }
+}
+
+// Reverse-mode VJP of RMSNorm: y = scale * (x * s), s = rsqrt(mean(x^2) + eps)
+void apply_rmsnorm_vjp(core::ConstMatrixView X,
+                       const double* scale,
+                       core::ConstMatrixView dY,
+                       core::MatrixView<double> dX,
+                       double* dscale,
+                       bool accumulate_dx,
+                       KfacBlockAccumulator* kfac_acc,
+                       std::size_t blk_scale,
+                       core::Arena& arena) noexcept {
+  core::ArenaScope scope(arena);
+  const std::size_t T = X.rows();
+  const std::size_t C = X.cols();
+  const double inv_c = 1.0 / static_cast<double>(C);
+  double* ds_local = kfac_acc ? arena.alloc<double>(C) : nullptr;
+  if (ds_local) std::memset(ds_local, 0, C * sizeof(double));
+
+  for (std::size_t t = 0; t < T; ++t) {
+    const double* xr = X.row_ptr(t);
+    const double* dyr = dY.row_ptr(t);
+    double* dxr = dX.row_ptr(t);
+
+    double ms = 0.0;
+    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
+    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
+
+    double dot = 0.0;
+    for (std::size_t c = 0; c < C; ++c) {
+      const double yu = xr[c] * s;
+      const double ds = dyr[c] * yu;
+      if (dscale) dscale[c] += ds;
+      if (ds_local) ds_local[c] += ds;
+      dot += (dyr[c] * scale[c]) * yu;
+    }
+    const double coeff = dot * inv_c;
+    for (std::size_t c = 0; c < C; ++c) {
+      const double yu = xr[c] * s;
+      const double val = s * (dyr[c] * scale[c] - yu * coeff);
+      dxr[c] = accumulate_dx ? (dxr[c] + val) : val;
+    }
+  }
+  if (kfac_acc) {
+    kfac_acc->accumulate_diagonal(blk_scale, ds_local, nullptr, C);
+  }
+}
+
+// Primal pair-biased multi-head attention:
+// Q: [N, H * qk_dim] (pre-scaled by 1/sqrt(qk_dim)), K: [N, H * qk_dim],
+// V: [N, H * v_dim], bias: [N * N, H], out: [N, H * v_dim] (overwritten or accumulated).
+void eval_biased_attention_primal(core::ConstMatrixView Q,
+                                  core::ConstMatrixView K,
+                                  core::ConstMatrixView V,
+                                  core::ConstMatrixView bias,
+                                  std::size_t H,
+                                  std::size_t qk_dim,
+                                  std::size_t v_dim,
+                                  core::MatrixView<double> out,
+                                  bool accum_out,
+                                  double* probs_h_n_n_out,
+                                  core::Arena& arena) noexcept {
+  core::ArenaScope scope(arena);
+  const std::size_t N = Q.rows();
+  const std::size_t d_v = H * v_dim;
+  if (!accum_out) {
+    for (std::size_t i = 0; i < N; ++i) std::memset(out.row_ptr(i), 0, d_v * sizeof(double));
+  }
+  double* logits = arena.alloc<double>(N);
+  for (std::size_t h = 0; h < H; ++h) {
+    const std::size_t qh0 = h * qk_dim;
+    const std::size_t vh0 = h * v_dim;
+    for (std::size_t i = 0; i < N; ++i) {
+      const double* qi = Q.row_ptr(i) + qh0;
+      double max_z = -1e300;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double* kj = K.row_ptr(j) + qh0;
+        double dot = bias(i * N + j, h);
+        for (std::size_t m = 0; m < qk_dim; ++m) dot += qi[m] * kj[m];
+        logits[j] = dot;
+        if (dot > max_z) max_z = dot;
+      }
+      double sum_e = 0.0;
+      for (std::size_t j = 0; j < N; ++j) {
+        logits[j] = std::exp(logits[j] - max_z);
+        sum_e += logits[j];
+      }
+      const double inv_s = 1.0 / sum_e;
+      double* oi = out.row_ptr(i) + vh0;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double p = logits[j] * inv_s;
+        if (probs_h_n_n_out) probs_h_n_n_out[(h * N + i) * N + j] = p;
+        const double* vj = V.row_ptr(j) + vh0;
+        for (std::size_t d = 0; d < v_dim; ++d) oi[d] += p * vj[d];
+      }
+    }
+  }
+}
+
+// Reverse-mode VJP of pair-biased multi-head attention from cached softmax probs P [H, N, N].
+// Accumulates into dQ, dK, dV, dBias (which must be zeroed or valid prior to call).
+void eval_biased_attention_vjp(core::ConstMatrixView Q,
+                               core::ConstMatrixView K,
+                               core::ConstMatrixView V,
+                               const double* P_h_n_n,
+                               core::ConstMatrixView dOut,
+                               std::size_t H,
+                               std::size_t qk_dim,
+                               std::size_t v_dim,
+                               core::MatrixView<double> dQ,
+                               core::MatrixView<double> dK,
+                               core::MatrixView<double> dV,
+                               core::MatrixView<double> dBias,
+                               core::Arena& arena) noexcept {
+  core::ArenaScope scope(arena);
+  const std::size_t N = Q.rows();
+  double* dP = arena.alloc<double>(N);
+  for (std::size_t h = 0; h < H; ++h) {
+    const std::size_t qh0 = h * qk_dim;
+    const std::size_t vh0 = h * v_dim;
+    for (std::size_t i = 0; i < N; ++i) {
+      const double* p_row = P_h_n_n + (h * N + i) * N;
+      const double* doi = dOut.row_ptr(i) + vh0;
+      double dot_p = 0.0;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double* vj = V.row_ptr(j) + vh0;
+        double dp = 0.0;
+        for (std::size_t d = 0; d < v_dim; ++d) {
+          dp += doi[d] * vj[d];
+          dV(j, vh0 + d) += p_row[j] * doi[d];
+        }
+        dP[j] = dp;
+        dot_p += p_row[j] * dp;
+      }
+      const double* qi = Q.row_ptr(i) + qh0;
+      double* dqi = dQ.row_ptr(i) + qh0;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double dz = p_row[j] * (dP[j] - dot_p);
+        dBias(i * N + j, h) += dz;
+        const double* kj = K.row_ptr(j) + qh0;
+        double* dkj = dK.row_ptr(j) + qh0;
+        for (std::size_t m = 0; m < qk_dim; ++m) {
+          dqi[m] += dz * kj[m];
+          dkj[m] += dz * qi[m];
+        }
+      }
+    }
+  }
+}
+
+// Pair metric derivatives for v = R[j] - R[i]:
+// Returns J_i[c][a] = d v_a / d r~_{i, c}, J_j[c][a] = d v_a / d r~_{j, c}.
+inline void get_pair_jacobians(std::size_t i,
+                               std::size_t j,
+                               const double* metric_chol_LT,
+                               double Ji[3][3],
+                               double Jj[3][3]) noexcept {
+  if (!metric_chol_LT) {
+    for (int c = 0; c < 3; ++c) {
+      for (int a = 0; a < 3; ++a) {
+        Ji[c][a] = (c == a) ? -1.0 : 0.0;
+        Jj[c][a] = (c == a) ? 1.0 : 0.0;
+      }
+    }
+  } else {
+    // metric_chol_LT stores N_e blocks of 3x3 row-major L_e where (L_e)_{a, c} = d r_{e, a} / d r~_{e, c}
+    const double* Li = metric_chol_LT + i * 9;
+    const double* Lj = metric_chol_LT + j * 9;
+    for (int c = 0; c < 3; ++c) {
+      for (int a = 0; a < 3; ++a) {
+        Ji[c][a] = -Li[a * 3 + c];
+        Jj[c][a] = Lj[a * 3 + c];
+      }
+    }
+  }
+}
+
+// Evaluate 8-plane (coord_dim = 6: planes 0..2 = electron i, planes 3..5 = electron j)
+// pair-sparse smooth RBF features [N*N, 32] (zeros on diagonal i == j).
+void build_pair_rbf_8plane_jet(core::ConstMatrixView R_ne3,
+                               const std::vector<double>& spins,
+                               const double* metric_chol_LT,
+                               core::jet::JetView<double> pair_rbf_8p) noexcept {
+  const std::size_t N = R_ne3.rows();
+  pair_rbf_8p.set_zero();
+  double vals[kNumRbfPerSpin], d1[kNumRbfPerSpin], d2[kNumRbfPerSpin];
+  double Ji[3][3], Jj[3][3];
+
+  for (std::size_t i = 0; i < N; ++i) {
+    for (std::size_t j = 0; j < N; ++j) {
+      if (i == j) continue;
+      const std::size_t p = i * N + j;
+      const double vx = R_ne3(j, 0) - R_ne3(i, 0);
+      const double vy = R_ne3(j, 1) - R_ne3(i, 1);
+      const double vz = R_ne3(j, 2) - R_ne3(i, 2);
+      const double v[3] = {vx, vy, vz};
+      const double u = vx * vx + vy * vy + vz * vz;
+      eval_rbf_16(u, vals, d1, d2);
+
+      get_pair_jacobians(i, j, metric_chol_LT, Ji, Jj);
+      double du_i[3] = {0.0, 0.0, 0.0};
+      double du_j[3] = {0.0, 0.0, 0.0};
+      double du_lap = 0.0;
+      double du_sq = 0.0;
+      for (int c = 0; c < 3; ++c) {
+        double gi = 0.0, gj = 0.0;
+        for (int a = 0; a < 3; ++a) {
+          gi += v[a] * Ji[c][a];
+          gj += v[a] * Jj[c][a];
+          du_lap += 2.0 * (Ji[c][a] * Ji[c][a] + Jj[c][a] * Jj[c][a]);
+        }
+        du_i[c] = 2.0 * gi;
+        du_j[c] = 2.0 * gj;
+        du_sq += du_i[c] * du_i[c] + du_j[c] * du_j[c];
+      }
+
+      const std::size_t ch_off = (spins[i] * spins[j] > 0.0) ? 0 : kNumRbfPerSpin;
+      double* vp = pair_rbf_8p.val_matrix().row_ptr(p) + ch_off;
+      double* lp = pair_rbf_8p.lap_matrix().row_ptr(p) + ch_off;
+      for (std::size_t m = 0; m < kNumRbfPerSpin; ++m) {
+        vp[m] = vals[m];
+        lp[m] = d1[m] * du_lap + d2[m] * du_sq;
+      }
+      for (int c = 0; c < 3; ++c) {
+        double* gip = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(p) + ch_off;
+        double* gjp = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(3 + c)).row_ptr(p) + ch_off;
+        for (std::size_t m = 0; m < kNumRbfPerSpin; ++m) {
+          gip[m] = du_i[c] * d1[m];
+          gjp[m] = du_j[c] * d1[m];
+        }
+      }
+    }
+  }
+}
+
+// Sparse-qk (5-plane q, k, v) + pair-sparse (8-plane b) multi-head attention Forward-Laplacian
+// into full (3N+2)-plane output `out` [N, H * v_dim]. Exact port of `_sparse_qk_bias_attention_forward_laplacian`.
+void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
+                                  core::jet::ConstJetView k_5p,
+                                  core::jet::ConstJetView v_5p,
+                                  core::jet::ConstJetView b_8p,
+                                  std::size_t H,
+                                  std::size_t qk_dim,
+                                  std::size_t v_dim,
+                                  core::jet::JetView<double> out,
+                                  core::Arena& arena) noexcept {
+  core::ArenaScope scope(arena);
+  const std::size_t N = q_5p.num_tokens();
+  out.set_zero();
+
+  double* s_arr = arena.alloc<double>(N);
+  double* dqk = arena.alloc<double>(3 * N);
+  double* qdk = arena.alloc<double>(3 * N);
+  double* dqk_c = arena.alloc<double>(3 * N);
+  double* lz = arena.alloc<double>(N);
+  double* inner = arena.alloc<double>(N);
+  double* ls = arena.alloc<double>(N);
+  double* o_row = arena.alloc<double>(v_dim);
+
+  for (std::size_t h = 0; h < H; ++h) {
+    const std::size_t qh0 = h * qk_dim;
+    const std::size_t vh0 = h * v_dim;
+
+    for (std::size_t i = 0; i < N; ++i) {
+      const double* qix = q_5p.val_matrix().row_ptr(i) + qh0;
+      const double* qil = q_5p.lap_matrix().row_ptr(i) + qh0;
+      const double* qig[3] = {
+          q_5p.grad_matrix(0).row_ptr(i) + qh0,
+          q_5p.grad_matrix(1).row_ptr(i) + qh0,
+          q_5p.grad_matrix(2).row_ptr(i) + qh0,
+      };
+
+      // Logits z_ij & softmax s_ij
+      double max_z = -1e300;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
+        double z = b_8p.val_matrix()(i * N + j, h);
+        for (std::size_t m = 0; m < qk_dim; ++m) z += qix[m] * kjx[m];
+        s_arr[j] = z;
+        if (z > max_z) max_z = z;
+      }
+      double sum_e = 0.0;
+      for (std::size_t j = 0; j < N; ++j) {
+        s_arr[j] = std::exp(s_arr[j] - max_z);
+        sum_e += s_arr[j];
+      }
+      const double inv_sum = 1.0 / sum_e;
+      for (std::size_t j = 0; j < N; ++j) s_arr[j] *= inv_sum;
+
+      // Primal output o_i
+      std::memset(o_row, 0, v_dim * sizeof(double));
+      for (std::size_t j = 0; j < N; ++j) {
+        const double sij = s_arr[j];
+        const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
+        for (std::size_t d = 0; d < v_dim; ++d) o_row[d] += sij * vjx[d];
+      }
+      std::memcpy(out.val_matrix().row_ptr(i) + vh0, o_row, v_dim * sizeof(double));
+
+      // dqk[c, j] (e == i), qdk[c, j] (e == j), and lz[j]
+      for (std::size_t j = 0; j < N; ++j) {
+        const std::size_t p = i * N + j;
+        const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
+        const double* kjl = k_5p.lap_matrix().row_ptr(j) + qh0;
+        double lzj = b_8p.lap_matrix()(p, h);
+        for (std::size_t m = 0; m < qk_dim; ++m) lzj += qil[m] * kjx[m] + qix[m] * kjl[m];
+
+        for (int c = 0; c < 3; ++c) {
+          const double* kjg = k_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + qh0;
+          double d_q = b_8p.grad_matrix(static_cast<std::size_t>(c))(p, h);
+          double d_k = b_8p.grad_matrix(static_cast<std::size_t>(3 + c))(p, h);
+          for (std::size_t m = 0; m < qk_dim; ++m) {
+            d_q += qig[c][m] * kjx[m];
+            d_k += qix[m] * kjg[m];
+            if (j == i) lzj += 2.0 * qig[c][m] * kjg[m];
+          }
+          dqk[c * N + j] = d_q;
+          qdk[c * N + j] = d_k;
+        }
+        lz[j] = lzj;
+      }
+
+      // Center dqk along j: dqk_c = dqk - sum_m s_im dqk_im
+      for (int c = 0; c < 3; ++c) {
+        double mean_dq = 0.0;
+        for (std::size_t j = 0; j < N; ++j) mean_dq += s_arr[j] * dqk[c * N + j];
+        for (std::size_t j = 0; j < N; ++j) dqk_c[c * N + j] = dqk[c * N + j] - mean_dq;
+      }
+
+      // Softmax quadratic term d_quad & ls
+      double sum_s2_qdk2 = 0.0;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double q2 = qdk[0 * N + j] * qdk[0 * N + j] +
+                          qdk[1 * N + j] * qdk[1 * N + j] +
+                          qdk[2 * N + j] * qdk[2 * N + j];
+        sum_s2_qdk2 += s_arr[j] * s_arr[j] * q2;
+      }
+      const double s_ii = s_arr[i];
+      double mean_inner = 0.0;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double q2 = qdk[0 * N + j] * qdk[0 * N + j] +
+                          qdk[1 * N + j] * qdk[1 * N + j] +
+                          qdk[2 * N + j] * qdk[2 * N + j];
+        const double dqc2 = dqk_c[0 * N + j] * dqk_c[0 * N + j] +
+                            dqk_c[1 * N + j] * dqk_c[1 * N + j] +
+                            dqk_c[2 * N + j] * dqk_c[2 * N + j];
+        double cross = 0.0;
+        for (int c = 0; c < 3; ++c) {
+          cross += dqk_c[c * N + j] * (-s_ii * qdk[c * N + i]);
+          if (j == i) cross += dqk_c[c * N + i] * qdk[c * N + i];
+        }
+        const double dq = (1.0 - 2.0 * s_arr[j]) * q2 + sum_s2_qdk2 + dqc2 + 2.0 * cross;
+        inner[j] = lz[j] + dq;
+        mean_inner += s_arr[j] * inner[j];
+      }
+      for (std::size_t j = 0; j < N; ++j) ls[j] = s_arr[j] * (inner[j] - mean_inner);
+
+      // First derivative do[e*3+c, i, h, d]
+      for (std::size_t e = 0; e < N; ++e) {
+        const double* vex = v_5p.val_matrix().row_ptr(e) + vh0;
+        const double sie = s_arr[e];
+        for (int c = 0; c < 3; ++c) {
+          const double s_q = sie * qdk[c * N + e];
+          const double* veg = v_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(e) + vh0;
+          double* dst = out.grad_matrix(e * 3 + static_cast<std::size_t>(c)).row_ptr(i) + vh0;
+          for (std::size_t d = 0; d < v_dim; ++d) {
+            dst[d] += s_q * (vex[d] - o_row[d]) + sie * veg[d];
+          }
+        }
+      }
+      // Diagonal e == i contribution from dqk_c
+      for (int c = 0; c < 3; ++c) {
+        double* dst = out.grad_matrix(i * 3 + static_cast<std::size_t>(c)).row_ptr(i) + vh0;
+        for (std::size_t j = 0; j < N; ++j) {
+          const double w = s_arr[j] * dqk_c[c * N + j];
+          const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
+          for (std::size_t d = 0; d < v_dim; ++d) dst[d] += w * vjx[d];
+        }
+      }
+
+      // Laplacian lo[i, h, d]
+      double* l_dst = out.lap_matrix().row_ptr(i) + vh0;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double sij = s_arr[j];
+        const double lsj = ls[j];
+        const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
+        const double* vjl = v_5p.lap_matrix().row_ptr(j) + vh0;
+        for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += lsj * vjx[d] + sij * vjl[d];
+        for (int c = 0; c < 3; ++c) {
+          double c_diag = (1.0 - sij) * qdk[c * N + j];
+          if (j == i) c_diag += dqk_c[c * N + i];
+          const double w2 = 2.0 * sij * c_diag;
+          const double* vjg = v_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + vh0;
+          for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += w2 * vjg[d];
+        }
+      }
+    }
+  }
+}
+
+// Factored dense-q (full (3N+2)-plane q) + 1e-sparse k, v (5-plane) + pair-sparse b (8-plane)
+// attention Forward-Laplacian, accumulating into `out` [N, H * v_dim].
+// Exact port of `_factored_dense_q_bias_attention_forward_laplacian` (O(H N^2 (d_qk^2 + d_qk d_v))).
+void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
+                                               core::jet::ConstJetView k_5p,
+                                               core::jet::ConstJetView v_5p,
+                                               core::jet::ConstJetView b_8p,
+                                               std::size_t H,
+                                               std::size_t qk_dim,
+                                               std::size_t v_dim,
+                                               core::jet::JetView<double> out,
+                                               core::Arena& arena) noexcept {
+  core::ArenaScope scope(arena);
+  const std::size_t N = q_full.num_tokens();
+  const std::size_t D = 3 * N;
+
+  double* s_arr = arena.alloc<double>(N);
+  double* o_row = arena.alloc<double>(v_dim);
+  double* k_bar = arena.alloc<double>(qk_dim);
+  double* m_cov = arena.alloc<double>(qk_dim * v_dim);
+  double* g_cov = arena.alloc<double>(qk_dim * qk_dim);
+  double* b_j = arena.alloc<double>(3 * N);
+  double* a_c = arena.alloc<double>(3 * N);
+  double* u_bar = arena.alloc<double>(qk_dim);
+  double* c_coeff = arena.alloc<double>(qk_dim);
+  double* c_q_diag = arena.alloc<double>(3 * N);
+  double* inner_rem = arena.alloc<double>(N);
+  double* ls_rem = arena.alloc<double>(N);
+  double* c_q_i = arena.alloc<double>(3 * N);
+
+  for (std::size_t h = 0; h < H; ++h) {
+    const std::size_t qh0 = h * qk_dim;
+    const std::size_t vh0 = h * v_dim;
+
+    for (std::size_t i = 0; i < N; ++i) {
+      const double* qix = q_full.val_matrix().row_ptr(i) + qh0;
+      const double* qil = q_full.lap_matrix().row_ptr(i) + qh0;
+
+      // 1. Logits & softmax
+      double max_z = -1e300;
+      for (std::size_t j = 0; j < N; ++j) {
+        const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
+        double z = b_8p.val_matrix()(i * N + j, h);
+        for (std::size_t m = 0; m < qk_dim; ++m) z += qix[m] * kjx[m];
+        s_arr[j] = z;
+        if (z > max_z) max_z = z;
+      }
+      double sum_e = 0.0;
+      for (std::size_t j = 0; j < N; ++j) {
+        s_arr[j] = std::exp(s_arr[j] - max_z);
+        sum_e += s_arr[j];
+      }
+      const double inv_s = 1.0 / sum_e;
+      for (std::size_t j = 0; j < N; ++j) s_arr[j] *= inv_s;
+
+      // 2. o_row, k_bar, m_cov[m, d] = sum_j s_ij k_jm v_jd - k_bar_m o_d
+      std::memset(o_row, 0, v_dim * sizeof(double));
+      std::memset(k_bar, 0, qk_dim * sizeof(double));
+      std::memset(m_cov, 0, qk_dim * v_dim * sizeof(double));
+      for (std::size_t j = 0; j < N; ++j) {
+        const double sij = s_arr[j];
+        const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
+        const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
+        for (std::size_t d = 0; d < v_dim; ++d) o_row[d] += sij * vjx[d];
+        for (std::size_t m = 0; m < qk_dim; ++m) {
+          const double sk = sij * kjx[m];
+          k_bar[m] += sk;
+          double* mc_m = m_cov + m * v_dim;
+          for (std::size_t d = 0; d < v_dim; ++d) mc_m[d] += sk * vjx[d];
+        }
+      }
+      for (std::size_t m = 0; m < qk_dim; ++m) {
+        double* mc_m = m_cov + m * v_dim;
+        for (std::size_t d = 0; d < v_dim; ++d) mc_m[d] -= k_bar[m] * o_row[d];
+      }
+      double* out_v = out.val_matrix().row_ptr(i) + vh0;
+      for (std::size_t d = 0; d < v_dim; ++d) out_v[d] += o_row[d];
+
+      // 3. b_j_term[c, j] = q_i . dk_j[c] + b.g_j[c, i, j], and a_c[c, j] = b.g_i - sum_m s b.g_i
+      for (int c = 0; c < 3; ++c) {
+        double mean_bi = 0.0;
+        for (std::size_t j = 0; j < N; ++j) {
+          const std::size_t p = i * N + j;
+          const double* kjg = k_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + qh0;
+          double bj = b_8p.grad_matrix(static_cast<std::size_t>(3 + c))(p, h);
+          for (std::size_t m = 0; m < qk_dim; ++m) bj += qix[m] * kjg[m];
+          b_j[c * N + j] = bj;
+          const double bi = b_8p.grad_matrix(static_cast<std::size_t>(c))(p, h);
+          a_c[c * N + j] = bi;
+          mean_bi += s_arr[j] * bi;
+        }
+        for (std::size_t j = 0; j < N; ++j) a_c[c * N + j] -= mean_bi;
+      }
+
+      // 4. First derivative do[e*3+c, i, h, d] += q_jac[e*3+c, i] @ m_cov + kv + b_diag
+      for (std::size_t e = 0; e < N; ++e) {
+        const double sie = s_arr[e];
+        const double* vex = v_5p.val_matrix().row_ptr(e) + vh0;
+        for (int c = 0; c < 3; ++c) {
+          const std::size_t ec = e * 3 + static_cast<std::size_t>(c);
+          const double* qg = q_full.grad_matrix(ec).row_ptr(i) + qh0;
+          const double* veg = v_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(e) + vh0;
+          const double s_sm = sie * b_j[c * N + e];
+          double* dst = out.grad_matrix(ec).row_ptr(i) + vh0;
+          for (std::size_t d = 0; d < v_dim; ++d) {
+            double acc = s_sm * (vex[d] - o_row[d]) + sie * veg[d];
+            for (std::size_t m = 0; m < qk_dim; ++m) acc += qg[m] * m_cov[m * v_dim + d];
+            dst[d] += acc;
+          }
+        }
+      }
+      // Diagonal e == i contribution from a_c
+      for (int c = 0; c < 3; ++c) {
+        double* dst = out.grad_matrix(i * 3 + static_cast<std::size_t>(c)).row_ptr(i) + vh0;
+        for (std::size_t j = 0; j < N; ++j) {
+          const double w = s_arr[j] * a_c[c * N + j];
+          const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
+          for (std::size_t d = 0; d < v_dim; ++d) dst[d] += w * vjx[d];
+        }
+      }
+
+      // 5. g_cov[m, n] = sum_{ec} q_jac[ec, i, m] * q_jac[ec, i, n]
+      std::memset(g_cov, 0, qk_dim * qk_dim * sizeof(double));
+      for (std::size_t ec = 0; ec < D; ++ec) {
+        const double* qg = q_full.grad_matrix(ec).row_ptr(i) + qh0;
+        for (std::size_t m = 0; m < qk_dim; ++m) {
+          const double qgm = qg[m];
+          double* gc_m = g_cov + m * qk_dim;
+          for (std::size_t n = 0; n < qk_dim; ++n) gc_m[n] += qgm * qg[n];
+        }
+      }
+
+      // 6. u_bar[m] = sum_{e,c} s_small[c, e] * q_jac[e*3+c, i, m], c_coeff -> lo_linear_k
+      std::memset(u_bar, 0, qk_dim * sizeof(double));
+      for (std::size_t e = 0; e < N; ++e) {
+        for (int c = 0; c < 3; ++c) {
+          const double s_sm = s_arr[e] * b_j[c * N + e];
+          const double* qg = q_full.grad_matrix(e * 3 + static_cast<std::size_t>(c)).row_ptr(i) + qh0;
+          for (std::size_t m = 0; m < qk_dim; ++m) u_bar[m] += s_sm * qg[m];
+        }
+      }
+      for (std::size_t m = 0; m < qk_dim; ++m) {
+        double gk_m = 0.0;
+        for (std::size_t n = 0; n < qk_dim; ++n) gk_m += g_cov[m * qk_dim + n] * k_bar[n];
+        c_coeff[m] = qil[m] - 2.0 * gk_m - 2.0 * u_bar[m];
+      }
+      double* l_dst = out.lap_matrix().row_ptr(i) + vh0;
+      for (std::size_t d = 0; d < v_dim; ++d) {
+        double acc = 0.0;
+        for (std::size_t m = 0; m < qk_dim; ++m) acc += c_coeff[m] * m_cov[m * v_dim + d];
+        l_dst[d] += acc;
+      }
+
+      // 7. c_q_diag[c, j] & c_q_i[c, j] & inner_rem[j]
+      double qgi_kbar[3] = {0.0, 0.0, 0.0};
+      for (int c = 0; c < 3; ++c) {
+        const double* qgi = q_full.grad_matrix(i * 3 + static_cast<std::size_t>(c)).row_ptr(i) + qh0;
+        for (std::size_t m = 0; m < qk_dim; ++m) qgi_kbar[c] += qgi[m] * k_bar[m];
+      }
+
+      const double s_ii = s_arr[i];
+      double mean_ir = 0.0;
+      for (std::size_t j = 0; j < N; ++j) {
+        const std::size_t p = i * N + j;
+        const double* kjx = k_5p.val_matrix().row_ptr(j) + qh0;
+        const double* kjl = k_5p.lap_matrix().row_ptr(j) + qh0;
+
+        double q_kl = 0.0;
+        double g_k2 = 0.0;
+        for (std::size_t m = 0; m < qk_dim; ++m) {
+          q_kl += qix[m] * kjl[m];
+          double gk = 0.0;
+          for (std::size_t n = 0; n < qk_dim; ++n) gk += g_cov[m * qk_dim + n] * kjx[n];
+          g_k2 += kjx[m] * gk;
+        }
+
+        double qg_kj = 0.0;
+        double bj_sq = 0.0;
+        double bj_cqd = 0.0;
+        double ac_sq = 0.0;
+        double ac_cqi = 0.0;
+        double ac_bii = 0.0;
+        for (int c = 0; c < 3; ++c) {
+          const double* qgj = q_full.grad_matrix(j * 3 + static_cast<std::size_t>(c)).row_ptr(i) + qh0;
+          const double* qgi = q_full.grad_matrix(i * 3 + static_cast<std::size_t>(c)).row_ptr(i) + qh0;
+          const double* kjg = k_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + qh0;
+          double cqd = 0.0;
+          double cqi = -qgi_kbar[c];
+          for (std::size_t m = 0; m < qk_dim; ++m) {
+            qg_kj += qgj[m] * kjg[m];
+            cqd += qgj[m] * (kjx[m] - k_bar[m]);
+            cqi += qgi[m] * kjx[m];
+          }
+          c_q_diag[c * N + j] = cqd;
+          c_q_i[c * N + j] = cqi;
+          const double bj = b_j[c * N + j];
+          const double ac = a_c[c * N + j];
+          const double bii = b_j[c * N + i];
+          bj_sq += bj * bj;
+          bj_cqd += bj * cqd;
+          ac_sq += ac * ac;
+          ac_cqi += ac * cqi;
+          ac_bii += ac * (-s_ii * bii);
+          if (j == i) ac_bii += ac * bii;
+        }
+
+        inner_rem[j] = q_kl + 2.0 * qg_kj + g_k2 + 2.0 * bj_cqd +
+                       (1.0 - 2.0 * s_arr[j]) * bj_sq +
+                       b_8p.lap_matrix()(p, h) + ac_sq + 2.0 * ac_cqi + 2.0 * ac_bii;
+        mean_ir += s_arr[j] * inner_rem[j];
+      }
+
+      for (std::size_t j = 0; j < N; ++j) ls_rem[j] = s_arr[j] * (inner_rem[j] - mean_ir);
+
+      for (std::size_t j = 0; j < N; ++j) {
+        const double sij = s_arr[j];
+        const double lsj = ls_rem[j];
+        const double* vjx = v_5p.val_matrix().row_ptr(j) + vh0;
+        const double* vjl = v_5p.lap_matrix().row_ptr(j) + vh0;
+        for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += lsj * vjx[d] + sij * vjl[d];
+        for (int c = 0; c < 3; ++c) {
+          double cd = c_q_diag[c * N + j] + (1.0 - sij) * b_j[c * N + j];
+          if (j == i) cd += a_c[c * N + i];
+          const double w2 = 2.0 * sij * cd;
+          const double* vjg = v_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(j) + vh0;
+          for (std::size_t d = 0; d < v_dim; ++d) l_dst[d] += w2 * vjg[d];
+        }
+      }
+    }
+  }
+}
+
+// Compute 5-plane isotropic/general envelope for a single electron and multiply in-place
+// into a 5-plane orbital Jet `orb_5p` (`[1, D_out]` or token `i_local` of `[n_spin, D_out]`).
+void eval_envelope_5plane_and_mul(const EnvelopeSpec& spec,
+                                  std::size_t ch_idx,
+                                  const double* theta,
+                                  std::size_t i_local,
+                                  core::jet::ConstJetView ae_loc_5p,
+                                  core::jet::ConstJetView rae_loc_5p,
+                                  core::jet::JetView<double> orb_5p,
+                                  core::Arena& arena) {
+  core::ArenaScope scope(arena);
+  const std::size_t D_out = spec.channels[ch_idx].out_dim;
+  // Build a 1-token 5-plane temporary initialized to 1, fuse envelope, then multiply!
+  // Actually for 1-token 5-plane: `fuse_envelope_electron_jet_sparse` works on (D+2)-plane where
+  // D = 3 and i_global = 0! Let's verify: D = 3, i_local = 0, i_global = 0 -> exact 5-plane!
+  core::jet::JetView<double> env_5p = core::jet::make_arena_jet(arena, 3, 1, D_out, true);
+  for (std::size_t m = 0; m < D_out; ++m) env_5p.val_ptr()[m] = 1.0;
+  fuse_envelope_electron_jet_sparse(
+      spec, ch_idx, theta, /*i_local=*/0, /*i_global=*/0,
+      ae_loc_5p, rae_loc_5p, /*complex_interleaved=*/false, env_5p, arena);
+
+  double* ox = orb_5p.val_matrix().row_ptr(i_local);
+  double* ol = orb_5p.lap_matrix().row_ptr(i_local);
+  double* og[3] = {
+      orb_5p.grad_matrix(0).row_ptr(i_local),
+      orb_5p.grad_matrix(1).row_ptr(i_local),
+      orb_5p.grad_matrix(2).row_ptr(i_local),
+  };
+  const double* ex = env_5p.val_ptr();
+  const double* el = env_5p.lap_ptr();
+  const double* eg[3] = {env_5p.grad_ptr(0), env_5p.grad_ptr(1), env_5p.grad_ptr(2)};
+
+  for (std::size_t m = 0; m < D_out; ++m) {
+    const double a = ox[m];
+    const double b = ex[m];
+    double gdot = 0.0;
+    for (int c = 0; c < 3; ++c) {
+      gdot += og[c][m] * eg[c][m];
+      og[c][m] = og[c][m] * b + a * eg[c][m];
+    }
+    ox[m] = a * b;
+    ol[m] = ol[m] * b + a * el[m] + 2.0 * gdot;
+  }
+}
+
+}  // namespace
+
+// =============================================================================
+// Constructor: Strict JAX Alphabetical PyTree Parameter Layout
+// =============================================================================
+
+NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
+                                                 NodusFormerConfig cfg,
+                                                 std::uint64_t init_seed)
+    : sys_(std::move(sys)), cfg_(std::move(cfg)) {
+  if (sys_.num_electrons() == 0) {
+    throw std::invalid_argument("NodusFormerWavefunction: System has zero electrons");
+  }
+  if (sys_.ndim != 3) {
+    throw std::invalid_argument("NodusFormerWavefunction: Only ndim == 3 is supported");
+  }
+  if (sys_.pbc.enabled) {
+    throw std::invalid_argument("NodusFormerWavefunction: PBC (lattice) is not supported");
+  }
+  if (cfg_.num_layers < 1) {
+    throw std::invalid_argument("NodusFormerWavefunction: num_layers must be >= 1");
+  }
+  if (cfg_.lowrank_rank < 1) {
+    throw std::invalid_argument("NodusFormerWavefunction: lowrank_rank must be >= 1");
+  }
+  if (cfg_.pair_jastrow_r0 <= 0.0) {
+    throw std::invalid_argument("NodusFormerWavefunction: pair_jastrow_r0 must be > 0");
+  }
+  if (EnvelopeSpec::stage_for(cfg_.envelope.kind) != EnvelopeApplyStage::kPreDeterminant) {
+    throw std::invalid_argument("NodusFormerWavefunction: requires PRE_DETERMINANT envelope");
+  }
+
+  atoms_tensor_ = sys_.atom_coords_tensor();
+  spins_ = sys_.canonical_spins();
+  num_states_ = (cfg_.states > 0) ? cfg_.states : 1;
+
+  const std::size_t ne = sys_.num_electrons();
+  const std::size_t k_tot = cfg_.determinants * num_states_;
+  const std::size_t R = cfg_.lowrank_rank;
+  const std::size_t d_g = cfg_.embed_dim;
+  const std::size_t d_a = cfg_.num_heads * cfg_.heads_dim;
+  const std::size_t d_qk = cfg_.num_heads * cfg_.qk_dim;
+
+  lay_.num_states = num_states_;
+  lay_.k_tot = k_tot;
+  lay_.many_body_dim = d_a;
+  lay_.feat_spec = FeatureLayerSpec::from_system(sys_, cfg_.feature_layer);
+
+  // Active spin channels
+  std::size_t off_s = 0;
+  for (int sc : sys_.nspins) {
+    if (sc > 0) {
+      lay_.active_spin_counts.push_back(static_cast<std::size_t>(sc));
+      lay_.active_spin_offsets.push_back(off_s);
+      off_s += static_cast<std::size_t>(sc);
+    }
+  }
+
+  // Resolve dense_steps (deduplicated, preserving order)
+  std::vector<std::size_t> raw_dense = cfg_.dense_steps;
+  if (raw_dense.empty() && cfg_.num_layers > 1) {
+    std::size_t mid = (cfg_.num_layers / 2 > 1) ? (cfg_.num_layers / 2 - 1) : 1;
+    raw_dense.push_back(mid);
+    raw_dense.push_back(cfg_.num_layers - 1);
+  }
+  std::unordered_set<std::size_t> seen_ds;
+  for (std::size_t s : raw_dense) {
+    if (s == 0 || s >= cfg_.num_layers) {
+      throw std::invalid_argument("NodusFormerWavefunction: dense_steps must satisfy 0 < s < num_layers");
+    }
+    if (seen_ds.insert(s).second) lay_.dense_steps.push_back(s);
+  }
+  cfg_.dense_steps = lay_.dense_steps;
+
+  core::PCG64 rng(init_seed);
+  std::size_t cur_offset = 0;
+
+  auto alloc_linear = [&](const std::string& name,
+                          std::size_t in_d,
+                          std::size_t out_d,
+                          std::size_t repeat_cnt,
+                          bool bias,
+                          double w_scale,
+                          double b_std,
+                          LinearRef& ref) {
+    ref.in_dim = in_d;
+    ref.out_dim = out_d;
+    ref.has_bias = bias;
+    const std::size_t sz_b = bias ? out_d : 0;
+    const std::size_t sz_w = in_d * out_d;
+    if (bias) {
+      ref.off_b = cur_offset;
+      const std::size_t b0 = theta_.size();
+      theta_.resize(b0 + sz_b, 0.0);
+      if (b_std > 0.0) rng.fill_normal(theta_.data() + b0, sz_b, 0.0, b_std);
+      cur_offset += sz_b;
+    }
+    ref.off_w = cur_offset;
+    const std::size_t w0 = theta_.size();
+    theta_.resize(w0 + sz_w);
+    rng.fill_normal(theta_.data() + w0, sz_w, 0.0,
+                    w_scale / std::sqrt(static_cast<double>(in_d)));
+    cur_offset += sz_w;
+
+    ref.blk_idx = blocks_.size();
+    ParamBlockMeta b;
+    b.name = name;
+    b.offset = ref.off_w;
+    b.size = sz_w + sz_b;
+    b.in_dim = in_d;
+    b.out_dim = out_d;
+    b.repeat_count = repeat_cnt;
+    b.has_bias = bias;
+    b.bias_offset = ref.off_b;
+    b.weight_decay = true;
+    b.kfac_type = ParamBlockType::RepeatedDenseKronecker;
+    b.shape = {in_d, out_d};
+    blocks_.push_back(std::move(b));
+  };
+
+  auto alloc_scale = [&](const std::string& name, std::size_t dim, double init_val, ScaleRef& ref) {
+    ref.dim = dim;
+    ref.off = cur_offset;
+    ref.blk_idx = blocks_.size();
+    ParamBlockMeta b;
+    b.name = name;
+    b.offset = cur_offset;
+    b.size = dim;
+    b.weight_decay = false;
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.shape = {dim};
+    blocks_.push_back(std::move(b));
+    theta_.insert(theta_.end(), dim, init_val);
+    cur_offset += dim;
+  };
+
+  // =========================================================================
+  // STRICT JAX ALPHABETICAL PYTREE LEAF ORDER
+  // =========================================================================
+  const std::size_t n_ch = lay_.active_spin_counts.size();
+
+  // 1. `envelope_1e`
+  {
+    const std::size_t blk_start = blocks_.size();
+    std::vector<std::size_t> dims_1e(n_ch, k_tot * ne);
+    lay_.env_1e_spec = EnvelopeSpec::build(
+        sys_, cfg_.envelope, d_g, lay_.active_spin_counts, dims_1e,
+        cur_offset, blocks_, theta_);
+    for (std::size_t i = blk_start; i < blocks_.size(); ++i) {
+      if (blocks_[i].name.rfind("envelope/", 0) == 0) {
+        blocks_[i].name.replace(0, 9, "envelope_1e/");
+      }
+    }
+  }
+
+  // 2. `envelope_lr`
+  {
+    const std::size_t blk_start = blocks_.size();
+    std::vector<std::size_t> dims_lr(n_ch, k_tot * R);
+    lay_.env_lr_spec = EnvelopeSpec::build(
+        sys_, cfg_.envelope, d_a, lay_.active_spin_counts, dims_lr,
+        cur_offset, blocks_, theta_);
+    for (std::size_t i = blk_start; i < blocks_.size(); ++i) {
+      if (blocks_[i].name.rfind("envelope/", 0) == 0) {
+        blocks_[i].name.replace(0, 9, "envelope_lr/");
+      }
+    }
+  }
+
+  // 3. `jastrow`
+  lay_.jas_spec = JastrowSpec::build(sys_, cfg_.jastrow, cur_offset, blocks_, theta_);
+
+  // 4. `layers`:
+  //   4a. `layers/attn_l0/{k_w, pair_w, q_w, v_w}`
+  alloc_linear("layers/attn_l0/k_w", d_g, d_qk, ne, false, 1.0, 0.0, lay_.attn_l0.k_w);
+  alloc_linear("layers/attn_l0/pair_w", kPairFeatDim, cfg_.num_heads, ne * ne, false, 0.1, 0.0,
+               lay_.attn_l0.pair_w);
+  alloc_linear("layers/attn_l0/q_w", d_g, d_qk, ne, false, 1.0, 0.0, lay_.attn_l0.q_w);
+  alloc_linear("layers/attn_l0/v_w", d_g, d_a, ne, false, 1.0, 0.0, lay_.attn_l0.v_w);
+
+  //   4b. `layers/dense_attn/{d}/{k_w, pair_w, q_w, q_w_a, v_w}`
+  const std::size_t n_dense = lay_.dense_steps.size();
+  lay_.dense_attn.resize(n_dense);
+  for (std::size_t d = 0; d < n_dense; ++d) {
+    const std::string pfx = "layers/dense_attn/" + std::to_string(d) + "/";
+    alloc_linear(pfx + "k_w", d_g, d_qk, ne, false, 1.0, 0.0, lay_.dense_attn[d].k_w);
+    alloc_linear(pfx + "pair_w", kPairFeatDim, cfg_.num_heads, ne * ne, false, 0.1, 0.0,
+                 lay_.dense_attn[d].pair_w);
+    alloc_linear(pfx + "q_w", d_g, d_qk, ne, false, 1.0, 0.0, lay_.dense_attn[d].q_w);
+    alloc_linear(pfx + "q_w_a", d_a, d_qk, ne, false, 1.0, 0.0, lay_.dense_attn[d].q_w_a);
+    alloc_linear(pfx + "v_w", d_g, d_a, ne, false, 1.0, 0.0, lay_.dense_attn[d].v_w);
+  }
+
+  //   4c. `layers/dense_mlp/{d}/{b_a, w_aa, w_ga}` (EXACT alphabetical order!)
+  const double sc = 1.0 / std::sqrt(2.0);
+  lay_.dense_mlp.resize(n_dense);
+  for (std::size_t d = 0; d < n_dense; ++d) {
+    const std::string pfx = "layers/dense_mlp/" + std::to_string(d) + "/";
+    // `b_a` first in flat theta (zeros)
+    const std::size_t off_ba = cur_offset;
+    lay_.dense_mlp[d].off_b_a = off_ba;
+    theta_.insert(theta_.end(), d_a, 0.0);
+    cur_offset += d_a;
+
+    // `w_aa` second (no bias)
+    alloc_linear(pfx + "w_aa", d_a, d_a, ne, false, sc, 0.0, lay_.dense_mlp[d].w_aa);
+
+    // `w_ga` third, paired with `b_a` in KFAC!
+    LinearRef& wga = lay_.dense_mlp[d].w_ga;
+    wga.in_dim = d_g;
+    wga.out_dim = d_a;
+    wga.has_bias = true;
+    wga.off_b = off_ba;
+    wga.off_w = cur_offset;
+    const std::size_t sz_w = d_g * d_a;
+    const std::size_t w0 = theta_.size();
+    theta_.resize(w0 + sz_w);
+    rng.fill_normal(theta_.data() + w0, sz_w, 0.0, sc / std::sqrt(static_cast<double>(d_g)));
+    cur_offset += sz_w;
+    wga.blk_idx = blocks_.size();
+    {
+      ParamBlockMeta b;
+      b.name = pfx + "w_ga";
+      b.offset = wga.off_w;
+      b.size = sz_w + d_a;
+      b.in_dim = d_g;
+      b.out_dim = d_a;
+      b.repeat_count = ne;
+      b.has_bias = true;
+      b.bias_offset = off_ba;
+      b.weight_decay = true;
+      b.kfac_type = ParamBlockType::RepeatedDenseKronecker;
+      b.shape = {d_g, d_a};
+      blocks_.push_back(std::move(b));
+    }
+  }
+
+  //   4d. `layers/dense_norm_a/{d}/scale`
+  if (cfg_.use_layer_norm && n_dense > 0) {
+    lay_.dense_norm_a.resize(n_dense);
+    for (std::size_t d = 0; d < n_dense; ++d) {
+      alloc_scale("layers/dense_norm_a/" + std::to_string(d) + "/scale",
+                  d_a, 1.0, lay_.dense_norm_a[d]);
+    }
+  }
+
+  //   4e. `layers/embed`
+  alloc_linear("layers/embed", lay_.feat_spec.d1_in + 1, d_g, ne, false, 1.0, 0.0, lay_.embed);
+
+  //   4f. `layers/g0_scale/{t-1}`
+  if (cfg_.num_layers > 1) {
+    lay_.g0_scale.resize(cfg_.num_layers - 1);
+    for (std::size_t t = 1; t < cfg_.num_layers; ++t) {
+      alloc_scale("layers/g0_scale/" + std::to_string(t - 1), d_g, 0.1, lay_.g0_scale[t - 1]);
+    }
+  }
+
+  //   4g. `layers/mlp/{t}/{p}/{b, w}`
+  lay_.mlp.resize(cfg_.num_layers);
+  for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
+    const std::size_t n_mlp = cfg_.mlp_hidden_dims.size() + 1;
+    lay_.mlp[t].resize(n_mlp);
+    for (std::size_t p = 0; p < n_mlp; ++p) {
+      const std::size_t din = (p == 0) ? d_g : cfg_.mlp_hidden_dims[p - 1];
+      const std::size_t dout = (p < cfg_.mlp_hidden_dims.size()) ? cfg_.mlp_hidden_dims[p] : d_g;
+      alloc_linear("layers/mlp/" + std::to_string(t) + "/" + std::to_string(p),
+                   din, dout, ne, true, 1.0, 1.0, lay_.mlp[t][p]);
+    }
+  }
+
+  //   4h. `layers/norm_a0/scale` & `layers/norm_g/{t}/scale`
+  if (cfg_.use_layer_norm) {
+    alloc_scale("layers/norm_a0/scale", d_a, 1.0, lay_.norm_a0);
+    lay_.norm_g.resize(cfg_.num_layers);
+    for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
+      alloc_scale("layers/norm_g/" + std::to_string(t) + "/scale", d_g, 1.0, lay_.norm_g[t]);
+    }
+  }
+
+  // 5. `lowrank_v` (`(k_tot, R, N)`, Diagonal in KFAC)
+  {
+    const std::size_t sz_v = k_tot * R * ne;
+    lay_.off_lowrank_v = cur_offset;
+    lay_.blk_lowrank_v = blocks_.size();
+    const std::size_t v0 = theta_.size();
+    theta_.resize(v0 + sz_v);
+    rng.fill_normal(theta_.data() + v0, sz_v, 0.0, 1.0 / std::sqrt(static_cast<double>(R)));
+    cur_offset += sz_v;
+    ParamBlockMeta b;
+    b.name = "lowrank_v";
+    b.offset = lay_.off_lowrank_v;
+    b.size = sz_v;
+    b.weight_decay = true;
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.shape = {k_tot, R, ne};
+    blocks_.push_back(std::move(b));
+  }
+
+  // 6. `neural_jastrow/{b1, w1, w2, w_u}` (if enabled)
+  lay_.nj.enabled = cfg_.use_neural_pair_jastrow;
+  if (cfg_.use_neural_pair_jastrow) {
+    const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
+    const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
+    const std::size_t pair_in = kPairFeatDim + 2 * d_u;
+
+    // `b1` (zeros) + `w1` paired as bias+weight block
+    alloc_linear("neural_jastrow/w1", pair_in, d_h, ne * ne, true, 1.0, 0.0, lay_.nj.w1);
+    lay_.nj.off_b1 = lay_.nj.w1.off_b;
+    // `w2` (0.05x init)
+    alloc_linear("neural_jastrow/w2", d_h, 1, ne * ne, false, 0.05, 0.0, lay_.nj.w2);
+    // `w_u`
+    alloc_linear("neural_jastrow/w_u", d_g, d_u, ne, false, 1.0, 0.0, lay_.nj.w_u);
+  }
+
+  // 7. `orbital_1e/{c}/[b, w]`
+  lay_.orbital_1e.resize(n_ch);
+  for (std::size_t c = 0; c < n_ch; ++c) {
+    alloc_linear("orbital_1e/" + std::to_string(c), d_g, k_tot * ne,
+                 lay_.active_spin_counts[c], cfg_.bias_orbitals, 1.0, 1.0, lay_.orbital_1e[c]);
+  }
+
+  // 8. `orbital_lr/{c}/w` (0.2x init)
+  lay_.orbital_lr.resize(n_ch);
+  for (std::size_t c = 0; c < n_ch; ++c) {
+    alloc_linear("orbital_lr/" + std::to_string(c), d_a, k_tot * R,
+                 lay_.active_spin_counts[c], false, 0.2, 0.0, lay_.orbital_lr[c]);
+  }
+
+  assert(cur_offset == theta_.size());
+}
+
+void NodusFormerWavefunction::set_spins(std::vector<double> spins) {
+  if (spins.size() != sys_.num_electrons()) {
+    throw std::invalid_argument("NodusFormerWavefunction::set_spins: length mismatch");
+  }
+  spins_ = std::move(spins);
+}
+
+void NodusFormerWavefunction::get_params(double* out) const {
+  std::memcpy(out, theta_.data(), theta_.size() * sizeof(double));
+}
+
+void NodusFormerWavefunction::set_params(const double* in) {
+  std::memcpy(theta_.data(), in, theta_.size() * sizeof(double));
+}
+
+// =============================================================================
+// Primal Evaluation (`eval_orbitals`, `eval_log_psi`, `eval_states_log_psi`)
+// =============================================================================
+
+void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
+                                                   core::MatrixView<double> g_out,
+                                                   core::MatrixView<double> a_out,
+                                                   core::Arena& arena) const {
+  core::ArenaScope scope(arena);
+  const std::size_t N = sys_.num_electrons();
+  const std::size_t d_g = cfg_.embed_dim;
+  const std::size_t d_a = lay_.many_body_dim;
+  const std::size_t d_qk = cfg_.num_heads * cfg_.qk_dim;
+  const double inv_sqrt_qk = 1.0 / std::sqrt(static_cast<double>(cfg_.qk_dim));
+
+  // 1e features + spin
+  core::MatrixView<double> ae_f = core::make_arena_matrix<double>(arena, N, lay_.feat_spec.d1_in, false);
+  eval_input_features_primal(lay_.feat_spec, raw, ae_f, core::TensorView<double>{});
+
+  const std::size_t d_in = lay_.feat_spec.d1_in + 1;
+  core::MatrixView<double> feat = core::make_arena_matrix<double>(arena, N, d_in, false);
+  for (std::size_t i = 0; i < N; ++i) {
+    std::memcpy(feat.row_ptr(i), ae_f.row_ptr(i), lay_.feat_spec.d1_in * sizeof(double));
+    feat(i, lay_.feat_spec.d1_in) = spins_[i];
+  }
+
+  // g0 = feat @ embed
+  core::MatrixView<double> g0 = core::make_arena_matrix<double>(arena, N, d_g, false);
+  core::linalg::gemm(feat, core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g), g0);
+  std::memcpy(g_out.data(), g0.data(), N * d_g * sizeof(double));
+
+  // Pair RBF features [N*N, 32]
+  core::MatrixView<double> pair_f = core::make_arena_matrix<double>(arena, N * N, kPairFeatDim, true);
+  double rbf16[kNumRbfPerSpin];
+  for (std::size_t i = 0; i < N; ++i) {
+    for (std::size_t j = 0; j < N; ++j) {
+      if (i == j) continue;
+      const double* ee = &raw.ee(i, j, 0);
+      const double u = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
+      eval_rbf_16(u, rbf16);
+      const std::size_t off = (spins_[i] * spins_[j] > 0.0) ? 0 : kNumRbfPerSpin;
+      std::memcpy(pair_f.row_ptr(i * N + j) + off, rbf16, kNumRbfPerSpin * sizeof(double));
+    }
+  }
+
+  core::MatrixView<double> q_buf = core::make_arena_matrix<double>(arena, N, d_qk, false);
+  core::MatrixView<double> k_buf = core::make_arena_matrix<double>(arena, N, d_qk, false);
+  core::MatrixView<double> v_buf = core::make_arena_matrix<double>(arena, N, d_a, false);
+  core::MatrixView<double> b_buf = core::make_arena_matrix<double>(arena, N * N, cfg_.num_heads, false);
+  core::MatrixView<double> tmp_a = core::make_arena_matrix<double>(arena, N, d_a, false);
+
+  std::size_t d_idx = 0;
+  for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
+    // 1e MLP residual + g0 injection + RMSNorm
+    core::MatrixView<double> z = g_out;
+    for (const LinearRef& mr : lay_.mlp[t]) {
+      core::MatrixView<double> zn = core::make_arena_matrix<double>(arena, N, mr.out_dim, false);
+      core::linalg::gemm(z, core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim), zn);
+      const double* bv = theta_.data() + mr.off_b;
+      for (std::size_t i = 0; i < N; ++i) {
+        double* row = zn.row_ptr(i);
+        for (std::size_t c = 0; c < mr.out_dim; ++c) row[c] = std::tanh(row[c] + bv[c]);
+      }
+      z = zn;
+    }
+    if (t == 0) {
+      for (std::size_t i = 0; i < N * d_g; ++i) g_out.data()[i] += z.data()[i];
+    } else {
+      const double* gs = theta_.data() + lay_.g0_scale[t - 1].off;
+      for (std::size_t i = 0; i < N; ++i) {
+        double* gr = g_out.row_ptr(i);
+        const double* zr = z.row_ptr(i);
+        const double* g0r = g0.row_ptr(i);
+        for (std::size_t c = 0; c < d_g; ++c) gr[c] += zr[c] + gs[c] * g0r[c];
+      }
+    }
+    if (cfg_.use_layer_norm) {
+      apply_rmsnorm_primal(g_out, theta_.data() + lay_.norm_g[t].off, g_out);
+    }
+
+    if (t == 0) {
+      const AttnL0Ref& a0 = lay_.attn_l0;
+      core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + a0.q_w.off_w, d_g, d_qk), q_buf);
+      core::linalg::scal(N * d_qk, inv_sqrt_qk, q_buf.data());
+      core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk), k_buf);
+      core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a), v_buf);
+      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads), b_buf);
+      eval_biased_attention_primal(q_buf, k_buf, v_buf, b_buf, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                   a_out, /*accum_out=*/false, nullptr, arena);
+      if (cfg_.use_layer_norm) {
+        apply_rmsnorm_primal(a_out, theta_.data() + lay_.norm_a0.off, a_out);
+      }
+    } else if (d_idx < lay_.dense_steps.size() && lay_.dense_steps[d_idx] == t) {
+      const DenseAttnRef& da = lay_.dense_attn[d_idx];
+      core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk), q_buf);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                         N, d_qk, d_a, 1.0, a_out.data(), d_a, theta_.data() + da.q_w_a.off_w, d_qk,
+                         1.0, q_buf.data(), d_qk);
+      core::linalg::scal(N * d_qk, inv_sqrt_qk, q_buf.data());
+      core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk), k_buf);
+      core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a), v_buf);
+      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads), b_buf);
+      eval_biased_attention_primal(q_buf, k_buf, v_buf, b_buf, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                   a_out, /*accum_out=*/true, nullptr, arena);
+
+      // Fused dense MLP: a = a + tanh(g @ w_ga + b_a + a @ w_aa)
+      const DenseMlpRef& dm = lay_.dense_mlp[d_idx];
+      core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a), tmp_a);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                         N, d_a, d_a, 1.0, a_out.data(), d_a, theta_.data() + dm.w_aa.off_w, d_a,
+                         1.0, tmp_a.data(), d_a);
+      const double* ba = theta_.data() + dm.off_b_a;
+      for (std::size_t i = 0; i < N; ++i) {
+        double* ar = a_out.row_ptr(i);
+        const double* tr = tmp_a.row_ptr(i);
+        for (std::size_t c = 0; c < d_a; ++c) ar[c] += std::tanh(tr[c] + ba[c]);
+      }
+      if (cfg_.use_layer_norm) {
+        apply_rmsnorm_primal(a_out, theta_.data() + lay_.dense_norm_a[d_idx].off, a_out);
+      }
+      ++d_idx;
+    }
+  }
+}
+
+void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
+                                                  core::MatrixView<double> g_out,
+                                                  core::TensorView<double> a1e_k_n_n,
+                                                  core::TensorView<double> plr_k_n_r,
+                                                  core::Arena& arena) const {
+  core::ArenaScope scope(arena);
+  const std::size_t N = sys_.num_electrons();
+  const std::size_t na = sys_.num_atoms();
+  const std::size_t k_tot = lay_.k_tot;
+  const std::size_t R = cfg_.lowrank_rank;
+  const std::size_t d_g = cfg_.embed_dim;
+  const std::size_t d_a = lay_.many_body_dim;
+
+  core::MatrixView<double> a_mat = core::make_arena_matrix<double>(arena, N, d_a, false);
+  eval_backbone_primal(raw, g_out, a_mat, arena);
+
+  for (std::size_t ch = 0; ch < lay_.active_spin_counts.size(); ++ch) {
+    const std::size_t ns = lay_.active_spin_counts[ch];
+    const std::size_t s0 = lay_.active_spin_offsets[ch];
+
+    core::ConstTensorView ae_ch(raw.ae.data() + s0 * na * 3, {ns, na, 3});
+    core::ConstMatrixView rae_ch(raw.r_ae.data() + s0 * na, ns, na);
+
+    // 1e orbitals
+    const std::size_t m1 = k_tot * N;
+    core::MatrixView<double> env1 = core::make_arena_matrix<double>(arena, ns, m1, false);
+    eval_envelope_channel_primal(lay_.env_1e_spec, ch, theta_.data(), ae_ch, rae_ch, env1, arena);
+
+    const LinearRef& o1 = lay_.orbital_1e[ch];
+    core::MatrixView<double> o1_mat = core::make_arena_matrix<double>(arena, ns, m1, false);
+    core::linalg::gemm(core::ConstMatrixView(g_out.row_ptr(s0), ns, d_g),
+                       core::ConstMatrixView(theta_.data() + o1.off_w, d_g, m1), o1_mat);
+    const double* b1 = o1.has_bias ? (theta_.data() + o1.off_b) : nullptr;
+    for (std::size_t i = 0; i < ns; ++i) {
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        for (std::size_t j = 0; j < N; ++j) {
+          const std::size_t col = k * N + j;
+          const double lin = o1_mat(i, col) + (b1 ? b1[col] : 0.0);
+          a1e_k_n_n(k, s0 + i, j) = lin * env1(i, col);
+        }
+      }
+    }
+
+    // low-rank factor P: [k_tot, N, R]
+    const std::size_t mr = k_tot * R;
+    core::MatrixView<double> envr = core::make_arena_matrix<double>(arena, ns, mr, false);
+    eval_envelope_channel_primal(lay_.env_lr_spec, ch, theta_.data(), ae_ch, rae_ch, envr, arena);
+
+    const LinearRef& olr = lay_.orbital_lr[ch];
+    core::MatrixView<double> olr_mat = core::make_arena_matrix<double>(arena, ns, mr, false);
+    core::linalg::gemm(core::ConstMatrixView(a_mat.row_ptr(s0), ns, d_a),
+                       core::ConstMatrixView(theta_.data() + olr.off_w, d_a, mr), olr_mat);
+    for (std::size_t i = 0; i < ns; ++i) {
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        for (std::size_t r = 0; r < R; ++r) {
+          const std::size_t col = k * R + r;
+          plr_k_n_r(k, s0 + i, r) = olr_mat(i, col) * envr(i, col);
+        }
+      }
+    }
+  }
+}
+
+double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeatures& raw,
+                                                           core::ConstMatrixView g,
+                                                           core::Arena& arena) const {
+  if (!lay_.nj.enabled) return 0.0;
+  core::ArenaScope scope(arena);
+  const std::size_t N = sys_.num_electrons();
+  const std::size_t d_g = cfg_.embed_dim;
+  const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
+  const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
+  const std::size_t pair_in = kPairFeatDim + 2 * d_u;
+  const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+
+  core::MatrixView<double> u_ctx = core::make_arena_matrix<double>(arena, N, d_u, false);
+  core::linalg::gemm(g, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u), u_ctx);
+
+  core::MatrixView<double> pctx = core::make_arena_matrix<double>(arena, N * N, pair_in, true);
+  double rbf16[kNumRbfPerSpin];
+  for (std::size_t i = 0; i < N; ++i) {
+    const double* ui = u_ctx.row_ptr(i);
+    for (std::size_t j = 0; j < N; ++j) {
+      if (i == j) continue;
+      const double* ee = &raw.ee(i, j, 0);
+      const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
+      eval_rbf_16(u_sq, rbf16);
+      double* dst = pctx.row_ptr(i * N + j);
+      const std::size_t off = (spins_[i] * spins_[j] > 0.0) ? 0 : kNumRbfPerSpin;
+      std::memcpy(dst + off, rbf16, kNumRbfPerSpin * sizeof(double));
+      const double* uj = u_ctx.row_ptr(j);
+      for (std::size_t c = 0; c < d_u; ++c) {
+        dst[kPairFeatDim + c] = 0.5 * (ui[c] + uj[c]);
+        const double diff = ui[c] - uj[c];
+        dst[kPairFeatDim + d_u + c] = 0.5 * diff * diff;
+      }
+    }
+  }
+
+  core::MatrixView<double> h_mat = core::make_arena_matrix<double>(arena, N * N, d_h, false);
+  core::linalg::gemm(pctx, core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h), h_mat);
+  const double* b1 = theta_.data() + lay_.nj.off_b1;
+  for (std::size_t p = 0; p < N * N; ++p) {
+    double* hr = h_mat.row_ptr(p);
+    for (std::size_t c = 0; c < d_h; ++c) hr[c] = std::tanh(hr[c] + b1[c]);
+  }
+
+  core::MatrixView<double> z_mat = core::make_arena_matrix<double>(arena, N * N, 1, false);
+  core::linalg::gemm(h_mat, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1), z_mat);
+
+  double sum = 0.0;
+  for (std::size_t i = 0; i < N; ++i) {
+    for (std::size_t j = 0; j < N; ++j) {
+      if (i == j) continue;
+      const double* ee = &raw.ee(i, j, 0);
+      const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
+      const double g_damp = cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq);
+      sum += g_damp * std::tanh(z_mat(i * N + j, 0));
+    }
+  }
+  return 0.5 * sum;
+}
+
+std::vector<core::Tensor<double>> NodusFormerWavefunction::eval_orbitals(
+    core::ConstMatrixView R, core::Arena& arena) const {
+  core::ArenaScope scope(arena);
+  const std::size_t N = sys_.num_electrons();
+  const std::size_t k_tot = lay_.k_tot;
+  const std::size_t rank = cfg_.lowrank_rank;
+  core::ConstMatrixView R_ne3(R.data(), N, 3);
+  RawCoordFeatures raw = construct_raw_coord_features(R_ne3, atoms_tensor_.matrix_view(), arena);
+
+  core::MatrixView<double> g_mat = core::make_arena_matrix<double>(arena, N, cfg_.embed_dim, false);
+  core::TensorView<double> a1e(arena.alloc<double>(k_tot * N * N), {k_tot, N, N});
+  core::TensorView<double> plr(arena.alloc<double>(k_tot * N * rank), {k_tot, N, rank});
+  eval_factors_primal(raw, g_mat, a1e, plr, arena);
+
+  core::Tensor<double> out({k_tot, N, N});
+  std::memcpy(out.data(), a1e.data(), k_tot * N * N * sizeof(double));
+  const double* v_ptr = theta_.data() + lay_.off_lowrank_v;
+  for (std::size_t k = 0; k < k_tot; ++k) {
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                       N, N, rank, 1.0,
+                       plr.data() + k * N * rank, rank,
+                       v_ptr + k * rank * N, N,
+                       1.0, out.data() + k * N * N, N);
+  }
+  return {std::move(out)};
+}
+
+void NodusFormerWavefunction::eval_states_log_psi(core::ConstMatrixView R,
+                                                  PsiVal* states_out,
+                                                  core::Arena& arena) const {
+  core::ArenaScope scope(arena);
+  const std::size_t N = sys_.num_electrons();
+  const std::size_t k_tot = lay_.k_tot;
+  const std::size_t rank = cfg_.lowrank_rank;
+  core::ConstMatrixView R_ne3(R.data(), N, 3);
+  RawCoordFeatures raw = construct_raw_coord_features(R_ne3, atoms_tensor_.matrix_view(), arena);
+
+  core::MatrixView<double> g_mat = core::make_arena_matrix<double>(arena, N, cfg_.embed_dim, false);
+  core::TensorView<double> a1e(arena.alloc<double>(k_tot * N * N), {k_tot, N, N});
+  core::TensorView<double> plr(arena.alloc<double>(k_tot * N * rank), {k_tot, N, rank});
+  eval_factors_primal(raw, g_mat, a1e, plr, arena);
+
+  const double* v_ptr = theta_.data() + lay_.off_lowrank_v;
+  core::MatrixView<double> mat_k = core::make_arena_matrix<double>(arena, N, N, false);
+  double* signs_k = arena.alloc<double>(k_tot);
+  double* logdets_k = arena.alloc<double>(k_tot);
+
+  for (std::size_t k = 0; k < k_tot; ++k) {
+    std::memcpy(mat_k.data(), a1e.data() + k * N * N, N * N * sizeof(double));
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                       N, N, rank, 1.0,
+                       plr.data() + k * N * rank, rank,
+                       v_ptr + k * rank * N, N,
+                       1.0, mat_k.data(), N);
+    const auto sd = core::linalg::slogdet(mat_k, &arena);
+    signs_k[k] = sd.sign;
+    logdets_k[k] = sd.logabsdet;
+  }
+
+  double j_total = 0.0;
+  if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
+    j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
+  }
+  if (lay_.nj.enabled) {
+    j_total += eval_neural_jastrow_primal(raw, g_mat, arena);
+  }
+
+  const std::size_t K = cfg_.determinants;
+  for (std::size_t s = 0; s < num_states_; ++s) {
+    const std::size_t k0 = s * K;
+    double max_ld = -std::numeric_limits<double>::infinity();
+    for (std::size_t k = 0; k < K; ++k) {
+      if (logdets_k[k0 + k] > max_ld) max_ld = logdets_k[k0 + k];
+    }
+    double sum = 0.0;
+    if (std::isfinite(max_ld)) {
+      for (std::size_t k = 0; k < K; ++k) {
+        sum += signs_k[k0 + k] * std::exp(logdets_k[k0 + k] - max_ld);
+      }
+    }
+    double sign = (sum > 0.0) ? 1.0 : ((sum < 0.0) ? -1.0 : 0.0);
+    double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity()
+                                  : (std::log(std::abs(sum)) + max_ld);
+    log_out += j_total;
+    if (s < cfg_.state_scale.size()) log_out += cfg_.state_scale[s];
+    states_out[s] = PsiVal{sign, log_out, false};
+  }
+}
+
+PsiVal NodusFormerWavefunction::eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const {
+  assert(num_states_ == 1);
+  PsiVal out;
+  eval_states_log_psi(R, &out, arena);
+  return out;
+}
+
+// =============================================================================
+// Analytical Forward-Laplacian (`eval_states_jet`, `eval_jet`)
+// =============================================================================
+
+void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
+                                              JetEvalResult* jets_out,
+                                              core::MatrixView<double> grad_log_abs_s_x_d,
+                                              core::MatrixView<double> grad_phase_s_x_d,
+                                              core::Arena& arena,
+                                              const double* metric_chol_LT) const {
+  (void)grad_phase_s_x_d;
+  core::ArenaScope scope(arena);
+  const std::size_t N = sys_.num_electrons();
+  const std::size_t na = sys_.num_atoms();
+  const std::size_t D = 3 * N;
+  const std::size_t d_g = cfg_.embed_dim;
+  const std::size_t d_a = lay_.many_body_dim;
+  const std::size_t d_qk = cfg_.num_heads * cfg_.qk_dim;
+  const std::size_t k_tot = lay_.k_tot;
+  const std::size_t rank = cfg_.lowrank_rank;
+  const double inv_sqrt_qk = 1.0 / std::sqrt(static_cast<double>(cfg_.qk_dim));
+  core::ConstMatrixView R_ne3(R.data(), N, 3);
+
+  // 1. Build 1e feature Jet and extract exact 5-plane (`coord_dim = 3`) 1e-sparse representation!
+  std::vector<core::jet::JetView<double>> ae_locs(N);
+  std::vector<core::jet::JetView<double>> rae_locs(N);
+  for (std::size_t i = 0; i < N; ++i) {
+    ae_locs[i] = core::jet::make_arena_jet(arena, 3, na, 3, false);
+    rae_locs[i] = core::jet::make_arena_jet(arena, 3, na, 1, false);
+  }
+  core::jet::JetView<double> ae_feat_full =
+      core::jet::make_arena_jet(arena, D, N, lay_.feat_spec.d1_in, false);
+  build_one_electron_feature_jet(
+      lay_.feat_spec, R_ne3, atoms_tensor_.matrix_view(), metric_chol_LT,
+      ae_feat_full, ae_locs.data(), rae_locs.data(), arena);
+
+  const std::size_t d_in = lay_.feat_spec.d1_in + 1;
+  core::jet::JetView<double> feat_5p = core::jet::make_arena_jet(arena, 3, N, d_in, true);
+  for (std::size_t i = 0; i < N; ++i) {
+    std::memcpy(feat_5p.val_matrix().row_ptr(i), ae_feat_full.val_matrix().row_ptr(i),
+                lay_.feat_spec.d1_in * sizeof(double));
+    feat_5p.val_matrix()(i, lay_.feat_spec.d1_in) = spins_[i];
+    std::memcpy(feat_5p.lap_matrix().row_ptr(i), ae_feat_full.lap_matrix().row_ptr(i),
+                lay_.feat_spec.d1_in * sizeof(double));
+    for (int c = 0; c < 3; ++c) {
+      std::memcpy(feat_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(i),
+                  ae_feat_full.grad_matrix(i * 3 + static_cast<std::size_t>(c)).row_ptr(i),
+                  lay_.feat_spec.d1_in * sizeof(double));
+    }
+  }
+
+  // g0_5p = feat_5p @ embed
+  core::jet::JetView<double> g0_5p = core::jet::make_arena_jet(arena, 3, N, d_g, false);
+  core::jet::linear_jet(feat_5p,
+                        core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g),
+                        nullptr, g0_5p);
+  core::jet::JetView<double> g_5p = core::jet::make_arena_jet(arena, 3, N, d_g, false);
+  core::jet::copy_jet(g0_5p, g_5p);
+
+  // 2. Pair-sparse 8-plane smooth RBF features [N*N, 32]
+  core::jet::JetView<double> pair_rbf_8p =
+      core::jet::make_arena_jet(arena, 6, N * N, kPairFeatDim, false);
+  build_pair_rbf_8plane_jet(R_ne3, spins_, metric_chol_LT, pair_rbf_8p);
+
+  // 3. Fast-1e / Slow-many-body Loop Transformer
+  core::jet::JetView<double> a_full = core::jet::make_arena_jet(arena, D, N, d_a, true);
+  core::jet::JetView<double> q_5p = core::jet::make_arena_jet(arena, 3, N, d_qk, false);
+  core::jet::JetView<double> k_5p = core::jet::make_arena_jet(arena, 3, N, d_qk, false);
+  core::jet::JetView<double> v_5p = core::jet::make_arena_jet(arena, 3, N, d_a, false);
+  core::jet::JetView<double> b_8p = core::jet::make_arena_jet(arena, 6, N * N, cfg_.num_heads, false);
+  core::jet::JetView<double> q_full = core::jet::make_arena_jet(arena, D, N, d_qk, false);
+  core::jet::JetView<double> hg_5p = core::jet::make_arena_jet(arena, 3, N, d_a, false);
+  core::jet::JetView<double> ha_full = core::jet::make_arena_jet(arena, D, N, d_a, false);
+  core::jet::JetView<double> g_tmp = core::jet::make_arena_jet(arena, 3, N, d_g, false);
+  core::jet::JetView<double> a_tmp = core::jet::make_arena_jet(arena, D, N, d_a, false);
+
+  std::size_t d_idx = 0;
+  for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
+    // 1e MLP in 5 planes
+    core::jet::JetView<double> z_5p = g_5p;
+    for (const LinearRef& mr : lay_.mlp[t]) {
+      core::jet::JetView<double> zn = core::jet::make_arena_jet(arena, 3, N, mr.out_dim, false);
+      core::jet::linear_jet(z_5p,
+                            core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim),
+                            theta_.data() + mr.off_b, zn);
+      core::jet::tanh_jet(zn, zn);
+      z_5p = zn;
+    }
+    core::jet::axpy_jet(1.0, z_5p, g_5p);
+    if (t > 0) {
+      const double* gs = theta_.data() + lay_.g0_scale[t - 1].off;
+      for (std::size_t pl = 0; pl < 5; ++pl) {
+        double* dst = g_5p.data() + pl * g_5p.flat_dim();
+        const double* src = g0_5p.data() + pl * g0_5p.flat_dim();
+        for (std::size_t i = 0; i < N; ++i) {
+          for (std::size_t c = 0; c < d_g; ++c) dst[i * d_g + c] += gs[c] * src[i * d_g + c];
+        }
+      }
+    }
+    if (cfg_.use_layer_norm) {
+      apply_rmsnorm_jet(g_5p, theta_.data() + lay_.norm_g[t].off, g_tmp, arena);
+      core::jet::copy_jet(g_tmp, g_5p);
+    }
+
+    if (t == 0) {
+      const AttnL0Ref& a0 = lay_.attn_l0;
+      core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + a0.q_w.off_w, d_g, d_qk), nullptr, q_5p);
+      core::jet::scale_jet(inv_sqrt_qk, q_5p);
+      core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk), nullptr, k_5p);
+      core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a), nullptr, v_5p);
+      core::jet::linear_jet(pair_rbf_8p,
+                            core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                            nullptr, b_8p);
+      sparse_qk_bias_attention_jet(q_5p, k_5p, v_5p, b_8p,
+                                   cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full, arena);
+      if (cfg_.use_layer_norm) {
+        apply_rmsnorm_jet(a_full, theta_.data() + lay_.norm_a0.off, a_tmp, arena);
+        core::jet::copy_jet(a_tmp, a_full);
+      }
+    } else if (d_idx < lay_.dense_steps.size() && lay_.dense_steps[d_idx] == t) {
+      const DenseAttnRef& da = lay_.dense_attn[d_idx];
+      core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk), nullptr, q_5p);
+      core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + da.q_w_a.off_w, d_a, d_qk), nullptr, q_full);
+      // Sparse-dense add: q_full += q_5p
+      for (std::size_t i = 0; i < N; ++i) {
+        double* qv = q_full.val_matrix().row_ptr(i);
+        double* ql = q_full.lap_matrix().row_ptr(i);
+        const double* qsv = q_5p.val_matrix().row_ptr(i);
+        const double* qsl = q_5p.lap_matrix().row_ptr(i);
+        for (std::size_t c = 0; c < d_qk; ++c) {
+          qv[c] += qsv[c];
+          ql[c] += qsl[c];
+        }
+        for (int c3 = 0; c3 < 3; ++c3) {
+          double* qg = q_full.grad_matrix(i * 3 + static_cast<std::size_t>(c3)).row_ptr(i);
+          const double* qsg = q_5p.grad_matrix(static_cast<std::size_t>(c3)).row_ptr(i);
+          for (std::size_t c = 0; c < d_qk; ++c) qg[c] += qsg[c];
+        }
+      }
+      core::jet::scale_jet(inv_sqrt_qk, q_full);
+      core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk), nullptr, k_5p);
+      core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a), nullptr, v_5p);
+      core::jet::linear_jet(pair_rbf_8p,
+                            core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                            nullptr, b_8p);
+      factored_dense_q_bias_attention_jet_accum(
+          q_full, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full, arena);
+
+      // Fused dense MLP: a += tanh(g @ w_ga + b_a + a @ w_aa)
+      const DenseMlpRef& dm = lay_.dense_mlp[d_idx];
+      core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a),
+                            theta_.data() + dm.off_b_a, hg_5p);
+      core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + dm.w_aa.off_w, d_a, d_a),
+                            nullptr, ha_full);
+      for (std::size_t i = 0; i < N; ++i) {
+        double* hv = ha_full.val_matrix().row_ptr(i);
+        double* hl = ha_full.lap_matrix().row_ptr(i);
+        const double* gsv = hg_5p.val_matrix().row_ptr(i);
+        const double* gsl = hg_5p.lap_matrix().row_ptr(i);
+        for (std::size_t c = 0; c < d_a; ++c) {
+          hv[c] += gsv[c];
+          hl[c] += gsl[c];
+        }
+        for (int c3 = 0; c3 < 3; ++c3) {
+          double* hg = ha_full.grad_matrix(i * 3 + static_cast<std::size_t>(c3)).row_ptr(i);
+          const double* gsg = hg_5p.grad_matrix(static_cast<std::size_t>(c3)).row_ptr(i);
+          for (std::size_t c = 0; c < d_a; ++c) hg[c] += gsg[c];
+        }
+      }
+      core::jet::tanh_jet(ha_full, ha_full);
+      core::jet::axpy_jet(1.0, ha_full, a_full);
+      if (cfg_.use_layer_norm) {
+        apply_rmsnorm_jet(a_full, theta_.data() + lay_.dense_norm_a[d_idx].off, a_tmp, arena);
+        core::jet::copy_jet(a_tmp, a_full);
+      }
+      ++d_idx;
+    }
+  }
+
+  // 4. Orbital factors: A_1e (5-plane [k_tot, N, N]) and P_lr (full (3N+2)-plane [k_tot, N, R])
+  double* a1e_val = arena.alloc<double>(k_tot * N * N);
+  double* a1e_grad = arena.alloc<double>(3 * k_tot * N * N);  // [c, k, i, j]
+  double* a1e_lap = arena.alloc<double>(k_tot * N * N);
+
+  double* plr_val = arena.alloc<double>(k_tot * N * rank);
+  double* plr_grad = arena.alloc<double>(D * k_tot * N * rank);  // [ec, k, i, r]
+  double* plr_lap = arena.alloc<double>(k_tot * N * rank);
+
+  for (std::size_t ch = 0; ch < lay_.active_spin_counts.size(); ++ch) {
+    const std::size_t ns = lay_.active_spin_counts[ch];
+    const std::size_t s0 = lay_.active_spin_offsets[ch];
+    const std::size_t m1 = k_tot * N;
+    const std::size_t mr = k_tot * rank;
+
+    // Slice g_5p[s0 : s0+ns] -> 5-plane orbital_1e
+    core::jet::JetView<double> g_ch = core::jet::make_arena_jet(arena, 3, ns, d_g, false);
+    for (std::size_t pl = 0; pl < 5; ++pl) {
+      std::memcpy(g_ch.data() + pl * g_ch.flat_dim(),
+                  g_5p.data() + pl * g_5p.flat_dim() + s0 * d_g, ns * d_g * sizeof(double));
+    }
+    const LinearRef& o1 = lay_.orbital_1e[ch];
+    core::jet::JetView<double> o1_5p = core::jet::make_arena_jet(arena, 3, ns, m1, false);
+    core::jet::linear_jet(g_ch, core::ConstMatrixView(theta_.data() + o1.off_w, d_g, m1),
+                          o1.has_bias ? (theta_.data() + o1.off_b) : nullptr, o1_5p);
+    for (std::size_t il = 0; il < ns; ++il) {
+      eval_envelope_5plane_and_mul(lay_.env_1e_spec, ch, theta_.data(), il,
+                                   ae_locs[s0 + il], rae_locs[s0 + il], o1_5p, arena);
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const std::size_t dst_off = (k * N + (s0 + il)) * N;
+        std::memcpy(a1e_val + dst_off, o1_5p.val_matrix().row_ptr(il) + k * N, N * sizeof(double));
+        std::memcpy(a1e_lap + dst_off, o1_5p.lap_matrix().row_ptr(il) + k * N, N * sizeof(double));
+        for (int c = 0; c < 3; ++c) {
+          std::memcpy(a1e_grad + (static_cast<std::size_t>(c) * k_tot + k) * N * N + (s0 + il) * N,
+                      o1_5p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(il) + k * N,
+                      N * sizeof(double));
+        }
+      }
+    }
+
+    // Slice a_full[s0 : s0+ns] -> full (3N+2)-plane orbital_lr + sparse envelope fusion!
+    core::jet::JetView<double> a_ch = core::jet::make_arena_jet(arena, D, ns, d_a, false);
+    for (std::size_t pl = 0; pl < D + 2; ++pl) {
+      std::memcpy(a_ch.data() + pl * a_ch.flat_dim(),
+                  a_full.data() + pl * a_full.flat_dim() + s0 * d_a, ns * d_a * sizeof(double));
+    }
+    const LinearRef& olr = lay_.orbital_lr[ch];
+    core::jet::JetView<double> p_ch = core::jet::make_arena_jet(arena, D, ns, mr, false);
+    core::jet::linear_jet(a_ch, core::ConstMatrixView(theta_.data() + olr.off_w, d_a, mr), nullptr, p_ch);
+    for (std::size_t il = 0; il < ns; ++il) {
+      fuse_envelope_electron_jet_sparse(
+          lay_.env_lr_spec, ch, theta_.data(), il, s0 + il,
+          ae_locs[s0 + il], rae_locs[s0 + il], /*complex_interleaved=*/false, p_ch, arena);
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const std::size_t dst_off = (k * N + (s0 + il)) * rank;
+        std::memcpy(plr_val + dst_off, p_ch.val_matrix().row_ptr(il) + k * rank, rank * sizeof(double));
+        std::memcpy(plr_lap + dst_off, p_ch.lap_matrix().row_ptr(il) + k * rank, rank * sizeof(double));
+        for (std::size_t ec = 0; ec < D; ++ec) {
+          std::memcpy(plr_grad + ((ec * k_tot + k) * N + (s0 + il)) * rank,
+                      p_ch.grad_matrix(ec).row_ptr(il) + k * rank, rank * sizeof(double));
+        }
+      }
+    }
+  }
+
+  // 5. True O(K N^3 + 3 K N^2 R^2) Low-Rank slogdet Forward-Laplacian!
+  const double* v_ptr = theta_.data() + lay_.off_lowrank_v;
+  double* signs_k = arena.alloc<double>(k_tot);
+  double* logdets_k = arena.alloc<double>(k_tot);
+  double* dlog_k = arena.alloc<double>(k_tot * D);  // [k, ec]
+  double* llog_k = arena.alloc<double>(k_tot);
+
+  core::MatrixView<double> mat_k = core::make_arena_matrix<double>(arena, N, N, false);
+  core::MatrixView<double> minv_k = core::make_arena_matrix<double>(arena, N, N, false);
+  core::MatrixView<double> bmat_k = core::make_arena_matrix<double>(arena, rank, N, false);
+  core::MatrixView<double> cmat = core::make_arena_matrix<double>(arena, rank, rank, false);
+  double* h_vec = arena.alloc<double>(N);
+  double* hp_vec = arena.alloc<double>(rank);
+
+  for (std::size_t k = 0; k < k_tot; ++k) {
+    const double* a0_k = a1e_val + k * N * N;
+    const double* l0_k = a1e_lap + k * N * N;
+    const double* p0_k = plr_val + k * N * rank;
+    const double* lp_k = plr_lap + k * N * rank;
+    const double* v_k = v_ptr + k * rank * N;
+
+    std::memcpy(mat_k.data(), a0_k, N * N * sizeof(double));
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                       N, N, rank, 1.0, p0_k, rank, v_k, N, 1.0, mat_k.data(), N);
+
+    const auto sd = core::linalg::slogdet_and_inv(mat_k, minv_k, &arena);
+    signs_k[k] = sd.sign;
+    logdets_k[k] = sd.logabsdet;
+
+    // B = V @ A^{-1} : [R, N]
+    core::linalg::gemm(core::ConstMatrixView(v_k, rank, N), minv_k, bmat_k);
+
+    // Tr(A^{-1} lap(A))
+    double tr_lap = 0.0;
+    for (std::size_t i = 0; i < N; ++i) {
+      for (std::size_t j = 0; j < N; ++j) tr_lap += minv_k(j, i) * l0_k[i * N + j];
+      for (std::size_t r = 0; r < rank; ++r) tr_lap += bmat_k(r, i) * lp_k[i * rank + r];
+    }
+
+    double q11 = 0.0, q22 = 0.0, q12 = 0.0;
+    for (std::size_t e = 0; e < N; ++e) {
+      for (int c = 0; c < 3; ++c) {
+        const std::size_t ec = e * 3 + static_cast<std::size_t>(c);
+        const double* g_ec = a1e_grad + (static_cast<std::size_t>(c) * k_tot + k) * N * N + e * N;
+        const double* dp_ec = plr_grad + (ec * k_tot + k) * N * rank;  // [N, R]
+
+        // t1 = sum_j minv[j, e] * g_ec[j]
+        double t1 = 0.0;
+        for (std::size_t j = 0; j < N; ++j) t1 += minv_k(j, e) * g_ec[j];
+        q11 += t1 * t1;
+
+        // cmat = B @ dp_ec : [R, R], and t2 = trace(cmat)
+        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                           rank, rank, N, 1.0, bmat_k.data(), N, dp_ec, rank, 0.0, cmat.data(), rank);
+        double t2 = 0.0;
+        for (std::size_t r = 0; r < rank; ++r) {
+          t2 += cmat(r, r);
+          for (std::size_t s = 0; s < rank; ++s) q22 += cmat(r, s) * cmat(s, r);
+        }
+        dlog_k[k * D + ec] = t1 + t2;
+
+        // Cross term: h_vec[i] = sum_j g_ec[j] * minv[j, i], hp[r] = sum_i h_vec[i] * dp_ec[i, r]
+        core::linalg::gemv(core::linalg::Transpose::kTrans, minv_k, g_ec, h_vec, 1.0, 0.0);
+        core::linalg::gemv(core::linalg::Transpose::kTrans,
+                           core::ConstMatrixView(dp_ec, N, rank), h_vec, hp_vec, 1.0, 0.0);
+        double cross = 0.0;
+        for (std::size_t r = 0; r < rank; ++r) cross += hp_vec[r] * bmat_k(r, e);
+        q12 += 2.0 * cross;
+      }
+    }
+    llog_k[k] = tr_lap - (q11 + q22 + q12);
+  }
+
+  // 6. Post-determinant Jastrows (analytic simple_ee + bounded short-range neural pair Jastrow)
+  double j_val = 0.0;
+  double j_lap = 0.0;
+  double* j_grad = arena.alloc<double>(D);
+  std::memset(j_grad, 0, D * sizeof(double));
+
+  if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
+    const auto [jv, jl] = eval_jastrow_jet_accum(
+        lay_.jas_spec, theta_.data(), R_ne3, metric_chol_LT, j_grad, arena);
+    j_val += jv;
+    j_lap += jl;
+  }
+
+  if (lay_.nj.enabled) {
+    const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
+    const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
+    const std::size_t pair_in = kPairFeatDim + 2 * d_u;
+    const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+
+    // u_5p = g_5p @ w_u (5-plane!)
+    core::jet::JetView<double> u_5p = core::jet::make_arena_jet(arena, 3, N, d_u, false);
+    core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u),
+                          nullptr, u_5p);
+
+    // Build 8-plane pair_ctx_8p [N*N, 32 + 2*d_u]
+    core::jet::JetView<double> pctx_8p = core::jet::make_arena_jet(arena, 6, N * N, pair_in, true);
+    for (std::size_t i = 0; i < N; ++i) {
+      const double* uix = u_5p.val_matrix().row_ptr(i);
+      const double* uil = u_5p.lap_matrix().row_ptr(i);
+      const double* uig[3] = {u_5p.grad_matrix(0).row_ptr(i),
+                              u_5p.grad_matrix(1).row_ptr(i),
+                              u_5p.grad_matrix(2).row_ptr(i)};
+      for (std::size_t j = 0; j < N; ++j) {
+        if (i == j) continue;
+        const std::size_t p = i * N + j;
+        const double* ujx = u_5p.val_matrix().row_ptr(j);
+        const double* ujl = u_5p.lap_matrix().row_ptr(j);
+        const double* ujg[3] = {u_5p.grad_matrix(0).row_ptr(j),
+                                u_5p.grad_matrix(1).row_ptr(j),
+                                u_5p.grad_matrix(2).row_ptr(j)};
+        // Copy 32 RBF channels across all 8 planes
+        for (std::size_t pl = 0; pl < 8; ++pl) {
+          std::memcpy(pctx_8p.data() + pl * pctx_8p.flat_dim() + p * pair_in,
+                      pair_rbf_8p.data() + pl * pair_rbf_8p.flat_dim() + p * kPairFeatDim,
+                      kPairFeatDim * sizeof(double));
+        }
+        double* vp = pctx_8p.val_matrix().row_ptr(p) + kPairFeatDim;
+        double* lp = pctx_8p.lap_matrix().row_ptr(p) + kPairFeatDim;
+        for (std::size_t c = 0; c < d_u; ++c) {
+          const double diff = uix[c] - ujx[c];
+          vp[c] = 0.5 * (uix[c] + ujx[c]);
+          vp[d_u + c] = 0.5 * diff * diff;
+          double uig2 = 0.0, ujg2 = 0.0;
+          for (int a = 0; a < 3; ++a) {
+            uig2 += uig[a][c] * uig[a][c];
+            ujg2 += ujg[a][c] * ujg[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(a))(p, kPairFeatDim + c) = 0.5 * uig[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(3 + a))(p, kPairFeatDim + c) = 0.5 * ujg[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(a))(p, kPairFeatDim + d_u + c) = diff * uig[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(3 + a))(p, kPairFeatDim + d_u + c) = -diff * ujg[a][c];
+          }
+          lp[c] = 0.5 * (uil[c] + ujl[c]);
+          lp[d_u + c] = diff * (uil[c] - ujl[c]) + uig2 + ujg2;
+        }
+      }
+    }
+
+    // MLP in 8 planes: h = tanh(pctx @ w1 + b1), z = h @ w2
+    core::jet::JetView<double> h_8p = core::jet::make_arena_jet(arena, 6, N * N, d_h, false);
+    core::jet::linear_jet(pctx_8p, core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h),
+                          theta_.data() + lay_.nj.off_b1, h_8p);
+    core::jet::tanh_jet(h_8p, h_8p);
+
+    core::jet::JetView<double> z_8p = core::jet::make_arena_jet(arena, 6, N * N, 1, false);
+    core::jet::linear_jet(h_8p, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1),
+                          nullptr, z_8p);
+
+    // Damped tanh pair sum: 0.5 * sum_{i != j} (s / (1 + alpha u)) * tanh(z_ij)
+    double Ji[3][3], Jj[3][3];
+    for (std::size_t i = 0; i < N; ++i) {
+      for (std::size_t j = 0; j < N; ++j) {
+        if (i == j) continue;
+        const std::size_t p = i * N + j;
+        const double v[3] = {R_ne3(j, 0) - R_ne3(i, 0),
+                             R_ne3(j, 1) - R_ne3(i, 1),
+                             R_ne3(j, 2) - R_ne3(i, 2)};
+        const double u_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        const double q = 1.0 / (1.0 + alpha * u_sq);
+        const double gd = cfg_.pair_jastrow_scale * q;
+        const double g1 = -cfg_.pair_jastrow_scale * alpha * q * q;
+        const double g2 = 2.0 * cfg_.pair_jastrow_scale * alpha * alpha * q * q * q;
+
+        get_pair_jacobians(i, j, metric_chol_LT, Ji, Jj);
+        double du_i[3] = {0.0, 0.0, 0.0}, du_j[3] = {0.0, 0.0, 0.0};
+        double du_lap = 0.0, du_sq = 0.0;
+        for (int c = 0; c < 3; ++c) {
+          double gi = 0.0, gj = 0.0;
+          for (int a = 0; a < 3; ++a) {
+            gi += v[a] * Ji[c][a];
+            gj += v[a] * Jj[c][a];
+            du_lap += 2.0 * (Ji[c][a] * Ji[c][a] + Jj[c][a] * Jj[c][a]);
+          }
+          du_i[c] = 2.0 * gi;
+          du_j[c] = 2.0 * gj;
+          du_sq += du_i[c] * du_i[c] + du_j[c] * du_j[c];
+        }
+        const double g_lap = g1 * du_lap + g2 * du_sq;
+
+        const double tv = std::tanh(z_8p.val_matrix()(p, 0));
+        const double t1 = 1.0 - tv * tv;
+        const double t2 = -2.0 * tv * t1;
+        double z_g2 = 0.0;
+        double g_t_dot = 0.0;
+        for (int c = 0; c < 3; ++c) {
+          const double gji = g1 * du_i[c];
+          const double gjj = g1 * du_j[c];
+          const double zji = z_8p.grad_matrix(static_cast<std::size_t>(c))(p, 0);
+          const double zjj = z_8p.grad_matrix(static_cast<std::size_t>(3 + c))(p, 0);
+          const double tji = t1 * zji;
+          const double tjj = t1 * zjj;
+          z_g2 += zji * zji + zjj * zjj;
+          g_t_dot += gji * tji + gjj * tjj;
+          j_grad[i * 3 + static_cast<std::size_t>(c)] += 0.5 * (gji * tv + gd * tji);
+          j_grad[j * 3 + static_cast<std::size_t>(c)] += 0.5 * (gjj * tv + gd * tjj);
+        }
+        const double t_lap = t1 * z_8p.lap_matrix()(p, 0) + t2 * z_g2;
+        j_val += 0.5 * gd * tv;
+        j_lap += 0.5 * (g_lap * tv + gd * t_lap + 2.0 * g_t_dot);
+      }
+    }
+  }
+
+  // 7. Combine K determinants per state via exact logsumexp Forward-Laplacian
+  const std::size_t K = cfg_.determinants;
+  double* w_k = arena.alloc<double>(K);
+  for (std::size_t s = 0; s < num_states_; ++s) {
+    const std::size_t k0 = s * K;
+    double max_ld = -std::numeric_limits<double>::infinity();
+    for (std::size_t k = 0; k < K; ++k) {
+      if (logdets_k[k0 + k] > max_ld) max_ld = logdets_k[k0 + k];
+    }
+    double sum_s = 0.0;
+    if (std::isfinite(max_ld)) {
+      for (std::size_t k = 0; k < K; ++k) {
+        sum_s += signs_k[k0 + k] * std::exp(logdets_k[k0 + k] - max_ld);
+      }
+    }
+    double sign = (sum_s > 0.0) ? 1.0 : ((sum_s < 0.0) ? -1.0 : 0.0);
+    double log_out = (sum_s == 0.0) ? -std::numeric_limits<double>::infinity()
+                                    : (std::log(std::abs(sum_s)) + max_ld);
+    double* g_out = grad_log_abs_s_x_d.row_ptr(s);
+    std::memset(g_out, 0, D * sizeof(double));
+    double lap_det = 0.0;
+
+    if (sum_s != 0.0 && std::isfinite(max_ld)) {
+      const double inv_sum = 1.0 / sum_s;
+      for (std::size_t k = 0; k < K; ++k) {
+        w_k[k] = signs_k[k0 + k] * std::exp(logdets_k[k0 + k] - max_ld) * inv_sum;
+      }
+      double sum_w_g2 = 0.0;
+      for (std::size_t k = 0; k < K; ++k) {
+        const double wk = w_k[k];
+        const double* dk = dlog_k + (k0 + k) * D;
+        double gk2 = 0.0;
+        for (std::size_t ec = 0; ec < D; ++ec) {
+          g_out[ec] += wk * dk[ec];
+          gk2 += dk[ec] * dk[ec];
+        }
+        lap_det += wk * llog_k[k0 + k];
+        sum_w_g2 += wk * gk2;
+      }
+      double g_tot2 = 0.0;
+      for (std::size_t ec = 0; ec < D; ++ec) g_tot2 += g_out[ec] * g_out[ec];
+      lap_det += sum_w_g2 - g_tot2;
+    }
+
+    log_out += j_val;
+    if (s < cfg_.state_scale.size()) log_out += cfg_.state_scale[s];
+    for (std::size_t ec = 0; ec < D; ++ec) g_out[ec] += j_grad[ec];
+
+    jets_out[s].psi = PsiVal{sign, log_out, false};
+    jets_out[s].lap_log_abs = lap_det + j_lap;
+    jets_out[s].lap_phase = 0.0;
+  }
+}
+
+JetEvalResult NodusFormerWavefunction::eval_jet(core::ConstMatrixView R,
+                                                double* grad_log_abs_out,
+                                                double* grad_phase_out,
+                                                core::Arena& arena,
+                                                const double* metric_chol_LT) const {
+  assert(num_states_ == 1);
+  JetEvalResult res;
+  core::MatrixView<double> g_mat(grad_log_abs_out, 1, 3 * sys_.num_electrons());
+  core::MatrixView<double> gp_mat(grad_phase_out, grad_phase_out ? 1 : 0, 3 * sys_.num_electrons());
+  eval_states_jet(R, &res, g_mat, gp_mat, arena, metric_chol_LT);
+  return res;
+}
+
+// =============================================================================
+// Single-Pass Reverse-Mode VJP + KFAC Statistics
+// =============================================================================
+
+void NodusFormerWavefunction::run_vjp_impl(
+    core::ConstMatrixView R,
+    bool orbitals_mode,
+    std::vector<core::Tensor<double>>* orbitals_out,
+    const std::function<void(const std::vector<core::Tensor<double>>&,
+                             std::vector<core::Tensor<double>>&)>& make_orb_cot,
+    PsiVal* states_out,
+    core::MatrixView<double> dtheta_s_x_p,
+    double* dtheta_orb_acc,
+    KfacBlockAccumulator* kfac_acc,
+    core::Arena& arena) const {
+  core::ArenaScope scope(arena);
+  const std::size_t N = sys_.num_electrons();
+  const std::size_t na = sys_.num_atoms();
+  const std::size_t d_g = cfg_.embed_dim;
+  const std::size_t d_a = lay_.many_body_dim;
+  const std::size_t d_qk = cfg_.num_heads * cfg_.qk_dim;
+  const std::size_t k_tot = lay_.k_tot;
+  const std::size_t rank = cfg_.lowrank_rank;
+  const std::size_t n_dense = lay_.dense_steps.size();
+  const double inv_sqrt_qk = 1.0 / std::sqrt(static_cast<double>(cfg_.qk_dim));
+
+  core::ConstMatrixView R_ne3(R.data(), N, 3);
+  RawCoordFeatures raw = construct_raw_coord_features(R_ne3, atoms_tensor_.matrix_view(), arena);
+
+  // ---------------- FORWARD PASS WITH ACTIVATION TAPE ----------------
+  core::MatrixView<double> ae_f = core::make_arena_matrix<double>(arena, N, lay_.feat_spec.d1_in, false);
+  eval_input_features_primal(lay_.feat_spec, raw, ae_f, core::TensorView<double>{});
+  const std::size_t d_in = lay_.feat_spec.d1_in + 1;
+  core::MatrixView<double> feat = core::make_arena_matrix<double>(arena, N, d_in, false);
+  for (std::size_t i = 0; i < N; ++i) {
+    std::memcpy(feat.row_ptr(i), ae_f.row_ptr(i), lay_.feat_spec.d1_in * sizeof(double));
+    feat(i, lay_.feat_spec.d1_in) = spins_[i];
+  }
+
+  core::MatrixView<double> pair_f = core::make_arena_matrix<double>(arena, N * N, kPairFeatDim, true);
+  double rbf16[kNumRbfPerSpin];
+  for (std::size_t i = 0; i < N; ++i) {
+    for (std::size_t j = 0; j < N; ++j) {
+      if (i == j) continue;
+      const double* ee = &raw.ee(i, j, 0);
+      const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
+      eval_rbf_16(u_sq, rbf16);
+      const std::size_t off = (spins_[i] * spins_[j] > 0.0) ? 0 : kNumRbfPerSpin;
+      std::memcpy(pair_f.row_ptr(i * N + j) + off, rbf16, kNumRbfPerSpin * sizeof(double));
+    }
+  }
+
+  core::MatrixView<double> g0 = core::make_arena_matrix<double>(arena, N, d_g, false);
+  core::linalg::gemm(feat, core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g), g0);
+
+  // Saved tapes per layer
+  std::vector<core::MatrixView<double>> g_in_t(cfg_.num_layers);
+  std::vector<std::vector<core::MatrixView<double>>> mlp_x(cfg_.num_layers);
+  std::vector<std::vector<core::MatrixView<double>>> mlp_y(cfg_.num_layers);
+  std::vector<core::MatrixView<double>> g_prenorm(cfg_.num_layers);
+  std::vector<core::MatrixView<double>> g_post(cfg_.num_layers);
+
+  // L0 attention tape
+  core::MatrixView<double> q0 = core::make_arena_matrix<double>(arena, N, d_qk, false);
+  core::MatrixView<double> k0 = core::make_arena_matrix<double>(arena, N, d_qk, false);
+  core::MatrixView<double> v0 = core::make_arena_matrix<double>(arena, N, d_a, false);
+  core::MatrixView<double> b0 = core::make_arena_matrix<double>(arena, N * N, cfg_.num_heads, false);
+  double* p0_probs = arena.alloc<double>(cfg_.num_heads * N * N);
+  core::MatrixView<double> a0_prenorm = core::make_arena_matrix<double>(arena, N, d_a, false);
+  core::MatrixView<double> a_cur = core::make_arena_matrix<double>(arena, N, d_a, false);
+
+  // Dense step tapes
+  std::vector<core::MatrixView<double>> da_in(n_dense);
+  std::vector<core::MatrixView<double>> dq_mat(n_dense), dk_mat(n_dense), dv_mat(n_dense), db_mat(n_dense);
+  std::vector<double*> dp_probs(n_dense);
+  std::vector<core::MatrixView<double>> da_after_attn(n_dense);
+  std::vector<core::MatrixView<double>> dm_tanh(n_dense);
+  std::vector<core::MatrixView<double>> da_prenorm(n_dense);
+
+  core::MatrixView<double> g_cur = g0;
+  std::size_t d_idx = 0;
+  for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
+    g_in_t[t] = g_cur;
+    const std::size_t n_mlp = lay_.mlp[t].size();
+    mlp_x[t].resize(n_mlp);
+    mlp_y[t].resize(n_mlp);
+    core::MatrixView<double> z = g_cur;
+    for (std::size_t p = 0; p < n_mlp; ++p) {
+      mlp_x[t][p] = z;
+      const LinearRef& mr = lay_.mlp[t][p];
+      core::MatrixView<double> zn = core::make_arena_matrix<double>(arena, N, mr.out_dim, false);
+      core::linalg::gemm(z, core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim), zn);
+      const double* bv = theta_.data() + mr.off_b;
+      for (std::size_t i = 0; i < N; ++i) {
+        double* r = zn.row_ptr(i);
+        for (std::size_t c = 0; c < mr.out_dim; ++c) r[c] = std::tanh(r[c] + bv[c]);
+      }
+      mlp_y[t][p] = zn;
+      z = zn;
+    }
+
+    g_prenorm[t] = core::make_arena_matrix<double>(arena, N, d_g, false);
+    if (t == 0) {
+      for (std::size_t i = 0; i < N * d_g; ++i) g_prenorm[t].data()[i] = g_cur.data()[i] + z.data()[i];
+    } else {
+      const double* gs = theta_.data() + lay_.g0_scale[t - 1].off;
+      for (std::size_t i = 0; i < N; ++i) {
+        for (std::size_t c = 0; c < d_g; ++c) {
+          g_prenorm[t](i, c) = g_cur(i, c) + z(i, c) + gs[c] * g0(i, c);
+        }
+      }
+    }
+    if (cfg_.use_layer_norm) {
+      g_post[t] = core::make_arena_matrix<double>(arena, N, d_g, false);
+      apply_rmsnorm_primal(g_prenorm[t], theta_.data() + lay_.norm_g[t].off, g_post[t]);
+    } else {
+      g_post[t] = g_prenorm[t];
+    }
+    g_cur = g_post[t];
+
+    if (t == 0) {
+      const AttnL0Ref& a0 = lay_.attn_l0;
+      core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + a0.q_w.off_w, d_g, d_qk), q0);
+      core::linalg::scal(N * d_qk, inv_sqrt_qk, q0.data());
+      core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk), k0);
+      core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a), v0);
+      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads), b0);
+      eval_biased_attention_primal(q0, k0, v0, b0, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                   a0_prenorm, /*accum_out=*/false, p0_probs, arena);
+      if (cfg_.use_layer_norm) {
+        apply_rmsnorm_primal(a0_prenorm, theta_.data() + lay_.norm_a0.off, a_cur);
+      } else {
+        std::memcpy(a_cur.data(), a0_prenorm.data(), N * d_a * sizeof(double));
+      }
+    } else if (d_idx < n_dense && lay_.dense_steps[d_idx] == t) {
+      da_in[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
+      std::memcpy(da_in[d_idx].data(), a_cur.data(), N * d_a * sizeof(double));
+
+      const DenseAttnRef& da = lay_.dense_attn[d_idx];
+      dq_mat[d_idx] = core::make_arena_matrix<double>(arena, N, d_qk, false);
+      dk_mat[d_idx] = core::make_arena_matrix<double>(arena, N, d_qk, false);
+      dv_mat[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
+      db_mat[d_idx] = core::make_arena_matrix<double>(arena, N * N, cfg_.num_heads, false);
+      dp_probs[d_idx] = arena.alloc<double>(cfg_.num_heads * N * N);
+
+      core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk), dq_mat[d_idx]);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                         N, d_qk, d_a, 1.0, da_in[d_idx].data(), d_a, theta_.data() + da.q_w_a.off_w, d_qk,
+                         1.0, dq_mat[d_idx].data(), d_qk);
+      core::linalg::scal(N * d_qk, inv_sqrt_qk, dq_mat[d_idx].data());
+      core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk), dk_mat[d_idx]);
+      core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a), dv_mat[d_idx]);
+      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads), db_mat[d_idx]);
+
+      da_after_attn[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
+      std::memcpy(da_after_attn[d_idx].data(), da_in[d_idx].data(), N * d_a * sizeof(double));
+      eval_biased_attention_primal(dq_mat[d_idx], dk_mat[d_idx], dv_mat[d_idx], db_mat[d_idx],
+                                   cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                   da_after_attn[d_idx], /*accum_out=*/true, dp_probs[d_idx], arena);
+
+      const DenseMlpRef& dm = lay_.dense_mlp[d_idx];
+      dm_tanh[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
+      core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a), dm_tanh[d_idx]);
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                         N, d_a, d_a, 1.0, da_after_attn[d_idx].data(), d_a, theta_.data() + dm.w_aa.off_w, d_a,
+                         1.0, dm_tanh[d_idx].data(), d_a);
+      const double* ba = theta_.data() + dm.off_b_a;
+      da_prenorm[d_idx] = core::make_arena_matrix<double>(arena, N, d_a, false);
+      for (std::size_t i = 0; i < N; ++i) {
+        for (std::size_t c = 0; c < d_a; ++c) {
+          const double tv = std::tanh(dm_tanh[d_idx](i, c) + ba[c]);
+          dm_tanh[d_idx](i, c) = tv;
+          da_prenorm[d_idx](i, c) = da_after_attn[d_idx](i, c) + tv;
+        }
+      }
+      if (cfg_.use_layer_norm) {
+        apply_rmsnorm_primal(da_prenorm[d_idx], theta_.data() + lay_.dense_norm_a[d_idx].off, a_cur);
+      } else {
+        std::memcpy(a_cur.data(), da_prenorm[d_idx].data(), N * d_a * sizeof(double));
+      }
+      ++d_idx;
+    }
+  }
+
+  // Orbital heads forward + cache pre-envelope linear outputs & envelopes
+  const std::size_t n_ch = lay_.active_spin_counts.size();
+  std::vector<core::MatrixView<double>> o1_lin(n_ch), env1_ch(n_ch), olr_lin(n_ch), envr_ch(n_ch);
+  core::TensorView<double> a1e(arena.alloc<double>(k_tot * N * N), {k_tot, N, N});
+  core::TensorView<double> plr(arena.alloc<double>(k_tot * N * rank), {k_tot, N, rank});
+
+  for (std::size_t ch = 0; ch < n_ch; ++ch) {
+    const std::size_t ns = lay_.active_spin_counts[ch];
+    const std::size_t s0 = lay_.active_spin_offsets[ch];
+    const std::size_t m1 = k_tot * N;
+    const std::size_t mr = k_tot * rank;
+    core::ConstTensorView ae_ch(raw.ae.data() + s0 * na * 3, {ns, na, 3});
+    core::ConstMatrixView rae_ch(raw.r_ae.data() + s0 * na, ns, na);
+
+    env1_ch[ch] = core::make_arena_matrix<double>(arena, ns, m1, false);
+    eval_envelope_channel_primal(lay_.env_1e_spec, ch, theta_.data(), ae_ch, rae_ch, env1_ch[ch], arena);
+    o1_lin[ch] = core::make_arena_matrix<double>(arena, ns, m1, false);
+    const LinearRef& o1 = lay_.orbital_1e[ch];
+    core::linalg::gemm(core::ConstMatrixView(g_cur.row_ptr(s0), ns, d_g),
+                       core::ConstMatrixView(theta_.data() + o1.off_w, d_g, m1), o1_lin[ch]);
+    const double* b1 = o1.has_bias ? (theta_.data() + o1.off_b) : nullptr;
+    for (std::size_t i = 0; i < ns; ++i) {
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        for (std::size_t j = 0; j < N; ++j) {
+          const std::size_t col = k * N + j;
+          if (b1) o1_lin[ch](i, col) += b1[col];
+          a1e(k, s0 + i, j) = o1_lin[ch](i, col) * env1_ch[ch](i, col);
+        }
+      }
+    }
+
+    envr_ch[ch] = core::make_arena_matrix<double>(arena, ns, mr, false);
+    eval_envelope_channel_primal(lay_.env_lr_spec, ch, theta_.data(), ae_ch, rae_ch, envr_ch[ch], arena);
+    olr_lin[ch] = core::make_arena_matrix<double>(arena, ns, mr, false);
+    const LinearRef& olr = lay_.orbital_lr[ch];
+    core::linalg::gemm(core::ConstMatrixView(a_cur.row_ptr(s0), ns, d_a),
+                       core::ConstMatrixView(theta_.data() + olr.off_w, d_a, mr), olr_lin[ch]);
+    for (std::size_t i = 0; i < ns; ++i) {
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        for (std::size_t r = 0; r < rank; ++r) {
+          const std::size_t col = k * rank + r;
+          plr(k, s0 + i, r) = olr_lin[ch](i, col) * envr_ch[ch](i, col);
+        }
+      }
+    }
+  }
+
+  // Full matrices A = A_1e + P @ V
+  const double* v_ptr = theta_.data() + lay_.off_lowrank_v;
+  core::Tensor<double> full_orb({k_tot, N, N});
+  std::memcpy(full_orb.data(), a1e.data(), k_tot * N * N * sizeof(double));
+  for (std::size_t k = 0; k < k_tot; ++k) {
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                       N, N, rank, 1.0, plr.data() + k * N * rank, rank,
+                       v_ptr + k * rank * N, N, 1.0, full_orb.data() + k * N * N, N);
+  }
+
+  // Neural pair Jastrow forward tape (only needed in log_psi mode)
+  core::MatrixView<double> nj_u, nj_pctx, nj_h, nj_z;
+  double nj_val = 0.0;
+  if (!orbitals_mode && lay_.nj.enabled) {
+    const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
+    const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
+    const std::size_t pair_in = kPairFeatDim + 2 * d_u;
+    const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+    nj_u = core::make_arena_matrix<double>(arena, N, d_u, false);
+    core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u), nj_u);
+    nj_pctx = core::make_arena_matrix<double>(arena, N * N, pair_in, true);
+    for (std::size_t i = 0; i < N; ++i) {
+      for (std::size_t j = 0; j < N; ++j) {
+        if (i == j) continue;
+        const std::size_t p = i * N + j;
+        std::memcpy(nj_pctx.row_ptr(p), pair_f.row_ptr(p), kPairFeatDim * sizeof(double));
+        for (std::size_t c = 0; c < d_u; ++c) {
+          nj_pctx(p, kPairFeatDim + c) = 0.5 * (nj_u(i, c) + nj_u(j, c));
+          const double diff = nj_u(i, c) - nj_u(j, c);
+          nj_pctx(p, kPairFeatDim + d_u + c) = 0.5 * diff * diff;
+        }
+      }
+    }
+    nj_h = core::make_arena_matrix<double>(arena, N * N, d_h, false);
+    core::linalg::gemm(nj_pctx, core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h), nj_h);
+    const double* b1 = theta_.data() + lay_.nj.off_b1;
+    for (std::size_t p = 0; p < N * N; ++p) {
+      for (std::size_t c = 0; c < d_h; ++c) nj_h(p, c) = std::tanh(nj_h(p, c) + b1[c]);
+    }
+    nj_z = core::make_arena_matrix<double>(arena, N * N, 1, false);
+    core::linalg::gemm(nj_h, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1), nj_z);
+    for (std::size_t i = 0; i < N; ++i) {
+      for (std::size_t j = 0; j < N; ++j) {
+        if (i == j) continue;
+        const double* ee = &raw.ee(i, j, 0);
+        const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
+        nj_val += 0.5 * (cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq)) * std::tanh(nj_z(i * N + j, 0));
+      }
+    }
+  }
+
+  // Helper to run backward pass given `dA_k_n_n` [k_tot, N, N] (and optional post-det Jastrow)
+  auto run_backward = [&](const double* dA_k_n_n,
+                          bool include_jastrows,
+                          double* dp,
+                          KfacBlockAccumulator* kfac_s) {
+    core::ArenaScope bscope(arena);
+    core::MatrixView<double> dg_cur = core::make_arena_matrix<double>(arena, N, d_g, true);
+    core::MatrixView<double> da_cur = core::make_arena_matrix<double>(arena, N, d_a, true);
+
+    // 1. Post-det Jastrows backward
+    if (include_jastrows) {
+      if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
+        eval_jastrow_vjp(lay_.jas_spec, theta_.data(), raw,
+                         /*d_log_abs=*/1.0, dp, kfac_s);
+      }
+      if (lay_.nj.enabled) {
+        const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
+        const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
+        const std::size_t pair_in = kPairFeatDim + 2 * d_u;
+        const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+
+        core::MatrixView<double> dz = core::make_arena_matrix<double>(arena, N * N, 1, true);
+        for (std::size_t i = 0; i < N; ++i) {
+          for (std::size_t j = 0; j < N; ++j) {
+            if (i == j) continue;
+            const std::size_t p = i * N + j;
+            const double* ee = &raw.ee(i, j, 0);
+            const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
+            const double gd = cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq);
+            const double tv = std::tanh(nj_z(p, 0));
+            dz(p, 0) = 0.5 * gd * (1.0 - tv * tv);
+          }
+        }
+        core::MatrixView<double> dh = core::make_arena_matrix<double>(arena, N * N, d_h, false);
+        core::vjp::linear_vjp(nj_h,
+                              core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1),
+                              dz, dh,
+                              core::MatrixView<double>(dp + lay_.nj.w2.off_w, d_h, 1),
+                              nullptr, /*accum_p=*/true, /*accum_dx=*/false, kfac_s, lay_.nj.w2.blk_idx);
+        core::vjp::tanh_vjp_from_output(nj_h.data(), dh.data(), dh.data(), N * N * d_h, false);
+
+        core::MatrixView<double> dpctx = core::make_arena_matrix<double>(arena, N * N, pair_in, false);
+        core::vjp::linear_vjp(nj_pctx,
+                              core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h),
+                              dh, dpctx,
+                              core::MatrixView<double>(dp + lay_.nj.w1.off_w, pair_in, d_h),
+                              dp + lay_.nj.off_b1, /*accum_p=*/true, /*accum_dx=*/false, kfac_s, lay_.nj.w1.blk_idx);
+
+        core::MatrixView<double> du = core::make_arena_matrix<double>(arena, N, d_u, true);
+        for (std::size_t i = 0; i < N; ++i) {
+          for (std::size_t j = 0; j < N; ++j) {
+            if (i == j) continue;
+            const std::size_t p = i * N + j;
+            for (std::size_t c = 0; c < d_u; ++c) {
+              const double ds = dpctx(p, kPairFeatDim + c);
+              const double dq = dpctx(p, kPairFeatDim + d_u + c);
+              const double diff = nj_u(i, c) - nj_u(j, c);
+              du(i, c) += 0.5 * ds + dq * diff;
+              du(j, c) += 0.5 * ds - dq * diff;
+            }
+          }
+        }
+        core::vjp::linear_vjp(g_cur,
+                              core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u),
+                              du, dg_cur,
+                              core::MatrixView<double>(dp + lay_.nj.w_u.off_w, d_g, d_u),
+                              nullptr, /*accum_p=*/true, /*accum_dx=*/true, kfac_s, lay_.nj.w_u.blk_idx);
+      }
+    }
+
+    // 2. Low-rank orbital head backward: A = A_1e + P @ V
+    // dA_1e = dA, dP_k = dA_k @ V_k^T, dV_k = P_k^T @ dA_k
+    double* dP_k_n_r = arena.alloc<double>(k_tot * N * rank);
+    double* dV_local = kfac_s ? arena.alloc<double>(k_tot * rank * N) : nullptr;
+    if (dV_local) std::memset(dV_local, 0, k_tot * rank * N * sizeof(double));
+    for (std::size_t k = 0; k < k_tot; ++k) {
+      const double* dAk = dA_k_n_n + k * N * N;
+      const double* Pk = plr.data() + k * N * rank;
+      const double* Vk = v_ptr + k * rank * N;
+      // dP_k = dA_k @ V_k^T
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans,
+                         N, rank, N, 1.0, dAk, N, Vk, N, 0.0, dP_k_n_r + k * N * rank, rank);
+      // dV_k += P_k^T @ dA_k
+      if (dV_local) {
+        core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans,
+                           rank, N, N, 1.0, Pk, rank, dAk, N, 0.0, dV_local + k * rank * N, N);
+        for (std::size_t idx = 0; idx < rank * N; ++idx) {
+          dp[lay_.off_lowrank_v + k * rank * N + idx] += dV_local[k * rank * N + idx];
+        }
+      } else {
+        core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans,
+                           rank, N, N, 1.0, Pk, rank, dAk, N, 1.0,
+                           dp + lay_.off_lowrank_v + k * rank * N, N);
+      }
+    }
+    if (kfac_s) {
+      kfac_s->accumulate_diagonal(lay_.blk_lowrank_v, dV_local, nullptr, k_tot * rank * N);
+    }
+
+    // Per-channel envelope + orbital_1e / orbital_lr VJP
+    for (std::size_t ch = 0; ch < n_ch; ++ch) {
+      const std::size_t ns = lay_.active_spin_counts[ch];
+      const std::size_t s0 = lay_.active_spin_offsets[ch];
+      const std::size_t m1 = k_tot * N;
+      const std::size_t mr = k_tot * rank;
+      core::ConstTensorView ae_ch(raw.ae.data() + s0 * na * 3, {ns, na, 3});
+      core::ConstMatrixView rae_ch(raw.r_ae.data() + s0 * na, ns, na);
+
+      // 1e channel
+      core::MatrixView<double> dY1 = core::make_arena_matrix<double>(arena, ns, m1, false);
+      for (std::size_t i = 0; i < ns; ++i) {
+        for (std::size_t k = 0; k < k_tot; ++k) {
+          std::memcpy(dY1.row_ptr(i) + k * N, dA_k_n_n + (k * N + (s0 + i)) * N, N * sizeof(double));
+        }
+      }
+      core::MatrixView<double> dX1 = core::make_arena_matrix<double>(arena, ns, m1, false);
+      eval_envelope_channel_vjp(lay_.env_1e_spec, ch, theta_.data(), ae_ch, rae_ch,
+                                o1_lin[ch], dY1, core::ConstMatrixView{}, /*complex=*/false,
+                                dX1, core::MatrixView<double>{}, dp, nullptr, kfac_s, arena);
+      const LinearRef& o1 = lay_.orbital_1e[ch];
+      core::vjp::linear_vjp(core::ConstMatrixView(g_cur.row_ptr(s0), ns, d_g),
+                            core::ConstMatrixView(theta_.data() + o1.off_w, d_g, m1),
+                            dX1, core::MatrixView<double>(dg_cur.row_ptr(s0), ns, d_g),
+                            core::MatrixView<double>(dp + o1.off_w, d_g, m1),
+                            o1.has_bias ? (dp + o1.off_b) : nullptr,
+                            true, /*accum_dx=*/true, kfac_s, o1.blk_idx);
+
+      // lr channel
+      core::MatrixView<double> dYr = core::make_arena_matrix<double>(arena, ns, mr, false);
+      for (std::size_t i = 0; i < ns; ++i) {
+        for (std::size_t k = 0; k < k_tot; ++k) {
+          std::memcpy(dYr.row_ptr(i) + k * rank, dP_k_n_r + (k * N + (s0 + i)) * rank, rank * sizeof(double));
+        }
+      }
+      core::MatrixView<double> dXr = core::make_arena_matrix<double>(arena, ns, mr, false);
+      eval_envelope_channel_vjp(lay_.env_lr_spec, ch, theta_.data(), ae_ch, rae_ch,
+                                olr_lin[ch], dYr, core::ConstMatrixView{}, /*complex=*/false,
+                                dXr, core::MatrixView<double>{}, dp, nullptr, kfac_s, arena);
+      const LinearRef& olr = lay_.orbital_lr[ch];
+      core::vjp::linear_vjp(core::ConstMatrixView(a_cur.row_ptr(s0), ns, d_a),
+                            core::ConstMatrixView(theta_.data() + olr.off_w, d_a, mr),
+                            dXr, core::MatrixView<double>(da_cur.row_ptr(s0), ns, d_a),
+                            core::MatrixView<double>(dp + olr.off_w, d_a, mr),
+                            nullptr, true, /*accum_dx=*/true, kfac_s, olr.blk_idx);
+    }
+
+    // 3. Backbone backward (t = num_layers - 1 .. 0)
+    core::MatrixView<double> dg0_acc = core::make_arena_matrix<double>(arena, N, d_g, true);
+    core::MatrixView<double> dQ = core::make_arena_matrix<double>(arena, N, d_qk, false);
+    core::MatrixView<double> dK = core::make_arena_matrix<double>(arena, N, d_qk, false);
+    core::MatrixView<double> dV = core::make_arena_matrix<double>(arena, N, d_a, false);
+    core::MatrixView<double> dB = core::make_arena_matrix<double>(arena, N * N, cfg_.num_heads, false);
+    core::MatrixView<double> d_tmp_a = core::make_arena_matrix<double>(arena, N, d_a, false);
+    core::MatrixView<double> d_tmp_g = core::make_arena_matrix<double>(arena, N, d_g, false);
+
+    std::size_t rev_d = n_dense;
+    for (std::size_t ti = cfg_.num_layers; ti-- > 0;) {
+      if (rev_d > 0 && lay_.dense_steps[rev_d - 1] == ti) {
+        const std::size_t d = --rev_d;
+        // dense_norm_a backward
+        if (cfg_.use_layer_norm) {
+          apply_rmsnorm_vjp(da_prenorm[d], theta_.data() + lay_.dense_norm_a[d].off,
+                            da_cur, d_tmp_a, dp + lay_.dense_norm_a[d].off,
+                            false, kfac_s, lay_.dense_norm_a[d].blk_idx, arena);
+          std::memcpy(da_cur.data(), d_tmp_a.data(), N * d_a * sizeof(double));
+        }
+        // Fused dense MLP backward: a = a_after_attn + tanh(g @ w_ga + b_a + a_after_attn @ w_aa)
+        core::vjp::tanh_vjp_from_output(dm_tanh[d].data(), da_cur.data(), d_tmp_a.data(), N * d_a, false);
+        const DenseMlpRef& dm = lay_.dense_mlp[d];
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a),
+                              d_tmp_a, dg_cur,
+                              core::MatrixView<double>(dp + dm.w_ga.off_w, d_g, d_a),
+                              dp + dm.off_b_a, true, /*accum_dx=*/true, kfac_s, dm.w_ga.blk_idx);
+        core::vjp::linear_vjp(da_after_attn[d], core::ConstMatrixView(theta_.data() + dm.w_aa.off_w, d_a, d_a),
+                              d_tmp_a, da_cur,
+                              core::MatrixView<double>(dp + dm.w_aa.off_w, d_a, d_a),
+                              nullptr, true, /*accum_dx=*/true, kfac_s, dm.w_aa.blk_idx);
+
+        // Dense attention backward
+        std::memset(dQ.data(), 0, N * d_qk * sizeof(double));
+        std::memset(dK.data(), 0, N * d_qk * sizeof(double));
+        std::memset(dV.data(), 0, N * d_a * sizeof(double));
+        std::memset(dB.data(), 0, N * N * cfg_.num_heads * sizeof(double));
+        eval_biased_attention_vjp(dq_mat[d], dk_mat[d], dv_mat[d], dp_probs[d], da_cur,
+                                  cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                  dQ, dK, dV, dB, arena);
+        core::linalg::scal(N * d_qk, inv_sqrt_qk, dQ.data());
+        const DenseAttnRef& da = lay_.dense_attn[d];
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.q_w.off_w, d_g, d_qk),
+                              dQ, dg_cur, core::MatrixView<double>(dp + da.q_w.off_w, d_g, d_qk),
+                              nullptr, true, true, kfac_s, da.q_w.blk_idx);
+        core::vjp::linear_vjp(da_in[d], core::ConstMatrixView(theta_.data() + da.q_w_a.off_w, d_a, d_qk),
+                              dQ, da_cur, core::MatrixView<double>(dp + da.q_w_a.off_w, d_a, d_qk),
+                              nullptr, true, true, kfac_s, da.q_w_a.blk_idx);
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.k_w.off_w, d_g, d_qk),
+                              dK, dg_cur, core::MatrixView<double>(dp + da.k_w.off_w, d_g, d_qk),
+                              nullptr, true, true, kfac_s, da.k_w.blk_idx);
+        core::vjp::linear_vjp(g_post[ti], core::ConstMatrixView(theta_.data() + da.v_w.off_w, d_g, d_a),
+                              dV, dg_cur, core::MatrixView<double>(dp + da.v_w.off_w, d_g, d_a),
+                              nullptr, true, true, kfac_s, da.v_w.blk_idx);
+        core::vjp::linear_vjp(pair_f, core::ConstMatrixView(theta_.data() + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                              dB, core::MatrixView<double>{},
+                              core::MatrixView<double>(dp + da.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                              nullptr, true, false, kfac_s, da.pair_w.blk_idx);
+      } else if (ti == 0) {
+        // norm_a0 + L0 attention backward
+        if (cfg_.use_layer_norm) {
+          apply_rmsnorm_vjp(a0_prenorm, theta_.data() + lay_.norm_a0.off,
+                            da_cur, d_tmp_a, dp + lay_.norm_a0.off,
+                            false, kfac_s, lay_.norm_a0.blk_idx, arena);
+          std::memcpy(da_cur.data(), d_tmp_a.data(), N * d_a * sizeof(double));
+        }
+        std::memset(dQ.data(), 0, N * d_qk * sizeof(double));
+        std::memset(dK.data(), 0, N * d_qk * sizeof(double));
+        std::memset(dV.data(), 0, N * d_a * sizeof(double));
+        std::memset(dB.data(), 0, N * N * cfg_.num_heads * sizeof(double));
+        eval_biased_attention_vjp(q0, k0, v0, p0_probs, da_cur,
+                                  cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                  dQ, dK, dV, dB, arena);
+        core::linalg::scal(N * d_qk, inv_sqrt_qk, dQ.data());
+        const AttnL0Ref& a0 = lay_.attn_l0;
+        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.q_w.off_w, d_g, d_qk),
+                              dQ, dg_cur, core::MatrixView<double>(dp + a0.q_w.off_w, d_g, d_qk),
+                              nullptr, true, true, kfac_s, a0.q_w.blk_idx);
+        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk),
+                              dK, dg_cur, core::MatrixView<double>(dp + a0.k_w.off_w, d_g, d_qk),
+                              nullptr, true, true, kfac_s, a0.k_w.blk_idx);
+        core::vjp::linear_vjp(g_post[0], core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a),
+                              dV, dg_cur, core::MatrixView<double>(dp + a0.v_w.off_w, d_g, d_a),
+                              nullptr, true, true, kfac_s, a0.v_w.blk_idx);
+        core::vjp::linear_vjp(pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                              dB, core::MatrixView<double>{},
+                              core::MatrixView<double>(dp + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                              nullptr, true, false, kfac_s, a0.pair_w.blk_idx);
+      }
+
+      // norm_g[ti] backward
+      if (cfg_.use_layer_norm) {
+        apply_rmsnorm_vjp(g_prenorm[ti], theta_.data() + lay_.norm_g[ti].off,
+                          dg_cur, d_tmp_g, dp + lay_.norm_g[ti].off,
+                          false, kfac_s, lay_.norm_g[ti].blk_idx, arena);
+        std::memcpy(dg_cur.data(), d_tmp_g.data(), N * d_g * sizeof(double));
+      }
+
+      // g0_scale[ti - 1] backward
+      if (ti > 0) {
+        const ScaleRef& gsr = lay_.g0_scale[ti - 1];
+        const double* gs = theta_.data() + gsr.off;
+        double* dgs_local = kfac_s ? arena.alloc<double>(d_g) : nullptr;
+        if (dgs_local) std::memset(dgs_local, 0, d_g * sizeof(double));
+        for (std::size_t i = 0; i < N; ++i) {
+          for (std::size_t c = 0; c < d_g; ++c) {
+            const double dg_ic = dg_cur(i, c);
+            const double ds = dg_ic * g0(i, c);
+            dp[gsr.off + c] += ds;
+            if (dgs_local) dgs_local[c] += ds;
+            dg0_acc(i, c) += dg_ic * gs[c];
+          }
+        }
+        if (kfac_s) kfac_s->accumulate_diagonal(gsr.blk_idx, dgs_local, nullptr, d_g);
+      }
+
+      // 1e MLP[ti] backward (residual: dg_cur passes through + dz_mlp)
+      core::MatrixView<double> dz = core::make_arena_matrix<double>(arena, N, d_g, false);
+      std::memcpy(dz.data(), dg_cur.data(), N * d_g * sizeof(double));
+      for (std::size_t pi = lay_.mlp[ti].size(); pi-- > 0;) {
+        const LinearRef& mr = lay_.mlp[ti][pi];
+        core::vjp::tanh_vjp_from_output(mlp_y[ti][pi].data(), dz.data(), dz.data(), N * mr.out_dim, false);
+        core::MatrixView<double> dz_prev = (pi == 0)
+            ? dg_cur
+            : core::make_arena_matrix<double>(arena, N, mr.in_dim, false);
+        core::vjp::linear_vjp(mlp_x[ti][pi],
+                              core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim),
+                              dz, dz_prev,
+                              core::MatrixView<double>(dp + mr.off_w, mr.in_dim, mr.out_dim),
+                              dp + mr.off_b, true, /*accum_dx=*/(pi == 0), kfac_s, mr.blk_idx);
+        dz = dz_prev;
+      }
+    }
+
+    // Add accumulated g0 gradient & backprop through embed
+    for (std::size_t i = 0; i < N * d_g; ++i) dg_cur.data()[i] += dg0_acc.data()[i];
+    core::vjp::linear_vjp(feat, core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g),
+                          dg_cur, core::MatrixView<double>{},
+                          core::MatrixView<double>(dp + lay_.embed.off_w, d_in, d_g),
+                          nullptr, true, false, kfac_s, lay_.embed.blk_idx);
+  };
+
+  if (orbitals_mode) {
+    orbitals_out->clear();
+    orbitals_out->push_back(std::move(full_orb));
+    if (!make_orb_cot || dtheta_orb_acc == nullptr) return;
+    std::vector<core::Tensor<double>> cot;
+    cot.emplace_back(std::vector<std::size_t>{k_tot, N, N});
+    make_orb_cot(*orbitals_out, cot);
+    run_backward(cot[0].data(), /*include_jastrows=*/false, dtheta_orb_acc, nullptr);
+    return;
+  }
+
+  // Log-psi mode: compute slogdet + A^{-1} for all k_tot matrices
+  double* signs_k = arena.alloc<double>(k_tot);
+  double* logdets_k = arena.alloc<double>(k_tot);
+  double* ainv_k = arena.alloc<double>(k_tot * N * N);
+  for (std::size_t k = 0; k < k_tot; ++k) {
+    core::ConstMatrixView Ak(full_orb.data() + k * N * N, N, N);
+    core::MatrixView<double> Invk(ainv_k + k * N * N, N, N);
+    const auto sd = core::linalg::slogdet_and_inv(Ak, Invk, &arena);
+    signs_k[k] = sd.sign;
+    logdets_k[k] = sd.logabsdet;
+  }
+
+  double j_total = nj_val;
+  if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
+    j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
+  }
+
+  const std::size_t K = cfg_.determinants;
+  const std::size_t P = theta_.size();
+  double* dA_buf = arena.alloc<double>(k_tot * N * N);
+
+  for (std::size_t s = 0; s < num_states_; ++s) {
+    const std::size_t k0 = s * K;
+    double max_ld = -std::numeric_limits<double>::infinity();
+    for (std::size_t k = 0; k < K; ++k) {
+      if (logdets_k[k0 + k] > max_ld) max_ld = logdets_k[k0 + k];
+    }
+    double sum = 0.0;
+    if (std::isfinite(max_ld)) {
+      for (std::size_t k = 0; k < K; ++k) {
+        sum += signs_k[k0 + k] * std::exp(logdets_k[k0 + k] - max_ld);
+      }
+    }
+    double sign = (sum > 0.0) ? 1.0 : ((sum < 0.0) ? -1.0 : 0.0);
+    double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity()
+                                  : (std::log(std::abs(sum)) + max_ld);
+    log_out += j_total;
+    if (s < cfg_.state_scale.size()) log_out += cfg_.state_scale[s];
+    states_out[s] = PsiVal{sign, log_out, false};
+
+    double* dp_s = dtheta_s_x_p.row_ptr(s);
+    std::memset(dp_s, 0, P * sizeof(double));
+    std::memset(dA_buf, 0, k_tot * N * N * sizeof(double));
+
+    if (sum != 0.0 && std::isfinite(max_ld)) {
+      const double inv_sum = 1.0 / sum;
+      for (std::size_t k = 0; k < K; ++k) {
+        const double wk = signs_k[k0 + k] * std::exp(logdets_k[k0 + k] - max_ld) * inv_sum;
+        const double* inv_mat = ainv_k + (k0 + k) * N * N;
+        double* dA_k = dA_buf + (k0 + k) * N * N;
+        // d(log|det A|) / dA = A^{-T}
+        for (std::size_t i = 0; i < N; ++i) {
+          for (std::size_t j = 0; j < N; ++j) dA_k[i * N + j] = wk * inv_mat[j * N + i];
+        }
+      }
+    }
+    run_backward(dA_buf, /*include_jastrows=*/true, dp_s, kfac_acc);
+  }
+}
+
+void NodusFormerWavefunction::eval_orbitals_vjp(
+    core::ConstMatrixView R,
+    std::vector<core::Tensor<double>>& orbitals_out,
+    const std::function<void(const std::vector<core::Tensor<double>>&,
+                             std::vector<core::Tensor<double>>&)>& make_cotangent,
+    double* dtheta_acc,
+    core::Arena& arena) const {
+  run_vjp_impl(R, /*orbitals_mode=*/true, &orbitals_out, make_cotangent,
+               nullptr, core::MatrixView<double>{}, dtheta_acc, nullptr, arena);
+}
+
+void NodusFormerWavefunction::eval_states_param_grad(core::ConstMatrixView R,
+                                                     PsiVal* states_out,
+                                                     core::MatrixView<double> dtheta_log_abs_s_x_p,
+                                                     core::MatrixView<double> dtheta_phase_s_x_p,
+                                                     core::Arena& arena,
+                                                     KfacBlockAccumulator* kfac_acc) const {
+  (void)dtheta_phase_s_x_p;
+  run_vjp_impl(R, /*orbitals_mode=*/false, nullptr, {},
+               states_out, dtheta_log_abs_s_x_p, nullptr, kfac_acc, arena);
+}
+
+PsiVal NodusFormerWavefunction::eval_param_grad(core::ConstMatrixView R,
+                                                double* dtheta_log_abs_out,
+                                                double* dtheta_phase_out,
+                                                core::Arena& arena,
+                                                KfacBlockAccumulator* kfac_acc) const {
+  assert(num_states_ == 1);
+  (void)dtheta_phase_out;
+  PsiVal out;
+  core::MatrixView<double> d_mat(dtheta_log_abs_out, 1, theta_.size());
+  eval_states_param_grad(R, &out, d_mat, core::MatrixView<double>{}, arena, kfac_acc);
+  return out;
+}
+
+}  // namespace ferminet::net

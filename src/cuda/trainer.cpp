@@ -13,6 +13,7 @@
 #include "ferminet/core/rng.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/opt/checkpoint.hpp"
 #include "ferminet/opt/stats.hpp"
@@ -226,13 +227,42 @@ void GpuTrainer<T>::build_wavefunction() {
   env.kind = parse_envelope_kind(nc.envelope, pbc);
 
   const std::string jas = lower(nc.jastrow);
-  const bool psiformer = lower(nc.network_type) == "psiformer";
+  const std::string ntype = lower(nc.network_type);
+  const bool psiformer = (ntype == "psiformer");
+  const bool nodusformer = (ntype == "nodusformer" || ntype == "fast_psiformer_lowrank");
   net::JastrowKind jkind = net::JastrowKind::kNone;
-  if (jas == "simple_ee" || (jas == "default" && psiformer)) {
+  if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer))) {
     jkind = net::JastrowKind::kSimpleEE;
   }
 
-  if (psiformer) {
+  if (nodusformer) {
+    net::NodusFormerConfig nf;
+    nf.determinants = static_cast<std::size_t>(nc.determinants);
+    nf.states = 0;
+    nf.bias_orbitals = nc.bias_orbitals;
+    nf.feature_layer = feat;
+    nf.envelope = env;
+    nf.jastrow = jkind;
+    nf.num_layers = static_cast<std::size_t>(nc.nodusformer.num_layers);
+    nf.embed_dim = static_cast<std::size_t>(nc.nodusformer.embed_dim);
+    nf.num_heads = static_cast<std::size_t>(nc.nodusformer.num_heads);
+    nf.heads_dim = static_cast<std::size_t>(nc.nodusformer.heads_dim);
+    nf.qk_dim = static_cast<std::size_t>(nc.nodusformer.qk_dim);
+    nf.mlp_hidden_dims.assign(nc.nodusformer.mlp_hidden_dims.begin(),
+                              nc.nodusformer.mlp_hidden_dims.end());
+    nf.dense_steps.assign(nc.nodusformer.dense_steps.begin(),
+                          nc.nodusformer.dense_steps.end());
+    nf.use_layer_norm = nc.nodusformer.use_layer_norm;
+    nf.lowrank_rank = static_cast<std::size_t>(nc.nodusformer.lowrank_rank);
+    nf.use_neural_pair_jastrow = nc.nodusformer.use_neural_pair_jastrow;
+    nf.pair_jastrow_ctx_dim = static_cast<std::size_t>(nc.nodusformer.pair_jastrow_ctx_dim);
+    nf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.nodusformer.pair_jastrow_hidden_dim);
+    nf.pair_jastrow_scale = nc.nodusformer.pair_jastrow_scale;
+    nf.pair_jastrow_r0 = nc.nodusformer.pair_jastrow_r0;
+    auto cpu_nf = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
+    cpu_wf_init_ = cpu_nf;
+    wf_ = std::make_shared<GpuNodusFormer<T>>(ctx_, *cpu_nf);
+  } else if (psiformer) {
     net::PsiformerConfig pc;
     pc.determinants = static_cast<std::size_t>(nc.determinants);
     pc.states = 0;

@@ -654,6 +654,18 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.psiformer.num_heads") cfg.network.psiformer.num_heads = as_int();
   else if (key == "network.psiformer.heads_dim") cfg.network.psiformer.heads_dim = as_int();
   else if (key == "network.psiformer.use_layer_norm") cfg.network.psiformer.use_layer_norm = as_bool();
+  else if (key == "network.nodusformer.num_layers") cfg.network.nodusformer.num_layers = as_int();
+  else if (key == "network.nodusformer.embed_dim") cfg.network.nodusformer.embed_dim = as_int();
+  else if (key == "network.nodusformer.num_heads") cfg.network.nodusformer.num_heads = as_int();
+  else if (key == "network.nodusformer.heads_dim") cfg.network.nodusformer.heads_dim = as_int();
+  else if (key == "network.nodusformer.qk_dim") cfg.network.nodusformer.qk_dim = as_int();
+  else if (key == "network.nodusformer.use_layer_norm") cfg.network.nodusformer.use_layer_norm = as_bool();
+  else if (key == "network.nodusformer.lowrank_rank") cfg.network.nodusformer.lowrank_rank = as_int();
+  else if (key == "network.nodusformer.use_neural_pair_jastrow") cfg.network.nodusformer.use_neural_pair_jastrow = as_bool();
+  else if (key == "network.nodusformer.pair_jastrow_ctx_dim") cfg.network.nodusformer.pair_jastrow_ctx_dim = as_int();
+  else if (key == "network.nodusformer.pair_jastrow_hidden_dim") cfg.network.nodusformer.pair_jastrow_hidden_dim = as_int();
+  else if (key == "network.nodusformer.pair_jastrow_scale") cfg.network.nodusformer.pair_jastrow_scale = as_dbl();
+  else if (key == "network.nodusformer.pair_jastrow_r0") cfg.network.nodusformer.pair_jastrow_r0 = as_dbl();
   else if (key.rfind("network.symmetry_projection.", 0) == 0) {
     apply_symmetry_subconfig_path(cfg.network.symmetry_projection, key.substr(28), raw_val);
   }
@@ -797,6 +809,16 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     for (const auto& x : v.arr) cfg.network.psiformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
     return;
   }
+  if (prefix == "network.nodusformer.mlp_hidden_dims" && v.type == JsonVal::kArr) {
+    cfg.network.nodusformer.mlp_hidden_dims.clear();
+    for (const auto& x : v.arr) cfg.network.nodusformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
+    return;
+  }
+  if (prefix == "network.nodusformer.dense_steps" && v.type == JsonVal::kArr) {
+    cfg.network.nodusformer.dense_steps.clear();
+    for (const auto& x : v.arr) cfg.network.nodusformer.dense_steps.push_back(static_cast<int>(x.num));
+    return;
+  }
   if (v.type == JsonVal::kArr && v.arr.size() == 3) {
     if (prefix == "network.symmetry_projection.origin") {
       cfg.network.symmetry_projection.origin = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
@@ -906,6 +928,27 @@ std::string FermiNetConfig::to_json() const {
     << ", \"num_heads\": " << network.psiformer.num_heads
     << ", \"heads_dim\": " << network.psiformer.heads_dim
     << ", \"use_layer_norm\": " << (network.psiformer.use_layer_norm ? "true" : "false") << "},\n";
+  o << "    \"nodusformer\": {\"num_layers\": " << network.nodusformer.num_layers
+    << ", \"embed_dim\": " << network.nodusformer.embed_dim
+    << ", \"num_heads\": " << network.nodusformer.num_heads
+    << ", \"heads_dim\": " << network.nodusformer.heads_dim
+    << ", \"qk_dim\": " << network.nodusformer.qk_dim
+    << ", \"use_layer_norm\": " << (network.nodusformer.use_layer_norm ? "true" : "false")
+    << ", \"lowrank_rank\": " << network.nodusformer.lowrank_rank
+    << ", \"use_neural_pair_jastrow\": " << (network.nodusformer.use_neural_pair_jastrow ? "true" : "false")
+    << ", \"pair_jastrow_ctx_dim\": " << network.nodusformer.pair_jastrow_ctx_dim
+    << ", \"pair_jastrow_hidden_dim\": " << network.nodusformer.pair_jastrow_hidden_dim
+    << ", \"pair_jastrow_scale\": " << network.nodusformer.pair_jastrow_scale
+    << ", \"pair_jastrow_r0\": " << network.nodusformer.pair_jastrow_r0
+    << ", \"mlp_hidden_dims\": [";
+  for (std::size_t i = 0; i < network.nodusformer.mlp_hidden_dims.size(); ++i) {
+    o << (i ? ", " : "") << network.nodusformer.mlp_hidden_dims[i];
+  }
+  o << "], \"dense_steps\": [";
+  for (std::size_t i = 0; i < network.nodusformer.dense_steps.size(); ++i) {
+    o << (i ? ", " : "") << network.nodusformer.dense_steps[i];
+  }
+  o << "]},\n";
   o << "    \"symmetry_projection\": ";
   write_symmetry_subconfig_json(o, network.symmetry_projection);
   o << "\n  },\n";
@@ -1205,6 +1248,14 @@ FermiNetConfig make_li_wqmc() {
 void apply_psiformer_preset(FermiNetConfig& cfg) {
   cfg.network.network_type = "psiformer";
   cfg.network.full_det = true;
+  cfg.network.jastrow = "simple_ee";
+  cfg.sync_subconfigs();
+}
+
+void apply_nodusformer_preset(FermiNetConfig& cfg) {
+  cfg.network.network_type = "nodusformer";
+  cfg.network.full_det = true;
+  cfg.network.rescale_inputs = true;
   cfg.network.jastrow = "simple_ee";
   cfg.sync_subconfigs();
 }

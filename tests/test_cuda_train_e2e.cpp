@@ -382,6 +382,77 @@ void test_he_ekspring_kspring_and_ghmc() {
   }
 }
 
+void test_nodusformer_gpu_kfac_and_spring() {
+  std::printf("\n[8] NodusFormer GPU HF Pretrain + KFAC (Li) & C2H4 (16e, B=4096) FP32 KFAC\n");
+  {
+    opt::FermiNetConfig li = opt::presets::make_atom("Li");
+    opt::presets::apply_nodusformer_preset(li);
+    li.batch_size = 256;
+    li.network.determinants = 4;
+    li.network.nodusformer.num_layers = 4;
+    li.network.nodusformer.embed_dim = 64;
+    li.network.nodusformer.num_heads = 4;
+    li.network.nodusformer.heads_dim = 8;
+    li.network.nodusformer.qk_dim = 4;
+    li.network.nodusformer.mlp_hidden_dims = {64};
+    li.network.nodusformer.dense_steps = {1, 3};
+    li.network.nodusformer.lowrank_rank = 6;
+    li.network.nodusformer.pair_jastrow_ctx_dim = 8;
+    li.network.nodusformer.pair_jastrow_hidden_dim = 16;
+    li.pretrain.method = "hf";
+    li.pretrain.iterations = 30;
+    li.mcmc.kernel = "rwmh";
+    li.mcmc.steps = 10;
+    li.mcmc.burn_in = 10;
+    li.optim.optimizer = "kfac";
+    li.optim.lr = {0.03, 1.0, 1000.0};
+    li.sync_subconfigs();
+
+    auto gopts = make_gpu_opts(cuda::CudaPrecision::kFp32, 91);
+    cuda::CudaTrainerRunner tr(li, gopts);
+    const auto ph = tr.pretrain();
+    CHECK(!ph.losses.empty() && ph.losses.back() < ph.losses.front(),
+          "NodusFormer GPU HF pretrain loss did not decrease");
+    tr.burn_in(10);
+    const auto hist = tr.run(10);
+    std::printf("  Li (3e, NodusFormer P=%zu, B=256) GPU KFAC: pretrain %.3e->%.3e | E=%.5f Ha (%.1f ms/step)\n",
+                tr.num_params(), ph.losses.front(), ph.losses.back(), hist.back().energy,
+                hist.back().step_time_ms);
+    CHECK(hist.back().finite, "NodusFormer Li GPU KFAC step non-finite");
+  }
+
+  {
+    opt::FermiNetConfig c2h4;
+    c2h4.batch_size = 4096;
+    c2h4.system.electrons = {8, 8};
+    c2h4.system.molecule = {
+        Atom("C", 6, {0.0, 0.0, -1.265}),
+        Atom("C", 6, {0.0, 0.0, +1.265}),
+        Atom("H", 1, {0.0, +1.745, -2.329}),
+        Atom("H", 1, {0.0, -1.745, -2.329}),
+        Atom("H", 1, {0.0, +1.745, +2.329}),
+        Atom("H", 1, {0.0, -1.745, +2.329}),
+    };
+    opt::presets::apply_nodusformer_preset(c2h4);
+    c2h4.pretrain.method = "none";
+    c2h4.mcmc.kernel = "rwmh";
+    c2h4.mcmc.steps = 10;
+    c2h4.mcmc.burn_in = 1;
+    c2h4.optim.optimizer = "kfac";
+    c2h4.sync_subconfigs();
+
+    auto gopts = make_gpu_opts(cuda::CudaPrecision::kFp32, 92);
+    gopts.print_every = 1;
+    cuda::CudaTrainerRunner tr(c2h4, gopts);
+    tr.burn_in(1);
+    const auto st = tr.step();
+    std::printf("  C2H4 (16e, NodusFormer P=%zu, B=4096) GPU KFAC step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
+                tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms,
+                st.update_time_ms);
+    CHECK(st.finite, "C2H4 B=4096 FP32 NodusFormer KFAC step produced non-finite stats");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -398,6 +469,7 @@ int main() {
     test_checkpoint_interchangeability();
     test_ch4_and_c2h4_b4096_fp32();
     test_he_ekspring_kspring_and_ghmc();
+    test_nodusformer_gpu_kfac_and_spring();
 
     if (g_fail == 0) {
       std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");

@@ -1,0 +1,622 @@
+{
+  "case_name": "nodusformer_li",
+  "config": {
+    "atoms": [
+      [
+        0.0,
+        0.0,
+        0.0
+      ]
+    ],
+    "charges": [
+      3.0
+    ],
+    "nspins": [
+      2,
+      1
+    ],
+    "n_walkers": 3,
+    "net_kwargs": {
+      "determinants": 4,
+      "num_layers": 4,
+      "embed_dim": 32,
+      "num_heads": 4,
+      "heads_dim": 8,
+      "qk_dim": 4,
+      "mlp_hidden_dims": [
+        32
+      ],
+      "dense_steps": [
+        1,
+        3
+      ],
+      "use_layer_norm": true,
+      "lowrank_rank": 4,
+      "use_neural_pair_jastrow": true,
+      "pair_jastrow_ctx_dim": 8,
+      "pair_jastrow_hidden_dim": 16,
+      "pair_jastrow_scale": 0.2,
+      "pair_jastrow_r0": 3.5,
+      "jastrow": "simple_ee",
+      "bias_orbitals": false,
+      "rescale_inputs": true
+    }
+  },
+  "param_layout": [
+    {
+      "name": "envelope_1e/0/pi",
+      "offset": 0,
+      "size": 12,
+      "shape": [
+        1,
+        12
+      ]
+    },
+    {
+      "name": "envelope_1e/0/sigma",
+      "offset": 12,
+      "size": 12,
+      "shape": [
+        1,
+        12
+      ]
+    },
+    {
+      "name": "envelope_1e/1/pi",
+      "offset": 24,
+      "size": 12,
+      "shape": [
+        1,
+        12
+      ]
+    },
+    {
+      "name": "envelope_1e/1/sigma",
+      "offset": 36,
+      "size": 12,
+      "shape": [
+        1,
+        12
+      ]
+    },
+    {
+      "name": "envelope_lr/0/pi",
+      "offset": 48,
+      "size": 16,
+      "shape": [
+        1,
+        16
+      ]
+    },
+    {
+      "name": "envelope_lr/0/sigma",
+      "offset": 64,
+      "size": 16,
+      "shape": [
+        1,
+        16
+      ]
+    },
+    {
+      "name": "envelope_lr/1/pi",
+      "offset": 80,
+      "size": 16,
+      "shape": [
+        1,
+        16
+      ]
+    },
+    {
+      "name": "envelope_lr/1/sigma",
+      "offset": 96,
+      "size": 16,
+      "shape": [
+        1,
+        16
+      ]
+    },
+    {
+      "name": "jastrow/ee_anti",
+      "offset": 112,
+      "size": 1,
+      "shape": [
+        1
+      ]
+    },
+    {
+      "name": "jastrow/ee_par",
+      "offset": 113,
+      "size": 1,
+      "shape": [
+        1
+      ]
+    },
+    {
+      "name": "layers/attn_l0/k_w",
+      "offset": 114,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/attn_l0/pair_w",
+      "offset": 626,
+      "size": 128,
+      "shape": [
+        32,
+        4
+      ]
+    },
+    {
+      "name": "layers/attn_l0/q_w",
+      "offset": 754,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/attn_l0/v_w",
+      "offset": 1266,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_attn/0/k_w",
+      "offset": 2290,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/dense_attn/0/pair_w",
+      "offset": 2802,
+      "size": 128,
+      "shape": [
+        32,
+        4
+      ]
+    },
+    {
+      "name": "layers/dense_attn/0/q_w",
+      "offset": 2930,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/dense_attn/0/q_w_a",
+      "offset": 3442,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/dense_attn/0/v_w",
+      "offset": 3954,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_attn/1/k_w",
+      "offset": 4978,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/dense_attn/1/pair_w",
+      "offset": 5490,
+      "size": 128,
+      "shape": [
+        32,
+        4
+      ]
+    },
+    {
+      "name": "layers/dense_attn/1/q_w",
+      "offset": 5618,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/dense_attn/1/q_w_a",
+      "offset": 6130,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "layers/dense_attn/1/v_w",
+      "offset": 6642,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_mlp/0/b_a",
+      "offset": 7666,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_mlp/0/w_aa",
+      "offset": 7698,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_mlp/0/w_ga",
+      "offset": 8722,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_mlp/1/b_a",
+      "offset": 9746,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_mlp/1/w_aa",
+      "offset": 9778,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_mlp/1/w_ga",
+      "offset": 10802,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_norm_a/0/scale",
+      "offset": 11826,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/dense_norm_a/1/scale",
+      "offset": 11858,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/embed",
+      "offset": 11890,
+      "size": 160,
+      "shape": [
+        5,
+        32
+      ]
+    },
+    {
+      "name": "layers/g0_scale/0",
+      "offset": 12050,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/g0_scale/1",
+      "offset": 12082,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/g0_scale/2",
+      "offset": 12114,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/0/0/b",
+      "offset": 12146,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/0/0/w",
+      "offset": 12178,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/0/1/b",
+      "offset": 13202,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/0/1/w",
+      "offset": 13234,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/1/0/b",
+      "offset": 14258,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/1/0/w",
+      "offset": 14290,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/1/1/b",
+      "offset": 15314,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/1/1/w",
+      "offset": 15346,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/2/0/b",
+      "offset": 16370,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/2/0/w",
+      "offset": 16402,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/2/1/b",
+      "offset": 17426,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/2/1/w",
+      "offset": 17458,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/3/0/b",
+      "offset": 18482,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/3/0/w",
+      "offset": 18514,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/3/1/b",
+      "offset": 19538,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/mlp/3/1/w",
+      "offset": 19570,
+      "size": 1024,
+      "shape": [
+        32,
+        32
+      ]
+    },
+    {
+      "name": "layers/norm_a0/scale",
+      "offset": 20594,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/norm_g/0/scale",
+      "offset": 20626,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/norm_g/1/scale",
+      "offset": 20658,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/norm_g/2/scale",
+      "offset": 20690,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "layers/norm_g/3/scale",
+      "offset": 20722,
+      "size": 32,
+      "shape": [
+        32
+      ]
+    },
+    {
+      "name": "lowrank_v",
+      "offset": 20754,
+      "size": 48,
+      "shape": [
+        4,
+        4,
+        3
+      ]
+    },
+    {
+      "name": "neural_jastrow/b1",
+      "offset": 20802,
+      "size": 16,
+      "shape": [
+        16
+      ]
+    },
+    {
+      "name": "neural_jastrow/w1",
+      "offset": 20818,
+      "size": 768,
+      "shape": [
+        48,
+        16
+      ]
+    },
+    {
+      "name": "neural_jastrow/w2",
+      "offset": 21586,
+      "size": 16,
+      "shape": [
+        16,
+        1
+      ]
+    },
+    {
+      "name": "neural_jastrow/w_u",
+      "offset": 21602,
+      "size": 256,
+      "shape": [
+        32,
+        8
+      ]
+    },
+    {
+      "name": "orbital_1e/0/w",
+      "offset": 21858,
+      "size": 384,
+      "shape": [
+        32,
+        12
+      ]
+    },
+    {
+      "name": "orbital_1e/1/w",
+      "offset": 22242,
+      "size": 384,
+      "shape": [
+        32,
+        12
+      ]
+    },
+    {
+      "name": "orbital_lr/0/w",
+      "offset": 22626,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    },
+    {
+      "name": "orbital_lr/1/w",
+      "offset": 23138,
+      "size": 512,
+      "shape": [
+        32,
+        16
+      ]
+    }
+  ],
+  "checks": {
+    "max_folx_vs_default_e_local": 1.7763568394002505e-14
+  }
+}

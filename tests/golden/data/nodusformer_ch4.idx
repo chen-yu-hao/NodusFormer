@@ -1,0 +1,15 @@
+atoms 0 15 2 5 3
+charges 15 5 1 5
+spins 20 10 1 10
+R 30 60 2 2 30
+flat_params 90 44546 1 44546
+orbitals 44636 800 4 2 4 10 10
+sign 45436 2 1 2
+log_abs 45438 2 1 2
+grad_r 45440 60 2 2 30
+lap_r 45500 2 1 2
+e_local 45502 2 1 2
+dtheta_log_abs 45504 89092 2 2 44546
+orb_mse_target0 134596 400 3 4 10 10
+orb_mse_val0 134996 1 1 1
+orb_mse_grad0 134997 44546 1 44546
