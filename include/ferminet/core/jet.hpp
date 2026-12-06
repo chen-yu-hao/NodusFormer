@@ -308,6 +308,13 @@ void layernorm_jet(ConstJetView in,
                    double eps,
                    JetView<double> out) noexcept;
 
+/// Exact Forward-Laplacian of RMSNorm along each token's `C`-channel vector:
+/// `y_{t, c} = gamma_c * x_{t, c} / sqrt(mean_c(x_{t, c}^2) + eps)` (`gamma` may be `nullptr` -> `1`).
+void rmsnorm_jet(ConstJetView in,
+                 const double* gamma,
+                 double eps,
+                 JetView<double> out) noexcept;
+
 /// Exact Forward-Laplacian of row-wise Softmax along each token's `C`-channel logits (`[T, C]`).
 void softmax_jet(ConstJetView in, JetView<double> out) noexcept;
 

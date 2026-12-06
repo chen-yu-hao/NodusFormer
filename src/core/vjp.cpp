@@ -285,6 +285,68 @@ void layernorm_vjp(ConstMatrixView X,
   }
 }
 
+void rmsnorm_vjp(ConstMatrixView X,
+                 const double* gamma,
+                 double eps,
+                 ConstMatrixView dY,
+                 MatrixView<double> dX,
+                 double* dgamma,
+                 bool accumulate_params,
+                 bool accumulate_dx) noexcept {
+  const std::size_t T = X.rows();
+  const std::size_t C = X.cols();
+  assert(dY.rows() == T && dY.cols() == C);
+  if (!dX.empty()) {
+    assert(dX.rows() == T && dX.cols() == C);
+  }
+  if (C == 0) return;
+
+  if (!accumulate_params && dgamma != nullptr) {
+    std::memset(dgamma, 0, C * sizeof(double));
+  }
+
+  const double inv_c = 1.0 / static_cast<double>(C);
+  std::vector<double> xhat(C);
+  std::vector<double> dxhat(C);
+
+  for (std::size_t t = 0; t < T; ++t) {
+    const double* xr = X.row_ptr(t);
+    const double* dyr = dY.row_ptr(t);
+
+    double ms = 0.0;
+    for (std::size_t c = 0; c < C; ++c) {
+      ms = std::fma(xr[c], xr[c], ms);
+    }
+    ms *= inv_c;
+    const double s = 1.0 / std::sqrt(ms + eps);
+
+    double mean_dxhat_xhat = 0.0;
+    for (std::size_t c = 0; c < C; ++c) {
+      const double xh = xr[c] * s;
+      const double dyc = dyr[c];
+      xhat[c] = xh;
+      if (dgamma != nullptr) dgamma[c] = std::fma(dyc, xh, dgamma[c]);
+      const double dxh = (gamma != nullptr) ? (dyc * gamma[c]) : dyc;
+      dxhat[c] = dxh;
+      mean_dxhat_xhat = std::fma(dxh, xh, mean_dxhat_xhat);
+    }
+    mean_dxhat_xhat *= inv_c;
+
+    if (!dX.empty()) {
+      double* dxr = dX.row_ptr(t);
+      if (accumulate_dx) {
+        for (std::size_t c = 0; c < C; ++c) {
+          dxr[c] = std::fma(s, dxhat[c] - xhat[c] * mean_dxhat_xhat, dxr[c]);
+        }
+      } else {
+        for (std::size_t c = 0; c < C; ++c) {
+          dxr[c] = s * (dxhat[c] - xhat[c] * mean_dxhat_xhat);
+        }
+      }
+    }
+  }
+}
+
 void softmax_vjp(ConstMatrixView S,
                  ConstMatrixView dP,
                  MatrixView<double> dS,

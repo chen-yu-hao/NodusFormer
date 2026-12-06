@@ -266,7 +266,13 @@ class GpuPsiformer final : public GpuWavefunction<T> {
   std::vector<net::PsiformerWavefunction::AttentionRef> attn_refs_;
   std::vector<std::pair<net::PsiformerWavefunction::LayerNormRef,
                         net::PsiformerWavefunction::LayerNormRef>> ln_refs_;
+  net::PsiformerWavefunction::LayerNormRef final_ln_ref_;
   std::vector<std::vector<net::PsiformerWavefunction::LinearRef>> mlp_refs_;
+
+  int norm_kind_ = 0;
+  bool pre_norm_ = false;
+  bool post_norm_ = false;
+  bool use_final_norm_ = false;
 
   std::size_t num_params_ = 0;
   std::vector<ParamBlockMeta> blocks_;

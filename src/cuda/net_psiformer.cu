@@ -63,6 +63,17 @@ __global__ void tanh_bias_pf_kernel(const T* lin_in,
   out[idx] = static_cast<T>(tanh(v));
 }
 
+template <typename T>
+__global__ void add_bias_pf_kernel(const T* lin_in,
+                                   const T* bias,
+                                   T* out,
+                                   std::size_t rows,
+                                   std::size_t cols) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= rows * cols) return;
+  out[idx] = static_cast<T>(static_cast<double>(lin_in[idx]) + static_cast<double>(bias[idx % cols]));
+}
+
 /// Split `[B_c, T_tok, H, dh]` -> `[B_c * H, T_tok, dh]`.
 template <typename T>
 __global__ void split_heads_primal_kernel(const T* src,
@@ -182,6 +193,97 @@ __global__ void layernorm_primal_warp_kernel(const T* X_in,
   for (std::size_t c = lane; c < C; c += 32) {
     const double xh = (static_cast<double>(x_r[c]) - mean) * inv_std;
     y_r[c] = static_cast<T>(static_cast<double>(scale[c]) * xh + static_cast<double>(offset[c]));
+  }
+}
+
+template <typename T>
+__global__ void rmsnorm_primal_warp_kernel(const T* X_in,
+                                           const T* scale,
+                                           T* Y_out,
+                                           std::size_t rows,
+                                           std::size_t C) {
+  const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x & 31;
+  if (row >= rows || C == 0) return;
+
+  const T* x_r = X_in + row * C;
+  T* y_r = Y_out + row * C;
+  const double inv_c = 1.0 / static_cast<double>(C);
+
+  double sum_u2 = 0.0;
+  for (std::size_t c = lane; c < C; c += 32) {
+    const double u = static_cast<double>(x_r[c]);
+    sum_u2 = fma(u, u, sum_u2);
+  }
+  const double inv_rms = rsqrt(warp_sum_pf(sum_u2) * inv_c + kLayerNormEps);
+
+  for (std::size_t c = lane; c < C; c += 32) {
+    y_r[c] = static_cast<T>(static_cast<double>(scale[c]) * static_cast<double>(x_r[c]) * inv_rms);
+  }
+}
+
+template <typename T>
+__global__ void rmsnorm_vjp_tokens_warp_kernel(const T* X_in,
+                                               const T* scale,
+                                               const T* dY,
+                                               T* dX_out,
+                                               T* dy_xh_out,
+                                               std::size_t rows,
+                                               std::size_t C) {
+  const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x & 31;
+  if (row >= rows || C == 0) return;
+
+  const T* x_r = X_in + row * C;
+  const T* dy_r = dY + row * C;
+  T* dx_r = dX_out + row * C;
+  T* dyxh_r = dy_xh_out + row * C;
+  const double inv_c = 1.0 / static_cast<double>(C);
+
+  double sum_u2 = 0.0;
+  for (std::size_t c = lane; c < C; c += 32) {
+    const double u = static_cast<double>(x_r[c]);
+    sum_u2 = fma(u, u, sum_u2);
+  }
+  const double s = rsqrt(warp_sum_pf(sum_u2) * inv_c + kLayerNormEps);
+
+  double sum_dxh_xh = 0.0;
+  for (std::size_t c = lane; c < C; c += 32) {
+    const double xh = static_cast<double>(x_r[c]) * s;
+    const double dyc = static_cast<double>(dy_r[c]);
+    dyxh_r[c] = static_cast<T>(dyc * xh);
+    const double dxh = dyc * static_cast<double>(scale[c]);
+    sum_dxh_xh = fma(dxh, xh, sum_dxh_xh);
+  }
+  const double mean_dxh_xh = warp_sum_pf(sum_dxh_xh) * inv_c;
+
+  for (std::size_t c = lane; c < C; c += 32) {
+    const double xh = static_cast<double>(x_r[c]) * s;
+    const double dxh = static_cast<double>(dy_r[c]) * static_cast<double>(scale[c]);
+    dx_r[c] = static_cast<T>(s * (dxh - xh * mean_dxh_xh));
+  }
+}
+
+template <typename T>
+__global__ void reduce_rms_scale_per_walker_kernel(std::size_t B_c,
+                                                   std::size_t ne,
+                                                   std::size_t C,
+                                                   const T* dy_xh,
+                                                   T* dscale_b,
+                                                   DeviceMatrixView<T> spring_dO,
+                                                   std::size_t off_scale) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= B_c * C) return;
+  const std::size_t b = idx / C;
+  const std::size_t c = idx % C;
+
+  double sum_sc = 0.0;
+  for (std::size_t i = 0; i < ne; ++i) {
+    sum_sc += static_cast<double>(dy_xh[(b * ne + i) * C + c]);
+  }
+  dscale_b[idx] = static_cast<T>(sum_sc);
+  if (!spring_dO.empty()) {
+    spring_dO(b, off_scale + c) = static_cast<T>(sum_sc);
   }
 }
 
@@ -459,38 +561,54 @@ void eval_self_attention_vjp_kfac_spring(CudaContext& ctx,
 }
 
 template <typename T>
-void eval_layernorm_vjp_spring(CudaContext& ctx,
-                               std::size_t B_c,
-                               std::size_t ne,
-                               std::size_t C,
-                               const net::PsiformerWavefunction::LayerNormRef& lnr,
-                               const T* P_params,
-                               ConstDeviceMatrixView<T> ln_in,
-                               ConstDeviceMatrixView<T> dY,
-                               DeviceMatrixView<T> dX_out,
-                               T* d_grad_params_acc,
-                               DeviceMatrixView<T> spring_dO) {
+void eval_norm_vjp_spring(CudaContext& ctx,
+                          int norm_kind,
+                          std::size_t B_c,
+                          std::size_t ne,
+                          std::size_t C,
+                          const net::PsiformerWavefunction::LayerNormRef& lnr,
+                          const T* P_params,
+                          ConstDeviceMatrixView<T> ln_in,
+                          ConstDeviceMatrixView<T> dY,
+                          DeviceMatrixView<T> dX_out,
+                          T* d_grad_params_acc,
+                          DeviceMatrixView<T> spring_dO) {
   DeviceArenaScope scope(ctx.arena());
   const std::size_t rows = B_c * ne;
   T* dy_xh = ctx.arena().alloc<T>(rows * C);
-  layernorm_vjp_tokens_warp_kernel<T>
-      <<<static_cast<unsigned int>((rows * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-          ln_in.data(), P_params + lnr.off_scale, dY.data(), dX_out.data(), dy_xh, rows, C);
+  if (norm_kind == 1) {
+    layernorm_vjp_tokens_warp_kernel<T>
+        <<<static_cast<unsigned int>((rows * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
+            ln_in.data(), P_params + lnr.off_scale, dY.data(), dX_out.data(), dy_xh, rows, C);
 
-  DeviceMatrixView<T> doff_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
-  DeviceMatrixView<T> dsc_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
-  reduce_ln_params_per_walker_kernel<T>
-      <<<static_cast<unsigned int>((B_c * C + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, ne, C, dY.data(), dy_xh, doff_b.data(), dsc_b.data(), spring_dO, lnr.off_offset,
-          lnr.off_scale);
+    DeviceMatrixView<T> doff_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
+    DeviceMatrixView<T> dsc_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
+    reduce_ln_params_per_walker_kernel<T>
+        <<<static_cast<unsigned int>((B_c * C + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_c, ne, C, dY.data(), dy_xh, doff_b.data(), dsc_b.data(), spring_dO, lnr.off_offset,
+            lnr.off_scale);
 
-  if (d_grad_params_acc != nullptr) {
-    col_sum_mat_pf_kernel<T>
-        <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
-            doff_b, d_grad_params_acc + lnr.off_offset, true);
-    col_sum_mat_pf_kernel<T>
-        <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
-            dsc_b, d_grad_params_acc + lnr.off_scale, true);
+    if (d_grad_params_acc != nullptr) {
+      col_sum_mat_pf_kernel<T>
+          <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
+              doff_b, d_grad_params_acc + lnr.off_offset, true);
+      col_sum_mat_pf_kernel<T>
+          <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
+              dsc_b, d_grad_params_acc + lnr.off_scale, true);
+    }
+  } else {
+    rmsnorm_vjp_tokens_warp_kernel<T>
+        <<<static_cast<unsigned int>((rows * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
+            ln_in.data(), P_params + lnr.off_scale, dY.data(), dX_out.data(), dy_xh, rows, C);
+    DeviceMatrixView<T> dsc_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
+    reduce_rms_scale_per_walker_kernel<T>
+        <<<static_cast<unsigned int>((B_c * C + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_c, ne, C, dy_xh, dsc_b.data(), spring_dO, lnr.off_scale);
+    if (d_grad_params_acc != nullptr) {
+      col_sum_mat_pf_kernel<T>
+          <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
+              dsc_b, d_grad_params_acc + lnr.off_scale, true);
+    }
   }
 }
 
@@ -513,9 +631,11 @@ GpuPsiformer<T>::GpuPsiformer(CudaContext& ctx, const net::PsiformerWavefunction
   if (cfg_.complex_output) {
     throw std::invalid_argument("GpuPsiformer: complex_output is not supported on GPU");
   }
-  if (sys_.num_electrons() > 32) {
-    throw std::invalid_argument("GpuPsiformer: Warp-Slater requires num_electrons <= 32");
-  }
+
+  norm_kind_ = cpu_wf.norm_kind();
+  pre_norm_ = cpu_wf.pre_norm();
+  post_norm_ = cpu_wf.post_norm();
+  use_final_norm_ = cpu_wf.use_final_norm();
 
   d_attn_ = cfg_.num_heads * cfg_.heads_dim;
   feat_spec_ = net::FeatureLayerSpec::from_system(sys_, cfg_.feature_layer);
@@ -571,12 +691,12 @@ GpuPsiformer<T>::GpuPsiformer(CudaContext& ctx, const net::PsiformerWavefunction
 
   alloc_meta("layers/embed", feat_spec_.d1_in + 1, d_attn_, false, embed_ref_);
 
-  if (cfg_.use_layer_norm) {
-    ln_refs_.resize(cfg_.num_layers);
+  if (norm_kind_ != 0) {
     auto alloc_ln = [&](const std::string& pfx, net::PsiformerWavefunction::LayerNormRef& lnr) {
-      lnr.off_offset = cur_offset;
-      lnr.blk_offset = blocks_.size();
-      {
+      lnr.has_offset = (norm_kind_ == 1);
+      if (lnr.has_offset) {
+        lnr.off_offset = cur_offset;
+        lnr.blk_offset = blocks_.size();
         ParamBlockMeta b;
         b.name = pfx + "offset";
         b.offset = cur_offset;
@@ -599,6 +719,10 @@ GpuPsiformer<T>::GpuPsiformer(CudaContext& ctx, const net::PsiformerWavefunction
         cur_offset += d_attn_;
       }
     };
+    if (use_final_norm_) {
+      alloc_ln("layers/final_ln/", final_ln_ref_);
+    }
+    ln_refs_.resize(cfg_.num_layers);
     for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
       alloc_ln("layers/ln/" + std::to_string(l) + "/0/", ln_refs_[l].first);
       alloc_ln("layers/ln/" + std::to_string(l) + "/1/", ln_refs_[l].second);
@@ -682,7 +806,10 @@ void GpuPsiformer<T>::eval_log_psi_chunk(CudaContext& ctx,
   const std::size_t d_feat = feat_spec_.d1_in + 1;
   const T* P = d_params_.data();
 
-  const bool need_ee = (jas_spec_.kind == net::JastrowKind::kSimpleEE && ne >= 2);
+  const bool need_ee =
+      ((jas_spec_.kind == net::JastrowKind::kSimpleEE ||
+        jas_spec_.kind == net::JastrowKind::kSpatialEE) &&
+       ne >= 2);
   T* d_ae = (na_atoms > 0) ? ctx.arena().alloc<T>(B_c * ne * na_atoms * 3) : nullptr;
   T* d_r_ae = (na_atoms > 0) ? ctx.arena().alloc<T>(B_c * ne * na_atoms) : nullptr;
   T* d_ee = need_ee ? ctx.arena().alloc<T>(B_c * npairs * 3) : nullptr;
@@ -703,40 +830,69 @@ void GpuPsiformer<T>::eval_log_psi_chunk(CudaContext& ctx,
   blas::gemm<T>(ctx, feat, ConstDeviceMatrixView<T>(P + embed_ref_.off_w, d_feat, d_attn_), x);
 
   DeviceMatrixView<T> attn_out = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+  DeviceMatrixView<T> h_sub =
+      pre_norm_ ? make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_) : DeviceMatrixView<T>{};
   const unsigned int ln_blocks = static_cast<unsigned int>((B_c * ne * 32 + 127) / 128);
 
+  auto launch_norm = [&](const net::PsiformerWavefunction::LayerNormRef& lnr,
+                         const T* src,
+                         T* dst) {
+    if (norm_kind_ == 1) {
+      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
+          src, P + lnr.off_scale, P + lnr.off_offset, dst, B_c * ne, d_attn_);
+    } else if (norm_kind_ == 2) {
+      rmsnorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
+          src, P + lnr.off_scale, dst, B_c * ne, d_attn_);
+    }
+  };
+
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
+    DeviceMatrixView<T> attn_in = x;
+    if (pre_norm_) {
+      launch_norm(ln_refs_[l].first, x.data(), h_sub.data());
+      attn_in = h_sub;
+    }
     const auto& ar = attn_refs_[l];
     eval_self_attention_primal_batch<T>(
-        ctx, B_c, ne, cfg_.num_heads, cfg_.heads_dim, x,
+        ctx, B_c, ne, cfg_.num_heads, cfg_.heads_dim, attn_in,
         ConstDeviceMatrixView<T>(P + ar.q_w.off_w, d_attn_, d_attn_),
         ConstDeviceMatrixView<T>(P + ar.k_w.off_w, d_attn_, d_attn_),
         ConstDeviceMatrixView<T>(P + ar.v_w.off_w, d_attn_, d_attn_),
         ConstDeviceMatrixView<T>(P + ar.attn_output.off_w, d_attn_, d_attn_), attn_out);
 
     blas::axpy<T>(ctx, x.size(), T(1), attn_out.data(), x.data());
-    if (cfg_.use_layer_norm) {
-      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
-          x.data(), P + ln_refs_[l].first.off_scale, P + ln_refs_[l].first.off_offset, x.data(),
-          B_c * ne, d_attn_);
+    if (post_norm_) {
+      launch_norm(ln_refs_[l].first, x.data(), x.data());
     }
 
     DeviceMatrixView<T> z = x;
-    for (const auto& mr : mlp_refs_[l]) {
+    if (pre_norm_) {
+      launch_norm(ln_refs_[l].second, x.data(), h_sub.data());
+      z = h_sub;
+    }
+    const std::size_t n_mlp = mlp_refs_[l].size();
+    for (std::size_t p = 0; p < n_mlp; ++p) {
+      const auto& mr = mlp_refs_[l][p];
       DeviceMatrixView<T> z_nxt = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, mr.out_dim);
       blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim), z_nxt);
-      tanh_bias_pf_kernel<T>
-          <<<static_cast<unsigned int>((z_nxt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
-              z_nxt.data(), P + mr.off_b, z_nxt.data(), B_c * ne, mr.out_dim);
+      const unsigned int mb = static_cast<unsigned int>((z_nxt.size() + 255) / 256);
+      if (cfg_.mlp_linear_out && (p + 1 == n_mlp)) {
+        add_bias_pf_kernel<T><<<mb, 256, 0, ctx.stream()>>>(
+            z_nxt.data(), P + mr.off_b, z_nxt.data(), B_c * ne, mr.out_dim);
+      } else {
+        tanh_bias_pf_kernel<T><<<mb, 256, 0, ctx.stream()>>>(
+            z_nxt.data(), P + mr.off_b, z_nxt.data(), B_c * ne, mr.out_dim);
+      }
       z = z_nxt;
     }
 
     blas::axpy<T>(ctx, x.size(), T(1), z.data(), x.data());
-    if (cfg_.use_layer_norm) {
-      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
-          x.data(), P + ln_refs_[l].second.off_scale, P + ln_refs_[l].second.off_offset, x.data(),
-          B_c * ne, d_attn_);
+    if (post_norm_) {
+      launch_norm(ln_refs_[l].second, x.data(), x.data());
     }
+  }
+  if (use_final_norm_) {
+    launch_norm(final_ln_ref_, x.data(), x.data());
   }
 
   const std::size_t s_idx = this->active_state();
@@ -804,12 +960,27 @@ void GpuPsiformer<T>::eval_jet_chunk(CudaContext& ctx,
 
   DeviceJetView<T> attn_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_attn_);
   DeviceJetView<T> ln_tmp =
-      cfg_.use_layer_norm ? make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_attn_)
-                          : DeviceJetView<T>{};
+      (norm_kind_ != 0) ? make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_attn_)
+                        : DeviceJetView<T>{};
+
+  auto launch_norm_jet = [&](const net::PsiformerWavefunction::LayerNormRef& lnr,
+                             ConstDeviceJetView<T> in_j,
+                             DeviceJetView<T> out_j) {
+    if (norm_kind_ == 1) {
+      cuda_layernorm_jet<T>(ctx, in_j, P + lnr.off_scale, P + lnr.off_offset, kLayerNormEps, out_j);
+    } else if (norm_kind_ == 2) {
+      cuda_rmsnorm_jet<T>(ctx, in_j, P + lnr.off_scale, kLayerNormEps, out_j);
+    }
+  };
 
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
+    DeviceJetView<T> attn_in = x_jet;
+    if (pre_norm_) {
+      launch_norm_jet(ln_refs_[l].first, x_jet, ln_tmp);
+      attn_in = ln_tmp;
+    }
     const auto& ar = attn_refs_[l];
-    cuda_attention_jet<T>(ctx, x_jet, x_jet, x_jet,
+    cuda_attention_jet<T>(ctx, attn_in, attn_in, attn_in,
                           ConstDeviceMatrixView<T>(P + ar.q_w.off_w, d_attn_, d_attn_),
                           ConstDeviceMatrixView<T>(P + ar.k_w.off_w, d_attn_, d_attn_),
                           ConstDeviceMatrixView<T>(P + ar.v_w.off_w, d_attn_, d_attn_),
@@ -817,27 +988,37 @@ void GpuPsiformer<T>::eval_jet_chunk(CudaContext& ctx,
                           cfg_.num_heads, cfg_.heads_dim, attn_jet);
 
     cuda_axpy_jet<T>(ctx, T(1), attn_jet, x_jet);
-    if (cfg_.use_layer_norm) {
-      cuda_layernorm_jet<T>(ctx, x_jet, P + ln_refs_[l].first.off_scale,
-                            P + ln_refs_[l].first.off_offset, kLayerNormEps, ln_tmp);
+    if (post_norm_) {
+      launch_norm_jet(ln_refs_[l].first, x_jet, ln_tmp);
       cuda_copy_jet<T>(ctx, ln_tmp, x_jet);
     }
 
     DeviceJetView<T> z_jet = x_jet;
-    for (const auto& mr : mlp_refs_[l]) {
+    if (pre_norm_) {
+      launch_norm_jet(ln_refs_[l].second, x_jet, ln_tmp);
+      z_jet = ln_tmp;
+    }
+    const std::size_t n_mlp = mlp_refs_[l].size();
+    for (std::size_t p = 0; p < n_mlp; ++p) {
+      const auto& mr = mlp_refs_[l][p];
       DeviceJetView<T> z_nxt = make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, mr.out_dim);
       cuda_linear_jet<T>(ctx, z_jet, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim),
                          P + mr.off_b, z_nxt);
-      cuda_tanh_jet<T>(ctx, z_nxt, z_nxt);
+      if (!(cfg_.mlp_linear_out && (p + 1 == n_mlp))) {
+        cuda_tanh_jet<T>(ctx, z_nxt, z_nxt);
+      }
       z_jet = z_nxt;
     }
 
     cuda_axpy_jet<T>(ctx, T(1), z_jet, x_jet);
-    if (cfg_.use_layer_norm) {
-      cuda_layernorm_jet<T>(ctx, x_jet, P + ln_refs_[l].second.off_scale,
-                            P + ln_refs_[l].second.off_offset, kLayerNormEps, ln_tmp);
+    if (post_norm_) {
+      launch_norm_jet(ln_refs_[l].second, x_jet, ln_tmp);
       cuda_copy_jet<T>(ctx, ln_tmp, x_jet);
     }
+  }
+  if (use_final_norm_) {
+    launch_norm_jet(final_ln_ref_, x_jet, ln_tmp);
+    cuda_copy_jet<T>(ctx, ln_tmp, x_jet);
   }
 
   const std::size_t s_idx = this->active_state();
@@ -910,7 +1091,10 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
   T* inner_dp = use_unit_seed_O ? nullptr : d_grad_params_acc;
   const T* inner_upstream = use_unit_seed_O ? nullptr : d_weights_c;
 
-  const bool need_ee = (jas_spec_.kind == net::JastrowKind::kSimpleEE && ne >= 2);
+  const bool need_ee =
+      ((jas_spec_.kind == net::JastrowKind::kSimpleEE ||
+        jas_spec_.kind == net::JastrowKind::kSpatialEE) &&
+       ne >= 2);
   T* d_ae = (na_atoms > 0) ? ctx.arena().alloc<T>(B_c * ne * na_atoms * 3) : nullptr;
   T* d_r_ae = (na_atoms > 0) ? ctx.arena().alloc<T>(B_c * ne * na_atoms) : nullptr;
   T* d_ee = need_ee ? ctx.arena().alloc<T>(B_c * npairs * 3) : nullptr;
@@ -931,8 +1115,10 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
   blas::gemm<T>(ctx, feat, ConstDeviceMatrixView<T>(P + embed_ref_.off_w, d_feat, d_attn_), x);
 
   struct BlockCache {
-    DeviceMatrixView<T> x_in;
+    DeviceMatrixView<T> x_before_attn;
+    DeviceMatrixView<T> attn_in;
     DeviceMatrixView<T> post_attn_res;
+    DeviceMatrixView<T> x_before_mlp;
     DeviceMatrixView<T> mlp_in;
     std::vector<DeviceMatrixView<T>> mlp_acts;
     DeviceMatrixView<T> post_mlp_res;
@@ -943,13 +1129,31 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
   const unsigned int ln_blocks = static_cast<unsigned int>((B_c * ne * 32 + 127) / 128);
   const unsigned int vec_blocks = static_cast<unsigned int>((B_c * ne * d_attn_ + 255) / 256);
 
+  auto launch_norm_p = [&](const net::PsiformerWavefunction::LayerNormRef& lnr,
+                           const T* src,
+                           T* dst) {
+    if (norm_kind_ == 1) {
+      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
+          src, P + lnr.off_scale, P + lnr.off_offset, dst, B_c * ne, d_attn_);
+    } else if (norm_kind_ == 2) {
+      rmsnorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
+          src, P + lnr.off_scale, dst, B_c * ne, d_attn_);
+    }
+  };
+
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
     auto& bc = caches[l];
-    bc.x_in = x;
+    bc.x_before_attn = x;
+    if (pre_norm_) {
+      bc.attn_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      launch_norm_p(ln_refs_[l].first, x.data(), bc.attn_in.data());
+    } else {
+      bc.attn_in = x;
+    }
 
     const auto& ar = attn_refs_[l];
     eval_self_attention_primal_batch<T>(
-        ctx, B_c, ne, cfg_.num_heads, cfg_.heads_dim, x,
+        ctx, B_c, ne, cfg_.num_heads, cfg_.heads_dim, bc.attn_in,
         ConstDeviceMatrixView<T>(P + ar.q_w.off_w, d_attn_, d_attn_),
         ConstDeviceMatrixView<T>(P + ar.k_w.off_w, d_attn_, d_attn_),
         ConstDeviceMatrixView<T>(P + ar.v_w.off_w, d_attn_, d_attn_),
@@ -959,13 +1163,18 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
     add_vec_pf_kernel<T><<<vec_blocks, 256, 0, ctx.stream()>>>(
         x.data(), attn_out.data(), bc.post_attn_res.data(), x.size());
 
-    if (cfg_.use_layer_norm) {
-      bc.mlp_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
-          bc.post_attn_res.data(), P + ln_refs_[l].first.off_scale,
-          P + ln_refs_[l].first.off_offset, bc.mlp_in.data(), B_c * ne, d_attn_);
+    if (post_norm_) {
+      bc.x_before_mlp = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      launch_norm_p(ln_refs_[l].first, bc.post_attn_res.data(), bc.x_before_mlp.data());
     } else {
-      bc.mlp_in = bc.post_attn_res;
+      bc.x_before_mlp = bc.post_attn_res;
+    }
+
+    if (pre_norm_) {
+      bc.mlp_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      launch_norm_p(ln_refs_[l].second, bc.x_before_mlp.data(), bc.mlp_in.data());
+    } else {
+      bc.mlp_in = bc.x_before_mlp;
     }
 
     const std::size_t n_mlp = mlp_refs_[l].size();
@@ -976,25 +1185,33 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
       bc.mlp_acts[p] = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, mr.out_dim);
       blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim),
                     bc.mlp_acts[p]);
-      tanh_bias_pf_kernel<T>
-          <<<static_cast<unsigned int>((bc.mlp_acts[p].size() + 255) / 256), 256, 0,
-             ctx.stream()>>>(bc.mlp_acts[p].data(), P + mr.off_b, bc.mlp_acts[p].data(), B_c * ne,
-                             mr.out_dim);
+      const unsigned int mb = static_cast<unsigned int>((bc.mlp_acts[p].size() + 255) / 256);
+      if (cfg_.mlp_linear_out && (p + 1 == n_mlp)) {
+        add_bias_pf_kernel<T><<<mb, 256, 0, ctx.stream()>>>(
+            bc.mlp_acts[p].data(), P + mr.off_b, bc.mlp_acts[p].data(), B_c * ne, mr.out_dim);
+      } else {
+        tanh_bias_pf_kernel<T><<<mb, 256, 0, ctx.stream()>>>(
+            bc.mlp_acts[p].data(), P + mr.off_b, bc.mlp_acts[p].data(), B_c * ne, mr.out_dim);
+      }
       z = bc.mlp_acts[p];
     }
 
     bc.post_mlp_res = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
     add_vec_pf_kernel<T><<<vec_blocks, 256, 0, ctx.stream()>>>(
-        bc.mlp_in.data(), z.data(), bc.post_mlp_res.data(), x.size());
+        bc.x_before_mlp.data(), z.data(), bc.post_mlp_res.data(), x.size());
 
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       x = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
-          bc.post_mlp_res.data(), P + ln_refs_[l].second.off_scale,
-          P + ln_refs_[l].second.off_offset, x.data(), B_c * ne, d_attn_);
+      launch_norm_p(ln_refs_[l].second, bc.post_mlp_res.data(), x.data());
     } else {
       x = bc.post_mlp_res;
     }
+  }
+
+  DeviceMatrixView<T> pre_final_x = x;
+  if (use_final_norm_) {
+    x = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    launch_norm_p(final_ln_ref_, pre_final_x.data(), x.data());
   }
 
   // Head VJP (`orbital`, `envelope`, `jastrow`, `Warp-Slater`):
@@ -1006,20 +1223,27 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
       d_r_ae, d_ee, d_r_ee, inner_upstream, dx, inner_dp, O_c, kfac_stats, d_sign_c, d_log_abs_c,
       s_idx);
 
+  if (use_final_norm_) {
+    DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, final_ln_ref_, P, pre_final_x, dx,
+                            din, inner_dp, O_c);
+    dx = din;
+  }
+
   // Backprop through Psiformer layers:
   for (std::size_t ll = cfg_.num_layers; ll > 0; --ll) {
     const std::size_t l = ll - 1;
     const auto& bc = caches[l];
 
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      eval_layernorm_vjp_spring<T>(ctx, B_c, ne, d_attn_, ln_refs_[l].second, P, bc.post_mlp_res,
-                                   dx, din, inner_dp, O_c);
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].second, P,
+                              bc.post_mlp_res, dx, din, inner_dp, O_c);
       dx = din;
     }
 
-    DeviceMatrixView<T> dmlp_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dmlp_in.data(), dx.data(), dx.size() * sizeof(T),
+    DeviceMatrixView<T> dx_skip = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_skip.data(), dx.data(), dx.size() * sizeof(T),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
 
     DeviceMatrixView<T> dz = dx;
@@ -1031,7 +1255,12 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
       ConstDeviceMatrixView<T> z_out = bc.mlp_acts[p];
 
       DeviceMatrixView<T> dpre = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, mr.out_dim);
-      cuda_tanh_vjp_from_output<T>(ctx, z_out.data(), dz.data(), dpre.data(), dpre.size(), false);
+      if (cfg_.mlp_linear_out && (p + 1 == n_mlp)) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(dpre.data(), dz.data(), dpre.size() * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+      } else {
+        cuda_tanh_vjp_from_output<T>(ctx, z_out.data(), dz.data(), dpre.data(), dpre.size(), false);
+      }
 
       DeviceMatrixView<T> dz_prev = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, mr.in_dim);
       DeviceMatrixView<T> dW =
@@ -1045,22 +1274,38 @@ void GpuPsiformer<T>::eval_param_grad_chunk(CudaContext& ctx,
       dz = dz_prev;
     }
 
-    blas::axpy<T>(ctx, dmlp_in.size(), T(1), dz.data(), dmlp_in.data());
-    DeviceMatrixView<T> dpost_attn = dmlp_in;
-    if (cfg_.use_layer_norm) {
-      dpost_attn = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      eval_layernorm_vjp_spring<T>(ctx, B_c, ne, d_attn_, ln_refs_[l].first, P, bc.post_attn_res,
-                                   dmlp_in, dpost_attn, inner_dp, O_c);
+    if (pre_norm_) {
+      DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].second, P,
+                              bc.x_before_mlp, dz, din, inner_dp, O_c);
+      dz = din;
     }
 
-    DeviceMatrixView<T> dx_prev = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_prev.data(), dpost_attn.data(),
+    blas::axpy<T>(ctx, dx_skip.size(), T(1), dz.data(), dx_skip.data());
+    DeviceMatrixView<T> dpost_attn = dx_skip;
+    if (post_norm_) {
+      dpost_attn = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].first, P,
+                              bc.post_attn_res, dx_skip, dpost_attn, inner_dp, O_c);
+    }
+
+    DeviceMatrixView<T> dx_attn_skip = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_attn_skip.data(), dpost_attn.data(),
                                         dpost_attn.size() * sizeof(T), cudaMemcpyDeviceToDevice,
                                         ctx.stream()));
+    DeviceMatrixView<T> dattn_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(dattn_in.data(), 0, dattn_in.size() * sizeof(T), ctx.stream()));
     eval_self_attention_vjp_kfac_spring<T>(ctx, B_c, B_total, ne, cfg_.num_heads, cfg_.heads_dim,
-                                           bc.x_in, attn_refs_[l], P, dpost_attn, dx_prev, inner_dp,
-                                           O_c, kfac_stats);
-    dx = dx_prev;
+                                           bc.attn_in, attn_refs_[l], P, dpost_attn, dattn_in,
+                                           inner_dp, O_c, kfac_stats);
+    if (pre_norm_) {
+      DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].first, P,
+                              bc.x_before_attn, dattn_in, din, inner_dp, O_c);
+      dattn_in = din;
+    }
+    blas::axpy<T>(ctx, dx_attn_skip.size(), T(1), dattn_in.data(), dx_attn_skip.data());
+    dx = dx_attn_skip;
   }
 
   // Input linear embedding VJP:
@@ -1159,7 +1404,10 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
   const T* P = d_params_.data();
   const bool need_grad = (d_grad_params_acc != nullptr);
 
-  const bool need_ee = (jas_spec_.kind == net::JastrowKind::kSimpleEE && ne >= 2);
+  const bool need_ee =
+      ((jas_spec_.kind == net::JastrowKind::kSimpleEE ||
+        jas_spec_.kind == net::JastrowKind::kSpatialEE) &&
+       ne >= 2);
   T* d_ae = (na_atoms > 0) ? ctx.arena().alloc<T>(B_c * ne * na_atoms * 3) : nullptr;
   T* d_r_ae = (na_atoms > 0) ? ctx.arena().alloc<T>(B_c * ne * na_atoms) : nullptr;
   T* d_ee = need_ee ? ctx.arena().alloc<T>(B_c * npairs * 3) : nullptr;
@@ -1180,7 +1428,7 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
   blas::gemm<T>(ctx, feat, ConstDeviceMatrixView<T>(P + embed_ref_.off_w, d_feat, d_attn_), x);
 
   struct BlockCache {
-    DeviceMatrixView<T> x_in, post_attn_res, mlp_in, post_mlp_res;
+    DeviceMatrixView<T> x_before_attn, attn_in, post_attn_res, x_before_mlp, mlp_in, post_mlp_res;
     std::vector<DeviceMatrixView<T>> mlp_acts;
   };
   std::vector<BlockCache> caches(cfg_.num_layers);
@@ -1189,12 +1437,30 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
   const unsigned int ln_blocks = static_cast<unsigned int>((B_c * ne * 32 + 127) / 128);
   const unsigned int vec_blocks = static_cast<unsigned int>((B_c * ne * d_attn_ + 255) / 256);
 
+  auto launch_norm_m = [&](const net::PsiformerWavefunction::LayerNormRef& lnr,
+                           const T* src,
+                           T* dst) {
+    if (norm_kind_ == 1) {
+      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
+          src, P + lnr.off_scale, P + lnr.off_offset, dst, B_c * ne, d_attn_);
+    } else if (norm_kind_ == 2) {
+      rmsnorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
+          src, P + lnr.off_scale, dst, B_c * ne, d_attn_);
+    }
+  };
+
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
     auto& bc = caches[l];
-    bc.x_in = x;
+    bc.x_before_attn = x;
+    if (pre_norm_) {
+      bc.attn_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      launch_norm_m(ln_refs_[l].first, x.data(), bc.attn_in.data());
+    } else {
+      bc.attn_in = x;
+    }
     const auto& ar = attn_refs_[l];
     eval_self_attention_primal_batch<T>(
-        ctx, B_c, ne, cfg_.num_heads, cfg_.heads_dim, x,
+        ctx, B_c, ne, cfg_.num_heads, cfg_.heads_dim, bc.attn_in,
         ConstDeviceMatrixView<T>(P + ar.q_w.off_w, d_attn_, d_attn_),
         ConstDeviceMatrixView<T>(P + ar.k_w.off_w, d_attn_, d_attn_),
         ConstDeviceMatrixView<T>(P + ar.v_w.off_w, d_attn_, d_attn_),
@@ -1204,13 +1470,18 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
     add_vec_pf_kernel<T><<<vec_blocks, 256, 0, ctx.stream()>>>(
         x.data(), attn_out.data(), bc.post_attn_res.data(), x.size());
 
-    if (cfg_.use_layer_norm) {
-      bc.mlp_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
-          bc.post_attn_res.data(), P + ln_refs_[l].first.off_scale,
-          P + ln_refs_[l].first.off_offset, bc.mlp_in.data(), B_c * ne, d_attn_);
+    if (post_norm_) {
+      bc.x_before_mlp = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      launch_norm_m(ln_refs_[l].first, bc.post_attn_res.data(), bc.x_before_mlp.data());
     } else {
-      bc.mlp_in = bc.post_attn_res;
+      bc.x_before_mlp = bc.post_attn_res;
+    }
+
+    if (pre_norm_) {
+      bc.mlp_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      launch_norm_m(ln_refs_[l].second, bc.x_before_mlp.data(), bc.mlp_in.data());
+    } else {
+      bc.mlp_in = bc.x_before_mlp;
     }
 
     const std::size_t n_mlp = mlp_refs_[l].size();
@@ -1221,25 +1492,33 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
       bc.mlp_acts[p] = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, mr.out_dim);
       blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim),
                     bc.mlp_acts[p]);
-      tanh_bias_pf_kernel<T>
-          <<<static_cast<unsigned int>((bc.mlp_acts[p].size() + 255) / 256), 256, 0,
-             ctx.stream()>>>(bc.mlp_acts[p].data(), P + mr.off_b, bc.mlp_acts[p].data(), B_c * ne,
-                             mr.out_dim);
+      const unsigned int mb = static_cast<unsigned int>((bc.mlp_acts[p].size() + 255) / 256);
+      if (cfg_.mlp_linear_out && (p + 1 == n_mlp)) {
+        add_bias_pf_kernel<T><<<mb, 256, 0, ctx.stream()>>>(
+            bc.mlp_acts[p].data(), P + mr.off_b, bc.mlp_acts[p].data(), B_c * ne, mr.out_dim);
+      } else {
+        tanh_bias_pf_kernel<T><<<mb, 256, 0, ctx.stream()>>>(
+            bc.mlp_acts[p].data(), P + mr.off_b, bc.mlp_acts[p].data(), B_c * ne, mr.out_dim);
+      }
       z = bc.mlp_acts[p];
     }
 
     bc.post_mlp_res = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
     add_vec_pf_kernel<T><<<vec_blocks, 256, 0, ctx.stream()>>>(
-        bc.mlp_in.data(), z.data(), bc.post_mlp_res.data(), x.size());
+        bc.x_before_mlp.data(), z.data(), bc.post_mlp_res.data(), x.size());
 
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       x = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      layernorm_primal_warp_kernel<T><<<ln_blocks, 128, 0, ctx.stream()>>>(
-          bc.post_mlp_res.data(), P + ln_refs_[l].second.off_scale,
-          P + ln_refs_[l].second.off_offset, x.data(), B_c * ne, d_attn_);
+      launch_norm_m(ln_refs_[l].second, bc.post_mlp_res.data(), x.data());
     } else {
       x = bc.post_mlp_res;
     }
+  }
+
+  DeviceMatrixView<T> pre_final_x = x;
+  if (use_final_norm_) {
+    x = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    launch_norm_m(final_ln_ref_, pre_final_x.data(), x.data());
   }
 
   DeviceMatrixView<T> dx =
@@ -1251,19 +1530,26 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
 
   if (!need_grad) return chunk_loss;
 
+  if (use_final_norm_) {
+    DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, final_ln_ref_, P, pre_final_x, dx,
+                            din, d_grad_params_acc, {});
+    dx = din;
+  }
+
   for (std::size_t ll = cfg_.num_layers; ll > 0; --ll) {
     const std::size_t l = ll - 1;
     const auto& bc = caches[l];
 
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      eval_layernorm_vjp_spring<T>(ctx, B_c, ne, d_attn_, ln_refs_[l].second, P, bc.post_mlp_res,
-                                   dx, din, d_grad_params_acc, {});
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].second, P,
+                              bc.post_mlp_res, dx, din, d_grad_params_acc, {});
       dx = din;
     }
 
-    DeviceMatrixView<T> dmlp_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dmlp_in.data(), dx.data(), dx.size() * sizeof(T),
+    DeviceMatrixView<T> dx_skip = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_skip.data(), dx.data(), dx.size() * sizeof(T),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
 
     DeviceMatrixView<T> dz = dx;
@@ -1275,7 +1561,12 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
       ConstDeviceMatrixView<T> z_out = bc.mlp_acts[p];
 
       DeviceMatrixView<T> dpre = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, mr.out_dim);
-      cuda_tanh_vjp_from_output<T>(ctx, z_out.data(), dz.data(), dpre.data(), dpre.size(), false);
+      if (cfg_.mlp_linear_out && (p + 1 == n_mlp)) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(dpre.data(), dz.data(), dpre.size() * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+      } else {
+        cuda_tanh_vjp_from_output<T>(ctx, z_out.data(), dz.data(), dpre.data(), dpre.size(), false);
+      }
 
       DeviceMatrixView<T> dz_prev = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, mr.in_dim);
       DeviceMatrixView<T> dW(d_grad_params_acc + mr.off_w, mr.in_dim, mr.out_dim);
@@ -1285,22 +1576,38 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
       dz = dz_prev;
     }
 
-    blas::axpy<T>(ctx, dmlp_in.size(), T(1), dz.data(), dmlp_in.data());
-    DeviceMatrixView<T> dpost_attn = dmlp_in;
-    if (cfg_.use_layer_norm) {
-      dpost_attn = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-      eval_layernorm_vjp_spring<T>(ctx, B_c, ne, d_attn_, ln_refs_[l].first, P, bc.post_attn_res,
-                                   dmlp_in, dpost_attn, d_grad_params_acc, {});
+    if (pre_norm_) {
+      DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].second, P,
+                              bc.x_before_mlp, dz, din, d_grad_params_acc, {});
+      dz = din;
     }
 
-    DeviceMatrixView<T> dx_prev = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_prev.data(), dpost_attn.data(),
+    blas::axpy<T>(ctx, dx_skip.size(), T(1), dz.data(), dx_skip.data());
+    DeviceMatrixView<T> dpost_attn = dx_skip;
+    if (post_norm_) {
+      dpost_attn = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].first, P,
+                              bc.post_attn_res, dx_skip, dpost_attn, d_grad_params_acc, {});
+    }
+
+    DeviceMatrixView<T> dx_attn_skip = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(dx_attn_skip.data(), dpost_attn.data(),
                                         dpost_attn.size() * sizeof(T), cudaMemcpyDeviceToDevice,
                                         ctx.stream()));
+    DeviceMatrixView<T> dattn_in = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(dattn_in.data(), 0, dattn_in.size() * sizeof(T), ctx.stream()));
     eval_self_attention_vjp_kfac_spring<T>(
-        ctx, B_c, B_total, ne, cfg_.num_heads, cfg_.heads_dim, bc.x_in, attn_refs_[l], P,
-        dpost_attn, dx_prev, d_grad_params_acc, {}, nullptr);
-    dx = dx_prev;
+        ctx, B_c, B_total, ne, cfg_.num_heads, cfg_.heads_dim, bc.attn_in, attn_refs_[l], P,
+        dpost_attn, dattn_in, d_grad_params_acc, {}, nullptr);
+    if (pre_norm_) {
+      DeviceMatrixView<T> din = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_attn_);
+      eval_norm_vjp_spring<T>(ctx, norm_kind_, B_c, ne, d_attn_, ln_refs_[l].first, P,
+                              bc.x_before_attn, dattn_in, din, d_grad_params_acc, {});
+      dattn_in = din;
+    }
+    blas::axpy<T>(ctx, dx_attn_skip.size(), T(1), dattn_in.data(), dx_attn_skip.data());
+    dx = dx_attn_skip;
   }
 
   cuda_linear_vjp_batched<T>(

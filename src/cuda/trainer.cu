@@ -84,6 +84,75 @@ void blend_pretrain_log_psi_cuda(CudaContext& ctx,
       B, w_nn, w_scf, d_nn_sign, d_nn_log, d_scf_sign, d_scf_log, d_out_sign, d_out_log);
 }
 
+namespace {
+
+template <typename T>
+__global__ void cast_f64_to_t_tr_kernel(std::size_t n, const double* src, T* dst) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) dst[idx] = static_cast<T>(src[idx]);
+}
+
+__global__ void reduce_f64_cols_mean_kernel(std::size_t B,
+                                            std::size_t cols,
+                                            const double* mat_b_x_cols,
+                                            double* means_out) {
+  const std::size_t c = blockIdx.x;
+  if (c >= cols) return;
+  __shared__ double s_sum[256];
+  double acc = 0.0;
+  for (std::size_t b = threadIdx.x; b < B; b += blockDim.x) {
+    const double v = mat_b_x_cols[b * cols + c];
+    if (isfinite(v)) acc += v;
+  }
+  s_sum[threadIdx.x] = acc;
+  __syncthreads();
+  for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+    if (threadIdx.x < s) s_sum[threadIdx.x] += s_sum[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    means_out[c] = (B > 0) ? (s_sum[0] / static_cast<double>(B)) : 0.0;
+  }
+}
+
+}  // namespace
+
+template <typename T>
+void cast_f64_to_t_cuda(CudaContext& ctx, std::size_t n, const double* d_src_f64, T* d_dst_t) {
+  if (n == 0) return;
+  if constexpr (std::is_same_v<T, double>) {
+    if (d_src_f64 != d_dst_t) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+          d_dst_t, d_src_f64, n * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+  } else {
+    const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+    cast_f64_to_t_tr_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(n, d_src_f64, d_dst_t);
+  }
+}
+
+void mean_f64_columns_cuda(CudaContext& ctx,
+                           std::size_t B,
+                           std::size_t cols,
+                           const double* d_mat_b_x_cols,
+                           double* h_means_out) {
+  if (cols == 0) return;
+  if (B == 0) {
+    for (std::size_t c = 0; c < cols; ++c) h_means_out[c] = 0.0;
+    return;
+  }
+  DeviceArenaScope scope(ctx.arena());
+  double* d_means = ctx.arena().alloc<double>(cols);
+  reduce_f64_cols_mean_kernel<<<static_cast<unsigned int>(cols), 256, 0, ctx.stream()>>>(
+      B, cols, d_mat_b_x_cols, d_means);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+      h_means_out, d_means, cols * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+}
+
+template void cast_f64_to_t_cuda<float>(CudaContext&, std::size_t, const double*, float*);
+template void cast_f64_to_t_cuda<double>(CudaContext&, std::size_t, const double*, double*);
+
 template void blend_pretrain_log_psi_cuda<float>(CudaContext&,
                                                  std::size_t,
                                                  double,

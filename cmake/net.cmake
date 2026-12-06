@@ -9,6 +9,7 @@ add_library(ferminet_net STATIC
   src/net/ferminet.cpp
   src/net/nodusformer.cpp
   src/net/psiformer.cpp
+  src/net/spinor.cpp
   src/net/symmetry.cpp
 )
 

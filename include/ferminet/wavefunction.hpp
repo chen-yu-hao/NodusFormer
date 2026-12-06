@@ -299,4 +299,75 @@ class Wavefunction {
   }
 };
 
+/// Polymorphic interface for two-component relativistic complex spinor wavefunctions
+/// (`SpinorWavefunction` and symmetry/singularity wrappers), exposing spin-parameterized
+/// evaluation and `_spinor_spec` spin-free orbital component tensors (`[4, K_eff, N_e, N_e]`:
+/// `[Re u, Im u, Re d, Im d]`) for `O(K N^3)` Sherman-Morrison ZORA-SOC / BP-SO-2e,
+/// 1-pass `SO-ECP` quadrature, `2x2` Woodbury spin MCMC, and exact `2^N` spin marginalization.
+class SpinorCapableWavefunction : public Wavefunction {
+ public:
+  ~SpinorCapableWavefunction() override = default;
+
+  virtual bool is_spinor() const noexcept { return true; }
+  virtual bool is_continuous_spin() const noexcept = 0;
+  virtual bool has_spin_free_components() const noexcept = 0;
+  virtual std::size_t effective_determinants() const noexcept = 0;
+
+  virtual const std::vector<double>& current_spins() const noexcept = 0;
+  virtual void set_current_spins(const double* spins, std::size_t n) = 0;
+
+  virtual PsiVal eval_log_psi_with_spins(core::ConstMatrixView R,
+                                         const double* spins,
+                                         core::Arena& arena) const = 0;
+
+  virtual JetEvalResult eval_jet_with_spins(core::ConstMatrixView R,
+                                            const double* spins,
+                                            double* grad_log_abs_out,
+                                            double* grad_phase_out,
+                                            core::Arena& arena,
+                                            const double* metric_chol_LT = nullptr) const = 0;
+
+  virtual PsiVal eval_param_grad_with_spins(core::ConstMatrixView R,
+                                            const double* spins,
+                                            double* dtheta_log_abs_out,
+                                            double* dtheta_phase_out,
+                                            core::Arena& arena,
+                                            KfacBlockAccumulator* kfac_acc = nullptr) const = 0;
+
+  /// Evaluate `[4, K_eff, N_e, N_e]` (`Re u, Im u, Re d, Im d`) when `has_spin_free_components()`.
+  virtual void eval_spinor_components_primal(core::ConstMatrixView R,
+                                             double* comp_4_k_n_n_out,
+                                             core::Arena& arena) const = 0;
+
+  /// Evaluate `[4, K_eff, N_e, N_e]` primal + `[D, 4, K_eff, N_e, N_e]` directional grads +
+  /// `[4, K_eff, N_e, N_e]` Laplacian (`D = 3 * N_e`, respecting `metric_chol_LT` if non-null).
+  virtual void eval_spinor_components_jet(core::ConstMatrixView R,
+                                          const double* metric_chol_LT,
+                                          double* comp_4_k_n_n_out,
+                                          double* jac_d_4_k_n_n_out,
+                                          double* lap_4_k_n_n_out,
+                                          core::Arena& arena) const = 0;
+
+  /// Evaluate spin-dependent or spin-free scalar Jastrow + optional `(grad, lap)` wrt `metric_chol_LT`.
+  virtual double eval_spinor_jastrow(core::ConstMatrixView R,
+                                     const double* spins,
+                                     const double* metric_chol_LT,
+                                     double* grad_j_3n_out,
+                                     double* lap_j_out,
+                                     core::Arena& arena) const = 0;
+
+  /// Fast `J(R, s with s_i -> -s_i) - J(R, s)` and its Euclidean spatial gradient `[N_e, 3 * N_e]`
+  /// for discrete-spin Sherman-Morrison ZORA-SOC / BP-SO-2e (`0` when Jastrow is `none`/`spatial_ee`).
+  virtual void eval_spin_flip_jastrow_deltas(core::ConstMatrixView R,
+                                             const double* spins,
+                                             double* delta_j_ne_out,
+                                             double* grad_delta_j_ne_x_3n_out) const = 0;
+
+  /// Evaluate nuclear singularity log-factor + optional `(grad, lap)` wrt `metric_chol_LT`.
+  virtual double eval_spinor_singularity(core::ConstMatrixView R,
+                                         const double* metric_chol_LT,
+                                         double* grad_s_3n_out,
+                                         double* lap_s_out) const = 0;
+};
+
 }  // namespace ferminet

@@ -81,7 +81,8 @@ int main(int argc, char** argv) {
   using namespace ferminet;
   std::string preset, config_path;
   std::string device = "auto";
-  std::string precision = "fp32";
+  std::string precision;
+  bool precision_set = false;
   int gpu_id = 0;
   std::vector<std::string> overrides;
   train::TrainerOptions topts;
@@ -97,7 +98,7 @@ int main(int argc, char** argv) {
     else if (starts_with(a, "--config.")) overrides.push_back(a.substr(9));
     else if (starts_with(a, "--device=")) device = to_lower(a.substr(9));
     else if (starts_with(a, "--gpu=")) gpu_id = std::atoi(a.c_str() + 6);
-    else if (starts_with(a, "--precision=")) precision = to_lower(a.substr(12));
+    else if (starts_with(a, "--precision=")) { precision = to_lower(a.substr(12)); precision_set = true; }
     else if (starts_with(a, "--seed=")) topts.seed = std::strtoull(a.c_str() + 7, nullptr, 10);
     else if (starts_with(a, "--threads=")) topts.num_threads = std::atoi(a.c_str() + 10);
     else if (starts_with(a, "--steps=")) steps = std::atoll(a.c_str() + 8);
@@ -133,13 +134,27 @@ int main(int argc, char** argv) {
 #ifdef FERMINET_HAS_CUDA_TRAIN
     const std::string opt_lc = to_lower(cfg.optim.optimizer);
     const std::string obj_lc = to_lower(cfg.optim.objective);
+    const std::string rel_h = to_lower(cfg.system.relativistic.hamiltonian);
+    const bool rel_active = (rel_h != "none") || cfg.observables.breit_pauli ||
+                            cfg.observables.spin_orbit || cfg.observables.zora_scaled ||
+                            cfg.observables.bp_so_2e || cfg.network.spinor;
+    const bool use_spinor = (rel_h == "zora_so" || rel_h == "so_ecp" ||
+                             cfg.system.relativistic.spin_orbit || cfg.network.spinor);
+    if (!precision_set) {
+      precision = rel_active ? "fp64" : "fp32";
+    }
     const bool cfg_gpu_compatible =
-        !cfg.network.complex_output &&
-        (obj_lc == "vmc" || obj_lc == "vmc_overlap") &&
-        (cfg.system.states <= 16) &&
-        (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
-         opt_lc == "ekspring" || opt_lc == "proximal_ekspring" ||
-         opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none");
+        use_spinor
+            ? ((cfg.system.states == 0) && (obj_lc == "vmc") &&
+               !cfg.network.symmetry_projection.enabled && !cfg.optim.basis_anchor.enabled &&
+               !cfg.optim.maxmin_anchor.enabled &&
+               (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "adam" || opt_lc == "lamb" ||
+                opt_lc == "none"))
+            : (!cfg.network.complex_output && (obj_lc == "vmc" || obj_lc == "vmc_overlap") &&
+               (cfg.system.states <= 16) && (!rel_active || cfg.system.states <= 1) &&
+               (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
+                opt_lc == "ekspring" || opt_lc == "proximal_ekspring" ||
+                opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none"));
     if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {
         throw std::runtime_error("--device=cuda requested, but no CUDA GPUs are visible");
@@ -182,6 +197,7 @@ int main(int argc, char** argv) {
 #else
     (void)gpu_id;
     (void)precision;
+    (void)precision_set;
     (void)use_cuda;
     if (device == "cuda" || device == "gpu") {
       throw std::runtime_error(

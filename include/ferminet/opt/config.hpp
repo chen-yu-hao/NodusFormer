@@ -64,9 +64,31 @@ struct PseudoHamiltonianConfig {
   std::vector<std::string> species;
 };
 
+struct RelativisticConfig {
+  std::string hamiltonian = "none";          ///< `"none"|"zora"|"zora_so"|"so_ecp"`
+  double speed_of_light = 137.035999084;
+  std::string zora_potential = "nuclear";    ///< `"nuclear"|"screened"|"atomic"|"atomic_sapa"`
+  bool spin_orbit = false;
+  bool nuclear_singularity = true;
+  double singularity_radius = 0.0;           ///< `<= 0` -> `max(0.5, 1/Z)`
+  std::string spin_representation;           ///< `""` (auto) | `"discrete"` | `"continuous"`
+  int spin_backbone_max_electrons = 24;
+  bool so_adapted_orbitals = true;
+  bool thomson_cusp = true;
+  int marginal_spin_max_electrons = 8;
+  std::string so_screening = "none";         ///< `"none"|"boettger"`
+  bool has_target_mj = false;
+  double target_mj = 0.0;
+  int mj_projection_order = 4;
+  int so_ecp_quad_points = 26;               ///< `12|14|26|38|50`
+  std::string so_ecp;
+  std::string j0_projection;                 ///< `""|"T"|"O"|"D4_A2"`
+};
+
 struct SystemConfig {
   std::array<int, 2> electrons{0, 0};
   int ndim = 3;
+  int parity = 0;                            ///< `0`, `+1`, or `-1` inversion parity projection
   std::vector<Atom> molecule;
   int charge = 0;
   int spin = 0;
@@ -77,6 +99,7 @@ struct SystemConfig {
   std::string ecp_quadrature_id = "icosahedron_12";
   GenEcpConfig gen_ecp{};
   PseudoHamiltonianConfig pseudo_hamiltonian{};
+  RelativisticConfig relativistic{};
   std::string make_local_energy_fn;
 
   SystemSpec to_system_spec() const;
@@ -103,6 +126,8 @@ struct McmcConfig {
   bool metric_drift = false;               ///< Optional Fokker-Planck `+2 grad log s` drift term
   int single_electron_steps = 0;
   int mtm_trials = 4;
+  bool spin_sampling = false;
+  int spin_flips = 0;
 };
 
 struct SmcConfig {
@@ -155,6 +180,12 @@ struct PsiformerArchConfig {
   int heads_dim = 64;
   std::vector<int> mlp_hidden_dims{256};
   bool use_layer_norm = true;
+  std::string norm_type;             ///< `""` (auto) | `"none"` | `"layer"` | `"rms"`
+  std::string norm_position = "post";///< `"post"` or `"pre"`
+  bool final_norm = false;
+  bool mlp_linear_out = false;
+  double residual_init_scale = 1.0;
+  int spin_in_backbone = -1;         ///< `-1` = auto, `0` = false, `1` = true
 };
 
 struct NodusFormerArchConfig {
@@ -177,11 +208,13 @@ struct NodusFormerArchConfig {
 struct NetworkConfig {
   std::string network_type = "ferminet";  ///< `"ferminet"`, `"psiformer"`, or `"nodusformer"`
   bool complex_output = false;
+  bool spinor = false;
   int determinants = 16;
   bool full_det = true;
   bool bias_orbitals = false;
   bool rescale_inputs = false;
-  std::string jastrow = "default";        ///< `"default"|"none"|"simple_ee"`
+  bool zora_features = false;
+  std::string jastrow = "default";        ///< `"default"|"none"|"simple_ee"|"spatial_ee"`
   std::string envelope = "isotropic";     ///< `"isotropic"|"diagonal"|"full"|"bottleneck"|"null"|"sto"|"sto_poly"|"multiwave"`
   std::string make_feature_layer_fn;
   std::string make_envelope_fn;
@@ -238,6 +271,7 @@ struct OptimConfig {
   bool clip_median = false;
   bool center_at_clip = true;
   bool reset_if_nan = false;
+  double ema_decay = 0.0;            ///< Second-half evaluation parameter EMA decay in `(0, 1)` (`0` disables)
   double spin_energy = 0.0;
 
   LrScheduleConfig lr{0.05, 1.0, 10000.0};
@@ -273,6 +307,14 @@ struct ObservablesConfig {
   bool dipole = false;
   bool density = false;
   std::string density_basis = "sto-6g";
+  bool breit_pauli = false;
+  double breit_pauli_width = 0.5;
+  bool spin_orbit = false;
+  bool has_spin_orbit_center = false;
+  std::array<double, 3> spin_orbit_center{0.0, 0.0, 0.0};
+  bool zora_scaled = false;
+  bool bp_so_2e = false;
+  double bp_so_2e_width = 0.0;
   SymmetrySubConfig symmetry{};
 };
 

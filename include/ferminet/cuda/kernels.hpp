@@ -195,6 +195,24 @@ void cuda_layernorm_vjp(CudaContext& ctx,
                         bool accumulate_dx = false);
 
 template <typename T>
+void cuda_rmsnorm_jet(CudaContext& ctx,
+                      ConstDeviceJetView<T> in,
+                      const T* d_gamma,
+                      double eps,
+                      DeviceJetView<T> out);
+
+template <typename T>
+void cuda_rmsnorm_vjp(CudaContext& ctx,
+                      ConstDeviceMatrixView<T> X_rows_x_c,
+                      const T* d_gamma,
+                      double eps,
+                      ConstDeviceMatrixView<T> dY_rows_x_c,
+                      DeviceMatrixView<T> dX_rows_x_c,
+                      T* d_dgamma = nullptr,
+                      bool accumulate_params = true,
+                      bool accumulate_dx = false);
+
+template <typename T>
 void cuda_softmax_jet(CudaContext& ctx, ConstDeviceJetView<T> in, DeviceJetView<T> out);
 
 template <typename T>

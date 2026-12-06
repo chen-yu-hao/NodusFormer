@@ -17,6 +17,7 @@
 #include "ferminet/ham/fde.hpp"
 #include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/pseudo_hamiltonian.hpp"
+#include "ferminet/ham/relativistic.hpp"
 #include "ferminet/system.hpp"
 #include "ferminet/wavefunction.hpp"
 
@@ -42,6 +43,13 @@ struct HamiltonianOptions {
 
   PPOptions pp_options{};
   EwaldOptions ewald_options{};
+
+  /// Relativistic Hamiltonian options (`none`, `zora`, `zora_so`, `so_ecp`).
+  RelativisticHamiltonianKind relativistic = RelativisticHamiltonianKind::kNone;
+  ZoraOptions zora_options{};
+  SOECPOptions so_ecp_options{};
+  std::string so_ecp_spec;
+  std::unordered_map<std::string, SOECPAtomSpec> custom_so_ecp_specs;
 
   /// Multi-state local energy mode (`wf.num_states() > 1`):
   ///   - `false`: full `S x S` matrix `E_mat = Psi_mat^{-1} * (H Psi)_mat`, `total = Tr(E_mat)`
@@ -107,8 +115,10 @@ class LocalEnergyEvaluator {
 
   const SystemSpec& effective_system() const noexcept { return eff_sys_; }
   const HamiltonianOptions& options() const noexcept { return opts_; }
-  bool has_metric_mass() const noexcept { return ph_table_.active() || gen_mass_table_.active(); }
-  bool has_nonlocal_ecp() const noexcept { return nonlocal_ecp_.active(); }
+  bool has_metric_mass() const noexcept {
+    return ph_table_.active() || gen_mass_table_.active() || zora_.active();
+  }
+  bool has_nonlocal_ecp() const noexcept { return nonlocal_ecp_.active() || so_ecp_.active(); }
   bool has_fde() const noexcept { return fde_eval_.active(); }
   bool is_pbc() const noexcept { return eff_sys_.pbc.enabled; }
   double nuclear_repulsion() const noexcept { return v_ii_obc_; }
@@ -119,6 +129,8 @@ class LocalEnergyEvaluator {
   const PHTable& ph_table() const noexcept { return ph_table_; }
   const GenMassTable& gen_mass_table() const noexcept { return gen_mass_table_; }
   const FDEEvaluator& fde() const noexcept { return fde_eval_; }
+  const ZoraEvaluator& zora() const noexcept { return zora_; }
+  const SOECPEvaluator& so_ecp() const noexcept { return so_ecp_; }
 
   /// Evaluate local potential terms `(v_ee, v_ei_or_local, v_ii)` without touching the wavefunction.
   void eval_local_potentials(core::ConstMatrixView R,
@@ -177,6 +189,7 @@ class LocalEnergyEvaluator {
 
   std::vector<ECPAtomSpec> owned_ecp_specs_;
   std::vector<GenECPElementSpec> owned_gen_specs_;
+  std::vector<SOECPAtomSpec> owned_so_ecp_specs_;
   std::vector<bool> atom_replaces_obc_coulomb_;  ///< True for PH or GenErf atoms in OBC
 
   LocalECPTable local_ecp_;
@@ -184,6 +197,8 @@ class LocalEnergyEvaluator {
   PHTable ph_table_;
   GenMassTable gen_mass_table_;
   GenErfLocalTable gen_erf_table_;
+  ZoraEvaluator zora_;
+  SOECPEvaluator so_ecp_;
   EwaldEvaluator ewald_;
   FDEEvaluator fde_eval_;
 

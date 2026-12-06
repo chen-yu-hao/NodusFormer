@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -14,7 +15,9 @@
 #include "ferminet/cuda/ham_vmc.hpp"
 #include "ferminet/cuda/net.hpp"
 #include "ferminet/cuda/opt.hpp"
+#include "ferminet/cuda/relativistic.hpp"
 #include "ferminet/cuda/runtime.hpp"
+#include "ferminet/cuda/spinor.hpp"
 #include "ferminet/cuda/symmetry.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
 
@@ -59,7 +62,6 @@ void blend_pretrain_log_psi_cuda(CudaContext& ctx,
                                  const T* d_scf_log,
                                  T* d_out_sign,
                                  T* d_out_log);
-
 /// Device helper gathering `r` walker rows (`[r, D]`) from `d_R_full` (`[B, D]`) using `d_indices[0..r-1]`.
 template <typename T>
 void gather_walker_rows_cuda(CudaContext& ctx,
@@ -68,6 +70,18 @@ void gather_walker_rows_cuda(CudaContext& ctx,
                              const T* d_R_full,
                              const std::size_t* d_indices,
                              T* d_R_sub_out);
+
+template <typename T>
+void cast_f64_to_t_cuda(CudaContext& ctx,
+                        std::size_t n,
+                        const double* d_src_f64,
+                        T* d_dst_t);
+
+void mean_f64_columns_cuda(CudaContext& ctx,
+                           std::size_t B,
+                           std::size_t cols,
+                           const double* d_mat_b_x_cols,
+                           double* h_means_out);
 }  // namespace detail
 
 #if !defined(__CUDACC__)
@@ -92,6 +106,8 @@ class GpuTrainer {
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
                              std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);
   void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
+  void set_spinor_ghf_spec(ham::SpinorGhfSpec spec);
+  void set_custom_so_ecp_specs(std::unordered_map<std::string, ham::SOECPAtomSpec> specs);
 
   void initialize();
   bool initialized() const noexcept { return initialized_; }
@@ -126,12 +142,17 @@ class GpuTrainer {
   double mcmc_width() const noexcept;
   const std::string& save_dir() const noexcept { return save_dir_; }
   CudaPrecision precision() const noexcept { return opts_.precision; }
+  bool is_spinor() const noexcept { return spinor_wf_ != nullptr; }
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);
 
+  core::Tensor<double> download_spins();
+  void upload_spins(const double* h_spins_b_x_ne, std::size_t count);
+
   std::vector<double> download_params();
   void upload_params(const double* h_params, std::size_t count);
+  const std::vector<double>& ema_params() const noexcept { return ema_params_; }
 
   std::vector<double> download_local_energies();
 
@@ -146,7 +167,13 @@ class GpuTrainer {
   bool has_local_penalties() const noexcept {
     return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0;
   }
-  double run_mcmc_step(std::uint64_t step_idx, bool should_adapt, bool reuse_cached_psi);
+  double run_mcmc_step(std::uint64_t step_idx,
+                       bool should_adapt,
+                       bool reuse_cached_psi,
+                       double* spin_pmove_out = nullptr);
+  void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
+                                             bool grad_cached,
+                                             train::TrainStepStats& st);
   ferminet::opt::CheckpointPayload make_checkpoint_payload();
   void log_step(const train::TrainStepStats& st);
 
@@ -160,10 +187,13 @@ class GpuTrainer {
   std::size_t sample_coord_dim_ = 0;
   std::unique_ptr<ham::LocalEnergyEvaluator> cpu_ham_;
   std::unique_ptr<GpuLocalEnergy<T>> ham_;
+  std::unique_ptr<GpuRelativisticEngine<T>> rel_engine_;
 
   std::shared_ptr<Wavefunction> cpu_wf_init_;
+  std::shared_ptr<GpuWavefunction<T>> inner_gpu_wf_;
   std::shared_ptr<GpuWavefunction<T>> base_wf_;
   std::shared_ptr<GpuWavefunction<T>> wf_;
+  GpuSpinorWavefunction<T>* spinor_wf_ = nullptr;
   GpuLogPsiBatchFn<T> log_psi_fn_;
   GpuJetBatchFn<T> jet_fn_;
 
@@ -175,6 +205,10 @@ class GpuTrainer {
   ham::ScfSpec scf_spec_;
   std::unique_ptr<GpuScfTarget<T>> scf_target_;
   std::optional<ham::FDEPotentialSpec> fde_spec_;
+  bool has_ghf_spec_ = false;
+  ham::SpinorGhfSpec ghf_spec_;
+  std::unordered_map<std::string, ham::SOECPAtomSpec> custom_so_ecp_specs_;
+  std::unique_ptr<GpuSpinorGhfTarget<T>> ghf_target_;
 
   std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
   std::shared_ptr<const Wavefunction> pretrain_target_ref_;
@@ -189,7 +223,9 @@ class GpuTrainer {
 
   std::unique_ptr<GpuSampler<T>> sampler_;
   GpuSamplerState<T> sampler_state_;
+  std::unique_ptr<GpuSpinorSampler<T>> spinor_sampler_;
   std::unique_ptr<GpuLossClipper<T>> clipper_;
+  std::unique_ptr<GpuComplexLossClipper<T>> cplx_clipper_;
 
   std::string opt_type_ = "none";
   std::unique_ptr<opt::GpuAdamOptimizer<T>> adam_;
@@ -203,15 +239,25 @@ class GpuTrainer {
 
   // Persistent VRAM buffers (zero per-step cudaMalloc / PCIe copy):
   DeviceBuffer<T> d_R_;               ///< `[B * sample_coord_dim_]`
+  DeviceBuffer<double> d_spins_f64_;  ///< `[B * ne]` dynamical spins (spinor mode)
   DeviceBuffer<T> d_E_L_;             ///< `[B]` bare physical local energy
   DeviceBuffer<T> d_E_eff_;           ///< `[B]` penalized local energy (when ST-VMC / spin penalty active)
   DeviceBuffer<T> d_sign_;            ///< `[B]` cached primal sign for penalties/observables
   DeviceBuffer<T> d_log_abs_;         ///< `[B]` cached primal `ln|Psi|` for penalties/observables
+  DeviceBuffer<T> d_E_im_t_;          ///< `[B]` (complex SPRING)
+  DeviceBuffer<double> d_E_re_f64_;   ///< `[B]` FP64 spinor local energy real
+  DeviceBuffer<double> d_E_im_f64_;   ///< `[B]` FP64 spinor local energy imag
+  DeviceBuffer<double> d_w_re_f64_;   ///< `[B]` FP64 complex Wirtinger cotangent real
+  DeviceBuffer<double> d_w_im_f64_;   ///< `[B]` FP64 complex Wirtinger cotangent imag
+  DeviceBuffer<double> d_grad_r_re_f64_; ///< `[B * D]` cached Euclidean spatial grad real
+  DeviceBuffer<double> d_grad_r_im_f64_; ///< `[B * D]` cached Euclidean spatial grad imag
+  DeviceBuffer<T> d_grad_r_scalar_;   ///< `[B * D]` cached Euclidean spatial grad (scalar ZORA)
   DeviceBuffer<T> d_grad_weights_;    ///< `[B]` `(E_clip - center) / B`
   DeviceBuffer<T> d_spring_eps_bar_;  ///< `[B]` `(E_clip - center) / sqrt(B)`
   DeviceBuffer<T> d_uniform_w_b_;     ///< `[B]` uniform `1.0` walker weights
   DeviceBuffer<T> d_grad_;            ///< `[P]` parameter gradient
   DeviceBuffer<T> d_spring_O_;        ///< `[B * P]` reused score matrix when `<= spring_max_dense_bytes`
+  DeviceBuffer<T> d_spring_O_im_;     ///< `[B * P]` reused imag score matrix (spinor SPRING)
   DeviceBuffer<T> d_sub_R_;           ///< `[r * sample_coord_dim_]` subsample walkers for K-SPRING / EK-SPRING
   DeviceBuffer<T> d_oos_R_;           ///< `[r_oos * sample_coord_dim_]` disjoint OOS walkers for EK-SPRING v2 trust region
   DeviceBuffer<T> d_sub_O_;           ///< `[r * P]` compact subsample score matrix (ZERO `[B, P]` VRAM!)
@@ -220,6 +266,8 @@ class GpuTrainer {
   DeviceBuffer<T> d_last_good_params_;///< `[P]` NaN / symmetry rollback snapshot
   DeviceBuffer<T> d_last_good_R_;     ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
   bool has_good_snapshot_ = false;
+  std::vector<double> ema_params_;
+  bool ema_initialized_ = false;
 
   std::int64_t t_ = 0;
   ferminet::opt::EwStats ew_{0.1};
@@ -243,6 +291,8 @@ class CudaTrainerRunner {
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
                              std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);
   void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
+  void set_spinor_ghf_spec(ham::SpinorGhfSpec spec);
+  void set_custom_so_ecp_specs(std::unordered_map<std::string, ham::SOECPAtomSpec> specs);
   void initialize();
   bool initialized() const noexcept;
 
@@ -270,12 +320,17 @@ class CudaTrainerRunner {
   const std::string& save_dir() const noexcept;
   std::string device_name() const;
   CudaPrecision precision() const noexcept { return precision_; }
+  bool is_spinor() const noexcept;
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);
 
+  core::Tensor<double> download_spins();
+  void upload_spins(const double* h_spins_b_x_ne, std::size_t count);
+
   std::vector<double> download_params();
   void upload_params(const double* h_params, std::size_t count);
+  const std::vector<double>& ema_params() const noexcept;
 
   std::vector<double> download_local_energies();
 

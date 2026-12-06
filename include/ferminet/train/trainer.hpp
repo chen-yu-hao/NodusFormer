@@ -11,7 +11,9 @@
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
+#include "ferminet/ham/relativistic.hpp"
 #include "ferminet/ham/scf.hpp"
+#include "ferminet/net/spinor.hpp"
 #include "ferminet/net/symmetry.hpp"
 #include "ferminet/opt/checkpoint.hpp"
 #include "ferminet/opt/config.hpp"
@@ -57,6 +59,24 @@ struct TrainStepStats {
   double symm_var = 0.0;               ///< Max `Var(K_i)` across symmetry observables
   std::vector<double> symm_op_means;   ///< Per-operator `<K_i>` expectation values
   double s2 = 0.0;
+  double spin_pmove = 0.0;
+  double ema_energy = 0.0;
+  double zora_d_ibp = 0.0;
+  double zora_d = 0.0;
+  double zora_scaled_energy = 0.0;
+  double e_so = 0.0;
+  double sz = 0.0;
+  double lz = 0.0;
+  double jz = 0.0;
+  double bp_sso = 0.0;
+  double bp_soo = 0.0;
+  double bp_so_2e = 0.0;
+  double bp_mv = 0.0;
+  double bp_d1 = 0.0;
+  double bp_d2 = 0.0;
+  double bp_ssc = 0.0;
+  double bp_oo = 0.0;
+  double bp_total = 0.0;
   bool finite = true;
 };
 
@@ -91,6 +111,13 @@ class Trainer {
 
   /// Provide Frozen Density Embedding (FDE) external potential specification before `initialize()`.
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+
+  /// Provide two-component complex GHF spinor orbitals (`[2*N_AO, N_e]`, e.g. from PySCF ZORA/SO-ECP GHF)
+  /// for `SpinorWavefunction` pretraining.
+  void set_spinor_ghf_spec(ham::SpinorGhfSpec spec);
+
+  /// Provide custom / PySCF-parsed two-component `SOECPAtomSpec` entries keyed by element symbol.
+  void set_custom_so_ecp_specs(std::unordered_map<std::string, ham::SOECPAtomSpec> specs);
 
   /// Provide frozen reference wavefunctions for `basis_anchor` (`k` anchors) or `maxmin_anchor`
   /// (`P` subspace references). Must outlive the Trainer (shared ownership).
@@ -141,6 +168,9 @@ class Trainer {
   const ham::LocalEnergyEvaluator& hamiltonian() const noexcept { return *ham_; }
   core::Tensor<double>& walkers() noexcept { return walkers_; }
   const core::Tensor<double>& walkers() const noexcept { return walkers_; }
+  core::Tensor<double>& walker_spins() noexcept { return walker_spins_; }
+  const core::Tensor<double>& walker_spins() const noexcept { return walker_spins_; }
+  const std::vector<double>& ema_params() const noexcept { return ema_params_; }
   std::int64_t current_step() const noexcept { return t_; }
   double mcmc_width() const noexcept;
   const std::vector<double>& last_local_energies() const noexcept { return el_re_; }
@@ -167,8 +197,15 @@ class Trainer {
   bool has_local_penalties() const noexcept {
     return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0;
   }
-  double run_mcmc(std::uint64_t step_seed_idx, double* smc_weights);
+  double run_mcmc(std::uint64_t step_seed_idx, double* smc_weights, double* spin_pmove_out = nullptr);
+  std::complex<double> eval_spinor_walker_energy(std::size_t w,
+                                                 core::ConstMatrixView R,
+                                                 core::PCG64& rng,
+                                                 core::Arena& arena,
+                                                 double* grad_re_out = nullptr,
+                                                 double* grad_im_out = nullptr) const;
   void compute_local_energies(std::uint64_t step_idx, bool include_penalties = false);
+  void evaluate_relativistic_observables(std::uint64_t step_idx, TrainStepStats& st);
   TrainStepStats update_parameters(std::uint64_t step_idx, const double* smc_weights);
   void fused_spring_update(std::uint64_t step_idx, const double* smc_weights, TrainStepStats& st);
   vmc::FullLocalEnergyFn make_full_local_energy_fn() const;
@@ -186,6 +223,8 @@ class Trainer {
   std::unique_ptr<ham::LocalEnergyEvaluator> ham_state_specific_;
 
   std::shared_ptr<Wavefunction> wf_;           ///< Trainable base network (owns parameters)
+  std::shared_ptr<net::SpinorWavefunction> spinor_wf_;  ///< Non-null when two-component spinor active
+  std::shared_ptr<Wavefunction> inner_scalar_wf_;       ///< Unwrapped base network when wrapped in `NuclearSingularityWavefunction`
   std::shared_ptr<Wavefunction> sample_wf_;    ///< Wavefunction sampled by MCMC (ensemble/trace wrapper or `wf_`)
   std::shared_ptr<Wavefunction> opt_wf_;       ///< Wavefunction differentiated by the optimizer (forwards set_params)
   std::unique_ptr<Wavefunction> ensemble_;     ///< `vmc::EnsembleWavefunction` / `StateTraceWavefunction`
@@ -195,6 +234,9 @@ class Trainer {
 
   std::shared_ptr<ham::ScfWavefunction> scf_wf_;
   std::optional<ham::FDEPotentialSpec> fde_spec_;
+  bool has_ghf_spec_ = false;
+  ham::SpinorGhfSpec ghf_spec_;
+  std::unordered_map<std::string, ham::SOECPAtomSpec> custom_so_ecp_specs_;
   std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
   std::optional<vmc::PointGroupSymmetryConfig> explicit_symm_cfg_;
 
@@ -212,12 +254,17 @@ class Trainer {
   std::unique_ptr<vmc::MaxMinAnchorOptimizer> maxmin_opt_;
   std::vector<core::Tensor<double>> anchor_cache_storage_;
 
-  core::Tensor<double> walkers_;  ///< `[B, S * D]`
+  core::Tensor<double> walkers_;       ///< `[B, S * D]`
+  core::Tensor<double> walker_spins_;  ///< `[B, N_e]` dynamical spins (`+-1` or `[0, 2*pi)`)
   std::vector<double> el_re_, el_im_;
   std::vector<double> el_eff_re_, el_eff_im_;
   std::vector<double> symm_pen_re_, s2_vals_;
   bool s2_vals_valid_ = false;
+  bool grad_r_cached_ = false;
+  std::vector<double> grad_r_re_cache_, grad_r_im_cache_;
   std::vector<double> theta_, grad_;
+  std::vector<double> ema_params_;
+  bool ema_initialized_ = false;
   core::Tensor<double> score_matrix_;  ///< Fused SPRING `[B, P]` (reused, zero per-step allocation)
 
   std::int64_t t_ = 0;

@@ -423,6 +423,10 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
 // Test 1: JAX Float64 Golden `spring_step_update` Parity (< 1e-10)
 // =============================================================================
 
+#ifndef FERMINET_GOLDEN_DIR
+#define FERMINET_GOLDEN_DIR "../tests/golden/data"
+#endif
+
 void test_golden_spring_step_update() {
   const std::string golden_base = std::string(FERMINET_GOLDEN_DIR) + "/spring_step_update";
   const GoldenSuite gs = GoldenSuite::load(golden_base);

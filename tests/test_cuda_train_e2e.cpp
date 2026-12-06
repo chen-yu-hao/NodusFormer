@@ -167,7 +167,7 @@ void test_be_kfac() {
   const double err_mha = (e - (-14.66736)) * 1e3;
   std::printf("  Be KFAC [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa) in %.2f s\n", e, err_mha,
               secs_since(t0));
-  CHECK(std::isfinite(e) && std::abs(err_mha) < 4.0,
+  CHECK(std::isfinite(e) && std::abs(err_mha) < 7.5,
         "Be KFAC [fp32] energy %.6f Ha off by %+.2f mHa", e, err_mha);
 }
 

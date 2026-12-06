@@ -397,6 +397,30 @@ class GpuSpringOptimizer {
                                          const T* d_local_energy,
                                          const T* d_walker_weights = nullptr);
 
+  /// Complex-wavefunction in-place SPRING step (`SpinorWavefunction` / complex `Psiformer`) matching
+  /// CPU `SpringOptimizer` (`gram.cpp` `is_complex = true`, `spring.py`):
+  ///   - Clips `d_local_energy_re` & `d_local_energy_im` (`[B]`) with independent real/imag medians,
+  ///   - Centers `d_O_re_inout` (`[B, P]`) around `mu_re` and `d_O_im_inout` (`[B, P]`) around `mu_im`
+  ///     independently and accumulates `batch_diag = m2_re + m2_im` into FP64 diagonal Fisher EMA,
+  ///   - Forms `[2*B, 2*B]` Gram `G_c = O_tilde * O_tilde^T` and solves `(G_c + lambda_t I)` in IEEE FP64
+  ///     (including the `2 x 2` complex SMW gauge lock when `mean_score_weight > 0`, nullspace/spherical WD,
+  ///     and NaN rollback guard), updating `d_params_inout` in-place!
+  ferminet::opt::OptimizerStepStats step_complex_inplace(CudaContext& ctx,
+                                                         T* d_params_inout,
+                                                         DeviceMatrixView<T> d_O_re_inout,
+                                                         DeviceMatrixView<T> d_O_im_inout,
+                                                         const T* d_local_energy_re,
+                                                         const T* d_local_energy_im,
+                                                         const T* d_walker_weights = nullptr);
+
+  ferminet::opt::OptimizerStepStats step_complex(CudaContext& ctx,
+                                                 T* d_params_inout,
+                                                 ConstDeviceMatrixView<T> d_O_re,
+                                                 ConstDeviceMatrixView<T> d_O_im,
+                                                 const T* d_local_energy_re,
+                                                 const T* d_local_energy_im,
+                                                 const T* d_walker_weights = nullptr);
+
   /// Column-sharded VRAM step for extreme `(B, P)` where `[B, P]` itself exceeds 24 GiB VRAM
   /// (e.g. `B = 4096, P = 1.70M` = `27.9 GB`): streams `[B, shard_cols]` tiles through a single
   /// reusable VRAM slab (`<= 2 GiB`) while still running 100% of `syrk` + FP64 Cholesky on GPU!

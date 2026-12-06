@@ -104,6 +104,53 @@ inline void eval_obc_pair_5plane_jet(core::jet::ConstJetView u_jet,
   }
 }
 
+/// Apply ZORA core feature mapping `(r, u[3], z_scale) -> core_feat[4]` on a 5-plane local Jet:
+/// `core_feat = [log(1 + z*r), z * u[0..2] / (1 + z*r)]`.
+inline void eval_zora_core_5plane_jet(core::jet::ConstJetView u_jet,
+                                      core::jet::ConstJetView r_jet,
+                                      double z_scale,
+                                      core::jet::JetView<double> feat_out) noexcept {
+  const double ux = u_jet.val_ptr()[0];
+  const double uy = u_jet.val_ptr()[1];
+  const double uz = u_jet.val_ptr()[2];
+  const double r = r_jet.val_ptr()[0];
+
+  const double zr = z_scale * r;
+  const double g = z_scale / (1.0 + zr);
+  const double dg = -g * g;
+  const double d2g = 2.0 * g * g * g;
+
+  const double gr0 = r_jet.grad_ptr(0)[0];
+  const double gr1 = r_jet.grad_ptr(1)[0];
+  const double gr2 = r_jet.grad_ptr(2)[0];
+  const double gr_norm2 = gr0 * gr0 + gr1 * gr1 + gr2 * gr2;
+  const double lap_r = r_jet.lap_ptr()[0];
+
+  feat_out.val_ptr()[0] = std::log1p(zr);
+  feat_out.grad_ptr(0)[0] = g * gr0;
+  feat_out.grad_ptr(1)[0] = g * gr1;
+  feat_out.grad_ptr(2)[0] = g * gr2;
+  feat_out.lap_ptr()[0] = g * lap_r + dg * gr_norm2;
+
+  const double gg0 = dg * gr0;
+  const double gg1 = dg * gr1;
+  const double gg2 = dg * gr2;
+  const double lap_g = dg * lap_r + d2g * gr_norm2;
+
+  const double u_vals[3] = {ux, uy, uz};
+  for (int a = 0; a < 3; ++a) {
+    feat_out.val_ptr()[1 + a] = u_vals[a] * g;
+    const double gu0 = u_jet.grad_ptr(0)[a];
+    const double gu1 = u_jet.grad_ptr(1)[a];
+    const double gu2 = u_jet.grad_ptr(2)[a];
+    feat_out.grad_ptr(0)[1 + a] = gu0 * g + u_vals[a] * gg0;
+    feat_out.grad_ptr(1)[1 + a] = gu1 * g + u_vals[a] * gg1;
+    feat_out.grad_ptr(2)[1 + a] = gu2 * g + u_vals[a] * gg2;
+    const double dot_gu_gg = gu0 * gg0 + gu1 * gg1 + gu2 * gg2;
+    feat_out.lap_ptr()[1 + a] = u_jet.lap_ptr()[a] * g + u_vals[a] * lap_g + 2.0 * dot_gu_gg;
+  }
+}
+
 /// Apply PBC feature mapping `u_jet (3, 1, 3)` -> `feat_out (3, 1, C_out)` (`7` if `include_dist` else `6`):
 ///   `([r_per_or_log1p], sin(2*pi*s_0..2), cos(2*pi*s_0..2))` where `s = B * u`.
 inline void eval_pbc_pair_5plane_jet(const FeatureLayerSpec& spec,
@@ -285,8 +332,13 @@ FeatureLayerSpec FeatureLayerSpec::from_system(const SystemSpec& sys,
   spec.ndim = static_cast<std::size_t>(sys.ndim);
   assert(spec.ndim == 3 && "ferminet_cpp FeatureLayer requires ndim == 3");
 
+  spec.z_scale.resize(spec.natoms, 1.0);
+  for (std::size_t I = 0; I < spec.natoms; ++I) {
+    spec.z_scale[I] = std::max(sys.atoms[I].charge, 1.0);
+  }
+
   if (cfg.kind == FeatureLayerKind::kStandard) {
-    spec.d1_in = spec.natoms * (spec.ndim + 1);
+    spec.d1_in = (cfg.zora_features ? 2 : 1) * spec.natoms * (spec.ndim + 1);
     spec.d2_in = spec.ndim + 1;
   } else {
     spec.d1_in = spec.natoms * (cfg.include_r_ae ? (2 * spec.ndim + 1) : (2 * spec.ndim));
@@ -388,6 +440,7 @@ void eval_input_features_primal(const FeatureLayerSpec& spec,
   assert(ae_feat_out.rows() == ne && ae_feat_out.cols() == spec.d1_in);
 
   if (spec.cfg.kind == FeatureLayerKind::kStandard) {
+    const std::size_t stride_i = spec.cfg.zora_features ? 8 : 4;
     for (std::size_t i = 0; i < ne; ++i) {
       double* row = ae_feat_out.row_ptr(i);
       for (std::size_t I = 0; I < na; ++I) {
@@ -395,18 +448,28 @@ void eval_input_features_primal(const FeatureLayerSpec& spec,
         const double ux = raw.ae(i, I, 0);
         const double uy = raw.ae(i, I, 1);
         const double uz = raw.ae(i, I, 2);
+        double* dst = row + stride_i * I;
         if (!spec.cfg.rescale_inputs) {
-          row[4 * I + 0] = r;
-          row[4 * I + 1] = ux;
-          row[4 * I + 2] = uy;
-          row[4 * I + 3] = uz;
+          dst[0] = r;
+          dst[1] = ux;
+          dst[2] = uy;
+          dst[3] = uz;
         } else {
           double s = 0.0, ds = 0.0, d2s = 0.0;
           rescale_scale_and_derivs(r, s, ds, d2s);
-          row[4 * I + 0] = std::log1p(r);
-          row[4 * I + 1] = ux * s;
-          row[4 * I + 2] = uy * s;
-          row[4 * I + 3] = uz * s;
+          dst[0] = std::log1p(r);
+          dst[1] = ux * s;
+          dst[2] = uy * s;
+          dst[3] = uz * s;
+        }
+        if (spec.cfg.zora_features) {
+          const double z = (I < spec.z_scale.size()) ? spec.z_scale[I] : 1.0;
+          const double zr = z * r;
+          const double g = z / (1.0 + zr);
+          dst[4] = std::log1p(zr);
+          dst[5] = ux * g;
+          dst[6] = uy * g;
+          dst[7] = uz * g;
         }
       }
     }
@@ -511,6 +574,7 @@ void eval_input_features_single_electron(const FeatureLayerSpec& spec,
   const double rx = r_e_new[0], ry = r_e_new[1], rz = r_e_new[2];
 
   if (spec.cfg.kind == FeatureLayerKind::kStandard) {
+    const std::size_t stride_i = spec.cfg.zora_features ? 8 : 4;
     for (std::size_t I = 0; I < na; ++I) {
       const double ux = rx - atoms_na3(I, 0);
       const double uy = ry - atoms_na3(I, 1);
@@ -520,18 +584,28 @@ void eval_input_features_single_electron(const FeatureLayerSpec& spec,
       ae_e_out(I, 1) = uy;
       ae_e_out(I, 2) = uz;
       r_ae_e_out[I] = r;
+      double* dst = ae_feat_e_out + stride_i * I;
       if (!spec.cfg.rescale_inputs) {
-        ae_feat_e_out[4 * I + 0] = r;
-        ae_feat_e_out[4 * I + 1] = ux;
-        ae_feat_e_out[4 * I + 2] = uy;
-        ae_feat_e_out[4 * I + 3] = uz;
+        dst[0] = r;
+        dst[1] = ux;
+        dst[2] = uy;
+        dst[3] = uz;
       } else {
         double s = 0.0, ds = 0.0, d2s = 0.0;
         rescale_scale_and_derivs(r, s, ds, d2s);
-        ae_feat_e_out[4 * I + 0] = std::log1p(r);
-        ae_feat_e_out[4 * I + 1] = ux * s;
-        ae_feat_e_out[4 * I + 2] = uy * s;
-        ae_feat_e_out[4 * I + 3] = uz * s;
+        dst[0] = std::log1p(r);
+        dst[1] = ux * s;
+        dst[2] = uy * s;
+        dst[3] = uz * s;
+      }
+      if (spec.cfg.zora_features) {
+        const double z = (I < spec.z_scale.size()) ? spec.z_scale[I] : 1.0;
+        const double zr = z * r;
+        const double g = z / (1.0 + zr);
+        dst[4] = std::log1p(zr);
+        dst[5] = ux * g;
+        dst[6] = uy * g;
+        dst[7] = uz * g;
       }
     }
 
@@ -659,10 +733,14 @@ void build_one_electron_feature_jet(const FeatureLayerSpec& spec,
   ae_feat_jet_out.set_zero();
 
   const std::size_t atom_feat_dim =
-      (spec.cfg.kind == FeatureLayerKind::kStandard) ? 4 : (spec.cfg.include_r_ae ? 7 : 6);
+      (spec.cfg.kind == FeatureLayerKind::kStandard)
+          ? (spec.cfg.zora_features ? 8 : 4)
+          : (spec.cfg.include_r_ae ? 7 : 6);
 
   core::ArenaScope scratch_scope(arena);
   core::jet::JetView<double> feat_5p = core::jet::make_arena_jet(arena, 3, 1, atom_feat_dim, false);
+  core::jet::JetView<double> base_4p = core::jet::make_arena_jet(arena, 3, 1, 4, false);
+  core::jet::JetView<double> core_4p = core::jet::make_arena_jet(arena, 3, 1, 4, false);
 
   for (std::size_t i = 0; i < ne; ++i) {
     // Allocate/populate 5-plane (`coord_dim = 3`) local `ae` and `r_ae` jets for electron `i`:
@@ -707,7 +785,22 @@ void build_one_electron_feature_jet(const FeatureLayerSpec& spec,
       r_tmp.lap_ptr()[0] = rae_loc.lap_matrix()(I, 0);
 
       if (spec.cfg.kind == FeatureLayerKind::kStandard) {
-        eval_obc_pair_5plane_jet(u_tmp, r_tmp, spec.cfg.rescale_inputs, feat_5p);
+        if (!spec.cfg.zora_features) {
+          eval_obc_pair_5plane_jet(u_tmp, r_tmp, spec.cfg.rescale_inputs, feat_5p);
+        } else {
+          eval_obc_pair_5plane_jet(u_tmp, r_tmp, spec.cfg.rescale_inputs, base_4p);
+          const double z = (I < spec.z_scale.size()) ? spec.z_scale[I] : 1.0;
+          eval_zora_core_5plane_jet(u_tmp, r_tmp, z, core_4p);
+          for (int p = 0; p < 5; ++p) {
+            double* dst = feat_5p.data() + p * 8;
+            const double* b4 = base_4p.data() + p * 4;
+            const double* c4 = core_4p.data() + p * 4;
+            for (int k = 0; k < 4; ++k) {
+              dst[k] = b4[k];
+              dst[4 + k] = c4[k];
+            }
+          }
+        }
       } else {
         eval_pbc_pair_5plane_jet(spec, u_tmp, spec.cfg.include_r_ae, spec.cfg.rescale_inputs,
                                  false, feat_5p);

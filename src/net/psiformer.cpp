@@ -40,6 +40,35 @@ void apply_layernorm_primal_inplace(core::MatrixView<double> X,
   }
 }
 
+void apply_norm_kind_primal_inplace(int norm_kind,
+                                    core::MatrixView<double> X,
+                                    const double* gamma,
+                                    const double* beta) noexcept {
+  if (norm_kind == 0) return;
+  if (norm_kind == 1) {
+    apply_layernorm_primal_inplace(X, gamma, beta);
+    return;
+  }
+  const std::size_t T = X.rows();
+  const std::size_t C = X.cols();
+  const double inv_c = 1.0 / static_cast<double>(C);
+  for (std::size_t t = 0; t < T; ++t) {
+    double* row = X.row_ptr(t);
+    double ms = 0.0;
+    for (std::size_t c = 0; c < C; ++c) ms += row[c] * row[c];
+    ms *= inv_c;
+    const double inv_rms = 1.0 / std::sqrt(ms + kLayerNormEps);
+    for (std::size_t c = 0; c < C; ++c) row[c] = gamma[c] * row[c] * inv_rms;
+  }
+}
+
+std::string lower_copy_pf(std::string s) {
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  return s;
+}
+
 /// Evaluate self-attention primal (`make_multi_head_attention`) on `[N_e, d_attn]`.
 void eval_self_attention_primal(core::ConstMatrixView X,
                                 core::ConstMatrixView W_q,
@@ -123,6 +152,33 @@ PsiformerWavefunction::PsiformerWavefunction(SystemSpec sys,
     throw std::invalid_argument("Cannot bias orbitals w/STO envelope.");
   }
 
+  if (cfg_.residual_init_scale < 0.0) {
+    throw std::invalid_argument("PsiformerWavefunction: residual_init_scale must be >= 0");
+  }
+  const std::string nt = lower_copy_pf(cfg_.norm_type);
+  if (nt.empty()) {
+    norm_kind_ = cfg_.use_layer_norm ? 1 : 0;
+  } else if (nt == "none") {
+    norm_kind_ = 0;
+  } else if (nt == "layer") {
+    norm_kind_ = 1;
+  } else if (nt == "rms") {
+    norm_kind_ = 2;
+  } else {
+    throw std::invalid_argument("PsiformerWavefunction: unknown norm_type '" + cfg_.norm_type + "'");
+  }
+  const std::string np = lower_copy_pf(cfg_.norm_position);
+  if (np == "post" || np.empty()) {
+    pre_norm_ = false;
+    post_norm_ = (norm_kind_ != 0);
+  } else if (np == "pre") {
+    pre_norm_ = (norm_kind_ != 0);
+    post_norm_ = false;
+  } else {
+    throw std::invalid_argument("PsiformerWavefunction: unknown norm_position '" + cfg_.norm_position + "'");
+  }
+  use_final_norm_ = (norm_kind_ != 0) && cfg_.final_norm;
+
   atoms_tensor_ = sys_.atom_coords_tensor();
   spins_ = sys_.canonical_spins();
   d_attn_ = cfg_.num_heads * cfg_.heads_dim;
@@ -152,13 +208,68 @@ PsiformerWavefunction::PsiformerWavefunction(SystemSpec sys,
       sys_, cfg_.envelope, d_attn_, orb_spec_.active_spin_counts, spin_orb_dims,
       cur_offset, blocks_, theta_);
 
+  if (cfg_.zora_envelope_init && cfg_.envelope.kind == EnvelopeKind::kIsotropic &&
+      sys_.num_atoms() > 0 && !env_spec_.channels.empty()) {
+    const std::size_t na_e = sys_.num_atoms();
+    const double n_shell_max =
+        (ne <= 2) ? 1.0 : ((ne <= 10) ? 2.0 : ((ne <= 28) ? 3.0 : 4.0));
+    const double inv_sqrt_na = 1.0 / std::sqrt(static_cast<double>(na_e));
+    for (std::size_t ch = 0; ch < env_spec_.channels.size(); ++ch) {
+      const auto& ec = env_spec_.channels[ch];
+      const std::size_t nenv = ec.out_dim;
+      for (std::size_t a = 0; a < na_e; ++a) {
+        const double z_a = std::max(sys_.atoms[a].charge, 1.0);
+        const double sig_outer =
+            std::max((z_a - static_cast<double>(ne) + 1.0) / n_shell_max, 1.0);
+        double* sig_row = theta_.data() + ec.off_sigma + a * nenv;
+        if (ne == 1) {
+          if (nenv > 1) {
+            for (std::size_t k = 0; k < nenv; ++k) {
+              const double t = static_cast<double>(k) / static_cast<double>(nenv - 1);
+              sig_row[k] = z_a * (0.35 * std::pow(1.2 / 0.35, t));
+            }
+          } else if (nenv == 1) {
+            sig_row[0] = z_a;
+          }
+        } else if (nenv % ne == 0) {
+          std::vector<double> orb_row;
+          orb_row.reserve(ne);
+          for (std::size_t s_cnt : orb_spec_.active_spin_counts) {
+            if (s_cnt <= 1) {
+              orb_row.push_back(z_a);
+            } else {
+              for (std::size_t k = 0; k < s_cnt; ++k) {
+                const double t = static_cast<double>(k) / static_cast<double>(s_cnt - 1);
+                orb_row.push_back(z_a * std::pow(sig_outer / z_a, t));
+              }
+            }
+          }
+          for (std::size_t m = 0; m < nenv; ++m) sig_row[m] = orb_row[m % ne];
+        } else {
+          for (std::size_t m = 0; m < nenv; ++m) {
+            const double t = (nenv > 1) ? (static_cast<double>(m) / static_cast<double>(nenv - 1)) : 0.0;
+            sig_row[m] = z_a * std::pow(sig_outer / z_a, t);
+          }
+        }
+        if (ne > 1) {
+          double* pi_row = theta_.data() + ec.off_pi + a * nenv;
+          for (std::size_t m = 0; m < nenv; ++m) {
+            pi_row[m] = std::pow(sig_row[m], 1.5) * inv_sqrt_na;
+          }
+        }
+      }
+    }
+  }
+
   jas_spec_ = JastrowSpec::build(sys_, cfg_.jastrow, cur_offset, blocks_, theta_);
 
   auto alloc_linear = [&](const std::string& name,
                           std::size_t in_d,
                           std::size_t out_d,
                           bool bias,
-                          LinearRef& ref) {
+                          LinearRef& ref,
+                          double w_scale_post = 1.0,
+                          bool zero_bias = false) {
     ref.in_dim = in_d;
     ref.out_dim = out_d;
     ref.has_bias = bias;
@@ -167,14 +278,17 @@ PsiformerWavefunction::PsiformerWavefunction(SystemSpec sys,
     if (bias) {
       ref.off_b = cur_offset;
       const std::size_t b0 = theta_.size();
-      theta_.resize(b0 + sz_b);
-      rng.fill_normal(theta_.data() + b0, sz_b, 0.0, 1.0);
+      theta_.resize(b0 + sz_b, 0.0);
+      if (!zero_bias) {
+        rng.fill_normal(theta_.data() + b0, sz_b, 0.0, 1.0);
+      }
       cur_offset += sz_b;
     }
     ref.off_w = cur_offset;
     const std::size_t w0 = theta_.size();
     theta_.resize(w0 + sz_w);
-    rng.fill_normal(theta_.data() + w0, sz_w, 0.0, 1.0 / std::sqrt(static_cast<double>(in_d)));
+    rng.fill_normal(theta_.data() + w0, sz_w, 0.0,
+                    w_scale_post / std::sqrt(static_cast<double>(in_d)));
     cur_offset += sz_w;
 
     ref.blk_idx = blocks_.size();
@@ -194,10 +308,12 @@ PsiformerWavefunction::PsiformerWavefunction(SystemSpec sys,
   };
 
   // 3. `layers/attention`:
+  const bool res_scaled = (cfg_.residual_init_scale != 1.0);
   attn_refs_.resize(cfg_.num_layers);
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
     const std::string pfx = "layers/attention/" + std::to_string(l) + "/";
-    alloc_linear(pfx + "attn_output", d_attn_, d_attn_, false, attn_refs_[l].attn_output);
+    alloc_linear(pfx + "attn_output", d_attn_, d_attn_, false, attn_refs_[l].attn_output,
+                 cfg_.residual_init_scale, false);
     alloc_linear(pfx + "k_w", d_attn_, d_attn_, false, attn_refs_[l].k_w);
     alloc_linear(pfx + "q_w", d_attn_, d_attn_, false, attn_refs_[l].q_w);
     alloc_linear(pfx + "v_w", d_attn_, d_attn_, false, attn_refs_[l].v_w);
@@ -206,14 +322,14 @@ PsiformerWavefunction::PsiformerWavefunction(SystemSpec sys,
   // 4. `layers/embed` (`d1_in + 1 -> d_attn`, bias-free):
   alloc_linear("layers/embed", feat_spec_.d1_in + 1, d_attn_, false, embed_ref_);
 
-  // 5. `layers/ln` (only if `use_layer_norm`):
-  if (cfg_.use_layer_norm) {
-    ln_refs_.resize(cfg_.num_layers);
+  // 5. `layers/final_ln` & `layers/ln` (only if `norm_kind_ != 0`):
+  if (norm_kind_ != 0) {
     auto alloc_ln_sub = [&](const std::string& pfx, LayerNormRef& lnr) {
-      // Alphabetical: `offset` (`0.0`) BEFORE `scale` (`1.0`)!
-      lnr.off_offset = cur_offset;
-      lnr.blk_offset = blocks_.size();
-      {
+      lnr.has_offset = (norm_kind_ == 1);
+      if (lnr.has_offset) {
+        // Alphabetical: `offset` (`0.0`) BEFORE `scale` (`1.0`)!
+        lnr.off_offset = cur_offset;
+        lnr.blk_offset = blocks_.size();
         ParamBlockMeta b;
         b.name = pfx + "offset";
         b.offset = cur_offset;
@@ -240,6 +356,10 @@ PsiformerWavefunction::PsiformerWavefunction(SystemSpec sys,
         cur_offset += d_attn_;
       }
     };
+    if (use_final_norm_) {
+      alloc_ln_sub("layers/final_ln/", final_ln_ref_);
+    }
+    ln_refs_.resize(cfg_.num_layers);
     for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
       alloc_ln_sub("layers/ln/" + std::to_string(l) + "/0/", ln_refs_[l].first);
       alloc_ln_sub("layers/ln/" + std::to_string(l) + "/1/", ln_refs_[l].second);
@@ -254,8 +374,11 @@ PsiformerWavefunction::PsiformerWavefunction(SystemSpec sys,
     for (std::size_t p = 0; p < n_mlp; ++p) {
       const std::size_t din = (p == 0) ? d_attn_ : cfg_.mlp_hidden_dims[p - 1];
       const std::size_t dout = (p < cfg_.mlp_hidden_dims.size()) ? cfg_.mlp_hidden_dims[p] : d_attn_;
+      const bool is_last = (p + 1 == n_mlp);
       const std::string name = "layers/mlp/" + std::to_string(l) + "/" + std::to_string(p);
-      alloc_linear(name, din, dout, true, mlp_refs_[l][p]);
+      alloc_linear(name, din, dout, true, mlp_refs_[l][p],
+                   is_last ? cfg_.residual_init_scale : 1.0,
+                   is_last && res_scaled);
     }
   }
 
@@ -300,43 +423,75 @@ void PsiformerWavefunction::eval_equivariant_primal(const RawCoordFeatures& raw,
       feat, core::ConstMatrixView(theta_.data() + embed_ref_.off_w, d_feat, d_attn_), x);
 
   core::MatrixView<double> attn_out = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+  core::MatrixView<double> h_sub =
+      pre_norm_ ? core::make_arena_matrix<double>(arena, ne, d_attn_, false) : core::MatrixView<double>{};
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
+    core::MatrixView<double> attn_in = x;
+    if (pre_norm_) {
+      std::memcpy(h_sub.data(), x.data(), ne * d_attn_ * sizeof(double));
+      const LayerNormRef& l0 = ln_refs_[l].first;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, h_sub, theta_.data() + l0.off_scale,
+          l0.has_offset ? (theta_.data() + l0.off_offset) : nullptr);
+      attn_in = h_sub;
+    }
     const AttentionRef& ar = attn_refs_[l];
     eval_self_attention_primal(
-        x,
+        attn_in,
         core::ConstMatrixView(theta_.data() + ar.q_w.off_w, d_attn_, d_attn_),
         core::ConstMatrixView(theta_.data() + ar.k_w.off_w, d_attn_, d_attn_),
         core::ConstMatrixView(theta_.data() + ar.v_w.off_w, d_attn_, d_attn_),
         core::ConstMatrixView(theta_.data() + ar.attn_output.off_w, d_attn_, d_attn_),
         cfg_.num_heads, cfg_.heads_dim, attn_out, arena);
 
-    // Unit residual `x = x + attn_out` + optional Post-LN:
     core::linalg::axpy(ne * d_attn_, 1.0, attn_out.data(), x.data());
-    if (cfg_.use_layer_norm) {
-      apply_layernorm_primal_inplace(
-          x, theta_.data() + ln_refs_[l].first.off_scale, theta_.data() + ln_refs_[l].first.off_offset);
+    if (post_norm_) {
+      const LayerNormRef& l0 = ln_refs_[l].first;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, x, theta_.data() + l0.off_scale,
+          l0.has_offset ? (theta_.data() + l0.off_offset) : nullptr);
     }
 
-    // MLP (`tanh` on EVERY layer including the final projection back to `d_attn`!):
     core::MatrixView<double> z = x;
-    for (const LinearRef& mr : mlp_refs_[l]) {
+    if (pre_norm_) {
+      std::memcpy(h_sub.data(), x.data(), ne * d_attn_ * sizeof(double));
+      const LayerNormRef& l1 = ln_refs_[l].second;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, h_sub, theta_.data() + l1.off_scale,
+          l1.has_offset ? (theta_.data() + l1.off_offset) : nullptr);
+      z = h_sub;
+    }
+    const std::size_t n_mlp = mlp_refs_[l].size();
+    for (std::size_t p = 0; p < n_mlp; ++p) {
+      const LinearRef& mr = mlp_refs_[l][p];
       core::MatrixView<double> z_nxt = core::make_arena_matrix<double>(arena, ne, mr.out_dim, false);
       core::linalg::gemm(
           z, core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim), z_nxt);
       const double* b = theta_.data() + mr.off_b;
+      const bool omit_tanh = cfg_.mlp_linear_out && (p + 1 == n_mlp);
       for (std::size_t i = 0; i < ne; ++i) {
         double* row = z_nxt.row_ptr(i);
-        for (std::size_t m = 0; m < mr.out_dim; ++m) row[m] = std::tanh(row[m] + b[m]);
+        if (omit_tanh) {
+          for (std::size_t m = 0; m < mr.out_dim; ++m) row[m] += b[m];
+        } else {
+          for (std::size_t m = 0; m < mr.out_dim; ++m) row[m] = std::tanh(row[m] + b[m]);
+        }
       }
       z = z_nxt;
     }
 
-    // Unit residual `x = x + mlp_out` + optional Post-LN:
     core::linalg::axpy(ne * d_attn_, 1.0, z.data(), x.data());
-    if (cfg_.use_layer_norm) {
-      apply_layernorm_primal_inplace(
-          x, theta_.data() + ln_refs_[l].second.off_scale, theta_.data() + ln_refs_[l].second.off_offset);
+    if (post_norm_) {
+      const LayerNormRef& l1 = ln_refs_[l].second;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, x, theta_.data() + l1.off_scale,
+          l1.has_offset ? (theta_.data() + l1.off_offset) : nullptr);
     }
+  }
+  if (use_final_norm_) {
+    apply_norm_kind_primal_inplace(
+        norm_kind_, x, theta_.data() + final_ln_ref_.off_scale,
+        final_ln_ref_.has_offset ? (theta_.data() + final_ln_ref_.off_offset) : nullptr);
   }
 }
 
@@ -423,13 +578,29 @@ void PsiformerWavefunction::eval_states_jet(core::ConstMatrixView R,
 
   core::jet::JetView<double> attn_jet = core::jet::make_arena_jet(arena, D, ne, d_attn_, false);
   core::jet::JetView<double> ln_tmp =
-      cfg_.use_layer_norm ? core::jet::make_arena_jet(arena, D, ne, d_attn_, false)
-                          : core::jet::JetView<double>{};
+      (norm_kind_ != 0) ? core::jet::make_arena_jet(arena, D, ne, d_attn_, false)
+                        : core::jet::JetView<double>{};
+
+  auto apply_norm_j = [&](const LayerNormRef& lnr,
+                          core::jet::ConstJetView in_j,
+                          core::jet::JetView<double> out_j) {
+    if (norm_kind_ == 1) {
+      core::jet::layernorm_jet(in_j, theta_.data() + lnr.off_scale,
+                               theta_.data() + lnr.off_offset, kLayerNormEps, out_j);
+    } else if (norm_kind_ == 2) {
+      core::jet::rmsnorm_jet(in_j, theta_.data() + lnr.off_scale, kLayerNormEps, out_j);
+    }
+  };
 
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
+    core::jet::JetView<double> attn_in = x_jet;
+    if (pre_norm_) {
+      apply_norm_j(ln_refs_[l].first, x_jet, ln_tmp);
+      attn_in = ln_tmp;
+    }
     const AttentionRef& ar = attn_refs_[l];
     core::jet::attention_jet(
-        x_jet, x_jet, x_jet,
+        attn_in, attn_in, attn_in,
         core::ConstMatrixView(theta_.data() + ar.q_w.off_w, d_attn_, d_attn_),
         core::ConstMatrixView(theta_.data() + ar.k_w.off_w, d_attn_, d_attn_),
         core::ConstMatrixView(theta_.data() + ar.v_w.off_w, d_attn_, d_attn_),
@@ -437,34 +608,38 @@ void PsiformerWavefunction::eval_states_jet(core::ConstMatrixView R,
         cfg_.num_heads, cfg_.heads_dim, attn_jet, &arena);
 
     core::jet::axpy_jet(1.0, attn_jet, x_jet);
-    if (cfg_.use_layer_norm) {
-      core::jet::layernorm_jet(
-          x_jet,
-          theta_.data() + ln_refs_[l].first.off_scale,
-          theta_.data() + ln_refs_[l].first.off_offset,
-          kLayerNormEps, ln_tmp);
+    if (post_norm_) {
+      apply_norm_j(ln_refs_[l].first, x_jet, ln_tmp);
       core::jet::copy_jet(ln_tmp, x_jet);
     }
 
     core::jet::JetView<double> z_jet = x_jet;
-    for (const LinearRef& mr : mlp_refs_[l]) {
+    if (pre_norm_) {
+      apply_norm_j(ln_refs_[l].second, x_jet, ln_tmp);
+      z_jet = ln_tmp;
+    }
+    const std::size_t n_mlp = mlp_refs_[l].size();
+    for (std::size_t p = 0; p < n_mlp; ++p) {
+      const LinearRef& mr = mlp_refs_[l][p];
       core::jet::JetView<double> z_nxt = core::jet::make_arena_jet(arena, D, ne, mr.out_dim, false);
       core::jet::linear_jet(
           z_jet, core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim),
           theta_.data() + mr.off_b, z_nxt);
-      core::jet::tanh_jet(z_nxt, z_nxt);
+      if (!(cfg_.mlp_linear_out && (p + 1 == n_mlp))) {
+        core::jet::tanh_jet(z_nxt, z_nxt);
+      }
       z_jet = z_nxt;
     }
 
     core::jet::axpy_jet(1.0, z_jet, x_jet);
-    if (cfg_.use_layer_norm) {
-      core::jet::layernorm_jet(
-          x_jet,
-          theta_.data() + ln_refs_[l].second.off_scale,
-          theta_.data() + ln_refs_[l].second.off_offset,
-          kLayerNormEps, ln_tmp);
+    if (post_norm_) {
+      apply_norm_j(ln_refs_[l].second, x_jet, ln_tmp);
       core::jet::copy_jet(ln_tmp, x_jet);
     }
+  }
+  if (use_final_norm_) {
+    apply_norm_j(final_ln_ref_, x_jet, ln_tmp);
+    core::jet::copy_jet(ln_tmp, x_jet);
   }
 
   const double* sscale = cfg_.state_scale.empty() ? nullptr : cfg_.state_scale.data();
@@ -531,11 +706,13 @@ void PsiformerWavefunction::run_stream_vjp_impl(
 
   // Forward pass caching activations per layer:
   struct BlockCache {
-    core::MatrixView<double> x_in;
-    core::MatrixView<double> post_attn_res;  ///< Input to LN0 (if `use_layer_norm`)
-    core::MatrixView<double> mlp_in;         ///< Output of LN0 / input to MLP & MLP skip
-    std::vector<core::MatrixView<double>> mlp_acts; ///< Output of each `tanh` in MLP (`[0..P]`)
-    core::MatrixView<double> post_mlp_res;   ///< Input to LN1 (if `use_layer_norm`)
+    core::MatrixView<double> x_before_attn;
+    core::MatrixView<double> attn_in;
+    core::MatrixView<double> post_attn_res;
+    core::MatrixView<double> x_before_mlp;
+    core::MatrixView<double> mlp_in;
+    std::vector<core::MatrixView<double>> mlp_acts;
+    core::MatrixView<double> post_mlp_res;
   };
 
   core::MatrixView<double> ae_feat = core::make_arena_matrix<double>(arena, ne, feat_spec_.d1_in, false);
@@ -554,12 +731,22 @@ void PsiformerWavefunction::run_stream_vjp_impl(
   std::vector<BlockCache> caches(cfg_.num_layers);
   for (std::size_t l = 0; l < cfg_.num_layers; ++l) {
     BlockCache& bc = caches[l];
-    bc.x_in = x;
+    bc.x_before_attn = x;
+    if (pre_norm_) {
+      bc.attn_in = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+      std::memcpy(bc.attn_in.data(), x.data(), ne * d_attn_ * sizeof(double));
+      const LayerNormRef& l0 = ln_refs_[l].first;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, bc.attn_in, theta_.data() + l0.off_scale,
+          l0.has_offset ? (theta_.data() + l0.off_offset) : nullptr);
+    } else {
+      bc.attn_in = x;
+    }
 
     const AttentionRef& ar = attn_refs_[l];
     core::MatrixView<double> attn_out = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
     eval_self_attention_primal(
-        x,
+        bc.attn_in,
         core::ConstMatrixView(theta_.data() + ar.q_w.off_w, d_attn_, d_attn_),
         core::ConstMatrixView(theta_.data() + ar.k_w.off_w, d_attn_, d_attn_),
         core::ConstMatrixView(theta_.data() + ar.v_w.off_w, d_attn_, d_attn_),
@@ -571,15 +758,26 @@ void PsiformerWavefunction::run_stream_vjp_impl(
       bc.post_attn_res.data()[idx] = x.data()[idx] + attn_out.data()[idx];
     }
 
-    if (cfg_.use_layer_norm) {
-      bc.mlp_in = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-      std::memcpy(bc.mlp_in.data(), bc.post_attn_res.data(), ne * d_attn_ * sizeof(double));
-      apply_layernorm_primal_inplace(
-          bc.mlp_in,
-          theta_.data() + ln_refs_[l].first.off_scale,
-          theta_.data() + ln_refs_[l].first.off_offset);
+    if (post_norm_) {
+      bc.x_before_mlp = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+      std::memcpy(bc.x_before_mlp.data(), bc.post_attn_res.data(), ne * d_attn_ * sizeof(double));
+      const LayerNormRef& l0 = ln_refs_[l].first;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, bc.x_before_mlp, theta_.data() + l0.off_scale,
+          l0.has_offset ? (theta_.data() + l0.off_offset) : nullptr);
     } else {
-      bc.mlp_in = bc.post_attn_res;
+      bc.x_before_mlp = bc.post_attn_res;
+    }
+
+    if (pre_norm_) {
+      bc.mlp_in = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+      std::memcpy(bc.mlp_in.data(), bc.x_before_mlp.data(), ne * d_attn_ * sizeof(double));
+      const LayerNormRef& l1 = ln_refs_[l].second;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, bc.mlp_in, theta_.data() + l1.off_scale,
+          l1.has_offset ? (theta_.data() + l1.off_offset) : nullptr);
+    } else {
+      bc.mlp_in = bc.x_before_mlp;
     }
 
     const std::size_t n_mlp = mlp_refs_[l].size();
@@ -591,28 +789,42 @@ void PsiformerWavefunction::run_stream_vjp_impl(
       core::linalg::gemm(
           z, core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim), bc.mlp_acts[p]);
       const double* b = theta_.data() + mr.off_b;
+      const bool omit_tanh = cfg_.mlp_linear_out && (p + 1 == n_mlp);
       for (std::size_t i = 0; i < ne; ++i) {
         double* row = bc.mlp_acts[p].row_ptr(i);
-        for (std::size_t m = 0; m < mr.out_dim; ++m) row[m] = std::tanh(row[m] + b[m]);
+        if (omit_tanh) {
+          for (std::size_t m = 0; m < mr.out_dim; ++m) row[m] += b[m];
+        } else {
+          for (std::size_t m = 0; m < mr.out_dim; ++m) row[m] = std::tanh(row[m] + b[m]);
+        }
       }
       z = bc.mlp_acts[p];
     }
 
     bc.post_mlp_res = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
     for (std::size_t idx = 0; idx < ne * d_attn_; ++idx) {
-      bc.post_mlp_res.data()[idx] = bc.mlp_in.data()[idx] + z.data()[idx];
+      bc.post_mlp_res.data()[idx] = bc.x_before_mlp.data()[idx] + z.data()[idx];
     }
 
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       x = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
       std::memcpy(x.data(), bc.post_mlp_res.data(), ne * d_attn_ * sizeof(double));
-      apply_layernorm_primal_inplace(
-          x,
-          theta_.data() + ln_refs_[l].second.off_scale,
-          theta_.data() + ln_refs_[l].second.off_offset);
+      const LayerNormRef& l1 = ln_refs_[l].second;
+      apply_norm_kind_primal_inplace(
+          norm_kind_, x, theta_.data() + l1.off_scale,
+          l1.has_offset ? (theta_.data() + l1.off_offset) : nullptr);
     } else {
       x = bc.post_mlp_res;
     }
+  }
+
+  core::MatrixView<double> pre_final_x = x;
+  if (use_final_norm_) {
+    x = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+    std::memcpy(x.data(), pre_final_x.data(), ne * d_attn_ * sizeof(double));
+    apply_norm_kind_primal_inplace(
+        norm_kind_, x, theta_.data() + final_ln_ref_.off_scale,
+        final_ln_ref_.has_offset ? (theta_.data() + final_ln_ref_.off_offset) : nullptr);
   }
 
   const BackpropStreamFn backprop_fn = [&](core::ConstMatrixView dx_init_re,
@@ -636,11 +848,15 @@ void PsiformerWavefunction::run_stream_vjp_impl(
                       core::MatrixView<double>& dy_im) {
       const double* gamma = theta_.data() + lnr.off_scale;
       double* dg_r = arena.alloc_zero<double>(d_attn_);
-      double* db_r = arena.alloc_zero<double>(d_attn_);
+      double* db_r = lnr.has_offset ? arena.alloc_zero<double>(d_attn_) : nullptr;
       core::MatrixView<double> din_r = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-      core::vjp::layernorm_vjp(ln_in, gamma, kLayerNormEps, dy_re, din_r, dg_r, db_r, false, false);
+      if (norm_kind_ == 1) {
+        core::vjp::layernorm_vjp(ln_in, gamma, kLayerNormEps, dy_re, din_r, dg_r, db_r, false, false);
+      } else {
+        core::vjp::rmsnorm_vjp(ln_in, gamma, kLayerNormEps, dy_re, din_r, dg_r, false, false);
+      }
       if (dp_re != nullptr) {
-        core::linalg::axpy(d_attn_, 1.0, db_r, dp_re + lnr.off_offset);
+        if (lnr.has_offset) core::linalg::axpy(d_attn_, 1.0, db_r, dp_re + lnr.off_offset);
         core::linalg::axpy(d_attn_, 1.0, dg_r, dp_re + lnr.off_scale);
       }
 
@@ -649,38 +865,44 @@ void PsiformerWavefunction::run_stream_vjp_impl(
       core::MatrixView<double> din_i{};
       if (cplx) {
         dg_i = arena.alloc_zero<double>(d_attn_);
-        db_i = arena.alloc_zero<double>(d_attn_);
+        db_i = lnr.has_offset ? arena.alloc_zero<double>(d_attn_) : nullptr;
         din_i = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-        core::vjp::layernorm_vjp(ln_in, gamma, kLayerNormEps, dy_im, din_i, dg_i, db_i, false, false);
+        if (norm_kind_ == 1) {
+          core::vjp::layernorm_vjp(ln_in, gamma, kLayerNormEps, dy_im, din_i, dg_i, db_i, false, false);
+        } else {
+          core::vjp::rmsnorm_vjp(ln_in, gamma, kLayerNormEps, dy_im, din_i, dg_i, false, false);
+        }
         if (dp_im != nullptr) {
-          core::linalg::axpy(d_attn_, 1.0, db_i, dp_im + lnr.off_offset);
+          if (lnr.has_offset) core::linalg::axpy(d_attn_, 1.0, db_i, dp_im + lnr.off_offset);
           core::linalg::axpy(d_attn_, 1.0, dg_i, dp_im + lnr.off_scale);
         }
       }
       if (kfac_s != nullptr) {
-        kfac_s->accumulate_diagonal(lnr.blk_offset, db_r, db_i, d_attn_);
+        if (lnr.has_offset) kfac_s->accumulate_diagonal(lnr.blk_offset, db_r, db_i, d_attn_);
         kfac_s->accumulate_diagonal(lnr.blk_scale, dg_r, dg_i, d_attn_);
       }
       dy_re = din_r;
       dy_im = din_i;
     };
 
+    if (use_final_norm_) {
+      bwd_ln(final_ln_ref_, pre_final_x, dx_re, dx_im);
+    }
+
     for (std::size_t ll = cfg_.num_layers; ll > 0; --ll) {
       const std::size_t l = ll - 1;
       const BlockCache& bc = caches[l];
 
-      // 1. Optional Post-MLP LN1 backward:
-      if (cfg_.use_layer_norm) {
+      if (post_norm_) {
         bwd_ln(ln_refs_[l].second, bc.post_mlp_res, dx_re, dx_im);
       }
 
-      // 2. MLP residual (`post_mlp_res = mlp_in + mlp_out`) + MLP backward:
-      core::MatrixView<double> dmlp_in_re = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-      std::memcpy(dmlp_in_re.data(), dx_re.data(), ne * d_attn_ * sizeof(double));
-      core::MatrixView<double> dmlp_in_im{};
+      core::MatrixView<double> dx_skip_re = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+      std::memcpy(dx_skip_re.data(), dx_re.data(), ne * d_attn_ * sizeof(double));
+      core::MatrixView<double> dx_skip_im{};
       if (cplx) {
-        dmlp_in_im = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-        std::memcpy(dmlp_in_im.data(), dx_im.data(), ne * d_attn_ * sizeof(double));
+        dx_skip_im = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+        std::memcpy(dx_skip_im.data(), dx_im.data(), ne * d_attn_ * sizeof(double));
       }
 
       core::MatrixView<double> dz_re = dx_re;
@@ -689,11 +911,16 @@ void PsiformerWavefunction::run_stream_vjp_impl(
       for (std::size_t pp = n_mlp; pp > 0; --pp) {
         const std::size_t p = pp - 1;
         const LinearRef& mr = mlp_refs_[l][p];
+        const bool omit_tanh = cfg_.mlp_linear_out && (p + 1 == n_mlp);
         core::ConstMatrixView z_in = (p == 0) ? bc.mlp_in : bc.mlp_acts[p - 1];
         core::ConstMatrixView z_out = bc.mlp_acts[p];
 
         core::MatrixView<double> dpre_r = core::make_arena_matrix<double>(arena, ne, mr.out_dim, false);
-        core::vjp::tanh_vjp_from_output(z_out.data(), dz_re.data(), dpre_r.data(), ne * mr.out_dim, false);
+        if (omit_tanh) {
+          std::memcpy(dpre_r.data(), dz_re.data(), ne * mr.out_dim * sizeof(double));
+        } else {
+          core::vjp::tanh_vjp_from_output(z_out.data(), dz_re.data(), dpre_r.data(), ne * mr.out_dim, false);
+        }
 
         core::MatrixView<double> dz_prev_r = core::make_arena_matrix<double>(arena, ne, mr.in_dim, false);
         core::ConstMatrixView W(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim);
@@ -706,7 +933,11 @@ void PsiformerWavefunction::run_stream_vjp_impl(
         core::MatrixView<double> dpre_i{}, dz_prev_i{};
         if (cplx) {
           dpre_i = core::make_arena_matrix<double>(arena, ne, mr.out_dim, false);
-          core::vjp::tanh_vjp_from_output(z_out.data(), dz_im.data(), dpre_i.data(), ne * mr.out_dim, false);
+          if (omit_tanh) {
+            std::memcpy(dpre_i.data(), dz_im.data(), ne * mr.out_dim * sizeof(double));
+          } else {
+            core::vjp::tanh_vjp_from_output(z_out.data(), dz_im.data(), dpre_i.data(), ne * mr.out_dim, false);
+          }
           dz_prev_i = core::make_arena_matrix<double>(arena, ne, mr.in_dim, false);
           core::MatrixView<double> dW_i =
               (dp_im != nullptr) ? core::MatrixView<double>(dp_im + mr.off_w, mr.in_dim, mr.out_dim)
@@ -721,25 +952,26 @@ void PsiformerWavefunction::run_stream_vjp_impl(
         dz_im = dz_prev_i;
       }
 
-      core::linalg::axpy(ne * d_attn_, 1.0, dz_re.data(), dmlp_in_re.data());
-      if (cplx) core::linalg::axpy(ne * d_attn_, 1.0, dz_im.data(), dmlp_in_im.data());
-      dx_re = dmlp_in_re;
-      dx_im = dmlp_in_im;
+      if (pre_norm_) {
+        bwd_ln(ln_refs_[l].second, bc.x_before_mlp, dz_re, dz_im);
+      }
+      core::linalg::axpy(ne * d_attn_, 1.0, dz_re.data(), dx_skip_re.data());
+      if (cplx) core::linalg::axpy(ne * d_attn_, 1.0, dz_im.data(), dx_skip_im.data());
+      dx_re = dx_skip_re;
+      dx_im = dx_skip_im;
 
-      // 3. Optional Post-Attention LN0 backward:
-      if (cfg_.use_layer_norm) {
+      if (post_norm_) {
         bwd_ln(ln_refs_[l].first, bc.post_attn_res, dx_re, dx_im);
       }
 
-      // 4. Attention residual (`post_attn_res = x_in + attn_out`) + Self-Attention backward:
       const AttentionRef& ar = attn_refs_[l];
       core::ConstMatrixView Wq(theta_.data() + ar.q_w.off_w, d_attn_, d_attn_);
       core::ConstMatrixView Wk(theta_.data() + ar.k_w.off_w, d_attn_, d_attn_);
       core::ConstMatrixView Wv(theta_.data() + ar.v_w.off_w, d_attn_, d_attn_);
       core::ConstMatrixView Wo(theta_.data() + ar.attn_output.off_w, d_attn_, d_attn_);
 
-      core::MatrixView<double> dx_prev_r = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-      std::memcpy(dx_prev_r.data(), dx_re.data(), ne * d_attn_ * sizeof(double));
+      core::MatrixView<double> dx_attn_skip_r = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+      std::memcpy(dx_attn_skip_r.data(), dx_re.data(), ne * d_attn_ * sizeof(double));
 
       core::MatrixView<double> dWq_r = (dp_re != nullptr) ? core::MatrixView<double>(dp_re + ar.q_w.off_w, d_attn_, d_attn_) : core::MatrixView<double>{};
       core::MatrixView<double> dWk_r = (dp_re != nullptr) ? core::MatrixView<double>(dp_re + ar.k_w.off_w, d_attn_, d_attn_) : core::MatrixView<double>{};
@@ -747,24 +979,28 @@ void PsiformerWavefunction::run_stream_vjp_impl(
       core::MatrixView<double> dWo_r = (dp_re != nullptr) ? core::MatrixView<double>(dp_re + ar.attn_output.off_w, d_attn_, d_attn_) : core::MatrixView<double>{};
 
       if (!cplx) {
+        core::MatrixView<double> dattn_in_r = core::make_arena_matrix<double>(arena, ne, d_attn_, true);
         core::vjp::attention_vjp(
-            bc.x_in, bc.x_in, bc.x_in, Wq, Wk, Wv, Wo, dx_re,
+            bc.attn_in, bc.attn_in, bc.attn_in, Wq, Wk, Wv, Wo, dx_re,
             cfg_.num_heads, cfg_.heads_dim,
-            dx_prev_r, dx_prev_r, dx_prev_r,
+            dattn_in_r, dattn_in_r, dattn_in_r,
             dWq_r, dWk_r, dWv_r, dWo_r,
             &arena, /*accumulate_params=*/true, /*accumulate_dx=*/true,
             kfac_s, ar.q_w.blk_idx, ar.k_w.blk_idx, ar.v_w.blk_idx, ar.attn_output.blk_idx);
-        dx_re = dx_prev_r;
+        core::MatrixView<double> dummy_im{};
+        if (pre_norm_) {
+          bwd_ln(ln_refs_[l].first, bc.x_before_attn, dattn_in_r, dummy_im);
+        }
+        core::linalg::axpy(ne * d_attn_, 1.0, dattn_in_r.data(), dx_attn_skip_r.data());
+        dx_re = dx_attn_skip_r;
       } else {
-        // In complex mode, pass a custom real+imag KFAC sink or compute Q,K,V,attn_cat sensitivities explicitly:
         core::MatrixView<double> Q = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
         core::MatrixView<double> K = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
         core::MatrixView<double> V = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-        core::linalg::gemm(bc.x_in, Wq, Q);
-        core::linalg::gemm(bc.x_in, Wk, K);
-        core::linalg::gemm(bc.x_in, Wv, V);
+        core::linalg::gemm(bc.attn_in, Wq, Q);
+        core::linalg::gemm(bc.attn_in, Wk, K);
+        core::linalg::gemm(bc.attn_in, Wv, V);
 
-        // Reconstruct `attn_cat`:
         core::MatrixView<double> attn_cat = core::make_arena_matrix<double>(arena, ne, d_attn_, true);
         const double scale = 1.0 / std::sqrt(static_cast<double>(cfg_.heads_dim));
         double* lrow = arena.alloc<double>(ne);
@@ -810,27 +1046,34 @@ void PsiformerWavefunction::run_stream_vjp_impl(
         core::vjp::scaled_dot_product_attention_vjp(
             Q, K, V, dcat_i, cfg_.num_heads, cfg_.heads_dim, dQ_i, dK_i, dV_i, &arena, 0.0, false);
 
-        core::MatrixView<double> dx_prev_i = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
-        std::memcpy(dx_prev_i.data(), dx_im.data(), ne * d_attn_ * sizeof(double));
+        core::MatrixView<double> dx_attn_skip_i = core::make_arena_matrix<double>(arena, ne, d_attn_, false);
+        std::memcpy(dx_attn_skip_i.data(), dx_im.data(), ne * d_attn_ * sizeof(double));
+        core::MatrixView<double> dattn_in_r = core::make_arena_matrix<double>(arena, ne, d_attn_, true);
+        core::MatrixView<double> dattn_in_i = core::make_arena_matrix<double>(arena, ne, d_attn_, true);
         core::MatrixView<double> dWq_i = (dp_im != nullptr) ? core::MatrixView<double>(dp_im + ar.q_w.off_w, d_attn_, d_attn_) : core::MatrixView<double>{};
         core::MatrixView<double> dWk_i = (dp_im != nullptr) ? core::MatrixView<double>(dp_im + ar.k_w.off_w, d_attn_, d_attn_) : core::MatrixView<double>{};
         core::MatrixView<double> dWv_i = (dp_im != nullptr) ? core::MatrixView<double>(dp_im + ar.v_w.off_w, d_attn_, d_attn_) : core::MatrixView<double>{};
 
-        core::vjp::linear_vjp(bc.x_in, Wq, dQ_r, dx_prev_r, dWq_r, nullptr, true, true);
-        core::vjp::linear_vjp(bc.x_in, Wk, dK_r, dx_prev_r, dWk_r, nullptr, true, true);
-        core::vjp::linear_vjp(bc.x_in, Wv, dV_r, dx_prev_r, dWv_r, nullptr, true, true);
+        core::vjp::linear_vjp(bc.attn_in, Wq, dQ_r, dattn_in_r, dWq_r, nullptr, true, true);
+        core::vjp::linear_vjp(bc.attn_in, Wk, dK_r, dattn_in_r, dWk_r, nullptr, true, true);
+        core::vjp::linear_vjp(bc.attn_in, Wv, dV_r, dattn_in_r, dWv_r, nullptr, true, true);
 
-        core::vjp::linear_vjp(bc.x_in, Wq, dQ_i, dx_prev_i, dWq_i, nullptr, true, true);
-        core::vjp::linear_vjp(bc.x_in, Wk, dK_i, dx_prev_i, dWk_i, nullptr, true, true);
-        core::vjp::linear_vjp(bc.x_in, Wv, dV_i, dx_prev_i, dWv_i, nullptr, true, true);
+        core::vjp::linear_vjp(bc.attn_in, Wq, dQ_i, dattn_in_i, dWq_i, nullptr, true, true);
+        core::vjp::linear_vjp(bc.attn_in, Wk, dK_i, dattn_in_i, dWk_i, nullptr, true, true);
+        core::vjp::linear_vjp(bc.attn_in, Wv, dV_i, dattn_in_i, dWv_i, nullptr, true, true);
 
         if (kfac_s != nullptr) {
-          kfac_s->accumulate_dense(ar.q_w.blk_idx, bc.x_in, false, dQ_r, dQ_i);
-          kfac_s->accumulate_dense(ar.k_w.blk_idx, bc.x_in, false, dK_r, dK_i);
-          kfac_s->accumulate_dense(ar.v_w.blk_idx, bc.x_in, false, dV_r, dV_i);
+          kfac_s->accumulate_dense(ar.q_w.blk_idx, bc.attn_in, false, dQ_r, dQ_i);
+          kfac_s->accumulate_dense(ar.k_w.blk_idx, bc.attn_in, false, dK_r, dK_i);
+          kfac_s->accumulate_dense(ar.v_w.blk_idx, bc.attn_in, false, dV_r, dV_i);
         }
-        dx_re = dx_prev_r;
-        dx_im = dx_prev_i;
+        if (pre_norm_) {
+          bwd_ln(ln_refs_[l].first, bc.x_before_attn, dattn_in_r, dattn_in_i);
+        }
+        core::linalg::axpy(ne * d_attn_, 1.0, dattn_in_r.data(), dx_attn_skip_r.data());
+        core::linalg::axpy(ne * d_attn_, 1.0, dattn_in_i.data(), dx_attn_skip_i.data());
+        dx_re = dx_attn_skip_r;
+        dx_im = dx_attn_skip_i;
       }
     }
 
@@ -951,7 +1194,7 @@ PsiVal PsiformerWavefunction::eval_param_grad(core::ConstMatrixView R,
 
 std::unique_ptr<SingleElectronState> PsiformerWavefunction::init_single_electron(
     core::ConstMatrixView R, core::Arena& arena) const {
-  if (cfg_.num_layers < 1) {
+  if (!supports_single_electron()) {
     return Wavefunction::init_single_electron(R, arena);
   }
   core::ArenaScope scope(arena);
@@ -1027,7 +1270,7 @@ std::unique_ptr<SingleElectronState> PsiformerWavefunction::init_single_electron
       x, 1.0, 1.0);
 
   auto finish_mlp_and_ln = [&](std::size_t l, core::MatrixView<double> x_cur) {
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       apply_layernorm_primal_inplace(
           x_cur, theta_.data() + ln_refs_[l].first.off_scale, theta_.data() + ln_refs_[l].first.off_offset);
     }
@@ -1043,7 +1286,7 @@ std::unique_ptr<SingleElectronState> PsiformerWavefunction::init_single_electron
       z = z_nxt;
     }
     core::linalg::axpy(ne * d_attn_, 1.0, z.data(), x_cur.data());
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       apply_layernorm_primal_inplace(
           x_cur, theta_.data() + ln_refs_[l].second.off_scale, theta_.data() + ln_refs_[l].second.off_offset);
     }
@@ -1106,7 +1349,7 @@ void PsiformerWavefunction::ratios_states_single_electron_batch(
   if (nq == 0) return;
 
   const auto* st = dynamic_cast<const PsiformerSingleElectronState*>(&base_state);
-  if (cfg_.num_layers < 1 || st == nullptr) {
+  if (!supports_single_electron() || st == nullptr) {
     const std::size_t ne = sys_.num_electrons();
     core::ArenaScope scope(arena);
     core::MatrixView<double> r_trial = core::make_arena_matrix<double>(arena, ne, 3, false);
@@ -1229,7 +1472,7 @@ void PsiformerWavefunction::ratios_states_single_electron_batch(
       x_q, 1.0, 1.0);
 
   auto apply_mlp_ln_batched = [&](std::size_t l, core::MatrixView<double> xm) {
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       apply_layernorm_primal_inplace(
           xm, theta_.data() + ln_refs_[l].first.off_scale, theta_.data() + ln_refs_[l].first.off_offset);
     }
@@ -1245,7 +1488,7 @@ void PsiformerWavefunction::ratios_states_single_electron_batch(
       z = z_nxt;
     }
     core::linalg::axpy(nq * ne * d_attn_, 1.0, z.data(), xm.data());
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       apply_layernorm_primal_inplace(
           xm, theta_.data() + ln_refs_[l].second.off_scale, theta_.data() + ln_refs_[l].second.off_offset);
     }
@@ -1315,7 +1558,7 @@ void PsiformerWavefunction::accept_single_electron(SingleElectronState& base_sta
                                                    const double* new_pos,
                                                    core::Arena& arena) const {
   auto* st = dynamic_cast<PsiformerSingleElectronState*>(&base_state);
-  if (cfg_.num_layers < 1 || st == nullptr) {
+  if (!supports_single_electron() || st == nullptr) {
     Wavefunction::accept_single_electron(base_state, elec_idx, new_pos, arena);
     return;
   }
@@ -1415,7 +1658,7 @@ void PsiformerWavefunction::accept_single_electron(SingleElectronState& base_sta
       x, 1.0, 1.0);
 
   auto finish_mlp_and_ln = [&](std::size_t l, core::MatrixView<double> x_cur) {
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       apply_layernorm_primal_inplace(
           x_cur, theta_.data() + ln_refs_[l].first.off_scale, theta_.data() + ln_refs_[l].first.off_offset);
     }
@@ -1431,7 +1674,7 @@ void PsiformerWavefunction::accept_single_electron(SingleElectronState& base_sta
       z = z_nxt;
     }
     core::linalg::axpy(ne * d_attn_, 1.0, z.data(), x_cur.data());
-    if (cfg_.use_layer_norm) {
+    if (post_norm_) {
       apply_layernorm_primal_inplace(
           x_cur, theta_.data() + ln_refs_[l].second.off_scale, theta_.data() + ln_refs_[l].second.off_offset);
     }

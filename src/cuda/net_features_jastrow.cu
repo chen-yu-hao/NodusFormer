@@ -497,7 +497,8 @@ __global__ void eval_h1_primal_kernel(std::size_t B_c,
 
   if (fp.kind == 0) {
     const double r = static_cast<double>(r_ae[idx]);
-    T* dst = h1_out + bi * static_cast<std::size_t>(fp.d1_in) + 4 * I;
+    const std::size_t stride_i = fp.zora_features ? 8 : 4;
+    T* dst = h1_out + bi * static_cast<std::size_t>(fp.d1_in) + stride_i * I;
     if (!fp.rescale_inputs) {
       dst[0] = static_cast<T>(r);
       dst[1] = static_cast<T>(ux);
@@ -510,6 +511,15 @@ __global__ void eval_h1_primal_kernel(std::size_t B_c,
       dst[1] = static_cast<T>(ux * s);
       dst[2] = static_cast<T>(uy * s);
       dst[3] = static_cast<T>(uz * s);
+    }
+    if (fp.zora_features) {
+      const double z = (I < 64) ? fp.z_scale[I] : 1.0;
+      const double zr = z * r;
+      const double g = z / (1.0 + zr);
+      dst[4] = static_cast<T>(log1p(zr));
+      dst[5] = static_cast<T>(ux * g);
+      dst[6] = static_cast<T>(uy * g);
+      dst[7] = static_cast<T>(uz * g);
     }
   } else {
     const std::size_t stride_a = fp.include_r_ae ? 7 : 6;
@@ -695,8 +705,9 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
 
   if (h1_jet.empty() || fp.d1_in == 0) return;
 
-  double feat[5][7];
-  const std::size_t atom_feat_dim = (fp.kind == 0) ? 4 : (fp.include_r_ae ? 7 : 6);
+  double feat[5][8];
+  const std::size_t atom_feat_dim =
+      (fp.kind == 0) ? (fp.zora_features ? 8 : 4) : (fp.include_r_ae ? 7 : 6);
   if (fp.kind == 0) {
     double f4[5][4];
     eval_obc_pair_5p_dev(u_val, u_grad, u_lap, r_val, r_grad, r_lap, fp.rescale_inputs != 0, f4);
@@ -705,9 +716,41 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
 #pragma unroll
       for (int c = 0; c < 4; ++c) feat[p][c] = f4[p][c];
     }
+    if (fp.zora_features) {
+      const double z = (I < 64) ? fp.z_scale[I] : 1.0;
+      const double zr = z * r_val;
+      const double g = z / (1.0 + zr);
+      const double dg = -g * g;
+      const double d2g = 2.0 * g * g * g;
+      const double gr_norm2 = r_grad[0] * r_grad[0] + r_grad[1] * r_grad[1] + r_grad[2] * r_grad[2];
+      feat[0][4] = log1p(zr);
+      feat[1][4] = g * r_grad[0];
+      feat[2][4] = g * r_grad[1];
+      feat[3][4] = g * r_grad[2];
+      feat[4][4] = g * r_lap + dg * gr_norm2;
+      const double gg0 = dg * r_grad[0];
+      const double gg1 = dg * r_grad[1];
+      const double gg2 = dg * r_grad[2];
+      const double lap_g = dg * r_lap + d2g * gr_norm2;
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+        feat[0][5 + a] = u_val[a] * g;
+        const double gu0 = u_grad[0][a], gu1 = u_grad[1][a], gu2 = u_grad[2][a];
+        feat[1][5 + a] = gu0 * g + u_val[a] * gg0;
+        feat[2][5 + a] = gu1 * g + u_val[a] * gg1;
+        feat[3][5 + a] = gu2 * g + u_val[a] * gg2;
+        feat[4][5 + a] = u_lap[a] * g + u_val[a] * lap_g + 2.0 * (gu0 * gg0 + gu1 * gg1 + gu2 * gg2);
+      }
+    }
   } else {
+    double f7[5][7];
     eval_pbc_pair_5p_dev(fp.inv_lattice, fp.metric, u_val, u_grad, u_lap, fp.include_r_ae != 0,
-                         fp.rescale_inputs != 0, feat);
+                         fp.rescale_inputs != 0, f7);
+#pragma unroll
+    for (int p = 0; p < 5; ++p) {
+#pragma unroll
+      for (int c = 0; c < 7; ++c) feat[p][c] = f7[p][c];
+    }
   }
 
   const std::size_t d1 = static_cast<std::size_t>(fp.d1_in);
@@ -935,10 +978,14 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
     return;
   }
 
-  const double a_anti = static_cast<double>(params[jp.off_ee_anti]);
-  const double a_par = static_cast<double>(params[jp.off_ee_par]);
-  const double num_par = -kCuspPar3D * a_par * a_par;
-  const double num_anti = -kCuspAnti3D * a_anti * a_anti;
+  const bool is_spatial = (jp.enabled == 2);
+  const double a_iso = is_spatial ? fabs(static_cast<double>(params[jp.off_ee_iso])) : 0.0;
+  const double a_anti = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_anti]));
+  const double a_par = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_par]));
+  const double c_par = is_spatial ? jp.spatial_cusp : kCuspPar3D;
+  const double c_anti = is_spatial ? jp.spatial_cusp : kCuspAnti3D;
+  const double num_par = -c_par * a_par * a_par;
+  const double num_anti = -c_anti * a_anti * a_anti;
   const int ne = jp.nelec;
   const int na = jp.n_alpha;
   const std::size_t npairs = static_cast<std::size_t>(ne * ne);
@@ -994,8 +1041,10 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
   if (b >= B_c || !jp.enabled) return;
   const int tid = static_cast<int>(threadIdx.x);
 
-  const double a_anti = static_cast<double>(params[jp.off_ee_anti]);
-  const double a_par = static_cast<double>(params[jp.off_ee_par]);
+  const bool is_spatial = (jp.enabled == 2);
+  const double a_iso = is_spatial ? fabs(static_cast<double>(params[jp.off_ee_iso])) : 0.0;
+  const double a_anti = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_anti]));
+  const double a_par = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_par]));
   const int ne = jp.nelec;
   const int na = jp.n_alpha;
   const std::size_t D = static_cast<std::size_t>(3 * ne);
@@ -1088,8 +1137,8 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
     }
 
     const bool same_spin = ((j < na) == i_up);
-    const double alpha = same_spin ? a_par : a_anti;
-    const double cusp = same_spin ? kCuspPar3D : kCuspAnti3D;
+    const double alpha = is_spatial ? a_iso : (same_spin ? a_par : a_anti);
+    const double cusp = is_spatial ? jp.spatial_cusp : (same_spin ? kCuspPar3D : kCuspAnti3D);
     const double inv_apr = 1.0 / (alpha + r);
     const double inv_apr2 = inv_apr * inv_apr;
     const double ca2 = cusp * alpha * alpha;
@@ -1174,8 +1223,17 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B_c) return;
 
-  const double a_anti = static_cast<double>(params[jp.off_ee_anti]);
-  const double a_par = static_cast<double>(params[jp.off_ee_par]);
+  auto sgn_abs_d = [](double x) -> double { return (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0); };
+  const bool is_spatial = (jp.enabled == 2);
+  const double raw_iso = is_spatial ? static_cast<double>(params[jp.off_ee_iso]) : 0.0;
+  const double raw_anti = is_spatial ? 0.0 : static_cast<double>(params[jp.off_ee_anti]);
+  const double raw_par = is_spatial ? 0.0 : static_cast<double>(params[jp.off_ee_par]);
+  const double a_iso = fabs(raw_iso);
+  const double a_anti = fabs(raw_anti);
+  const double a_par = fabs(raw_par);
+  const double s_iso = sgn_abs_d(raw_iso);
+  const double s_anti = sgn_abs_d(raw_anti);
+  const double s_par = sgn_abs_d(raw_par);
   const int ne = jp.nelec;
   const int na = jp.n_alpha;
   const std::size_t npairs = static_cast<std::size_t>(ne * ne);
@@ -1201,12 +1259,15 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
         }
         r = pbc_periodic_norm_3d_dev(jp.metric, s);
       }
-      if ((j < na) == i_up) {
+      if (is_spatial) {
+        const double inv = 1.0 / (a_iso + r);
+        dj_anti += -jp.spatial_cusp * s_iso * a_iso * (a_iso + 2.0 * r) * inv * inv;
+      } else if ((j < na) == i_up) {
         const double inv = 1.0 / (a_par + r);
-        dj_par += -kCuspPar3D * a_par * (a_par + 2.0 * r) * inv * inv;
+        dj_par += -kCuspPar3D * s_par * a_par * (a_par + 2.0 * r) * inv * inv;
       } else {
         const double inv = 1.0 / (a_anti + r);
-        dj_anti += -kCuspAnti3D * a_anti * (a_anti + 2.0 * r) * inv * inv;
+        dj_anti += -kCuspAnti3D * s_anti * a_anti * (a_anti + 2.0 * r) * inv * inv;
       }
     }
   }
@@ -1214,15 +1275,21 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
   dj_anti_b[b] = dj_anti;
   dj_par_b[b] = dj_par;
   if (!spring_dO.empty()) {
-    spring_dO(b, jp.off_ee_anti) = static_cast<T>(dj_anti);
-    spring_dO(b, jp.off_ee_par) = static_cast<T>(dj_par);
+    if (is_spatial) {
+      spring_dO(b, jp.off_ee_iso) = static_cast<T>(dj_anti);
+    } else {
+      spring_dO(b, jp.off_ee_anti) = static_cast<T>(dj_anti);
+      spring_dO(b, jp.off_ee_par) = static_cast<T>(dj_par);
+    }
   }
 }
 
 template <typename T>
 __global__ void reduce_jastrow_vjp_kernel(std::size_t B_c,
+                                          int mode,
                                           std::size_t off_ee_anti,
                                           std::size_t off_ee_par,
+                                          std::size_t off_ee_iso,
                                           const double* dj_anti_b,
                                           const double* dj_par_b,
                                           const T* upstream_dlog,
@@ -1235,10 +1302,15 @@ __global__ void reduce_jastrow_vjp_kernel(std::size_t B_c,
     sum_anti = fma(w, dj_anti_b[b], sum_anti);
     sum_par = fma(w, dj_par_b[b], sum_par);
   }
-  grad_params_acc[off_ee_anti] =
-      static_cast<T>(static_cast<double>(grad_params_acc[off_ee_anti]) + sum_anti);
-  grad_params_acc[off_ee_par] =
-      static_cast<T>(static_cast<double>(grad_params_acc[off_ee_par]) + sum_par);
+  if (mode == 2) {
+    grad_params_acc[off_ee_iso] =
+        static_cast<T>(static_cast<double>(grad_params_acc[off_ee_iso]) + sum_anti);
+  } else {
+    grad_params_acc[off_ee_anti] =
+        static_cast<T>(static_cast<double>(grad_params_acc[off_ee_anti]) + sum_anti);
+    grad_params_acc[off_ee_par] =
+        static_cast<T>(static_cast<double>(grad_params_acc[off_ee_par]) + sum_par);
+  }
 }
 
 }  // namespace
@@ -1549,8 +1621,8 @@ void cuda_eval_jastrow_vjp_batch(CudaContext& ctx,
           B_c, jp, d_params, d_ee, d_r_ee, d_dj_anti, d_dj_par, spring_dO);
   if (d_grad_params_acc != nullptr) {
     reduce_jastrow_vjp_kernel<T><<<1, 1, 0, ctx.stream()>>>(
-        B_c, jp.off_ee_anti, jp.off_ee_par, d_dj_anti, d_dj_par, d_upstream_dlog,
-        d_grad_params_acc);
+        B_c, jp.enabled, jp.off_ee_anti, jp.off_ee_par, jp.off_ee_iso, d_dj_anti, d_dj_par,
+        d_upstream_dlog, d_grad_params_acc);
   }
 }
 

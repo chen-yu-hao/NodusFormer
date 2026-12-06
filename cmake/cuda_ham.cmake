@@ -12,6 +12,7 @@ add_library(ferminet_cuda_ham STATIC
   src/cuda/ham_bridge.cu
   src/cuda/ham.cu
   src/cuda/sampler.cu
+  src/cuda/relativistic_ham.cu
 )
 
 target_include_directories(ferminet_cuda_ham PUBLIC
@@ -21,6 +22,7 @@ target_include_directories(ferminet_cuda_ham PUBLIC
 
 target_link_libraries(ferminet_cuda_ham PUBLIC
   ferminet_cuda_core
+  ferminet_cuda_net
   ferminet_ham
   ferminet_vmc
 )

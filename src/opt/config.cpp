@@ -302,6 +302,146 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   if (optim.spring.gram.mode == GramMode::Nystrom && optim.spring.rnc.order > 1) {
     throw std::invalid_argument("spring.gram.mode='nystrom' cannot be combined with rnc.order > 1");
   }
+
+  // Relativistic & two-component spinor cross-field validation (`ferminet/train.py::_check_relativistic_config`):
+  const auto& rc = system.relativistic;
+  const std::string& rh = rc.hamiltonian;
+  if (rh != "none" && rh != "zora" && rh != "zora_so" && rh != "so_ecp") {
+    throw std::invalid_argument("Unknown system.relativistic.hamiltonian: " + rh);
+  }
+  if (rc.zora_potential != "nuclear" && rc.zora_potential != "screened" &&
+      rc.zora_potential != "atomic" && rc.zora_potential != "atomic_sapa") {
+    throw std::invalid_argument("Unknown system.relativistic.zora_potential: " + rc.zora_potential);
+  }
+  if (rc.so_screening != "none" && rc.so_screening != "boettger") {
+    throw std::invalid_argument("Unknown system.relativistic.so_screening: " + rc.so_screening);
+  }
+  if (system.parity != 0 && system.parity != 1 && system.parity != -1) {
+    throw std::invalid_argument("system.parity must be 0, +1, or -1");
+  }
+  if (!rc.spin_representation.empty() && rc.spin_representation != "discrete" &&
+      rc.spin_representation != "continuous") {
+    throw std::invalid_argument("Unknown system.relativistic.spin_representation: " + rc.spin_representation);
+  }
+  const bool is_zora_so = (rh == "zora_so");
+  const bool is_so_ecp = (rh == "so_ecp");
+  const bool use_so = is_zora_so || rc.spin_orbit;
+  const bool use_spinor = is_zora_so || is_so_ecp || use_so || network.spinor;
+  const bool use_complex = is_zora_so || is_so_ecp || use_so || network.spinor || network.complex_output;
+  const bool net_full_det = is_zora_so || is_so_ecp || use_so || network.spinor || network.full_det;
+  std::string spin_rep = rc.spin_representation;
+  if (spin_rep.empty()) {
+    if (is_so_ecp || mcmc.spin_sampling || (is_zora_so && network.network_type == "psiformer")) {
+      spin_rep = "discrete";
+    } else {
+      spin_rep = is_zora_so ? "continuous" : "discrete";
+    }
+  }
+  const bool continuous_spin = use_spinor && (spin_rep == "continuous");
+  const bool use_spin_sampling = is_zora_so || is_so_ecp || use_so || mcmc.spin_sampling ||
+                                 (use_spinor && rc.spin_representation == "continuous");
+
+  if (use_spinor && !net_full_det) {
+    throw std::invalid_argument("Two-component spinor wavefunctions require network.full_det=true");
+  }
+  if (use_spinor && system.states > 0) {
+    throw std::invalid_argument("Two-component spinor wavefunctions require system.states == 0");
+  }
+  if (mcmc.spin_sampling && !use_spinor) {
+    throw std::invalid_argument("mcmc.spin_sampling=true requires a two-component spinor wavefunction");
+  }
+  if (continuous_spin && (observables.s2 || optim.spin_energy > 0.0)) {
+    throw std::invalid_argument("observables.s2 and spin_energy require discrete spin representation");
+  }
+  if (is_so_ecp && continuous_spin) {
+    throw std::invalid_argument("hamiltonian='so_ecp' requires discrete spin coordinates");
+  }
+  if ((is_so_ecp || use_so) && optim.objective != "vmc") {
+    throw std::invalid_argument("Spin-orbit / SO-ECP calculations only support optim.objective='vmc'");
+  }
+  if (observables.spin_orbit && !(use_spinor && use_complex)) {
+    throw std::invalid_argument("observables.spin_orbit=true requires a complex spinor wavefunction");
+  }
+  if (observables.bp_so_2e && (!use_spinor || continuous_spin)) {
+    throw std::invalid_argument("observables.bp_so_2e=true requires a discrete complex spinor wavefunction");
+  }
+  if (observables.breit_pauli && (use_spinor || use_spin_sampling || rh != "none")) {
+    throw std::invalid_argument(
+        "observables.breit_pauli=true requires non-relativistic fixed-spin Hamiltonian (hamiltonian='none')");
+  }
+  if (rc.has_target_mj) {
+    if (!(use_spinor && use_complex)) {
+      throw std::invalid_argument("system.relativistic.target_mj requires a complex spinor wavefunction");
+    }
+    if (system.ndim != 3 || system.pbc_lattice.enabled || system.states > 0) {
+      throw std::invalid_argument("target_mj requires 3D open-boundary ground-state system");
+    }
+    if (rc.mj_projection_order < 2) {
+      throw std::invalid_argument("mj_projection_order must be >= 2");
+    }
+    const int ne = system.electrons[0] + system.electrons[1];
+    if (ne > 0) {
+      const double two_mj = 2.0 * rc.target_mj;
+      const long long tmj_i = std::llround(two_mj);
+      if (std::abs(two_mj - static_cast<double>(tmj_i)) > 1e-9 ||
+          ((std::abs(tmj_i) % 2) != (ne % 2))) {
+        throw std::invalid_argument("target_mj parity incompatible with electron count N_e");
+      }
+    }
+    if (system.molecule.size() > 1) {
+      for (const auto& a : system.molecule) {
+        if (std::abs(a.coords[0]) > 1e-7 || std::abs(a.coords[1]) > 1e-7) {
+          throw std::invalid_argument("target_mj requires all nuclei to lie along the z-axis");
+        }
+      }
+    }
+  }
+  if (!rc.j0_projection.empty()) {
+    if (rc.j0_projection != "T" && rc.j0_projection != "O" && rc.j0_projection != "D4_A2") {
+      throw std::invalid_argument("j0_projection must be '', 'T', 'O', or 'D4_A2'");
+    }
+    const int ne = system.electrons[0] + system.electrons[1];
+    if (ne > 0 && (ne % 2) != 0) {
+      throw std::invalid_argument("j0_projection requires an even number of electrons");
+    }
+    if (rc.has_target_mj) {
+      throw std::invalid_argument("j0_projection cannot be combined with target_mj");
+    }
+    if (network.jastrow != "none" && network.jastrow != "spatial_ee") {
+      throw std::invalid_argument("j0_projection requires network.jastrow in {'none', 'spatial_ee'}");
+    }
+  }
+  if (rh != "none" || observables.breit_pauli || observables.spin_orbit ||
+      observables.zora_scaled || observables.bp_so_2e) {
+    if (system.states > 0 || system.pbc_lattice.enabled || system.ndim != 3) {
+      throw std::invalid_argument("Relativistic Hamiltonians/observables require 3D OBC ground states");
+    }
+    if ((rh == "zora" || rh == "zora_so" || observables.breit_pauli) &&
+        (!system.ecp.empty() || system.gen_ecp.enabled || system.pseudo_hamiltonian.enabled)) {
+      throw std::invalid_argument("All-electron ZORA / Breit-Pauli cannot be combined with pseudopotentials");
+    }
+  }
+  const bool use_spinor_cfg =
+      (rh == "zora_so") || (rh == "so_ecp") || rc.spin_orbit || network.spinor;
+  const bool is_nodusformer_cfg =
+      (network.network_type == "nodusformer" || network.network_type == "fast_psiformer_lowrank");
+  if (use_spinor_cfg && is_nodusformer_cfg) {
+    throw std::invalid_argument(
+        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not 'nodusformer'");
+  }
+  if (is_nodusformer_cfg && network.jastrow == "spatial_ee") {
+    throw std::invalid_argument(
+        "network.jastrow='spatial_ee' is not supported with NodusFormer; use 'simple_ee' or 'none'");
+  }
+  if (use_spinor_cfg &&
+      (optim.optimizer == "kspring" || optim.optimizer == "ekspring" ||
+       optim.optimizer == "proximal_ekspring")) {
+    throw std::invalid_argument(
+        "2-component complex spinor wavefunctions support optim.optimizer in {'kfac', 'spring', 'adam', 'lamb', 'none'}");
+  }
+  if (optim.ema_decay < 0.0 || optim.ema_decay >= 1.0) {
+    throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
+  }
 }
 
 // =============================================================================
@@ -641,12 +781,39 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "config_module") cfg.config_module = raw_val;
   // System:
   else if (key == "system.ndim") cfg.system.ndim = as_int();
+  else if (key == "system.parity") cfg.system.parity = as_int();
   else if (key == "system.charge") cfg.system.charge = as_int();
   else if (key == "system.spin") cfg.system.spin = as_int();
   else if (key == "system.units") cfg.system.units = raw_val;
   else if (key == "system.states") cfg.system.states = as_int();
   else if (key == "system.ecp") cfg.system.ecp = raw_val;
   else if (key == "system.ecp_quadrature_id") cfg.system.ecp_quadrature_id = raw_val;
+  else if (key == "system.relativistic.hamiltonian") cfg.system.relativistic.hamiltonian = raw_val;
+  else if (key == "system.relativistic.speed_of_light") cfg.system.relativistic.speed_of_light = as_dbl();
+  else if (key == "system.relativistic.zora_potential") cfg.system.relativistic.zora_potential = raw_val;
+  else if (key == "system.relativistic.spin_orbit") cfg.system.relativistic.spin_orbit = as_bool();
+  else if (key == "system.relativistic.nuclear_singularity") cfg.system.relativistic.nuclear_singularity = as_bool();
+  else if (key == "system.relativistic.singularity_radius") cfg.system.relativistic.singularity_radius = as_dbl();
+  else if (key == "system.relativistic.spin_representation") cfg.system.relativistic.spin_representation = raw_val;
+  else if (key == "system.relativistic.spin_backbone_max_electrons") cfg.system.relativistic.spin_backbone_max_electrons = as_int();
+  else if (key == "system.relativistic.so_adapted_orbitals") cfg.system.relativistic.so_adapted_orbitals = as_bool();
+  else if (key == "system.relativistic.thomson_cusp") cfg.system.relativistic.thomson_cusp = as_bool();
+  else if (key == "system.relativistic.marginal_spin_max_electrons") cfg.system.relativistic.marginal_spin_max_electrons = as_int();
+  else if (key == "system.relativistic.so_screening") cfg.system.relativistic.so_screening = raw_val;
+  else if (key == "system.relativistic.has_target_mj") cfg.system.relativistic.has_target_mj = as_bool();
+  else if (key == "system.relativistic.target_mj") {
+    if (raw_val == "none" || raw_val == "None" || raw_val == "null" || raw_val.empty()) {
+      cfg.system.relativistic.has_target_mj = false;
+      cfg.system.relativistic.target_mj = 0.0;
+    } else {
+      cfg.system.relativistic.has_target_mj = true;
+      cfg.system.relativistic.target_mj = as_dbl();
+    }
+  }
+  else if (key == "system.relativistic.mj_projection_order") cfg.system.relativistic.mj_projection_order = as_int();
+  else if (key == "system.relativistic.so_ecp_quad_points") cfg.system.relativistic.so_ecp_quad_points = as_int();
+  else if (key == "system.relativistic.so_ecp") cfg.system.relativistic.so_ecp = raw_val;
+  else if (key == "system.relativistic.j0_projection") cfg.system.relativistic.j0_projection = raw_val;
   // MCMC & SMC:
   else if (key == "mcmc.burn_in") cfg.mcmc.burn_in = as_int();
   else if (key == "mcmc.steps") cfg.mcmc.steps = as_int();
@@ -654,6 +821,9 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "mcmc.move_width") cfg.mcmc.move_width = as_dbl();
   else if (key == "mcmc.adapt_frequency") cfg.mcmc.adapt_frequency = as_int();
   else if (key == "mcmc.blocks") cfg.mcmc.blocks = as_int();
+  else if (key == "mcmc.scale_by_nuclear_distance") cfg.mcmc.scale_by_nuclear_distance = as_bool();
+  else if (key == "mcmc.spin_sampling") cfg.mcmc.spin_sampling = as_bool();
+  else if (key == "mcmc.spin_flips") cfg.mcmc.spin_flips = as_int();
   else if (key == "mcmc.kernel") cfg.mcmc.kernel = raw_val;
   else if (key == "mcmc.adapt_mode") cfg.mcmc.adapt_mode = raw_val;
   else if (key == "mcmc.target_acceptance") cfg.mcmc.target_acceptance = as_dbl();
@@ -673,16 +843,44 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   // Network:
   else if (key == "network.network_type") cfg.network.network_type = raw_val;
   else if (key == "network.complex") cfg.network.complex_output = as_bool();
+  else if (key == "network.spinor") cfg.network.spinor = as_bool();
   else if (key == "network.determinants") cfg.network.determinants = as_int();
   else if (key == "network.full_det") cfg.network.full_det = as_bool();
   else if (key == "network.bias_orbitals") cfg.network.bias_orbitals = as_bool();
   else if (key == "network.rescale_inputs") cfg.network.rescale_inputs = as_bool();
+  else if (key == "network.zora_features") cfg.network.zora_features = as_bool();
+  else if (key == "network.make_feature_layer_fn") {
+    cfg.network.make_feature_layer_fn = raw_val;
+    if (raw_val == "ferminet.relativistic.make_zora_features") cfg.network.zora_features = true;
+  }
   else if (key == "network.jastrow") cfg.network.jastrow = raw_val;
   else if (key == "network.envelope") cfg.network.envelope = raw_val;
   else if (key == "network.psiformer.num_layers") cfg.network.psiformer.num_layers = as_int();
   else if (key == "network.psiformer.num_heads") cfg.network.psiformer.num_heads = as_int();
   else if (key == "network.psiformer.heads_dim") cfg.network.psiformer.heads_dim = as_int();
+  else if (key == "network.psiformer.mlp_hidden_dims") {
+    cfg.network.psiformer.mlp_hidden_dims.clear();
+    std::string cleaned;
+    for (char c : raw_val) {
+      if (c != '[' && c != ']' && c != '(' && c != ')') cleaned.push_back(c == ',' ? ' ' : c);
+    }
+    std::istringstream iss(cleaned);
+    int v = 0;
+    while (iss >> v) cfg.network.psiformer.mlp_hidden_dims.push_back(v);
+  }
   else if (key == "network.psiformer.use_layer_norm") cfg.network.psiformer.use_layer_norm = as_bool();
+  else if (key == "network.psiformer.norm_type") cfg.network.psiformer.norm_type = raw_val;
+  else if (key == "network.psiformer.norm_position") cfg.network.psiformer.norm_position = raw_val;
+  else if (key == "network.psiformer.final_norm") cfg.network.psiformer.final_norm = as_bool();
+  else if (key == "network.psiformer.mlp_linear_out") cfg.network.psiformer.mlp_linear_out = as_bool();
+  else if (key == "network.psiformer.residual_init_scale") cfg.network.psiformer.residual_init_scale = as_dbl();
+  else if (key == "network.psiformer.spin_in_backbone") {
+    if (raw_val == "auto" || raw_val == "none" || raw_val == "None" || raw_val == "null" || raw_val == "-1") {
+      cfg.network.psiformer.spin_in_backbone = -1;
+    } else {
+      cfg.network.psiformer.spin_in_backbone = as_bool() ? 1 : 0;
+    }
+  }
   else if (key == "network.nodusformer.num_layers") cfg.network.nodusformer.num_layers = as_int();
   else if (key == "network.nodusformer.embed_dim") cfg.network.nodusformer.embed_dim = as_int();
   else if (key == "network.nodusformer.num_heads") cfg.network.nodusformer.num_heads = as_int();
@@ -725,6 +923,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.clip_median") cfg.optim.clip_median = as_bool();
   else if (key == "optim.center_at_clip") cfg.optim.center_at_clip = as_bool();
   else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
+  else if (key == "optim.ema_decay") cfg.optim.ema_decay = as_dbl();
   else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
   else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
@@ -823,6 +1022,12 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "observables.s2") cfg.observables.s2 = as_bool();
   else if (key == "observables.dipole") cfg.observables.dipole = as_bool();
   else if (key == "observables.density") cfg.observables.density = as_bool();
+  else if (key == "observables.breit_pauli") cfg.observables.breit_pauli = as_bool();
+  else if (key == "observables.breit_pauli_width") cfg.observables.breit_pauli_width = as_dbl();
+  else if (key == "observables.spin_orbit") cfg.observables.spin_orbit = as_bool();
+  else if (key == "observables.zora_scaled") cfg.observables.zora_scaled = as_bool();
+  else if (key == "observables.bp_so_2e") cfg.observables.bp_so_2e = as_bool();
+  else if (key == "observables.bp_so_2e_width") cfg.observables.bp_so_2e_width = as_dbl();
   else if (key.rfind("observables.symmetry.", 0) == 0) {
     apply_symmetry_subconfig_path(cfg.observables.symmetry, key.substr(21), raw_val);
   }
@@ -913,6 +1118,22 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     return;
   }
 
+  if (prefix == "observables.spin_orbit_center") {
+    if (v.type == JsonVal::kNull) {
+      cfg.observables.has_spin_orbit_center = false;
+    } else if (v.type == JsonVal::kArr && v.arr.size() == 3) {
+      cfg.observables.has_spin_orbit_center = true;
+      cfg.observables.spin_orbit_center = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
+    }
+    return;
+  }
+  if (v.type == JsonVal::kNull) {
+    if (prefix == "system.relativistic.target_mj" || prefix == "network.psiformer.spin_in_backbone") {
+      apply_scalar_path(cfg, prefix, "null");
+    }
+    return;
+  }
+
   if (v.type == JsonVal::kObj) {
     for (const auto& kv : v.obj) {
       const std::string sub = prefix.empty() ? kv.first : (prefix + "." + kv.first);
@@ -945,12 +1166,35 @@ std::string FermiNetConfig::to_json() const {
   o << "  \"system\": {\n";
   o << "    \"electrons\": [" << system.electrons[0] << ", " << system.electrons[1] << "],\n";
   o << "    \"ndim\": " << system.ndim << ",\n";
+  o << "    \"parity\": " << system.parity << ",\n";
   o << "    \"charge\": " << system.charge << ",\n";
   o << "    \"spin\": " << system.spin << ",\n";
   o << "    \"units\": " << json_escape(system.units) << ",\n";
   o << "    \"states\": " << system.states << ",\n";
   o << "    \"ecp\": " << json_escape(system.ecp) << ",\n";
   o << "    \"ecp_quadrature_id\": " << json_escape(system.ecp_quadrature_id) << ",\n";
+  {
+    const auto& rc = system.relativistic;
+    o << "    \"relativistic\": {\"hamiltonian\": " << json_escape(rc.hamiltonian)
+      << ", \"speed_of_light\": " << rc.speed_of_light
+      << ", \"zora_potential\": " << json_escape(rc.zora_potential)
+      << ", \"spin_orbit\": " << (rc.spin_orbit ? "true" : "false")
+      << ", \"nuclear_singularity\": " << (rc.nuclear_singularity ? "true" : "false")
+      << ", \"singularity_radius\": " << rc.singularity_radius
+      << ", \"spin_representation\": " << json_escape(rc.spin_representation)
+      << ", \"spin_backbone_max_electrons\": " << rc.spin_backbone_max_electrons
+      << ", \"so_adapted_orbitals\": " << (rc.so_adapted_orbitals ? "true" : "false")
+      << ", \"thomson_cusp\": " << (rc.thomson_cusp ? "true" : "false")
+      << ", \"marginal_spin_max_electrons\": " << rc.marginal_spin_max_electrons
+      << ", \"so_screening\": " << json_escape(rc.so_screening)
+      << ", \"target_mj\": ";
+    if (rc.has_target_mj) o << rc.target_mj;
+    else o << "null";
+    o << ", \"mj_projection_order\": " << rc.mj_projection_order
+      << ", \"so_ecp_quad_points\": " << rc.so_ecp_quad_points
+      << ", \"so_ecp\": " << json_escape(rc.so_ecp)
+      << ", \"j0_projection\": " << json_escape(rc.j0_projection) << "},\n";
+  }
   if (system.pbc_lattice.enabled) {
     o << "    \"pbc_lattice\": [";
     for (int i = 0; i < 9; ++i) o << (i ? ", " : "") << system.pbc_lattice.lattice[i];
@@ -980,7 +1224,10 @@ std::string FermiNetConfig::to_json() const {
     << ", \"momentum_persistence\": " << mcmc.momentum_persistence
     << ", \"metric_drift\": " << (mcmc.metric_drift ? "true" : "false")
     << ", \"single_electron_steps\": " << mcmc.single_electron_steps
-    << ", \"mtm_trials\": " << mcmc.mtm_trials << "\n  },\n";
+    << ", \"mtm_trials\": " << mcmc.mtm_trials
+    << ", \"scale_by_nuclear_distance\": " << (mcmc.scale_by_nuclear_distance ? "true" : "false")
+    << ", \"spin_sampling\": " << (mcmc.spin_sampling ? "true" : "false")
+    << ", \"spin_flips\": " << mcmc.spin_flips << "\n  },\n";
 
   o << "  \"smc\": {\"enabled\": " << (smc.enabled ? "true" : "false")
     << ", \"ess_threshold\": " << smc.ess_threshold
@@ -991,10 +1238,12 @@ std::string FermiNetConfig::to_json() const {
   o << "  \"network\": {\n";
   o << "    \"network_type\": " << json_escape(network.network_type)
     << ", \"complex\": " << (network.complex_output ? "true" : "false")
+    << ", \"spinor\": " << (network.spinor ? "true" : "false")
     << ", \"determinants\": " << network.determinants
     << ", \"full_det\": " << (network.full_det ? "true" : "false")
     << ", \"bias_orbitals\": " << (network.bias_orbitals ? "true" : "false")
     << ", \"rescale_inputs\": " << (network.rescale_inputs ? "true" : "false")
+    << ", \"zora_features\": " << (network.zora_features ? "true" : "false")
     << ", \"jastrow\": " << json_escape(network.jastrow)
     << ", \"envelope\": " << json_escape(network.envelope) << ",\n";
   o << "    \"ferminet\": {\"hidden_dims\": [";
@@ -1006,7 +1255,20 @@ std::string FermiNetConfig::to_json() const {
   o << "    \"psiformer\": {\"num_layers\": " << network.psiformer.num_layers
     << ", \"num_heads\": " << network.psiformer.num_heads
     << ", \"heads_dim\": " << network.psiformer.heads_dim
-    << ", \"use_layer_norm\": " << (network.psiformer.use_layer_norm ? "true" : "false") << "},\n";
+    << ", \"mlp_hidden_dims\": [";
+  for (std::size_t i = 0; i < network.psiformer.mlp_hidden_dims.size(); ++i) {
+    o << (i ? ", " : "") << network.psiformer.mlp_hidden_dims[i];
+  }
+  o << "]"
+    << ", \"use_layer_norm\": " << (network.psiformer.use_layer_norm ? "true" : "false")
+    << ", \"norm_type\": " << json_escape(network.psiformer.norm_type)
+    << ", \"norm_position\": " << json_escape(network.psiformer.norm_position)
+    << ", \"final_norm\": " << (network.psiformer.final_norm ? "true" : "false")
+    << ", \"mlp_linear_out\": " << (network.psiformer.mlp_linear_out ? "true" : "false")
+    << ", \"residual_init_scale\": " << network.psiformer.residual_init_scale
+    << ", \"spin_in_backbone\": "
+    << (network.psiformer.spin_in_backbone < 0 ? "null"
+        : (network.psiformer.spin_in_backbone ? "true" : "false")) << "},\n";
   o << "    \"nodusformer\": {\"num_layers\": " << network.nodusformer.num_layers
     << ", \"embed_dim\": " << network.nodusformer.embed_dim
     << ", \"num_heads\": " << network.nodusformer.num_heads
@@ -1040,6 +1302,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"clip_median\": " << (optim.clip_median ? "true" : "false")
     << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
     << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
+    << ", \"ema_decay\": " << optim.ema_decay
     << ", \"spin_energy\": " << optim.spin_energy << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
     << ", \"delay\": " << optim.lr.delay << "},\n";
@@ -1111,6 +1374,19 @@ std::string FermiNetConfig::to_json() const {
   o << "  \"observables\": {\"s2\": " << (observables.s2 ? "true" : "false")
     << ", \"dipole\": " << (observables.dipole ? "true" : "false")
     << ", \"density\": " << (observables.density ? "true" : "false")
+    << ", \"breit_pauli\": " << (observables.breit_pauli ? "true" : "false")
+    << ", \"breit_pauli_width\": " << observables.breit_pauli_width
+    << ", \"spin_orbit\": " << (observables.spin_orbit ? "true" : "false")
+    << ", \"spin_orbit_center\": ";
+  if (observables.has_spin_orbit_center) {
+    o << "[" << observables.spin_orbit_center[0] << ", " << observables.spin_orbit_center[1]
+      << ", " << observables.spin_orbit_center[2] << "]";
+  } else {
+    o << "null";
+  }
+  o << ", \"zora_scaled\": " << (observables.zora_scaled ? "true" : "false")
+    << ", \"bp_so_2e\": " << (observables.bp_so_2e ? "true" : "false")
+    << ", \"bp_so_2e_width\": " << observables.bp_so_2e_width
     << ", \"symmetry\": ";
   write_symmetry_subconfig_json(o, observables.symmetry);
   o << "},\n";

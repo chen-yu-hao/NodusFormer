@@ -15,6 +15,7 @@ namespace ferminet::net {
 enum class JastrowKind {
   kNone,
   kSimpleEE,
+  kSpatialEE,
 };
 
 struct JastrowSpec {
@@ -23,20 +24,24 @@ struct JastrowSpec {
   std::size_t n_beta = 0;
   std::size_t nelec = 0;
   bool pbc_enabled = false;
+  double spatial_cusp = 0.5;  ///< Isotropic e-e cusp for `kSpatialEE` (`1/(ndim-1) = 0.5` in 3D, or `3/8`)
   std::array<double, 9> inv_lattice{1, 0, 0, 0, 1, 0, 0, 0, 1};
   std::array<double, 9> metric{1, 0, 0, 0, 1, 0, 0, 0, 1};
 
-  // Parameter offsets in flat `theta` (alphabetical JAX order: `ee_anti` then `ee_par`):
+  // Parameter offsets in flat `theta` (`ee_anti` then `ee_par` for `kSimpleEE`; `ee_iso` for `kSpatialEE`):
   std::size_t off_ee_anti = 0;
   std::size_t off_ee_par = 0;
+  std::size_t off_ee_iso = 0;
   std::size_t block_idx_ee_anti = 0;
   std::size_t block_idx_ee_par = 0;
+  std::size_t block_idx_ee_iso = 0;
 
   static JastrowSpec build(const SystemSpec& sys,
                            JastrowKind kind,
                            std::size_t& cur_offset,
                            std::vector<ParamBlockMeta>& blocks,
-                           std::vector<double>& init_theta);
+                           std::vector<double>& init_theta,
+                           double spatial_cusp = 0.5);
 };
 
 /// Evaluate total scalar Jastrow exponent `J(R)` (sum over `0 <= i < j < N_e` of `-(c * alpha^2)/(alpha + r_ij)`).

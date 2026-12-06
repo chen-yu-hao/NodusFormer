@@ -12,7 +12,8 @@
 
 - **Wavefunctions (`ferminet_net`, `ferminet_cuda_net`, `python/nodusformer`)**: **`NodusFormer`** (5-plane 1e-sparse Loop Transformer + 8-plane pair-sparse smooth RBF & bounded short-range neural pair Jastrow + factored pair-biased attention + $O(N^3)$ low-rank backflow determinant, see [`docs/nodusformer.md`](docs/nodusformer.md)), `FermiNet` (full/block determinants, SchNet $e$-$e$ & $e$-$I$ convolutions, separate spin channels), and `Psiformer` (self-attention + LayerNorm + GeLU/tanh MLP), isotropic/diagonal/full/STO/PBC-multiwave envelopes, `simple_ee` Jastrow, complex wavefunctions ($\ln|\Psi| + i\varphi$), and CPU/GPU $C_3 / D_{6h}$ / mirror / inversion hard point-group symmetry projection (`ST-VMC`).
 - **Forward-Laplacian AD & VJP (`ferminet_core`, `ferminet_cuda_core`)**: Stacked `(3N_e + 2)` Forward-Laplacian `Jet` (plus `5`-plane relative $e$-$e$ stream propagation), CUDA Warp-Slater (`__shfl_sync` for $N \le 32$ with `FP64` internal LU/trace promotion) + cuSOLVER fallback, analytical reverse-mode parameter VJP, and auto-chunked persistent `256 MiB` `DeviceArena`.
-- **Hamiltonians, FDE & Native SCF (`ferminet_ham`, `ferminet_cuda_ham`, `python/nodusformer_fde`)**: All-electron OBC Coulomb, 3D periodic Ewald summation, native CPU/CUDA **Frozen Density Embedding (`FDE`)** with zero-JAX PySCF GGA/Pipek-Mezey front-end (`nodusformer_fde`), nonlocal pseudopotentials (`ccECP` & `bfd` tables + 10-element built-in `Gen-PH`/`GenECP` registry `C, N, O, F, Si, P, S, Cl, Fe, Cu` + dedicated hypervalent `SF6` presets `gen_ph_sf6`/`gen_ph_sf6_pure`, randomized spherical quadrature with fast single-electron updates), Pseudo-Hamiltonians, and built-in STO-3G RHF/ROHF + arbitrary PySCF `AOBasis` solver (`ScfWavefunction` & GPU `GpuScfTarget<T>`).
+- **Hamiltonians, Relativistic Physics, FDE & Native SCF (`ferminet_ham`, `ferminet_cuda_ham`, `python/nodusformer_fde`, `python/nodusformer_relativistic`)**: All-electron OBC Coulomb, 3D periodic Ewald summation, native CPU/CUDA **Frozen Density Embedding (`FDE`)** with zero-JAX PySCF GGA/Pipek-Mezey front-end (`nodusformer_fde`), nonlocal pseudopotentials (`ccECP` & `bfd` tables + 10-element built-in `Gen-PH`/`GenECP` registry `C, N, O, F, Si, P, S, Cl, Fe, Cu` + dedicated hypervalent `SF6` presets `gen_ph_sf6`/`gen_ph_sf6_pure`, randomized spherical quadrature with fast single-electron updates), Pseudo-Hamiltonians, **all-electron scalar ZORA & Scaled ZORA** (`nuclear`, Molière `screened`, 92-element Salvat 3-Yukawa `atomic` $L_8$-MAPA & `atomic_sapa`), **two-component ZORA + Spin-Orbit (`zora_so` + Boettger SNSO)**, **two-component relativistic `SO-ECP` (`AREP + SOREP`)**, **explicit 2e Breit–Pauli `SSO + SOO` (`bp_so_2e`)**, and built-in STO-3G RHF/ROHF/GHF + arbitrary PySCF `AOBasis` solver (`ScfWavefunction`, `GpuScfTarget<T>`, `nodusformer_relativistic`).
+- **Two-Component Spinor Networks & Symmetry Projectors (`ferminet_net`, `ferminet_cuda_net`)**: `SpinorPsiformer` & `SpinorFermiNet` (`discrete` & `continuous` spin, `simple_ee` & $SO(3)\times SU(2)$-invariant `spatial_ee` Jastrow, `(r/(r+\rho))^s` nuclear singularity, hyperboloid $s_{1/2}$ + Padé–Thomson $p_{1/2}$ cusps, `zora_features`), cyclic $C_K$ $M_J$ projection, chiral `T`/`O`/`D4_A2` $J$-projection, spatial parity projection, $2^N$ spin-marginalized & $2\times 2$ Woodbury GPU MCMC, and complex Wirtinger `KFAC` + `P-SPRING`.
 - **Samplers, Symmetry & Excited-State Objectives (`ferminet_vmc`, `ferminet_cuda_ham`, `ferminet_cuda_train`)**: Legacy & modern RWMH, multiscale RWMH, UNR-MALA (Barker / TULA / Fokker-Planck `metric_drift`), persistent-momentum **UNR-GHMC**, MTM single-electron sweeps, hybrid kernels, adaptive SMC, VMC energy loss (mean/median TV clipping), **ST-VMC** Hermitian conjugacy-class & random $SO(3)$ symmetry penalties, auto-built `C2v`/`D2h`/`D_inf_h`/`C3v`/`Cs` point-group symmetry constraints, $\langle \hat{S}^2 \rangle$ spin-contamination penalty & observable, WQMC, VRAM-resident multi-state **NES-VMC** & `vmc_overlap`, two-stage GPU GTO/CASCI/Frozen-NN **`BasisAnchor`** & Stiefel **`MaxMinAnchor`** excited-state VMC, and Stage-3 `fp32 -> fp64` post-convergence promotion diagnostics.
 - **Optimizers & Checkpointing (`ferminet_opt`, `ferminet_cuda_opt`)**: `Adam`, `LAMB`, native block-Kronecker `KFAC` (`FP64`-damped Cholesky inverse), `P-SPRING` (dense cuBLAS/MKL Gram, memory-bounded streaming/column-sharded `step_column_sharded` for $>12\text{ GiB}$ Jacobians, Nyström + RNC), CPU/GPU **`K-SPRING`** and **`EK-SPRING v2`** (trace-matched EKFAC + $\pi$-adjusted cross-damping + disjoint out-of-sample Fubini-Study trust region), CSV telemetry, and **bidirectional CPU ↔ GPU `.npz` checkpoint interchangeability**.
 - **Interfaces**: Standalone `ferminet_cli` (`--device=cpu|cuda --precision=fp32|tf32|fp64`), C++17 `Trainer` / `GpuTrainer`, and GIL-releasing `pybind11` module `ferminet_cpp`.
@@ -27,13 +28,14 @@ NodusFormer/
 ├── cmake/                      # Modular CPU & CUDA target definitions + pybind11 bindings
 ├── include/ferminet/           # Public C++17 & CUDA headers (core, net, ham, vmc, opt, train, cuda)
 ├── src/                        # CPU & CUDA (.cu) implementations, ferminet_cli, pybind11 module
-├── tests/                      # 9 CPU + 9 CUDA CTest suites + Python/PySCF/JAX suites & golden harnesses
+├── tests/                      # 10 CPU + 10 CUDA CTest suites + Python/PySCF/JAX suites & golden harnesses
 │   ├── golden/                 # generate_goldens.py, generate_nodusformer_goldens.py, h2h_{,gpu_}bench.py, data/
-│   └── python/                 # PySCF FDE, GPU FDE VMC E2E, and cross-module integration pytest suites
+│   └── python/                 # PySCF FDE, Relativistic SCF/SO-ECP, and cross-module integration pytest suites
 ├── python/
 │   ├── nodusformer/            # Standalone JAX + folx reference implementation & float64 unit tests
-│   └── nodusformer_fde/        # Zero-JAX NumPy + PySCF Frozen Density Embedding front-end & runner
-└── docs/                       # Subsystem specs, nodusformer.md, CPU & GPU benchmark reports
+│   ├── nodusformer_fde/        # Zero-JAX NumPy + PySCF Frozen Density Embedding front-end & runner
+│   └── nodusformer_relativistic/ # Zero-JAX PySCF relativistic SCF / SO-ECP / 2c-GHF bridge
+└── docs/                       # Subsystem specs, nodusformer.md, relativistic.md, CPU & GPU benchmark reports
 ```
 
 | Target | Backend | Description |
@@ -55,7 +57,7 @@ cmake -S . -B build_cuda -DCMAKE_BUILD_TYPE=Release \
   -DFERMINET_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
 cmake --build build_cuda -j$(nproc)
 
-# Run all 18 CTest suites (9 host + 9 CUDA suites)
+# Run all 20 CTest suites (10 host + 10 CUDA suites)
 ctest --test-dir build_cuda --output-on-failure
 ```
 
@@ -164,11 +166,21 @@ Complete methodology, `FP64`/`FP32` parity across all 14 `(system, arch)` combin
 | **`C_ccecp` ($4e$, `-5.41751 Ha`)** | `750` `P-SPRING` (icosahedron-12 ECP) | `76.16 s` (`-5.41202 Ha`) | **`18.94 s` (`-5.41413 Ha`)** | **`4.02×`** (`1.60×` steady) |
 | **`CH4` ($10e$, `-40.5140 Ha`)** | `300` STO-3G HF + `350` `P-SPRING` | `69.40 s` (`-40.3160 Ha`) | **`31.81 s` (`-39.9904 Ha`)** | **`2.18×`** |
 
+### 3. Relativistic & Two-Component Spinor GPU Speedups (`NVIDIA H200` vs `28c` Xeon CPU)
+
+| Relativistic Workload (`1.66M–1.91M` params, `0 s` JIT) | `28c` Xeon CPU (`w/s`) | **H200 `FP64` (`w/s`)** | **H200 `FP32` (`w/s`)** | **H200 Speedup vs `28c` CPU** |
+|---|---:|---:|---:|---:|
+| **`Ne` Scalar ZORA + Scaled ZORA `P-SPRING` (`ne_zora`, $10e$)** | `207` (`E_L`: `1,075`) | **`2,221`** (`E_L`: **`8,285`**) | **`2,089`** (`E_L`: **`10,728`**) | **`10.7×` step / `26.6×` `log_psi` / `10.0×` `E_L`** |
+| **`B` 2c `ZORA+SOC` ($2^5$ Spin-Marginalized `P-SPRING`, $5e$)** | `67` (`VJP`: `555`) | **`285`** (`VJP`: **`2,581`**) | **`249`** (`VJP`: **`4,633`**) | **`4.3×` step / `28.1×` `log_psi` / `8.3×` `VJP`** |
+| **`Ne` 2c `ZORA+SOC` (Woodbury Spin-MCMC + `P-SPRING`, $10e$)** | `66` (`E_L`: `451`) | **`639`** (`E_L`: **`6,446`**) | **`418`** (`E_L`: **`7,460`**) | **`9.7×` step / `91.8×` `log_psi` / `16.5×` `E_L`** |
+| **`Pb` 2c `SO-ECP` (`crenbl` 26-pt Lebedev + `P-SPRING`, $14e$ val)** | `14.7` (`E_L`: `24.5`) | **`237.9`** (`E_L`: **`368.4`**) | **`219.5`** (`E_L`: **`425.2`**) | **`16.2×` step / `59.7×` `log_psi` / `17.4×` `E_L`** |
+
 ---
 
 ## Documentation & Subsystem Specifications
 
 - [`docs/nodusformer.md`](docs/nodusformer.md) — Sub-quartic $O(N^3)$ **NodusFormer** architecture, C++/CUDA/JAX parity verification, and single-RTX-4090 Fig. 2 benchmark results
+- [`docs/relativistic.md`](docs/relativistic.md) — Scalar ZORA, Scaled ZORA, 2c `zora_so`, `SO-ECP`, 2c spinor networks, symmetry projectors, `bp_so_2e`, and CUDA GPU acceleration
 - [`docs/gpu_benchmark_report.md`](docs/gpu_benchmark_report.md) — RTX 4090 CUDA verification, `FP64`/`FP32` parity, 3-way throughput (`B = 256, 1024, 4096`), and GPU convergence report
 - [`docs/benchmark_report.md`](docs/benchmark_report.md) — `28`-core & `56`-core Xeon CPU verification, `float64` parity, and CPU convergence report
 - [`docs/jax_baseline.md`](docs/jax_baseline.md) — Reference JAX `0.9.2` + `folx` baseline profiling and bottleneck breakdown

@@ -39,7 +39,11 @@ class SplitMix64 {
 /// Period 2^128 with 2^127 independent streams; bit-identical regardless of OpenMP thread count.
 class PCG64 {
  public:
+#if defined(__CUDACC__)
+  using u128 = unsigned __int128;
+#else
   __extension__ using u128 = unsigned __int128;
+#endif
 
   static constexpr u128 kMultiplier =
       (static_cast<u128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
