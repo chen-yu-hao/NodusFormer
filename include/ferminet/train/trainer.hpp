@@ -12,6 +12,7 @@
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/ham/scf.hpp"
+#include "ferminet/net/symmetry.hpp"
 #include "ferminet/opt/checkpoint.hpp"
 #include "ferminet/opt/config.hpp"
 #include "ferminet/opt/optimizers.hpp"
@@ -50,7 +51,11 @@ struct TrainStepStats {
   double update_time_ms = 0.0;
   opt::OptimizerStepStats opt{};
   std::vector<double> state_energies;  ///< `[S]` diagonal energies (multi-state only)
-  double penalty = 0.0;                ///< Overlap / anchor penalty (excited-state objectives)
+  double penalty = 0.0;                ///< Total penalty (overlap / anchor / symmetry + spin)
+  double symm_penalty = 0.0;           ///< Mean ST-VMC Hermitian symmetry penalty
+  double symm_err = 0.0;               ///< Max `|<K_i> - lambda_i|` across symmetry observables
+  double symm_var = 0.0;               ///< Max `Var(K_i)` across symmetry observables
+  std::vector<double> symm_op_means;   ///< Per-operator `<K_i>` expectation values
   double s2 = 0.0;
   bool finite = true;
 };
@@ -146,13 +151,17 @@ class Trainer {
 
   void build_system_and_hamiltonian();
   void build_wavefunction();
+  void build_symmetry();
   void build_sampler();
   void build_optimizer();
   void build_anchor_objectives();
   void init_walkers();
 
+  bool has_local_penalties() const noexcept {
+    return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0;
+  }
   double run_mcmc(std::uint64_t step_seed_idx, double* smc_weights);
-  void compute_local_energies(std::uint64_t step_idx);
+  void compute_local_energies(std::uint64_t step_idx, bool include_penalties = false);
   TrainStepStats update_parameters(std::uint64_t step_idx, const double* smc_weights);
   void fused_spring_update(std::uint64_t step_idx, const double* smc_weights, TrainStepStats& st);
   vmc::FullLocalEnergyFn make_full_local_energy_fn() const;
@@ -174,6 +183,9 @@ class Trainer {
   std::shared_ptr<Wavefunction> opt_wf_;       ///< Wavefunction differentiated by the optimizer (forwards set_params)
   std::unique_ptr<Wavefunction> ensemble_;     ///< `vmc::EnsembleWavefunction` / `StateTraceWavefunction`
 
+  std::unique_ptr<net::SymmetryPenaltyEvaluator> symm_penalty_;
+  std::unique_ptr<net::SymmetryObservableEvaluator> symm_obs_;
+
   std::shared_ptr<ham::ScfWavefunction> scf_wf_;
   std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
 
@@ -193,6 +205,9 @@ class Trainer {
 
   core::Tensor<double> walkers_;  ///< `[B, S * D]`
   std::vector<double> el_re_, el_im_;
+  std::vector<double> el_eff_re_, el_eff_im_;
+  std::vector<double> symm_pen_re_, s2_vals_;
+  bool s2_vals_valid_ = false;
   std::vector<double> theta_, grad_;
   core::Tensor<double> score_matrix_;  ///< Fused SPRING `[B, P]` (reused, zero per-step allocation)
 
@@ -203,6 +218,16 @@ class Trainer {
   std::unique_ptr<opt::PeriodicCheckpointer> ckpt_;
   std::string save_dir_;
 };
+
+/// Build linear hard-projection terms `(g_m, c_m)` from a `SymmetrySubConfig`.
+std::vector<net::SymmetryTerm> build_symmetry_projection_terms(const opt::SymmetrySubConfig& sc);
+
+/// Build Hermitian class-sum / random-SO(3) ST-VMC operators from a `SymmetrySubConfig`.
+std::vector<net::SymmetryOp> build_symmetry_ops(const opt::SymmetrySubConfig& sc,
+                                                double default_weight = 1.0);
+
+/// Resolve active observable symmetry subconfig (falls back to `optim.symmetry` or `symmetry_projection`).
+opt::SymmetrySubConfig resolve_symmetry_observable_config(const opt::FermiNetConfig& cfg);
 
 /// Build a `ferminet::opt::FermiNetConfig` from a short CLI preset name
 /// (`he`, `li`, `be`, `c`, `n`, `ne`, `h2`, `lih`, `n2`, `ch4`, `h4`, `c_ccecp`, or any `presets::make_by_name` key).

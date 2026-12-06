@@ -22,6 +22,12 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_train
   set_tests_properties(test_train_e2e PROPERTIES TIMEOUT 3600)
 endif()
 
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_symmetry.cpp")
+  add_executable(test_symmetry tests/test_symmetry.cpp)
+  target_link_libraries(test_symmetry PRIVATE ferminet_train)
+  add_test(NAME test_symmetry COMMAND test_symmetry)
+endif()
+
 # ------------------------------------------------------------------------------
 # pybind11 extension (header-only pybind11 + target Python's headers)
 # ------------------------------------------------------------------------------

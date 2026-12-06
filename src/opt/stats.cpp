@@ -158,6 +158,8 @@ void CsvStatsWriter::open(const std::string& csv_path,
   }
   if (schema_.has_symmetry) {
     columns_.push_back("symm_proj");
+    columns_.push_back("symm_err");
+    columns_.push_back("symm_var");
     for (const auto& ir : schema_.symmetry_irreps) {
       columns_.push_back("symm_" + ir);
     }
@@ -224,7 +226,7 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
     ofs_ << ',' << r.dipole[0] << ',' << r.dipole[1] << ',' << r.dipole[2];
   }
   if (schema_.has_symmetry) {
-    ofs_ << ',' << r.symm_proj;
+    ofs_ << ',' << r.symm_proj << ',' << r.symm_err << ',' << r.symm_var;
     for (std::size_t i = 0; i < schema_.symmetry_irreps.size(); ++i) {
       ofs_ << ',' << (i < r.symm_weights.size() ? r.symm_weights[i] : 0.0);
     }

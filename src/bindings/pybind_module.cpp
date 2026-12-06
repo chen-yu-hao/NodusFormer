@@ -88,6 +88,10 @@ py::dict step_stats_dict(const train::TrainStepStats& s) {
   d["oos_fs_norm"] = s.opt.oos_fs_norm;
   d["state_energies"] = s.state_energies;
   d["penalty"] = s.penalty;
+  d["symm_penalty"] = s.symm_penalty;
+  d["symm_err"] = s.symm_err;
+  d["symm_var"] = s.symm_var;
+  d["symm_op_means"] = s.symm_op_means;
   d["s2"] = s.s2;
   return d;
 }
@@ -1095,11 +1099,22 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       .def("run", [](train::Trainer& t, long long n) {
              std::vector<train::TrainStepStats> h;
              { py::gil_scoped_release g; h = t.run(n); }
-             std::vector<double> e, v;
-             for (const auto& s : h) { e.push_back(s.energy); v.push_back(s.variance); }
+             std::vector<double> e, v, sp, se, sv, s2;
+             for (const auto& s : h) {
+               e.push_back(s.energy);
+               v.push_back(s.variance);
+               sp.push_back(s.symm_penalty);
+               se.push_back(s.symm_err);
+               sv.push_back(s.symm_var);
+               s2.push_back(s.s2);
+             }
              py::dict d;
              d["energy"] = vec_to_np(e);
              d["variance"] = vec_to_np(v);
+             d["symm_penalty"] = vec_to_np(sp);
+             d["symm_err"] = vec_to_np(se);
+             d["symm_var"] = vec_to_np(sv);
+             d["s2"] = vec_to_np(s2);
              return d;
            }, py::arg("num_steps") = -1)
       .def("evaluate_energy", [](train::Trainer& t) { py::gil_scoped_release g; return t.evaluate_energy(); })
@@ -1178,16 +1193,24 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       .def("run", [](cuda::CudaTrainerRunner& t, long long n) {
              std::vector<train::TrainStepStats> h;
              { py::gil_scoped_release g; h = t.run(n); }
-             std::vector<double> e, v, ms;
+             std::vector<double> e, v, ms, sp, se, sv, s2;
              for (const auto& s : h) {
                e.push_back(s.energy);
                v.push_back(s.variance);
                ms.push_back(s.step_time_ms);
+               sp.push_back(s.symm_penalty);
+               se.push_back(s.symm_err);
+               sv.push_back(s.symm_var);
+               s2.push_back(s.s2);
              }
              py::dict d;
              d["energy"] = vec_to_np(e);
              d["variance"] = vec_to_np(v);
              d["step_time_ms"] = vec_to_np(ms);
+             d["symm_penalty"] = vec_to_np(sp);
+             d["symm_err"] = vec_to_np(se);
+             d["symm_var"] = vec_to_np(sv);
+             d["s2"] = vec_to_np(s2);
              return d;
            }, py::arg("num_steps") = -1)
       .def("evaluate_energy", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; return t.evaluate_energy(); })
