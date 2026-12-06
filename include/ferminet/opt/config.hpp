@@ -115,13 +115,15 @@ struct McmcConfig {
   int num_leapfrog_steps = 10;
   int blocks = 1;
   bool scale_by_nuclear_distance = false;
-  std::string kernel = "legacy";           ///< `"legacy"|"rwmh"|"multiscale_rwmh"|"unr_mala"|"single_electron"|"hybrid"`
+  std::string kernel = "legacy";           ///< `"legacy"|"rwmh"|"multiscale_rwmh"|"unr_mala"|"unr_ghmc"|"single_electron"|"hybrid"`
   std::string adapt_mode = "dual_averaging";///< `"dual_averaging"|"robbins_monro"|"legacy"|"none"`
-  double target_acceptance = 0.0;          ///< `<= 0` -> auto (`0.574` MALA/hybrid, `0.50` RWMH/SE)
+  double target_acceptance = 0.0;          ///< `<= 0` -> auto (`0.65` GHMC, `0.574` MALA/hybrid, `0.42` MS-RWMH, `0.50` RWMH/SE)
   std::string scale_mode = "softmin";      ///< `"none"|"softmin"|"min"|"harmonic"`
   double core_scale = 0.5;
   std::string drift_damping = "unr";       ///< `"unr"|"barker"|"tamed"|"clipped"`
   double max_drift_norm = 2.5;
+  double momentum_persistence = 0.0;       ///< `> 0` -> GHMC persistence; auto `0.65` for `"unr_ghmc"`
+  bool metric_drift = false;               ///< Optional Fokker-Planck `+2 grad log s` drift term
   int single_electron_steps = 0;
   int mtm_trials = 4;
   bool spin_sampling = false;
@@ -141,10 +143,26 @@ struct SmcConfig {
 struct SymmetrySubConfig {
   bool enabled = false;
   double weight = 0.0;
-  std::string group;
-  std::string irrep;
+  double omega_symm_var = 0.0;
+  bool equalize_residuals = false;
+  double clip_log_ratio = 10.0;
+  double clip_symm_ratio = 5.0;
+  double rollback_threshold = 0.5;
+  int rollback_interval = 0;
+  std::string group;                    ///< `"d6h"|"c3"|"mirror"|"inversion"|"rotation"|"so3"|"c2v"|"d2h"|"d_inf_h"|"c3v"|"cs"`
+  std::string irrep;                    ///< e.g. `"1A2u"`, `"3E1u"`, `"A"`, `"E"`, `"A1"`, `"1P_u"`
   bool spin_flip = false;
   int spin_parity = 0;
+  std::string primary_axis = "y";       ///< `"y"` or `"x"` for planar `D_{6h}` frame
+  int component = 0;                    ///< `0` or `1` component for 2D `E` irreps
+  bool include_inversion = false;       ///< Append explicit inversion operator in `D_{6h}`
+  bool use_c3_only = true;              ///< Use `K_{C3}` (default) vs `K_{C6}` in `D_{6h}`
+  double random_so3_weight = 0.0;       ///< Random Haar `SO(3)` penalty weight (atomic `L = 0`)
+  double log_ratio_clip = 30.0;         ///< Clamp `|ln|Psi(gR)/Psi(R)||` for stability
+  int axis = 2;                         ///< Axis `0=x, 1=y, 2=z` for `c3`/`mirror`/`rotation`
+  double target = 1.0;                  ///< Eigenvalue target for `mirror`/`inversion`/`rotation`
+  double angle = 0.0;                   ///< Rotation angle (radians) for `group == "rotation"`
+  std::array<double, 3> origin{0.0, 0.0, 0.0};  ///< Symmetry center `(x, y, z)` in Bohr
 };
 
 struct FermiNetArchConfig {
@@ -170,8 +188,25 @@ struct PsiformerArchConfig {
   int spin_in_backbone = -1;         ///< `-1` = auto, `0` = false, `1` = true
 };
 
+struct NodusFormerArchConfig {
+  int num_layers = 4;
+  int embed_dim = 256;
+  int num_heads = 4;
+  int heads_dim = 16;
+  int qk_dim = 8;
+  std::vector<int> mlp_hidden_dims{256};
+  std::vector<int> dense_steps{1, 3};
+  bool use_layer_norm = true;
+  int lowrank_rank = 16;
+  bool use_neural_pair_jastrow = true;
+  int pair_jastrow_ctx_dim = 16;
+  int pair_jastrow_hidden_dim = 48;
+  double pair_jastrow_scale = 0.2;
+  double pair_jastrow_r0 = 3.5;
+};
+
 struct NetworkConfig {
-  std::string network_type = "ferminet";  ///< `"ferminet"` or `"psiformer"`
+  std::string network_type = "ferminet";  ///< `"ferminet"`, `"psiformer"`, or `"nodusformer"`
   bool complex_output = false;
   bool spinor = false;
   int determinants = 16;
@@ -185,6 +220,7 @@ struct NetworkConfig {
   std::string make_envelope_fn;
   FermiNetArchConfig ferminet{};
   PsiformerArchConfig psiformer{};
+  NodusFormerArchConfig nodusformer{};
   SymmetrySubConfig symmetry_projection{};
 };
 
@@ -207,7 +243,11 @@ struct BasisAnchorConfig {
   std::string estimator = "guiding";  ///< `"guiding"` or `"two_chain"`
   double guiding_weight = 0.25;
   int anchor_batch_size = 4096;
+  int pretrain_orbital_iterations = 500;
   int pretrain_iterations = 1000;
+  double pretrain_lr = 1.0e-3;
+  double pretrain_wf_lr = 1.0e-4;
+  double clip_overlap = 5.0;
 };
 
 struct MaxMinAnchorConfig {
@@ -340,6 +380,7 @@ FermiNetConfig make_li_wqmc();
 
 // Excited-state benchmark suite (`configs/excited/*`):
 void apply_psiformer_preset(FermiNetConfig& cfg);
+void apply_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);
 void apply_ekspring_preset(FermiNetConfig& cfg);

@@ -47,7 +47,7 @@ void cblas_dtrsm(CBLAS_ORDER order, CBLAS_SIDE side, CBLAS_UPLO uplo,
 #endif
 
 #if defined(FERMINET_USE_MKL) && !defined(FERMINET_HAS_MKL_H)
-extern "C" int mkl_set_num_threads_local(int nth);
+extern "C" int MKL_Set_Num_Threads_Local(int nth);
 #endif
 
 // Standard Fortran LAPACK LP64 symbols (provided identically by Intel MKL, OpenBLAS, Netlib LAPACK)
@@ -100,8 +100,10 @@ inline void copy_from_contiguous(const double* src, MatrixView<double> dst) noex
 }  // namespace
 
 int set_blas_threads_local(int num_threads) noexcept {
-#if defined(FERMINET_USE_MKL)
+#if defined(FERMINET_HAS_MKL_H)
   return mkl_set_num_threads_local(num_threads);
+#elif defined(FERMINET_USE_MKL)
+  return MKL_Set_Num_Threads_Local(num_threads);
 #else
   (void)num_threads;
   return 1;

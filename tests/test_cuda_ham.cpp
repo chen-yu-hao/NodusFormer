@@ -713,6 +713,130 @@ void test_gpu_local_energy_typed(CudaContext& ctx, double tol_el, const char* ta
     std::printf("  [PH + GenECP 1-Pass Cholesky %s B=64] max |dE_L|=%.2e, |dgrad_euclid|=%.2e\n",
                 tag, max_el_err, max_g_err);
   }
+
+  // 2e. Batch-10 (`Cu`, updated `Fe`, `N`, `S` pure-local) & Hypervalent `SF6` (`gen_ph_sf6` 48e & `gen_ph_sf6_pure` 60e) GPU Parity!
+  {
+    // (i) Batch-10 mixed molecule (`Fe` + `Cu` + `N` + `S` pure-local)
+    SystemSpec b10_sys;
+    b10_sys.nspins = {2, 2};
+    b10_sys.atoms = {
+        make_atom("Fe", 0.0, 0.0, 0.0),
+        make_atom("N",  3.1, 0.2, -0.3),
+        make_atom("S", -3.0, 0.4,  0.5),
+        make_atom("Cu", 0.3, -3.3, 0.2),
+    };
+    HamiltonianOptions b10_opts;
+    b10_opts.pp_type = "gen_ecp";
+    LocalEnergyEvaluator cpu_b10(b10_sys, b10_opts);
+    GpuLocalEnergy<T> gpu_b10(b10_sys, b10_opts);
+    CHECK_TRUE(gpu_b10.has_metric_mass());
+    CHECK_TRUE(gpu_b10.has_nonlocal_ecp());
+
+    const std::size_t B = 32;
+    std::vector<double> R_b10(B * 12);
+    for (std::size_t b = 0; b < B; ++b) {
+      double j[12];
+      rng.fill_normal(j, 12, 0.0, 0.22);
+      const double c0[12] = {0.25, -0.20, 0.18, 3.25, 0.05, -0.15, -2.75, 0.55, 0.35, 0.15, -3.10, 0.35};
+      for (int d = 0; d < 12; ++d) R_b10[b * 12 + d] = c0[d] + j[d];
+    }
+    const auto R_b10_t = cast_vec<T>(R_b10);
+    DeviceBuffer<T> d_Rb10(B * 12), d_vb10(B);
+    d_Rb10.upload(R_b10_t.data(), R_b10_t.size(), ctx.stream());
+    gpu_b10.eval_local_potentials_batch(ctx, B, d_Rb10.data(), d_vb10.data());
+    const auto h_vb10 = download_as_f64(ctx, d_vb10, B);
+    double max_b10_vloc = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      ArenaScope sc(cpu_arena);
+      double rw[12];
+      for (int d = 0; d < 12; ++d) rw[d] = static_cast<double>(R_b10_t[b * 12 + d]);
+      double vee, vei, vii;
+      cpu_b10.eval_local_potentials(ConstMatrixView(rw, 4, 3), cpu_arena, vee, vei, vii);
+      max_b10_vloc = std::max(max_b10_vloc, rel_or_abs_err(h_vb10[b], vee + vei + vii));
+    }
+    CHECK_TRUE(max_b10_vloc < tol_el);
+
+    // (ii) Hypervalent `SF6` (`gen_ph_sf6_pure` 60e zero-NL + `gen_ph_sf6` 48e full local+NL+Cholesky metric!)
+    const double d_sf = 1.5607 / 0.529177210903;
+    SystemSpec sf6_sys;
+    sf6_sys.nspins = {2, 2};
+    sf6_sys.atoms = {
+        make_atom("S", 0.0, 0.0, 0.0),
+        make_atom("F",  d_sf, 0.0, 0.0), make_atom("F", -d_sf, 0.0, 0.0),
+        make_atom("F", 0.0,  d_sf, 0.0), make_atom("F", 0.0, -d_sf, 0.0),
+        make_atom("F", 0.0, 0.0,  d_sf), make_atom("F", 0.0, 0.0, -d_sf),
+    };
+    HamiltonianOptions sf6_pure_o;
+    sf6_pure_o.pp_type = "gen_ph_sf6_pure";
+    sf6_pure_o.pp_symbols = {"S"};
+    GpuLocalEnergy<T> gpu_sf6_pure(sf6_sys, sf6_pure_o);
+    CHECK_TRUE(gpu_sf6_pure.has_metric_mass());
+    CHECK_TRUE(!gpu_sf6_pure.has_nonlocal_ecp());
+
+    HamiltonianOptions sf6_48_o;
+    sf6_48_o.pp_type = "gen_ph_sf6";
+    LocalEnergyEvaluator cpu_sf6(sf6_sys, sf6_48_o);
+    GpuLocalEnergy<T> gpu_sf6(sf6_sys, sf6_48_o);
+    CHECK_TRUE(gpu_sf6.has_metric_mass());
+    CHECK_TRUE(gpu_sf6.has_nonlocal_ecp());
+
+    ScfSpec sf6_scf;
+    sf6_scf.system = cpu_sf6.effective_system();
+    sf6_scf.basis = AOBasis::sto3g(cpu_sf6.effective_system());
+    const std::size_t nao_sf = sf6_scf.basis.num_ao();
+    sf6_scf.restricted = false;
+    sf6_scf.mo_coeff_alpha.resize({nao_sf, 2}, true);
+    sf6_scf.mo_coeff_beta.resize({nao_sf, 2}, true);
+    for (std::size_t mu = 0; mu < nao_sf; ++mu) {
+      for (std::size_t j = 0; j < 2; ++j) {
+        sf6_scf.mo_coeff_alpha(mu, j) = 0.25 * rng.normal();
+        sf6_scf.mo_coeff_beta(mu, j) = 0.25 * rng.normal();
+      }
+    }
+    sf6_scf.mo_coeff_alpha(5, 0) += 1.0;
+    sf6_scf.mo_coeff_alpha(10, 1) += 1.0;
+    sf6_scf.mo_coeff_beta(6, 0) += 1.0;
+    sf6_scf.mo_coeff_beta(15, 1) += 1.0;
+    ScfWavefunction cpu_sf_wf(sf6_scf);
+    GpuScfTarget<T> gpu_sf_wf(sf6_scf);
+
+    std::vector<double> R_sf(B * 12);
+    for (std::size_t b = 0; b < B; ++b) {
+      double j[12];
+      rng.fill_normal(j, 12, 0.0, 0.22);
+      const double c0[12] = {0.28, -0.22, 0.19, d_sf - 0.25, 0.18, -0.15, -0.20, d_sf - 0.20, 0.14, 0.16, -0.18, -d_sf + 0.22};
+      for (int d = 0; d < 12; ++d) R_sf[b * 12 + d] = c0[d] + j[d];
+    }
+    const auto R_sf_t = cast_vec<T>(R_sf);
+    const std::size_t n_nl_sf = cpu_sf6.nonlocal_ecp().atoms().size();
+    const std::size_t ppw_sf = 4ULL * n_nl_sf;
+    std::vector<double> sf_rots(B * ppw_sf * 9ULL);
+    for (std::size_t p = 0; p < B * ppw_sf; ++p) sample_so3_quaternion(rng, sf_rots.data() + p * 9ULL);
+    DeviceBuffer<double> d_sf_rots(sf_rots.size());
+    d_sf_rots.upload(sf_rots.data(), sf_rots.size(), ctx.stream());
+
+    DeviceBuffer<T> d_Rsf(B * 12), d_elsf(B), d_ssf(B), d_lasf(B), d_gsf(B * 12);
+    d_Rsf.upload(R_sf_t.data(), R_sf_t.size(), ctx.stream());
+    gpu_sf6.eval_batch(ctx, B, d_Rsf.data(), gpu_sf_wf.make_jet_fn(), gpu_sf_wf.make_log_psi_fn(),
+                       777ULL, 0ULL, d_elsf.data(), d_ssf.data(), d_lasf.data(), d_gsf.data(),
+                       d_sf_rots.data());
+    const auto h_elsf = download_as_f64(ctx, d_elsf, B);
+    const auto h_gsf = download_as_f64(ctx, d_gsf, B * 12);
+    double max_sf_el = 0.0, max_sf_g = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      ArenaScope sc(cpu_arena);
+      double rw[12], cg[12];
+      for (int d = 0; d < 12; ++d) rw[d] = static_cast<double>(R_sf_t[b * 12 + d]);
+      const auto br = cpu_sf6.eval_walker(cpu_sf_wf, ConstMatrixView(rw, 4, 3), rng, cpu_arena,
+                                          cg, nullptr, sf_rots.data() + b * ppw_sf * 9ULL);
+      max_sf_el = std::max(max_sf_el, rel_or_abs_err(h_elsf[b], br.total_re));
+      for (int d = 0; d < 12; ++d) max_sf_g = std::max(max_sf_g, rel_or_abs_err(h_gsf[b * 12 + d], cg[d]));
+    }
+    CHECK_TRUE(max_sf_el < tol_el);
+    CHECK_TRUE(max_sf_g < tol_el);
+    std::printf("  [Batch-10 + SF6 Gen-PH %s B=32] |dVloc_B10|=%.2e, |dE_L_SF6|=%.2e, |dgrad_SF6|=%.2e\n",
+                tag, max_b10_vloc, max_sf_el, max_sf_g);
+  }
 }
 
 // =============================================================================
@@ -851,13 +975,16 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
     int burn_sweeps;
   };
 
-  auto make_case = [](const char* nm, SamplerKernel k, bool barker, bool leg_harm, int blks, AdaptMode am) {
+  auto make_case = [](const char* nm, SamplerKernel k, bool barker, bool leg_harm, int blks, AdaptMode am,
+                      double mom_p = 0.0, bool metric_drift = false) {
     KernelCase kc;
     kc.name = nm;
     kc.opts.sampler.kernel = k;
     kc.opts.sampler.steps = 10;
     kc.opts.sampler.blocks = blks;
     kc.opts.sampler.unr_use_barker = barker;
+    kc.opts.sampler.unr_momentum_persistence = mom_p;
+    kc.opts.sampler.unr_metric_drift = metric_drift;
     kc.opts.sampler.adapt_mode = am;
     kc.opts.sampler.compute_diagnostics = true;
     kc.opts.legacy_harmonic_scale = leg_harm;
@@ -871,11 +998,13 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
       make_case("LegacyHarmonic RWMH",      SamplerKernel::kRwmh, false, true,  1, AdaptMode::kRobbinsMonro),
       make_case("MultiscaleRWMH (Softmin)", SamplerKernel::kMultiscaleRwmh, false, false, 1, AdaptMode::kDualAveraging),
       make_case("UNR-MALA",                 SamplerKernel::kUnrMala, false, false, 1, AdaptMode::kDualAveraging),
+      make_case("UNR-MALA (metric_drift)",  SamplerKernel::kUnrMala, false, false, 1, AdaptMode::kDualAveraging, 0.0, true),
+      make_case("UNR-GHMC (p=0.65, drift)", SamplerKernel::kUnrGhmc, false, false, 1, AdaptMode::kDualAveraging, 0.65, true),
       make_case("Barker",                   SamplerKernel::kUnrMala, true,  false, 1, AdaptMode::kDualAveraging),
       make_case("Hybrid (MALA+Multiscale)", SamplerKernel::kHybrid,  false, false, 1, AdaptMode::kDualAveraging),
   };
 
-  for (std::size_t ci = 0; ci < 6; ++ci) {
+  for (std::size_t ci = 0; ci < 8; ++ci) {
     const auto& kc = cases[ci];
     GpuSampler<T> sampler(g_sys, kc.opts);
     GpuSamplerState<T> st;

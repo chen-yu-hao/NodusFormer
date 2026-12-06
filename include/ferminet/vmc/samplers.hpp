@@ -180,6 +180,14 @@ void compute_local_scale(core::ConstMatrixView pos_ne_x_d,
                          const LocalScaleConfig& cfg,
                          double* scale_out) noexcept;
 
+/// Compute per-electron local length scales `scale_out[0..N_e-1]` and optional analytic
+/// spatial log-gradients `grad_log_s_out` (`[N_e, ndim]`, `nabla_{r_i} log s_i(x)`).
+void compute_local_scale_and_log_grad(core::ConstMatrixView pos_ne_x_d,
+                                      const SystemSpec& sys,
+                                      const LocalScaleConfig& cfg,
+                                      double* scale_out,
+                                      core::MatrixView<double> grad_log_s_out = {}) noexcept;
+
 /// Per-electron diagonal Gaussian log-density (omitting `-d/2 log(2*pi)`):
 /// `-0.5 * ||mic(x_target - mu)||^2 / sigma^2 - d * log(sigma)`.
 double log_prob_gaussian_per_electron(const double* x_target,
@@ -209,6 +217,7 @@ enum class SamplerKernel {
   kUnrMala = 2,         ///< Nuclear-adaptive UNR-MALA or Barker drift-diffusion
   kSingleElectron = 3,  ///< Nuclear-adaptive Single-Electron Multiple-Try Metropolis (MTM)
   kHybrid = 4,          ///< Sequential UNR-MALA + secondary (`kMultiscaleRwmh` or `kSingleElectron`)
+  kUnrGhmc = 5,         ///< Nuclear-adaptive UNR-GHMC with persistent momentum (`gamma = 0.65`)
 };
 
 enum class AdaptMode {
@@ -228,12 +237,16 @@ struct SamplerState {
   bool has_prev_log_psi = false;
   double pmove_ema = 0.574;
   double ess_ema = 1.0;
+  std::vector<double> momentum;  ///< Optional `[B * D]` persistent GHMC momentum
+  bool has_momentum = false;
 };
 
 SamplerState init_sampler_state(std::size_t batch_size,
                                 double move_width = 0.02,
                                 double secondary_move_width = 0.0,
-                                double target_pmove = 0.574);
+                                double target_pmove = 0.574,
+                                std::size_t pos_dim = 0,
+                                bool with_momentum = false);
 
 void adapt_primary_width(double& width,
                          double& log_width_avg,
@@ -368,10 +381,12 @@ struct SamplerConfig {
   // Nuclear local length scaling
   LocalScaleConfig scale{};
 
-  // UNR-MALA / Barker parameters
+  // UNR-MALA / UNR-GHMC / Barker parameters
   double unr_a = 1.0;
   bool unr_use_barker = false;
   double unr_max_global_drift_norm = 2.5;
+  double unr_momentum_persistence = 0.0;  ///< `> 0` enables GHMC momentum; auto `0.65` for `kUnrGhmc`
+  bool unr_metric_drift = false;          ///< Optional Fokker-Planck metric drift `+2 grad log s`
 
   // Hybrid kernel parameters
   int hybrid_mala_steps = 2;
@@ -410,6 +425,7 @@ class QmcSampler {
 
   const SamplerConfig& config() const noexcept { return cfg_; }
   double effective_target_pmove() const noexcept { return eff_target_pmove_; }
+  double effective_momentum_persistence() const noexcept { return eff_persistence_; }
 
   /// Execute one full sampler step on `walkers_b_x_d` (`[B, D]` in-place), updating `sampler_state`.
   /// If `cfg.smc_pass_weights_to_optimizer && weights_out != nullptr`, writes `B` mean-1 weights
@@ -426,6 +442,7 @@ class QmcSampler {
   SamplerConfig cfg_;
   LocalScaleConfig eff_scale_;
   double eff_target_pmove_ = 0.50;
+  double eff_persistence_ = 0.0;
   SpatialValueAndGradFn custom_vg_fn_;
 };
 

@@ -19,5 +19,8 @@ set_target_properties(ferminet_opt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_opt.cpp")
   add_executable(test_opt tests/test_opt.cpp)
   target_link_libraries(test_opt PRIVATE ferminet_opt)
+  target_compile_definitions(test_opt PRIVATE
+    FERMINET_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/data"
+  )
   add_test(NAME test_opt COMMAND test_opt)
 endif()

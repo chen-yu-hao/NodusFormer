@@ -1,4 +1,4 @@
-// ferminet_cli: standalone C++ FermiNet / Psiformer VMC driver (CPU AVX-512 & CUDA GPU).
+// ferminet_cli: standalone C++ FermiNet / Psiformer / NodusFormer VMC driver (CPU AVX-512 & CUDA GPU).
 //
 //   ferminet_cli --preset=he --device=cuda --precision=fp32 --config.batch_size=1024 --steps=500
 //   ferminet_cli --config=run.json --device=cpu --config.optim.optimizer=spring --threads=56
@@ -133,6 +133,7 @@ int main(int argc, char** argv) {
     bool use_cuda = false;
 #ifdef FERMINET_HAS_CUDA_TRAIN
     const std::string opt_lc = to_lower(cfg.optim.optimizer);
+    const std::string obj_lc = to_lower(cfg.optim.objective);
     const std::string rel_h = to_lower(cfg.system.relativistic.hamiltonian);
     const bool rel_active = (rel_h != "none") || cfg.observables.breit_pauli ||
                             cfg.observables.spin_orbit || cfg.observables.zora_scaled ||
@@ -143,11 +144,17 @@ int main(int argc, char** argv) {
       precision = rel_active ? "fp64" : "fp32";
     }
     const bool cfg_gpu_compatible =
-        (cfg.system.states == 0) && (!cfg.network.complex_output || use_spinor) &&
-        !cfg.network.symmetry_projection.enabled && (cfg.optim.objective == "vmc") &&
-        !cfg.optim.basis_anchor.enabled && !cfg.optim.maxmin_anchor.enabled &&
-        (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "adam" || opt_lc == "lamb" ||
-         opt_lc == "none");
+        use_spinor
+            ? ((cfg.system.states == 0) && (obj_lc == "vmc") &&
+               !cfg.network.symmetry_projection.enabled && !cfg.optim.basis_anchor.enabled &&
+               !cfg.optim.maxmin_anchor.enabled &&
+               (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "adam" || opt_lc == "lamb" ||
+                opt_lc == "none"))
+            : (!cfg.network.complex_output && (obj_lc == "vmc" || obj_lc == "vmc_overlap") &&
+               (cfg.system.states <= 16) && (!rel_active || cfg.system.states <= 1) &&
+               (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
+                opt_lc == "ekspring" || opt_lc == "proximal_ekspring" ||
+                opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none"));
     if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {
         throw std::runtime_error("--device=cuda requested, but no CUDA GPUs are visible");

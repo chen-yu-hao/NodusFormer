@@ -114,6 +114,8 @@ struct TrainStatsRow {
   double s2 = 0.0;
   double dipole[3]{0.0, 0.0, 0.0};
   double symm_proj = 0.0;
+  double symm_err = 0.0;
+  double symm_var = 0.0;
   std::vector<double> symm_weights;
 
   // Relativistic & spinor telemetry:

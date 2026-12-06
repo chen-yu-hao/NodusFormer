@@ -8,6 +8,7 @@ add_library(ferminet_ham STATIC
   src/ham/ecp.cpp
   src/ham/pseudo_hamiltonian.cpp
   src/ham/gen_ecp.cpp
+  src/ham/fde.cpp
   src/ham/relativistic.cpp
   src/ham/hamiltonian.cpp
   src/ham/observables.cpp

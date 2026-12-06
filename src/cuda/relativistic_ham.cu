@@ -660,7 +660,8 @@ __global__ void eval_lp_from_comp_kernel(std::size_t B,
   Cplx64* W = (ne <= 16) ? sm_w : (work_global + b * 2 * nn);
   Cplx64* A_loc = (ne <= 16) ? sm_a : (work_global + b * 2 * nn + nn);
 
-  Cplx64* ph_arr = (Keff <= 64) ? s_ph : (work_global + B * 2 * nn + b * 2 * Keff);
+  const std::size_t mat_off = (ne > 16) ? (B * 2 * nn) : 0;
+  Cplx64* ph_arr = (Keff <= 64) ? s_ph : (work_global + mat_off + b * 2 * Keff);
   double* ld_arr = (Keff <= 64) ? s_ld : reinterpret_cast<double*>(ph_arr + Keff);
 
   for (std::size_t k = 0; k < Keff; ++k) {
@@ -744,9 +745,10 @@ __global__ void eval_marginalized_lp_from_comp_kernel(std::size_t B,
   __shared__ Cplx64 sm_a[16 * 16];
   __shared__ double s_mag2[256];
   __shared__ std::size_t s_row[256];
-  __shared__ Cplx64 s_ph[128];
-  __shared__ double s_ld[128];
   __shared__ double sp[16];
+  extern __shared__ unsigned char smem_marg_raw[];
+  Cplx64* s_ph = reinterpret_cast<Cplx64*>(smem_marg_raw);
+  double* s_ld = reinterpret_cast<double*>(s_ph + Keff);
 
   if (threadIdx.x < ne) {
     sp[threadIdx.x] = (((m >> threadIdx.x) & 1U) != 0U) ? -1.0 : +1.0;
@@ -770,7 +772,7 @@ __global__ void eval_marginalized_lp_from_comp_kernel(std::size_t B,
     double la = 0.0;
     bool sing = false;
     block_complex_slogdet_inv_dev(ne, false, sm_a, sm_w, s_mag2, s_row, ph, la, sing, nullptr);
-    if (threadIdx.x == 0 && k < 128) {
+    if (threadIdx.x == 0) {
       s_ph[k] = ph;
       s_ld[k] = sing ? (-1.0 / 0.0) : la;
     }
@@ -779,8 +781,7 @@ __global__ void eval_marginalized_lp_from_comp_kernel(std::size_t B,
 
   if (threadIdx.x == 0) {
     double max_ld = -1.0 / 0.0;
-    const std::size_t Klim = (Keff <= 128) ? Keff : 128;
-    for (std::size_t k = 0; k < Klim; ++k) {
+    for (std::size_t k = 0; k < Keff; ++k) {
       if (isfinite(s_ld[k]) && s_ld[k] > max_ld) max_ld = s_ld[k];
     }
     if (!isfinite(max_ld)) {
@@ -788,7 +789,7 @@ __global__ void eval_marginalized_lp_from_comp_kernel(std::size_t B,
       return;
     }
     Cplx64 Z = c_make(0.0, 0.0);
-    for (std::size_t k = 0; k < Klim; ++k) {
+    for (std::size_t k = 0; k < Keff; ++k) {
       if (isfinite(s_ld[k])) Z = c_add(Z, c_scale(exp(s_ld[k] - max_ld), s_ph[k]));
     }
     const double mag = c_abs(Z);
@@ -1327,10 +1328,11 @@ GpuSpinorSamplerStats GpuSpinorSampler<T>::step_spinor(CudaContext& ctx,
     double* d_lp_all_cur = ctx.arena().alloc<double>(B * n_cfg);
     double* d_lp_all_prop = ctx.arena().alloc<double>(B * n_cfg);
 
+    const std::size_t smem_keff = Keff * (sizeof(Cplx64) + sizeof(double));
     wf.eval_spinor_components_batch(ctx, B, d_R_inout, nullptr, d_comp_cur);
     wf.eval_spinor_singularity_batch(ctx, B, d_R_inout, nullptr, d_snuc_cur, nullptr, nullptr);
     eval_marginalized_lp_from_comp_kernel<T>
-        <<<static_cast<unsigned int>(B * n_cfg), 256, 0, ctx.stream()>>>(
+        <<<static_cast<unsigned int>(B * n_cfg), 256, smem_keff, ctx.stream()>>>(
             B, n_cfg, Keff, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par,
             jm.off_ee_iso, wf.d_params(), d_R_inout, d_comp_cur, d_snuc_cur, d_lp_all_cur);
     reduce_lse_marg_lp_kernel<<<b_blk, 256, 0, ctx.stream()>>>(B, n_cfg, d_lp_all_cur, d_lp_cur);
@@ -1343,7 +1345,7 @@ GpuSpinorSamplerStats GpuSpinorSampler<T>::step_spinor(CudaContext& ctx,
       wf.eval_spinor_components_batch(ctx, B, d_R_prop, nullptr, d_comp_prop);
       wf.eval_spinor_singularity_batch(ctx, B, d_R_prop, nullptr, d_snuc_prop, nullptr, nullptr);
       eval_marginalized_lp_from_comp_kernel<T>
-          <<<static_cast<unsigned int>(B * n_cfg), 256, 0, ctx.stream()>>>(
+          <<<static_cast<unsigned int>(B * n_cfg), 256, smem_keff, ctx.stream()>>>(
               B, n_cfg, Keff, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par,
               jm.off_ee_iso, wf.d_params(), d_R_prop, d_comp_prop, d_snuc_prop, d_lp_all_prop);
       reduce_lse_marg_lp_kernel<<<b_blk, 256, 0, ctx.stream()>>>(B, n_cfg, d_lp_all_prop, d_lp_prop);
@@ -1595,14 +1597,16 @@ __global__ void zora_so_discrete_from_comp_kernel(
   const std::size_t nn = ne * ne;
   const std::size_t knn = K * nn;
 
+  constexpr std::size_t kMaxZoraNe = 128;
+  constexpr std::size_t kMaxZoraD = 3 * kMaxZoraNe;
   __shared__ Cplx64 sm_w[16 * 32];
   __shared__ Cplx64 sm_bmat[16 * 16];
   __shared__ double s_mag2[256];
   __shared__ std::size_t s_row[256];
-  __shared__ double s_spins[32];
-  __shared__ double s_ds_dy[96];
-  __shared__ double s_ds_dx[96];
-  __shared__ double s_dj[32];
+  __shared__ double s_spins[kMaxZoraNe];
+  __shared__ double s_ds_dy[kMaxZoraD];
+  __shared__ double s_ds_dx[kMaxZoraD];
+  __shared__ double s_dj[kMaxZoraNe];
   __shared__ double s_laps_tot_y, s_ds_dy_sq, s_j_val;
   __shared__ int s_is_cur, s_valid;
   __shared__ double s_red_re[8], s_red_im[8];
@@ -1661,16 +1665,16 @@ __global__ void zora_so_discrete_from_comp_kernel(
       const double sv =
           (n_cfg == 1) ? spins_in[b * ne + i]
                        : ((((cfg_m >> (ne - 1 - i)) & 1U) != 0U) ? -1.0 : 1.0);
-      if (i < 32) s_spins[i] = sv;
+      if (i < kMaxZoraNe) s_spins[i] = sv;
       if (spins_in != nullptr && fabs(sv - spins_in[b * ne + i]) > 0.5) match = false;
     }
     s_is_cur = (n_cfg == 1 || match) ? 1 : 0;
 
     // Evaluate Jastrow value, `gj_y = sqrt(K_i) * grad_i J`, `lapj_y = sum_i K_i * lap_i J`, & `dj[f]`:
     double jv = 0.0, lapj_y = 0.0;
-    double gj_euc[96]{};
-    for (std::size_t i = 0; i < ne && i < 32; ++i) s_dj[i] = 0.0;
-    if (jas_kind != 0 && ne > 1 && ne <= 32) {
+    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) s_ds_dx[c] = 0.0;
+    for (std::size_t i = 0; i < ne && i < kMaxZoraNe; ++i) s_dj[i] = 0.0;
+    if (jas_kind != 0 && ne > 1 && ne <= kMaxZoraNe) {
       const bool is_sp = (jas_kind == 2);
       const double a_iso = is_sp ? fabs(static_cast<double>(params[off_iso])) : 0.0;
       const double ap = is_sp ? a_iso : fabs(static_cast<double>(params[off_par]));
@@ -1698,8 +1702,8 @@ __global__ void zora_so_discrete_from_comp_kernel(
             const double u2 = -2.0 * (wp * cp * ip * ip * ip + wa * ca * ia * ia * ia);
             const double inv_r = 1.0 / r;
             const double gx = u1 * dx * inv_r, gy = u1 * dy * inv_r, gz = u1 * dz * inv_r;
-            gj_euc[3 * i + 0] += gx; gj_euc[3 * i + 1] += gy; gj_euc[3 * i + 2] += gz;
-            gj_euc[3 * j + 0] -= gx; gj_euc[3 * j + 1] -= gy; gj_euc[3 * j + 2] -= gz;
+            s_ds_dx[3 * i + 0] += gx; s_ds_dx[3 * i + 1] += gy; s_ds_dx[3 * i + 2] += gz;
+            s_ds_dx[3 * j + 0] -= gx; s_ds_dx[3 * j + 1] -= gy; s_ds_dx[3 * j + 2] -= gz;
             // Isotropic `M_ij = (K_i + K_j) * I_3`:
             const double kij = k_ne[i] + k_ne[j];
             lapj_y += kij * (u2 + 2.0 * u1 * inv_r);
@@ -1710,9 +1714,9 @@ __global__ void zora_so_discrete_from_comp_kernel(
     s_j_val = jv;
     s_laps_tot_y = lapj_y + laps_y_b[b];
     double dsq = 0.0;
-    for (std::size_t c = 0; c < D && c < 96; ++c) {
+    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) {
       const double sqk = sqrt(fmax(k_ne[c / 3], 1.0e-300));
-      const double dy_c = gj_euc[c] * sqk + gs_y[c];
+      const double dy_c = s_ds_dx[c] * sqk + gs_y[c];
       s_ds_dy[c] = dy_c;
       s_ds_dx[c] = dy_c / sqk;
       dsq += dy_c * dy_c;
@@ -1722,7 +1726,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
   __syncthreads();
 
   auto get_sp = [&](std::size_t i) -> double {
-    return (i < 32) ? s_spins[i] : spins_in[b * ne + i];
+    return (i < kMaxZoraNe) ? s_spins[i] : spins_in[b * ne + i];
   };
 
   // Assemble `A_all [K, ne, ne]` and invert all `K` determinants:
@@ -1784,7 +1788,25 @@ __global__ void zora_so_discrete_from_comp_kernel(
     }
   }
   __syncthreads();
-  if (!s_valid) return;
+  if (!s_valid) {
+    if (s_is_cur) {
+      for (std::size_t c = threadIdx.x; c < D; c += blockDim.x) {
+        if (g_re_b_out != nullptr) g_re_b_out[b * D + c] = 0.0;
+        if (g_im_b_out != nullptr) g_im_b_out[b * D + c] = 0.0;
+      }
+    }
+    if (g_cplx_out != nullptr && n_cfg == 1) {
+      for (std::size_t c = threadIdx.x; c < D; c += blockDim.x) {
+        g_cplx_out[b * D + c] = c_make(0.0, 0.0);
+      }
+    }
+    if (compute_full_pflip && p_flip_out != nullptr) {
+      for (std::size_t idx = threadIdx.x; idx < ne * D; idx += blockDim.x) {
+        p_flip_out[b * ne * D + idx] = c_make(0.0, 0.0);
+      }
+    }
+    return;
+  }
 
   for (std::size_t c = threadIdx.x; c < D; c += blockDim.x) {
     g_det_y[c] = c_make(0.0, 0.0);
@@ -1925,7 +1947,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
     Cplx64 g_dot_ds = c_make(0.0, 0.0);
     Cplx64 gk_dot_gx = c_make(0.0, 0.0);
     for (std::size_t c = 0; c < D; ++c) {
-      const double ds_y = (c < 96) ? s_ds_dy[c] : 0.0;
+      const double ds_y = (c < kMaxZoraD) ? s_ds_dy[c] : 0.0;
       g_dot_ds = c_add(g_dot_ds, c_scale(ds_y, g_det_y[c]));
       const double inv_sqk = rsqrt(fmax(k_ne[c / 3], 1.0e-300));
       const Cplx64 gx_c = c_scale(inv_sqk, c_add(g_det_y[c], c_make(ds_y, 0.0)));
@@ -1957,7 +1979,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
         for (std::size_t k = 0; k < K; ++k) {
           rho_f = c_add(rho_f, c_mul(alpha[k], r_ki[k * ne + f]));
         }
-        const double exp_dj = (f < 32) ? exp(s_dj[f]) : 1.0;
+        const double exp_dj = (f < kMaxZoraNe) ? exp(s_dj[f]) : 1.0;
 
         double gdj_f_self[3]{0.0, 0.0, 0.0};
         if (has_flip_jas) {
@@ -1976,9 +1998,9 @@ __global__ void zora_so_discrete_from_comp_kernel(
               gdj_f_self[1] += gsc * dy;
               gdj_f_self[2] += gsc * dz;
               if (compute_full_pflip && p_flip_out != nullptr) {
-                const double ds_jx = (3 * j + 0 < 96) ? s_ds_dx[3 * j + 0] : 0.0;
-                const double ds_jy = (3 * j + 1 < 96) ? s_ds_dx[3 * j + 1] : 0.0;
-                const double ds_jz = (3 * j + 2 < 96) ? s_ds_dx[3 * j + 2] : 0.0;
+                const double ds_jx = (3 * j + 0 < kMaxZoraD) ? s_ds_dx[3 * j + 0] : 0.0;
+                const double ds_jy = (3 * j + 1 < kMaxZoraD) ? s_ds_dx[3 * j + 1] : 0.0;
+                const double ds_jz = (3 * j + 2 < kMaxZoraD) ? s_ds_dx[3 * j + 2] : 0.0;
                 p_flip_out[(b * ne + f) * D + 3 * j + 0] = c_scale(
                     exp_dj, c_add(p_flip_out[(b * ne + f) * D + 3 * j + 0],
                                   c_scale(ds_jx - gsc * dx, rho_f)));
@@ -1991,7 +2013,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
               }
             } else if (compute_full_pflip && p_flip_out != nullptr) {
               for (int d = 0; d < 3; ++d) {
-                const double ds_jd = (3 * j + d < 96) ? s_ds_dx[3 * j + d] : 0.0;
+                const double ds_jd = (3 * j + d < kMaxZoraD) ? s_ds_dx[3 * j + d] : 0.0;
                 p_flip_out[(b * ne + f) * D + 3 * j + d] = c_scale(
                     exp_dj, c_add(p_flip_out[(b * ne + f) * D + 3 * j + d], c_scale(ds_jd, rho_f)));
               }
@@ -2001,7 +2023,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
           for (std::size_t j = 0; j < ne; ++j) {
             if (j == f) continue;
             for (int d = 0; d < 3; ++d) {
-              const double ds_jd = (3 * j + d < 96) ? s_ds_dx[3 * j + d] : 0.0;
+              const double ds_jd = (3 * j + d < kMaxZoraD) ? s_ds_dx[3 * j + d] : 0.0;
               p_flip_out[(b * ne + f) * D + 3 * j + d] = c_scale(
                   exp_dj, c_add(p_flip_out[(b * ne + f) * D + 3 * j + d], c_scale(ds_jd, rho_f)));
             }
@@ -2010,7 +2032,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
 
         for (int d = 0; d < 3; ++d) {
           const std::size_t c = 3 * f + d;
-          const double dsd = ((c < 96) ? s_ds_dx[c] : 0.0) + gdj_f_self[d];
+          const double dsd = ((c < kMaxZoraD) ? s_ds_dx[c] : 0.0) + gdj_f_self[d];
           p_diag[c] = c_scale(exp_dj, c_add(p_diag[c], c_scale(dsd, rho_f)));
           if (compute_full_pflip && p_flip_out != nullptr) {
             p_flip_out[(b * ne + f) * D + c] = p_diag[c];
@@ -2076,12 +2098,14 @@ __global__ void zora_so_continuous_from_comp_kernel(
   const std::size_t nn = ne * ne;
   const std::size_t knn = K * nn;
 
+  constexpr std::size_t kMaxZoraNe = 128;
+  constexpr std::size_t kMaxZoraD = 3 * kMaxZoraNe;
   __shared__ Cplx64 sm_w[16 * 32];
   __shared__ Cplx64 sm_bmat[16 * 16];
   __shared__ double s_mag2[256];
   __shared__ std::size_t s_row[256];
-  __shared__ double s_ds_dy[96];
-  __shared__ double s_ds_dx[96];
+  __shared__ double s_ds_dy[kMaxZoraD];
+  __shared__ double s_ds_dx[kMaxZoraD];
   __shared__ double s_laps_tot_y, s_ds_dy_sq;
   __shared__ int s_valid;
   __shared__ double s_red_re[8], s_red_im[8];
@@ -2132,8 +2156,8 @@ __global__ void zora_so_continuous_from_comp_kernel(
 
   if (threadIdx.x == 0) {
     double lapj_y = 0.0;
-    double gj_euc[96]{};
-    if (jas_kind == 2 && ne > 1 && ne <= 32) {
+    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) s_ds_dx[c] = 0.0;
+    if (jas_kind == 2 && ne > 1 && ne <= kMaxZoraNe) {
       const double a = fabs(static_cast<double>(params[off_iso]));
       const double ca = spatial_cusp * a * a;
       for (std::size_t i = 0; i < ne; ++i) {
@@ -2147,8 +2171,8 @@ __global__ void zora_so_continuous_from_comp_kernel(
             const double u1 = ca * ip * ip, u2 = -2.0 * ca * ip * ip * ip;
             const double inv_r = 1.0 / r;
             const double gx = u1 * dx * inv_r, gy = u1 * dy * inv_r, gz = u1 * dz * inv_r;
-            gj_euc[3 * i + 0] += gx; gj_euc[3 * i + 1] += gy; gj_euc[3 * i + 2] += gz;
-            gj_euc[3 * j + 0] -= gx; gj_euc[3 * j + 1] -= gy; gj_euc[3 * j + 2] -= gz;
+            s_ds_dx[3 * i + 0] += gx; s_ds_dx[3 * i + 1] += gy; s_ds_dx[3 * i + 2] += gz;
+            s_ds_dx[3 * j + 0] -= gx; s_ds_dx[3 * j + 1] -= gy; s_ds_dx[3 * j + 2] -= gz;
             lapj_y += (k_ne[i] + k_ne[j]) * (u2 + 2.0 * u1 * inv_r);
           }
         }
@@ -2156,9 +2180,9 @@ __global__ void zora_so_continuous_from_comp_kernel(
     }
     s_laps_tot_y = lapj_y + laps_y_b[b];
     double dsq = 0.0;
-    for (std::size_t c = 0; c < D && c < 96; ++c) {
+    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) {
       const double sqk = sqrt(fmax(k_ne[c / 3], 1.0e-300));
-      const double dy_c = gj_euc[c] * sqk + gs_y[c];
+      const double dy_c = s_ds_dx[c] * sqk + gs_y[c];
       s_ds_dy[c] = dy_c;
       s_ds_dx[c] = dy_c / sqk;
       dsq += dy_c * dy_c;
@@ -2225,7 +2249,13 @@ __global__ void zora_so_continuous_from_comp_kernel(
     for (std::size_t i = 0; i < ne; ++i) psi_s[i] = c_make(0.0, 0.0);
   }
   __syncthreads();
-  if (!s_valid) return;
+  if (!s_valid) {
+    for (std::size_t c = threadIdx.x; c < D; c += blockDim.x) {
+      if (g_re_b_out != nullptr) g_re_b_out[b * D + c] = 0.0;
+      if (g_im_b_out != nullptr) g_im_b_out[b * D + c] = 0.0;
+    }
+    return;
+  }
 
   for (std::size_t ki = threadIdx.x; ki < K * ne; ki += blockDim.x) {
     const std::size_t k = ki / ne, i = ki % ne;
@@ -2356,7 +2386,7 @@ __global__ void zora_so_continuous_from_comp_kernel(
   if (threadIdx.x == 0) {
     Cplx64 g_dot_ds = c_make(0.0, 0.0), gk_dot_gx = c_make(0.0, 0.0);
     for (std::size_t c = 0; c < D; ++c) {
-      const double ds_y = (c < 96) ? s_ds_dy[c] : 0.0;
+      const double ds_y = (c < kMaxZoraD) ? s_ds_dy[c] : 0.0;
       g_dot_ds = c_add(g_dot_ds, c_scale(ds_y, g_det_y[c]));
       const double inv_sqk = rsqrt(fmax(k_ne[c / 3], 1.0e-300));
       const Cplx64 gx_c = c_scale(inv_sqk, c_add(g_det_y[c], c_make(ds_y, 0.0)));
@@ -2965,9 +2995,10 @@ __global__ void eval_all_2n_psi_from_comp_kernel(std::size_t B_q,
   __shared__ Cplx64 sm_a[16 * 16];
   __shared__ double s_mag2[256];
   __shared__ std::size_t s_row[256];
-  __shared__ Cplx64 s_ph[128];
-  __shared__ double s_ld[128];
   __shared__ double sp[16];
+  extern __shared__ unsigned char smem_2n_raw[];
+  Cplx64* s_ph = reinterpret_cast<Cplx64*>(smem_2n_raw);
+  double* s_ld = reinterpret_cast<double*>(s_ph + Keff);
 
   if (threadIdx.x < ne) {
     const std::size_t bit = big_endian_bits ? (ne - 1 - threadIdx.x) : threadIdx.x;
@@ -2992,7 +3023,7 @@ __global__ void eval_all_2n_psi_from_comp_kernel(std::size_t B_q,
     double la = 0.0;
     bool sing = false;
     block_complex_slogdet_inv_dev(ne, false, sm_a, sm_w, s_mag2, s_row, ph, la, sing, nullptr);
-    if (threadIdx.x == 0 && k < 128) {
+    if (threadIdx.x == 0) {
       s_ph[k] = ph;
       s_ld[k] = sing ? (-1.0 / 0.0) : la;
     }
@@ -3000,9 +3031,8 @@ __global__ void eval_all_2n_psi_from_comp_kernel(std::size_t B_q,
   }
 
   if (threadIdx.x == 0) {
-    const std::size_t Klim = (Keff <= 128) ? Keff : 128;
     double max_ld = -1.0 / 0.0;
-    for (std::size_t k = 0; k < Klim; ++k) {
+    for (std::size_t k = 0; k < Keff; ++k) {
       if (isfinite(s_ld[k]) && s_ld[k] > max_ld) max_ld = s_ld[k];
     }
     if (!isfinite(max_ld)) {
@@ -3011,7 +3041,7 @@ __global__ void eval_all_2n_psi_from_comp_kernel(std::size_t B_q,
       return;
     }
     Cplx64 Z = c_make(0.0, 0.0);
-    for (std::size_t k = 0; k < Klim; ++k) {
+    for (std::size_t k = 0; k < Keff; ++k) {
       if (isfinite(s_ld[k])) Z = c_add(Z, c_scale(exp(s_ld[k] - max_ld), s_ph[k]));
     }
     const double mag = c_abs(Z);
@@ -4145,10 +4175,11 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
     wf.eval_spinor_components_batch(ctx, B, d_R_b_x_3ne, nullptr, d_comp0);
     wf.eval_spinor_singularity_batch(ctx, B, d_R_b_x_3ne, nullptr, d_snuc0, nullptr, nullptr);
 
+    const std::size_t smem_keff = Keff * (sizeof(Cplx64) + sizeof(double));
     double* d_ph0_bm = ctx.arena().alloc<double>(B * n_cfg);
     double* d_la0_bm = ctx.arena().alloc<double>(B * n_cfg);
     eval_all_2n_psi_from_comp_kernel<T>
-        <<<static_cast<unsigned int>(B * n_cfg), 256, 0, ctx.stream()>>>(
+        <<<static_cast<unsigned int>(B * n_cfg), 256, smem_keff, ctx.stream()>>>(
             B, n_cfg, Keff, ne, /*big_endian_bits=*/true, jas_kind, jm.spatial_cusp,
             jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, wf.d_params(), d_R_b_x_3ne, d_comp0,
             d_snuc0, d_ph0_bm, d_la0_bm);
@@ -4183,7 +4214,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
       double* d_phq_bm = ctx.arena().alloc<double>(B_q * n_cfg);
       double* d_laq_bm = ctx.arena().alloc<double>(B_q * n_cfg);
       eval_all_2n_psi_from_comp_kernel<T>
-          <<<static_cast<unsigned int>(B_q * n_cfg), 256, 0, ctx.stream()>>>(
+          <<<static_cast<unsigned int>(B_q * n_cfg), 256, smem_keff, ctx.stream()>>>(
               B_q, n_cfg, Keff, ne, /*big_endian_bits=*/true, jas_kind, jm.spatial_cusp,
               jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, wf.d_params(), d_Rq, d_compq, d_snucq,
               d_phq_bm, d_laq_bm);
@@ -4820,10 +4851,11 @@ void GpuRelativisticEngine<T>::eval_marginalized_s2_batch(
   double* d_comp = ctx.arena().alloc<double>(B * 4 * keff_plane);
   wf.eval_spinor_components_batch(ctx, B, d_R_b_x_3ne, nullptr, d_comp);
 
+  const std::size_t smem_keff = Keff * (sizeof(Cplx64) + sizeof(double));
   double* d_ph_bm = ctx.arena().alloc<double>(B * n_cfg);
   double* d_la_bm = ctx.arena().alloc<double>(B * n_cfg);
   eval_all_2n_psi_from_comp_kernel<T>
-      <<<static_cast<unsigned int>(B * n_cfg), 256, 0, ctx.stream()>>>(
+      <<<static_cast<unsigned int>(B * n_cfg), 256, smem_keff, ctx.stream()>>>(
           B, n_cfg, Keff, ne, /*big_endian_bits=*/true, jas_kind, jm.spatial_cusp, jm.off_ee_anti,
           jm.off_ee_par, jm.off_ee_iso, wf.d_params(), d_R_b_x_3ne, d_comp, nullptr, d_ph_bm,
           d_la_bm);

@@ -1,0 +1,684 @@
+#include "ferminet/cuda/blas.hpp"
+#include "ferminet/cuda/net.hpp"
+#include "ferminet/net/nodusformer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "ferminet/core/arena.hpp"
+#include "ferminet/core/linalg.hpp"
+#include "ferminet/core/rng.hpp"
+#include "ferminet/core/vjp.hpp"
+
+namespace {
+
+using namespace ferminet;
+using namespace ferminet::net;
+using namespace ferminet::cuda;
+
+int g_failures = 0;
+
+#define CHECK_COND(cond, msg)                                                           \
+  do {                                                                                  \
+    if (!(cond)) {                                                                      \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " — " << (msg) << "\n"; \
+      ++g_failures;                                                                     \
+    }                                                                                   \
+  } while (0)
+
+double max_rel_or_abs_diff(const double* got, const double* ref, std::size_t n) {
+  double scale = 1.0;
+  double max_abs = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) return 1.0e300;
+    scale = std::max(scale, std::abs(ref[i]));
+    max_abs = std::max(max_abs, std::abs(got[i] - ref[i]));
+  }
+  return max_abs / scale;
+}
+
+void quantize_to_fp32(std::vector<double>& v) {
+  for (double& x : v) x = static_cast<double>(static_cast<float>(x));
+}
+
+template <typename T>
+std::vector<T> cast_vec(const std::vector<double>& src) {
+  std::vector<T> out(src.size());
+  for (std::size_t i = 0; i < src.size(); ++i) out[i] = static_cast<T>(src[i]);
+  return out;
+}
+
+template <typename T>
+std::vector<double> download_as_double(CudaContext& ctx, const DeviceBuffer<T>& buf) {
+  std::vector<T> h(buf.size());
+  buf.download(h.data(), buf.size(), ctx.stream());
+  ctx.synchronize();
+  std::vector<double> out(h.size());
+  for (std::size_t i = 0; i < h.size(); ++i) out[i] = static_cast<double>(h[i]);
+  return out;
+}
+
+struct GoldenArray {
+  std::vector<std::size_t> shape;
+  std::vector<double> data;
+};
+
+struct GoldenBundle {
+  std::unordered_map<std::string, GoldenArray> arrays;
+  const GoldenArray& get(const std::string& name) const {
+    auto it = arrays.find(name);
+    if (it == arrays.end()) throw std::runtime_error("Missing golden array: " + name);
+    return it->second;
+  }
+};
+
+GoldenBundle load_golden_bundle(const std::string& base_path) {
+  GoldenBundle bundle;
+  std::ifstream idx(base_path + ".idx");
+  if (!idx) throw std::runtime_error("Cannot open " + base_path + ".idx");
+  std::ifstream bin(base_path + ".bin", std::ios::binary);
+  if (!bin) throw std::runtime_error("Cannot open " + base_path + ".bin");
+
+  std::string line;
+  while (std::getline(idx, line)) {
+    if (line.empty()) continue;
+    std::istringstream iss(line);
+    std::string name;
+    std::size_t offset_elems = 0, count_elems = 0, ndim = 0;
+    iss >> name >> offset_elems >> count_elems >> ndim;
+    GoldenArray arr;
+    arr.shape.resize(ndim);
+    for (std::size_t d = 0; d < ndim; ++d) iss >> arr.shape[d];
+    arr.data.resize(count_elems);
+    bin.seekg(static_cast<std::streamoff>(offset_elems * sizeof(double)));
+    bin.read(reinterpret_cast<char*>(arr.data.data()),
+             static_cast<std::streamsize>(count_elems * sizeof(double)));
+    bundle.arrays.emplace(std::move(name), std::move(arr));
+  }
+  return bundle;
+}
+
+class CpuRefKfacAccumulator final : public KfacBlockAccumulator {
+ public:
+  struct SubKron {
+    core::Tensor<double> A;
+    core::Tensor<double> G;
+  };
+  struct BlockAcc {
+    ParamBlockMeta meta;
+    std::vector<SubKron> kron;
+    std::vector<double> diag_sq;
+    std::vector<double> diag_sum;
+  };
+
+  explicit CpuRefKfacAccumulator(const std::vector<ParamBlockMeta>& blocks) : blocks_(blocks.size()) {
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+      const auto& m = blocks[bi];
+      blocks_[bi].meta = m;
+      if (m.kfac_type == ParamBlockType::DenseKronecker ||
+          m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+        const std::size_t d_a = m.in_dim + (m.has_bias ? 1 : 0);
+        const std::size_t d_g = m.out_dim;
+        blocks_[bi].kron.resize(1);
+        blocks_[bi].kron[0].A.resize({d_a, d_a}, true);
+        blocks_[bi].kron[0].G.resize({d_g, d_g}, true);
+      } else {
+        blocks_[bi].diag_sq.assign(m.size, 0.0);
+        blocks_[bi].diag_sum.assign(m.size, 0.0);
+      }
+    }
+  }
+
+  void accumulate_dense(std::size_t bi,
+                        core::ConstMatrixView X,
+                        bool has_bias,
+                        core::ConstMatrixView dY_re,
+                        core::ConstMatrixView dY_im) override {
+    auto& sk = blocks_[bi].kron[0];
+    core::vjp::accumulate_kronecker_stats(X, has_bias && blocks_[bi].meta.has_bias, dY_re, dY_im,
+                                          sk.A.matrix_view(), sk.G.matrix_view(), 1.0, 2.0);
+  }
+
+  void accumulate_diagonal(std::size_t bi,
+                           const double* dparam_re,
+                           const double*,
+                           std::size_t n) override {
+    auto& b = blocks_[bi];
+    for (std::size_t i = 0; i < n; ++i) {
+      const double g = dparam_re[i];
+      b.diag_sq[i] += 2.0 * g * g;
+      b.diag_sum[i] += g;
+    }
+  }
+
+  void scale_by_inv_b(std::size_t B) {
+    const double inv_b = 1.0 / static_cast<double>(B);
+    for (auto& b : blocks_) {
+      for (auto& sk : b.kron) {
+        core::linalg::scal(sk.A.size(), inv_b, sk.A.data());
+        core::linalg::scal(sk.G.size(), inv_b, sk.G.data());
+      }
+      for (double& v : b.diag_sq) v *= inv_b;
+      for (double& v : b.diag_sum) v *= inv_b;
+    }
+  }
+
+  const std::vector<BlockAcc>& blocks() const noexcept { return blocks_; }
+
+ private:
+  std::vector<BlockAcc> blocks_;
+};
+
+std::vector<double> make_walkers(const SystemSpec& sys, std::size_t B, std::uint64_t seed) {
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t na = sys.num_atoms();
+  const std::size_t D = 3 * ne;
+  core::PCG64 rng(seed);
+  std::vector<double> R(B * D, 0.0);
+  for (std::size_t b = 0; b < B; ++b) {
+    for (std::size_t i = 0; i < ne; ++i) {
+      const auto& at = sys.atoms[i % na];
+      double g[3];
+      rng.fill_normal(g, 3, 0.0, 0.65);
+      const int sx = static_cast<int>(i % 3) - 1;
+      const int sy = static_cast<int>((i / 3) % 3) - 1;
+      R[b * D + 3 * i + 0] = at.coords[0] + g[0] + 0.15 * static_cast<double>(sx);
+      R[b * D + 3 * i + 1] = at.coords[1] + g[1] + 0.15 * static_cast<double>(sy);
+      R[b * D + 3 * i + 2] = at.coords[2] + g[2];
+    }
+  }
+  return R;
+}
+
+struct GoldenCase {
+  std::string name;
+  SystemSpec sys;
+  NodusFormerConfig cfg;
+  double tol_f64;
+  double tol_f32;
+};
+
+void run_golden_case_gpu(CudaContext& ctx, const GoldenCase& tc) {
+  const std::string base = std::string(FERMINET_GOLDEN_DATA_DIR) + "/" + tc.name;
+  const GoldenBundle g = load_golden_bundle(base);
+  const auto& g_params = g.get("flat_params");
+  const auto& g_R = g.get("R");
+  const auto& g_sign = g.get("sign");
+  const auto& g_log = g.get("log_abs");
+  const auto& g_grad = g.get("grad_r");
+  const auto& g_lap = g.get("lap_r");
+  const auto& g_dp = g.get("dtheta_log_abs");
+
+  const std::size_t B = g_R.shape[0];
+  const std::size_t N = tc.sys.num_electrons();
+  const std::size_t D = 3 * N;
+
+  NodusFormerWavefunction cpu_wf(tc.sys, tc.cfg);
+  const std::size_t P = cpu_wf.num_params();
+  CHECK_COND(P == g_params.data.size(), tc.name + ": param count mismatch");
+  cpu_wf.set_params(g_params.data.data());
+
+  // 1) FP64 GPU vs exact JAX FP64 golden
+  {
+    GpuNodusFormer<double> gpu_wf(ctx, cpu_wf);
+
+    DeviceBuffer<double> d_R(B * D);
+    d_R.upload(g_R.data.data(), B * D, ctx.stream());
+
+    DeviceBuffer<double> d_sign_lp(B), d_log_lp(B);
+    gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_sign_lp.data(), d_log_lp.data());
+
+    DeviceBuffer<double> d_sign_j(B), d_log_j(B), d_grad_r(B * D), d_lap_r(B);
+    gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_sign_j.data(), d_log_j.data(), d_grad_r.data(),
+                          d_lap_r.data());
+
+    std::vector<double> h_w(B, 1.0);
+    DeviceBuffer<double> d_w(B), d_pgrad(P), d_O_buf(B * P), d_sign_v(B), d_log_v(B);
+    d_w.upload(h_w.data(), B, ctx.stream());
+    DeviceMatrixView<double> d_O(d_O_buf.data(), B, P, P);
+    gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pgrad.data(), d_O, nullptr,
+                                 d_sign_v.data(), d_log_v.data());
+
+    const auto sign_lp = download_as_double(ctx, d_sign_lp);
+    const auto log_lp = download_as_double(ctx, d_log_lp);
+    const auto sign_j = download_as_double(ctx, d_sign_j);
+    const auto log_j = download_as_double(ctx, d_log_j);
+    const auto grad_r = download_as_double(ctx, d_grad_r);
+    const auto lap_r = download_as_double(ctx, d_lap_r);
+    const auto sign_v = download_as_double(ctx, d_sign_v);
+    const auto log_v = download_as_double(ctx, d_log_v);
+    const auto gpu_O = download_as_double(ctx, d_O_buf);
+    const auto gpu_pgrad = download_as_double(ctx, d_pgrad);
+
+    std::size_t sign_err = 0;
+    for (std::size_t b = 0; b < B; ++b) {
+      if (sign_lp[b] != g_sign.data[b] || sign_j[b] != g_sign.data[b] ||
+          sign_v[b] != g_sign.data[b]) {
+        ++sign_err;
+      }
+    }
+    const double e_log = std::max(
+        {max_rel_or_abs_diff(log_lp.data(), g_log.data.data(), B),
+         max_rel_or_abs_diff(log_j.data(), g_log.data.data(), B),
+         max_rel_or_abs_diff(log_v.data(), g_log.data.data(), B)});
+    const double e_grad = max_rel_or_abs_diff(grad_r.data(), g_grad.data.data(), B * D);
+    const double e_lap = max_rel_or_abs_diff(lap_r.data(), g_lap.data.data(), B);
+    const double e_dp = max_rel_or_abs_diff(gpu_O.data(), g_dp.data.data(), B * P);
+
+    std::vector<double> ref_sum_dp(P, 0.0);
+    for (std::size_t b = 0; b < B; ++b) {
+      core::linalg::axpy(P, 1.0, g_dp.data.data() + b * P, ref_sum_dp.data());
+    }
+    const double e_sum = max_rel_or_abs_diff(gpu_pgrad.data(), ref_sum_dp.data(), P);
+
+    std::printf("[GPU-F64 vs JAX] %-24s | P=%7zu | log=%.2e grad=%.2e lap=%.2e dp=%.2e sum=%.2e\n",
+                tc.name.c_str(), P, e_log, e_grad, e_lap, e_dp, e_sum);
+    CHECK_COND(sign_err == 0, tc.name + " FP64 sign mismatch");
+    CHECK_COND(e_log < tc.tol_f64, tc.name + " FP64 log error");
+    CHECK_COND(e_grad < tc.tol_f64, tc.name + " FP64 grad error");
+    CHECK_COND(e_lap < tc.tol_f64, tc.name + " FP64 lap error");
+    CHECK_COND(e_dp < tc.tol_f64, tc.name + " FP64 dp error");
+    CHECK_COND(e_sum < tc.tol_f64, tc.name + " FP64 sum dp error");
+  }
+
+  // 2) FP32 GPU vs exact JAX FP64 golden (checking float32 precision & zero sign flips)
+  {
+    GpuNodusFormer<float> gpu_wf(ctx, cpu_wf);
+
+    const auto h_R_f32 = cast_vec<float>(g_R.data);
+    DeviceBuffer<float> d_R(B * D);
+    d_R.upload(h_R_f32.data(), B * D, ctx.stream());
+
+    DeviceBuffer<float> d_sign_lp(B), d_log_lp(B);
+    gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_sign_lp.data(), d_log_lp.data());
+
+    DeviceBuffer<float> d_sign_j(B), d_log_j(B), d_grad_r(B * D), d_lap_r(B);
+    gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_sign_j.data(), d_log_j.data(), d_grad_r.data(),
+                          d_lap_r.data());
+
+    std::vector<float> h_w(B, 1.0f);
+    DeviceBuffer<float> d_w(B), d_pgrad(P), d_O_buf(B * P), d_sign_v(B), d_log_v(B);
+    d_w.upload(h_w.data(), B, ctx.stream());
+    DeviceMatrixView<float> d_O(d_O_buf.data(), B, P, P);
+    gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pgrad.data(), d_O, nullptr,
+                                 d_sign_v.data(), d_log_v.data());
+
+    const auto sign_j = download_as_double(ctx, d_sign_j);
+    const auto log_j = download_as_double(ctx, d_log_j);
+    const auto grad_r = download_as_double(ctx, d_grad_r);
+    const auto lap_r = download_as_double(ctx, d_lap_r);
+    const auto gpu_O = download_as_double(ctx, d_O_buf);
+
+    std::size_t sign_err = 0;
+    for (std::size_t b = 0; b < B; ++b) {
+      if (sign_j[b] != g_sign.data[b]) ++sign_err;
+    }
+    const double e_log = max_rel_or_abs_diff(log_j.data(), g_log.data.data(), B);
+    const double e_grad = max_rel_or_abs_diff(grad_r.data(), g_grad.data.data(), B * D);
+    const double e_lap = max_rel_or_abs_diff(lap_r.data(), g_lap.data.data(), B);
+    const double e_dp = max_rel_or_abs_diff(gpu_O.data(), g_dp.data.data(), B * P);
+
+    std::printf("[GPU-F32 vs JAX] %-24s | P=%7zu | log=%.2e grad=%.2e lap=%.2e dp=%.2e\n",
+                tc.name.c_str(), P, e_log, e_grad, e_lap, e_dp);
+    CHECK_COND(sign_err == 0, tc.name + " FP32 sign mismatch");
+    CHECK_COND(e_log < tc.tol_f32, tc.name + " FP32 log error");
+    CHECK_COND(e_grad < tc.tol_f32, tc.name + " FP32 grad error");
+    CHECK_COND(e_lap < tc.tol_f32, tc.name + " FP32 lap error");
+    CHECK_COND(e_dp < tc.tol_f32, tc.name + " FP32 dp error");
+  }
+}
+
+template <typename T>
+void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
+                                        const SystemSpec& sys,
+                                        const NodusFormerConfig& cfg,
+                                        std::size_t B,
+                                        double tol,
+                                        const std::string& label) {
+  NodusFormerWavefunction cpu_wf(sys, cfg, 42);
+  const std::size_t P = cpu_wf.num_params();
+  std::vector<double> params(cpu_wf.params_data(), cpu_wf.params_data() + P);
+  if constexpr (std::is_same_v<T, float>) {
+    quantize_to_fp32(params);
+    cpu_wf.set_params(params.data());
+  }
+
+  GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+  // Force uneven multi-chunk boundaries
+  gpu_wf.set_chunk_sizes(7, 5, 9);
+
+  const std::size_t N = sys.num_electrons();
+  const std::size_t D = 3 * N;
+  std::vector<double> h_R = make_walkers(sys, B, 2026);
+  std::vector<double> h_w(B);
+  for (std::size_t b = 0; b < B; ++b) {
+    h_w[b] = 0.35 * std::sin(0.41 * static_cast<double>(b) + 0.3) + 0.5;
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    quantize_to_fp32(h_R);
+    quantize_to_fp32(h_w);
+  }
+
+  const auto h_R_T = cast_vec<T>(h_R);
+  const auto h_w_T = cast_vec<T>(h_w);
+  DeviceBuffer<T> d_R(B * D), d_w(B), d_grad(P), d_grad2(P);
+  d_R.upload(h_R_T.data(), B * D, ctx.stream());
+  d_w.upload(h_w_T.data(), B, ctx.stream());
+
+  const std::size_t ld_O = P + 7;
+  DeviceBuffer<T> d_O_buf(B * ld_O);
+  d_O_buf.zero(ctx.stream());
+  DeviceMatrixView<T> d_O_view(d_O_buf.data(), B, P, ld_O);
+
+  DeviceKfacStats<T> d_kfac, d_kfac2;
+  gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_grad.data(), d_O_view, &d_kfac);
+  gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_grad2.data(), nullptr, &d_kfac2);
+
+  const auto gpu_grad = download_as_double(ctx, d_grad);
+  const auto gpu_grad2 = download_as_double(ctx, d_grad2);
+  const auto gpu_O_raw = download_as_double(ctx, d_O_buf);
+
+  core::Arena arena(64 * 1024 * 1024);
+  CpuRefKfacAccumulator cpu_kfac(cpu_wf.param_blocks());
+  std::vector<double> cpu_O(B * P, 0.0), cpu_grad(P, 0.0);
+  for (std::size_t b = 0; b < B; ++b) {
+    core::ConstMatrixView Rb(h_R.data() + b * D, N, 3);
+    double* row_b = cpu_O.data() + b * P;
+    cpu_wf.eval_param_grad(Rb, row_b, nullptr, arena, &cpu_kfac);
+    core::linalg::axpy(P, h_w[b], row_b, cpu_grad.data());
+  }
+  cpu_kfac.scale_by_inv_b(B);
+
+  std::vector<double> gpu_O_packed(B * P);
+  for (std::size_t b = 0; b < B; ++b) {
+    std::memcpy(gpu_O_packed.data() + b * P, gpu_O_raw.data() + b * ld_O, P * sizeof(double));
+  }
+  const double e_g = std::max(max_rel_or_abs_diff(gpu_grad.data(), cpu_grad.data(), P),
+                              max_rel_or_abs_diff(gpu_grad2.data(), cpu_grad.data(), P));
+  const double e_o = max_rel_or_abs_diff(gpu_O_packed.data(), cpu_O.data(), B * P);
+  double e_kfac = 0.0;
+  for (std::size_t bi = 0; bi < cpu_kfac.blocks().size(); ++bi) {
+    const auto& cb = cpu_kfac.blocks()[bi];
+    const auto& gb1 = d_kfac[bi];
+    const auto& gb2 = d_kfac2[bi];
+    CHECK_COND(gb1.kron.size() == cb.kron.size(), label + " kron sub-block count");
+    for (std::size_t sub = 0; sub < cb.kron.size(); ++sub) {
+      const auto gA1 = download_as_double(ctx, gb1.kron[sub].d_A);
+      const auto gG1 = download_as_double(ctx, gb1.kron[sub].d_G);
+      const auto gA2 = download_as_double(ctx, gb2.kron[sub].d_A);
+      const auto gG2 = download_as_double(ctx, gb2.kron[sub].d_G);
+      e_kfac = std::max(e_kfac, max_rel_or_abs_diff(gA1.data(), cb.kron[sub].A.data(), gA1.size()));
+      e_kfac = std::max(e_kfac, max_rel_or_abs_diff(gA2.data(), cb.kron[sub].A.data(), gA2.size()));
+      e_kfac = std::max(e_kfac, max_rel_or_abs_diff(gG1.data(), cb.kron[sub].G.data(), gG1.size()));
+      e_kfac = std::max(e_kfac, max_rel_or_abs_diff(gG2.data(), cb.kron[sub].G.data(), gG2.size()));
+    }
+    if (!cb.diag_sq.empty()) {
+      const auto gd1 = download_as_double(ctx, gb1.d_diag);
+      const auto gs1 = download_as_double(ctx, gb1.d_diag_sum);
+      const auto gd2 = download_as_double(ctx, gb2.d_diag);
+      e_kfac = std::max(e_kfac, max_rel_or_abs_diff(gd1.data(), cb.diag_sq.data(), gd1.size()));
+      e_kfac = std::max(e_kfac, max_rel_or_abs_diff(gd2.data(), cb.diag_sq.data(), gd2.size()));
+      e_kfac = std::max(e_kfac, max_rel_or_abs_diff(gs1.data(), cb.diag_sum.data(), gs1.size()));
+    }
+  }
+
+  // Test HF orbital MSE pretraining VJP
+  const std::size_t na = sys.n_alpha();
+  const std::size_t nb = sys.n_beta();
+  std::vector<double> h_target_a(B * na * na, 0.0), h_target_b(B * nb * nb, 0.0);
+  core::PCG64 trng(999);
+  trng.fill_normal(h_target_a.data(), h_target_a.size(), 0.0, 0.5);
+  trng.fill_normal(h_target_b.data(), h_target_b.size(), 0.0, 0.5);
+  if constexpr (std::is_same_v<T, float>) {
+    quantize_to_fp32(h_target_a);
+    quantize_to_fp32(h_target_b);
+  }
+  const auto h_ta_T = cast_vec<T>(h_target_a);
+  const auto h_tb_T = cast_vec<T>(h_target_b);
+  DeviceBuffer<T> d_ta(h_ta_T.size()), d_tb(h_tb_T.size()), d_pre_grad(P);
+  if (!h_ta_T.empty()) d_ta.upload(h_ta_T.data(), h_ta_T.size(), ctx.stream());
+  if (!h_tb_T.empty()) d_tb.upload(h_tb_T.data(), h_tb_T.size(), ctx.stream());
+  const double gpu_mse = gpu_wf.eval_orbitals_mse_grad_batch(
+      ctx, B, d_R.data(), d_ta.data(), nb > 0 ? d_tb.data() : nullptr, d_pre_grad.data());
+  const auto gpu_pre_grad = download_as_double(ctx, d_pre_grad);
+
+  std::vector<double> cpu_pre_grad(P, 0.0);
+  double cpu_mse = 0.0;
+  const std::size_t k_tot = cfg.determinants;
+  const double inv_scale = 1.0 / static_cast<double>(B * k_tot * N * N);
+  for (std::size_t b = 0; b < B; ++b) {
+    core::ConstMatrixView Rb(h_R.data() + b * D, N, 3);
+    std::vector<core::Tensor<double>> orbs_out;
+    std::vector<double> dp(P, 0.0);
+    cpu_wf.eval_orbitals_vjp(
+        Rb, orbs_out,
+        [&](const std::vector<core::Tensor<double>>& orbs,
+            std::vector<core::Tensor<double>>& d_orbs) {
+          d_orbs.resize(1);
+          d_orbs[0].resize({k_tot, N, N}, true);
+          const double* o_ptr = orbs[0].data();
+          double* do_ptr = d_orbs[0].data();
+          for (std::size_t k = 0; k < k_tot; ++k) {
+            for (std::size_t i = 0; i < N; ++i) {
+              for (std::size_t j = 0; j < N; ++j) {
+                double tgt = 0.0;
+                if (i < na && j < na) {
+                  tgt = h_target_a[(b * na + i) * na + j];
+                } else if (i >= na && j >= na) {
+                  tgt = h_target_b[(b * nb + (i - na)) * nb + (j - na)];
+                }
+                const std::size_t idx = (k * N + i) * N + j;
+                const double diff = o_ptr[idx] - tgt;
+                cpu_mse += diff * diff * inv_scale;
+                do_ptr[idx] = 2.0 * diff * inv_scale;
+              }
+            }
+          }
+        },
+        dp.data(), arena);
+    core::linalg::axpy(P, 1.0, dp.data(), cpu_pre_grad.data());
+  }
+  const double e_mse = std::abs(gpu_mse - cpu_mse) / std::max(1.0, std::abs(cpu_mse));
+  const double e_pre = max_rel_or_abs_diff(gpu_pre_grad.data(), cpu_pre_grad.data(), P);
+
+  // Test non-identity metric_chol_LT on GPU vs CPU
+  std::vector<double> h_M(B * N * 9, 0.0);
+  for (std::size_t b = 0; b < B; ++b) {
+    for (std::size_t i = 0; i < N; ++i) {
+      double* L = h_M.data() + (b * N + i) * 9;
+      const double t = 0.05 * static_cast<double>(b + i + 1);
+      L[0] = 1.05 + 0.01 * t;
+      L[3] = 0.08;
+      L[4] = 0.94;
+      L[6] = -0.05;
+      L[7] = 0.06;
+      L[8] = 1.08;
+    }
+  }
+  if constexpr (std::is_same_v<T, float>) quantize_to_fp32(h_M);
+  const auto h_M_T = cast_vec<T>(h_M);
+  DeviceBuffer<T> d_M(h_M_T.size()), d_sm(B), d_lm(B), d_gm(B * D), d_lapm(B);
+  d_M.upload(h_M_T.data(), h_M_T.size(), ctx.stream());
+  gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_sm.data(), d_lm.data(), d_gm.data(), d_lapm.data(),
+                        d_M.data());
+  const auto gpu_gm = download_as_double(ctx, d_gm);
+  const auto gpu_lapm = download_as_double(ctx, d_lapm);
+
+  std::vector<double> cpu_gm(B * D), cpu_lapm(B);
+  for (std::size_t b = 0; b < B; ++b) {
+    core::ConstMatrixView Rb(h_R.data() + b * D, N, 3);
+    const JetEvalResult jr =
+        cpu_wf.eval_jet(Rb, cpu_gm.data() + b * D, nullptr, arena, h_M.data() + b * N * 9);
+    cpu_lapm[b] = jr.lap_log_abs;
+  }
+  const double e_mg = max_rel_or_abs_diff(gpu_gm.data(), cpu_gm.data(), B * D);
+  const double e_ml = max_rel_or_abs_diff(gpu_lapm.data(), cpu_lapm.data(), B);
+
+  std::printf("[GPU-FULL %-18s] O=%.2e g=%.2e kfac=%.2e mse=%.2e pre=%.2e mg=%.2e ml=%.2e\n",
+              label.c_str(), e_o, e_g, e_kfac, e_mse, e_pre, e_mg, e_ml);
+  CHECK_COND(e_o < tol, label + " spring_O");
+  CHECK_COND(e_g < tol, label + " weighted grad");
+  CHECK_COND(e_kfac < tol, label + " KFAC stats");
+  CHECK_COND(e_mse < tol, label + " pretrain MSE");
+  CHECK_COND(e_pre < tol, label + " pretrain grad");
+  CHECK_COND(e_mg < tol, label + " metric grad");
+  CHECK_COND(e_ml < tol, label + " metric lap");
+}
+
+}  // namespace
+
+int main() {
+  CudaContext ctx;
+
+  // 1) Exact JAX FP64 golden verification (FP64 + FP32)
+  {
+    GoldenCase tc;
+    tc.name = "nodusformer_li";
+    tc.sys.ndim = 3;
+    tc.sys.atoms = {Atom("Li", 3, {0.0, 0.0, 0.0})};
+    tc.sys.nspins = {2, 1};
+    tc.cfg.determinants = 4;
+    tc.cfg.num_layers = 4;
+    tc.cfg.embed_dim = 32;
+    tc.cfg.num_heads = 4;
+    tc.cfg.heads_dim = 8;
+    tc.cfg.qk_dim = 4;
+    tc.cfg.mlp_hidden_dims = {32};
+    tc.cfg.dense_steps = {1, 3};
+    tc.cfg.use_layer_norm = true;
+    tc.cfg.lowrank_rank = 4;
+    tc.cfg.use_neural_pair_jastrow = true;
+    tc.cfg.pair_jastrow_ctx_dim = 8;
+    tc.cfg.pair_jastrow_hidden_dim = 16;
+    tc.cfg.jastrow = JastrowKind::kSimpleEE;
+    tc.cfg.feature_layer.rescale_inputs = true;
+    tc.tol_f64 = 1e-11;
+    tc.tol_f32 = 5e-4;
+    run_golden_case_gpu(ctx, tc);
+  }
+  {
+    GoldenCase tc;
+    tc.name = "nodusformer_be_noln_nonj";
+    tc.sys.ndim = 3;
+    tc.sys.atoms = {Atom("Be", 4, {0.0, 0.0, 0.0})};
+    tc.sys.nspins = {2, 2};
+    tc.cfg.determinants = 4;
+    tc.cfg.num_layers = 3;
+    tc.cfg.embed_dim = 24;
+    tc.cfg.num_heads = 2;
+    tc.cfg.heads_dim = 8;
+    tc.cfg.qk_dim = 4;
+    tc.cfg.mlp_hidden_dims = {24};
+    tc.cfg.dense_steps = {1, 2};
+    tc.cfg.use_layer_norm = false;
+    tc.cfg.lowrank_rank = 3;
+    tc.cfg.use_neural_pair_jastrow = false;
+    tc.cfg.jastrow = JastrowKind::kNone;
+    tc.cfg.bias_orbitals = true;
+    tc.cfg.feature_layer.rescale_inputs = false;
+    tc.tol_f64 = 1e-11;
+    tc.tol_f32 = 5e-4;
+    run_golden_case_gpu(ctx, tc);
+  }
+  {
+    GoldenCase tc;
+    tc.name = "nodusformer_ch4";
+    tc.sys.ndim = 3;
+    tc.sys.atoms = {
+        Atom("C", 6, {0.0, 0.0, 0.0}),
+        Atom("H", 1, {1.18886, 1.18886, 1.18886}),
+        Atom("H", 1, {-1.18886, -1.18886, 1.18886}),
+        Atom("H", 1, {1.18886, -1.18886, -1.18886}),
+        Atom("H", 1, {-1.18886, 1.18886, -1.18886}),
+    };
+    tc.sys.nspins = {5, 5};
+    tc.cfg.determinants = 4;
+    tc.cfg.num_layers = 4;
+    tc.cfg.embed_dim = 48;
+    tc.cfg.num_heads = 4;
+    tc.cfg.heads_dim = 8;
+    tc.cfg.qk_dim = 4;
+    tc.cfg.mlp_hidden_dims = {48};
+    tc.cfg.dense_steps = {1, 3};
+    tc.cfg.use_layer_norm = true;
+    tc.cfg.lowrank_rank = 6;
+    tc.cfg.use_neural_pair_jastrow = true;
+    tc.cfg.pair_jastrow_ctx_dim = 8;
+    tc.cfg.pair_jastrow_hidden_dim = 24;
+    tc.cfg.jastrow = JastrowKind::kSimpleEE;
+    tc.cfg.feature_layer.rescale_inputs = true;
+    tc.tol_f64 = 1e-10;
+    tc.tol_f32 = 2e-3;
+    run_golden_case_gpu(ctx, tc);
+  }
+  {
+    GoldenCase tc;
+    tc.name = "nodusformer_h2o_prod";
+    tc.sys.ndim = 3;
+    tc.sys.atoms = {
+        Atom("O", 8, {0.0, 0.0, 0.0}),
+        Atom("H", 1, {0.0, 1.43042809, 1.10715266}),
+        Atom("H", 1, {0.0, -1.43042809, 1.10715266}),
+    };
+    tc.sys.nspins = {5, 5};
+    tc.cfg = NodusFormerConfig{};
+    tc.cfg.determinants = 8;
+    tc.cfg.embed_dim = 64;
+    tc.cfg.mlp_hidden_dims = {64};
+    tc.cfg.lowrank_rank = 8;
+    tc.tol_f64 = 1e-10;
+    tc.tol_f32 = 2e-3;
+    run_golden_case_gpu(ctx, tc);
+  }
+
+  // 2) Full multi-chunk SPRING O + KFAC stats + HF orbital MSE VJP + metric_chol_LT
+  {
+    SystemSpec ch4;
+    ch4.ndim = 3;
+    const double d = 1.188;
+    ch4.atoms = {
+        Atom("C", 6, {0.0, 0.0, 0.0}),
+        Atom("H", 1, {+d, +d, +d}),
+        Atom("H", 1, {+d, -d, -d}),
+        Atom("H", 1, {-d, +d, -d}),
+        Atom("H", 1, {-d, -d, +d}),
+    };
+    ch4.nspins = {5, 5};
+
+    NodusFormerConfig cfg;
+    cfg.determinants = 4;
+    cfg.num_layers = 4;
+    cfg.embed_dim = 32;
+    cfg.num_heads = 4;
+    cfg.heads_dim = 8;
+    cfg.qk_dim = 4;
+    cfg.mlp_hidden_dims = {32};
+    cfg.dense_steps = {1, 3};
+    cfg.use_layer_norm = true;
+    cfg.lowrank_rank = 6;
+    cfg.use_neural_pair_jastrow = true;
+    cfg.pair_jastrow_ctx_dim = 8;
+    cfg.pair_jastrow_hidden_dim = 16;
+    cfg.jastrow = JastrowKind::kSimpleEE;
+    cfg.feature_layer.rescale_inputs = true;
+
+    verify_spring_kfac_pretrain_metric<double>(ctx, ch4, cfg, 24, 1e-10, "CH4-F64");
+    verify_spring_kfac_pretrain_metric<float>(ctx, ch4, cfg, 24, 3e-3, "CH4-F32");
+  }
+
+  if (g_failures > 0) {
+    std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";
+    return 1;
+  }
+  std::cout << "ALL CUDA NODUSFORMER PARITY, KFAC, SPRING, PRETRAIN & METRIC TESTS PASSED!\n";
+  return 0;
+}

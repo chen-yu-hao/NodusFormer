@@ -183,6 +183,15 @@ struct ExtractedHamTables {
   std::vector<double> quad_weights;
   std::vector<double> nl_shifts;
 
+  bool fde_enabled = false;
+  std::array<int, 3> fde_grid_shape{0, 0, 0};
+  std::array<double, 3> fde_box_origin{0, 0, 0};
+  std::array<double, 3> fde_spacings{1.0, 1.0, 1.0};
+  double fde_const_energy = 0.0;
+  std::vector<double> fde_v_emb_3d;
+  std::vector<double> fde_r_atoms_B;
+  std::vector<double> fde_q_eff_B;
+
   bool zora_active = false;
   int zora_potential_kind = 0;
   int zora_so_screening = 0;
@@ -203,11 +212,6 @@ std::string lower_trim_b(const std::string& s) {
     if (!std::isspace(c)) out.push_back(static_cast<char>(std::tolower(c)));
   }
   return out;
-}
-
-bool is_gen_ecp_alias_b(const std::string& spec) {
-  const std::string k = lower_trim_b(spec);
-  return k == "gen_ecp" || k == "gen-ecp" || k == "gen_ph" || k == "gen-ph" || k == "genph";
 }
 
 double solve_ewald_real_cutoff_b(double gamma, double tol) noexcept {
@@ -397,10 +401,11 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     } else if (!opts.pp_type.empty() && symbol_selected(atom.symbol)) {
       spec_str = opts.pp_type;
     }
-    if (is_gen_ecp_alias_b(spec_str) || spec_str.find(".json") != std::string::npos ||
+    if (ham::is_builtin_gen_ecp_preset(spec_str) || spec_str.find(".json") != std::string::npos ||
         spec_str.find('{') != std::string::npos) {
-      owned_gen[ia] = is_gen_ecp_alias_b(spec_str) ? ham::load_builtin_gen_ecp(canon)
-                                                   : ham::parse_gen_ecp_json(spec_str, canon);
+      owned_gen[ia] = ham::is_builtin_gen_ecp_preset(spec_str)
+                          ? ham::load_builtin_gen_ecp_preset(spec_str, canon)
+                          : ham::parse_gen_ecp_json(spec_str, canon);
       gen_ptrs[ia] = &owned_gen[ia];
     }
   }
@@ -743,7 +748,20 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     }
   }
 
-  // 6. Relativistic ZORA tables
+  // 6. Frozen Density Embedding (FDE)
+  if (cpu_eval.has_fde()) {
+    const auto& fs = cpu_eval.fde().spec();
+    out.fde_enabled = true;
+    out.fde_grid_shape = fs.grid_shape;
+    out.fde_box_origin = fs.box_origin;
+    out.fde_spacings = fs.spacings;
+    out.fde_const_energy = fs.const_energy;
+    out.fde_v_emb_3d = fs.v_emb_3d;
+    out.fde_r_atoms_B = fs.r_atoms_B;
+    out.fde_q_eff_B = fs.q_eff_B;
+  }
+
+  // 7. Relativistic ZORA tables
   if (cpu_eval.zora().active()) {
     const auto& zo = cpu_eval.zora().options();
     out.zora_active = true;

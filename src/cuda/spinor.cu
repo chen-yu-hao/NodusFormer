@@ -2843,6 +2843,7 @@ __global__ void reduce_env_vjp_per_walker_kernel(std::size_t B_c,
   const double sg_m = static_cast<double>(params[off_sigma + am]);
   const double inv_sqrt_na = 1.0 / sqrt(static_cast<double>(na));
   const double sc = norm_env ? (pow(fmax(sg_m, 0.5), 1.5) * inv_sqrt_na) : 1.0;
+  const double dlog_sc = (norm_env && sg_m > 0.5) ? (1.5 / sg_m) : 0.0;
 
   double dpi = 0.0;
   double dsig = 0.0;
@@ -2852,7 +2853,7 @@ __global__ void reduce_env_vjp_per_walker_kernel(std::size_t B_c,
     const double de = denv_bi_orb[bi * n_orb + m];
     const double ex_sc = exp(-r_in * sg_m) * sc;
     dpi += de * ex_sc;
-    dsig -= de * r_in * ex_sc * pi_m;
+    dsig += de * (dlog_sc - r_in) * ex_sc * pi_m;
   }
   O_c(b, off_pi + am) = static_cast<T>(dpi);
   O_c(b, off_sigma + am) = static_cast<T>(dsig);

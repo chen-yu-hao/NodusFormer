@@ -18,7 +18,7 @@ def configure_relativistic_trainer(
     cfg: fc.FermiNetConfig,
     *,
     pyscf_mol: Optional[pyscf.gto.Mole] = None,
-    backend: str = "cuda",
+    backend: str = "auto",
     precision: str = "fp64",
     device_id: int = 0,
     seed: int = 42,
@@ -90,7 +90,15 @@ def configure_relativistic_trainer(
         else:
           scf_wf = target_obj
 
-  if backend.lower() == "cuda":
+  eff_backend = backend.lower()
+  if eff_backend == "auto":
+    eff_backend = (
+        "cuda"
+        if (fc.has_cuda_support() and fc.cuda_device_count() > 0)
+        else "cpu"
+    )
+
+  if eff_backend == "cuda":
     if not fc.has_cuda_support():
       raise RuntimeError("CUDA support is not compiled into `ferminet_cpp`.")
     trainer: Union[fc.Trainer, fc.GpuTrainer] = fc.GpuTrainer(
@@ -101,7 +109,7 @@ def configure_relativistic_trainer(
         verbose=verbose,
         write_outputs=write_outputs,
     )
-  elif backend.lower() == "cpu":
+  elif eff_backend == "cpu":
     trainer = fc.Trainer(
         cfg,
         seed=seed,
@@ -109,7 +117,9 @@ def configure_relativistic_trainer(
         write_outputs=write_outputs,
     )
   else:
-    raise ValueError(f"Unknown backend {backend!r}; expected 'cuda' or 'cpu'.")
+    raise ValueError(
+        f"Unknown backend {backend!r}; expected 'auto', 'cuda', or 'cpu'."
+    )
 
   if so_ecp_specs:
     trainer.set_custom_so_ecp(so_ecp_specs)

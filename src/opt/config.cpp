@@ -421,6 +421,24 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument("All-electron ZORA / Breit-Pauli cannot be combined with pseudopotentials");
     }
   }
+  const bool use_spinor_cfg =
+      (rh == "zora_so") || (rh == "so_ecp") || rc.spin_orbit || network.spinor;
+  const bool is_nodusformer_cfg =
+      (network.network_type == "nodusformer" || network.network_type == "fast_psiformer_lowrank");
+  if (use_spinor_cfg && is_nodusformer_cfg) {
+    throw std::invalid_argument(
+        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not 'nodusformer'");
+  }
+  if (is_nodusformer_cfg && network.jastrow == "spatial_ee") {
+    throw std::invalid_argument(
+        "network.jastrow='spatial_ee' is not supported with NodusFormer; use 'simple_ee' or 'none'");
+  }
+  if (use_spinor_cfg &&
+      (optim.optimizer == "kspring" || optim.optimizer == "ekspring" ||
+       optim.optimizer == "proximal_ekspring")) {
+    throw std::invalid_argument(
+        "2-component complex spinor wavefunctions support optim.optimizer in {'kfac', 'spring', 'adam', 'lamb', 'none'}");
+  }
   if (optim.ema_decay < 0.0 || optim.ema_decay >= 1.0) {
     throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
   }
@@ -657,6 +675,81 @@ std::string wd_mode_str(WeightDecayMode m) {
   return "nullspace";
 }
 
+EkfacMode parse_ekfac_mode(const std::string& s) {
+  if (s == "trace_matched") return EkfacMode::TraceMatched;
+  if (s == "floor_kfac") return EkfacMode::FloorKfac;
+  if (s == "raw") return EkfacMode::Raw;
+  throw std::invalid_argument("Unknown ekfac_mode: " + s);
+}
+
+std::string ekfac_mode_str(EkfacMode m) {
+  switch (m) {
+    case EkfacMode::TraceMatched: return "trace_matched";
+    case EkfacMode::FloorKfac: return "floor_kfac";
+    case EkfacMode::Raw: return "raw";
+  }
+  return "trace_matched";
+}
+
+void apply_symmetry_subconfig_path(SymmetrySubConfig& sc,
+                                   const std::string& field,
+                                   const std::string& raw_val) {
+  auto as_bool = [&]() { return raw_val == "true" || raw_val == "True" || raw_val == "1"; };
+  auto as_int = [&]() { return std::stoi(raw_val); };
+  auto as_dbl = [&]() { return std::stod(raw_val); };
+
+  if (field == "enabled") sc.enabled = as_bool();
+  else if (field == "weight") sc.weight = as_dbl();
+  else if (field == "omega_symm_var") sc.omega_symm_var = as_dbl();
+  else if (field == "equalize_residuals") sc.equalize_residuals = as_bool();
+  else if (field == "clip_log_ratio") sc.clip_log_ratio = as_dbl();
+  else if (field == "clip_symm_ratio") sc.clip_symm_ratio = as_dbl();
+  else if (field == "rollback_threshold") sc.rollback_threshold = as_dbl();
+  else if (field == "rollback_interval") sc.rollback_interval = as_int();
+  else if (field == "group") sc.group = raw_val;
+  else if (field == "irrep") sc.irrep = raw_val;
+  else if (field == "spin_flip") sc.spin_flip = as_bool();
+  else if (field == "spin_parity") sc.spin_parity = as_int();
+  else if (field == "primary_axis") sc.primary_axis = raw_val;
+  else if (field == "component") sc.component = as_int();
+  else if (field == "include_inversion") sc.include_inversion = as_bool();
+  else if (field == "use_c3_only") sc.use_c3_only = as_bool();
+  else if (field == "random_so3_weight") sc.random_so3_weight = as_dbl();
+  else if (field == "log_ratio_clip") sc.log_ratio_clip = as_dbl();
+  else if (field == "axis") sc.axis = as_int();
+  else if (field == "target") sc.target = as_dbl();
+  else if (field == "angle") sc.angle = as_dbl();
+  else if (field == "origin.0" || field == "origin_x") sc.origin[0] = as_dbl();
+  else if (field == "origin.1" || field == "origin_y") sc.origin[1] = as_dbl();
+  else if (field == "origin.2" || field == "origin_z") sc.origin[2] = as_dbl();
+  else throw std::invalid_argument("Unknown SymmetrySubConfig key: " + field);
+}
+
+void write_symmetry_subconfig_json(std::ostringstream& o, const SymmetrySubConfig& sc) {
+  o << "{\"enabled\": " << (sc.enabled ? "true" : "false")
+    << ", \"weight\": " << sc.weight
+    << ", \"omega_symm_var\": " << sc.omega_symm_var
+    << ", \"equalize_residuals\": " << (sc.equalize_residuals ? "true" : "false")
+    << ", \"clip_log_ratio\": " << sc.clip_log_ratio
+    << ", \"clip_symm_ratio\": " << sc.clip_symm_ratio
+    << ", \"rollback_threshold\": " << sc.rollback_threshold
+    << ", \"rollback_interval\": " << sc.rollback_interval
+    << ", \"group\": " << json_escape(sc.group)
+    << ", \"irrep\": " << json_escape(sc.irrep)
+    << ", \"spin_flip\": " << (sc.spin_flip ? "true" : "false")
+    << ", \"spin_parity\": " << sc.spin_parity
+    << ", \"primary_axis\": " << json_escape(sc.primary_axis)
+    << ", \"component\": " << sc.component
+    << ", \"include_inversion\": " << (sc.include_inversion ? "true" : "false")
+    << ", \"use_c3_only\": " << (sc.use_c3_only ? "true" : "false")
+    << ", \"random_so3_weight\": " << sc.random_so3_weight
+    << ", \"log_ratio_clip\": " << sc.log_ratio_clip
+    << ", \"axis\": " << sc.axis
+    << ", \"target\": " << sc.target
+    << ", \"angle\": " << sc.angle
+    << ", \"origin\": [" << sc.origin[0] << ", " << sc.origin[1] << ", " << sc.origin[2] << "]}";
+}
+
 void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::string& raw_val) {
   auto as_bool = [&]() {
     return raw_val == "true" || raw_val == "True" || raw_val == "1";
@@ -665,6 +758,23 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   auto as_i64 = [&]() { return static_cast<std::int64_t>(std::stoll(raw_val)); };
   auto as_u64 = [&]() { return static_cast<std::size_t>(std::stoull(raw_val)); };
   auto as_dbl = [&]() { return std::stod(raw_val); };
+  auto as_dbl_vec = [&]() {
+    std::vector<double> out;
+    std::string cur;
+    for (char ch : raw_val) {
+      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ' || ch == '\t') continue;
+      if (ch == ',') {
+        if (!cur.empty()) {
+          out.push_back(std::stod(cur));
+          cur.clear();
+        }
+      } else {
+        cur.push_back(ch);
+      }
+    }
+    if (!cur.empty()) out.push_back(std::stod(cur));
+    return out;
+  };
 
   if (key == "batch_size") cfg.batch_size = as_u64();
   else if (key == "use_x64") cfg.use_x64 = as_bool();
@@ -721,6 +831,8 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "mcmc.core_scale") cfg.mcmc.core_scale = as_dbl();
   else if (key == "mcmc.drift_damping") cfg.mcmc.drift_damping = raw_val;
   else if (key == "mcmc.max_drift_norm") cfg.mcmc.max_drift_norm = as_dbl();
+  else if (key == "mcmc.momentum_persistence") cfg.mcmc.momentum_persistence = as_dbl();
+  else if (key == "mcmc.metric_drift") cfg.mcmc.metric_drift = as_bool();
   else if (key == "mcmc.single_electron_steps") cfg.mcmc.single_electron_steps = as_int();
   else if (key == "mcmc.mtm_trials") cfg.mcmc.mtm_trials = as_int();
   else if (key == "smc.enabled") cfg.smc.enabled = as_bool();
@@ -769,6 +881,40 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
       cfg.network.psiformer.spin_in_backbone = as_bool() ? 1 : 0;
     }
   }
+  else if (key == "network.nodusformer.num_layers") cfg.network.nodusformer.num_layers = as_int();
+  else if (key == "network.nodusformer.embed_dim") cfg.network.nodusformer.embed_dim = as_int();
+  else if (key == "network.nodusformer.num_heads") cfg.network.nodusformer.num_heads = as_int();
+  else if (key == "network.nodusformer.heads_dim") cfg.network.nodusformer.heads_dim = as_int();
+  else if (key == "network.nodusformer.qk_dim") cfg.network.nodusformer.qk_dim = as_int();
+  else if (key == "network.nodusformer.use_layer_norm") cfg.network.nodusformer.use_layer_norm = as_bool();
+  else if (key == "network.nodusformer.lowrank_rank") cfg.network.nodusformer.lowrank_rank = as_int();
+  else if (key == "network.nodusformer.use_neural_pair_jastrow") cfg.network.nodusformer.use_neural_pair_jastrow = as_bool();
+  else if (key == "network.nodusformer.pair_jastrow_ctx_dim") cfg.network.nodusformer.pair_jastrow_ctx_dim = as_int();
+  else if (key == "network.nodusformer.pair_jastrow_hidden_dim") cfg.network.nodusformer.pair_jastrow_hidden_dim = as_int();
+  else if (key == "network.nodusformer.pair_jastrow_scale") cfg.network.nodusformer.pair_jastrow_scale = as_dbl();
+  else if (key == "network.nodusformer.pair_jastrow_r0") cfg.network.nodusformer.pair_jastrow_r0 = as_dbl();
+  else if (key == "network.nodusformer.dense_steps" || key == "network.nodusformer.mlp_hidden_dims") {
+    std::vector<int>& dst = (key == "network.nodusformer.dense_steps")
+                                ? cfg.network.nodusformer.dense_steps
+                                : cfg.network.nodusformer.mlp_hidden_dims;
+    dst.clear();
+    std::string cur;
+    for (char ch : raw_val) {
+      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ') continue;
+      if (ch == ',') {
+        if (!cur.empty()) {
+          dst.push_back(std::stoi(cur));
+          cur.clear();
+        }
+      } else {
+        cur.push_back(ch);
+      }
+    }
+    if (!cur.empty()) dst.push_back(std::stoi(cur));
+  }
+  else if (key.rfind("network.symmetry_projection.", 0) == 0) {
+    apply_symmetry_subconfig_path(cfg.network.symmetry_projection, key.substr(28), raw_val);
+  }
   // Optim:
   else if (key == "optim.objective") cfg.optim.objective = raw_val;
   else if (key == "optim.iterations") cfg.optim.iterations = as_i64();
@@ -815,9 +961,55 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
   else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
   else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
+  else if (key == "optim.ekspring.min_damping") cfg.optim.ekspring.damping.damping_min = as_dbl();
+  else if (key == "optim.ekspring.damping_mode") cfg.optim.ekspring.damping.mode = parse_damping_mode(raw_val);
+  else if (key == "optim.ekspring.cov_update_every") cfg.optim.ekspring.cov_update_every = as_int();
+  else if (key == "optim.ekspring.eig_update_every") cfg.optim.ekspring.eig_update_every = as_int();
+  else if (key == "optim.ekspring.use_ekfac") cfg.optim.ekspring.use_ekfac = as_bool();
+  else if (key == "optim.ekspring.ekfac_mode") cfg.optim.ekspring.ekfac_mode = parse_ekfac_mode(raw_val);
+  else if (key == "optim.ekspring.use_pi_damping") cfg.optim.ekspring.use_pi_damping = as_bool();
+  else if (key == "optim.ekspring.use_oos_trust_region") cfg.optim.ekspring.use_oos_trust_region = as_bool();
+  else if (key == "optim.ekspring.oos_subsample_size") cfg.optim.ekspring.oos_subsample_size = as_u64();
+  else if (key == "optim.ekspring.oos_fs_scale") cfg.optim.ekspring.oos_fs_scale = as_dbl();
+  else if (key == "optim.ekspring.momentum") cfg.optim.ekspring.momentum.mu = as_dbl();
+  else if (key == "optim.ekspring.momentum_init") cfg.optim.ekspring.momentum.mu_init = as_dbl();
+  else if (key == "optim.ekspring.momentum_warmup") cfg.optim.ekspring.momentum.warmup_steps = as_i64();
+  else if (key == "optim.ekspring.norm_constraint") cfg.optim.ekspring.norm_anneal.nc_init = as_dbl();
+  else if (key == "optim.ekspring.norm_constraint_min") cfg.optim.ekspring.norm_anneal.nc_min = as_dbl();
+  else if (key == "optim.ekspring.norm_constraint_anneal_steps") cfg.optim.ekspring.norm_anneal.anneal_steps = as_i64();
+  else if (key == "optim.ekspring.anti_windup_factor") cfg.optim.ekspring.anti_windup_factor = as_dbl();
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
+  else if (key == "optim.ekspring.geodesic_guard") {
+    const bool en = as_bool();
+    cfg.optim.ekspring.geodesic_guard.min_ess = en ? 0.85 : 0.0;
+    cfg.optim.ekspring.geodesic_guard.max_defect = en ? 0.5 : 0.0;
+  }
   else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
+  else if (key == "optim.basis_anchor.target_state") cfg.optim.basis_anchor.target_state = as_int();
+  else if (key == "optim.basis_anchor.basis") cfg.optim.basis_anchor.basis = raw_val;
+  else if (key == "optim.basis_anchor.estimator") cfg.optim.basis_anchor.estimator = raw_val;
+  else if (key == "optim.basis_anchor.guiding_weight") cfg.optim.basis_anchor.guiding_weight = as_dbl();
+  else if (key == "optim.basis_anchor.anchor_batch_size") cfg.optim.basis_anchor.anchor_batch_size = as_int();
+  else if (key == "optim.basis_anchor.pretrain_orbital_iterations") cfg.optim.basis_anchor.pretrain_orbital_iterations = as_int();
+  else if (key == "optim.basis_anchor.pretrain_iterations") cfg.optim.basis_anchor.pretrain_iterations = as_int();
+  else if (key == "optim.basis_anchor.pretrain_lr") cfg.optim.basis_anchor.pretrain_lr = as_dbl();
+  else if (key == "optim.basis_anchor.pretrain_wf_lr") cfg.optim.basis_anchor.pretrain_wf_lr = as_dbl();
+  else if (key == "optim.basis_anchor.clip_overlap") cfg.optim.basis_anchor.clip_overlap = as_dbl();
+  else if (key == "optim.basis_anchor.penalty_weights") cfg.optim.basis_anchor.penalty_weights = as_dbl_vec();
   else if (key == "optim.maxmin_anchor.enabled") cfg.optim.maxmin_anchor.enabled = as_bool();
+  else if (key == "optim.maxmin_anchor.subspace_dim") cfg.optim.maxmin_anchor.subspace_dim = as_int();
+  else if (key == "optim.maxmin_anchor.num_targets") cfg.optim.maxmin_anchor.num_targets = as_int();
+  else if (key == "optim.maxmin_anchor.stiefel_lr") cfg.optim.maxmin_anchor.stiefel_lr = as_dbl();
+  else if (key == "optim.maxmin_anchor.stiefel_steps") cfg.optim.maxmin_anchor.stiefel_steps = as_int();
+  else if (key == "optim.maxmin_anchor.retraction") cfg.optim.maxmin_anchor.retraction = raw_val;
+  else if (key == "optim.maxmin_anchor.penalty_weight") cfg.optim.maxmin_anchor.penalty_weight = as_dbl();
+  else if (key == "optim.maxmin_anchor.m_clip") cfg.optim.maxmin_anchor.m_clip = as_dbl();
+  else if (key == "optim.maxmin_anchor.anchor_batch_size") cfg.optim.maxmin_anchor.anchor_batch_size = as_int();
+  else if (key == "optim.vmc_overlap.overlap_penalty") cfg.optim.vmc_overlap.overlap_penalty = as_dbl();
+  else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = as_dbl_vec();
+  else if (key.rfind("optim.symmetry.", 0) == 0) {
+    apply_symmetry_subconfig_path(cfg.optim.symmetry, key.substr(15), raw_val);
+  }
   // Log, Pretrain, Observables, Debug:
   else if (key == "log.stats_frequency") cfg.log.stats_frequency = as_int();
   else if (key == "log.save_frequency") cfg.log.save_frequency = as_dbl();
@@ -836,6 +1028,9 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "observables.zora_scaled") cfg.observables.zora_scaled = as_bool();
   else if (key == "observables.bp_so_2e") cfg.observables.bp_so_2e = as_bool();
   else if (key == "observables.bp_so_2e_width") cfg.observables.bp_so_2e_width = as_dbl();
+  else if (key.rfind("observables.symmetry.", 0) == 0) {
+    apply_symmetry_subconfig_path(cfg.observables.symmetry, key.substr(21), raw_val);
+  }
   else if (key == "debug.deterministic") cfg.debug.deterministic = as_bool();
   else if (key == "debug.check_nan") cfg.debug.check_nan = as_bool();
   else {
@@ -886,6 +1081,40 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
   if (prefix == "network.psiformer.mlp_hidden_dims" && v.type == JsonVal::kArr) {
     cfg.network.psiformer.mlp_hidden_dims.clear();
     for (const auto& x : v.arr) cfg.network.psiformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
+    return;
+  }
+  if (prefix == "network.nodusformer.mlp_hidden_dims" && v.type == JsonVal::kArr) {
+    cfg.network.nodusformer.mlp_hidden_dims.clear();
+    for (const auto& x : v.arr) cfg.network.nodusformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
+    return;
+  }
+  if (prefix == "network.nodusformer.dense_steps" && v.type == JsonVal::kArr) {
+    cfg.network.nodusformer.dense_steps.clear();
+    for (const auto& x : v.arr) cfg.network.nodusformer.dense_steps.push_back(static_cast<int>(x.num));
+    return;
+  }
+  if (v.type == JsonVal::kArr && v.arr.size() == 3) {
+    if (prefix == "network.symmetry_projection.origin") {
+      cfg.network.symmetry_projection.origin = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
+      return;
+    }
+    if (prefix == "optim.symmetry.origin") {
+      cfg.optim.symmetry.origin = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
+      return;
+    }
+    if (prefix == "observables.symmetry.origin") {
+      cfg.observables.symmetry.origin = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
+      return;
+    }
+  }
+  if (prefix == "optim.basis_anchor.penalty_weights" && v.type == JsonVal::kArr) {
+    cfg.optim.basis_anchor.penalty_weights.clear();
+    for (const auto& x : v.arr) cfg.optim.basis_anchor.penalty_weights.push_back(x.num);
+    return;
+  }
+  if (prefix == "optim.vmc_overlap.weights" && v.type == JsonVal::kArr) {
+    cfg.optim.vmc_overlap.weights.clear();
+    for (const auto& x : v.arr) cfg.optim.vmc_overlap.weights.push_back(x.num);
     return;
   }
 
@@ -992,6 +1221,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"core_scale\": " << mcmc.core_scale
     << ", \"drift_damping\": " << json_escape(mcmc.drift_damping)
     << ", \"max_drift_norm\": " << mcmc.max_drift_norm
+    << ", \"momentum_persistence\": " << mcmc.momentum_persistence
+    << ", \"metric_drift\": " << (mcmc.metric_drift ? "true" : "false")
     << ", \"single_electron_steps\": " << mcmc.single_electron_steps
     << ", \"mtm_trials\": " << mcmc.mtm_trials
     << ", \"scale_by_nuclear_distance\": " << (mcmc.scale_by_nuclear_distance ? "true" : "false")
@@ -1037,7 +1268,31 @@ std::string FermiNetConfig::to_json() const {
     << ", \"residual_init_scale\": " << network.psiformer.residual_init_scale
     << ", \"spin_in_backbone\": "
     << (network.psiformer.spin_in_backbone < 0 ? "null"
-        : (network.psiformer.spin_in_backbone ? "true" : "false")) << "}\n  },\n";
+        : (network.psiformer.spin_in_backbone ? "true" : "false")) << "},\n";
+  o << "    \"nodusformer\": {\"num_layers\": " << network.nodusformer.num_layers
+    << ", \"embed_dim\": " << network.nodusformer.embed_dim
+    << ", \"num_heads\": " << network.nodusformer.num_heads
+    << ", \"heads_dim\": " << network.nodusformer.heads_dim
+    << ", \"qk_dim\": " << network.nodusformer.qk_dim
+    << ", \"use_layer_norm\": " << (network.nodusformer.use_layer_norm ? "true" : "false")
+    << ", \"lowrank_rank\": " << network.nodusformer.lowrank_rank
+    << ", \"use_neural_pair_jastrow\": " << (network.nodusformer.use_neural_pair_jastrow ? "true" : "false")
+    << ", \"pair_jastrow_ctx_dim\": " << network.nodusformer.pair_jastrow_ctx_dim
+    << ", \"pair_jastrow_hidden_dim\": " << network.nodusformer.pair_jastrow_hidden_dim
+    << ", \"pair_jastrow_scale\": " << network.nodusformer.pair_jastrow_scale
+    << ", \"pair_jastrow_r0\": " << network.nodusformer.pair_jastrow_r0
+    << ", \"mlp_hidden_dims\": [";
+  for (std::size_t i = 0; i < network.nodusformer.mlp_hidden_dims.size(); ++i) {
+    o << (i ? ", " : "") << network.nodusformer.mlp_hidden_dims[i];
+  }
+  o << "], \"dense_steps\": [";
+  for (std::size_t i = 0; i < network.nodusformer.dense_steps.size(); ++i) {
+    o << (i ? ", " : "") << network.nodusformer.dense_steps[i];
+  }
+  o << "]},\n";
+  o << "    \"symmetry_projection\": ";
+  write_symmetry_subconfig_json(o, network.symmetry_projection);
+  o << "\n  },\n";
 
   o << "  \"optim\": {\n";
   o << "    \"objective\": " << json_escape(optim.objective)
@@ -1078,9 +1333,35 @@ std::string FermiNetConfig::to_json() const {
   o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
     << ", \"alpha\": " << optim.ekspring.alpha.alpha
     << ", \"damping\": " << optim.ekspring.damping.damping
-    << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false") << "},\n";
-  o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false") << "},\n";
-  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false") << "}\n  },\n";
+    << ", \"min_damping\": " << optim.ekspring.damping.damping_min
+    << ", \"use_ekfac\": " << (optim.ekspring.use_ekfac ? "true" : "false")
+    << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.ekspring.ekfac_mode))
+    << ", \"use_pi_damping\": " << (optim.ekspring.use_pi_damping ? "true" : "false")
+    << ", \"use_oos_trust_region\": " << (optim.ekspring.use_oos_trust_region ? "true" : "false")
+    << ", \"oos_subsample_size\": " << optim.ekspring.oos_subsample_size
+    << ", \"oos_fs_scale\": " << optim.ekspring.oos_fs_scale
+    << ", \"eig_update_every\": " << optim.ekspring.eig_update_every
+    << ", \"cov_update_every\": " << optim.ekspring.cov_update_every
+    << ", \"momentum\": " << optim.ekspring.momentum.mu
+    << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
+    << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min
+    << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
+    << ", \"geodesic_guard\": "
+    << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
+         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false") << "},\n";
+  o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false")
+    << ", \"target_state\": " << optim.basis_anchor.target_state
+    << ", \"anchor_batch_size\": " << optim.basis_anchor.anchor_batch_size
+    << ", \"pretrain_orbital_iterations\": " << optim.basis_anchor.pretrain_orbital_iterations
+    << ", \"pretrain_iterations\": " << optim.basis_anchor.pretrain_iterations
+    << ", \"clip_overlap\": " << optim.basis_anchor.clip_overlap << "},\n";
+  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false")
+    << ", \"subspace_dim\": " << optim.maxmin_anchor.subspace_dim
+    << ", \"num_targets\": " << optim.maxmin_anchor.num_targets
+    << ", \"penalty_weight\": " << optim.maxmin_anchor.penalty_weight << "},\n";
+  o << "    \"symmetry\": ";
+  write_symmetry_subconfig_json(o, optim.symmetry);
+  o << "\n  },\n";
 
   o << "  \"log\": {\"stats_frequency\": " << log.stats_frequency
     << ", \"save_frequency\": " << log.save_frequency
@@ -1105,7 +1386,10 @@ std::string FermiNetConfig::to_json() const {
   }
   o << ", \"zora_scaled\": " << (observables.zora_scaled ? "true" : "false")
     << ", \"bp_so_2e\": " << (observables.bp_so_2e ? "true" : "false")
-    << ", \"bp_so_2e_width\": " << observables.bp_so_2e_width << "},\n";
+    << ", \"bp_so_2e_width\": " << observables.bp_so_2e_width
+    << ", \"symmetry\": ";
+  write_symmetry_subconfig_json(o, observables.symmetry);
+  o << "},\n";
   o << "  \"debug\": {\"deterministic\": " << (debug.deterministic ? "true" : "false")
     << ", \"check_nan\": " << (debug.check_nan ? "true" : "false") << "}\n";
   o << "}\n";
@@ -1327,6 +1611,14 @@ FermiNetConfig make_li_wqmc() {
 void apply_psiformer_preset(FermiNetConfig& cfg) {
   cfg.network.network_type = "psiformer";
   cfg.network.full_det = true;
+  cfg.network.jastrow = "simple_ee";
+  cfg.sync_subconfigs();
+}
+
+void apply_nodusformer_preset(FermiNetConfig& cfg) {
+  cfg.network.network_type = "nodusformer";
+  cfg.network.full_det = true;
+  cfg.network.rescale_inputs = true;
   cfg.network.jastrow = "simple_ee";
   cfg.sync_subconfigs();
 }

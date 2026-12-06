@@ -435,7 +435,14 @@ void test_spinor_jet_vjp_and_symmetries() {
       wf.eval_param_grad_with_spins(R.matrix_view(), spins, ore.data(), oim.data(), arena, nullptr);
       const std::size_t stride = std::max<std::size_t>(1, P / 40);
       constexpr double hp = 1e-6;
-      for (std::size_t idx = 0; idx < P; idx += stride) {
+      std::vector<std::size_t> check_indices;
+      for (std::size_t idx = 0; idx < P; idx += stride) check_indices.push_back(idx);
+      const std::size_t env_len = sys.num_atoms() * wf.env_meta().n_orb;
+      for (std::size_t k = 0; k < env_len; ++k) {
+        check_indices.push_back(wf.env_meta().off_pi + k);
+        check_indices.push_back(wf.env_meta().off_sigma + k);
+      }
+      for (std::size_t idx : check_indices) {
         std::vector<double> tp = theta0, tm = theta0;
         tp[idx] += hp;
         tm[idx] -= hp;

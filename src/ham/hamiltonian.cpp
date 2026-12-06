@@ -28,11 +28,6 @@ bool is_ph_alias(const std::string& spec) {
   return lower_trim(spec) == "ph";
 }
 
-bool is_gen_ecp_alias(const std::string& spec) {
-  const std::string k = lower_trim(spec);
-  return k == "gen_ecp" || k == "gen-ecp" || k == "gen_ph" || k == "gen-ph" || k == "genph";
-}
-
 }  // namespace
 
 std::complex<double> compute_euclidean_kinetic_from_jet(std::size_t coord_dim,
@@ -235,10 +230,10 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
       apply_core_reduction(atom, ph_d.core_electrons);
       ph_indices.push_back(ia);
       atom_replaces_obc_coulomb_[ia] = true;
-    } else if (is_gen_ecp_alias(spec_str) || spec_str.find(".json") != std::string::npos ||
+    } else if (is_builtin_gen_ecp_preset(spec_str) || spec_str.find(".json") != std::string::npos ||
                spec_str.find('{') != std::string::npos) {
-      owned_gen_specs_[ia] = is_gen_ecp_alias(spec_str)
-                                 ? load_builtin_gen_ecp(canon)
+      owned_gen_specs_[ia] = is_builtin_gen_ecp_preset(spec_str)
+                                 ? load_builtin_gen_ecp_preset(spec_str, canon)
                                  : parse_gen_ecp_json(spec_str, canon);
       gen_ptrs[ia] = &owned_gen_specs_[ia];
       apply_core_reduction(atom, owned_gen_specs_[ia].core_electrons);
@@ -276,6 +271,14 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
   ph_table_ = PHTable(eff_sys_, ph_indices);
   gen_mass_table_ = GenMassTable(eff_sys_, gen_ptrs, 1e-12);
   gen_erf_table_ = GenErfLocalTable(eff_sys_, gen_ptrs, opts_.pp_options.local_cutoff_tol);
+
+  if (opts_.fde.has_value()) {
+    if (eff_sys_.pbc.enabled && opts_.fde->enabled()) {
+      throw std::invalid_argument(
+          "LocalEnergyEvaluator: FDE embedding potential is only supported for OBC (!pbc.enabled)");
+    }
+    fde_eval_ = FDEEvaluator(*opts_.fde);
+  }
 
   if (opts_.relativistic == RelativisticHamiltonianKind::kZora ||
       opts_.relativistic == RelativisticHamiltonianKind::kZoraSo) {
@@ -330,6 +333,9 @@ void LocalEnergyEvaluator::eval_local_potentials(core::ConstMatrixView R,
     } else {
       v_ei_or_local_out = potential_electron_nuclear_obc(eff_sys_, R);
     }
+    if (fde_eval_.active()) {
+      v_ei_or_local_out += fde_eval_.eval_total(R);
+    }
     return;
   }
 
@@ -344,6 +350,7 @@ void LocalEnergyEvaluator::eval_local_potentials(core::ConstMatrixView R,
                                      : potential_electron_nuclear_obc(rem_sys, R);
   if (ph_table_.active()) v_loc += ph_table_.eval_local_obc(R);
   if (gen_erf_table_.active()) v_loc += gen_erf_table_.eval_local_obc(R);
+  if (fde_eval_.active()) v_loc += fde_eval_.eval_total(R);
   v_ei_or_local_out = v_loc;
 }
 

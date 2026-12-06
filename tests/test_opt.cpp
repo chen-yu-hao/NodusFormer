@@ -30,6 +30,10 @@
 #include "ferminet/system.hpp"
 #include "ferminet/wavefunction.hpp"
 
+#ifndef FERMINET_GOLDEN_DIR
+#define FERMINET_GOLDEN_DIR "../tests/golden/data"
+#endif
+
 namespace {
 
 using namespace ferminet;
@@ -984,6 +988,10 @@ void test_ekspring_traps_and_sign_invariance() {
   //   -> On null mode `sigma = 0` (`O_sub == 0`): `G(0) = (1 + rho*(1-mu)) / (rho*(1-mu)) = 1.025 / 0.025 = 41.0`!
   {
     EkSpringConfig gcfg = cfg;
+    gcfg.alpha.alpha = 0.8;
+    gcfg.use_ekfac = false;
+    gcfg.use_pi_damping = false;
+    gcfg.use_oos_trust_region = false;
     gcfg.momentum = {0.9, 0.9, 0};
     gcfg.momentum_gain_mode = MomentumGainMode::Calibrated;
     gcfg.trust_region_mode = TrustRegionMetric::None;
@@ -1005,6 +1013,53 @@ void test_ekspring_traps_and_sign_invariance() {
     for (std::size_t j = 0; j < P; ++j) {
       REQUIRE_NEAR(gopt.state().velocity[j], 1025.0, 1.0e-7, "EK-SPRING calibrated stationary gain G(0)");
     }
+  }
+
+  // Verify EK-SPRING v2 upgrades:
+  //   1. Trace-matched EKFAC block-trace preservation (`sum_{block} cal == sum_{block} kfac_diag`)
+  //      and `dim <= 1` block exact KFAC fallback.
+  //   2. 1D pi-adjusted cross-damping (`m_cross >= id_w`, strictly > id_w on Kronecker blocks).
+  //   3. Out-of-sample empirical Fubini-Study trust region (`oos_fs_norm <= sqrt(nc) * oos_fs_scale`).
+  {
+    std::vector<double> kfac_diag(P, 0.0), m_cross(P, 0.0), ek_cal(P, 0.0);
+    opt_a.estimator().extract_kfac_diag(kfac_diag.data());
+    opt_a.estimator().compute_pi_damping_cross(kfac_diag.data(), 1.0e-3, m_cross.data());
+    opt_a.estimator().calibrate_ekfac_diag(opt_a.state().ekfac_diag_ema.data(), kfac_diag.data(),
+                                           EkfacMode::TraceMatched, ek_cal.data());
+    bool saw_pi_gt_id = false;
+    for (std::size_t j = 0; j < P; ++j) {
+      REQUIRE_TRUE(m_cross[j] >= 1.0e-3 - 1.0e-15, "pi-damping cross term >= id_w");
+      if (m_cross[j] > 1.0e-3 + 1.0e-9) saw_pi_gt_id = true;
+    }
+    REQUIRE_TRUE(saw_pi_gt_id, "pi-damping cross term must exceed id_w on Kronecker blocks");
+    for (const auto& blk : wf_a.param_blocks()) {
+      double tr_k = 0.0, tr_c = 0.0;
+      for (std::size_t k = 0; k < blk.size; ++k) {
+        tr_k += kfac_diag[blk.offset + k];
+        tr_c += ek_cal[blk.offset + k];
+      }
+      if (tr_k > 1.0e-12) {
+        REQUIRE_NEAR(tr_c, tr_k, 1.0e-11 * std::max(1.0, tr_k), "TraceMatched preserves block trace");
+      }
+    }
+
+    EkSpringConfig oos_cfg;
+    oos_cfg.subsample_size = r;
+    oos_cfg.use_ekfac = true;
+    oos_cfg.ekfac_mode = EkfacMode::TraceMatched;
+    oos_cfg.use_pi_damping = true;
+    oos_cfg.use_oos_trust_region = true;
+    oos_cfg.oos_fs_scale = 0.25;
+    oos_cfg.norm_anneal = {1.0e-4, 1.0e-4, 1};
+    oos_cfg.lr = {1.0, 0.0, 10000.0};
+    oos_cfg.use_geodesic = false;
+    FiveBlockSyntheticWavefunction wf_oos(false, 4242);
+    EkSpringOptimizer oos_opt(oos_cfg, wf_oos.param_blocks(), P, p0.data());
+    const OptimizerStepStats oos_st =
+        oos_opt.step_wavefunction(wf_oos, pos.matrix_view(), el_re.data(), nullptr, 303, 2);
+    const double oos_lim = std::sqrt(1.0e-4) * oos_cfg.oos_fs_scale;
+    REQUIRE_TRUE(std::isfinite(oos_st.oos_fs_norm) && oos_st.oos_fs_norm <= oos_lim + 1.0e-12,
+                 "EK-SPRING v2 OOS FS trust region must bound oos_fs_norm");
   }
 }
 
@@ -1030,12 +1085,22 @@ void test_config_checkpoint_and_stats() {
   FermiNetConfig cfg = presets::make_ch4();
   cfg.apply_cli_override("--config.optim.optimizer=spring");
   cfg.apply_cli_override("--config.optim.spring.rnc_order=3");
+  cfg.apply_cli_override("--config.optim.ekspring.ekfac_mode=floor_kfac");
+  cfg.apply_cli_override("--config.optim.ekspring.oos_fs_scale=1.8");
+  cfg.apply_cli_override("--config.mcmc.kernel=unr_ghmc");
+  cfg.apply_cli_override("--config.mcmc.momentum_persistence=0.72");
+  cfg.apply_cli_override("--config.mcmc.metric_drift=true");
   cfg.apply_cli_override("--config.batch_size=512");
   const std::string js = cfg.to_json();
   const FermiNetConfig cfg2 = FermiNetConfig::from_json(js);
   REQUIRE_TRUE(cfg2.batch_size == 512 &&
                    cfg2.optim.optimizer == "spring" &&
                    cfg2.optim.spring.rnc.order == 3 &&
+                   cfg2.optim.ekspring.ekfac_mode == EkfacMode::FloorKfac &&
+                   std::abs(cfg2.optim.ekspring.oos_fs_scale - 1.8) < 1e-12 &&
+                   cfg2.mcmc.kernel == "unr_ghmc" &&
+                   std::abs(cfg2.mcmc.momentum_persistence - 0.72) < 1e-12 &&
+                   cfg2.mcmc.metric_drift &&
                    cfg2.system.molecule.size() == 5,
                "FermiNetConfig JSON round-trip");
 
@@ -1060,7 +1125,7 @@ void test_config_checkpoint_and_stats() {
   }
 
   // 8d. `.npz` Checkpointer round-trip, `t_init = t + 1`, walker resize & cross-optimizer fallback:
-  const std::string tmp_dir = "./tmp_ckpt_test";
+  const std::string tmp_dir = (std::filesystem::temp_directory_path() / "ferminet_cpp_tmp_ckpt_test").string();
   std::filesystem::remove_all(tmp_dir);
   {
     CheckpointPayload pay;

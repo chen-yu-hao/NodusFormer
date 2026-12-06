@@ -18,6 +18,10 @@
 #include "ferminet/cuda/opt.hpp"
 #include "ferminet/opt/optimizers.hpp"
 
+#ifndef FERMINET_GOLDEN_DIR
+#define FERMINET_GOLDEN_DIR "../tests/golden/data"
+#endif
+
 namespace {
 
 using namespace ferminet;
@@ -606,6 +610,226 @@ void test_adam_and_lamb_gpu(CudaContext& ctx) {
 }
 
 // =============================================================================
+// Test 5: Multi-Step GPU K-SPRING & EK-SPRING v2 Parity vs CPU (All 5 Block Types)
+//         + Exact GPU +/-1 Eigenvector Sign-Flip Invariance
+// =============================================================================
+
+void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
+  std::vector<ParamBlockMeta> blocks(5);
+  blocks[0] = {"rep_dense", 0, 56, 6, 8, 2, true, 48, true, ParamBlockType::RepeatedDenseKronecker, {6, 8}};
+  blocks[1] = {"scale_shift", 56, 16, 16, 1, 2, false, 0, false, ParamBlockType::ScaleShiftDiagonal, {16}};
+  blocks[2] = {"dense_nobias", 72, 96, 12, 8, 1, false, 0, true, ParamBlockType::DenseKronecker, {12, 8}};
+  blocks[3] = {"qmc_env", 168, 72, 3, 12, 2, false, 0, false, ParamBlockType::QmcBlockedDense, {3, 3, 2, 4}};
+  blocks[4] = {"jastrow_diag", 240, 10, 10, 1, 1, false, 0, false, ParamBlockType::Diagonal, {10}};
+  const std::size_t P = 256;
+  const std::size_t B = 32;
+  const std::size_t r = 12;
+
+  core::PCG64 rng(202607);
+  std::vector<double> init_p(P);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.2);
+
+  // 5a. K-SPRING GPU vs CPU (including mean_score_weight gauge lock)
+  KSpringConfig kscfg;
+  kscfg.lr = {0.04, 1.0, 1000.0};
+  kscfg.subsample_size = r;
+  kscfg.alpha = {0.65, AlphaScheduleMode::Fixed, 0.2, 1.0, 1000.0};
+  kscfg.momentum = 0.85;
+  kscfg.damping.damping = 1.0e-3;
+  kscfg.norm_constraint = 2.0e-3;
+  kscfg.mean_score_weight = 0.8;
+  kscfg.cov_update_every = 1;
+  kscfg.invert_every = 1;
+
+  std::vector<double> p_ks_cpu = init_p;
+  KSpringOptimizer ks_cpu(kscfg, blocks, P, p_ks_cpu.data());
+  DeviceBuffer<double> d_pks64;
+  d_pks64.upload(init_p.data(), P, ctx.stream());
+  GpuKSpringOptimizer<double> ks_gpu64(kscfg, blocks, P, &ctx, d_pks64.data());
+  GpuKfacStats<double> ks_stats64(ctx, blocks, P);
+
+  const auto init_f32 = to_vec_T<float>(init_p);
+  DeviceBuffer<float> d_pks32;
+  d_pks32.upload(init_f32.data(), P, ctx.stream());
+  GpuKSpringOptimizer<float> ks_gpu32(kscfg, blocks, P, &ctx, d_pks32.data());
+  GpuKfacStats<float> ks_stats32(ctx, blocks, P);
+
+  // 5b. EK-SPRING v2 GPU vs CPU (EK_tm + 1D pi-damping + OOS FS trust region)
+  EkSpringConfig ekcfg;
+  ekcfg.lr = {0.04, 1.0, 1000.0};
+  ekcfg.subsample_size = r;
+  ekcfg.alpha = {0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 1000.0};
+  ekcfg.momentum = {0.90, 0.70, 5};
+  ekcfg.damping.damping = 1.0e-3;
+  ekcfg.damping.mode = DampingMode::Adaptive;
+  ekcfg.damping.damping_min = 5.0e-4;
+  ekcfg.cov_update_every = 1;
+  ekcfg.eig_update_every = 25;
+  ekcfg.use_ekfac = true;
+  ekcfg.ekfac_mode = EkfacMode::TraceMatched;
+  ekcfg.use_pi_damping = true;
+  ekcfg.use_oos_trust_region = true;
+  ekcfg.oos_fs_scale = 2.2;
+  ekcfg.use_geodesic = false;
+
+  std::vector<double> p_ek_cpu = init_p;
+  EkSpringOptimizer ek_cpu(ekcfg, blocks, P, p_ek_cpu.data());
+  DeviceBuffer<double> d_pek64, d_pek64_flip;
+  d_pek64.upload(init_p.data(), P, ctx.stream());
+  d_pek64_flip.upload(init_p.data(), P, ctx.stream());
+  GpuEkSpringOptimizer<double> ek_gpu64(ekcfg, blocks, P, &ctx, d_pek64.data());
+  GpuEkSpringOptimizer<double> ek_gpu64_flip(ekcfg, blocks, P, &ctx, d_pek64_flip.data());
+
+  DeviceBuffer<float> d_pek32;
+  d_pek32.upload(init_f32.data(), P, ctx.stream());
+  GpuEkSpringOptimizer<float> ek_gpu32(ekcfg, blocks, P, &ctx, d_pek32.data());
+
+  for (int step = 0; step < 4; ++step) {
+    ks_cpu.estimator().begin_batch();
+    ek_cpu.estimator().begin_batch();
+    ks_stats64.zero_batch(ctx);
+    ks_stats32.zero_batch(ctx);
+
+    core::Tensor<double> X0({B * 2, 6}, false), dY0({B * 2, 8}, false), W0({6, 8}, true);
+    core::Tensor<double> X2({B, 12}, false), dY2({B, 8}, false), W2({12, 8}, true);
+    core::Tensor<double> ae0({B * 2, 3}, false), du0({B * 2, 12}, false), Wq({3, 12}, true);
+    core::Tensor<double> ae1({B * 2, 3}, false), du1({B * 2, 12}, false);
+    core::Tensor<double> d_ss({B, 16}, false), d_jd({B, 10}, false);
+    core::Tensor<double> O_sub({r, P}, false), O_oos({r, P}, false);
+    std::vector<double> grad_step(P);
+
+    rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
+    rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.3);
+    rng.fill_normal(X2.data(), X2.size(), 0.0, 0.5);
+    rng.fill_normal(dY2.data(), dY2.size(), 0.0, 0.3);
+    rng.fill_normal(ae0.data(), ae0.size(), 0.0, 0.6);
+    rng.fill_normal(du0.data(), du0.size(), 0.0, 0.2);
+    rng.fill_normal(ae1.data(), ae1.size(), 0.0, 0.6);
+    rng.fill_normal(du1.data(), du1.size(), 0.0, 0.2);
+    rng.fill_normal(d_ss.data(), d_ss.size(), 0.0, 0.25);
+    rng.fill_normal(d_jd.data(), d_jd.size(), 0.0, 0.25);
+    rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.2);
+    rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.2);
+    rng.fill_normal(grad_step.data(), P, 0.0, 0.08);
+
+    for (std::size_t b = 0; b < B; ++b) {
+      ks_cpu.estimator().accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true,
+                                          dY0.matrix_view().row_slice(2 * b, 2));
+      ks_cpu.estimator().accumulate_diagonal(1, d_ss.matrix_view().row_ptr(b), nullptr, 16);
+      ks_cpu.estimator().accumulate_dense(2, X2.matrix_view().row_slice(b, 1), false,
+                                          dY2.matrix_view().row_slice(b, 1));
+      ks_cpu.estimator().accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2),
+                                                      du0.matrix_view().row_slice(2 * b, 2));
+      ks_cpu.estimator().accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2),
+                                                      du1.matrix_view().row_slice(2 * b, 2));
+      ks_cpu.estimator().accumulate_diagonal(4, d_jd.matrix_view().row_ptr(b), nullptr, 10);
+
+      ek_cpu.estimator().accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true,
+                                          dY0.matrix_view().row_slice(2 * b, 2));
+      ek_cpu.estimator().accumulate_diagonal(1, d_ss.matrix_view().row_ptr(b), nullptr, 16);
+      ek_cpu.estimator().accumulate_dense(2, X2.matrix_view().row_slice(b, 1), false,
+                                          dY2.matrix_view().row_slice(b, 1));
+      ek_cpu.estimator().accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2),
+                                                      du0.matrix_view().row_slice(2 * b, 2));
+      ek_cpu.estimator().accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2),
+                                                      du1.matrix_view().row_slice(2 * b, 2));
+      ek_cpu.estimator().accumulate_diagonal(4, d_jd.matrix_view().row_ptr(b), nullptr, 10);
+    }
+
+    ks_cpu.step_from_subsample(p_ks_cpu.data(), grad_step.data(), O_sub.matrix_view(), {}, B, true,
+                               -2.9, 0.08);
+    ek_cpu.step_from_subsample(p_ek_cpu.data(), grad_step.data(), O_sub.matrix_view(), {}, B, true,
+                               -2.9, 0.08, nullptr, nullptr, nullptr, false, O_oos.matrix_view(),
+                               {});
+
+    auto feed_stats = [&](auto& gstats, auto tag) {
+      using Scalar = decltype(tag);
+      auto up = [&](const double* ptr, std::size_t sz) {
+        DeviceBuffer<Scalar> buf;
+        const auto v = to_vec_T<Scalar>(std::vector<double>(ptr, ptr + sz));
+        buf.upload(v.data(), sz, ctx.stream());
+        return buf;
+      };
+      auto dX0 = up(X0.data(), X0.size()), ddY0 = up(dY0.data(), dY0.size()), dW0 = up(W0.data(), W0.size());
+      auto dX2 = up(X2.data(), X2.size()), ddY2 = up(dY2.data(), dY2.size()), dW2 = up(W2.data(), W2.size());
+      auto dae0 = up(ae0.data(), ae0.size()), ddu0 = up(du0.data(), du0.size()), dWq = up(Wq.data(), Wq.size());
+      auto dae1 = up(ae1.data(), ae1.size()), ddu1 = up(du1.data(), du1.size());
+      auto ddss = up(d_ss.data(), d_ss.size()), ddjd = up(d_jd.data(), d_jd.size());
+      cuda_linear_vjp_batched<Scalar>(ctx, dX0.matrix_view(B * 2, 6), B, 2, dW0.matrix_view(6, 8),
+                                      ddY0.matrix_view(B * 2, 8), {}, {}, nullptr, false, false,
+                                      gstats.dense_A_view(0), gstats.dense_G_view(0), true);
+      gstats.accumulate_diagonal_from_scores(ctx, 1, ddss.matrix_view(B, 16), true);
+      cuda_linear_vjp_batched<Scalar>(ctx, dX2.matrix_view(B, 12), B, 1, dW2.matrix_view(12, 8),
+                                      ddY2.matrix_view(B, 8), {}, {}, nullptr, false, false,
+                                      gstats.dense_A_view(2), gstats.dense_G_view(2), false);
+      cuda_linear_vjp_batched<Scalar>(ctx, dae0.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                      ddu0.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                      gstats.qmc_atom_A_view(3, 0), gstats.qmc_atom_G_view(3, 0),
+                                      false);
+      cuda_linear_vjp_batched<Scalar>(ctx, dae1.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                      ddu1.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                      gstats.qmc_atom_A_view(3, 1), gstats.qmc_atom_G_view(3, 1),
+                                      false);
+      gstats.accumulate_diagonal_from_scores(ctx, 4, ddjd.matrix_view(B, 10), true);
+    };
+    feed_stats(ks_stats64, double(0));
+    feed_stats(ks_stats32, float(0));
+
+    DeviceBuffer<double> d_g64, d_Osub64, d_Ooos64;
+    d_g64.upload(grad_step.data(), P, ctx.stream());
+    d_Osub64.upload(O_sub.data(), r * P, ctx.stream());
+    d_Ooos64.upload(O_oos.data(), r * P, ctx.stream());
+    const auto v64 = ks_stats64.views(1.0);
+    ks_gpu64.step_from_subsample(ctx, d_pks64.data(), d_g64.data(), d_Osub64.matrix_view(r, P),
+                                 v64, B, -2.9, 0.08);
+    ek_gpu64.step_from_subsample(ctx, d_pek64.data(), d_g64.data(), d_Osub64.matrix_view(r, P),
+                                 v64, B, -2.9, 0.08, false, d_Ooos64.matrix_view(r, P));
+    if (step == 1) {
+      for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+        ek_gpu64_flip.curvature().flip_eigenbasis_signs_for_test(ctx, bi, 0xFACEULL + bi);
+      }
+    }
+    ek_gpu64_flip.step_from_subsample(ctx, d_pek64_flip.data(), d_g64.data(),
+                                      d_Osub64.matrix_view(r, P), v64, B, -2.9, 0.08, false,
+                                      d_Ooos64.matrix_view(r, P));
+
+    const auto g32 = to_vec_T<float>(grad_step);
+    const auto Osub32 = to_vec_T<float>(std::vector<double>(O_sub.data(), O_sub.data() + r * P));
+    const auto Ooos32 = to_vec_T<float>(std::vector<double>(O_oos.data(), O_oos.data() + r * P));
+    DeviceBuffer<float> d_g32, d_Osub32, d_Ooos32;
+    d_g32.upload(g32.data(), P, ctx.stream());
+    d_Osub32.upload(Osub32.data(), r * P, ctx.stream());
+    d_Ooos32.upload(Ooos32.data(), r * P, ctx.stream());
+    const auto v32 = ks_stats32.views(1.0);
+    ks_gpu32.step_from_subsample(ctx, d_pks32.data(), d_g32.data(), d_Osub32.matrix_view(r, P),
+                                 v32, B, -2.9, 0.08);
+    ek_gpu32.step_from_subsample(ctx, d_pek32.data(), d_g32.data(), d_Osub32.matrix_view(r, P),
+                                 v32, B, -2.9, 0.08, false, d_Ooos32.matrix_view(r, P));
+  }
+
+  const auto out_ks64 = download_as_f64(ctx, d_pks64);
+  const auto out_ks32 = download_as_f64(ctx, d_pks32);
+  const auto out_ek64 = download_as_f64(ctx, d_pek64);
+  const auto out_ek64_flip = download_as_f64(ctx, d_pek64_flip);
+  const auto out_ek32 = download_as_f64(ctx, d_pek32);
+
+  const double ks_err64 = max_abs_diff(out_ks64.data(), p_ks_cpu.data(), P);
+  const double ks_err32 = max_abs_diff(out_ks32.data(), p_ks_cpu.data(), P);
+  const double ek_err64 = max_abs_diff(out_ek64.data(), p_ek_cpu.data(), P);
+  const double ek_flip_err = max_abs_diff(out_ek64.data(), out_ek64_flip.data(), P);
+  const double ek_err32 = max_abs_diff(out_ek32.data(), p_ek_cpu.data(), P);
+
+  std::printf(
+      "  [K-SPRING & EK-SPRING v2] K-SPRING(FP64=%.3e, FP32=%.3e) | EK-SPRING v2(FP64=%.3e, FP32=%.3e, sign_flip=%.3e)\n",
+      ks_err64, ks_err32, ek_err64, ek_err32, ek_flip_err);
+  REQUIRE_TRUE(ks_err64 < 1.0e-11, "GPU FP64 K-SPRING error >= 1e-11");
+  REQUIRE_TRUE(ks_err32 < 1.0e-4, "GPU FP32 K-SPRING error >= 1e-4");
+  REQUIRE_TRUE(ek_err64 < 1.0e-11, "GPU FP64 EK-SPRING v2 error >= 1e-11");
+  REQUIRE_TRUE(ek_flip_err < 1.0e-13, "GPU EK-SPRING v2 +/-1 eigenvector sign-flip invariance violated");
+  REQUIRE_TRUE(ek_err32 < 1.0e-4, "GPU FP32 EK-SPRING v2 error >= 1e-4");
+}
+
+// =============================================================================
 // Benchmark Suite on RTX 4090 (`B = 256, 1024, 4096` x `P = 664k, 1.70M`)
 // =============================================================================
 
@@ -830,6 +1054,9 @@ int main() {
 
   test_adam_and_lamb_gpu(ctx);
   std::printf("[PASS] 4. Multi-step GPU Adam & LAMB exact Optax parity (FP64 & FP32)\n");
+
+  test_kspring_and_ekspring_v2_gpu(ctx);
+  std::printf("[PASS] 5. Multi-step GPU K-SPRING & EK-SPRING v2 (EK_tm+pi+OOS+sign-flip, FP64 & FP32)\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");

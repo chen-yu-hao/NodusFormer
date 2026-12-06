@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -253,10 +254,14 @@ class MiniJsonParser {
       v.bval = false;
       return v;
     }
-    // Number
-    std::size_t end_idx = 0;
-    const double d = std::stod(s_.substr(pos_), &end_idx);
-    pos_ += end_idx;
+    // Number (zero-copy via strtod)
+    const char* start = s_.c_str() + pos_;
+    char* end_ptr = nullptr;
+    const double d = std::strtod(start, &end_ptr);
+    if (end_ptr == start) {
+      throw std::invalid_argument("Expected JSON number");
+    }
+    pos_ = static_cast<std::size_t>(end_ptr - s_.c_str());
     MiniJsonVal v;
     v.type = MiniJsonVal::kNum;
     v.num = d;
@@ -350,6 +355,68 @@ double GenECPElementSpec::min_eigenvalue(double r_max, std::size_t n_grid) const
   return lam_min;
 }
 
+namespace {
+
+std::string normalize_gen_preset_key(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (std::isspace(ch)) continue;
+    char c = static_cast<char>(std::tolower(ch));
+    if (c == '-') c = '_';
+    out.push_back(c);
+  }
+  return out;
+}
+
+GenECPElementSpec decode_raw_gen_entry(const detail::RawGenECPEntry& r) {
+  GenECPElementSpec sp;
+  sp.symbol = r.symbol;
+  sp.core_electrons = r.core_electrons;
+  sp.z_eff = r.z_eff;
+  if (r.has_erf_alpha) sp.erf_alpha = r.erf_alpha;
+  sp.a_terms.reserve(r.n_a_terms);
+  for (std::size_t k = 0; k < r.n_a_terms; ++k) {
+    sp.a_terms.push_back(
+        GenPolyGaussianTerm{r.a_terms[k].power, r.a_terms[k].alpha, r.a_terms[k].coeff});
+  }
+  sp.g_terms.reserve(r.n_g_terms);
+  for (std::size_t k = 0; k < r.n_g_terms; ++k) {
+    sp.g_terms.push_back(
+        GenPolyGaussianTerm{r.g_terms[k].power, r.g_terms[k].alpha, r.g_terms[k].coeff});
+  }
+  sp.local_ecp.reserve(r.n_local_terms);
+  for (std::size_t k = 0; k < r.n_local_terms; ++k) {
+    const auto& lt = r.local_terms[k];
+    sp.local_ecp.push_back(ECPGaussianTerm{lt.l, lt.n, lt.alpha, lt.coeff});
+  }
+  sp.delta_nl_ecp.reserve(r.n_nl_terms);
+  for (std::size_t k = 0; k < r.n_nl_terms; ++k) {
+    const auto& nt = r.nl_terms[k];
+    sp.delta_nl_ecp.push_back(ECPGaussianTerm{nt.l, nt.n, nt.alpha, nt.coeff});
+  }
+  return sp;
+}
+
+const detail::RawGenECPEntry* select_raw_gen_registry(const std::string& preset,
+                                                      std::size_t& count) noexcept {
+  const std::string k = normalize_gen_preset_key(preset);
+  if (k == "gen_ecp" || k == "gen_ph" || k == "genph") {
+    return detail::raw_gen_ecp_registry(count);
+  }
+  if (k == "gen_ph_sf6" || k == "gen_ecp_sf6" || k == "sf6_gen_ph" || k == "sf6_gen_ecp") {
+    return detail::raw_gen_ecp_sf6_registry(count);
+  }
+  if (k == "gen_ph_sf6_pure" || k == "gen_ecp_sf6_pure" || k == "sf6_gen_ph_pure" ||
+      k == "sf6_gen_ecp_pure" || k == "gen_ph_sf6_pure_local") {
+    return detail::raw_gen_ecp_sf6_pure_registry(count);
+  }
+  count = 0;
+  return nullptr;
+}
+
+}  // namespace
+
 bool is_builtin_gen_ecp_element(const std::string& symbol) noexcept {
   const std::string canon = canonical_element_symbol(symbol);
   std::size_t count = 0;
@@ -360,38 +427,41 @@ bool is_builtin_gen_ecp_element(const std::string& symbol) noexcept {
   return false;
 }
 
-GenECPElementSpec load_builtin_gen_ecp(const std::string& symbol) {
-  const std::string canon = canonical_element_symbol(symbol);
+std::vector<std::string> builtin_gen_ecp_elements() {
   std::size_t count = 0;
   const detail::RawGenECPEntry* reg = detail::raw_gen_ecp_registry(count);
+  std::vector<std::string> out;
+  out.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    out.emplace_back(reg[i].symbol);
+  }
+  return out;
+}
+
+bool is_builtin_gen_ecp_preset(const std::string& preset) noexcept {
+  std::size_t count = 0;
+  return select_raw_gen_registry(preset, count) != nullptr;
+}
+
+GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset,
+                                              const std::string& symbol) {
+  std::size_t count = 0;
+  const detail::RawGenECPEntry* reg = select_raw_gen_registry(preset, count);
+  if (!reg) {
+    throw std::invalid_argument("Unknown built-in GenECP preset: " + preset);
+  }
+  const std::string canon = canonical_element_symbol(symbol);
   for (std::size_t i = 0; i < count; ++i) {
     if (canon == reg[i].symbol) {
-      const auto& r = reg[i];
-      GenECPElementSpec sp;
-      sp.symbol = r.symbol;
-      sp.core_electrons = r.core_electrons;
-      sp.z_eff = r.z_eff;
-      if (r.has_erf_alpha) sp.erf_alpha = r.erf_alpha;
-      for (std::size_t k = 0; k < r.n_a_terms; ++k) {
-        sp.a_terms.push_back(
-            GenPolyGaussianTerm{r.a_terms[k].power, r.a_terms[k].alpha, r.a_terms[k].coeff});
-      }
-      for (std::size_t k = 0; k < r.n_g_terms; ++k) {
-        sp.g_terms.push_back(
-            GenPolyGaussianTerm{r.g_terms[k].power, r.g_terms[k].alpha, r.g_terms[k].coeff});
-      }
-      for (std::size_t k = 0; k < r.n_local_terms; ++k) {
-        const auto& lt = r.local_terms[k];
-        sp.local_ecp.push_back(ECPGaussianTerm{lt.l, lt.n, lt.alpha, lt.coeff});
-      }
-      for (std::size_t k = 0; k < r.n_nl_terms; ++k) {
-        const auto& nt = r.nl_terms[k];
-        sp.delta_nl_ecp.push_back(ECPGaussianTerm{nt.l, nt.n, nt.alpha, nt.coeff});
-      }
-      return sp;
+      return decode_raw_gen_entry(reg[i]);
     }
   }
-  throw std::invalid_argument("Built-in GenECP not registered for element: " + symbol);
+  throw std::invalid_argument("Built-in GenECP preset '" + preset +
+                              "' not registered for element: " + symbol);
+}
+
+GenECPElementSpec load_builtin_gen_ecp(const std::string& symbol) {
+  return load_builtin_gen_ecp_preset("gen_ecp", symbol);
 }
 
 GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path,
@@ -414,10 +484,26 @@ GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path,
     if (const auto* sub = elems->find(canon)) {
       return spec_from_json_obj(*sub, canon);
     }
-    throw std::invalid_argument("Element " + canon + " not found in GenECP JSON");
+    if (const auto* sub = elems->find(symbol)) {
+      return spec_from_json_obj(*sub, symbol);
+    }
+  }
+  if (const auto* vars = root.find("variants")) {
+    if (const auto* sub = vars->find(symbol)) {
+      return spec_from_json_obj(*sub, symbol);
+    }
+    if (const auto* sub = vars->find(canon)) {
+      return spec_from_json_obj(*sub, canon);
+    }
+  }
+  if (root.find("elements") != nullptr) {
+    throw std::invalid_argument("Element " + symbol + " not found in GenECP JSON");
   }
   if (const auto* sub = root.find(canon)) {
     return spec_from_json_obj(*sub, canon);
+  }
+  if (const auto* sub = root.find(symbol)) {
+    return spec_from_json_obj(*sub, symbol);
   }
   return spec_from_json_obj(root, canon);
 }

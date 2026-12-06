@@ -36,7 +36,35 @@ __global__ void blend_pretrain_log_psi_kernel(std::size_t B,
   out_log[b] = static_cast<T>(w_nn * ln + w_scf * ls);
 }
 
+template <typename T>
+__global__ void gather_walker_rows_kernel(std::size_t r,
+                                          std::size_t D,
+                                          const T* R_full,
+                                          const std::size_t* indices,
+                                          T* R_sub_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t tot = r * D;
+  if (idx >= tot) return;
+  const std::size_t row = idx / D;
+  const std::size_t col = idx % D;
+  const std::size_t src_row = indices[row];
+  R_sub_out[idx] = R_full[src_row * D + col];
+}
+
 }  // namespace
+
+template <typename T>
+void gather_walker_rows_cuda(CudaContext& ctx,
+                             std::size_t r,
+                             std::size_t D,
+                             const T* d_R_full,
+                             const std::size_t* d_indices,
+                             T* d_R_sub_out) {
+  const std::size_t tot = r * D;
+  if (tot == 0) return;
+  const unsigned int blocks = static_cast<unsigned int>((tot + 255) / 256);
+  gather_walker_rows_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(r, D, d_R_full, d_indices, d_R_sub_out);
+}
 
 template <typename T>
 void blend_pretrain_log_psi_cuda(CudaContext& ctx,
@@ -143,5 +171,18 @@ template void blend_pretrain_log_psi_cuda<double>(CudaContext&,
                                                   const double*,
                                                   double*,
                                                   double*);
+
+template void gather_walker_rows_cuda<float>(CudaContext&,
+                                             std::size_t,
+                                             std::size_t,
+                                             const float*,
+                                             const std::size_t*,
+                                             float*);
+template void gather_walker_rows_cuda<double>(CudaContext&,
+                                              std::size_t,
+                                              std::size_t,
+                                              const double*,
+                                              const std::size_t*,
+                                              double*);
 
 }  // namespace ferminet::cuda::detail

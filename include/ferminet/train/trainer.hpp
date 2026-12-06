@@ -14,6 +14,7 @@
 #include "ferminet/ham/relativistic.hpp"
 #include "ferminet/ham/scf.hpp"
 #include "ferminet/net/spinor.hpp"
+#include "ferminet/net/symmetry.hpp"
 #include "ferminet/opt/checkpoint.hpp"
 #include "ferminet/opt/config.hpp"
 #include "ferminet/opt/optimizers.hpp"
@@ -52,7 +53,11 @@ struct TrainStepStats {
   double update_time_ms = 0.0;
   opt::OptimizerStepStats opt{};
   std::vector<double> state_energies;  ///< `[S]` diagonal energies (multi-state only)
-  double penalty = 0.0;                ///< Overlap / anchor penalty (excited-state objectives)
+  double penalty = 0.0;                ///< Total penalty (overlap / anchor / symmetry + spin)
+  double symm_penalty = 0.0;           ///< Mean ST-VMC Hermitian symmetry penalty
+  double symm_err = 0.0;               ///< Max `|<K_i> - lambda_i|` across symmetry observables
+  double symm_var = 0.0;               ///< Max `Var(K_i)` across symmetry observables
+  std::vector<double> symm_op_means;   ///< Per-operator `<K_i>` expectation values
   double s2 = 0.0;
   double spin_pmove = 0.0;
   double ema_energy = 0.0;
@@ -104,6 +109,9 @@ class Trainer {
   /// Provide Hartree-Fock / CISD orbitals (e.g. from PySCF) for pretraining and default anchors.
   void set_scf_spec(ham::ScfSpec spec);
 
+  /// Provide Frozen Density Embedding (FDE) external potential specification before `initialize()`.
+  void set_fde_spec(const ham::FDEPotentialSpec& spec);
+
   /// Provide two-component complex GHF spinor orbitals (`[2*N_AO, N_e]`, e.g. from PySCF ZORA/SO-ECP GHF)
   /// for `SpinorWavefunction` pretraining.
   void set_spinor_ghf_spec(ham::SpinorGhfSpec spec);
@@ -114,6 +122,9 @@ class Trainer {
   /// Provide frozen reference wavefunctions for `basis_anchor` (`k` anchors) or `maxmin_anchor`
   /// (`P` subspace references). Must outlive the Trainer (shared ownership).
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs);
+
+  /// Provide an explicit `PointGroupSymmetryConfig` (`symmetry_constraints.py`) for soft dual-penalty VMC.
+  void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
 
   // ---------------------------------------------------------------------------
   // Lifecycle
@@ -166,6 +177,7 @@ class Trainer {
   const std::string& save_dir() const noexcept { return save_dir_; }
   std::size_t num_states() const noexcept { return num_states_; }
   bool has_scf() const noexcept { return static_cast<bool>(scf_wf_); }
+  bool has_fde() const noexcept { return fde_spec_.has_value() && fde_spec_->enabled(); }
   const ham::ScfWavefunction* scf_wavefunction() const noexcept { return scf_wf_.get(); }
 
   /// Evaluate mean local energy & variance on the current walkers without updating anything.
@@ -176,11 +188,15 @@ class Trainer {
 
   void build_system_and_hamiltonian();
   void build_wavefunction();
+  void build_symmetry();
   void build_sampler();
   void build_optimizer();
   void build_anchor_objectives();
   void init_walkers();
 
+  bool has_local_penalties() const noexcept {
+    return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0;
+  }
   double run_mcmc(std::uint64_t step_seed_idx, double* smc_weights, double* spin_pmove_out = nullptr);
   std::complex<double> eval_spinor_walker_energy(std::size_t w,
                                                  core::ConstMatrixView R,
@@ -188,7 +204,7 @@ class Trainer {
                                                  core::Arena& arena,
                                                  double* grad_re_out = nullptr,
                                                  double* grad_im_out = nullptr) const;
-  void compute_local_energies(std::uint64_t step_idx);
+  void compute_local_energies(std::uint64_t step_idx, bool include_penalties = false);
   void evaluate_relativistic_observables(std::uint64_t step_idx, TrainStepStats& st);
   TrainStepStats update_parameters(std::uint64_t step_idx, const double* smc_weights);
   void fused_spring_update(std::uint64_t step_idx, const double* smc_weights, TrainStepStats& st);
@@ -213,11 +229,16 @@ class Trainer {
   std::shared_ptr<Wavefunction> opt_wf_;       ///< Wavefunction differentiated by the optimizer (forwards set_params)
   std::unique_ptr<Wavefunction> ensemble_;     ///< `vmc::EnsembleWavefunction` / `StateTraceWavefunction`
 
+  std::unique_ptr<net::SymmetryPenaltyEvaluator> symm_penalty_;
+  std::unique_ptr<net::SymmetryObservableEvaluator> symm_obs_;
+
   std::shared_ptr<ham::ScfWavefunction> scf_wf_;
+  std::optional<ham::FDEPotentialSpec> fde_spec_;
   bool has_ghf_spec_ = false;
   ham::SpinorGhfSpec ghf_spec_;
   std::unordered_map<std::string, ham::SOECPAtomSpec> custom_so_ecp_specs_;
   std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
+  std::optional<vmc::PointGroupSymmetryConfig> explicit_symm_cfg_;
 
   std::unique_ptr<vmc::QmcSampler> sampler_;
   vmc::SamplerState sampler_state_{};
@@ -236,6 +257,10 @@ class Trainer {
   core::Tensor<double> walkers_;       ///< `[B, S * D]`
   core::Tensor<double> walker_spins_;  ///< `[B, N_e]` dynamical spins (`+-1` or `[0, 2*pi)`)
   std::vector<double> el_re_, el_im_;
+  std::vector<double> el_eff_re_, el_eff_im_;
+  std::vector<double> symm_pen_re_, s2_vals_;
+  bool s2_vals_valid_ = false;
+  bool grad_r_cached_ = false;
   std::vector<double> grad_r_re_cache_, grad_r_im_cache_;
   std::vector<double> theta_, grad_;
   std::vector<double> ema_params_;
@@ -249,6 +274,16 @@ class Trainer {
   std::unique_ptr<opt::PeriodicCheckpointer> ckpt_;
   std::string save_dir_;
 };
+
+/// Build linear hard-projection terms `(g_m, c_m)` from a `SymmetrySubConfig`.
+std::vector<net::SymmetryTerm> build_symmetry_projection_terms(const opt::SymmetrySubConfig& sc);
+
+/// Build Hermitian class-sum / random-SO(3) ST-VMC operators from a `SymmetrySubConfig`.
+std::vector<net::SymmetryOp> build_symmetry_ops(const opt::SymmetrySubConfig& sc,
+                                                double default_weight = 1.0);
+
+/// Resolve active observable symmetry subconfig (falls back to `optim.symmetry` or `symmetry_projection`).
+opt::SymmetrySubConfig resolve_symmetry_observable_config(const opt::FermiNetConfig& cfg);
 
 /// Build a `ferminet::opt::FermiNetConfig` from a short CLI preset name
 /// (`he`, `li`, `be`, `c`, `n`, `ne`, `h2`, `lih`, `n2`, `ch4`, `h4`, `c_ccecp`, or any `presets::make_by_name` key).

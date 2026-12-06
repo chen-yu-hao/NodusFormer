@@ -143,7 +143,8 @@ void CsvStatsWriter::open(const std::string& csv_path,
     columns_.insert(columns_.end(), {
         "ekspring_damping", "ekspring_alpha", "ekspring_momentum", "ekspring_lr",
         "ekspring_clip_scale", "ekspring_buf_scale", "ekspring_nc",
-        "ekspring_metric_sq", "ekspring_geo_scale", "ekspring_ess", "ekspring_defect"});
+        "ekspring_metric_sq", "ekspring_oos_fs_norm", "ekspring_geo_scale",
+        "ekspring_ess", "ekspring_defect"});
   }
 
   for (std::size_t s = 0; s < schema_.num_states; ++s) {
@@ -157,6 +158,8 @@ void CsvStatsWriter::open(const std::string& csv_path,
   }
   if (schema_.has_symmetry) {
     columns_.push_back("symm_proj");
+    columns_.push_back("symm_err");
+    columns_.push_back("symm_var");
     for (const auto& ir : schema_.symmetry_irreps) {
       columns_.push_back("symm_" + ir);
     }
@@ -223,7 +226,8 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
     ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.momentum
          << ',' << r.opt.learning_rate << ',' << r.opt.trust_scale << ',' << r.opt.buffer_scale
          << ',' << r.opt.norm_constraint << ',' << r.opt.precond_norm_sq
-         << ',' << r.opt.rnc.accel_scale << ',' << r.opt.rnc.ess << ',' << r.opt.rnc.defect;
+         << ',' << r.opt.oos_fs_norm << ',' << r.opt.rnc.accel_scale
+         << ',' << r.opt.rnc.ess << ',' << r.opt.rnc.defect;
   }
 
   for (std::size_t s = 0; s < schema_.num_states; ++s) {
@@ -237,7 +241,7 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
     ofs_ << ',' << r.dipole[0] << ',' << r.dipole[1] << ',' << r.dipole[2];
   }
   if (schema_.has_symmetry) {
-    ofs_ << ',' << r.symm_proj;
+    ofs_ << ',' << r.symm_proj << ',' << r.symm_err << ',' << r.symm_var;
     for (std::size_t i = 0; i < schema_.symmetry_irreps.size(); ++i) {
       ofs_ << ',' << (i < r.symm_weights.size() ? r.symm_weights[i] : 0.0);
     }

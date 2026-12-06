@@ -40,13 +40,27 @@ struct GenECPElementSpec {
   double min_eigenvalue(double r_max = 10.0, std::size_t n_grid = 10001) const noexcept;
 };
 
-/// Return true if `symbol` is in the built-in `GEN_ECP_REGISTRY` (`C, Cl, Fe`).
+/// Return true if `symbol` is in the built-in 10-element `GEN_ECP_REGISTRY`
+/// (`C, Cl, Cu, F, Fe, N, O, P, S, Si`).
 bool is_builtin_gen_ecp_element(const std::string& symbol) noexcept;
 
-/// Retrieve built-in `GenECPElementSpec` for `symbol` (`C, Cl, Fe`).
+/// Return sorted list of all built-in `GEN_ECP_REGISTRY` element symbols.
+std::vector<std::string> builtin_gen_ecp_elements();
+
+/// Retrieve built-in `GenECPElementSpec` for `symbol` (`C, Cl, Cu, F, Fe, N, O, P, S, Si`).
 GenECPElementSpec load_builtin_gen_ecp(const std::string& symbol);
 
-/// Parse a `gen_ecp_v1` JSON string or JSON file path for `symbol`.
+/// Return true if `preset` names a built-in Gen-PH registry preset:
+///   - Default 10-element registry: `"gen_ecp"`, `"gen-ecp"`, `"gen_ph"`, `"gen-ph"`, `"genph"`
+///   - Hypervalent `SF6` (`S_hybrid` + `F_sf6`): `"gen_ph_sf6"`, `"gen-ph-sf6"`, `"gen_ecp_sf6"`, `"sf6_gen_ph"`
+///   - Pure-local zero-NL `SF6` (`S_pure_v2` + `F_sf6`): `"gen_ph_sf6_pure"`, `"gen-ph-sf6-pure"`, `"gen_ecp_sf6_pure"`, `"sf6_gen_ph_pure"`
+bool is_builtin_gen_ecp_preset(const std::string& preset) noexcept;
+
+/// Retrieve a `GenECPElementSpec` from the named built-in Gen-PH preset.
+GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset,
+                                              const std::string& symbol);
+
+/// Parse a `gen_ecp_v1` JSON string or JSON file path for `symbol` (supports `elements` & `variants`).
 GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path,
                                      const std::string& symbol);
 

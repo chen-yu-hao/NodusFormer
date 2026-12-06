@@ -93,6 +93,21 @@ struct DevPhiloxStream {
     return u1;
   }
 
+  __device__ __forceinline__ void normal_pair_at(std::uint32_t d_idx, double& z0, double& z1) const {
+    const uint4 ctr = make_uint4(static_cast<std::uint32_t>(walker_id),
+                                 static_cast<std::uint32_t>(walker_id >> 32),
+                                 static_cast<std::uint32_t>(step_tag ^ (static_cast<std::uint64_t>(d_idx) * 0xBF58476D1CE4E5B9ULL)),
+                                 static_cast<std::uint32_t>((step_tag >> 32) + d_idx));
+    const uint4 r = philox4x32_10_smp(ctr, key);
+    const double u1 = u32_pair_open01_smp(r.x, r.y);
+    const double u2 = u32_pair_open01_smp(r.z, r.w);
+    const double mag = sqrt(-2.0 * log(u1));
+    double s = 0.0, c = 0.0;
+    sincos(6.283185307179586476925286766559 * u2, &s, &c);
+    z0 = mag * c;
+    z1 = mag * s;
+  }
+
   __device__ __forceinline__ double normal() {
     if (has_cached_norm) {
       has_cached_norm = false;
@@ -257,6 +272,146 @@ __device__ __forceinline__ double local_scale_1e_dev(const double r_e[3],
     wr_sum += w * r_eff;
   }
   return fmin(fmax(wr_sum / fmax(w_sum, 1.0e-30), s_min), s_max);
+}
+
+__device__ __forceinline__ double local_scale_and_log_grad_1e_dev(const double r_e[3],
+                                                                  int natoms,
+                                                                  const double* atom_coords_3a,
+                                                                  const double* atom_charges,
+                                                                  bool use_nuclear_scale,
+                                                                  int scale_mode,
+                                                                  double c_core,
+                                                                  double s_min,
+                                                                  double s_max,
+                                                                  double softmin_beta,
+                                                                  bool pbc_enabled,
+                                                                  const double lat[9],
+                                                                  const double inv[9],
+                                                                  bool with_grad,
+                                                                  double g_log_s_out[3]) {
+  g_log_s_out[0] = g_log_s_out[1] = g_log_s_out[2] = 0.0;
+  if (!use_nuclear_scale || natoms <= 0) return 1.0;
+  if (!with_grad) {
+    return local_scale_1e_dev(r_e, natoms, atom_coords_3a, atom_charges, true, scale_mode, c_core,
+                              s_min, s_max, softmin_beta, pbc_enabled, lat, inv);
+  }
+  constexpr double kEpsSq = 1.0e-12;
+  double raw = 1.0;
+  double grad_raw[3] = {0.0, 0.0, 0.0};
+
+  if (scale_mode == static_cast<int>(vmc::ScaleMode::kMin)) {
+    double min_r = 1.0e300;
+    double best_d[3] = {0.0, 0.0, 0.0};
+    for (int a = 0; a < natoms; ++a) {
+      double disp[3] = {
+          r_e[0] - atom_coords_3a[3 * a + 0],
+          r_e[1] - atom_coords_3a[3 * a + 1],
+          r_e[2] - atom_coords_3a[3 * a + 2],
+      };
+      mic_disp_dev(disp, pbc_enabled, lat, inv);
+      const double r_sq = disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2];
+      const double core_r = c_core / fmax(atom_charges[a], 1.0);
+      const double r_eff = sqrt(r_sq + core_r * core_r + kEpsSq);
+      if (r_eff < min_r) {
+        min_r = r_eff;
+        best_d[0] = disp[0];
+        best_d[1] = disp[1];
+        best_d[2] = disp[2];
+      }
+    }
+    raw = min_r;
+    const double inv_r = 1.0 / fmax(raw, 1.0e-30);
+    grad_raw[0] = best_d[0] * inv_r;
+    grad_raw[1] = best_d[1] * inv_r;
+    grad_raw[2] = best_d[2] * inv_r;
+  } else if (scale_mode == static_cast<int>(vmc::ScaleMode::kHarmonic)) {
+    double inv_sum = 0.0;
+    for (int a = 0; a < natoms; ++a) {
+      double disp[3] = {
+          r_e[0] - atom_coords_3a[3 * a + 0],
+          r_e[1] - atom_coords_3a[3 * a + 1],
+          r_e[2] - atom_coords_3a[3 * a + 2],
+      };
+      mic_disp_dev(disp, pbc_enabled, lat, inv);
+      const double r_sq = disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2];
+      const double core_r = c_core / fmax(atom_charges[a], 1.0);
+      inv_sum += rsqrt(r_sq + core_r * core_r + kEpsSq);
+    }
+    raw = static_cast<double>(natoms) / fmax(inv_sum, 1.0e-30);
+    const double fac = (raw * raw) / static_cast<double>(natoms);
+    for (int a = 0; a < natoms; ++a) {
+      double disp[3] = {
+          r_e[0] - atom_coords_3a[3 * a + 0],
+          r_e[1] - atom_coords_3a[3 * a + 1],
+          r_e[2] - atom_coords_3a[3 * a + 2],
+      };
+      mic_disp_dev(disp, pbc_enabled, lat, inv);
+      const double r_sq = disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2];
+      const double core_r = c_core / fmax(atom_charges[a], 1.0);
+      const double inv_r = rsqrt(r_sq + core_r * core_r + kEpsSq);
+      const double coeff = fac * inv_r * inv_r * inv_r;
+      grad_raw[0] += coeff * disp[0];
+      grad_raw[1] += coeff * disp[1];
+      grad_raw[2] += coeff * disp[2];
+    }
+  } else {
+    double max_logit = -1.0e300;
+    for (int a = 0; a < natoms; ++a) {
+      double disp[3] = {
+          r_e[0] - atom_coords_3a[3 * a + 0],
+          r_e[1] - atom_coords_3a[3 * a + 1],
+          r_e[2] - atom_coords_3a[3 * a + 2],
+      };
+      mic_disp_dev(disp, pbc_enabled, lat, inv);
+      const double r_sq = disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2];
+      const double core_r = c_core / fmax(atom_charges[a], 1.0);
+      const double r_eff = sqrt(r_sq + core_r * core_r + kEpsSq);
+      max_logit = fmax(max_logit, -softmin_beta * r_eff);
+    }
+    double w_sum = 0.0;
+    double wr_sum = 0.0;
+    for (int a = 0; a < natoms; ++a) {
+      double disp[3] = {
+          r_e[0] - atom_coords_3a[3 * a + 0],
+          r_e[1] - atom_coords_3a[3 * a + 1],
+          r_e[2] - atom_coords_3a[3 * a + 2],
+      };
+      mic_disp_dev(disp, pbc_enabled, lat, inv);
+      const double r_sq = disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2];
+      const double core_r = c_core / fmax(atom_charges[a], 1.0);
+      const double r_eff = sqrt(r_sq + core_r * core_r + kEpsSq);
+      const double w = exp(-softmin_beta * r_eff - max_logit);
+      w_sum += w;
+      wr_sum += w * r_eff;
+    }
+    const double inv_ws = 1.0 / fmax(w_sum, 1.0e-30);
+    raw = wr_sum * inv_ws;
+    for (int a = 0; a < natoms; ++a) {
+      double disp[3] = {
+          r_e[0] - atom_coords_3a[3 * a + 0],
+          r_e[1] - atom_coords_3a[3 * a + 1],
+          r_e[2] - atom_coords_3a[3 * a + 2],
+      };
+      mic_disp_dev(disp, pbc_enabled, lat, inv);
+      const double r_sq = disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2];
+      const double core_r = c_core / fmax(atom_charges[a], 1.0);
+      const double r_eff = sqrt(r_sq + core_r * core_r + kEpsSq);
+      const double w_norm = exp(-softmin_beta * r_eff - max_logit) * inv_ws;
+      const double coeff = w_norm * (1.0 - softmin_beta * (r_eff - raw)) / r_eff;
+      grad_raw[0] += coeff * disp[0];
+      grad_raw[1] += coeff * disp[1];
+      grad_raw[2] += coeff * disp[2];
+    }
+  }
+
+  const double s_clip = fmin(fmax(raw, s_min), s_max);
+  if (raw > s_min && raw < s_max) {
+    const double inv_s = 1.0 / s_clip;
+    g_log_s_out[0] = grad_raw[0] * inv_s;
+    g_log_s_out[1] = grad_raw[1] * inv_s;
+    g_log_s_out[2] = grad_raw[2] * inv_s;
+  }
+  return s_clip;
 }
 
 /// Computes UNR damped drift (`is_barker == false`: `tau * v`) or UNR damped velocity
@@ -479,6 +634,87 @@ __global__ void propose_rwmh_substep_kernel(std::size_t B,
   }
 }
 
+// High-occupancy per-electron RWMH proposal kernel (1 thread per (b, i), bit-for-bit identical Philox RNG).
+template <typename T>
+__global__ void propose_rwmh_substep_1e_kernel(std::size_t B,
+                                               int ne,
+                                               int natoms,
+                                               double width,
+                                               bool legacy_harmonic,
+                                               const std::uint8_t* active_mask_ne,
+                                               bool use_nuclear_scale,
+                                               int scale_mode,
+                                               double c_core,
+                                               double s_min,
+                                               double s_max,
+                                               double softmin_beta,
+                                               bool pbc_enabled,
+                                               const double* lat_9,
+                                               const double* inv_9,
+                                               const double* atom_coords_3a,
+                                               const double* atom_charges,
+                                               std::uint64_t seed,
+                                               std::uint64_t step_tag,
+                                               const T* R_curr,
+                                               T* R_prop_out,
+                                               double* sig1_b_x_ne_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t ne_sz = static_cast<std::size_t>(ne);
+  if (idx >= B * ne_sz) return;
+  const std::size_t b = idx / ne_sz;
+  const int i = static_cast<int>(idx % ne_sz);
+
+  double lat[9] = {0.0}, inv[9] = {0.0};
+  if (pbc_enabled) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      lat[k] = lat_9[k];
+      inv[k] = inv_9[k];
+    }
+  }
+
+  const std::size_t off = (b * ne_sz + static_cast<std::size_t>(i)) * 3;
+  const double r1[3] = {
+      static_cast<double>(R_curr[off + 0]),
+      static_cast<double>(R_curr[off + 1]),
+      static_cast<double>(R_curr[off + 2]),
+  };
+  double s_i = 1.0;
+  if (legacy_harmonic && natoms > 0) {
+    s_i = legacy_harmonic_scale_1e_dev(r1, natoms, atom_coords_3a);
+  } else if (use_nuclear_scale && natoms > 0) {
+    s_i = local_scale_1e_dev(r1, natoms, atom_coords_3a, atom_charges,
+                             true, scale_mode, c_core, s_min, s_max, softmin_beta,
+                             pbc_enabled, lat, inv);
+  }
+  const double sigma = width * s_i;
+  if (sig1_b_x_ne_out != nullptr) sig1_b_x_ne_out[idx] = sigma;
+
+  const bool active = (active_mask_ne == nullptr) || (active_mask_ne[i] != 0);
+  double r2[3] = {r1[0], r1[1], r1[2]};
+  if (active) {
+    DevPhiloxStream rng(seed, step_tag, b);
+    const std::uint32_t m = static_cast<std::uint32_t>(i >> 1);
+    double ex = 0.0, ey = 0.0, ez = 0.0, unused = 0.0;
+    if ((i & 1) == 0) {
+      rng.normal_pair_at(3u * m, ex, ey);
+      rng.normal_pair_at(3u * m + 1u, ez, unused);
+    } else {
+      rng.normal_pair_at(3u * m + 1u, unused, ex);
+      rng.normal_pair_at(3u * m + 2u, ey, ez);
+    }
+    r2[0] += sigma * ex;
+    r2[1] += sigma * ey;
+    r2[2] += sigma * ez;
+  }
+  if (pbc_enabled) {
+    wrap_point_to_cell_dev(r2, lat, inv);
+  }
+  R_prop_out[off + 0] = static_cast<T>(r2[0]);
+  R_prop_out[off + 1] = static_cast<T>(r2[1]);
+  R_prop_out[off + 2] = static_cast<T>(r2[2]);
+}
+
 template <typename T>
 __global__ void accept_rwmh_substep_kernel(std::size_t B,
                                            int ne,
@@ -586,6 +822,20 @@ __global__ void accept_rwmh_substep_kernel(std::size_t B,
   }
 }
 
+__global__ void init_ghmc_momentum_kernel(std::size_t B,
+                                          int D,
+                                          std::uint64_t seed,
+                                          std::uint64_t step_tag,
+                                          double* mom_b_x_d) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  DevPhiloxStream rng(seed ^ 0x47484D43504F4D01ULL, step_tag, b);
+  double* m = mom_b_x_d + b * static_cast<std::size_t>(D);
+  for (int d = 0; d < D; ++d) {
+    m[d] = rng.normal();
+  }
+}
+
 template <typename T>
 __global__ void init_mala_state_kernel(std::size_t B,
                                        int ne,
@@ -600,6 +850,7 @@ __global__ void init_mala_state_kernel(std::size_t B,
                                        double unr_a,
                                        double max_global_drift_norm,
                                        bool is_barker,
+                                       bool unr_metric_drift,
                                        bool pbc_enabled,
                                        const double* lat_9,
                                        const double* inv_9,
@@ -610,6 +861,7 @@ __global__ void init_mala_state_kernel(std::size_t B,
                                        const T* log_abs_curr,
                                        const T* grad_r_curr,
                                        double* lp_out,
+                                       double* s1_out,
                                        double* sig1_out,
                                        double* ds1_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -628,6 +880,7 @@ __global__ void init_mala_state_kernel(std::size_t B,
   const int D = 3 * ne;
   const T* x1 = R_curr + b * static_cast<std::size_t>(D);
   const T* g1 = grad_r_curr + b * static_cast<std::size_t>(D);
+  double* s1_b = s1_out + b * static_cast<std::size_t>(ne);
   double* sig1 = sig1_out + b * static_cast<std::size_t>(ne);
   double* ds1 = ds1_out + b * static_cast<std::size_t>(D);
 
@@ -635,6 +888,7 @@ __global__ void init_mala_state_kernel(std::size_t B,
   const double la = static_cast<double>(log_abs_curr[b]);
   lp_out[b] = (s_sign == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (2.0 * la);
 
+  const bool use_fp = use_nuclear_scale && natoms > 0 && unr_metric_drift && (!is_barker);
   double force1[3 * kMaxSamplerNelec];
   double tau1[kMaxSamplerNelec];
   for (int i = 0; i < ne; ++i) {
@@ -643,15 +897,18 @@ __global__ void init_mala_state_kernel(std::size_t B,
         static_cast<double>(x1[3 * i + 1]),
         static_cast<double>(x1[3 * i + 2]),
     };
-    const double s_i = local_scale_1e_dev(
+    double g_log_s[3] = {0.0, 0.0, 0.0};
+    const double s_i = local_scale_and_log_grad_1e_dev(
         r_e, natoms, atom_coords_3a, atom_charges,
         use_nuclear_scale, scale_mode, c_core, s_min, s_max, softmin_beta,
-        pbc_enabled, lat, inv);
+        pbc_enabled, lat, inv, use_fp, g_log_s);
+    s1_b[i] = s_i;
     sig1[i] = width * s_i;
     tau1[i] = 0.5 * sig1[i] * sig1[i];
     for (int k = 0; k < 3; ++k) {
       const double fv = 2.0 * static_cast<double>(g1[3 * i + k]);
-      force1[3 * i + k] = isfinite(fv) ? fv : 0.0;
+      const double f_safe = isfinite(fv) ? fv : 0.0;
+      force1[3 * i + k] = use_fp ? (f_safe + 2.0 * g_log_s[k]) : f_safe;
     }
   }
 
@@ -662,6 +919,9 @@ template <typename T>
 __global__ void propose_mala_or_barker_substep_kernel(std::size_t B,
                                                       int ne,
                                                       bool is_barker,
+                                                      bool use_ghmc,
+                                                      double gamma,
+                                                      double noise_scale,
                                                       const std::uint8_t* active_mask_ne,
                                                       bool pbc_enabled,
                                                       const double* lat_9,
@@ -671,7 +931,10 @@ __global__ void propose_mala_or_barker_substep_kernel(std::size_t B,
                                                       const T* R_curr,
                                                       const double* sig1_b_x_ne,
                                                       const double* ds1_b_x_d,
+                                                      const double* mom_curr_b_x_d,
                                                       T* R_prop_out,
+                                                      double* p_in_b_x_d_out,
+                                                      double* p_half_b_x_d_out,
                                                       double* lq_fwd_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B) return;
@@ -689,7 +952,10 @@ __global__ void propose_mala_or_barker_substep_kernel(std::size_t B,
   const T* x1 = R_curr + b * static_cast<std::size_t>(D);
   const double* sig1 = sig1_b_x_ne + b * static_cast<std::size_t>(ne);
   const double* ds1 = ds1_b_x_d + b * static_cast<std::size_t>(D);
+  const double* mom = use_ghmc ? (mom_curr_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
   T* x2 = R_prop_out + b * static_cast<std::size_t>(D);
+  double* pin_b = p_in_b_x_d_out + b * static_cast<std::size_t>(D);
+  double* phalf_b = p_half_b_x_d_out + b * static_cast<std::size_t>(D);
 
   DevPhiloxStream rng(seed, step_tag, b);
   double lq_fwd = 0.0;
@@ -725,24 +991,23 @@ __global__ void propose_mala_or_barker_substep_kernel(std::size_t B,
         lq_fwd += -0.5 * sq / (sig * sig) - 3.0 * log(sig) + skew;
       }
     } else {
-      double eps[3] = {rng.normal(), rng.normal(), rng.normal()};
-      double mu1[3] = {r1[0] + ds1[3 * i + 0], r1[1] + ds1[3 * i + 1], r1[2] + ds1[3 * i + 2]};
-      if (active) {
-        r2[0] = mu1[0] + sig * eps[0];
-        r2[1] = mu1[1] + sig * eps[1];
-        r2[2] = mu1[2] + sig * eps[2];
+      const double inv_sig = 1.0 / fmax(sig, 1.0e-30);
+      double pin_sq = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        const double eps = rng.normal();
+        const double pin = use_ghmc ? (gamma * mom[3 * i + k] + noise_scale * eps) : eps;
+        const double u1 = ds1[3 * i + k] * inv_sig;
+        const double phalf = pin + u1;
+        pin_b[3 * i + k] = pin;
+        phalf_b[3 * i + k] = phalf;
+        if (active) {
+          r2[k] = r1[k] + sig * phalf;
+        }
+        pin_sq += pin * pin;
       }
       if (pbc_enabled) wrap_point_to_cell_dev(r2, lat, inv);
       if (active) {
-        if (!pbc_enabled) {
-          const double e2 = eps[0] * eps[0] + eps[1] * eps[1] + eps[2] * eps[2];
-          lq_fwd += -0.5 * e2 - 3.0 * log(sig);
-        } else {
-          double diff[3] = {r2[0] - mu1[0], r2[1] - mu1[1], r2[2] - mu1[2]};
-          mic_disp_dev(diff, true, lat, inv);
-          const double sq = diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2];
-          lq_fwd += -0.5 * sq / (sig * sig) - 3.0 * log(sig);
-        }
+        lq_fwd += -0.5 * pin_sq - 3.0 * log(sig);
       }
     }
 
@@ -768,6 +1033,8 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
                                                      double unr_a,
                                                      double max_global_drift_norm,
                                                      bool is_barker,
+                                                     bool unr_metric_drift,
+                                                     bool use_ghmc,
                                                      const std::uint8_t* active_mask_ne,
                                                      bool pbc_enabled,
                                                      const double* lat_9,
@@ -781,12 +1048,16 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
                                                      T* log_abs_curr,
                                                      T* grad_r_curr,
                                                      double* lp_curr,
+                                                     double* s1_b_x_ne,
                                                      double* sig1_b_x_ne,
                                                      double* ds1_b_x_d,
+                                                     double* mom_curr_b_x_d,
                                                      const T* R_prop,
                                                      const T* sign_prop,
                                                      const T* log_abs_prop,
                                                      const T* grad_r_prop,
+                                                     const double* p_in_b_x_d,
+                                                     const double* p_half_b_x_d,
                                                      const double* lq_fwd_in,
                                                      std::uint64_t* accept_counter) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -806,19 +1077,26 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
     T* x1 = R_curr + b * static_cast<std::size_t>(D);
     const T* x2 = R_prop + b * static_cast<std::size_t>(D);
     const T* g2 = grad_r_prop + b * static_cast<std::size_t>(D);
+    double* s1 = s1_b_x_ne + b * static_cast<std::size_t>(ne);
     double* sig1 = sig1_b_x_ne + b * static_cast<std::size_t>(ne);
     double* ds1 = ds1_b_x_d + b * static_cast<std::size_t>(D);
+    double* mom = use_ghmc ? (mom_curr_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
+    const double* pin_b = p_in_b_x_d + b * static_cast<std::size_t>(D);
+    const double* phalf_b = p_half_b_x_d + b * static_cast<std::size_t>(D);
 
     const double lp_1 = lp_curr[b];
     const double s2_sign = static_cast<double>(sign_prop[b]);
     const double la_2 = static_cast<double>(log_abs_prop[b]);
     const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (2.0 * la_2);
 
+    const bool use_fp = use_nuclear_scale && natoms > 0 && unr_metric_drift && (!is_barker);
     bool force2_finite = true;
     double force2[3 * kMaxSamplerNelec];
+    double s2[kMaxSamplerNelec];
     double sig2[kMaxSamplerNelec];
     double tau2[kMaxSamplerNelec];
     double ds2[3 * kMaxSamplerNelec];
+    double p_out[3 * kMaxSamplerNelec];
 
     for (int i = 0; i < ne; ++i) {
       const double r2[3] = {
@@ -826,11 +1104,14 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
           static_cast<double>(x2[3 * i + 1]),
           static_cast<double>(x2[3 * i + 2]),
       };
+      double g_log_s[3] = {0.0, 0.0, 0.0};
       const double s_i = (use_nuclear_scale && natoms > 0)
-                             ? local_scale_1e_dev(r2, natoms, atom_coords_3a, atom_charges,
-                                                  true, scale_mode, c_core, s_min, s_max,
-                                                  softmin_beta, pbc_enabled, lat, inv)
+                             ? local_scale_and_log_grad_1e_dev(
+                                   r2, natoms, atom_coords_3a, atom_charges,
+                                   true, scale_mode, c_core, s_min, s_max,
+                                   softmin_beta, pbc_enabled, lat, inv, use_fp, g_log_s)
                              : 1.0;
+      s2[i] = s_i;
       sig2[i] = width * s_i;
       tau2[i] = 0.5 * sig2[i] * sig2[i];
       for (int k = 0; k < 3; ++k) {
@@ -839,7 +1120,7 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
           force2_finite = false;
           force2[3 * i + k] = 0.0;
         } else {
-          force2[3 * i + k] = fv;
+          force2[3 * i + k] = use_fp ? (fv + 2.0 * g_log_s[k]) : fv;
         }
       }
     }
@@ -848,19 +1129,20 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
 
     double lq_rev = 0.0;
     for (int i = 0; i < ne; ++i) {
-      if (active_mask_ne != nullptr && active_mask_ne[i] == 0) continue;
-      const double r1[3] = {
-          static_cast<double>(x1[3 * i + 0]),
-          static_cast<double>(x1[3 * i + 1]),
-          static_cast<double>(x1[3 * i + 2]),
-      };
-      const double r2[3] = {
-          static_cast<double>(x2[3 * i + 0]),
-          static_cast<double>(x2[3 * i + 1]),
-          static_cast<double>(x2[3 * i + 2]),
-      };
+      const bool active = (active_mask_ne == nullptr) || (active_mask_ne[i] != 0);
       const double sig = sig2[i];
       if (is_barker) {
+        if (!active) continue;
+        const double r1[3] = {
+            static_cast<double>(x1[3 * i + 0]),
+            static_cast<double>(x1[3 * i + 1]),
+            static_cast<double>(x1[3 * i + 2]),
+        };
+        const double r2[3] = {
+            static_cast<double>(x2[3 * i + 0]),
+            static_cast<double>(x2[3 * i + 1]),
+            static_cast<double>(x2[3 * i + 2]),
+        };
         double diff[3] = {r1[0] - r2[0], r1[1] - r2[1], r1[2] - r2[2]};
         mic_disp_dev(diff, pbc_enabled, lat, inv);
         double sq = 0.0, skew = 0.0;
@@ -870,14 +1152,18 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
         }
         lq_rev += -0.5 * sq / (sig * sig) - 3.0 * log(sig) + skew;
       } else {
-        double diff[3] = {
-            r1[0] - (r2[0] + ds2[3 * i + 0]),
-            r1[1] - (r2[1] + ds2[3 * i + 1]),
-            r1[2] - (r2[2] + ds2[3 * i + 2]),
-        };
-        mic_disp_dev(diff, pbc_enabled, lat, inv);
-        const double sq = diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2];
-        lq_rev += -0.5 * sq / (sig * sig) - 3.0 * log(sig);
+        const double inv_sig2 = 1.0 / fmax(sig, 1.0e-30);
+        const double s_ratio = s1[i] / fmax(s2[i], 1.0e-30);
+        double pout_sq = 0.0;
+        for (int k = 0; k < 3; ++k) {
+          const double u2 = ds2[3 * i + k] * inv_sig2;
+          const double po = s_ratio * phalf_b[3 * i + k] + u2;
+          p_out[3 * i + k] = po;
+          pout_sq += po * po;
+        }
+        if (active) {
+          lq_rev += -0.5 * pout_sq - 3.0 * log(sig);
+        }
       }
     }
 
@@ -886,19 +1172,31 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
     DevPhiloxStream rng_acc(seed ^ 0xABCDEF0123456789ULL, step_tag, b);
     const double log_u = log(rng_acc.uniform_01());
 
-    if (isfinite(lp_2) && force2_finite && isfinite(lq_fwd) && !isnan(lq_rev) &&
-        !isnan(log_ratio) && (log_ratio > log_u)) {
+    const bool accepted = isfinite(lp_2) && force2_finite && isfinite(lq_fwd) && !isnan(lq_rev) &&
+                          !isnan(log_ratio) && (log_ratio > log_u);
+    if (accepted) {
       T* g1 = grad_r_curr + b * static_cast<std::size_t>(D);
       for (int d = 0; d < D; ++d) {
         x1[d] = x2[d];
         g1[d] = g2[d];
         ds1[d] = ds2[d];
       }
-      for (int i = 0; i < ne; ++i) sig1[i] = sig2[i];
+      for (int i = 0; i < ne; ++i) {
+        s1[i] = s2[i];
+        sig1[i] = sig2[i];
+      }
       sign_curr[b] = sign_prop[b];
       log_abs_curr[b] = log_abs_prop[b];
       lp_curr[b] = lp_2;
       acc_flag = 1ULL;
+    }
+    if (use_ghmc) {
+      for (int i = 0; i < ne; ++i) {
+        if (active_mask_ne != nullptr && active_mask_ne[i] == 0) continue;
+        for (int k = 0; k < 3; ++k) {
+          mom[3 * i + k] = accepted ? p_out[3 * i + k] : (-pin_b[3 * i + k]);
+        }
+      }
     }
   }
 
@@ -1037,11 +1335,29 @@ GpuSampler<T>::GpuSampler(const SystemSpec& sys, const GpuSamplerOptions& opts)
   if (opts_.sampler.kernel == vmc::SamplerKernel::kRwmh) {
     eff_scale_.use_nuclear_scale = false;
   }
+
+  const bool uses_grad = (opts_.sampler.kernel == vmc::SamplerKernel::kUnrMala) ||
+                         (opts_.sampler.kernel == vmc::SamplerKernel::kUnrGhmc) ||
+                         (opts_.sampler.kernel == vmc::SamplerKernel::kHybrid);
+  if (opts_.sampler.unr_use_barker || !uses_grad) {
+    eff_persistence_ = 0.0;
+  } else if (opts_.sampler.unr_momentum_persistence > 0.0) {
+    eff_persistence_ = std::min(opts_.sampler.unr_momentum_persistence, 0.999);
+  } else if (opts_.sampler.kernel == vmc::SamplerKernel::kUnrGhmc) {
+    eff_persistence_ = 0.65;
+  } else {
+    eff_persistence_ = 0.0;
+  }
+
   if (opts_.sampler.target_pmove > 0.0) {
     eff_target_pmove_ = opts_.sampler.target_pmove;
+  } else if (eff_persistence_ > 0.0) {
+    eff_target_pmove_ = 0.65;
   } else if (opts_.sampler.kernel == vmc::SamplerKernel::kUnrMala ||
              opts_.sampler.kernel == vmc::SamplerKernel::kHybrid) {
     eff_target_pmove_ = 0.574;
+  } else if (opts_.sampler.kernel == vmc::SamplerKernel::kMultiscaleRwmh) {
+    eff_target_pmove_ = 0.42;
   } else {
     eff_target_pmove_ = 0.50;
   }
@@ -1146,8 +1462,14 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
   }
 
   const auto& scfg = opts_.sampler;
-  const bool need_grad_init =
-      (scfg.kernel == vmc::SamplerKernel::kUnrMala || scfg.kernel == vmc::SamplerKernel::kHybrid);
+  const bool need_grad_init = (scfg.kernel == vmc::SamplerKernel::kUnrMala) ||
+                              (scfg.kernel == vmc::SamplerKernel::kUnrGhmc) ||
+                              (scfg.kernel == vmc::SamplerKernel::kHybrid);
+  const bool use_ghmc = (eff_persistence_ > 0.0);
+  if (use_ghmc && state.d_momentum.size() < batch_size * D) {
+    state.d_momentum.resize(batch_size * D, true, ctx.stream());
+    state.momentum_valid = false;
+  }
 
   GpuValGradBatchFn<T> vg_fn = custom_val_grad_fn;
   if (!vg_fn && need_grad_init) {
@@ -1233,14 +1555,26 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
               : nullptr;
       const std::uint64_t sub_tag = chain_tag * 1048576ULL + static_cast<std::uint64_t>(sub);
 
-      propose_rwmh_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-          batch_size, impl_->ne, impl_->natoms, width,
-          use_legacy_harmonic, opts_.legacy_padded_blocks, std::max(scfg.blocks, 1), sub, d_mask,
-          scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
-          scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
-          impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
-          impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
-          base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
+      if (opts_.legacy_padded_blocks && scfg.blocks > 1) {
+        propose_rwmh_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, impl_->natoms, width,
+            use_legacy_harmonic, opts_.legacy_padded_blocks, std::max(scfg.blocks, 1), sub, d_mask,
+            scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
+            scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+            base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
+      } else {
+        const unsigned int e_blocks = static_cast<unsigned int>(
+            (batch_size * static_cast<std::size_t>(impl_->ne) + kThreads - 1) / kThreads);
+        propose_rwmh_substep_1e_kernel<T><<<e_blocks, kThreads, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, impl_->natoms, width, use_legacy_harmonic, d_mask,
+            scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
+            scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+            base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
+      }
 
       log_psi_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop);
 
@@ -1266,19 +1600,30 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     if (num_sweeps <= 0) return 0;
     const int total_sub = num_sweeps * impl_->eff_blocks;
     T* d_grad_prop = ctx.arena().alloc<T>(batch_size * D);
+    double* d_s1 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
     double* d_sig1 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
     double* d_ds1 = ctx.arena().alloc<double>(batch_size * D);
+    double* d_p_in = ctx.arena().alloc<double>(batch_size * D);
+    double* d_p_half = ctx.arena().alloc<double>(batch_size * D);
     double* d_lq_fwd = ctx.arena().alloc<double>(batch_size);
+
+    const double gamma = use_ghmc ? eff_persistence_ : 0.0;
+    const double noise_scale = std::sqrt(std::max(1.0 - gamma * gamma, 0.0));
+    if (use_ghmc && !state.momentum_valid) {
+      init_ghmc_momentum_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
+          batch_size, static_cast<int>(D), base_seed, chain_tag, state.d_momentum.data());
+      state.momentum_valid = true;
+    }
 
     init_mala_state_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
         batch_size, impl_->ne, impl_->natoms, width,
         eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
         eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
-        scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker,
+        scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker, scfg.unr_metric_drift,
         impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
         impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
         d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), state.d_grad_r.data(),
-        d_lp_curr, d_sig1, d_ds1);
+        d_lp_curr, d_s1, d_sig1, d_ds1);
 
     for (int sub = 0; sub < total_sub; ++sub) {
       const std::uint8_t* d_mask =
@@ -1288,9 +1633,11 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
       const std::uint64_t sub_tag = chain_tag * 1048576ULL + static_cast<std::uint64_t>(sub);
 
       propose_mala_or_barker_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-          batch_size, impl_->ne, scfg.unr_use_barker, d_mask,
+          batch_size, impl_->ne, scfg.unr_use_barker, use_ghmc, gamma, noise_scale, d_mask,
           impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
-          base_seed, sub_tag, d_walkers_b_x_d, d_sig1, d_ds1, d_R_prop, d_lq_fwd);
+          base_seed, sub_tag, d_walkers_b_x_d, d_sig1, d_ds1,
+          use_ghmc ? state.d_momentum.data() : nullptr,
+          d_R_prop, d_p_in, d_p_half, d_lq_fwd);
 
       vg_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop);
 
@@ -1298,13 +1645,16 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
           batch_size, impl_->ne, impl_->natoms, width,
           eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
           eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
-          scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker, d_mask,
+          scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker, scfg.unr_metric_drift,
+          use_ghmc, d_mask,
           impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
           impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
           base_seed, sub_tag,
           d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), state.d_grad_r.data(),
-          d_lp_curr, d_sig1, d_ds1,
-          d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, d_lq_fwd, d_counter_dst);
+          d_lp_curr, d_s1, d_sig1, d_ds1,
+          use_ghmc ? state.d_momentum.data() : nullptr,
+          d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, d_p_in, d_p_half, d_lq_fwd,
+          d_counter_dst);
     }
     state.grad_cache_valid = true;
     return total_sub;
@@ -1328,7 +1678,8 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     primary_substeps = run_rwmh_subchain(
         scfg.steps, cur_width, sc, opts_.legacy_harmonic_scale, step_idx * 2ULL + 0ULL,
         d_acc_counts + 0);
-  } else if (scfg.kernel == vmc::SamplerKernel::kUnrMala) {
+  } else if (scfg.kernel == vmc::SamplerKernel::kUnrMala ||
+             scfg.kernel == vmc::SamplerKernel::kUnrGhmc) {
     primary_substeps = run_mala_subchain(
         scfg.steps, cur_width, step_idx * 2ULL + 0ULL, d_acc_counts + 0);
   } else if (scfg.kernel == vmc::SamplerKernel::kHybrid) {

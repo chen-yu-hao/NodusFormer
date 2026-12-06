@@ -2774,9 +2774,10 @@ void SpinorWavefunction::eval_single_geom_components_vjp(core::ConstMatrixView R
             const double pi_m = theta_[env_meta_.off_pi + a * n_orb + m];
             const double sg_m = theta_[env_meta_.off_sigma + a * n_orb + m];
             const double sc = norm_env ? (std::pow(std::max(sg_m, 0.5), 1.5) * inv_sqrt_na) : 1.0;
+            const double dlog_sc = (norm_env && sg_m > 0.5) ? (1.5 / sg_m) : 0.0;
             const double ex_sc = std::exp(-r_in * sg_m) * sc;
             if (dpi_acc != nullptr) dpi_acc[a * n_orb + m] += denv_m * ex_sc;
-            if (dsig_acc != nullptr) dsig_acc[a * n_orb + m] -= denv_m * r_in * ex_sc * pi_m;
+            if (dsig_acc != nullptr) dsig_acc[a * n_orb + m] += denv_m * (dlog_sc - r_in) * ex_sc * pi_m;
           }
         }
       }

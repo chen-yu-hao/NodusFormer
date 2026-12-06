@@ -10,6 +10,7 @@
 #define __extension__
 #endif
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #ifdef FERMINET_CUDA_SCOPED_EMPTY_EXTENSION
 #undef __extension__
@@ -280,6 +281,124 @@ class GpuPsiformer final : public GpuWavefunction<T> {
   DeviceBuffer<T> d_atoms_;    ///< `[N_atom * 3]`
   DeviceBuffer<T> d_spins_;    ///< `[N_e]`
   DeviceBuffer<T> d_kpoints_;  ///< `[N_k * 3]` (for `kPbcMultiwave`)
+};
+
+/// High-performance CUDA GPU NodusFormer Wavefunction (`T = float` or `double`, `sm_89`):
+/// - True 5-plane 1e-sparse Loop Transformer + 8-plane pair-sparse smooth RBF & bounded short-range
+///   neural pair Jastrow + factored O(H N^2 d) pair-biased attention + FP64-promoted O(N^3) low-rank
+///   backflow determinant (`A = A_1e(g) + P(a) @ V`).
+/// - Full KFAC (`RepeatedDenseKronecker`, `ScaleShiftDiagonal`, `Diagonal`), VRAM-resident
+///   `d_spring_O` (`[B, P]`), and HF orbital-MSE pretraining VJP.
+template <typename T>
+class GpuNodusFormer final : public GpuWavefunction<T> {
+ public:
+  GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefunction& cpu_wf);
+
+  GpuNodusFormer(CudaContext& ctx,
+                 SystemSpec sys,
+                 net::NodusFormerConfig cfg = {},
+                 std::uint64_t init_seed = 42ULL);
+
+  const SystemSpec& system() const noexcept override { return sys_; }
+  std::size_t num_states() const noexcept override { return lay_.num_states; }
+  bool is_complex() const noexcept override { return false; }
+  bool full_det() const noexcept override { return true; }
+  std::size_t determinants() const noexcept override { return cfg_.determinants; }
+
+  std::size_t num_params() const noexcept override { return num_params_; }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
+
+  T* d_params() noexcept override { return d_params_.data(); }
+  const T* d_params() const noexcept override { return d_params_.data(); }
+
+  void upload_params(CudaContext& ctx, const double* h_params) override;
+  void download_params(CudaContext& ctx, double* h_params) const override;
+
+  const net::NodusFormerConfig& config() const noexcept { return cfg_; }
+  void set_spins(CudaContext& ctx, std::vector<double> spins);
+  const std::vector<double>& spins() const noexcept { return spins_; }
+  void set_state_scale(std::vector<double> scale) { cfg_.state_scale = std::move(scale); }
+
+  void eval_log_psi_batch(CudaContext& ctx,
+                          std::size_t B,
+                          const T* d_R,
+                          T* d_sign,
+                          T* d_log_abs) const override;
+
+  void eval_jet_batch(CudaContext& ctx,
+                      std::size_t B,
+                      const T* d_R,
+                      T* d_sign,
+                      T* d_log_abs,
+                      T* d_grad_r,
+                      T* d_lap_r,
+                      const T* d_metric_chol_LT = nullptr) const override;
+
+  void eval_param_grad_batch_view(CudaContext& ctx,
+                                  std::size_t B,
+                                  const T* d_R,
+                                  const T* d_walker_weights,
+                                  T* d_grad_params_out,
+                                  DeviceMatrixView<T> d_spring_O_out,
+                                  DeviceKfacStats<T>* kfac_stats = nullptr,
+                                  T* d_sign_out = nullptr,
+                                  T* d_log_abs_out = nullptr) const override;
+
+  double eval_orbitals_mse_grad_batch(CudaContext& ctx,
+                                      std::size_t B,
+                                      const T* d_R,
+                                      const T* d_target_alpha,
+                                      const T* d_target_beta,
+                                      T* d_grad_params_out) const override;
+
+ private:
+  void eval_log_psi_chunk(CudaContext& ctx,
+                          std::size_t B_c,
+                          const T* d_R_c,
+                          T* d_sign_c,
+                          T* d_log_abs_c) const;
+
+  void eval_jet_chunk(CudaContext& ctx,
+                      std::size_t B_c,
+                      const T* d_R_c,
+                      T* d_sign_c,
+                      T* d_log_abs_c,
+                      T* d_grad_c,
+                      T* d_lap_c,
+                      const T* d_metric_c) const;
+
+  void eval_param_grad_chunk(CudaContext& ctx,
+                             std::size_t B_c,
+                             std::size_t B_total,
+                             const T* d_R_c,
+                             const T* d_weights_c,
+                             T* d_grad_params_acc,
+                             bool first_chunk,
+                             DeviceMatrixView<T> d_spring_O_c,
+                             DeviceKfacStats<T>* kfac_stats,
+                             T* d_sign_c,
+                             T* d_log_abs_c) const;
+
+  double eval_orbitals_mse_grad_chunk(CudaContext& ctx,
+                                      std::size_t B_c,
+                                      std::size_t B_total,
+                                      const T* d_R_c,
+                                      const T* d_target_alpha_c,
+                                      const T* d_target_beta_c,
+                                      T* d_grad_params_acc) const;
+
+  SystemSpec sys_;
+  net::NodusFormerConfig cfg_;
+  net::NodusFormerWavefunction::Layout lay_;
+  std::vector<double> spins_;
+
+  std::size_t num_params_ = 0;
+  std::vector<ParamBlockMeta> blocks_;
+
+  DeviceBuffer<T> d_params_;
+  DeviceBuffer<T> d_atoms_;
+  DeviceBuffer<T> d_spins_;
+  DeviceBuffer<T> d_kpoints_;
 };
 
 }  // namespace ferminet::cuda

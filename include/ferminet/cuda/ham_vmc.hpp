@@ -18,6 +18,7 @@
 #endif
 #include "ferminet/ham/ecp.hpp"
 #include "ferminet/ham/ewald.hpp"
+#include "ferminet/ham/fde.hpp"
 #include "ferminet/ham/scf.hpp"
 #include "ferminet/system.hpp"
 #include "ferminet/vmc/loss.hpp"
@@ -103,6 +104,7 @@ class GpuLocalEnergy {
   bool has_metric_mass() const noexcept;
   bool has_zora() const noexcept;
   bool has_nonlocal_ecp() const noexcept;
+  bool has_fde() const noexcept;
   double nuclear_repulsion() const noexcept;
 
   void set_max_ecp_quad_batch(std::size_t max_quad_batch) noexcept {
@@ -116,6 +118,12 @@ class GpuLocalEnergy {
                                    T* d_v_local_total_out,
                                    T* d_v_ee_out = nullptr,
                                    T* d_v_ei_out = nullptr) const;
+
+  void eval_fde_batch(CudaContext& ctx,
+                      std::size_t batch_size,
+                      const T* d_R_b_x_d,
+                      T* d_v_fde_out,
+                      bool include_const_energy = false) const;
 
   void eval_metric_chol_and_drift_batch(CudaContext& ctx,
                                         std::size_t batch_size,
@@ -180,6 +188,18 @@ class GpuLocalEnergy {
   void init_from_extracted(void* extracted_ptr);
 };
 
+/// Standalone batch CUDA evaluator for Frozen Density Embedding potential on `[B, 3 * N_A]` walkers.
+/// Computes `sum_{i=1}^{N_A} v_emb(r_i)` (plus `spec.const_energy` if `include_const_energy == true`)
+/// in IEEE `double` precision using 1 warp per walker and `__ldg` L2-cached trilinear interpolation.
+template <typename T>
+void eval_fde_electrons_batch_cuda(CudaContext& ctx,
+                                   std::size_t batch_size,
+                                   std::size_t num_electrons,
+                                   const T* d_R_b_x_d,
+                                   const ham::FDEPotentialSpec& spec,
+                                   T* d_v_fde_out,
+                                   bool include_const_energy = false);
+
 // =============================================================================
 // 3. `GpuSampler<T>`: 100% VRAM-Resident MCMC (`RWMH`, `Multiscale`, `UNR-MALA`, `Barker`)
 // =============================================================================
@@ -193,8 +213,10 @@ struct GpuSamplerState {
   DeviceBuffer<T> d_sign;
   DeviceBuffer<T> d_log_abs;
   DeviceBuffer<T> d_grad_r;
+  DeviceBuffer<double> d_momentum;  ///< `[B * D]` persistent GHMC momentum
   bool cache_valid = false;
   bool grad_cache_valid = false;
+  bool momentum_valid = false;
 
   void init(std::size_t batch_size,
             std::size_t coord_dim,
@@ -207,8 +229,10 @@ struct GpuSamplerState {
     d_sign.resize(batch_size);
     d_log_abs.resize(batch_size);
     d_grad_r.resize(batch_size * coord_dim);
+    d_momentum.resize(batch_size * coord_dim, true);
     cache_valid = false;
     grad_cache_valid = false;
+    momentum_valid = false;
   }
 
   void invalidate_cache() noexcept {
@@ -241,6 +265,7 @@ class GpuSampler {
   const SystemSpec& system() const noexcept { return sys_; }
   const GpuSamplerOptions& options() const noexcept { return opts_; }
   double effective_target_pmove() const noexcept { return eff_target_pmove_; }
+  double effective_momentum_persistence() const noexcept { return eff_persistence_; }
 
   void wrap_to_cell_batch(CudaContext& ctx, std::size_t batch_size, T* d_walkers_b_x_d) const;
 
@@ -262,6 +287,7 @@ class GpuSampler {
   GpuSamplerOptions opts_;
   vmc::LocalScaleConfig eff_scale_;
   double eff_target_pmove_ = 0.50;
+  double eff_persistence_ = 0.0;
   std::unique_ptr<Impl> impl_;
 
   void upload_geometry();

@@ -22,6 +22,12 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_train
   set_tests_properties(test_train_e2e PROPERTIES TIMEOUT 3600)
 endif()
 
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_symmetry.cpp")
+  add_executable(test_symmetry tests/test_symmetry.cpp)
+  target_link_libraries(test_symmetry PRIVATE ferminet_train)
+  add_test(NAME test_symmetry COMMAND test_symmetry)
+endif()
+
 if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_relativistic.cpp")
   add_executable(test_relativistic tests/test_relativistic.cpp)
   target_link_libraries(test_relativistic PRIVATE ferminet_train)
@@ -63,7 +69,24 @@ if(FERMINET_BUILD_PYTHON AND FERMINET_PYTHON_EXECUTABLE AND EXISTS "${FERMINET_P
     string(REPLACE "\n" ";" _py_info "${_py_info}")
     list(GET _py_info 0 _py_inc)
     list(GET _py_info 1 _py_suffix)
-    message(STATUS "pybind11 extension: python=${FERMINET_PYTHON_EXECUTABLE} include=${_py_inc} suffix=${_py_suffix}")
+    execute_process(
+      COMMAND "${FERMINET_PYTHON_EXECUTABLE}" -c
+              "import numpy as np; print(int(str(np.__version__).split('.')[0]))"
+      OUTPUT_VARIABLE _np_major OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_np_major GREATER_EQUAL 2 AND EXISTS "${FERMINET_PYBIND11_DIR}/pybind11/detail/common.h")
+      file(READ "${FERMINET_PYBIND11_DIR}/pybind11/detail/common.h" _pb11_common)
+      string(REGEX MATCH "#define PYBIND11_VERSION_MAJOR ([0-9]+)" _ "${_pb11_common}")
+      set(_pb_maj "${CMAKE_MATCH_1}")
+      string(REGEX MATCH "#define PYBIND11_VERSION_MINOR ([0-9]+)" _ "${_pb11_common}")
+      set(_pb_min "${CMAKE_MATCH_1}")
+      if(_pb_maj EQUAL 2 AND _pb_min LESS 12)
+        message(FATAL_ERROR
+          "NumPy ${_np_major}.x requires pybind11 >= 2.12 (found ${_pb_maj}.${_pb_min} in ${FERMINET_PYBIND11_DIR}). "
+          "Install a compatible pybind11 in Python (`${FERMINET_PYTHON_EXECUTABLE} -m pip install 'pybind11>=2.12'`) "
+          "or pass -DFERMINET_PYBIND11_DIR=/path/to/pybind11/include.")
+      endif()
+    endif()
+    message(STATUS "pybind11 extension: python=${FERMINET_PYTHON_EXECUTABLE} include=${_py_inc} pybind11=${FERMINET_PYBIND11_DIR} suffix=${_py_suffix}")
     add_library(ferminet_cpp_py MODULE src/bindings/pybind_module.cpp)
     target_include_directories(ferminet_cpp_py SYSTEM PRIVATE "${FERMINET_PYBIND11_DIR}" "${_py_inc}")
     target_link_libraries(ferminet_cpp_py PRIVATE ferminet_train)
