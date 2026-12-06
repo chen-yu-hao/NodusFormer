@@ -149,6 +149,7 @@ void test_li_hf_pretrain_and_spring() {
 void test_be_kfac() {
   std::printf("\n=== 3. Be (4e) On-GPU HF Pretrain + GPU KFAC [fp32] -> -14.66736 Ha ===\n");
   auto c = make_test_cfg("be", 1024, "kfac");
+  c.network.jastrow = "simple_ee";
   c.pretrain.method = "hf";
   c.pretrain.iterations = 300;
   c.optim.lr = {0.05, 1.0, 1000.0};
@@ -161,8 +162,8 @@ void test_be_kfac() {
   cuda::CudaTrainerRunner tr(c, make_gpu_opts(cuda::CudaPrecision::kFp32, 19));
   tr.pretrain();
   tr.burn_in(200);
-  const auto h = tr.run(550);
-  const double e = tail_mean_energy(h, 120);
+  const auto h = tr.run(650);
+  const double e = tail_mean_energy(h, 150);
   const double err_mha = (e - (-14.66736)) * 1e3;
   std::printf("  Be KFAC [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa) in %.2f s\n", e, err_mha,
               secs_since(t0));

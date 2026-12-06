@@ -5,10 +5,16 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__linux__) && defined(FERMINET_USE_MKL)
+#include <dlfcn.h>
+#include <link.h>
+#endif
 
 #include "ferminet/core/parallel.hpp"
 #include "ferminet/ham/fde.hpp"
@@ -743,6 +749,19 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
 }  // namespace
 
 PYBIND11_MODULE(ferminet_cpp, m) {
+#if defined(__linux__) && defined(FERMINET_USE_MKL)
+  // Python imports extension modules with RTLD_LOCAL, which prevents system Intel MKL
+  // (`libmkl_core.so`) from resolving symbols when it dynamically `dlopen()`s ISA kernels
+  // (`libmkl_def.so` / `libmkl_avx512.so`). Promote already-mapped MKL DSOs to RTLD_GLOBAL.
+  ::dl_iterate_phdr(
+      [](struct dl_phdr_info* info, std::size_t, void*) -> int {
+        if (info->dlpi_name != nullptr && std::strstr(info->dlpi_name, "libmkl_") != nullptr) {
+          ::dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD | RTLD_GLOBAL);
+        }
+        return 0;
+      },
+      nullptr);
+#endif
   m.doc() = "ferminet_cpp: high-performance C++/CUDA FermiNet & Psiformer VMC (AVX-512 + MKL + CUDA sm_89)";
   m.def("max_threads", &core::max_threads, "Number of OpenMP walker threads");
 #ifdef FERMINET_HAS_CUDA_TRAIN

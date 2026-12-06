@@ -10,9 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 PY_ROOT = ROOT / 'python'
-FERMINET_ROOT = Path('/data2/lyl/VMC/ferminet')
+FERMINET_ROOT = Path(os.environ.get('FERMINET_ROOT', '/data2/lyl/VMC/ferminet'))
 for p in (str(PY_ROOT), str(FERMINET_ROOT)):
-  if p not in sys.path:
+  if os.path.isdir(p) and p not in sys.path:
     sys.path.insert(0, p)
 
 import jax

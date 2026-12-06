@@ -48,15 +48,47 @@ import nodusformer_fde as nfde
 
 
 def _try_import_fde_jax():
-  """Imports reference eval_v_emb_jax from /home/chenyuhao/ferminet if present."""
-  ferminet_repo = "/home/chenyuhao/ferminet"
+  """Imports reference eval_v_emb_jax from /home/chenyuhao/ferminet if present, else pure-JAX ref."""
+  ferminet_repo = os.environ.get("FERMINET_ROOT", "/home/chenyuhao/ferminet")
   if os.path.isdir(ferminet_repo) and ferminet_repo not in sys.path:
     sys.path.append(ferminet_repo)
   import jax
   import jax.numpy as jnp
-  from ferminet.fde_jax import eval_v_emb_jax
 
   jax.config.update("jax_enable_x64", True)
+  try:
+    from ferminet.fde_jax import eval_v_emb_jax
+  except ImportError:
+    def eval_v_emb_jax(r_elec_A, v_emb_3d, box_origin, spacings, r_atoms_B, q_eff_B):
+      r = jnp.asarray(r_elec_A, dtype=jnp.float64).reshape((-1, 3))
+      nx, ny, nz = v_emb_3d.shape
+      idx_f = (r - box_origin[None, :]) / spacings[None, :]
+      upper = jnp.array([nx - 2.0, ny - 2.0, nz - 2.0], dtype=jnp.float64)
+      in_box = jnp.all((idx_f >= 1.0) & (idx_f <= upper[None, :]), axis=-1)
+
+      i0 = jnp.clip(jnp.floor(idx_f[:, 0]).astype(jnp.int32), 0, nx - 2)
+      j0 = jnp.clip(jnp.floor(idx_f[:, 1]).astype(jnp.int32), 0, ny - 2)
+      k0 = jnp.clip(jnp.floor(idx_f[:, 2]).astype(jnp.int32), 0, nz - 2)
+      tx = idx_f[:, 0] - i0.astype(jnp.float64)
+      ty = idx_f[:, 1] - j0.astype(jnp.float64)
+      tz = idx_f[:, 2] - k0.astype(jnp.float64)
+
+      c00 = (1.0 - tz) * v_emb_3d[i0, j0, k0] + tz * v_emb_3d[i0, j0, k0 + 1]
+      c01 = (1.0 - tz) * v_emb_3d[i0, j0 + 1, k0] + tz * v_emb_3d[i0, j0 + 1, k0 + 1]
+      c10 = (1.0 - tz) * v_emb_3d[i0 + 1, j0, k0] + tz * v_emb_3d[i0 + 1, j0, k0 + 1]
+      c11 = (1.0 - tz) * v_emb_3d[i0 + 1, j0 + 1, k0] + tz * v_emb_3d[i0 + 1, j0 + 1, k0 + 1]
+      y0 = (1.0 - ty) * c00 + ty * c01
+      y1 = (1.0 - ty) * c10 + ty * c11
+      v_interp = (1.0 - tx) * y0 + tx * y1
+
+      if q_eff_B.shape[0] > 0:
+        diff = r[:, None, :] - r_atoms_B[None, :, :]
+        dist = jnp.maximum(jnp.sqrt(jnp.sum(diff * diff, axis=-1) + 1.0e-16), 1.0e-6)
+        v_far = -jnp.sum(q_eff_B[None, :] / dist, axis=-1)
+      else:
+        v_far = jnp.zeros_like(v_interp)
+      return jnp.sum(jnp.where(in_box, v_interp, v_far))
+
   return jax, jnp, eval_v_emb_jax
 
 

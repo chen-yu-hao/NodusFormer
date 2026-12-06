@@ -666,6 +666,25 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.nodusformer.pair_jastrow_hidden_dim") cfg.network.nodusformer.pair_jastrow_hidden_dim = as_int();
   else if (key == "network.nodusformer.pair_jastrow_scale") cfg.network.nodusformer.pair_jastrow_scale = as_dbl();
   else if (key == "network.nodusformer.pair_jastrow_r0") cfg.network.nodusformer.pair_jastrow_r0 = as_dbl();
+  else if (key == "network.nodusformer.dense_steps" || key == "network.nodusformer.mlp_hidden_dims") {
+    std::vector<int>& dst = (key == "network.nodusformer.dense_steps")
+                                ? cfg.network.nodusformer.dense_steps
+                                : cfg.network.nodusformer.mlp_hidden_dims;
+    dst.clear();
+    std::string cur;
+    for (char ch : raw_val) {
+      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ') continue;
+      if (ch == ',') {
+        if (!cur.empty()) {
+          dst.push_back(std::stoi(cur));
+          cur.clear();
+        }
+      } else {
+        cur.push_back(ch);
+      }
+    }
+    if (!cur.empty()) dst.push_back(std::stoi(cur));
+  }
   else if (key.rfind("network.symmetry_projection.", 0) == 0) {
     apply_symmetry_subconfig_path(cfg.network.symmetry_projection, key.substr(28), raw_val);
   }
