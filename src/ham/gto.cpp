@@ -210,6 +210,10 @@ GTOShell AOBasis::make_shell_from_bas_env(std::size_t atom_idx,
   return sh;
 }
 
+AOBasis::AOBasis(bool cartesian) : cartesian_(cartesian) {
+  pbc_shifts_.push_back({0.0, 0.0, 0.0});
+}
+
 AOBasis::AOBasis(std::vector<GTOShell> shells, bool cartesian, const LatticeSpec& pbc)
     : shells_(std::move(shells)), cartesian_(cartesian), pbc_(pbc) {
   shell_ao_offsets_.resize(shells_.size());
@@ -232,6 +236,65 @@ AOBasis::AOBasis(std::vector<GTOShell> shells, bool cartesian, const LatticeSpec
     const double r_cut = std::sqrt(40.0 / min_alpha);
     pbc_shifts_ = compute_pbc_lattice_shifts(pbc_.lattice.data(), r_cut, true);
   } else {
+    pbc_shifts_.push_back({0.0, 0.0, 0.0});
+  }
+}
+
+void AOBasis::add_pyscf_shell(const std::array<double, 3>& center_bohr,
+                              int l,
+                              const std::vector<double>& exponents,
+                              const std::vector<double>& coeffs,
+                              std::size_t n_ctr,
+                              bool cartesian,
+                              const std::string& coeff_mode,
+                              std::size_t atom_idx) {
+  if (shells_.empty()) {
+    cartesian_ = cartesian;
+  } else if (cartesian_ != cartesian) {
+    throw std::invalid_argument(
+        "AOBasis::add_pyscf_shell: cannot mix spherical and Cartesian shells in the same AOBasis");
+  }
+  if (exponents.empty() || n_ctr == 0 || coeffs.size() != exponents.size() * n_ctr) {
+    throw std::invalid_argument(
+        "AOBasis::add_pyscf_shell: coeffs size must equal exponents.size() * n_ctr");
+  }
+
+  GTOShell sh;
+  if (coeff_mode == "bas_env") {
+    sh = make_shell_from_bas_env(atom_idx, center_bohr, l, exponents, coeffs, n_ctr);
+  } else if (coeff_mode == "raw") {
+    sh = make_shell_from_raw(atom_idx, center_bohr, l, exponents, coeffs, n_ctr);
+  } else if (coeff_mode == "norm") {
+    if (l < 0 || l > kMaxSupportedL) {
+      throw std::invalid_argument("Unsupported GTO angular momentum l=" + std::to_string(l));
+    }
+    sh.atom_idx = atom_idx;
+    sh.center = center_bohr;
+    sh.l = l;
+    sh.n_prim = exponents.size();
+    sh.n_ctr = n_ctr;
+    sh.exponents = exponents;
+    sh.norm_coeffs = coeffs;
+  } else {
+    throw std::invalid_argument(
+        "AOBasis::add_pyscf_shell: unknown coeff_mode '" + coeff_mode +
+        "' (expected 'bas_env', 'raw', or 'norm')");
+  }
+
+  shell_ao_offsets_.push_back(num_ao_);
+  num_ao_ += sh.n_ctr * shell_func_count(sh.l, cartesian_);
+  shells_.push_back(std::move(sh));
+
+  if (pbc_.enabled) {
+    double min_alpha = std::numeric_limits<double>::infinity();
+    for (const auto& s : shells_) {
+      for (double a : s.exponents) min_alpha = std::min(min_alpha, a);
+    }
+    if (std::isfinite(min_alpha) && min_alpha > 0.0) {
+      const double r_cut = std::sqrt(40.0 / min_alpha);
+      pbc_shifts_ = compute_pbc_lattice_shifts(pbc_.lattice.data(), r_cut, true);
+    }
+  } else if (pbc_shifts_.empty()) {
     pbc_shifts_.push_back({0.0, 0.0, 0.0});
   }
 }

@@ -240,6 +240,14 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
   gen_mass_table_ = GenMassTable(eff_sys_, gen_ptrs, 1e-12);
   gen_erf_table_ = GenErfLocalTable(eff_sys_, gen_ptrs, opts_.pp_options.local_cutoff_tol);
 
+  if (opts_.fde.has_value()) {
+    if (eff_sys_.pbc.enabled && opts_.fde->enabled()) {
+      throw std::invalid_argument(
+          "LocalEnergyEvaluator: FDE embedding potential is only supported for OBC (!pbc.enabled)");
+    }
+    fde_eval_ = FDEEvaluator(*opts_.fde);
+  }
+
   if (eff_sys_.pbc.enabled) {
     std::vector<CoreLocalEwaldHook> hooks;
     if (local_ecp_.active()) hooks.push_back(local_ecp_.make_ewald_hook());
@@ -274,6 +282,9 @@ void LocalEnergyEvaluator::eval_local_potentials(core::ConstMatrixView R,
     } else {
       v_ei_or_local_out = potential_electron_nuclear_obc(eff_sys_, R);
     }
+    if (fde_eval_.active()) {
+      v_ei_or_local_out += fde_eval_.eval_total(R);
+    }
     return;
   }
 
@@ -288,6 +299,7 @@ void LocalEnergyEvaluator::eval_local_potentials(core::ConstMatrixView R,
                                      : potential_electron_nuclear_obc(rem_sys, R);
   if (ph_table_.active()) v_loc += ph_table_.eval_local_obc(R);
   if (gen_erf_table_.active()) v_loc += gen_erf_table_.eval_local_obc(R);
+  if (fde_eval_.active()) v_loc += fde_eval_.eval_total(R);
   v_ei_or_local_out = v_loc;
 }
 

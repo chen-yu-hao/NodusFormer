@@ -41,3 +41,10 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   add_test(NAME test_cuda_train_e2e COMMAND test_cuda_train_e2e)
   set_tests_properties(test_cuda_train_e2e PROPERTIES TIMEOUT 3600)
 endif()
+
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fde_cuda.cpp")
+  add_executable(test_fde_cuda tests/test_fde_cuda.cpp)
+  target_link_libraries(test_fde_cuda PRIVATE ferminet_cuda_train)
+  add_test(NAME test_fde_cuda COMMAND test_fde_cuda)
+  set_tests_properties(test_fde_cuda PROPERTIES TIMEOUT 900)
+endif()
