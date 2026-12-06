@@ -52,47 +52,6 @@ __device__ __forceinline__ float nf_log(float x) { return logf(x); }
 __device__ __forceinline__ double nf_log(double x) { return log(x); }
 
 template <typename T>
-__device__ __forceinline__ void eval_rbf_16_dev(T u,
-                                                T vals[16],
-                                                T d1[16],
-                                                T d2[16]) {
-  vals[0] = T(1);
-  if (d1) d1[0] = T(0);
-  if (d2) d2[0] = T(0);
-
-  const T core_c = static_cast<T>(kRbfCoreC);
-  const T s = nf_sqrt(u + core_c * core_c);
-  const T inv_s = T(1) / s;
-  const T s_prime = static_cast<T>(0.5) * inv_s;
-  const T s_dprime = static_cast<T>(-0.25) * (inv_s * inv_s * inv_s);
-
-  for (int m = 0; m < static_cast<int>(kNumRbfShells); ++m) {
-    const T sig = static_cast<T>(c_rbf_sigmas[m]);
-    const T inv_sig2 = T(1) / (sig * sig);
-    const T ds = s - static_cast<T>(c_rbf_mus[m]);
-    const T g = nf_exp(static_cast<T>(-0.5) * inv_sig2 * ds * ds);
-    vals[1 + m] = g;
-    if (d1 || d2) {
-      const T f_s = -inv_sig2 * ds * g;
-      if (d1) d1[1 + m] = f_s * s_prime;
-      if (d2) {
-        const T f_ss = inv_sig2 * (inv_sig2 * ds * ds - T(1)) * g;
-        d2[1 + m] = f_ss * (s_prime * s_prime) + f_s * s_dprime;
-      }
-    }
-  }
-  for (int m = 0; m < static_cast<int>(kNumRbfInvPow); ++m) {
-    const T a = static_cast<T>(c_rbf_as[m]);
-    const T p = static_cast<T>(c_rbf_ps[m]);
-    const T w = T(1) / (u + a * a);
-    const T ip = nf_pow(w, p);
-    vals[13 + m] = ip;
-    if (d1) d1[13 + m] = -p * ip * w;
-    if (d2) d2[13 + m] = p * (p + T(1)) * ip * (w * w);
-  }
-}
-
-template <typename T>
 __device__ __forceinline__ void get_pair_jac_T(std::size_t b,
                                                std::size_t i,
                                                std::size_t j,
@@ -438,7 +397,8 @@ __device__ __forceinline__ bool block_lu_factor_smem(std::size_t N,
           grow = s_idx[w];
         }
       }
-      if (!(gmax > 0.0)) {
+      constexpr double kMinPivot = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
+      if (!(gmax >= kMinPivot)) {
         *s_sing = 1;
       } else {
         s_idx[0] = grow;
@@ -610,7 +570,8 @@ __global__ void fp64_slogdet_and_inv_kernel(std::size_t M_mats,
         p_row = r;
       }
     }
-    if (max_a == T(0)) {
+    constexpr T kMinPivot = static_cast<T>(std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300);
+    if (!(max_a >= kMinPivot)) {
       singular = true;
       break;
     }
@@ -698,7 +659,8 @@ __global__ void combine_logsumexp_primal_vjp_kernel(std::size_t B_c,
   const std::size_t k_base = state_idx * K_det;
   const std::size_t k0 = kb + k_base;
 
-  __shared__ T s_wk[512];  // supports k_tot <= 512 (multi-state excited-state VMC)
+  extern __shared__ unsigned char smem_lse[];
+  T* s_wk = reinterpret_cast<T*>(smem_lse);  // dynamically sized [K_det] when dA_out != nullptr
   if (tid == 0) {
     T max_ld = -static_cast<T>(INFINITY);
     for (std::size_t k = 0; k < K_det; ++k) {
@@ -721,10 +683,9 @@ __global__ void combine_logsumexp_primal_vjp_kernel(std::size_t B_c,
     if (dA_out && ainv_k) {
       const T ww = walker_weights ? walker_weights[b] : T(1);
       const T inv_sum = (sum_s != T(0) && isfinite(max_ld)) ? (T(1) / sum_s) : T(0);
-      for (std::size_t k = 0; k < k_tot; ++k) {
-        const bool in_state = (k >= k_base && k < k_base + K_det);
-        s_wk[k] = (in_state && inv_sum != T(0))
-                      ? (signs_k[kb + k] * nf_exp(logdets_k[kb + k] - max_ld) * inv_sum * ww)
+      for (std::size_t k = 0; k < K_det; ++k) {
+        s_wk[k] = (inv_sum != T(0) && isfinite(logdets_k[k0 + k]))
+                      ? (signs_k[k0 + k] * nf_exp(logdets_k[k0 + k] - max_ld) * inv_sum * ww)
                       : T(0);
       }
     }
@@ -739,7 +700,9 @@ __global__ void combine_logsumexp_primal_vjp_kernel(std::size_t B_c,
     const std::size_t ij = idx % nn;
     const std::size_t i = ij / ne;
     const std::size_t j = ij % ne;
-    dA_out[(kb + k) * nn + ij] = s_wk[k] * ainv_k[(kb + k) * nn + j * ne + i];
+    const bool in_state = (k >= k_base && k < k_base + K_det);
+    const T wk = in_state ? s_wk[k - k_base] : T(0);
+    dA_out[(kb + k) * nn + ij] = (wk != T(0)) ? (wk * ainv_k[(kb + k) * nn + j * ne + i]) : T(0);
   }
 }
 
@@ -2048,7 +2011,8 @@ __global__ void lowrank_slogdet_jet_fp64_kernel(std::size_t B_c,
         p_row = r;
       }
     }
-    if (max_a == T(0)) {
+    constexpr T kMinPivot = static_cast<T>(std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300);
+    if (!(max_a >= kMinPivot)) {
       singular = true;
       break;
     }
@@ -2304,7 +2268,7 @@ __global__ void nj_damped_tanh_jet_accum_kernel(std::size_t B_c,
       if (use_smem) {
         atomicAdd(&grad_smem[i * 3 + static_cast<std::size_t>(c)], di);
         atomicAdd(&grad_smem[j * 3 + static_cast<std::size_t>(c)], dj);
-      } else {
+      } else if (grad_r_io != nullptr) {
         atomicAdd(&grad_r_io[b * D + i * 3 + static_cast<std::size_t>(c)], di);
         atomicAdd(&grad_r_io[b * D + j * 3 + static_cast<std::size_t>(c)], dj);
       }
@@ -2322,10 +2286,10 @@ __global__ void nj_damped_tanh_jet_accum_kernel(std::size_t B_c,
   }
   __syncthreads();
   if (tid == 0) {
-    log_abs_io[b] += s_val[0] + s_val[1] + s_val[2] + s_val[3];
-    lap_r_io[b] += s_lap[0] + s_lap[1] + s_lap[2] + s_lap[3];
+    if (log_abs_io != nullptr) log_abs_io[b] += s_val[0] + s_val[1] + s_val[2] + s_val[3];
+    if (lap_r_io != nullptr) lap_r_io[b] += s_lap[0] + s_lap[1] + s_lap[2] + s_lap[3];
   }
-  if (use_smem) {
+  if (use_smem && grad_r_io != nullptr) {
     for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
       grad_r_io[b * D + d] += grad_smem[d];
     }
@@ -2354,7 +2318,8 @@ __global__ void combine_logsumexp_jet_kernel(std::size_t B_c,
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t k0 = b * k_tot + state_idx * K_det;
 
-  __shared__ T s_wk[128];
+  extern __shared__ unsigned char smem_lse_jet[];
+  T* s_wk = reinterpret_cast<T*>(smem_lse_jet);  // dynamically sized [K_det]
   __shared__ int s_valid;
   __shared__ T s_lap_base;
   __shared__ T s_red[4];
@@ -2373,26 +2338,30 @@ __global__ void combine_logsumexp_jet_kernel(std::size_t B_c,
     const T sgn = (sum_s > T(0)) ? T(1) : ((sum_s < T(0)) ? T(-1) : T(0));
     T la = (sum_s == T(0)) ? -static_cast<T>(INFINITY) : (nf_log(nf_fabs(sum_s)) + max_ld);
     la += state_scale;
-    sign_out[b] = sgn;
-    log_abs_out[b] = la;
+    if (sign_out != nullptr) sign_out[b] = sgn;
+    if (log_abs_out != nullptr) log_abs_out[b] = la;
     s_valid = (sum_s != T(0) && isfinite(max_ld)) ? 1 : 0;
     T lap_base = T(0);
     if (s_valid) {
       const T inv_s = T(1) / sum_s;
       for (std::size_t k = 0; k < K_det; ++k) {
-        const T wk = signs_k[k0 + k] * nf_exp(logdets_k[k0 + k] - max_ld) * inv_s;
+        const T wk = isfinite(logdets_k[k0 + k])
+                         ? (signs_k[k0 + k] * nf_exp(logdets_k[k0 + k] - max_ld) * inv_s)
+                         : T(0);
         s_wk[k] = wk;
-        lap_base = nf_fma(wk, llog_k[k0 + k], lap_base);
+        if (wk != T(0)) lap_base = nf_fma(wk, llog_k[k0 + k], lap_base);
       }
     }
     s_lap_base = lap_base;
   }
   __syncthreads();
 
-  T* g_out = grad_r_out + b * D;
+  T* g_out = (grad_r_out != nullptr) ? (grad_r_out + b * D) : nullptr;
   if (!s_valid) {
-    for (std::size_t ec = static_cast<std::size_t>(tid); ec < D; ec += 128) g_out[ec] = T(0);
-    if (tid == 0) lap_r_out[b] = T(0);
+    if (g_out != nullptr) {
+      for (std::size_t ec = static_cast<std::size_t>(tid); ec < D; ec += 128) g_out[ec] = T(0);
+    }
+    if (tid == 0 && lap_r_out != nullptr) lap_r_out[b] = T(0);
     return;
   }
 
@@ -2402,17 +2371,19 @@ __global__ void combine_logsumexp_jet_kernel(std::size_t B_c,
     T wg2_sum = T(0);
     for (std::size_t k = 0; k < K_det; ++k) {
       const T wk = s_wk[k];
-      const T dk = dlog_k[(k0 + k) * D + ec];
-      g_sum = nf_fma(wk, dk, g_sum);
-      wg2_sum = nf_fma(wk, dk * dk, wg2_sum);
+      if (wk != T(0)) {
+        const T dk = dlog_k[(k0 + k) * D + ec];
+        g_sum = nf_fma(wk, dk, g_sum);
+        wg2_sum = nf_fma(wk, dk * dk, wg2_sum);
+      }
     }
-    g_out[ec] = g_sum;
+    if (g_out != nullptr) g_out[ec] = g_sum;
     diff_loc += wg2_sum - g_sum * g_sum;
   }
   diff_loc = warp_sum_nf<T>(diff_loc);
   if ((tid & 31) == 0) s_red[tid >> 5] = diff_loc;
   __syncthreads();
-  if (tid == 0) {
+  if (tid == 0 && lap_r_out != nullptr) {
     lap_r_out[b] = s_lap_base + s_red[0] + s_red[1] + s_red[2] + s_red[3];
   }
 }
@@ -3082,9 +3053,11 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
   const std::size_t M_mats = B_c * k_tot;
   T* signs_k = ctx.arena().alloc<T>(M_mats);
   T* logdets_k = ctx.arena().alloc<T>(M_mats);
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t smem_lu = 640 + ne * ne * sizeof(T);
-  if (ne <= 128 && smem_lu <= 98304) {
-    if (smem_lu > 48000) {
+  if (ne <= 128 && smem_lu <= max_smem) {
+    if (smem_lu > def_smem) {
       FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
           block_slogdet_and_inv_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(smem_lu)));
@@ -3149,7 +3122,9 @@ void GpuNodusFormer<T>::eval_log_psi_batch(CudaContext& ctx,
   const std::size_t chunk = this->log_psi_chunk_size_;
   for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
     const std::size_t B_c = std::min(chunk, B - b0);
-    eval_log_psi_chunk(ctx, B_c, d_R + b0 * D, d_sign + b0, d_log_abs + b0);
+    eval_log_psi_chunk(ctx, B_c, d_R + b0 * D,
+                       (d_sign != nullptr) ? (d_sign + b0) : nullptr,
+                       (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr);
   }
 }
 
@@ -3220,8 +3195,10 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
   const std::size_t scr_dn = 11 * ne + cfg_.heads_dim + 3 * cfg_.qk_dim +
                              cfg_.qk_dim * cfg_.heads_dim + cfg_.qk_dim * cfg_.qk_dim;
   const std::size_t scr_stride = std::max(scr_l0, scr_dn);
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t smem_attn = 4 * scr_stride * sizeof(T);
-  if (smem_attn > 48000) {
+  if (smem_attn > def_smem && smem_attn <= max_smem) {
     FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
         sparse_qk_bias_attention_jet_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(smem_attn)));
@@ -3362,8 +3339,8 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
   const std::size_t work2_bytes = (rank * ne + 16 * ne + 8 * rank * rank) * sizeof(T);
   const std::size_t smem_jet = 640 + ne * ne * sizeof(T) +
                                std::max(ne * ne * sizeof(T), work2_bytes);
-  if (ne <= 108 && smem_jet <= 98304) {
-    if (smem_jet > 48000) {
+  if (ne <= 108 && smem_jet <= max_smem) {
+    if (smem_jet > def_smem) {
       FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
           block_lowrank_slogdet_jet_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(smem_jet)));
@@ -3383,8 +3360,9 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
 
   const std::size_t s_idx = (this->active_state() < lay_.num_states) ? this->active_state() : 0;
   const T s_scale = static_cast<T>((s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0);
+  const std::size_t smem_lse_jet = cfg_.determinants * sizeof(T);
   combine_logsumexp_jet_kernel<T>
-      <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
+      <<<static_cast<unsigned int>(B_c), 128, smem_lse_jet, ctx.stream()>>>(
           B_c, k_tot, cfg_.determinants, D, signs_k, logdets_k, dlog_k, llog_k,
           s_scale, d_sign_c, d_log_abs_c, d_grad_c, d_lap_c, s_idx);
 
@@ -3439,8 +3417,11 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
   for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
     const std::size_t B_c = std::min(chunk, B - b0);
     const T* m_c = d_metric_chol_LT ? (d_metric_chol_LT + b0 * ne * 9) : nullptr;
-    eval_jet_chunk(ctx, B_c, d_R + b0 * D, d_sign + b0, d_log_abs + b0,
-                   d_grad_r + b0 * D, d_lap_r + b0, m_c);
+    eval_jet_chunk(ctx, B_c, d_R + b0 * D,
+                   (d_sign != nullptr) ? (d_sign + b0) : nullptr,
+                   (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr,
+                   (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr,
+                   (d_lap_r != nullptr) ? (d_lap_r + b0) : nullptr, m_c);
   }
 }
 
@@ -3687,9 +3668,11 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
   T* signs_k = ctx.arena().alloc<T>(M_mats);
   T* logdets_k = ctx.arena().alloc<T>(M_mats);
   T* ainv_k = ctx.arena().alloc<T>(M_mats * ne * ne);
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t smem_inv = 640 + 2 * ne * ne * sizeof(T);
-  if (ne <= 108 && smem_inv <= 98304) {
-    if (smem_inv > 48000) {
+  if (ne <= 108 && smem_inv <= max_smem) {
+    if (smem_inv > def_smem) {
       FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
           block_slogdet_and_inv_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(smem_inv)));
@@ -3742,8 +3725,9 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
   T* dA = ctx.arena().alloc<T>(B_c * k_tot * ne * ne);
   const std::size_t s_idx = (this->active_state() < lay_.num_states) ? this->active_state() : 0;
   const T s_scale = static_cast<T>((s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0);
+  const std::size_t smem_lse_vjp = cfg_.determinants * sizeof(T);
   combine_logsumexp_primal_vjp_kernel<T>
-      <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
+      <<<static_cast<unsigned int>(B_c), 128, smem_lse_vjp, ctx.stream()>>>(
           B_c, k_tot, cfg_.determinants, ne, signs_k, logdets_k, ainv_k,
           j_simple, j_neural, s_scale, eff_weights, d_sign_c, d_log_abs_c, dA, s_idx);
 

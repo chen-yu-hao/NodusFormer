@@ -722,19 +722,19 @@ __global__ void env_diagonal_vjp_per_walker_kernel(std::size_t B_c,
       const float ex = expf(-r);
       const float inv_r = (r > 1e-20f) ? (1.0f / r) : 0.0f;
       g_pi = fmaf(de, ex, g_pi);
-      const float coeff = -de * pi_v * ex * inv_r;
-      gs0 = fmaf(coeff * vx, ux, gs0);
-      gs1 = fmaf(coeff * vy, uy, gs1);
-      gs2 = fmaf(coeff * vz, uz, gs2);
+      const float scale_e = -de * pi_v * ex;
+      gs0 = fmaf(scale_e * (vx * inv_r), ux, gs0);
+      gs1 = fmaf(scale_e * (vy * inv_r), uy, gs1);
+      gs2 = fmaf(scale_e * (vz * inv_r), uz, gs2);
     } else {
       const double r = sqrt(vx * vx + vy * vy + vz * vz);
       const double ex = exp(-r);
       const double inv_r = (r > 1e-30) ? (1.0 / r) : 0.0;
       g_pi = fma(de, ex, g_pi);
-      const double coeff = -de * pi_v * ex * inv_r;
-      gs0 = fma(coeff * vx, ux, gs0);
-      gs1 = fma(coeff * vy, uy, gs1);
-      gs2 = fma(coeff * vz, uz, gs2);
+      const double scale_e = -de * pi_v * ex;
+      gs0 = fma(scale_e * (vx * inv_r), ux, gs0);
+      gs1 = fma(scale_e * (vy * inv_r), uy, gs1);
+      gs2 = fma(scale_e * (vz * inv_r), uz, gs2);
     }
   }
 

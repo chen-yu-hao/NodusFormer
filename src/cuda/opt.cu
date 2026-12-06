@@ -616,10 +616,14 @@ __global__ void symmetrize_cast_f64_to_T_batched_kernel(const double* const* src
 }
 
 template <typename T>
-__global__ void invert_1x1_scaled_f64_kernel(const double* d_hat, T* dst, double scale_out) {
+__global__ void invert_1x1_scaled_f64_kernel(const double* d_hat,
+                                             T* dst,
+                                             double scale_out,
+                                             int* ok_out) {
   if (threadIdx.x == 0) {
     const double v = fmax(d_hat[0], 1.0e-30);
     dst[0] = static_cast<T>(scale_out / v);
+    if (ok_out) ok_out[0] = 1;
   }
 }
 
@@ -2261,6 +2265,16 @@ void GpuKfacOptimizer<T>::update_inverses(CudaContext& ctx, double identity_weig
         <<<static_cast<unsigned int>(num_pairs), kBlockThreads, 0, ctx.stream()>>>(d_pairs, num_pairs);
 
     // 2. Group factors by dimension `n` and run batched FP64 Cholesky + batched FP64 TRSM:
+    struct GroupHostStaging {
+      std::vector<std::size_t> grp;
+      std::vector<double*> chol_ptrs;
+      std::vector<double*> x_ptrs;
+      std::vector<T*> out_ptrs;
+      std::vector<double> diags;
+    };
+    std::vector<GroupHostStaging> host_staging;
+    host_staging.reserve(nm);
+
     std::vector<bool> handled(nm, false);
     for (std::size_t idx = 0; idx < nm; ++idx) {
       if (handled[idx]) continue;
@@ -2270,38 +2284,37 @@ void GpuKfacOptimizer<T>::update_inverses(CudaContext& ctx, double identity_weig
         PendingMat& pm = mats[idx];
         DeviceBuffer<T>& out_buf = pm.is_a ? pm.sk->d_inv_a_scaled : pm.sk->d_inv_g_scaled;
         out_buf.resize(1, false, ctx.stream());
-        const int one_ok = 1;
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_oks + idx, &one_ok, sizeof(int),
-                                            cudaMemcpyHostToDevice, ctx.stream()));
         invert_1x1_scaled_f64_kernel<T>
-            <<<1, 1, 0, ctx.stream()>>>(pm.d_chol, out_buf.data(), pm.inv_sqrt_s);
+            <<<1, 1, 0, ctx.stream()>>>(pm.d_chol, out_buf.data(), pm.inv_sqrt_s, d_oks + idx);
         continue;
       }
 
-      std::vector<std::size_t> grp;
+      host_staging.emplace_back();
+      GroupHostStaging& hs = host_staging.back();
       for (std::size_t k = idx; k < nm; ++k) {
         if (!handled[k] && mats[k].n == n) {
           handled[k] = true;
-          grp.push_back(k);
+          hs.grp.push_back(k);
         }
       }
-      const std::size_t bsz = grp.size();
+      const std::size_t bsz = hs.grp.size();
       const std::size_t nn = n * n;
       const int ni = static_cast<int>(n);
       const unsigned int blk = static_cast<unsigned int>((nn + kBlockThreads - 1) / kBlockThreads);
 
-      std::vector<double*> h_chol_ptrs(bsz), h_x_ptrs(bsz);
-      std::vector<T*> h_out_ptrs(bsz);
-      std::vector<double> h_diags(bsz);
+      hs.chol_ptrs.resize(bsz);
+      hs.x_ptrs.resize(bsz);
+      hs.out_ptrs.resize(bsz);
+      hs.diags.resize(bsz);
       for (std::size_t g = 0; g < bsz; ++g) {
-        PendingMat& pm = mats[grp[g]];
+        PendingMat& pm = mats[hs.grp[g]];
         DeviceBuffer<T>& out_buf = pm.is_a ? pm.sk->d_inv_a_scaled : pm.sk->d_inv_g_scaled;
         out_buf.resize(nn, false, ctx.stream());
         pm.d_X = ctx.arena().alloc<double>(nn);
-        h_chol_ptrs[g] = pm.d_chol;
-        h_x_ptrs[g] = pm.d_X;
-        h_out_ptrs[g] = out_buf.data();
-        h_diags[g] = pm.inv_sqrt_s;
+        hs.chol_ptrs[g] = pm.d_chol;
+        hs.x_ptrs[g] = pm.d_X;
+        hs.out_ptrs[g] = out_buf.data();
+        hs.diags[g] = pm.inv_sqrt_s;
       }
 
       double** d_chol_array = ctx.arena().alloc<double*>(bsz);
@@ -2310,15 +2323,15 @@ void GpuKfacOptimizer<T>::update_inverses(CudaContext& ctx, double identity_weig
       double* d_diags = ctx.arena().alloc<double>(bsz);
       std::size_t* d_orig_idx = ctx.arena().alloc<std::size_t>(bsz);
       int* d_grp_infos = ctx.arena().alloc<int>(bsz);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_chol_array, h_chol_ptrs.data(), bsz * sizeof(double*),
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_chol_array, hs.chol_ptrs.data(), bsz * sizeof(double*),
                                           cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_x_array, h_x_ptrs.data(), bsz * sizeof(double*),
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_x_array, hs.x_ptrs.data(), bsz * sizeof(double*),
                                           cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out_array, h_out_ptrs.data(), bsz * sizeof(T*),
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out_array, hs.out_ptrs.data(), bsz * sizeof(T*),
                                           cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diags, h_diags.data(), bsz * sizeof(double),
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diags, hs.diags.data(), bsz * sizeof(double),
                                           cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_orig_idx, grp.data(), bsz * sizeof(std::size_t),
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_orig_idx, hs.grp.data(), bsz * sizeof(std::size_t),
                                           cudaMemcpyHostToDevice, ctx.stream()));
 
       set_scaled_identity_batched_kernel<double>
