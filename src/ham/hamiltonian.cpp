@@ -28,11 +28,6 @@ bool is_ph_alias(const std::string& spec) {
   return lower_trim(spec) == "ph";
 }
 
-bool is_gen_ecp_alias(const std::string& spec) {
-  const std::string k = lower_trim(spec);
-  return k == "gen_ecp" || k == "gen-ecp" || k == "gen_ph" || k == "gen-ph" || k == "genph";
-}
-
 }  // namespace
 
 std::complex<double> compute_euclidean_kinetic_from_jet(std::size_t coord_dim,
@@ -198,10 +193,10 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
       apply_core_reduction(atom, ph_d.core_electrons);
       ph_indices.push_back(ia);
       atom_replaces_obc_coulomb_[ia] = true;
-    } else if (is_gen_ecp_alias(spec_str) || spec_str.find(".json") != std::string::npos ||
+    } else if (is_builtin_gen_ecp_preset(spec_str) || spec_str.find(".json") != std::string::npos ||
                spec_str.find('{') != std::string::npos) {
-      owned_gen_specs_[ia] = is_gen_ecp_alias(spec_str)
-                                 ? load_builtin_gen_ecp(canon)
+      owned_gen_specs_[ia] = is_builtin_gen_ecp_preset(spec_str)
+                                 ? load_builtin_gen_ecp_preset(spec_str, canon)
                                  : parse_gen_ecp_json(spec_str, canon);
       gen_ptrs[ia] = &owned_gen_specs_[ia];
       apply_core_reduction(atom, owned_gen_specs_[ia].core_electrons);

@@ -90,6 +90,8 @@ const RawECPElementEntry* raw_ccecp_elements(std::size_t& count, const RawECPGau
 const RawECPElementEntry* raw_bfd_elements(std::size_t& count, const RawECPGaussianTerm*& terms_pool) noexcept;
 
 const RawGenECPEntry* raw_gen_ecp_registry(std::size_t& count) noexcept;
+const RawGenECPEntry* raw_gen_ecp_sf6_registry(std::size_t& count) noexcept;
+const RawGenECPEntry* raw_gen_ecp_sf6_pure_registry(std::size_t& count) noexcept;
 
 const double* raw_cart2sph_sp(int l, std::size_t& n_cart, std::size_t& n_sph) noexcept;
 const RawSTO3GElement* raw_sto3g_elements(std::size_t& count,

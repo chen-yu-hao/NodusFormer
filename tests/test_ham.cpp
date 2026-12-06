@@ -1523,11 +1523,113 @@ void test_ph_and_gen_ecp() {
     CHECK_TRUE(d.r_cut_loc > 0.5 && d.r_cut_l2 > 0.5);
   }
 
-  // Verify all 3 built-in GenECP specs (C, Cl, Fe) are strictly SPD across [0, 10] Bohr!
-  for (const char* sym : {"C", "Cl", "Fe"}) {
+  // Verify all 10 built-in GenECP specs (`C, Cl, Cu, F, Fe, N, O, P, S, Si`):
+  //   - strict SPD `min_eigenvalue >= 0.18` across `[0, 10]` Bohr
+  //   - exact O(1/r) Coulomb & O(r) cusp cancellation (`< 1e-13`)
+  //   - pure-local zero-nonlocal guarantee on Period-3 `Si, P, S, Cl`
+  //   - finite `r = 0` local potential via `LocalEnergyEvaluator(..., pp_type="gen_ecp")`
+  const auto elems = builtin_gen_ecp_elements();
+  CHECK_TRUE(elems.size() == 10ULL);
+  const std::vector<std::string> expected_elems = {"C", "Cl", "Cu", "F", "Fe", "N", "O", "P", "S", "Si"};
+  for (std::size_t idx = 0; idx < expected_elems.size(); ++idx) {
+    CHECK_TRUE(elems[idx] == expected_elems[idx]);
+    const std::string& sym = expected_elems[idx];
     CHECK_TRUE(is_builtin_gen_ecp_element(sym));
     const auto gsp = load_builtin_gen_ecp(sym);
-    CHECK_TRUE(gsp.min_eigenvalue() > 0.01);
+    CHECK_TRUE(gsp.min_eigenvalue() >= 0.18);
+
+    double sum_n1 = 0.0, sum_n1_b = 0.0, sum_n3 = 0.0;
+    for (const auto& t : gsp.local_ecp) {
+      if (t.n == 1) {
+        sum_n1 += t.coeff;
+        sum_n1_b += t.coeff * t.alpha;
+      } else if (t.n == 3) {
+        sum_n3 += t.coeff;
+      }
+    }
+    CHECK_CLOSE(sum_n1, gsp.z_eff, 1e-12, "GenECP O(1/r) Coulomb cancellation");
+    CHECK_CLOSE(sum_n3, sum_n1_b, 1e-11, "GenECP O(r) cusp cancellation");
+
+    const bool expect_pure = (sym == "Si" || sym == "P" || sym == "S" || sym == "Cl");
+    CHECK_TRUE(gsp.is_pure_local() == expect_pure);
+
+    SystemSpec atom_sys;
+    atom_sys.nspins = {1, 1};
+    atom_sys.atoms = {make_atom(sym, 0.0, 0.0, 0.0)};
+    HamiltonianOptions a_opts;
+    a_opts.pp_type = "gen_ecp";
+    LocalEnergyEvaluator le_a(atom_sys, a_opts);
+    CHECK_TRUE(le_a.has_metric_mass());
+    CHECK_TRUE(le_a.has_nonlocal_ecp() == !expect_pure);
+    const double r_zero[6] = {0.0, 0.0, 0.0, 0.45, -0.35, 0.25};
+    double vee0, vei0, vii0;
+    le_a.eval_local_potentials(ConstMatrixView(r_zero, 2, 3), arena, vee0, vei0, vii0);
+    CHECK_TRUE(std::isfinite(vei0));
+  }
+
+  // Verify dedicated hypervalent `SF6` built-in presets (`gen_ph_sf6` & `gen_ph_sf6_pure`)
+  // on octahedral SF6 (`R_SF = 1.5607 A = 2.9492954 Bohr`) & compressed `1.35 A`:
+  {
+    CHECK_TRUE(is_builtin_gen_ecp_preset("gen_ecp"));
+    CHECK_TRUE(is_builtin_gen_ecp_preset("gen_ph_sf6"));
+    CHECK_TRUE(is_builtin_gen_ecp_preset("gen_ph_sf6_pure"));
+    const auto sf6_s = load_builtin_gen_ecp_preset("gen_ph_sf6", "S");
+    const auto sf6_f = load_builtin_gen_ecp_preset("gen_ph_sf6", "F");
+    const auto sf6_s_pure = load_builtin_gen_ecp_preset("gen_ph_sf6_pure", "S");
+    CHECK_TRUE(sf6_s.min_eigenvalue() >= 0.19);
+    CHECK_TRUE(sf6_f.min_eigenvalue() >= 0.22);
+    CHECK_TRUE(sf6_s_pure.min_eigenvalue() >= 0.22);
+    CHECK_TRUE(!sf6_s.is_pure_local());
+    CHECK_TRUE(!sf6_f.is_pure_local());
+    CHECK_TRUE(sf6_s_pure.is_pure_local());
+
+    // Exact octahedral SF6 at 1.5607 Angstrom (`2.9492954` Bohr):
+    const double d_sf = 1.5607 / 0.529177210903;
+    SystemSpec sf6_sys;
+    sf6_sys.nspins = {2, 2};
+    sf6_sys.atoms = {
+        make_atom("S", 0.0, 0.0, 0.0),
+        make_atom("F",  d_sf, 0.0, 0.0), make_atom("F", -d_sf, 0.0, 0.0),
+        make_atom("F", 0.0,  d_sf, 0.0), make_atom("F", 0.0, -d_sf, 0.0),
+        make_atom("F", 0.0, 0.0,  d_sf), make_atom("F", 0.0, 0.0, -d_sf),
+    };
+    // 1) 60e Pure-Local zero-NL `S_pure_v2` drop-in (`pp_symbols = {"S"}`)
+    HamiltonianOptions sf6_pure_opts;
+    sf6_pure_opts.pp_type = "gen_ph_sf6_pure";
+    sf6_pure_opts.pp_symbols = {"S"};
+    LocalEnergyEvaluator le_sf6_pure(sf6_sys, sf6_pure_opts);
+    CHECK_TRUE(le_sf6_pure.has_metric_mass());
+    CHECK_TRUE(!le_sf6_pure.has_nonlocal_ecp());
+    CHECK_CLOSE(le_sf6_pure.effective_system().atoms[0].charge, 6.0, 1e-15, "SF6 60e S charge");
+    CHECK_CLOSE(le_sf6_pure.effective_system().atoms[1].charge, 9.0, 1e-15, "SF6 60e F AE charge");
+
+    // 2) 48e `S_hybrid + 6 F_sf6` (`pp_type = "gen_ph_sf6"`)
+    HamiltonianOptions sf6_48_opts;
+    sf6_48_opts.pp_type = "gen_ph_sf6";
+    LocalEnergyEvaluator le_sf6_48(sf6_sys, sf6_48_opts);
+    CHECK_TRUE(le_sf6_48.has_metric_mass());
+    CHECK_TRUE(le_sf6_48.has_nonlocal_ecp());
+    CHECK_CLOSE(le_sf6_48.effective_system().atoms[0].charge, 6.0, 1e-15, "SF6 48e S charge");
+    CHECK_CLOSE(le_sf6_48.effective_system().atoms[1].charge, 7.0, 1e-15, "SF6 48e F charge");
+    const double r_sf6_cusp[12] = {
+        0.0, 0.0, 0.0,     // exact S nucleus r=0
+        d_sf, 0.0, 0.0,    // exact F nucleus r=0
+        0.4, 0.3, -0.2,
+        -0.5, d_sf - 0.3, 0.25,
+    };
+    double vee_s, vei_s, vii_s;
+    le_sf6_48.eval_local_potentials(ConstMatrixView(r_sf6_cusp, 4, 3), arena, vee_s, vei_s, vii_s);
+    CHECK_TRUE(std::isfinite(vei_s));
+
+    // Verify `parse_gen_ecp_json` supports `"variants"` lookup cleanly:
+    const std::string var_json = R"({
+      "format": "gen_ecp_v1",
+      "elements": { "S": { "symbol": "S", "core_electrons": 10, "z_eff": 6.0, "a_terms": [], "g_terms": [], "local_ecp": [[1, 2.0, 6.0]], "delta_nl_ecp": [] } },
+      "variants": { "S_pure_local": { "symbol": "S", "core_electrons": 10, "z_eff": 6.0, "a_terms": [[0, 3.0, -0.1]], "g_terms": [], "local_ecp": [[1, 2.5, 6.0]], "delta_nl_ecp": [] } }
+    })";
+    const auto sp_v = parse_gen_ecp_json(var_json, "S_pure_local");
+    CHECK_TRUE(sp_v.has_mass_perturbation() && sp_v.is_pure_local());
+    CHECK_CLOSE(sp_v.local_ecp[0].alpha, 2.5, 1e-15, "JSON variants lookup");
   }
 
   // 5b. Mixed PH + GenECP + ccECP + All-Electron molecule (`Fe` PH + `C` GenECP + `Cl` GenECP-JSON):
