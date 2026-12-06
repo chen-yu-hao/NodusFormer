@@ -851,13 +851,16 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
     int burn_sweeps;
   };
 
-  auto make_case = [](const char* nm, SamplerKernel k, bool barker, bool leg_harm, int blks, AdaptMode am) {
+  auto make_case = [](const char* nm, SamplerKernel k, bool barker, bool leg_harm, int blks, AdaptMode am,
+                      double mom_p = 0.0, bool metric_drift = false) {
     KernelCase kc;
     kc.name = nm;
     kc.opts.sampler.kernel = k;
     kc.opts.sampler.steps = 10;
     kc.opts.sampler.blocks = blks;
     kc.opts.sampler.unr_use_barker = barker;
+    kc.opts.sampler.unr_momentum_persistence = mom_p;
+    kc.opts.sampler.unr_metric_drift = metric_drift;
     kc.opts.sampler.adapt_mode = am;
     kc.opts.sampler.compute_diagnostics = true;
     kc.opts.legacy_harmonic_scale = leg_harm;
@@ -871,11 +874,13 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
       make_case("LegacyHarmonic RWMH",      SamplerKernel::kRwmh, false, true,  1, AdaptMode::kRobbinsMonro),
       make_case("MultiscaleRWMH (Softmin)", SamplerKernel::kMultiscaleRwmh, false, false, 1, AdaptMode::kDualAveraging),
       make_case("UNR-MALA",                 SamplerKernel::kUnrMala, false, false, 1, AdaptMode::kDualAveraging),
+      make_case("UNR-MALA (metric_drift)",  SamplerKernel::kUnrMala, false, false, 1, AdaptMode::kDualAveraging, 0.0, true),
+      make_case("UNR-GHMC (p=0.65, drift)", SamplerKernel::kUnrGhmc, false, false, 1, AdaptMode::kDualAveraging, 0.65, true),
       make_case("Barker",                   SamplerKernel::kUnrMala, true,  false, 1, AdaptMode::kDualAveraging),
       make_case("Hybrid (MALA+Multiscale)", SamplerKernel::kHybrid,  false, false, 1, AdaptMode::kDualAveraging),
   };
 
-  for (std::size_t ci = 0; ci < 6; ++ci) {
+  for (std::size_t ci = 0; ci < 8; ++ci) {
     const auto& kc = cases[ci];
     GpuSampler<T> sampler(g_sys, kc.opts);
     GpuSamplerState<T> st;

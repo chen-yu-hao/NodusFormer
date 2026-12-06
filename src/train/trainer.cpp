@@ -108,6 +108,7 @@ vmc::SamplerKernel sampler_kernel(const std::string& k) {
   if (n == "rwmh") return vmc::SamplerKernel::kRwmh;
   if (n == "multiscale_rwmh") return vmc::SamplerKernel::kMultiscaleRwmh;
   if (n == "unr_mala") return vmc::SamplerKernel::kUnrMala;
+  if (n == "unr_ghmc") return vmc::SamplerKernel::kUnrGhmc;
   if (n == "single_electron") return vmc::SamplerKernel::kSingleElectron;
   if (n == "hybrid") return vmc::SamplerKernel::kHybrid;
   throw std::invalid_argument("Unknown mcmc.kernel: " + k);
@@ -332,6 +333,8 @@ void Trainer::build_sampler() {
                                             : vmc::ScaleMode::kSoftmin;
   sc.unr_use_barker = (lower(mc.drift_damping) == "barker");
   sc.unr_max_global_drift_norm = mc.max_drift_norm;
+  sc.unr_momentum_persistence = mc.momentum_persistence;
+  sc.unr_metric_drift = mc.metric_drift;
   if (mc.single_electron_steps > 0) sc.single_electron_sweeps = mc.single_electron_steps;
   sc.single_electron_trials = std::max(1, mc.mtm_trials);
   sc.adapt_mode = adapt_mode(mc.adapt_mode);
@@ -346,7 +349,9 @@ void Trainer::build_sampler() {
   sc.smc_pass_weights_to_optimizer = smc.enabled;
   sampler_ = std::make_unique<vmc::QmcSampler>(sc);
   sampler_state_ = vmc::init_sampler_state(cfg_.batch_size, mc.move_width, 0.0,
-                                           sampler_->effective_target_pmove());
+                                           sampler_->effective_target_pmove(),
+                                           sample_wf_->system().coord_dim(),
+                                           sampler_->effective_momentum_persistence() > 0.0);
 }
 
 void Trainer::build_optimizer() {

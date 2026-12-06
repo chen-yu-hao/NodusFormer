@@ -39,8 +39,16 @@ struct OptimizerStepStats {
   double phi_norm_sq = 0.0;
   double gram_trace_mean = 0.0;
   double gauge_alpha_norm_sq = 0.0;
+  double oos_fs_norm = 0.0;
   bool nan_rolled_back = false;
   RncDiagnostics rnc{};
+};
+
+/// EKFAC eigenbasis diagonal calibration mode (`ekspring.py` `VALID_EKFAC_MODES`).
+enum class EkfacMode {
+  TraceMatched,  ///< Per-block trace-matched to KFAC block trace (`tr(ek_tm) == tr(kfac_diag)`)
+  FloorKfac,     ///< Elementwise `max(ekfac_hat, kfac_diag)`
+  Raw,           ///< Raw empirical squared eigenbasis score EMA `ekfac_hat`
 };
 
 // =============================================================================
@@ -212,8 +220,22 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
 
   // --- EKFAC Kronecker Eigenbasis Operations (`ekspring.py` Traps A & B) ---
 
-  /// Refresh orthonormal Kronecker eigenvectors `(Q_A, Q_G)` via `eigh_symmetric`.
+  /// Refresh orthonormal Kronecker eigenvectors `(Q_A, Q_G)` and 1D factor eigenvalues `(s_A, s_G)`.
   void update_eigenbases(core::Arena* scratch = nullptr);
+
+  /// Extract flat `[P]` KFAC eigenbasis diagonal (`scale * (s_A kron s_G)` / `scale * diag`).
+  void extract_kfac_diag(double* kfac_diag_out) const;
+
+  /// Compute exact 1D pi-adjusted Kronecker cross-damping `m_cross = max(m_pi - kfac_diag, id_w)`.
+  void compute_pi_damping_cross(const double* kfac_diag,
+                                double identity_weight,
+                                double* m_cross_out) const;
+
+  /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw`).
+  void calibrate_ekfac_diag(const double* ekfac_hat,
+                            const double* kfac_diag,
+                            EkfacMode mode,
+                            double* calibrated_out) const;
 
   /// Project parameter vector into Kronecker eigenbasis: `u_out = P_k^T * v_in` (`[P]`).
   void project_to_eigenbasis(const double* v_in, double* u_out) const;
@@ -245,6 +267,8 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
     core::Tensor<double> inv_g_scaled;  ///< `s^{-1/2} * G_hat^{-1}`
     core::Tensor<double> eig_q_a;       ///< `[d_a, d_a]` orthonormal columns
     core::Tensor<double> eig_q_g;       ///< `[d_g, d_g]` orthonormal columns
+    std::vector<double> eig_s_a;        ///< `[d_a]` non-negative factor eigenvalues
+    std::vector<double> eig_s_g;        ///< `[d_g]` non-negative factor eigenvalues
   };
 
   struct BlockState {
@@ -528,23 +552,29 @@ struct EkSpringConfig {
   LrScheduleConfig lr{0.05, 1.0, 10000.0};
   double step_scale = 1.0;
 
-  std::size_t subsample_size = 64;
+  std::size_t subsample_size = 128;
   SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
-  AlphaScheduleConfig alpha{0.8, AlphaScheduleMode::Fixed, 0.2, 1.0, 10000.0};
+  AlphaScheduleConfig alpha{0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
 
-  MomentumScheduleConfig momentum{0.90, 0.80, 200};
+  MomentumScheduleConfig momentum{0.92, 0.70, 200};
   MomentumGainMode momentum_gain_mode = MomentumGainMode::Calibrated;
 
-  DampingConfig damping{1.0e-3, DampingMode::Adaptive, 1.0e-5, 1.0e-1, 0.0, 10000.0, 1.0e-3, 0.95};
+  DampingConfig damping{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
   double l2_reg = 0.0;
 
   double cov_ema_decay = 0.95;
   int cov_update_every = 5;
   int eig_update_every = 25;
+  bool use_ekfac = true;
+  EkfacMode ekfac_mode = EkfacMode::TraceMatched;
+  bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 
   CosineAnnealConfig norm_anneal{3.0e-3, 1.0e-3, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
+  bool use_oos_trust_region = true;
+  std::size_t oos_subsample_size = 0;  ///< `0` -> matches `subsample_size`
+  double oos_fs_scale = 2.2;
   bool constrain_momentum = true;
   double anti_windup_factor = 2.5;
   bool disjoint_grad = false;
@@ -562,12 +592,14 @@ struct EkSpringConfig {
   bool use_geodesic = true;
   double geodesic_max_ratio = 0.5;
   std::int64_t geodesic_warmup_steps = 100;
-  RncConfig geodesic_guard{2, 0.5, 0.25, false, 0.85, 0.5, 2, 0.5, 0.25, 100};
+  RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
 };
 
 struct EkSpringState {
   std::int64_t step = 0;
+  std::int64_t ekfac_step = 0;
   std::vector<double> velocity;        ///< `[P]` primal-space velocity `v_{k-1}` (sign-flip invariant!)
+  std::vector<double> kfac_diag;       ///< `[P]` cached KFAC eigenbasis diagonal
   std::vector<double> ekfac_diag_ema;  ///< `[P]` running EMA of eigenbasis squared scores `Lambda_k`
   AdaptiveVarState adaptive_var{};
   std::vector<double> anchor_params;
@@ -587,6 +619,7 @@ class EkSpringOptimizer {
 
   /// Step from full-batch gradient `grad_all` and subsample uncentered Jacobians `O_sub_re` (`[r, P]`).
   /// If `skip_eigen_refresh == true`, keeps current `estimator_` eigenbasis untouched (used by sign-flip tests).
+  /// Optional `O_oos_re` (`[r_oos, P]`) supplies disjoint out-of-sample scores for `use_oos_trust_region`.
   OptimizerStepStats step_from_subsample(double* params_inout,
                                          const double* grad_all,
                                          core::ConstMatrixView O_sub_re,
@@ -598,7 +631,9 @@ class EkSpringOptimizer {
                                          const LocalEnergyClipResult* full_clip = nullptr,
                                          const std::size_t* sub_indices = nullptr,
                                          const RncCurveEvaluator* sub_geodesic_eval = nullptr,
-                                         bool skip_eigen_refresh = false);
+                                         bool skip_eigen_refresh = false,
+                                         core::ConstMatrixView O_oos_re = {},
+                                         core::ConstMatrixView O_oos_im = {});
 
   /// End-to-end step on `Wavefunction` + walker positions `[B, D]`.
   OptimizerStepStats step_wavefunction(Wavefunction& wf,

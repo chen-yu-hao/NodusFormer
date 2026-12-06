@@ -535,6 +535,22 @@ std::string wd_mode_str(WeightDecayMode m) {
   return "nullspace";
 }
 
+EkfacMode parse_ekfac_mode(const std::string& s) {
+  if (s == "trace_matched") return EkfacMode::TraceMatched;
+  if (s == "floor_kfac") return EkfacMode::FloorKfac;
+  if (s == "raw") return EkfacMode::Raw;
+  throw std::invalid_argument("Unknown ekfac_mode: " + s);
+}
+
+std::string ekfac_mode_str(EkfacMode m) {
+  switch (m) {
+    case EkfacMode::TraceMatched: return "trace_matched";
+    case EkfacMode::FloorKfac: return "floor_kfac";
+    case EkfacMode::Raw: return "raw";
+  }
+  return "trace_matched";
+}
+
 void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::string& raw_val) {
   auto as_bool = [&]() {
     return raw_val == "true" || raw_val == "True" || raw_val == "1";
@@ -569,6 +585,8 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "mcmc.core_scale") cfg.mcmc.core_scale = as_dbl();
   else if (key == "mcmc.drift_damping") cfg.mcmc.drift_damping = raw_val;
   else if (key == "mcmc.max_drift_norm") cfg.mcmc.max_drift_norm = as_dbl();
+  else if (key == "mcmc.momentum_persistence") cfg.mcmc.momentum_persistence = as_dbl();
+  else if (key == "mcmc.metric_drift") cfg.mcmc.metric_drift = as_bool();
   else if (key == "mcmc.single_electron_steps") cfg.mcmc.single_electron_steps = as_int();
   else if (key == "mcmc.mtm_trials") cfg.mcmc.mtm_trials = as_int();
   else if (key == "smc.enabled") cfg.smc.enabled = as_bool();
@@ -634,7 +652,29 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
   else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
   else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
+  else if (key == "optim.ekspring.min_damping") cfg.optim.ekspring.damping.damping_min = as_dbl();
+  else if (key == "optim.ekspring.damping_mode") cfg.optim.ekspring.damping.mode = parse_damping_mode(raw_val);
+  else if (key == "optim.ekspring.cov_update_every") cfg.optim.ekspring.cov_update_every = as_int();
+  else if (key == "optim.ekspring.eig_update_every") cfg.optim.ekspring.eig_update_every = as_int();
+  else if (key == "optim.ekspring.use_ekfac") cfg.optim.ekspring.use_ekfac = as_bool();
+  else if (key == "optim.ekspring.ekfac_mode") cfg.optim.ekspring.ekfac_mode = parse_ekfac_mode(raw_val);
+  else if (key == "optim.ekspring.use_pi_damping") cfg.optim.ekspring.use_pi_damping = as_bool();
+  else if (key == "optim.ekspring.use_oos_trust_region") cfg.optim.ekspring.use_oos_trust_region = as_bool();
+  else if (key == "optim.ekspring.oos_subsample_size") cfg.optim.ekspring.oos_subsample_size = as_u64();
+  else if (key == "optim.ekspring.oos_fs_scale") cfg.optim.ekspring.oos_fs_scale = as_dbl();
+  else if (key == "optim.ekspring.momentum") cfg.optim.ekspring.momentum.mu = as_dbl();
+  else if (key == "optim.ekspring.momentum_init") cfg.optim.ekspring.momentum.mu_init = as_dbl();
+  else if (key == "optim.ekspring.momentum_warmup") cfg.optim.ekspring.momentum.warmup_steps = as_i64();
+  else if (key == "optim.ekspring.norm_constraint") cfg.optim.ekspring.norm_anneal.nc_init = as_dbl();
+  else if (key == "optim.ekspring.norm_constraint_min") cfg.optim.ekspring.norm_anneal.nc_min = as_dbl();
+  else if (key == "optim.ekspring.norm_constraint_anneal_steps") cfg.optim.ekspring.norm_anneal.anneal_steps = as_i64();
+  else if (key == "optim.ekspring.anti_windup_factor") cfg.optim.ekspring.anti_windup_factor = as_dbl();
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
+  else if (key == "optim.ekspring.geodesic_guard") {
+    const bool en = as_bool();
+    cfg.optim.ekspring.geodesic_guard.min_ess = en ? 0.85 : 0.0;
+    cfg.optim.ekspring.geodesic_guard.max_defect = en ? 0.5 : 0.0;
+  }
   else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
   else if (key == "optim.maxmin_anchor.enabled") cfg.optim.maxmin_anchor.enabled = as_bool();
   // Log, Pretrain, Observables, Debug:
@@ -766,6 +806,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"core_scale\": " << mcmc.core_scale
     << ", \"drift_damping\": " << json_escape(mcmc.drift_damping)
     << ", \"max_drift_norm\": " << mcmc.max_drift_norm
+    << ", \"momentum_persistence\": " << mcmc.momentum_persistence
+    << ", \"metric_drift\": " << (mcmc.metric_drift ? "true" : "false")
     << ", \"single_electron_steps\": " << mcmc.single_electron_steps
     << ", \"mtm_trials\": " << mcmc.mtm_trials << "\n  },\n";
 
@@ -833,7 +875,22 @@ std::string FermiNetConfig::to_json() const {
   o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
     << ", \"alpha\": " << optim.ekspring.alpha.alpha
     << ", \"damping\": " << optim.ekspring.damping.damping
-    << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false") << "},\n";
+    << ", \"min_damping\": " << optim.ekspring.damping.damping_min
+    << ", \"use_ekfac\": " << (optim.ekspring.use_ekfac ? "true" : "false")
+    << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.ekspring.ekfac_mode))
+    << ", \"use_pi_damping\": " << (optim.ekspring.use_pi_damping ? "true" : "false")
+    << ", \"use_oos_trust_region\": " << (optim.ekspring.use_oos_trust_region ? "true" : "false")
+    << ", \"oos_subsample_size\": " << optim.ekspring.oos_subsample_size
+    << ", \"oos_fs_scale\": " << optim.ekspring.oos_fs_scale
+    << ", \"eig_update_every\": " << optim.ekspring.eig_update_every
+    << ", \"cov_update_every\": " << optim.ekspring.cov_update_every
+    << ", \"momentum\": " << optim.ekspring.momentum.mu
+    << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
+    << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min
+    << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
+    << ", \"geodesic_guard\": "
+    << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
+         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false") << "},\n";
   o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false") << "},\n";
   o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false") << "}\n  },\n";
 

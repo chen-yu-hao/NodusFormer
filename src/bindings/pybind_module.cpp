@@ -84,6 +84,7 @@ py::dict step_stats_dict(const train::TrainStepStats& s) {
   d["learning_rate"] = s.opt.learning_rate;
   d["damping"] = s.opt.damping;
   d["step_norm"] = s.opt.step_norm;
+  d["oos_fs_norm"] = s.opt.oos_fs_norm;
   d["state_energies"] = s.state_energies;
   d["penalty"] = s.penalty;
   d["s2"] = s.s2;
@@ -99,6 +100,7 @@ py::dict opt_stats_dict(const opt::OptimizerStepStats& s) {
   d["damping"] = s.damping;
   d["step_norm"] = s.step_norm;
   d["trust_scale"] = s.trust_scale;
+  d["oos_fs_norm"] = s.oos_fs_norm;
   return d;
 }
 
@@ -453,6 +455,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                sopts.sampler.kernel = kernel == "rwmh"              ? vmc::SamplerKernel::kRwmh
                                       : kernel == "multiscale_rwmh" ? vmc::SamplerKernel::kMultiscaleRwmh
                                       : kernel == "unr_mala"        ? vmc::SamplerKernel::kUnrMala
+                                      : kernel == "unr_ghmc"        ? vmc::SamplerKernel::kUnrGhmc
                                       : kernel == "single_electron" ? vmc::SamplerKernel::kSingleElectron
                                       : kernel == "hybrid"          ? vmc::SamplerKernel::kHybrid
                                                                     : throw std::invalid_argument("unknown kernel: " + kernel);
@@ -925,6 +928,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.kernel = kernel == "rwmh"              ? vmc::SamplerKernel::kRwmh
                         : kernel == "multiscale_rwmh" ? vmc::SamplerKernel::kMultiscaleRwmh
                         : kernel == "unr_mala"        ? vmc::SamplerKernel::kUnrMala
+                        : kernel == "unr_ghmc"        ? vmc::SamplerKernel::kUnrGhmc
                         : kernel == "single_electron" ? vmc::SamplerKernel::kSingleElectron
                         : kernel == "hybrid"          ? vmc::SamplerKernel::kHybrid
                                                       : throw std::invalid_argument("unknown kernel: " + kernel);

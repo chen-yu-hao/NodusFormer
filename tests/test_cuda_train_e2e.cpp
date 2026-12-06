@@ -325,6 +325,63 @@ void test_ch4_and_c2h4_b4096_fp32() {
   }
 }
 
+// -----------------------------------------------------------------------------
+// 7. He (2e) GPU EK-SPRING v2 + UNR-GHMC (FP32 & FP64) + K-SPRING (FP32) + Ckpt
+// -----------------------------------------------------------------------------
+void test_he_ekspring_kspring_and_ghmc() {
+  for (auto prec : {cuda::CudaPrecision::kFp32, cuda::CudaPrecision::kFp64}) {
+    std::printf("\n=== 7a. He (2e) GPU EK-SPRING v2 + UNR-GHMC [%s] -> exact -2.903724 Ha ===\n",
+                cuda::cuda_precision_name(prec));
+    auto c = make_test_cfg("he", 512, "ekspring");
+    c.mcmc.kernel = "unr_ghmc";
+    c.mcmc.steps = 5;
+    c.mcmc.momentum_persistence = 0.65;
+    c.mcmc.metric_drift = true;
+    c.optim.lr = {0.05, 1.0, 1000.0};
+    c.optim.ekspring.subsample_size = 128;
+    c.optim.ekspring.use_ekfac = true;
+    c.optim.ekspring.ekfac_mode = opt::EkfacMode::TraceMatched;
+    c.optim.ekspring.use_pi_damping = true;
+    c.optim.ekspring.use_oos_trust_region = true;
+    c.optim.ekspring.use_geodesic = true;
+    c.optim.ekspring.geodesic_warmup_steps = 50;
+    c.sync_subconfigs();
+
+    const auto t0 = Clock::now();
+    cuda::CudaTrainerRunner tr(c, make_gpu_opts(prec, 11));
+    tr.burn_in(100);
+    const auto h = tr.run(350);
+    const double e = tail_mean_energy(h, 100);
+    const double err_mha = (e - (-2.903724)) * 1e3;
+    std::printf("  He EK-SPRING v2 + UNR-GHMC [%s] <E>_last100 = %.6f Ha (err %+.3f mHa) in %.2f s\n",
+                cuda::cuda_precision_name(prec), e, err_mha, secs_since(t0));
+    CHECK(std::isfinite(e) && std::abs(err_mha) < 2.0,
+          "He EK-SPRING v2 [%s] energy %.6f Ha exceeded 2.0 mHa tolerance (err = %+.3f mHa)",
+          cuda::cuda_precision_name(prec), e, err_mha);
+  }
+
+  std::printf("\n=== 7b. He (2e) GPU K-SPRING + UNR-MALA(metric_drift) [fp32] ===\n");
+  {
+    auto c = make_test_cfg("he", 512, "kspring");
+    c.mcmc.kernel = "unr_mala";
+    c.mcmc.steps = 5;
+    c.mcmc.metric_drift = true;
+    c.optim.lr = {0.05, 1.0, 1000.0};
+    c.optim.kspring.subsample_size = 128;
+    c.sync_subconfigs();
+
+    cuda::CudaTrainerRunner tr(c, make_gpu_opts(cuda::CudaPrecision::kFp32, 17));
+    tr.burn_in(100);
+    const auto h = tr.run(300);
+    const double e = tail_mean_energy(h, 100);
+    const double err_mha = (e - (-2.903724)) * 1e3;
+    std::printf("  He K-SPRING [fp32] <E>_last100 = %.6f Ha (err %+.3f mHa)\n", e, err_mha);
+    CHECK(std::isfinite(e) && std::abs(err_mha) < 2.5,
+          "He K-SPRING [fp32] energy %.6f Ha exceeded 2.5 mHa tolerance (err = %+.3f mHa)",
+          e, err_mha);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -340,6 +397,7 @@ int main() {
     test_carbon_ccecp_gpu();
     test_checkpoint_interchangeability();
     test_ch4_and_c2h4_b4096_fp32();
+    test_he_ekspring_kspring_and_ghmc();
 
     if (g_fail == 0) {
       std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");
