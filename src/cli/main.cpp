@@ -136,8 +136,9 @@ int main(int argc, char** argv) {
         (cfg.system.states == 0) && !cfg.network.complex_output &&
         !cfg.network.symmetry_projection.enabled && (cfg.optim.objective == "vmc") &&
         !cfg.optim.basis_anchor.enabled && !cfg.optim.maxmin_anchor.enabled &&
-        (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "adam" || opt_lc == "lamb" ||
-         opt_lc == "none");
+        (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
+         opt_lc == "ekspring" || opt_lc == "proximal_ekspring" ||
+         opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none");
     if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {
         throw std::runtime_error("--device=cuda requested, but no CUDA GPUs are visible");

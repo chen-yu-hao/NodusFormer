@@ -56,6 +56,15 @@ void blend_pretrain_log_psi_cuda(CudaContext& ctx,
                                  const T* d_scf_log,
                                  T* d_out_sign,
                                  T* d_out_log);
+
+/// Device helper gathering `r` walker rows (`[r, D]`) from `d_R_full` (`[B, D]`) using `d_indices[0..r-1]`.
+template <typename T>
+void gather_walker_rows_cuda(CudaContext& ctx,
+                             std::size_t r,
+                             std::size_t D,
+                             const T* d_R_full,
+                             const std::size_t* d_indices,
+                             T* d_R_sub_out);
 }  // namespace detail
 
 #if !defined(__CUDACC__)
@@ -154,6 +163,8 @@ class GpuTrainer {
   std::unique_ptr<opt::GpuKfacOptimizer<T>> kfac_;
   DeviceKfacStats<T> kfac_stats_;
   std::unique_ptr<opt::GpuSpringOptimizer<T>> spring_;
+  std::unique_ptr<opt::GpuKSpringOptimizer<T>> kspring_;
+  std::unique_ptr<opt::GpuEkSpringOptimizer<T>> ekspring_;
   bool spring_use_sharded_ = false;
 
   // Persistent VRAM buffers (zero per-step cudaMalloc / PCIe copy):
@@ -164,6 +175,11 @@ class GpuTrainer {
   DeviceBuffer<T> d_uniform_w_b_;     ///< `[B]` uniform `1.0` walker weights
   DeviceBuffer<T> d_grad_;            ///< `[P]` parameter gradient
   DeviceBuffer<T> d_spring_O_;        ///< `[B * P]` reused score matrix when `<= spring_max_dense_bytes`
+  DeviceBuffer<T> d_sub_R_;           ///< `[r * D]` subsample walkers for K-SPRING / EK-SPRING
+  DeviceBuffer<T> d_oos_R_;           ///< `[r_oos * D]` disjoint OOS walkers for EK-SPRING v2 trust region
+  DeviceBuffer<T> d_sub_O_;           ///< `[r * P]` compact subsample score matrix (ZERO `[B, P]` VRAM!)
+  DeviceBuffer<std::size_t> d_sub_idx_; ///< `[r]` device subsample walker indices
+  DeviceBuffer<std::size_t> d_oos_idx_; ///< `[r_oos]` device disjoint OOS walker indices
 
   std::int64_t t_ = 0;
   ferminet::opt::EwStats ew_{0.1};

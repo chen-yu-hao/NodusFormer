@@ -633,6 +633,73 @@ void test_all_samplers_detailed_balance_and_moments() {
   }
   {
     SamplerConfig c;
+    c.kernel = SamplerKernel::kUnrMala;
+    c.steps = 8;
+    c.unr_metric_drift = true;
+    check_h1s_kernel("kUnrMala(metric_drift)", c, 0.7);
+  }
+  {
+    SamplerConfig c;
+    c.kernel = SamplerKernel::kUnrGhmc;
+    c.steps = 6;
+    c.unr_momentum_persistence = 0.65;
+    c.unr_metric_drift = true;
+    check_h1s_kernel("kUnrGhmc(p=0.65, metric_drift)", c, 0.6);
+  }
+  // Verify analytic grad log(s(r)) matches central FD across softmin/min/harmonic
+  {
+    SystemSpec diat;
+    diat.nspins = {1, 0};
+    diat.atoms = {Atom("O", 8, {0.0, 0.0, -0.8}), Atom("Li", 3, {0.0, 0.0, 0.8})};
+    double pos_arr[3] = {0.35, -0.45, 0.25};
+    for (ScaleMode sm : {ScaleMode::kSoftmin, ScaleMode::kMin, ScaleMode::kHarmonic}) {
+      LocalScaleConfig sc;
+      sc.use_nuclear_scale = true;
+      sc.scale_mode = sm;
+      double s_val = 0.0;
+      double g_ana[3]{};
+      compute_local_scale_and_log_grad(core::ConstMatrixView(pos_arr, 1, 3), diat, sc, &s_val,
+                                       core::MatrixView<double>(g_ana, 1, 3));
+      const double h = 1.0e-6;
+      for (int d = 0; d < 3; ++d) {
+        double rp[3] = {pos_arr[0], pos_arr[1], pos_arr[2]};
+        double rm[3] = {pos_arr[0], pos_arr[1], pos_arr[2]};
+        rp[d] += h;
+        rm[d] -= h;
+        double sp = 0.0, sm_v = 0.0;
+        compute_local_scale(core::ConstMatrixView(rp, 1, 3), diat, sc, &sp);
+        compute_local_scale(core::ConstMatrixView(rm, 1, 3), diat, sc, &sm_v);
+        const double g_fd = (std::log(sp) - std::log(sm_v)) / (2.0 * h);
+        CHECK_NEAR(g_ana[d], g_fd, 1.0e-7, "Analytic grad log(s) vs FD");
+      }
+    }
+  }
+  // Verify SMC-free adaptive rejuvenation steps (`smc_enabled=false, smc_adaptive_steps=true`)
+  {
+    SamplerConfig c;
+    c.kernel = SamplerKernel::kRwmh;
+    c.steps = 4;
+    c.smc_enabled = false;
+    c.smc_adaptive_steps = true;
+    c.smc_ess_threshold = 0.5;
+    c.smc_high_ess_threshold = 0.9999;  // force extra steps when wavefunction shifts
+    c.smc_min_steps = 4;
+    c.smc_max_steps = 12;
+    c.adapt_mode = AdaptMode::kNone;
+    QmcSampler sm(c);
+    core::Tensor<double> w({32, 3}, false);
+    core::PCG64 r(123ULL, 456ULL);
+    r.fill_normal(w.data(), w.size(), 0.0, 0.8);
+    SamplerState st = init_sampler_state(32, 0.5, 0.5, 0.5);
+    Hydrogen1sWavefunction wf0(1.0), wf1(1.3);
+    sm.step(wf0, w.matrix_view(), st, 800ULL, 0);
+    const SamplerDiagnostics d = sm.step(wf1, w.matrix_view(), st, 800ULL, 1);
+    CHECK_TRUE(d.ess_ratio < 0.9999 && d.steps_taken > 4.0 && d.steps_taken <= 12.0 &&
+                   d.smc_resampled == 0.0,
+               "SMC-free adaptive steps scales steps_taken without resampling");
+  }
+  {
+    SamplerConfig c;
     c.kernel = SamplerKernel::kHybrid;
     c.hybrid_mala_steps = 4;
     c.hybrid_secondary_kernel = SamplerKernel::kMultiscaleRwmh;

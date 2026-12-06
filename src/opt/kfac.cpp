@@ -612,12 +612,16 @@ void KfacCurvatureEstimator::apply_damped_forward(const double* vec_in,
 
 void KfacCurvatureEstimator::update_eigenbases(core::Arena* scratch) {
   core::linalg::ScopedBlasSingleThread blas_guard;
-  auto compute_eig = [&](const core::Tensor<double>& M, core::Tensor<double>& Q_out) {
+  auto compute_eig = [&](const core::Tensor<double>& M,
+                         core::Tensor<double>& Q_out,
+                         std::vector<double>& s_out) {
     const std::size_t n = M.dim(0);
     Q_out.resize({n, n}, true);
+    s_out.assign(n, 0.0);
     if (n == 0) return;
     if (n == 1) {
       Q_out(0, 0) = 1.0;
+      s_out[0] = std::max(M(0, 0), 0.0);
       return;
     }
     core::Tensor<double> sym({n, n}, false);
@@ -628,20 +632,260 @@ void KfacCurvatureEstimator::update_eigenbases(core::Arena* scratch) {
         sym(j, i) = v;
       }
     }
-    std::vector<double> evals(n, 0.0);
-    if (core::linalg::eigh_symmetric(sym.matrix_view(), evals.data(), Q_out.matrix_view(), scratch) != 0) {
+    if (core::linalg::eigh_symmetric(sym.matrix_view(), s_out.data(), Q_out.matrix_view(), scratch) != 0) {
       Q_out.set_zero();
-      for (std::size_t i = 0; i < n; ++i) Q_out(i, i) = 1.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        Q_out(i, i) = 1.0;
+        s_out[i] = std::max(sym(i, i), 0.0);
+      }
+    } else {
+      for (std::size_t i = 0; i < n; ++i) {
+        s_out[i] = std::max(s_out[i], 0.0);
+      }
     }
   };
 
   for (auto& st : states_) {
     for (auto& sk : st.kron) {
-      compute_eig(sk.ema_a.value, sk.eig_q_a);
-      compute_eig(sk.ema_g.value, sk.eig_q_g);
+      compute_eig(sk.ema_a.value, sk.eig_q_a, sk.eig_s_a);
+      compute_eig(sk.ema_g.value, sk.eig_q_g, sk.eig_s_g);
     }
   }
   eigenbases_ready_ = true;
+}
+
+namespace {
+
+/// Exact 1D `kfac_jax.utils.pi_adjusted_kronecker_factors(s_a, s_g, damping=tilde_gamma)`.
+void compute_pi_adjusted_1d(const std::vector<double>& s_a,
+                            const std::vector<double>& s_g,
+                            double tilde_gamma,
+                            std::vector<double>& s_a_pi,
+                            std::vector<double>& s_g_pi) {
+  const std::size_t d_a = s_a.size();
+  const std::size_t d_g = s_g.size();
+  s_a_pi.assign(d_a, 0.0);
+  s_g_pi.assign(d_g, 0.0);
+  if (d_a == 0 || d_g == 0) return;
+
+  const double d_safe = std::max(tilde_gamma, 1.0e-30);
+  double tr_a = 0.0;
+  for (double v : s_a) tr_a += std::max(v, 0.0);
+  const double n_a = tr_a / static_cast<double>(d_a);
+
+  double tr_g = 0.0;
+  for (double v : s_g) tr_g += std::max(v, 0.0);
+  const double n_g = tr_g / static_cast<double>(d_g);
+
+  if (n_a <= 0.0 || n_g <= 0.0) {
+    const double c_k = std::sqrt(d_safe);
+    std::fill(s_a_pi.begin(), s_a_pi.end(), c_k);
+    std::fill(s_g_pi.begin(), s_g_pi.end(), c_k);
+    return;
+  }
+
+  const int num_non_scalars = (d_a > 1 ? 1 : 0) + (d_g > 1 ? 1 : 0);
+  if (num_non_scalars == 0) {
+    const double c_k = std::sqrt(n_a * n_g + d_safe);
+    s_a_pi[0] = c_k;
+    s_g_pi[0] = c_k;
+    return;
+  }
+
+  const double c_k = std::exp(0.5 * (std::log(n_a) + std::log(n_g)));
+  double d_hat = std::sqrt(d_safe) / c_k;
+  if (num_non_scalars == 1) {
+    d_hat = d_safe / (c_k * c_k);
+  }
+
+  if (d_a == 1) {
+    s_a_pi[0] = c_k;
+  } else {
+    const double scale_a = c_k / n_a;
+    const double add_a = c_k * d_hat;
+    for (std::size_t i = 0; i < d_a; ++i) {
+      s_a_pi[i] = std::max(s_a[i], 0.0) * scale_a + add_a;
+    }
+  }
+
+  if (d_g == 1) {
+    s_g_pi[0] = c_k;
+  } else {
+    const double scale_g = c_k / n_g;
+    const double add_g = c_k * d_hat;
+    for (std::size_t i = 0; i < d_g; ++i) {
+      s_g_pi[i] = std::max(s_g[i], 0.0) * scale_g + add_g;
+    }
+  }
+}
+
+}  // namespace
+
+void KfacCurvatureEstimator::extract_kfac_diag(double* kfac_diag_out) const {
+  assert(eigenbases_ready_);
+  if (num_params_ == 0) return;
+  std::memset(kfac_diag_out, 0, num_params_ * sizeof(double));
+
+  for (const auto& st : states_) {
+    const ParamBlockMeta& m = st.meta;
+    const double s = m.fixed_scale();
+    if (m.kfac_type == ParamBlockType::DenseKronecker ||
+        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      const SubKroneckerState& sk = st.kron[0];
+      core::Tensor<double> E({sk.d_a, sk.d_g}, false);
+      for (std::size_t r = 0; r < sk.d_a; ++r) {
+        const double sr = s * sk.eig_s_a[r];
+        double* row = E.matrix_view().row_ptr(r);
+        for (std::size_t c = 0; c < sk.d_g; ++c) {
+          row[c] = sr * sk.eig_s_g[c];
+        }
+      }
+      unpack_dense_theta(m, E.matrix_view(), kfac_diag_out);
+    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
+      for (std::size_t j = 0; j < st.kron.size(); ++j) {
+        const SubKroneckerState& sk = st.kron[j];
+        core::Tensor<double> E({sk.d_a, sk.d_g}, false);
+        for (std::size_t r = 0; r < sk.d_a; ++r) {
+          const double sr = s * sk.eig_s_a[r];
+          double* row = E.matrix_view().row_ptr(r);
+          for (std::size_t c = 0; c < sk.d_g; ++c) {
+            row[c] = sr * sk.eig_s_g[c];
+          }
+        }
+        unpack_qmc_atom_theta(m, j, E.matrix_view(), kfac_diag_out);
+      }
+    } else {
+      const double* d = st.ema_diag.value.data();
+      const std::size_t end = std::min(m.offset + m.size, num_params_);
+      for (std::size_t idx = m.offset; idx < end; ++idx) {
+        kfac_diag_out[idx] = s * std::max(d[idx - m.offset], 0.0);
+      }
+    }
+  }
+}
+
+void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
+                                                      double identity_weight,
+                                                      double* m_cross_out) const {
+  assert(eigenbases_ready_);
+  if (num_params_ == 0) return;
+  const double id_w = std::max(identity_weight, 1.0e-30);
+  std::vector<double> m_pi(num_params_, id_w);
+
+  std::vector<double> s_a_pi, s_g_pi;
+  for (const auto& st : states_) {
+    const ParamBlockMeta& m = st.meta;
+    const double s = m.fixed_scale();
+    const double safe_s = std::max(s, 1.0e-30);
+    const double tilde_gamma = id_w / safe_s;
+
+    if (m.kfac_type == ParamBlockType::DenseKronecker ||
+        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      const SubKroneckerState& sk = st.kron[0];
+      compute_pi_adjusted_1d(sk.eig_s_a, sk.eig_s_g, tilde_gamma, s_a_pi, s_g_pi);
+      core::Tensor<double> E({sk.d_a, sk.d_g}, false);
+      for (std::size_t r = 0; r < sk.d_a; ++r) {
+        double* row = E.matrix_view().row_ptr(r);
+        for (std::size_t c = 0; c < sk.d_g; ++c) {
+          row[c] = (s > 1.0e-30) ? (s * s_a_pi[r] * s_g_pi[c]) : id_w;
+        }
+      }
+      unpack_dense_theta(m, E.matrix_view(), m_pi.data());
+    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
+      for (std::size_t j = 0; j < st.kron.size(); ++j) {
+        const SubKroneckerState& sk = st.kron[j];
+        compute_pi_adjusted_1d(sk.eig_s_a, sk.eig_s_g, tilde_gamma, s_a_pi, s_g_pi);
+        core::Tensor<double> E({sk.d_a, sk.d_g}, false);
+        for (std::size_t r = 0; r < sk.d_a; ++r) {
+          double* row = E.matrix_view().row_ptr(r);
+          for (std::size_t c = 0; c < sk.d_g; ++c) {
+            row[c] = (s > 1.0e-30) ? (s * s_a_pi[r] * s_g_pi[c]) : id_w;
+          }
+        }
+        unpack_qmc_atom_theta(m, j, E.matrix_view(), m_pi.data());
+      }
+    } else {
+      const double* d = st.ema_diag.value.data();
+      const std::size_t end = std::min(m.offset + m.size, num_params_);
+      for (std::size_t idx = m.offset; idx < end; ++idx) {
+        m_pi[idx] = s * std::max(d[idx - m.offset], 0.0) + id_w;
+      }
+    }
+  }
+
+  for (std::size_t j = 0; j < num_params_; ++j) {
+    m_cross_out[j] = std::max(m_pi[j] - kfac_diag[j], id_w);
+  }
+}
+
+void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
+                                                  const double* kfac_diag,
+                                                  EkfacMode mode,
+                                                  double* calibrated_out) const {
+  if (num_params_ == 0) return;
+  if (mode == EkfacMode::Raw) {
+    if (calibrated_out != ekfac_hat) {
+      std::memcpy(calibrated_out, ekfac_hat, num_params_ * sizeof(double));
+    }
+    return;
+  }
+  if (mode == EkfacMode::FloorKfac) {
+    for (std::size_t j = 0; j < num_params_; ++j) {
+      calibrated_out[j] = std::max(ekfac_hat[j], kfac_diag[j]);
+    }
+    return;
+  }
+
+  // `EkfacMode::TraceMatched`: match per-block trace `tr(ek_tm) == tr(kfac_diag)`,
+  // falling back to `kfac_diag` on `dim <= 1` blocks (e.g. Jastrow) or zero-trace blocks.
+  for (std::size_t j = 0; j < num_params_; ++j) {
+    calibrated_out[j] = kfac_diag[j];
+  }
+
+  constexpr double kEpsTr = 1.0e-12;
+  constexpr double kEpsDiv = 1.0e-30;
+  for (const auto& st : states_) {
+    const ParamBlockMeta& m = st.meta;
+    auto calibrate_ranges = [&](std::size_t o1, std::size_t l1, std::size_t o2, std::size_t l2) {
+      const std::size_t dim = l1 + l2;
+      if (dim <= 1) {
+        for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) calibrated_out[o1 + i] = kfac_diag[o1 + i];
+        for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i) calibrated_out[o2 + i] = kfac_diag[o2 + i];
+        return;
+      }
+      double tr_k = 0.0;
+      double tr_e = 0.0;
+      for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) {
+        tr_k += kfac_diag[o1 + i];
+        tr_e += ekfac_hat[o1 + i];
+      }
+      for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i) {
+        tr_k += kfac_diag[o2 + i];
+        tr_e += ekfac_hat[o2 + i];
+      }
+      const bool safe = (tr_e > kEpsTr * std::max(tr_k, 1.0));
+      if (safe) {
+        const double ratio = tr_k / std::max(tr_e, kEpsDiv);
+        for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) {
+          calibrated_out[o1 + i] = ekfac_hat[o1 + i] * ratio;
+        }
+        for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i) {
+          calibrated_out[o2 + i] = ekfac_hat[o2 + i] * ratio;
+        }
+      } else {
+        for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) calibrated_out[o1 + i] = kfac_diag[o1 + i];
+        for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i) calibrated_out[o2 + i] = kfac_diag[o2 + i];
+      }
+    };
+
+    if (m.kfac_type == ParamBlockType::DenseKronecker ||
+        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      calibrate_ranges(m.offset, m.in_dim * m.out_dim,
+                       m.has_bias ? m.bias_offset : 0, m.has_bias ? m.out_dim : 0);
+    } else {
+      calibrate_ranges(m.offset, m.size, 0, 0);
+    }
+  }
 }
 
 void KfacCurvatureEstimator::project_to_eigenbasis(const double* v_in, double* u_out) const {

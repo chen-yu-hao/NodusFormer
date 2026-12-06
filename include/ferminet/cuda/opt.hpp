@@ -222,11 +222,65 @@ class GpuKfacOptimizer {
                                          double loss_re = 0.0,
                                          double variance = 0.0);
 
+  /// Update curvature EMA from `block_inputs` (`ema_old = cov_ema_decay, ema_new = 1.0`).
+  void update_ema(CudaContext& ctx,
+                  const std::vector<GpuKfacBlockInput<T>>& block_inputs,
+                  double cov_ema_decay);
+
   /// Update curvature inverses explicitly (useful for inspection / testing).
   void update_inverses(CudaContext& ctx, double identity_weight);
 
   /// Apply cached `(F_KFAC + id_weight * I)^{-1}` on GPU: `d_grad_in[0..P-1] -> d_precond_out[0..P-1]`.
   void apply_inverse(CudaContext& ctx, const T* d_grad_in, T* d_precond_out);
+
+  /// Batched inverse apply across `M` rows on GPU: `d_Z_out[i] = K_t^{-1} d_O_in[i]` (`[M, P]`).
+  void apply_inverse_batch(CudaContext& ctx,
+                           ConstDeviceMatrixView<T> d_O_in,
+                           DeviceMatrixView<T> d_Z_out);
+
+  /// Exact damped forward operator `(F_KFAC + identity_weight * I) * d_vec_in -> d_fv_out` (`[P]`).
+  void apply_damped_forward(CudaContext& ctx,
+                            const T* d_vec_in,
+                            T* d_fv_out,
+                            double identity_weight) const;
+
+  // --- EKFAC Kronecker Eigenbasis Operations on GPU (`EK-SPRING v2` Traps A & B) ---
+
+  /// Refresh orthonormal Kronecker eigenvectors `(Q_A, Q_G)` and 1D factor eigenvalues `(s_A, s_G)` via FP64 `syevd_device`.
+  void update_eigenbases(CudaContext& ctx);
+
+  /// Extract flat `[P]` FP64 KFAC eigenbasis diagonal (`scale * (s_A kron s_G)` / `scale * diag`).
+  void extract_kfac_diag(CudaContext& ctx, double* d_kfac_diag_out) const;
+
+  /// Compute exact 1D pi-adjusted Kronecker cross-damping `m_cross = max(m_pi - kfac_diag, id_w)` in FP64.
+  void compute_pi_damping_cross(CudaContext& ctx,
+                                const double* d_kfac_diag,
+                                double identity_weight,
+                                double* d_m_cross_out) const;
+
+  /// Calibrate raw EKFAC diagonal `d_ekfac_hat` against `d_kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw`).
+  void calibrate_ekfac_diag(CudaContext& ctx,
+                            const double* d_ekfac_hat,
+                            const double* d_kfac_diag,
+                            ferminet::opt::EkfacMode mode,
+                            double* d_calibrated_out) const;
+
+  /// Project parameter vector into Kronecker eigenbasis: `d_u_out = P_k^T * d_v_in` (`[P]`).
+  void project_to_eigenbasis(CudaContext& ctx, const T* d_v_in, T* d_u_out) const;
+
+  /// Project batch of `M` rows into Kronecker eigenbasis: `d_U_out = d_O_in * P_k` (`[M, P]`).
+  void project_batch_to_eigenbasis(CudaContext& ctx,
+                                   ConstDeviceMatrixView<T> d_O_in,
+                                   DeviceMatrixView<T> d_U_out) const;
+
+  /// Lift vector from Kronecker eigenbasis back to parameter space: `d_v_out = P_k * d_u_in` (`[P]`).
+  void lift_from_eigenbasis(CudaContext& ctx, const T* d_u_in, T* d_v_out) const;
+
+  /// Randomly flip signs of eigenvectors of `block_idx` on GPU (for exact sign-flip invariance unit tests).
+  void flip_eigenbasis_signs_for_test(CudaContext& ctx, std::size_t block_idx, std::uint64_t seed);
+
+  bool eigenbases_ready() const noexcept { return eigenbases_ready_; }
+  bool inverses_ready() const noexcept { return inverses_ready_; }
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
@@ -247,6 +301,10 @@ class GpuKfacOptimizer {
     DeviceBuffer<double> d_ema_g;      ///< `[d_g, d_g]` FP64 EMA
     DeviceBuffer<T> d_inv_a_scaled;    ///< `[d_a, d_a]` `s^{-1/2} * A_hat^{-1}`
     DeviceBuffer<T> d_inv_g_scaled;    ///< `[d_g, d_g]` `s^{-1/2} * G_hat^{-1}`
+    DeviceBuffer<T> d_eig_q_a;         ///< `[d_a, d_a]` orthonormal columns
+    DeviceBuffer<T> d_eig_q_g;         ///< `[d_g, d_g]` orthonormal columns
+    DeviceBuffer<double> d_eig_s_a;    ///< `[d_a]` non-negative FP64 factor eigenvalues
+    DeviceBuffer<double> d_eig_s_g;    ///< `[d_g]` non-negative FP64 factor eigenvalues
   };
 
   struct BlockStateGpu {
@@ -264,6 +322,8 @@ class GpuKfacOptimizer {
   std::size_t data_seen_ = 0;
   bool initialized_ = false;
   bool inverses_ready_ = false;
+  bool eigenbases_ready_ = false;
+  double last_identity_weight_ = 1.0e-3;
 
   std::vector<BlockStateGpu> states_;
   DeviceBuffer<std::uint8_t> d_covered_mask_;
@@ -433,5 +493,149 @@ void build_spherical_isotropy_target_gpu(CudaContext& ctx,
                                          const std::vector<ParamBlockMeta>& blocks,
                                          std::size_t num_params,
                                          T* d_g_sph_out);
+
+// =============================================================================
+// 4. VRAM-Resident GPU K-SPRING (`GpuKSpringOptimizer<T>`)
+// =============================================================================
+
+/// 100% VRAM-resident Convex Woodbury Kronecker-Preconditioned SPRING (`K-SPRING`) optimizer:
+///   - Maintains FP64 Kronecker curvature EMA & pi-adjusted inverses via `GpuKfacOptimizer<T>`.
+///   - Forms compact `[r, r]` (`r = 128`) FP64 Gram `G_K = O_bar_r Z_r^T`, solves via FP64 Cholesky
+///     with automatic `syevd_device<double>` fallback, optional rank-1 SMW gauge lock, heavy-ball
+///     velocity, `F_eff` / `FS` trust region, and NaN rollback — zero `[B, P]` VRAM allocation!
+template <typename T = float>
+class GpuKSpringOptimizer {
+ public:
+  GpuKSpringOptimizer(ferminet::opt::KSpringConfig cfg,
+                      const std::vector<ParamBlockMeta>& blocks,
+                      std::size_t num_params,
+                      CudaContext* init_ctx = nullptr,
+                      const T* d_init_params = nullptr);
+
+  GpuKSpringOptimizer(const ferminet::opt::FermiNetConfig& full_cfg,
+                      const std::vector<ParamBlockMeta>& blocks,
+                      std::size_t num_params,
+                      CudaContext* init_ctx = nullptr,
+                      const T* d_init_params = nullptr);
+
+  void init(CudaContext& ctx, std::size_t num_params, const T* d_init_params = nullptr);
+
+  ferminet::opt::OptimizerStepStats step_from_subsample(
+      CudaContext& ctx,
+      T* d_params_inout,
+      const T* d_grad_all,
+      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+      std::size_t full_batch_walkers,
+      double loss_re = 0.0,
+      double variance = 0.0);
+
+  std::int64_t step_count() const noexcept { return step_; }
+  void set_step_count(std::int64_t s) noexcept { step_ = s; }
+  std::size_t num_params() const noexcept { return num_params_; }
+  const ferminet::opt::KSpringConfig& config() const noexcept { return cfg_; }
+  GpuKfacOptimizer<T>& curvature() noexcept { return curv_; }
+  const GpuKfacOptimizer<T>& curvature() const noexcept { return curv_; }
+
+  void upload_state(CudaContext& ctx, const ferminet::opt::KSpringState& host_state);
+  ferminet::opt::KSpringState download_state(CudaContext& ctx) const;
+
+ private:
+  ferminet::opt::KSpringConfig cfg_;
+  std::vector<ParamBlockMeta> blocks_;
+  std::size_t num_params_ = 0;
+  std::int64_t step_ = 0;
+  bool initialized_ = false;
+
+  GpuKfacOptimizer<T> curv_;
+  DeviceBuffer<T> d_velocity_;
+  DeviceBuffer<T> d_wd_mask_;
+  DeviceBuffer<T> d_anchor_params_;
+  DeviceBuffer<double> d_scalars_;
+  DeviceBuffer<int> d_info_;
+};
+
+// =============================================================================
+// 5. VRAM-Resident GPU Whitened Predictive-Residual EK-SPRING v2 (`GpuEkSpringOptimizer<T>`)
+// =============================================================================
+
+/// Optional device callback evaluating `log|psi|` on a compact walker set (`r_eval` walkers)
+/// at temporary parameters `d_params_eval[0..P-1]` -> `d_log_abs_out[0..r_eval-1]`.
+/// Used by `GpuEkSpringOptimizer<T>` for zero-`[B,P]`-VRAM out-of-sample FS trust region and
+/// cross-step polarized bilinear geodesic guard!
+template <typename T = float>
+using GpuLogPsiAtParamsFn =
+    std::function<void(CudaContext& ctx, const T* d_params_eval, T* d_log_abs_out)>;
+
+/// 100% VRAM-resident Whitened Predictive-Residual `EK-SPRING v2` optimizer (`T = float` & `double`):
+///   - Trace-matched EKFAC eigenbasis diagonal (`EK_tm`) + exact 1D pi-adjusted Kronecker cross-damping
+///     (`m_cross = max(m_pi - kfac_diag, id_w)`), lazily refreshed every `eig_update_every` (`T_eig = 25`).
+///   - Primal parameter-space momentum with paired step-k `P_k^T` / `P_k` projection (`0.0` invariance to
+///     arbitrary +/-1 `eigh` eigenvector sign flips).
+///   - Compact FP64 `r x r` (`r = 128`) whitened predictive-residual Woodbury Cholesky solve.
+///   - Out-of-sample empirical Fubini-Study trust region (`oos_fs_scale = 2.2`, via either explicit
+///     `d_O_oos` or 2 cheap `r_oos`-walker forward evaluations), cosine-annealed `nc_t`, decoupled
+///     anti-windup write-back (`gamma_aw = 2.5`), and optional cross-step polarized bilinear geodesic guard.
+template <typename T = float>
+class GpuEkSpringOptimizer {
+ public:
+  GpuEkSpringOptimizer(ferminet::opt::EkSpringConfig cfg,
+                       const std::vector<ParamBlockMeta>& blocks,
+                       std::size_t num_params,
+                       CudaContext* init_ctx = nullptr,
+                       const T* d_init_params = nullptr);
+
+  GpuEkSpringOptimizer(const ferminet::opt::FermiNetConfig& full_cfg,
+                       const std::vector<ParamBlockMeta>& blocks,
+                       std::size_t num_params,
+                       CudaContext* init_ctx = nullptr,
+                       const T* d_init_params = nullptr);
+
+  void init(CudaContext& ctx, std::size_t num_params, const T* d_init_params = nullptr);
+
+  ferminet::opt::OptimizerStepStats step_from_subsample(
+      CudaContext& ctx,
+      T* d_params_inout,
+      const T* d_grad_all,
+      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+      std::size_t full_batch_walkers,
+      double loss_re = 0.0,
+      double clipped_variance = 0.0,
+      bool skip_eigen_refresh = false,
+      ConstDeviceMatrixView<T> d_O_oos_r_x_p = {},
+      std::size_t oos_eval_walkers = 0,
+      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn = {},
+      const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn = {});
+
+  std::int64_t step_count() const noexcept { return step_; }
+  void set_step_count(std::int64_t s) noexcept { step_ = s; }
+  std::size_t num_params() const noexcept { return num_params_; }
+  const ferminet::opt::EkSpringConfig& config() const noexcept { return cfg_; }
+  GpuKfacOptimizer<T>& curvature() noexcept { return curv_; }
+  const GpuKfacOptimizer<T>& curvature() const noexcept { return curv_; }
+
+  void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
+  ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
+
+ private:
+  ferminet::opt::EkSpringConfig cfg_;
+  std::vector<ParamBlockMeta> blocks_;
+  std::size_t num_params_ = 0;
+  std::int64_t step_ = 0;
+  std::int64_t ekfac_step_ = 0;
+  ferminet::opt::AdaptiveVarState adaptive_var_{};
+  bool initialized_ = false;
+
+  GpuKfacOptimizer<T> curv_;
+  DeviceBuffer<T> d_velocity_;
+  DeviceBuffer<double> d_kfac_diag_;
+  DeviceBuffer<double> d_ekfac_diag_ema_;
+  DeviceBuffer<double> d_ekfac_ema_backup_;
+  DeviceBuffer<T> d_wd_mask_;
+  DeviceBuffer<T> d_anchor_params_;
+  DeviceBuffer<double> d_scalars_;
+  DeviceBuffer<int> d_info_;
+};
 
 }  // namespace ferminet::cuda::opt
