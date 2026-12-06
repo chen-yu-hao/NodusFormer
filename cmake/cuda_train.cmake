@@ -41,3 +41,9 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   add_test(NAME test_cuda_train_e2e COMMAND test_cuda_train_e2e)
   set_tests_properties(test_cuda_train_e2e PROPERTIES TIMEOUT 3600)
 endif()
+
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_symmetry.cpp")
+  add_executable(test_cuda_symmetry tests/test_cuda_symmetry.cpp)
+  target_link_libraries(test_cuda_symmetry PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_symmetry COMMAND test_cuda_symmetry)
+endif()

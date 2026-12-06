@@ -167,6 +167,7 @@ class SymmetryProjectedWavefunction final : public Wavefunction {
   const Wavefunction& inner() const noexcept { return *inner_; }
   Wavefunction& inner() noexcept { return *inner_; }
   const std::vector<SymmetryTerm>& terms() const noexcept { return terms_; }
+  const std::array<double, 3>& origin() const noexcept { return origin_; }
 
  private:
   std::shared_ptr<Wavefunction> inner_;
@@ -204,6 +205,8 @@ class SymmetryPenaltyEvaluator {
   double c0_total() const noexcept { return c0_total_; }
   const std::vector<SymmetryTerm>& unique_terms() const noexcept { return unique_terms_; }
   double so3_weight() const noexcept { return so3_weight_; }
+  const std::array<double, 3>& origin() const noexcept { return origin_; }
+  double log_ratio_clip() const noexcept { return log_ratio_clip_; }
 
  private:
   double c0_total_ = 0.0;
@@ -236,6 +239,12 @@ class SymmetryObservableEvaluator {
 
   std::size_t num_static_ops() const noexcept { return static_ops_.size(); }
   const std::vector<SymmetryOp>& static_ops() const noexcept { return static_ops_; }
+  const std::vector<Mat3>& unique_mats() const noexcept { return unique_mats_; }
+  const std::vector<std::vector<std::size_t>>& op_mat_indices() const noexcept {
+    return op_mat_indices_;
+  }
+  const std::array<double, 3>& origin() const noexcept { return origin_; }
+  double log_ratio_clip() const noexcept { return log_ratio_clip_; }
 
   /// Evaluate `[num_static_ops(), 2]` matrix of `[Re(k_i), |k_i|^2]` for one walker `R`.
   void eval_walker(const Wavefunction& wf,

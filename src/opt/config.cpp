@@ -535,6 +535,53 @@ std::string wd_mode_str(WeightDecayMode m) {
   return "nullspace";
 }
 
+void apply_symmetry_subconfig_path(SymmetrySubConfig& sc,
+                                   const std::string& field,
+                                   const std::string& raw_val) {
+  auto as_bool = [&]() { return raw_val == "true" || raw_val == "True" || raw_val == "1"; };
+  auto as_int = [&]() { return std::stoi(raw_val); };
+  auto as_dbl = [&]() { return std::stod(raw_val); };
+
+  if (field == "enabled") sc.enabled = as_bool();
+  else if (field == "weight") sc.weight = as_dbl();
+  else if (field == "group") sc.group = raw_val;
+  else if (field == "irrep") sc.irrep = raw_val;
+  else if (field == "spin_flip") sc.spin_flip = as_bool();
+  else if (field == "spin_parity") sc.spin_parity = as_int();
+  else if (field == "primary_axis") sc.primary_axis = raw_val;
+  else if (field == "component") sc.component = as_int();
+  else if (field == "include_inversion") sc.include_inversion = as_bool();
+  else if (field == "use_c3_only") sc.use_c3_only = as_bool();
+  else if (field == "random_so3_weight") sc.random_so3_weight = as_dbl();
+  else if (field == "log_ratio_clip") sc.log_ratio_clip = as_dbl();
+  else if (field == "axis") sc.axis = as_int();
+  else if (field == "target") sc.target = as_dbl();
+  else if (field == "angle") sc.angle = as_dbl();
+  else if (field == "origin.0" || field == "origin_x") sc.origin[0] = as_dbl();
+  else if (field == "origin.1" || field == "origin_y") sc.origin[1] = as_dbl();
+  else if (field == "origin.2" || field == "origin_z") sc.origin[2] = as_dbl();
+  else throw std::invalid_argument("Unknown SymmetrySubConfig key: " + field);
+}
+
+void write_symmetry_subconfig_json(std::ostringstream& o, const SymmetrySubConfig& sc) {
+  o << "{\"enabled\": " << (sc.enabled ? "true" : "false")
+    << ", \"weight\": " << sc.weight
+    << ", \"group\": " << json_escape(sc.group)
+    << ", \"irrep\": " << json_escape(sc.irrep)
+    << ", \"spin_flip\": " << (sc.spin_flip ? "true" : "false")
+    << ", \"spin_parity\": " << sc.spin_parity
+    << ", \"primary_axis\": " << json_escape(sc.primary_axis)
+    << ", \"component\": " << sc.component
+    << ", \"include_inversion\": " << (sc.include_inversion ? "true" : "false")
+    << ", \"use_c3_only\": " << (sc.use_c3_only ? "true" : "false")
+    << ", \"random_so3_weight\": " << sc.random_so3_weight
+    << ", \"log_ratio_clip\": " << sc.log_ratio_clip
+    << ", \"axis\": " << sc.axis
+    << ", \"target\": " << sc.target
+    << ", \"angle\": " << sc.angle
+    << ", \"origin\": [" << sc.origin[0] << ", " << sc.origin[1] << ", " << sc.origin[2] << "]}";
+}
+
 void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::string& raw_val) {
   auto as_bool = [&]() {
     return raw_val == "true" || raw_val == "True" || raw_val == "1";
@@ -589,6 +636,9 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.psiformer.num_heads") cfg.network.psiformer.num_heads = as_int();
   else if (key == "network.psiformer.heads_dim") cfg.network.psiformer.heads_dim = as_int();
   else if (key == "network.psiformer.use_layer_norm") cfg.network.psiformer.use_layer_norm = as_bool();
+  else if (key.rfind("network.symmetry_projection.", 0) == 0) {
+    apply_symmetry_subconfig_path(cfg.network.symmetry_projection, key.substr(28), raw_val);
+  }
   // Optim:
   else if (key == "optim.objective") cfg.optim.objective = raw_val;
   else if (key == "optim.iterations") cfg.optim.iterations = as_i64();
@@ -637,6 +687,9 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
   else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
   else if (key == "optim.maxmin_anchor.enabled") cfg.optim.maxmin_anchor.enabled = as_bool();
+  else if (key.rfind("optim.symmetry.", 0) == 0) {
+    apply_symmetry_subconfig_path(cfg.optim.symmetry, key.substr(15), raw_val);
+  }
   // Log, Pretrain, Observables, Debug:
   else if (key == "log.stats_frequency") cfg.log.stats_frequency = as_int();
   else if (key == "log.save_frequency") cfg.log.save_frequency = as_dbl();
@@ -649,6 +702,9 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "observables.s2") cfg.observables.s2 = as_bool();
   else if (key == "observables.dipole") cfg.observables.dipole = as_bool();
   else if (key == "observables.density") cfg.observables.density = as_bool();
+  else if (key.rfind("observables.symmetry.", 0) == 0) {
+    apply_symmetry_subconfig_path(cfg.observables.symmetry, key.substr(21), raw_val);
+  }
   else if (key == "debug.deterministic") cfg.debug.deterministic = as_bool();
   else if (key == "debug.check_nan") cfg.debug.check_nan = as_bool();
   else {
@@ -700,6 +756,20 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     cfg.network.psiformer.mlp_hidden_dims.clear();
     for (const auto& x : v.arr) cfg.network.psiformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
     return;
+  }
+  if (v.type == JsonVal::kArr && v.arr.size() == 3) {
+    if (prefix == "network.symmetry_projection.origin") {
+      cfg.network.symmetry_projection.origin = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
+      return;
+    }
+    if (prefix == "optim.symmetry.origin") {
+      cfg.optim.symmetry.origin = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
+      return;
+    }
+    if (prefix == "observables.symmetry.origin") {
+      cfg.observables.symmetry.origin = {v.arr[0].num, v.arr[1].num, v.arr[2].num};
+      return;
+    }
   }
 
   if (v.type == JsonVal::kObj) {
@@ -793,7 +863,10 @@ std::string FermiNetConfig::to_json() const {
   o << "    \"psiformer\": {\"num_layers\": " << network.psiformer.num_layers
     << ", \"num_heads\": " << network.psiformer.num_heads
     << ", \"heads_dim\": " << network.psiformer.heads_dim
-    << ", \"use_layer_norm\": " << (network.psiformer.use_layer_norm ? "true" : "false") << "}\n  },\n";
+    << ", \"use_layer_norm\": " << (network.psiformer.use_layer_norm ? "true" : "false") << "},\n";
+  o << "    \"symmetry_projection\": ";
+  write_symmetry_subconfig_json(o, network.symmetry_projection);
+  o << "\n  },\n";
 
   o << "  \"optim\": {\n";
   o << "    \"objective\": " << json_escape(optim.objective)
@@ -835,7 +908,10 @@ std::string FermiNetConfig::to_json() const {
     << ", \"damping\": " << optim.ekspring.damping.damping
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false") << "},\n";
   o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false") << "},\n";
-  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false") << "}\n  },\n";
+  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false") << "},\n";
+  o << "    \"symmetry\": ";
+  write_symmetry_subconfig_json(o, optim.symmetry);
+  o << "\n  },\n";
 
   o << "  \"log\": {\"stats_frequency\": " << log.stats_frequency
     << ", \"save_frequency\": " << log.save_frequency
@@ -847,7 +923,10 @@ std::string FermiNetConfig::to_json() const {
     << ", \"scf_fraction\": " << pretrain.scf_fraction << "},\n";
   o << "  \"observables\": {\"s2\": " << (observables.s2 ? "true" : "false")
     << ", \"dipole\": " << (observables.dipole ? "true" : "false")
-    << ", \"density\": " << (observables.density ? "true" : "false") << "},\n";
+    << ", \"density\": " << (observables.density ? "true" : "false")
+    << ", \"symmetry\": ";
+  write_symmetry_subconfig_json(o, observables.symmetry);
+  o << "},\n";
   o << "  \"debug\": {\"deterministic\": " << (debug.deterministic ? "true" : "false")
     << ", \"check_nan\": " << (debug.check_nan ? "true" : "false") << "}\n";
   o << "}\n";

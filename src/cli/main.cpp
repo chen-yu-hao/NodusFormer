@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
     const std::string opt_lc = to_lower(cfg.optim.optimizer);
     const bool cfg_gpu_compatible =
         (cfg.system.states == 0) && !cfg.network.complex_output &&
-        !cfg.network.symmetry_projection.enabled && (cfg.optim.objective == "vmc") &&
+        (cfg.optim.objective == "vmc") &&
         !cfg.optim.basis_anchor.enabled && !cfg.optim.maxmin_anchor.enabled &&
         (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "adam" || opt_lc == "lamb" ||
          opt_lc == "none");

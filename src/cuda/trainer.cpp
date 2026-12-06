@@ -161,9 +161,6 @@ void GpuTrainer<T>::build_system_and_hamiltonian() {
   if (cfg_.network.complex_output) {
     throw std::invalid_argument("GpuTrainer currently targets real wavefunctions (complex_output == false)");
   }
-  if (cfg_.network.symmetry_projection.enabled) {
-    throw std::invalid_argument("GpuTrainer does not yet enable symmetry_projection; use CPU Trainer");
-  }
   if (cfg_.optim.objective != "vmc" || cfg_.optim.basis_anchor.enabled ||
       cfg_.optim.maxmin_anchor.enabled) {
     throw std::invalid_argument(
@@ -251,7 +248,7 @@ void GpuTrainer<T>::build_wavefunction() {
     pc.use_layer_norm = nc.psiformer.use_layer_norm;
     auto cpu_p = std::make_shared<net::PsiformerWavefunction>(sys_, pc, opts_.seed);
     cpu_wf_init_ = cpu_p;
-    wf_ = std::make_unique<GpuPsiformer<T>>(ctx_, *cpu_p);
+    wf_ = std::make_shared<GpuPsiformer<T>>(ctx_, *cpu_p);
   } else {
     net::FermiNetConfig fc;
     fc.determinants = static_cast<std::size_t>(nc.determinants);
@@ -277,7 +274,7 @@ void GpuTrainer<T>::build_wavefunction() {
                                         nc.ferminet.electron_nuclear_aux_dims.end());
     auto cpu_f = std::make_shared<net::FermiNetWavefunction>(sys_, fc, opts_.seed);
     cpu_wf_init_ = cpu_f;
-    wf_ = std::make_unique<GpuFermiNet<T>>(ctx_, *cpu_f);
+    wf_ = std::make_shared<GpuFermiNet<T>>(ctx_, *cpu_f);
   }
 
   // Scale internal auto-chunking conservatively with electron count so peak arena usage stays < 4 GiB:
@@ -285,6 +282,21 @@ void GpuTrainer<T>::build_wavefunction() {
   const std::size_t jet_chunk = (ne >= 14) ? 128 : 256;
   const std::size_t vjp_chunk = (ne >= 14) ? 128 : 256;
   wf_->set_chunk_sizes(4096, jet_chunk, vjp_chunk);
+
+  const auto& sp = nc.symmetry_projection;
+  if (sp.enabled) {
+    auto terms = train::build_symmetry_projection_terms(sp);
+    if (opts_.verbose && !sys_.atoms.empty()) {
+      for (const auto& t : terms) {
+        if (!net::verify_nuclear_symmetry(sys_, t.matrix, sp.origin, 1e-3)) {
+          std::printf("[gpu_trainer] WARNING: symmetry_projection transform breaks nuclear symmetry (check primary_axis/origin)\n");
+          break;
+        }
+      }
+    }
+    wf_ = std::make_shared<GpuSymmetryProjectedWavefunction<T>>(std::move(wf_), std::move(terms),
+                                                                sp.origin);
+  }
 
   const GpuWavefunction<T>* wf_ptr = wf_.get();
   log_psi_fn_ = [wf_ptr](CudaContext& c, std::size_t b, const T* d_r, T* d_s, T* d_la) {
@@ -294,6 +306,51 @@ void GpuTrainer<T>::build_wavefunction() {
                      const T* d_chol) {
     wf_ptr->eval_jet_batch(c, b, d_r, d_s, d_la, d_g, d_lap, d_chol);
   };
+}
+
+template <typename T>
+void GpuTrainer<T>::build_symmetry_and_observables() {
+  symm_penalty_.reset();
+  symm_obs_.reset();
+  s2_eval_.reset();
+
+  const auto& os = cfg_.optim.symmetry;
+  if (os.enabled) {
+    auto ops = train::build_symmetry_ops(os, /*default_weight=*/1.0);
+    if (!ops.empty()) {
+      if (opts_.verbose && !sys_.atoms.empty()) {
+        bool ok = true;
+        for (const auto& op : ops) {
+          for (const auto& m : op.matrices) {
+            if (!net::verify_nuclear_symmetry(sys_, m, os.origin, 1e-3)) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) break;
+        }
+        if (!ok) {
+          std::printf("[gpu_trainer] WARNING: optim.symmetry transform breaks nuclear symmetry (check primary_axis/origin)\n");
+        }
+      }
+      symm_penalty_ = std::make_unique<GpuSymmetryPenalty<T>>(std::move(ops), os.origin,
+                                                              os.log_ratio_clip);
+    }
+  }
+
+  if (cfg_.observables.symmetry.enabled) {
+    const auto eff = train::resolve_symmetry_observable_config(cfg_);
+    auto obs_ops = train::build_symmetry_ops(eff, /*default_weight=*/1.0);
+    if (!obs_ops.empty()) {
+      auto eval = std::make_unique<GpuSymmetryObservable<T>>(std::move(obs_ops), eff.origin,
+                                                             eff.log_ratio_clip);
+      if (eval->num_static_ops() > 0) symm_obs_ = std::move(eval);
+    }
+  }
+
+  if (cfg_.optim.spin_energy != 0.0 || cfg_.observables.s2) {
+    s2_eval_ = std::make_unique<GpuS2Evaluator<T>>(sys_);
+  }
 }
 
 template <typename T>
@@ -349,6 +406,13 @@ void GpuTrainer<T>::build_optimizer() {
   const auto& blocks = wf_->param_blocks();
 
   d_E_L_.resize(B, true, ctx_.stream());
+  if (has_local_penalties()) {
+    d_E_eff_.resize(B, true, ctx_.stream());
+  }
+  if (has_local_penalties() || symm_obs_ != nullptr || s2_eval_ != nullptr) {
+    d_sign_.resize(B, true, ctx_.stream());
+    d_log_abs_.resize(B, true, ctx_.stream());
+  }
   d_grad_weights_.resize(B, true, ctx_.stream());
   d_spring_eps_bar_.resize(B, true, ctx_.stream());
   {
@@ -402,6 +466,7 @@ void GpuTrainer<T>::initialize() {
   cfg_.validate();
   build_system_and_hamiltonian();
   build_wavefunction();
+  build_symmetry_and_observables();
 
 #ifdef FERMINET_CUDA_TRAIN_HAS_HF
   if (!has_scf_spec_ && lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
@@ -444,7 +509,13 @@ void GpuTrainer<T>::initialize() {
     schema.smc_enabled = false;
     schema.optimizer = cfg_.optim.optimizer;
     schema.num_states = 0;
-    schema.has_s2 = false;
+    schema.has_s2 = cfg_.observables.s2;
+    if (symm_obs_ && symm_obs_->num_static_ops() > 0) {
+      schema.has_symmetry = true;
+      for (const auto& op : symm_obs_->static_ops()) {
+        schema.symmetry_irreps.push_back(op.name);
+      }
+    }
     csv_ = std::make_unique<ferminet::opt::CsvStatsWriter>(save_dir_ + "/train_stats.csv", schema,
                                                            t_ > 0);
     ckpt_ = std::make_unique<ferminet::opt::PeriodicCheckpointer>(save_dir_, cfg_.log.save_frequency);
@@ -634,16 +705,52 @@ train::TrainStepStats GpuTrainer<T>::step() {
   ctx_.synchronize();
   const double mcmc_ms = ms_since(t_m0);
 
-  // 2. VRAM-resident Local Energy + TV Outlier Clipping:
+  // 2. VRAM-resident Local Energy + ST-VMC Penalties + Observables + TV Outlier Clipping:
   const auto t_e0 = Clock::now();
+  const bool need_psi_cache =
+      has_local_penalties() || (symm_obs_ != nullptr) || (s2_eval_ != nullptr);
   ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_, opts_.seed ^ 0xE1E1ULL, step_idx,
-                   d_E_L_.data());
+                   d_E_L_.data(), need_psi_cache ? d_sign_.data() : nullptr,
+                   need_psi_cache ? d_log_abs_.data() : nullptr);
+
+  const T* d_opt_energy = d_E_L_.data();
+  double symm_pen_mean = 0.0;
+  double s2_mean = 0.0;
+  bool s2_computed = false;
+  if (has_local_penalties()) {
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_E_eff_.data(), d_E_L_.data(), B * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx_.stream()));
+    if (symm_penalty_) {
+      symm_pen_mean = symm_penalty_->eval_batch(
+          ctx_, *wf_, B, d_R_.data(), d_sign_.data(), d_log_abs_.data(),
+          opts_.seed ^ 0x5757ULL, step_idx, nullptr, d_E_eff_.data());
+    }
+    if (cfg_.optim.spin_energy != 0.0) {
+      s2_mean = s2_eval_->eval_batch(ctx_, *wf_, B, d_R_.data(), d_sign_.data(),
+                                     d_log_abs_.data(), nullptr, cfg_.optim.spin_energy,
+                                     d_E_eff_.data());
+      s2_computed = true;
+    }
+    d_opt_energy = d_E_eff_.data();
+  }
+
+  // Reuse `(d_sign_, d_log_abs_)` on pre-update `theta_t` for zero-extra-pass `<S^2>` & symmetry diagnostics:
+  if (cfg_.observables.s2 && !s2_computed && s2_eval_) {
+    s2_mean = s2_eval_->eval_batch(ctx_, *wf_, B, d_R_.data(), d_sign_.data(), d_log_abs_.data());
+    s2_computed = true;
+  }
+  net::SymmetryStatsReport symm_rep{};
+  if (symm_obs_) {
+    symm_rep = symm_obs_->eval_batch(ctx_, *wf_, B, d_R_.data(), d_sign_.data(), d_log_abs_.data());
+  }
 
   const bool need_grad_w = (opt_type_ == "adam" || opt_type_ == "lamb" || opt_type_ == "kfac");
   const bool need_spring_eps = (opt_type_ == "spring" && !spring_use_sharded_);
   const GpuLossStats lstats = clipper_->clip_and_weight(
-      ctx_, B, d_E_L_.data(), need_grad_w ? d_grad_weights_.data() : nullptr,
+      ctx_, B, d_opt_energy, need_grad_w ? d_grad_weights_.data() : nullptr,
       need_spring_eps ? d_spring_eps_bar_.data() : nullptr);
+  const GpuLossStats bare_stats =
+      has_local_penalties() ? clipper_->clip_and_weight(ctx_, B, d_E_L_.data()) : lstats;
   const double energy_ms = ms_since(t_e0);
 
   // 3. VRAM-resident Parameter VJP + Optimizer Update:
@@ -696,7 +803,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
                   num_cols * sizeof(T), bc, cudaMemcpyDeviceToDevice, c.stream()));
             }
           };
-      st.opt = spring_->step_column_sharded(ctx_, wf_->d_params(), B, P, shard_fn, d_E_L_.data(),
+      st.opt = spring_->step_column_sharded(ctx_, wf_->d_params(), B, P, shard_fn, d_opt_energy,
                                             nullptr, shard_cols);
     }
     sampler_state_.invalidate_cache();
@@ -705,8 +812,17 @@ train::TrainStepStats GpuTrainer<T>::step() {
   const double update_ms = ms_since(t_u0);
 
   st.step = t_;
-  st.energy = lstats.energy_mean;
-  st.variance = lstats.energy_var;
+  st.energy = bare_stats.energy_mean;
+  st.variance = bare_stats.energy_var;
+  st.symm_penalty = symm_pen_mean;
+  st.penalty = symm_pen_mean + cfg_.optim.spin_energy * s2_mean;
+  if (s2_computed) st.s2 = s2_mean;
+  if (symm_obs_) {
+    st.symm_err = symm_rep.max_err;
+    st.symm_var = symm_rep.max_var;
+    st.symm_op_means.reserve(symm_rep.ops.size());
+    for (const auto& op : symm_rep.ops) st.symm_op_means.push_back(op.mean);
+  }
   st.pmove = pmove;
   st.mcmc_width = mcmc_width();
   st.mcmc_time_ms = mcmc_ms;
@@ -883,14 +999,23 @@ void GpuTrainer<T>::log_step(const train::TrainStepStats& st) {
     row.mcmc_width = st.mcmc_width;
     row.mcmc_step_size = st.mcmc_width;
     row.opt = st.opt;
+    row.s2 = st.s2;
+    row.symm_proj = st.symm_penalty;
+    row.symm_err = st.symm_err;
+    row.symm_var = st.symm_var;
+    row.symm_weights = st.symm_op_means;
     csv_->write_row(row, false);
   }
   if (opts_.verbose && opts_.print_every > 0 && st.step % opts_.print_every == 0) {
     std::printf(
-        "step %6lld | E = %+.6f | var = %.4e | ewm = %+.6f | pmove = %.3f | w = %.4f | %7.2f ms"
-        " (mcmc %.2f, E_L %.2f, opt %.2f)\n",
-        static_cast<long long>(st.step), st.energy, st.variance, st.ewmean, st.pmove, st.mcmc_width,
-        st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms, st.update_time_ms);
+        "step %6lld | E = %+.6f | var = %.4e | ewm = %+.6f | pmove = %.3f | w = %.4f",
+        static_cast<long long>(st.step), st.energy, st.variance, st.ewmean, st.pmove,
+        st.mcmc_width);
+    if (symm_penalty_) std::printf(" | spen = %.3e", st.symm_penalty);
+    if (symm_obs_) std::printf(" | serr = %.3e | svar = %.3e", st.symm_err, st.symm_var);
+    if (cfg_.observables.s2) std::printf(" | S2 = %.4f", st.s2);
+    std::printf(" | %7.2f ms (mcmc %.2f, E_L %.2f, opt %.2f)\n", st.step_time_ms, st.mcmc_time_ms,
+                st.energy_time_ms, st.update_time_ms);
     std::fflush(stdout);
   }
 }

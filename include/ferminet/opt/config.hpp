@@ -116,10 +116,20 @@ struct SmcConfig {
 struct SymmetrySubConfig {
   bool enabled = false;
   double weight = 0.0;
-  std::string group;
-  std::string irrep;
+  std::string group;                    ///< `"d6h"|"c3"|"mirror"|"inversion"|"rotation"|"so3"`
+  std::string irrep;                    ///< e.g. `"1A2u"`, `"3E1u"`, `"A"`, `"E"`
   bool spin_flip = false;
   int spin_parity = 0;
+  std::string primary_axis = "y";       ///< `"y"` or `"x"` for planar `D_{6h}` frame
+  int component = 0;                    ///< `0` or `1` component for 2D `E` irreps
+  bool include_inversion = false;       ///< Append explicit inversion operator in `D_{6h}`
+  bool use_c3_only = true;              ///< Use `K_{C3}` (default) vs `K_{C6}` in `D_{6h}`
+  double random_so3_weight = 0.0;       ///< Random Haar `SO(3)` penalty weight (atomic `L = 0`)
+  double log_ratio_clip = 30.0;         ///< Clamp `|ln|Psi(gR)/Psi(R)||` for stability
+  int axis = 2;                         ///< Axis `0=x, 1=y, 2=z` for `c3`/`mirror`/`rotation`
+  double target = 1.0;                  ///< Eigenvalue target for `mirror`/`inversion`/`rotation`
+  double angle = 0.0;                   ///< Rotation angle (radians) for `group == "rotation"`
+  std::array<double, 3> origin{0.0, 0.0, 0.0};  ///< Symmetry center `(x, y, z)` in Bohr
 };
 
 struct FermiNetArchConfig {

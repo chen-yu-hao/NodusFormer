@@ -286,16 +286,16 @@ void Trainer::build_wavefunction() {
 
   const auto& sp = nc.symmetry_projection;
   if (sp.enabled) {
-    std::vector<net::SymmetryTerm> terms;
-    const std::string g = lower(sp.group);
-    if (g == "c3") {
-      terms = net::c3_projection_terms(sp.irrep.empty() ? 'a' : static_cast<char>(std::tolower(sp.irrep[0])));
-    } else if (g == "d6h") {
-      terms = net::d6h_projection_terms(sp.irrep);
-    } else {
-      throw std::invalid_argument("network.symmetry_projection.group must be 'c3' or 'd6h'");
+    auto terms = build_symmetry_projection_terms(sp);
+    if (opts_.verbose && !sys_.atoms.empty()) {
+      for (const auto& t : terms) {
+        if (!net::verify_nuclear_symmetry(sys_, t.matrix, sp.origin, 1e-3)) {
+          std::printf("[trainer] WARNING: symmetry_projection transform breaks nuclear symmetry (check primary_axis/origin)\n");
+          break;
+        }
+      }
     }
-    base = std::make_shared<net::SymmetryProjectedWavefunction>(base, std::move(terms));
+    base = std::make_shared<net::SymmetryProjectedWavefunction>(base, std::move(terms), sp.origin);
   }
   wf_ = base;
 
@@ -312,6 +312,47 @@ void Trainer::build_wavefunction() {
   } else {
     sample_wf_ = wf_;
     opt_wf_ = wf_;
+  }
+}
+
+void Trainer::build_symmetry() {
+  symm_penalty_.reset();
+  symm_obs_.reset();
+
+  const auto& os = cfg_.optim.symmetry;
+  if (os.enabled) {
+    auto ops = build_symmetry_ops(os, /*default_weight=*/1.0);
+    if (!ops.empty()) {
+      if (opts_.verbose && !sys_.atoms.empty()) {
+        bool ok = true;
+        for (const auto& op : ops) {
+          for (const auto& m : op.matrices) {
+            if (!net::verify_nuclear_symmetry(sys_, m, os.origin, 1e-3)) {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) break;
+        }
+        if (!ok) {
+          std::printf("[trainer] WARNING: optim.symmetry transform breaks nuclear symmetry (check primary_axis/origin)\n");
+        }
+      }
+      symm_penalty_ = std::make_unique<net::SymmetryPenaltyEvaluator>(
+          std::move(ops), os.origin, os.log_ratio_clip);
+    }
+  }
+
+  if (cfg_.observables.symmetry.enabled) {
+    const auto eff = resolve_symmetry_observable_config(cfg_);
+    auto obs_ops = build_symmetry_ops(eff, /*default_weight=*/1.0);
+    if (!obs_ops.empty()) {
+      auto eval = std::make_unique<net::SymmetryObservableEvaluator>(
+          std::move(obs_ops), eff.origin, eff.log_ratio_clip);
+      if (eval->num_static_ops() > 0) {
+        symm_obs_ = std::move(eval);
+      }
+    }
   }
 }
 
@@ -511,6 +552,11 @@ void Trainer::init_walkers() {
   }
   el_re_.assign(B, 0.0);
   el_im_.assign(B, 0.0);
+  el_eff_re_.assign(B, 0.0);
+  el_eff_im_.assign(B, 0.0);
+  symm_pen_re_.assign(B, 0.0);
+  s2_vals_.assign(B, 0.0);
+  s2_vals_valid_ = false;
 }
 
 void Trainer::initialize() {
@@ -518,6 +564,7 @@ void Trainer::initialize() {
   cfg_.validate();
   build_system_and_hamiltonian();
   build_wavefunction();
+  build_symmetry();
 
 #ifdef FERMINET_TRAIN_HAS_HF
   if (!scf_wf_ && lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
@@ -552,6 +599,12 @@ void Trainer::initialize() {
     schema.optimizer = cfg_.optim.optimizer;
     schema.num_states = static_cast<std::size_t>(std::max(cfg_.system.states, 0));
     schema.has_s2 = cfg_.observables.s2;
+    if (symm_obs_ && symm_obs_->num_static_ops() > 0) {
+      schema.has_symmetry = true;
+      for (const auto& op : symm_obs_->static_ops()) {
+        schema.symmetry_irreps.push_back(op.name);
+      }
+    }
     csv_ = std::make_unique<opt::CsvStatsWriter>(save_dir_ + "/train_stats.csv", schema, t_ > 0);
     ckpt_ = std::make_unique<opt::PeriodicCheckpointer>(save_dir_, cfg_.log.save_frequency);
   } else if (!cfg_.log.restore_path.empty()) {
@@ -575,14 +628,25 @@ void Trainer::initialize() {
 vmc::FullLocalEnergyFn Trainer::make_full_local_energy_fn() const {
   const ham::LocalEnergyEvaluator* h = ham_.get();
   const Wavefunction* base = wf_.get();
+  const net::SymmetryPenaltyEvaluator* spen = symm_penalty_.get();
+  const double w_s2 = cfg_.optim.spin_energy;
   const bool multi = cfg_.system.states > 0;
-  return [h, base, multi](core::ConstMatrixView R, core::PCG64& rng, core::Arena& arena,
-                          double& e_re, double& e_im, core::MatrixView<double> mat_re,
-                          core::MatrixView<double> mat_im) {
+  const std::size_t S = num_states_;
+  return [h, base, spen, w_s2, multi, S](core::ConstMatrixView R, core::PCG64& rng, core::Arena& arena,
+                                         double& e_re, double& e_im, core::MatrixView<double> mat_re,
+                                         core::MatrixView<double> mat_im) {
     if (!multi) {
       const auto br = h->eval_walker(*base, R, rng, arena);
       e_re = br.total_re;
       e_im = br.total_im;
+      if (spen != nullptr) {
+        const auto p = spen->eval_single_state(*base, R, arena, &rng);
+        e_re += p.real();
+        e_im += p.imag();
+      }
+      if (w_s2 != 0.0) {
+        e_re += w_s2 * ham::eval_s2_local(*base, R, arena);
+      }
       return;
     }
     ham::MultiStateEnergyResult res;
@@ -593,14 +657,44 @@ vmc::FullLocalEnergyFn Trainer::make_full_local_energy_fn() const {
     if (!mat_im.empty() && !res.E_im.empty()) {
       std::copy(res.E_im.data(), res.E_im.data() + mat_im.size(), mat_im.data());
     }
+    if (spen != nullptr) {
+      core::ArenaScope scope(arena);
+      auto pre = core::make_arena_matrix<double>(arena, S, S, true);
+      auto pim = base->is_complex() ? core::make_arena_matrix<double>(arena, S, S, true)
+                                    : core::MatrixView<double>{};
+      spen->eval_multi_state(*base, R, pre, pim, arena, &rng);
+      for (std::size_t i = 0; i < S; ++i) {
+        e_re += pre(i, i);
+        if (!pim.empty()) e_im += pim(i, i);
+      }
+      if (!mat_re.empty()) {
+        for (std::size_t idx = 0; idx < S * S; ++idx) mat_re.data()[idx] += pre.data()[idx];
+      }
+      if (!mat_im.empty() && !pim.empty()) {
+        for (std::size_t idx = 0; idx < S * S; ++idx) mat_im.data()[idx] += pim.data()[idx];
+      }
+    }
+    if (w_s2 != 0.0) {
+      core::Tensor<double> s2m;
+      ham::eval_s2_matrix(*base, R, arena, s2m);
+      for (std::size_t i = 0; i < S; ++i) e_re += w_s2 * s2m(i, i);
+      if (!mat_re.empty()) {
+        for (std::size_t idx = 0; idx < S * S; ++idx) mat_re.data()[idx] += w_s2 * s2m.data()[idx];
+      }
+    }
   };
 }
 
 vmc::RealLocalEnergyFn Trainer::make_real_local_energy_fn() const {
   const ham::LocalEnergyEvaluator* h = ham_.get();
   const Wavefunction* base = wf_.get();
-  return [h, base](core::ConstMatrixView R, core::PCG64& rng, core::Arena& arena) {
-    return h->eval_walker(*base, R, rng, arena).total_re;
+  const net::SymmetryPenaltyEvaluator* spen = symm_penalty_.get();
+  const double w_s2 = cfg_.optim.spin_energy;
+  return [h, base, spen, w_s2](core::ConstMatrixView R, core::PCG64& rng, core::Arena& arena) {
+    double e = h->eval_walker(*base, R, rng, arena).total_re;
+    if (spen != nullptr) e += spen->eval_single_state(*base, R, arena, &rng).real();
+    if (w_s2 != 0.0) e += w_s2 * ham::eval_s2_local(*base, R, arena);
+    return e;
   };
 }
 
@@ -768,8 +862,13 @@ void Trainer::burn_in(int steps) {
 // Training step
 // =============================================================================
 
-void Trainer::compute_local_energies(std::uint64_t step_idx) {
+void Trainer::compute_local_energies(std::uint64_t step_idx, bool include_penalties) {
   const std::size_t B = walkers_.dim(0);
+  const bool do_pen = include_penalties && has_local_penalties();
+  const net::SymmetryPenaltyEvaluator* spen = do_pen ? symm_penalty_.get() : nullptr;
+  const double w_s2 = do_pen ? cfg_.optim.spin_energy : 0.0;
+  s2_vals_valid_ = (w_s2 != 0.0 && cfg_.system.states == 0);
+
   if (cfg_.system.states > 0) {
     const ham::LocalEnergyEvaluator* h = ham_.get();
     const Wavefunction* base = wf_.get();
@@ -783,21 +882,77 @@ void Trainer::compute_local_energies(std::uint64_t step_idx) {
           h->eval_walker_multistate(*base, X, rng, arena, res);
           el_re_[w] = res.trace_re;
           el_im_[w] = res.trace_im;
+          double sp_re = 0.0, sp_im = 0.0, s2_tr = 0.0;
+          if (spen != nullptr) {
+            core::ArenaScope scope(arena);
+            auto pre = core::make_arena_matrix<double>(arena, S, S, true);
+            auto pim = base->is_complex() ? core::make_arena_matrix<double>(arena, S, S, true)
+                                          : core::MatrixView<double>{};
+            spen->eval_multi_state(*base, X, pre, pim, arena, &rng);
+            for (std::size_t i = 0; i < S; ++i) {
+              sp_re += pre(i, i);
+              if (!pim.empty()) sp_im += pim(i, i);
+            }
+          }
+          if (w_s2 != 0.0) {
+            core::Tensor<double> s2m;
+            ham::eval_s2_matrix(*base, X, arena, s2m);
+            for (std::size_t i = 0; i < S; ++i) s2_tr += s2m(i, i);
+          }
+          symm_pen_re_[w] = sp_re;
+          s2_vals_[w] = s2_tr;
+          el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_tr;
+          el_eff_im_[w] = el_im_[w] + sp_im;
         },
         pool_, opts_.num_threads);
     return;
   }
-  ham_->eval_batch(*wf_, walkers_.matrix_view(), opts_.seed ^ 0xE1E1ULL, step_idx, el_re_.data(),
-                   el_im_.data(), nullptr, {}, {}, pool_, opts_.num_threads);
+
+  if (!do_pen) {
+    ham_->eval_batch(*wf_, walkers_.matrix_view(), opts_.seed ^ 0xE1E1ULL, step_idx, el_re_.data(),
+                     el_im_.data(), nullptr, {}, {}, pool_, opts_.num_threads);
+    return;
+  }
+
+  const ham::LocalEnergyEvaluator* h = ham_.get();
+  const Wavefunction* base = wf_.get();
+  const std::size_t ne = sys_.num_electrons();
+  core::parallel_for_walkers(
+      B, opts_.seed ^ 0xE1E1ULL, step_idx,
+      [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
+        const core::ConstMatrixView R(walkers_.data() + w * walkers_.dim(1), ne, 3);
+        const auto br = h->eval_walker(*base, R, rng, arena);
+        el_re_[w] = br.total_re;
+        el_im_[w] = br.total_im;
+        double sp_re = 0.0, sp_im = 0.0, s2_v = 0.0;
+        if (spen != nullptr) {
+          const auto p = spen->eval_single_state(*base, R, arena, &rng);
+          sp_re = p.real();
+          sp_im = p.imag();
+        }
+        if (w_s2 != 0.0) {
+          s2_v = ham::eval_s2_local(*base, R, arena);
+        }
+        symm_pen_re_[w] = sp_re;
+        s2_vals_[w] = s2_v;
+        el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v;
+        el_eff_im_[w] = el_im_[w] + sp_im;
+      },
+      pool_, opts_.num_threads);
 }
 
 void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weights,
                                   TrainStepStats& st) {
-  // ONE OpenMP pass per walker: Forward-Laplacian local energy + reverse-mode score row.
+  // ONE OpenMP pass per walker: Forward-Laplacian local energy [+ ST-VMC penalties] + score row.
   const std::size_t B = walkers_.dim(0);
   const std::size_t P = wf_->num_params();
   const bool cmplx = wf_->is_complex();
   const std::size_t ne = sys_.num_electrons();
+  const bool do_pen = has_local_penalties();
+  const net::SymmetryPenaltyEvaluator* spen = symm_penalty_.get();
+  const double w_s2 = cfg_.optim.spin_energy;
+  s2_vals_valid_ = (w_s2 != 0.0);
+
   if (score_matrix_.rank() != 2 || score_matrix_.dim(0) != (cmplx ? 2 * B : B) ||
       score_matrix_.dim(1) != P) {
     score_matrix_.resize({cmplx ? 2 * B : B, P}, false);
@@ -812,11 +967,33 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
         const auto br = h->eval_walker(*wf, R, rng, arena);
         el_re_[w] = br.total_re;
         el_im_[w] = br.total_im;
+        if (do_pen) {
+          double sp_re = 0.0, sp_im = 0.0, s2_v = 0.0;
+          if (spen != nullptr) {
+            const auto p = spen->eval_single_state(*wf, R, arena, &rng);
+            sp_re = p.real();
+            sp_im = p.imag();
+          }
+          if (w_s2 != 0.0) {
+            s2_v = ham::eval_s2_local(*wf, R, arena);
+          }
+          symm_pen_re_[w] = sp_re;
+          s2_vals_[w] = s2_v;
+          el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v;
+          el_eff_im_[w] = el_im_[w] + sp_im;
+        }
         wf->eval_param_grad(R, score_matrix_.data() + w * P,
                             cmplx ? score_matrix_.data() + (B + w) * P : nullptr, arena, nullptr);
       },
       pool_, opts_.num_threads);
   st.energy_time_ms = ms_since(t0);
+  if (do_pen) {
+    double sp_mean = 0.0, sp_var = 0.0, s2_mean = 0.0, s2_var = 0.0;
+    mean_var(symm_pen_re_, sp_mean, sp_var);
+    if (w_s2 != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
+    st.symm_penalty = sp_mean;
+    st.penalty = sp_mean + w_s2 * s2_mean;
+  }
 
   const auto t1 = Clock::now();
   const core::ConstMatrixView O_re(score_matrix_.data(), B, P);
@@ -825,14 +1002,16 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
   const opt::MatrixScoreProvider prov(O_re, O_im);
   core::PCG64 rng = core::PCG64::for_walker(opts_.seed, step_idx, 0x5E1F);
   wf_->get_params(theta_.data());
-  st.opt = optb_->spring->step(theta_.data(), prov, el_re_.data(), cmplx ? el_im_.data() : nullptr,
-                               smc_weights, nullptr, &rng);
+  const double* opt_el_re = do_pen ? el_eff_re_.data() : el_re_.data();
+  const double* opt_el_im = cmplx ? (do_pen ? el_eff_im_.data() : el_im_.data()) : nullptr;
+  st.opt = optb_->spring->step(theta_.data(), prov, opt_el_re, opt_el_im, smc_weights, nullptr, &rng);
   wf_->set_params(theta_.data());
   st.update_time_ms = ms_since(t1);
 }
 
 TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* smc_weights) {
   TrainStepStats st;
+  s2_vals_valid_ = false;
   const auto& oc = cfg_.optim;
   const std::size_t B = walkers_.dim(0);
   const std::size_t P = wf_->num_params();
@@ -901,36 +1080,77 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
   if (optb_->gradient_based() || optb_->type == "none") {
     const auto t0 = Clock::now();
     double* g = optb_->gradient_based() ? grad_.data() : nullptr;
-    const auto aux = vmc_loss_->evaluate(*opt_wf_, W, opts_.seed ^ 0xE1E1ULL, step_idx, g, nullptr,
-                                         {}, nullptr, nullptr, smc_weights, pool_);
-    std::copy(aux.local_energy_real.data(), aux.local_energy_real.data() + B, el_re_.begin());
-    if (cmplx && !aux.local_energy_imag.empty()) {
-      std::copy(aux.local_energy_imag.data(), aux.local_energy_imag.data() + B, el_im_.begin());
+    if (!has_local_penalties()) {
+      s2_vals_valid_ = false;
+      const auto aux = vmc_loss_->evaluate(*opt_wf_, W, opts_.seed ^ 0xE1E1ULL, step_idx, g, nullptr,
+                                           {}, nullptr, nullptr, smc_weights, pool_);
+      std::copy(aux.local_energy_real.data(), aux.local_energy_real.data() + B, el_re_.begin());
+      if (cmplx && !aux.local_energy_imag.empty()) {
+        std::copy(aux.local_energy_imag.data(), aux.local_energy_imag.data() + B, el_im_.begin());
+      }
+      st.energy_time_ms = ms_since(t0);
+      const auto t1 = Clock::now();
+      if (g != nullptr) apply_grad(aux.loss, aux.variance);
+      st.update_time_ms = ms_since(t1);
+      return st;
     }
+
+    compute_local_energies(step_idx, /*include_penalties=*/true);
+    double sp_mean = 0.0, sp_var = 0.0, s2_mean = 0.0, s2_var = 0.0;
+    mean_var(symm_pen_re_, sp_mean, sp_var);
+    if (cfg_.optim.spin_energy != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
+    st.symm_penalty = sp_mean;
+    st.penalty = sp_mean + cfg_.optim.spin_energy * s2_mean;
     st.energy_time_ms = ms_since(t0);
+
     const auto t1 = Clock::now();
-    if (g != nullptr) apply_grad(aux.loss, aux.variance);
+    if (g != nullptr) {
+      const double* w_base = W.data();
+      const std::size_t w_ld = W.ld();
+      vmc::VmcLossEvaluator precomp_loss(
+          vmc::FullLocalEnergyFn([this, w_base, w_ld, cmplx](
+                                     core::ConstMatrixView R, core::PCG64&, core::Arena&,
+                                     double& e_re, double& e_im, core::MatrixView<double>,
+                                     core::MatrixView<double>) {
+            const std::size_t idx = static_cast<std::size_t>(R.data() - w_base) / w_ld;
+            e_re = el_eff_re_[idx];
+            e_im = cmplx ? el_eff_im_[idx] : 0.0;
+          }),
+          vmc_loss_->config());
+      const auto aux = precomp_loss.evaluate(*opt_wf_, W, opts_.seed ^ 0xE1E1ULL, step_idx, g,
+                                             nullptr, {}, nullptr, nullptr, smc_weights, pool_);
+      apply_grad(aux.loss, aux.variance);
+    }
     st.update_time_ms = ms_since(t1);
     return st;
   }
 
   // KFAC / SPRING (streaming, RNC, multi-state) / K-SPRING / EK-SPRING: E_L pass + optimizer pass.
   const auto t0 = Clock::now();
-  compute_local_energies(step_idx);
+  const bool do_pen = has_local_penalties();
+  compute_local_energies(step_idx, /*include_penalties=*/do_pen);
+  if (do_pen) {
+    double sp_mean = 0.0, sp_var = 0.0, s2_mean = 0.0, s2_var = 0.0;
+    mean_var(symm_pen_re_, sp_mean, sp_var);
+    if (cfg_.optim.spin_energy != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
+    st.symm_penalty = sp_mean;
+    st.penalty = sp_mean + cfg_.optim.spin_energy * s2_mean;
+  }
   st.energy_time_ms = ms_since(t0);
   const auto t1 = Clock::now();
-  const double* eim = cmplx ? el_im_.data() : nullptr;
+  const double* ere = do_pen ? el_eff_re_.data() : el_re_.data();
+  const double* eim = cmplx ? (do_pen ? el_eff_im_.data() : el_im_.data()) : nullptr;
   if (optb_->kfac) {
-    st.opt = optb_->kfac->step_wavefunction(*opt_wf_, W, el_re_.data(), eim, oc.clip_local_energy,
+    st.opt = optb_->kfac->step_wavefunction(*opt_wf_, W, ere, eim, oc.clip_local_energy,
                                             oc.clip_median, oc.center_at_clip, opts_.num_threads);
   } else if (optb_->spring) {
     core::PCG64 rng = core::PCG64::for_walker(opts_.seed, step_idx, 0x5E1F);
-    st.opt = optb_->spring->step_wavefunction(*opt_wf_, W, el_re_.data(), eim, smc_weights, &rng,
+    st.opt = optb_->spring->step_wavefunction(*opt_wf_, W, ere, eim, smc_weights, &rng,
                                               opts_.num_threads);
   } else if (optb_->kspring) {
-    st.opt = optb_->kspring->step_wavefunction(*opt_wf_, W, el_re_.data(), eim, opts_.num_threads);
+    st.opt = optb_->kspring->step_wavefunction(*opt_wf_, W, ere, eim, opts_.num_threads);
   } else if (optb_->ekspring) {
-    st.opt = optb_->ekspring->step_wavefunction(*opt_wf_, W, el_re_.data(), eim,
+    st.opt = optb_->ekspring->step_wavefunction(*opt_wf_, W, ere, eim,
                                                 opts_.seed + static_cast<std::uint64_t>(step_idx),
                                                 opts_.num_threads);
   }
@@ -969,17 +1189,50 @@ TrainStepStats Trainer::step() {
   st.ewvar = ew_.variance;
 
   if (cfg_.observables.s2 && cfg_.system.states == 0) {
-    std::vector<double> s2(walkers_.dim(0), 0.0);
+    if (s2_vals_valid_) {
+      double v = 0.0;
+      mean_var(s2_vals_, st.s2, v);
+    } else {
+      std::vector<double> s2(walkers_.dim(0), 0.0);
+      const Wavefunction* wf = wf_.get();
+      const std::size_t ne = sys_.num_electrons();
+      core::parallel_for_walkers(
+          walkers_.dim(0), opts_.seed, step_idx,
+          [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+            s2[w] = ham::eval_s2_local(*wf, core::ConstMatrixView(walkers_.data() + w * walkers_.dim(1), ne, 3), arena);
+          },
+          pool_, opts_.num_threads);
+      double v = 0.0;
+      mean_var(s2, st.s2, v);
+    }
+  }
+
+  if (symm_obs_ && cfg_.system.states == 0 && symm_obs_->num_static_ops() > 0) {
+    const std::size_t B = walkers_.dim(0);
+    const std::size_t n_ops = symm_obs_->num_static_ops();
     const Wavefunction* wf = wf_.get();
+    const net::SymmetryObservableEvaluator* obs = symm_obs_.get();
     const std::size_t ne = sys_.num_electrons();
+    core::Tensor<double> per_walker({B, n_ops * 2}, true);
     core::parallel_for_walkers(
-        walkers_.dim(0), opts_.seed, step_idx,
+        B, opts_.seed ^ 0x5757ULL, step_idx,
         [&](std::size_t w, core::Arena& arena, core::PCG64&) {
-          s2[w] = ham::eval_s2_local(*wf, core::ConstMatrixView(walkers_.data() + w * walkers_.dim(1), ne, 3), arena);
+          core::MatrixView<double> dst(per_walker.data() + w * (n_ops * 2), n_ops, 2);
+          obs->eval_walker(*wf, core::ConstMatrixView(walkers_.data() + w * walkers_.dim(1), ne, 3),
+                           dst, arena);
         },
         pool_, opts_.num_threads);
-    double v = 0.0;
-    mean_var(s2, st.s2, v);
+    core::Tensor<double> mean_kk2({n_ops, 2}, true);
+    const double inv_b = (B > 0) ? (1.0 / static_cast<double>(B)) : 0.0;
+    for (std::size_t w = 0; w < B; ++w) {
+      const double* row = per_walker.data() + w * (n_ops * 2);
+      for (std::size_t i = 0; i < n_ops * 2; ++i) mean_kk2.data()[i] += inv_b * row[i];
+    }
+    const net::SymmetryStatsReport rep = obs->summarize(mean_kk2.matrix_view());
+    st.symm_err = rep.max_err;
+    st.symm_var = rep.max_var;
+    st.symm_op_means.reserve(rep.ops.size());
+    for (const auto& op : rep.ops) st.symm_op_means.push_back(op.mean);
   }
 
   st.step_time_ms = ms_since(t0);
@@ -1029,13 +1282,21 @@ void Trainer::log_step(const TrainStepStats& st) {
     row.opt = st.opt;
     row.state_energies = st.state_energies;
     row.s2 = st.s2;
+    row.symm_proj = st.symm_penalty;
+    row.symm_err = st.symm_err;
+    row.symm_var = st.symm_var;
+    row.symm_weights = st.symm_op_means;
     csv_->write_row(row, false);
   }
   if (opts_.verbose && opts_.print_every > 0 && st.step % opts_.print_every == 0) {
-    std::printf("step %6lld | E = %+.6f | var = %.4e | ewm = %+.6f | pmove = %.3f | w = %.4f | %7.1f ms"
-                " (mcmc %.1f, E_L %.1f, opt %.1f)\n",
+    std::printf("step %6lld | E = %+.6f | var = %.4e | ewm = %+.6f | pmove = %.3f | w = %.4f",
                 static_cast<long long>(st.step), st.energy, st.variance, st.ewmean, st.pmove,
-                st.mcmc_width, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms, st.update_time_ms);
+                st.mcmc_width);
+    if (symm_penalty_) std::printf(" | spen = %.3e", st.symm_penalty);
+    if (symm_obs_) std::printf(" | serr = %.3e | svar = %.3e", st.symm_err, st.symm_var);
+    if (cfg_.observables.s2) std::printf(" | S2 = %.4f", st.s2);
+    std::printf(" | %7.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n", st.step_time_ms, st.mcmc_time_ms,
+                st.energy_time_ms, st.update_time_ms);
     std::fflush(stdout);
   }
 }
@@ -1202,6 +1463,87 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
                 static_cast<long long>(t_), r.opt_state_compatible ? "restored" : "reset");
   }
   return true;
+}
+
+// =============================================================================
+// ST-VMC Symmetry Config Builders (shared by CPU Trainer & CUDA GpuTrainer)
+// =============================================================================
+
+std::vector<net::SymmetryTerm> build_symmetry_projection_terms(const opt::SymmetrySubConfig& sc) {
+  const std::string g = lower(sc.group);
+  const char primary = sc.primary_axis.empty()
+                           ? 'y'
+                           : static_cast<char>(std::tolower(static_cast<unsigned char>(sc.primary_axis[0])));
+  if (g == "c3") {
+    const char sector = sc.irrep.empty() ? 'A' : static_cast<char>(std::toupper(static_cast<unsigned char>(sc.irrep[0])));
+    return net::c3_projection_terms(sector, sc.axis);
+  }
+  if (g == "d6h" || g == "benzene") {
+    return net::d6h_projection_terms(sc.irrep, primary);
+  }
+  if (g == "mirror" || g == "sigma") {
+    return net::involution_projection_terms(net::mirror_matrix(sc.axis), sc.target);
+  }
+  if (g == "inversion" || g == "inv" || g == "ci") {
+    return net::involution_projection_terms(net::inversion_matrix(), sc.target);
+  }
+  throw std::invalid_argument(
+      "symmetry_projection.group must be 'c3', 'd6h', 'mirror', or 'inversion' (got '" + sc.group + "')");
+}
+
+std::vector<net::SymmetryOp> build_symmetry_ops(const opt::SymmetrySubConfig& sc,
+                                                double default_weight) {
+  constexpr double kPi = 3.14159265358979323846264338327950288;
+  const std::string g = lower(sc.group);
+  const double w = (sc.weight > 0.0) ? sc.weight : default_weight;
+  const char primary = sc.primary_axis.empty()
+                           ? 'y'
+                           : static_cast<char>(std::tolower(static_cast<unsigned char>(sc.primary_axis[0])));
+  std::vector<net::SymmetryOp> ops;
+
+  if (g == "d6h" || g == "benzene") {
+    ops = net::benzene_d6h_ops(sc.irrep, primary, sc.component, sc.include_inversion,
+                               sc.use_c3_only, w);
+  } else if (g == "c3") {
+    double tgt = sc.target;
+    if (!sc.irrep.empty()) {
+      const char c0 = static_cast<char>(std::toupper(static_cast<unsigned char>(sc.irrep[0])));
+      if (c0 == 'A') tgt = 1.0;
+      else if (c0 == 'E') tgt = -0.5;
+    }
+    ops.push_back(net::make_rotation_op(sc.axis, 2.0 * kPi / 3.0, tgt, w, "K_C3"));
+  } else if (g == "mirror" || g == "sigma") {
+    ops.push_back(net::make_mirror_op(sc.axis, sc.target, w));
+  } else if (g == "inversion" || g == "inv" || g == "ci") {
+    ops.push_back(net::make_inversion_op(sc.target, w));
+  } else if (g == "rotation") {
+    ops.push_back(net::make_rotation_op(sc.axis, sc.angle, sc.target, w));
+  } else if (g == "so3") {
+    const double w_so3 = (sc.random_so3_weight > 0.0) ? sc.random_so3_weight : w;
+    if (w_so3 > 0.0) ops.push_back(net::make_random_so3_op(w_so3));
+    return ops;
+  } else if (!g.empty()) {
+    throw std::invalid_argument(
+        "symmetry.group must be 'd6h', 'c3', 'mirror', 'inversion', 'rotation', or 'so3' (got '" +
+        sc.group + "')");
+  }
+
+  if (sc.random_so3_weight > 0.0) {
+    ops.push_back(net::make_random_so3_op(sc.random_so3_weight));
+  }
+  return ops;
+}
+
+opt::SymmetrySubConfig resolve_symmetry_observable_config(const opt::FermiNetConfig& cfg) {
+  const auto& obs = cfg.observables.symmetry;
+  if (!obs.group.empty() || obs.random_so3_weight > 0.0) return obs;
+  if (cfg.optim.symmetry.enabled && (!cfg.optim.symmetry.group.empty() || cfg.optim.symmetry.random_so3_weight > 0.0)) {
+    return cfg.optim.symmetry;
+  }
+  if (cfg.network.symmetry_projection.enabled && !cfg.network.symmetry_projection.group.empty()) {
+    return cfg.network.symmetry_projection;
+  }
+  return obs;
 }
 
 // =============================================================================

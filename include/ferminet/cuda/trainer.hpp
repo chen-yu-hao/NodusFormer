@@ -14,6 +14,7 @@
 #include "ferminet/cuda/net.hpp"
 #include "ferminet/cuda/opt.hpp"
 #include "ferminet/cuda/runtime.hpp"
+#include "ferminet/cuda/symmetry.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
 
 #if !defined(__CUDACC__)
@@ -119,9 +120,13 @@ class GpuTrainer {
  private:
   void build_system_and_hamiltonian();
   void build_wavefunction();
+  void build_symmetry_and_observables();
   void build_sampler_and_loss();
   void build_optimizer();
   void init_walkers();
+  bool has_local_penalties() const noexcept {
+    return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0;
+  }
   double run_mcmc_step(std::uint64_t step_idx, bool should_adapt, bool reuse_cached_psi);
   ferminet::opt::CheckpointPayload make_checkpoint_payload();
   void log_step(const train::TrainStepStats& st);
@@ -136,9 +141,13 @@ class GpuTrainer {
   std::unique_ptr<GpuLocalEnergy<T>> ham_;
 
   std::shared_ptr<Wavefunction> cpu_wf_init_;
-  std::unique_ptr<GpuWavefunction<T>> wf_;
+  std::shared_ptr<GpuWavefunction<T>> wf_;
   GpuLogPsiBatchFn<T> log_psi_fn_;
   GpuJetBatchFn<T> jet_fn_;
+
+  std::unique_ptr<GpuSymmetryPenalty<T>> symm_penalty_;
+  std::unique_ptr<GpuSymmetryObservable<T>> symm_obs_;
+  std::unique_ptr<GpuS2Evaluator<T>> s2_eval_;
 
   bool has_scf_spec_ = false;
   ham::ScfSpec scf_spec_;
@@ -158,7 +167,10 @@ class GpuTrainer {
 
   // Persistent VRAM buffers (zero per-step cudaMalloc / PCIe copy):
   DeviceBuffer<T> d_R_;               ///< `[B * D]`
-  DeviceBuffer<T> d_E_L_;             ///< `[B]`
+  DeviceBuffer<T> d_E_L_;             ///< `[B]` bare physical local energy
+  DeviceBuffer<T> d_E_eff_;           ///< `[B]` penalized local energy (when ST-VMC / spin penalty active)
+  DeviceBuffer<T> d_sign_;            ///< `[B]` cached primal sign for penalties/observables
+  DeviceBuffer<T> d_log_abs_;         ///< `[B]` cached primal `ln|Psi|` for penalties/observables
   DeviceBuffer<T> d_grad_weights_;    ///< `[B]` `(E_clip - center) / B`
   DeviceBuffer<T> d_spring_eps_bar_;  ///< `[B]` `(E_clip - center) / sqrt(B)`
   DeviceBuffer<T> d_uniform_w_b_;     ///< `[B]` uniform `1.0` walker weights
