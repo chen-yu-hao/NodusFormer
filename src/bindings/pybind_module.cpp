@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ferminet/core/parallel.hpp"
+#include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/gto.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/ham/scf.hpp"
@@ -393,9 +394,11 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
 
   py::class_<PyGpuLocalEnergy<T>, std::shared_ptr<PyGpuLocalEnergy<T>>>(m, ham_name.c_str())
       .def(py::init([](const SystemSpec& sys, const std::string& pp_type, const std::string& quad_rule,
-                       std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+                       std::shared_ptr<cuda::CudaContext> ctx, int device_id,
+                       const std::vector<std::string>& pp_symbols) {
              ham::HamiltonianOptions o;
              o.pp_type = pp_type;
+             o.pp_symbols = pp_symbols;
              if (!quad_rule.empty()) o.pp_options.quad_rule = quad_rule;
              auto h = std::make_shared<PyGpuLocalEnergy<T>>();
              h->ctx = ensure_ctx(std::move(ctx), device_id);
@@ -403,7 +406,8 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              return h;
            }),
            py::arg("system"), py::arg("pp_type") = "", py::arg("quad_rule") = "",
-           py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+           py::arg("ctx") = nullptr, py::arg("device_id") = 0,
+           py::arg("pp_symbols") = std::vector<std::string>{})
       .def(py::init([](const ham::LocalEnergyEvaluator& cpu_ham,
                        std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
              auto h = std::make_shared<PyGpuLocalEnergy<T>>();
@@ -415,6 +419,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
       .def_property_readonly("effective_system", [](const PyGpuLocalEnergy<T>& h) { return h.ham->effective_system(); })
       .def_property_readonly("nuclear_repulsion", [](const PyGpuLocalEnergy<T>& h) { return h.ham->nuclear_repulsion(); })
       .def_property_readonly("has_nonlocal_ecp", [](const PyGpuLocalEnergy<T>& h) { return h.ham->has_nonlocal_ecp(); })
+      .def_property_readonly("has_metric_mass", [](const PyGpuLocalEnergy<T>& h) { return h.ham->has_metric_mass(); })
       .def("local_energy", [](const PyGpuLocalEnergy<T>& h, const PyGpuWavefunction<T>& w, F64Array pos,
                               std::uint64_t seed, std::uint64_t step) {
              const std::size_t D = h.ham->coord_dim();
@@ -878,16 +883,26 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            "Hartree-Fock Slater determinant on the built-in STO-3G basis (PySCF 'sto-3g' AO order)");
 
   // --------------------------------------------------------------------------- Hamiltonian
+  m.def("builtin_gen_ecp_elements", &ham::builtin_gen_ecp_elements,
+        "List all built-in Gen-PH / GenECP registry element symbols.");
+  m.def("is_builtin_gen_ecp_element", &ham::is_builtin_gen_ecp_element, py::arg("symbol"));
+  m.def("is_builtin_gen_ecp_preset", &ham::is_builtin_gen_ecp_preset, py::arg("preset"));
+
   py::class_<ham::LocalEnergyEvaluator, std::shared_ptr<ham::LocalEnergyEvaluator>>(m, "LocalEnergyEvaluator")
-      .def(py::init([](const SystemSpec& sys, const std::string& pp_type, const std::string& quad_rule) {
+      .def(py::init([](const SystemSpec& sys, const std::string& pp_type, const std::string& quad_rule,
+                       const std::vector<std::string>& pp_symbols) {
              ham::HamiltonianOptions o;
              o.pp_type = pp_type;
+             o.pp_symbols = pp_symbols;
              if (!quad_rule.empty()) o.pp_options.quad_rule = quad_rule;
              return std::make_shared<ham::LocalEnergyEvaluator>(sys, o);
            }),
-           py::arg("system"), py::arg("pp_type") = "", py::arg("quad_rule") = "")
+           py::arg("system"), py::arg("pp_type") = "", py::arg("quad_rule") = "",
+           py::arg("pp_symbols") = std::vector<std::string>{})
       .def_property_readonly("effective_system", &ham::LocalEnergyEvaluator::effective_system, py::return_value_policy::copy)
       .def_property_readonly("nuclear_repulsion", &ham::LocalEnergyEvaluator::nuclear_repulsion)
+      .def_property_readonly("has_nonlocal_ecp", &ham::LocalEnergyEvaluator::has_nonlocal_ecp)
+      .def_property_readonly("has_metric_mass", &ham::LocalEnergyEvaluator::has_metric_mass)
       .def("local_energy", [](const ham::LocalEnergyEvaluator& h, const Wavefunction& wf, F64Array pos,
                               std::uint64_t seed, std::uint64_t step) {
              const core::ConstMatrixView X = as_matrix(pos, walker_width(wf));

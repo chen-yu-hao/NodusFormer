@@ -197,11 +197,6 @@ std::string lower_trim_b(const std::string& s) {
   return out;
 }
 
-bool is_gen_ecp_alias_b(const std::string& spec) {
-  const std::string k = lower_trim_b(spec);
-  return k == "gen_ecp" || k == "gen-ecp" || k == "gen_ph" || k == "gen-ph" || k == "genph";
-}
-
 double solve_ewald_real_cutoff_b(double gamma, double tol) noexcept {
   if (gamma <= 0.0 || tol <= 0.0) return 0.0;
   double lo = 1e-12;
@@ -389,10 +384,11 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     } else if (!opts.pp_type.empty() && symbol_selected(atom.symbol)) {
       spec_str = opts.pp_type;
     }
-    if (is_gen_ecp_alias_b(spec_str) || spec_str.find(".json") != std::string::npos ||
+    if (ham::is_builtin_gen_ecp_preset(spec_str) || spec_str.find(".json") != std::string::npos ||
         spec_str.find('{') != std::string::npos) {
-      owned_gen[ia] = is_gen_ecp_alias_b(spec_str) ? ham::load_builtin_gen_ecp(canon)
-                                                   : ham::parse_gen_ecp_json(spec_str, canon);
+      owned_gen[ia] = ham::is_builtin_gen_ecp_preset(spec_str)
+                          ? ham::load_builtin_gen_ecp_preset(spec_str, canon)
+                          : ham::parse_gen_ecp_json(spec_str, canon);
       gen_ptrs[ia] = &owned_gen[ia];
     }
   }

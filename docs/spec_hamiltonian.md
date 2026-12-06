@@ -332,12 +332,16 @@ For each electron $i \in \{1, \dots, N_e\}$:
     - On $\mathcal{S}_{\mathrm{common}}$: $\tilde{v}_{\mathrm{loc}}(r) + Z_{\mathrm{val}}\frac{\operatorname{erf}(\gamma r)}{r}$ inside $r_{\mathrm{cut,loc}}$ (4-term Maclaurin for $\gamma r \le x_{\mathrm{tiny}}$), $-Z_{\mathrm{val}}\frac{\operatorname{erfc}(\gamma r)}{r}$ outside.
     - On $\mathcal{S}_{\mathrm{loc\_only}}$: $\bigl(\tilde{v}_{\mathrm{loc}}(r) + \frac{Z_{\mathrm{val}}}{r}\bigr)\mathbb{I}[r < r_{\mathrm{cut,loc}}]$.
 
-### 4.4 Generalized Analytic Full-Mass Pseudo-Hamiltonian + Hybrid $\delta$ECP (`gen_ecp.py`)
-- **`GenECPElementSpec` Data Schema (`gen_ecp_v1` JSON & Built-in Registry `C, Cl, Fe`)**:
+### 4.4 Generalized Analytic Full-Mass Pseudo-Hamiltonian + Hybrid $\delta$ECP (`gen_ecp.py`, `src/ham/gen_ecp.cpp`)
+- **`GenECPElementSpec` Data Schema (`gen_ecp_v1` JSON & Built-in Registries)**:
+  - **Built-in 10-Element Registry (`pp_type = "gen_ecp"` / `"gen_ph"`)**: `C, N, O, F` (compact 1-channel $s$ hybrid), `Si, P, S, Cl` (100% pure-local zero-NL, `delta_nl_ecp = ()`), and `Fe, Cu` ($m_r$-locked compact 2-channel hybrid). All 10 strictly SPD ($\lambda_{\min} \ge 0.189$), exact $O(1/r)$ and $O(r)$ cusp cancellation (`0.0`), beating `ccECP` on both atomic (mean `0.860` vs `1.787 mHa`) and molecular (mean `0.488` vs `1.355 mHa`) CCSD(T) benchmarks vs AE X2C1e.
+  - **Dedicated Hypervalent $\text{SF}_6$ Presets**:
+    - `pp_type = "gen_ph_sf6"` (`S_hybrid` + `F_sf6`, supports both `60e` S-only and `48e` S+6F; `48e` 6-state EOM-EE-CCSD MAD `0.0094 eV`, `CCSD(T)/cc-pV(T+d)Z` 5-pt NPE `3.01 mHa`).
+    - `pp_type = "gen_ph_sf6_pure"` (`S_pure_v2` 100% pure-local zero-NL + `F_sf6`; `60e` 6-state EOM-EE-CCSD MAD `0.0243 eV`, `30×` tighter than legacy PH).
   - `symbol: str`, `core_electrons: int`, `z_eff: float`
   - `a_terms: tuple[(p, alpha, coeff), ...]`, `g_terms: tuple[(q, gamma, coeff), ...]` ($p, q \in \mathbb{Z}_{\ge 0}$, $\alpha, \gamma > 0$)
   - `local_ecp: tuple[(n, beta, coeff), ...]` ($n \in \mathbb{Z}_{\ge 0}$, $\beta > 0$)
-  - `delta_nl_ecp: tuple[(l, tuple[(n, beta, coeff), ...]), ...]` (empty `()` for pure-local Gen-PH such as `Cl`; compact Gaussian residual projectors for hybrid Gen-PH such as `C` and `Fe`)
+  - `delta_nl_ecp: tuple[(l, tuple[(n, beta, coeff), ...]), ...]` (empty `()` for pure-local Gen-PH such as `Si, P, S, Cl, S_pure_v2`; compact Gaussian residual projectors for hybrid Gen-PH)
   - `erf_alpha: Optional[float]` (optional GTH-style $\alpha_0 > 0$ smooth Coulomb screening)
 - **Full Radial + Tangential SPD Inverse-Mass Tensor & Drift (`eval_gen_ph_mass_and_drift`)**:
   - Let $s = r^2 = \|\mathbf{d}_{iI\mathbf{L}}\|_2^2$ (**zero `sqrt`, zero `1/r`, zero lookup tables**). Group terms sharing exponent $\alpha$ into `GenMassExpGroup(alpha, a_coeffs, g_coeffs)` and evaluate polynomial + derivative $(P(s), P'(s))$ via Horner FMA:
