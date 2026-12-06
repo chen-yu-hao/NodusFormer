@@ -1,0 +1,355 @@
+// End-to-end CUDA GPU training verification (`GpuTrainer<T>` & `CudaTrainerRunner`):
+//   1. He (2e) FP32 & FP64 GPU P-SPRING convergence (< 1 mHa of -2.903724 Ha)
+//   2. Li (3e) On-GPU STO-3G HF orbital-MSE pretraining + GPU P-SPRING (< 1 mHa of -7.478060 Ha)
+//   3. Be (4e) On-GPU HF pretraining + GPU Native KFAC convergence
+//   4. C_ccecp (4 valence e) GPU Batched Nonlocal ccECP + GPU P-SPRING convergence
+//   5. Bidirectional CPU <-> GPU (.npz) checkpoint save/restore continuity
+//   6. Large-scale CH4 (10e) & C2H4 (16e Psiformer, column-sharded SPRING) at B = 4096 in FP32
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "ferminet/cuda/runtime.hpp"
+#include "ferminet/cuda/trainer.hpp"
+#include "ferminet/train/trainer.hpp"
+
+using namespace ferminet;
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond, ...)                                               \
+  do {                                                                 \
+    if (!(cond)) {                                                     \
+      std::fprintf(stderr, "  [FAIL] %s:%d: %s | ", __FILE__, __LINE__, #cond); \
+      std::fprintf(stderr, __VA_ARGS__);                               \
+      std::fprintf(stderr, "\n");                                      \
+      ++g_fail;                                                        \
+    }                                                                  \
+  } while (0)
+
+using Clock = std::chrono::steady_clock;
+double secs_since(Clock::time_point t0) {
+  return std::chrono::duration<double>(Clock::now() - t0).count();
+}
+
+double tail_mean_energy(const std::vector<train::TrainStepStats>& h, std::size_t tail_n) {
+  tail_n = std::min(tail_n, h.size());
+  if (tail_n == 0) return 0.0;
+  double s = 0.0;
+  for (std::size_t i = h.size() - tail_n; i < h.size(); ++i) s += h[i].energy;
+  return s / static_cast<double>(tail_n);
+}
+
+opt::FermiNetConfig make_test_cfg(const std::string& preset,
+                                  std::size_t batch,
+                                  const std::string& optimizer) {
+  opt::FermiNetConfig c = train::make_preset(preset);
+  c.batch_size = batch;
+  c.network.network_type = "ferminet";
+  c.network.determinants = 8;
+  c.network.ferminet.hidden_dims = {{64, 16}, {64, 16}, {64, 16}};
+  c.network.envelope = "isotropic";
+  c.pretrain.method = "none";
+  c.mcmc.kernel = "rwmh";
+  c.mcmc.steps = 10;
+  c.mcmc.burn_in = 200;
+  c.mcmc.move_width = 0.25;
+  c.optim.optimizer = optimizer;
+  c.optim.clip_local_energy = 5.0;
+  c.optim.clip_median = true;
+  c.log.save_path.clear();
+  c.log.restore_path.clear();
+  c.sync_subconfigs();
+  return c;
+}
+
+cuda::GpuTrainerOptions make_gpu_opts(cuda::CudaPrecision prec, std::uint64_t seed = 7) {
+  cuda::GpuTrainerOptions o;
+  o.seed = seed;
+  o.device_id = 0;
+  o.precision = prec;
+  o.verbose = true;
+  o.print_every = 150;
+  o.write_outputs = false;
+  return o;
+}
+
+// -----------------------------------------------------------------------------
+// 1. He (2e) GPU P-SPRING in BOTH FP32 and FP64 (< 1 mHa of -2.903724 Ha)
+// -----------------------------------------------------------------------------
+void test_he_spring_fp32_and_fp64() {
+  for (auto prec : {cuda::CudaPrecision::kFp32, cuda::CudaPrecision::kFp64}) {
+    std::printf("\n=== 1. He (2e) GPU P-SPRING [%s] -> exact -2.903724 Ha ===\n",
+                cuda::cuda_precision_name(prec));
+    auto c = make_test_cfg("he", 1024, "spring");
+    c.optim.lr = {0.05, 1.0, 1000.0};
+    c.optim.spring.damping.damping = 1e-3;
+    c.optim.spring.norm_constraint = 0.015;
+    c.sync_subconfigs();
+    c.optim.spring.lr = c.optim.lr;
+
+    const auto t0 = Clock::now();
+    cuda::CudaTrainerRunner tr(c, make_gpu_opts(prec, 7));
+    tr.burn_in(200);
+    const auto h = tr.run(450);
+    const double e = tail_mean_energy(h, 120);
+    const double err_mha = (e - (-2.903724)) * 1e3;
+    std::printf("  He [%s] <E>_last120 = %.6f Ha (err %+.3f mHa) in %.2f s (%.2f ms/step)\n",
+                cuda::cuda_precision_name(prec), e, err_mha, secs_since(t0),
+                1e3 * secs_since(t0) / 450.0);
+    CHECK(std::isfinite(e) && std::abs(err_mha) < 1.0,
+          "He [%s] energy %.6f Ha exceeded 1.0 mHa tolerance (err = %+.3f mHa)",
+          cuda::cuda_precision_name(prec), e, err_mha);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 2. Li (3e) On-GPU STO-3G HF Pretrain + GPU P-SPRING (< 1 mHa of -7.478060 Ha)
+// -----------------------------------------------------------------------------
+void test_li_hf_pretrain_and_spring() {
+  std::printf("\n=== 2. Li (3e) On-GPU HF Pretrain + GPU P-SPRING [fp32] -> -7.478060 Ha ===\n");
+  auto c = make_test_cfg("li", 1024, "spring");
+  c.pretrain.method = "hf";
+  c.pretrain.iterations = 400;
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.optim.spring.damping.damping = 1e-3;
+  c.optim.spring.norm_constraint = 0.015;
+  c.sync_subconfigs();
+  c.optim.spring.lr = c.optim.lr;
+
+  const auto t0 = Clock::now();
+  cuda::CudaTrainerRunner tr(c, make_gpu_opts(cuda::CudaPrecision::kFp32, 13));
+  const auto pre_hist = tr.pretrain();
+  CHECK(pre_hist.losses.size() == 400 &&
+            pre_hist.losses.back() < 0.25 * pre_hist.losses.front(),
+        "Li GPU HF pretrain orbital MSE did not drop >= 4x (%.4e -> %.4e)",
+        pre_hist.losses.empty() ? -1.0 : pre_hist.losses.front(),
+        pre_hist.losses.empty() ? -1.0 : pre_hist.losses.back());
+
+  tr.burn_in(200);
+  const auto h = tr.run(650);
+  const double e = tail_mean_energy(h, 150);
+  const double err_mha = (e - (-7.478060)) * 1e3;
+  std::printf("  Li [fp32] <E>_last150 = %.6f Ha (err %+.3f mHa) in %.2f s\n", e, err_mha,
+              secs_since(t0));
+  CHECK(std::isfinite(e) && std::abs(err_mha) < 1.0,
+        "Li [fp32] energy %.6f Ha exceeded 1.0 mHa tolerance (err = %+.3f mHa)", e, err_mha);
+}
+
+// -----------------------------------------------------------------------------
+// 3. Be (4e) On-GPU HF Pretrain + Native GPU KFAC Convergence
+// -----------------------------------------------------------------------------
+void test_be_kfac() {
+  std::printf("\n=== 3. Be (4e) On-GPU HF Pretrain + GPU KFAC [fp32] -> -14.66736 Ha ===\n");
+  auto c = make_test_cfg("be", 1024, "kfac");
+  c.pretrain.method = "hf";
+  c.pretrain.iterations = 300;
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.optim.kfac.damping = 1e-3;
+  c.optim.kfac.norm_constraint = 1e-3;
+  c.sync_subconfigs();
+  c.optim.kfac.lr = c.optim.lr;
+
+  const auto t0 = Clock::now();
+  cuda::CudaTrainerRunner tr(c, make_gpu_opts(cuda::CudaPrecision::kFp32, 19));
+  tr.pretrain();
+  tr.burn_in(200);
+  const auto h = tr.run(550);
+  const double e = tail_mean_energy(h, 120);
+  const double err_mha = (e - (-14.66736)) * 1e3;
+  std::printf("  Be KFAC [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa) in %.2f s\n", e, err_mha,
+              secs_since(t0));
+  CHECK(std::isfinite(e) && std::abs(err_mha) < 4.0,
+        "Be KFAC [fp32] energy %.6f Ha off by %+.2f mHa", e, err_mha);
+}
+
+// -----------------------------------------------------------------------------
+// 4. C_ccecp (4 valence e) GPU Batched Nonlocal ccECP Convergence
+// -----------------------------------------------------------------------------
+void test_carbon_ccecp_gpu() {
+  std::printf("\n=== 4. C_ccecp (4 valence e) GPU Nonlocal ECP + P-SPRING [fp32] -> -5.41751 Ha ===\n");
+  auto c = make_test_cfg("c_ccecp", 1024, "spring");
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.optim.spring.damping.damping = 1e-3;
+  c.optim.spring.norm_constraint = 0.02;
+  c.sync_subconfigs();
+  c.optim.spring.lr = c.optim.lr;
+
+  const auto t0 = Clock::now();
+  cuda::CudaTrainerRunner tr(c, make_gpu_opts(cuda::CudaPrecision::kFp32, 23));
+  tr.initialize();
+  CHECK(tr.system().num_electrons() == 4, "Expected 4 valence electrons for C_ccecp, got %zu",
+        tr.system().num_electrons());
+  tr.burn_in(200);
+  const auto h = tr.run(750);
+  const double e = tail_mean_energy(h, 120);
+  // Exact Carbon ^3P ccECP CCSD(T)/FCI energy (Bennett et al., JCP 147, 244108, 2017): -5.41751 Ha
+  const double err_mha = (e - (-5.41751)) * 1e3;
+  std::printf("  C_ccecp [fp32] <E>_last120 = %.6f Ha (err %+.2f mHa vs -5.41751) in %.2f s\n", e,
+              err_mha, secs_since(t0));
+  CHECK(std::isfinite(e) && std::abs(err_mha) < 8.0,
+        "C_ccecp [fp32] energy %.6f Ha off by %+.2f mHa", e, err_mha);
+}
+
+// -----------------------------------------------------------------------------
+// 5. Bidirectional CPU <-> GPU `.npz` Checkpoint Interchangeability
+// -----------------------------------------------------------------------------
+void test_checkpoint_interchangeability() {
+  std::printf("\n=== 5. CPU <-> GPU (.npz) Checkpoint Save/Restore Interchangeability ===\n");
+  const char* tmp_env = std::getenv("TMPDIR");
+  const std::filesystem::path base_tmp =
+      (tmp_env != nullptr && tmp_env[0] != '\0') ? std::filesystem::path(tmp_env)
+                                                 : std::filesystem::temp_directory_path();
+  const std::filesystem::path ckpt_dir = base_tmp / "ferminet_cuda_ckpt_test";
+  std::filesystem::remove_all(ckpt_dir);
+  std::filesystem::create_directories(ckpt_dir);
+
+  auto c = make_test_cfg("he", 128, "spring");
+  c.mcmc.burn_in = 20;
+  c.sync_subconfigs();
+
+  auto gopts = make_gpu_opts(cuda::CudaPrecision::kFp32, 31);
+  gopts.verbose = false;
+  cuda::CudaTrainerRunner gpu_f32(c, gopts);
+  gpu_f32.burn_in(20);
+  gpu_f32.run(5);
+  const auto [e_gpu32, v_gpu32] = gpu_f32.evaluate_energy();
+  const std::string npz_gpu = gpu_f32.save_checkpoint(ckpt_dir.string());
+
+  // Restore GPU FP32 checkpoint into CPU Trainer AND GPU FP64 Trainer:
+  train::TrainerOptions copts;
+  copts.seed = 31;
+  copts.verbose = false;
+  copts.write_outputs = false;
+  train::Trainer cpu_tr(c, copts);
+  cpu_tr.initialize();
+  CHECK(cpu_tr.restore_checkpoint(npz_gpu), "CPU Trainer failed to restore GPU .npz checkpoint");
+  const auto [e_cpu, v_cpu] = cpu_tr.evaluate_energy();
+
+  auto gopts64 = make_gpu_opts(cuda::CudaPrecision::kFp64, 31);
+  gopts64.verbose = false;
+  cuda::CudaTrainerRunner gpu_f64(c, gopts64);
+  gpu_f64.initialize();
+  CHECK(gpu_f64.restore_checkpoint(npz_gpu), "GPU FP64 failed to restore GPU FP32 .npz checkpoint");
+  const auto [e_gpu64, v_gpu64] = gpu_f64.evaluate_energy();
+
+  std::printf("  GPU-FP32 E = %.8f | CPU-restored E = %.8f | GPU-FP64-restored E = %.8f\n",
+              e_gpu32, e_cpu, e_gpu64);
+  CHECK(std::abs(e_cpu - e_gpu64) < 1e-11, "CPU vs GPU-FP64 restored energy mismatch %.3e",
+        std::abs(e_cpu - e_gpu64));
+  CHECK(std::abs(e_gpu32 - e_cpu) < 5e-5, "GPU-FP32 vs CPU restored energy mismatch %.3e",
+        std::abs(e_gpu32 - e_cpu));
+
+  // Advance CPU Trainer 3 steps, save CPU `.npz`, restore back into GPU FP32:
+  cpu_tr.run(3);
+  const std::string npz_cpu = cpu_tr.save_checkpoint((ckpt_dir / "cpu_out").string());
+  CHECK(gpu_f32.restore_checkpoint(npz_cpu) && gpu_f32.current_step() == cpu_tr.current_step(),
+        "GPU FP32 failed to restore CPU .npz checkpoint");
+  const auto s_cont = gpu_f32.step();
+  CHECK(s_cont.finite, "GPU continuation step after CPU checkpoint restore was non-finite");
+
+  std::filesystem::remove_all(ckpt_dir);
+}
+
+// -----------------------------------------------------------------------------
+// 6. Production Scale CH4 (10e) & C2H4 (16e Psiformer, B = 4096 FP32!)
+// -----------------------------------------------------------------------------
+void test_ch4_and_c2h4_b4096_fp32() {
+  std::printf("\n=== 6. Production Scale CH4 (10e) & C2H4 (16e Psiformer) at B = 4096 [fp32] ===\n");
+
+  // 6a. CH4 (10e) FermiNet (256, 32)x4, 16 dets, B = 4096, GPU P-SPRING (dense in-VRAM d_spring_O_)
+  {
+    opt::FermiNetConfig ch4 = train::make_preset("ch4");
+    ch4.batch_size = 4096;
+    ch4.network.network_type = "ferminet";
+    ch4.network.determinants = 16;
+    ch4.pretrain.method = "none";
+    ch4.mcmc.kernel = "rwmh";
+    ch4.mcmc.steps = 10;
+    ch4.mcmc.burn_in = 5;
+    ch4.optim.optimizer = "spring";
+    ch4.sync_subconfigs();
+
+    auto gopts = make_gpu_opts(cuda::CudaPrecision::kFp32, 42);
+    gopts.print_every = 1;
+    cuda::CudaTrainerRunner tr(ch4, gopts);
+    tr.burn_in(2);
+    const auto st = tr.step();
+    std::printf("  CH4 (10e, FermiNet P=%zu, B=4096) P-SPRING step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
+                tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms,
+                st.update_time_ms);
+    CHECK(st.finite, "CH4 B=4096 FP32 P-SPRING step produced non-finite stats");
+  }
+
+  // 6b. C2H4 (16e: 2 C + 4 H) Psiformer (4L, 4x64, MLP 256, 16 dets, P ~ 1.71M) at B = 4096!
+  //     Note: 4096 * 1.71M * 4 bytes = 28.0 GB > 24 GB VRAM -> automatically exercises
+  //     `GpuSpringOptimizer::step_column_sharded` inside `GpuTrainer` with zero OOM!
+  {
+    opt::FermiNetConfig c2h4;
+    c2h4.batch_size = 4096;
+    c2h4.system.electrons = {8, 8};
+    c2h4.system.molecule = {
+        Atom("C", 6, {0.0, 0.0, -1.265}),
+        Atom("C", 6, {0.0, 0.0, +1.265}),
+        Atom("H", 1, {0.0, +1.745, -2.329}),
+        Atom("H", 1, {0.0, -1.745, -2.329}),
+        Atom("H", 1, {0.0, +1.745, +2.329}),
+        Atom("H", 1, {0.0, -1.745, +2.329}),
+    };
+    c2h4.network.network_type = "psiformer";
+    c2h4.network.determinants = 16;
+    c2h4.network.jastrow = "simple_ee";
+    c2h4.pretrain.method = "none";
+    c2h4.mcmc.kernel = "rwmh";
+    c2h4.mcmc.steps = 10;
+    c2h4.mcmc.burn_in = 2;
+    c2h4.optim.optimizer = "spring";
+    c2h4.sync_subconfigs();
+
+    auto gopts = make_gpu_opts(cuda::CudaPrecision::kFp32, 43);
+    gopts.print_every = 1;
+    cuda::CudaTrainerRunner tr(c2h4, gopts);
+    tr.burn_in(1);
+    const auto st = tr.step();
+    std::printf("  C2H4 (16e, Psiformer P=%zu, B=4096) Sharded P-SPRING step: E=%.4f Ha | %.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n",
+                tr.num_params(), st.energy, st.step_time_ms, st.mcmc_time_ms, st.energy_time_ms,
+                st.update_time_ms);
+    CHECK(st.finite, "C2H4 B=4096 FP32 Psiformer Sharded P-SPRING step produced non-finite stats");
+  }
+}
+
+}  // namespace
+
+int main() {
+  try {
+    if (cuda::device_count() <= 0) {
+      std::fprintf(stderr, "No CUDA GPU visible! Ensure CUDA_VISIBLE_DEVICES is set.\n");
+      return 1;
+    }
+
+    test_he_spring_fp32_and_fp64();
+    test_li_hf_pretrain_and_spring();
+    test_be_kfac();
+    test_carbon_ccecp_gpu();
+    test_checkpoint_interchangeability();
+    test_ch4_and_c2h4_b4096_fp32();
+
+    if (g_fail == 0) {
+      std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");
+      return 0;
+    } else {
+      std::fprintf(stderr, "\n[FAIL] %d checks failed in test_cuda_train_e2e!\n", g_fail);
+      return 1;
+    }
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "Unhandled exception in test_cuda_train_e2e: %s\n", e.what());
+    return 1;
+  }
+}

@@ -1,0 +1,344 @@
+// End-to-end training tests for ferminet_train (Trainer): convergence, checkpoint continuity,
+// pseudopotentials, excited states, WQMC, and basis-anchor / max-min objectives.
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ferminet/core/parallel.hpp"
+#include "ferminet/train/trainer.hpp"
+
+using namespace ferminet;
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond, ...)                                                 \
+  do {                                                                   \
+    if (!(cond)) {                                                       \
+      std::printf("  [FAIL] %s:%d: %s | ", __FILE__, __LINE__, #cond);   \
+      std::printf(__VA_ARGS__);                                          \
+      std::printf("\n");                                                 \
+      ++g_fail;                                                          \
+    }                                                                    \
+  } while (0)
+
+double tail_mean(const std::vector<train::TrainStepStats>& h, std::size_t n) {
+  n = std::min(n, h.size());
+  double s = 0.0;
+  for (std::size_t i = h.size() - n; i < h.size(); ++i) s += h[i].energy;
+  return s / static_cast<double>(n);
+}
+
+/// Small production-shaped FermiNet config for fast tests.
+opt::FermiNetConfig small_config(const std::string& preset, std::size_t batch, const std::string& optimizer) {
+  opt::FermiNetConfig c = train::make_preset(preset);
+  c.batch_size = batch;
+  c.network.network_type = "ferminet";
+  c.network.determinants = 4;
+  c.network.ferminet.hidden_dims = {{64, 16}, {64, 16}, {64, 16}};
+  c.network.envelope = "isotropic";
+  c.pretrain.method = "none";
+  c.mcmc.kernel = "legacy";
+  c.mcmc.steps = 10;
+  c.mcmc.burn_in = 200;
+  c.mcmc.move_width = 0.2;
+  c.optim.optimizer = optimizer;
+  c.optim.clip_local_energy = 5.0;
+  c.log.save_path.clear();
+  c.log.restore_path.clear();
+  c.sync_subconfigs();
+  return c;
+}
+
+train::TrainerOptions quiet_opts(std::uint64_t seed = 7) {
+  train::TrainerOptions o;
+  o.seed = seed;
+  o.verbose = true;
+  o.print_every = 50;
+  o.write_outputs = false;
+  return o;
+}
+
+using Clock = std::chrono::steady_clock;
+double secs(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
+
+// -----------------------------------------------------------------------------
+void test_he_spring() {
+  std::printf("=== 1. He (2e) P-SPRING convergence to -2.90372 Ha ===\n");
+  auto c = small_config("he", 1024, "spring");
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.optim.spring.damping.damping = 1e-3;
+  c.optim.spring.norm_constraint = 0.02;
+  c.sync_subconfigs();
+  c.optim.spring.lr = c.optim.lr;
+  const auto t0 = Clock::now();
+  train::Trainer tr(c, quiet_opts());
+  tr.burn_in();
+  const auto h = tr.run(400);
+  const double e = tail_mean(h, 100);
+  const double err_mha = (e - (-2.903724)) * 1e3;
+  std::printf("  He SPRING: <E>_last100 = %.6f Ha (err %.2f mHa) in %.1f s, %.1f ms/step\n", e, err_mha,
+              secs(t0), 1e3 * secs(t0) / 400.0);
+  CHECK(std::abs(err_mha) < 2.0, "He energy %.6f off by %.2f mHa", e, err_mha);
+}
+
+void test_he_kfac() {
+  std::printf("=== 2. He (2e) native KFAC convergence ===\n");
+  auto c = small_config("he", 512, "kfac");
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.sync_subconfigs();
+  const auto t0 = Clock::now();
+  train::Trainer tr(c, quiet_opts(11));
+  tr.burn_in();
+  const auto h = tr.run(600);
+  const double e = tail_mean(h, 100);
+  const double err_mha = (e - (-2.903724)) * 1e3;
+  std::printf("  He KFAC: <E>_last100 = %.6f Ha (err %.2f mHa) in %.1f s\n", e, err_mha, secs(t0));
+  CHECK(std::abs(err_mha) < 2.0, "He KFAC energy %.6f off by %.2f mHa", e, err_mha);
+}
+
+void test_li_spring() {
+  std::printf("=== 3. Li (3e) P-SPRING convergence ===\n");
+  auto c = small_config("li", 1024, "spring");
+  c.pretrain.method = "hf";  // C++ STO-3G ROHF + orbital-MSE pretraining
+  c.pretrain.iterations = 500;
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.optim.spring.norm_constraint = 0.02;
+  c.sync_subconfigs();
+  c.optim.spring.lr = c.optim.lr;
+  const auto t0 = Clock::now();
+  train::Trainer tr(c, quiet_opts(3));
+  tr.pretrain();
+  tr.burn_in();
+  const auto h = tr.run(600);
+  const double e = tail_mean(h, 100);
+  const double err_mha = (e - (-7.47806)) * 1e3;
+  std::printf("  Li SPRING: <E>_last100 = %.6f Ha (err %.2f mHa) in %.1f s\n", e, err_mha, secs(t0));
+  CHECK(err_mha < 5.0 && err_mha > -2.0, "Li energy %.6f off by %.2f mHa", e, err_mha);
+}
+
+void test_c_ccecp() {
+  std::printf("=== 4. C ccECP (4 valence e) training with nonlocal ECP ===\n");
+  auto c = small_config("c_ccecp", 512, "spring");
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.optim.spring.norm_constraint = 0.02;
+  c.sync_subconfigs();
+  c.optim.spring.lr = c.optim.lr;
+  const auto t0 = Clock::now();
+  train::Trainer tr(c, quiet_opts(5));
+  tr.initialize();
+  CHECK(tr.system().num_electrons() == 4, "valence electrons = %zu", tr.system().num_electrons());
+  CHECK(tr.hamiltonian().has_nonlocal_ecp(), "nonlocal ECP inactive");
+  tr.burn_in();
+  const auto h = tr.run(800);
+  const double e = tail_mean(h, 100);
+  // ccECP carbon atom reference (triplet ground state): ~ -5.43 Ha.
+  std::printf("  C ccECP: <E>_last100 = %.6f Ha in %.1f s\n", e, secs(t0));
+  CHECK(std::isfinite(e) && e < -5.35 && e > -5.50, "C ccECP energy %.6f", e);
+}
+
+void test_checkpoint_continuity() {
+  std::printf("=== 5. .npz checkpoint save/restore continuity (Adam) ===\n");
+  const std::string dir = (std::filesystem::temp_directory_path() / "ferminet_e2e_ckpt").string();
+  std::filesystem::remove_all(dir);
+  auto c = small_config("he", 128, "adam");
+  c.optim.lr = {0.01, 1.0, 1000.0};
+  c.sync_subconfigs();
+  train::Trainer a(c, quiet_opts(21));
+  a.burn_in(20);
+  a.run(5);
+  const std::string path = a.save_checkpoint(dir);
+  std::vector<double> pa(a.wavefunction().num_params());
+  a.wavefunction().get_params(pa.data());
+  // Reference continuation:
+  const auto next_a = a.step();
+
+  auto c2 = c;
+  c2.log.restore_path = dir;
+  train::Trainer b(c2, quiet_opts(21));
+  b.initialize();
+  std::vector<double> pb(b.wavefunction().num_params());
+  b.wavefunction().get_params(pb.data());
+  double max_dp = 0.0;
+  for (std::size_t i = 0; i < pa.size(); ++i) max_dp = std::max(max_dp, std::abs(pa[i] - pb[i]));
+  CHECK(max_dp == 0.0, "restored params differ by %.3e", max_dp);
+  CHECK(b.current_step() == 5, "t_init = %lld (expected 5)", static_cast<long long>(b.current_step()));
+  const auto next_b = b.step();
+  std::printf("  %s | t_init=%lld | next-step E: original %.10f vs restored %.10f\n", path.c_str(),
+              static_cast<long long>(b.current_step() - 1), next_a.energy, next_b.energy);
+  CHECK(std::abs(next_a.energy - next_b.energy) < 1e-10, "continuation mismatch %.3e",
+        std::abs(next_a.energy - next_b.energy));
+  std::filesystem::remove_all(dir);
+}
+
+void test_excited_ensemble() {
+  std::printf("=== 6. Excited states: ensemble VMC (states=2) & vmc_overlap ===\n");
+  {
+    auto c = small_config("he", 256, "kfac");
+    c.system.states = 2;
+    c.optim.lr = {0.02, 1.0, 1000.0};
+    c.sync_subconfigs();
+    train::Trainer tr(c, quiet_opts(31));
+    tr.burn_in(50);
+    const auto h = tr.run(30);
+    const double e = tail_mean(h, 10);
+    std::printf("  ensemble (states=2) tr(E) = %.5f Ha (He: E0+E1 ~ -2.904 + -2.146)\n", e);
+    CHECK(std::isfinite(e) && e < -4.0 && e > -6.0, "ensemble trace %.5f", e);
+  }
+  {
+    auto c = small_config("he", 256, "adam");
+    c.system.states = 2;
+    c.optim.objective = "vmc_overlap";
+    c.optim.lr = {0.005, 1.0, 1000.0};
+    c.sync_subconfigs();
+    train::Trainer tr(c, quiet_opts(33));
+    tr.burn_in(50);
+    const auto h = tr.run(20);
+    CHECK(h.back().state_energies.size() == 2, "state energies missing");
+    std::printf("  vmc_overlap: E0 = %.5f, E1 = %.5f, penalty = %.4f\n", h.back().state_energies[0],
+                h.back().state_energies[1], h.back().penalty);
+    CHECK(std::isfinite(h.back().state_energies[0]) && std::isfinite(h.back().state_energies[1]), "non-finite");
+  }
+}
+
+void test_wqmc() {
+  std::printf("=== 7. WQMC objective (Adam) ===\n");
+  auto c = small_config("he", 128, "adam");
+  c.optim.objective = "wqmc";
+  c.optim.lr = {0.005, 1.0, 1000.0};
+  c.sync_subconfigs();
+  train::Trainer tr(c, quiet_opts(41));
+  tr.burn_in(30);
+  const auto h = tr.run(10);
+  std::printf("  WQMC: E = %.5f\n", h.back().energy);
+  CHECK(std::isfinite(h.back().energy) && h.back().energy < -2.0, "WQMC energy %.5f", h.back().energy);
+}
+
+void test_anchors() {
+  std::printf("=== 8. Basis-anchor & Max-Min anchor excited-state objectives ===\n");
+  // Reference states: a briefly trained He ground-state network and an independent network.
+  auto cg = small_config("he", 256, "spring");
+  cg.optim.lr = {0.05, 1.0, 1000.0};
+  cg.optim.spring.norm_constraint = 0.02;
+  cg.sync_subconfigs();
+  cg.optim.spring.lr = cg.optim.lr;
+  train::Trainer ground(cg, quiet_opts(51));
+  ground.burn_in(100);
+  ground.run(60);
+  std::shared_ptr<const Wavefunction> ref0 = ground.wavefunction_ptr();
+  train::Trainer other(cg, quiet_opts(52));
+  other.initialize();
+  std::shared_ptr<const Wavefunction> ref1 = other.wavefunction_ptr();
+
+  {
+    auto c = small_config("he", 256, "adam");
+    c.optim.basis_anchor.enabled = true;
+    c.optim.basis_anchor.penalty_weights = {5.0};
+    c.optim.basis_anchor.anchor_batch_size = 512;
+    c.optim.lr = {0.003, 1.0, 1000.0};
+    c.sync_subconfigs();
+    train::Trainer tr(c, quiet_opts(53));
+    tr.set_anchor_references({ref0});
+    tr.burn_in(50);
+    const auto h = tr.run(15);
+    std::printf("  basis_anchor: E = %.5f, penalty = %.5f\n", h.back().energy, h.back().penalty);
+    CHECK(std::isfinite(h.back().energy) && std::isfinite(h.back().penalty), "basis anchor non-finite");
+  }
+  {
+    auto c = small_config("he", 256, "adam");
+    c.optim.maxmin_anchor.enabled = true;
+    c.optim.maxmin_anchor.num_targets = 1;
+    c.optim.maxmin_anchor.anchor_batch_size = 512;
+    c.optim.maxmin_anchor.stiefel_steps = 2;
+    c.optim.iterations = 20;
+    c.optim.lr = {0.003, 1.0, 1000.0};
+    c.sync_subconfigs();
+    train::Trainer tr(c, quiet_opts(54));
+    tr.set_anchor_references({ref0, ref1});
+    tr.burn_in(50);
+    const auto h = tr.run(20);
+    std::printf("  maxmin_anchor: E = %.5f, penalty = %.5f\n", h.back().energy, h.back().penalty);
+    CHECK(std::isfinite(h.back().energy) && std::isfinite(h.back().penalty), "maxmin non-finite");
+  }
+}
+
+void test_psiformer_modern_sampler() {
+  std::printf("=== 9. Psiformer + modern sampler (MALA) + LAMB smoke test ===\n");
+  auto c = small_config("li", 128, "lamb");
+  c.network.network_type = "psiformer";
+  c.network.psiformer.num_layers = 2;
+  c.network.psiformer.num_heads = 2;
+  c.network.psiformer.heads_dim = 16;
+  c.network.psiformer.mlp_hidden_dims = {32};
+  c.network.jastrow = "default";
+  c.mcmc.kernel = "unr_mala";
+  c.optim.lr = {0.001, 1.0, 1000.0};
+  c.sync_subconfigs();
+  train::Trainer tr(c, quiet_opts(61));
+  tr.burn_in(30);
+  const auto h = tr.run(10);
+  std::printf("  Psiformer/MALA/LAMB: E = %.5f, pmove = %.3f\n", h.back().energy, h.back().pmove);
+  CHECK(std::isfinite(h.back().energy) && h.back().pmove > 0.1, "psiformer smoke");
+}
+
+
+void test_hf_pretrain() {
+  std::printf("=== 10. C++ STO-3G Hartree-Fock + orbital-MSE pretraining (Li) ===\n");
+  auto c = small_config("li", 512, "spring");
+  c.pretrain.method = "hf";
+  c.pretrain.iterations = 300;
+  c.optim.lr = {0.05, 1.0, 1000.0};
+  c.optim.spring.norm_constraint = 0.02;
+  c.sync_subconfigs();
+  train::Trainer tr(c, quiet_opts(71));
+  tr.initialize();
+  CHECK(tr.has_scf(), "no SCF reference (C++ Hartree-Fock missing)");
+  const auto hist = tr.pretrain();
+  CHECK(!hist.losses.empty() && hist.losses.back() < hist.losses.front(), "pretrain loss did not decrease");
+  if (!hist.losses.empty()) {
+    std::printf("  orbital MSE: %.4e -> %.4e\n", hist.losses.front(), hist.losses.back());
+  }
+  tr.burn_in(100);
+  const auto e0 = tr.evaluate_energy();
+  // Reference: identical network/seed without pretraining.
+  auto c0 = c;
+  c0.pretrain.method = "none";
+  train::Trainer raw(c0, quiet_opts(71));
+  raw.burn_in(100);
+  const auto er = raw.evaluate_energy();
+  std::printf("  E after pretrain (no VMC) = %.5f Ha (var %.3e) vs untrained %.5f Ha (var %.3e)\n",
+              e0.first, e0.second, er.first, er.second);
+  CHECK(e0.first < er.first - 0.5, "pretraining did not lower energy: %.5f vs %.5f", e0.first, er.first);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::printf("ferminet_cpp end-to-end training tests (threads = %d)\n", core::max_threads());
+  const std::string only = (argc > 1) ? argv[1] : "";
+  const std::vector<std::pair<std::string, std::function<void()>>> tests = {
+      {"he_spring", test_he_spring}, {"he_kfac", test_he_kfac},       {"li", test_li_spring},
+      {"c_ccecp", test_c_ccecp},     {"ckpt", test_checkpoint_continuity},
+      {"excited", test_excited_ensemble}, {"wqmc", test_wqmc},       {"anchors", test_anchors},
+      {"psiformer", test_psiformer_modern_sampler}, {"pretrain", test_hf_pretrain}};
+  const auto t0 = Clock::now();
+  for (const auto& [name, fn] : tests) {
+    if (!only.empty() && only != name) continue;
+    try {
+      fn();
+    } catch (const std::exception& e) {
+      std::printf("  [FAIL] %s threw: %s\n", name.c_str(), e.what());
+      ++g_fail;
+    }
+  }
+  std::printf("==== %s (%d failures, %.1f s) ====\n", g_fail == 0 ? "ALL E2E TESTS PASSED" : "E2E FAILURES",
+              g_fail, secs(t0));
+  return g_fail == 0 ? 0 : 1;
+}

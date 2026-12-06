@@ -1,0 +1,32 @@
+ferminet_lih/positions 0 96 2 8 12
+ferminet_lih/spins 96 32 2 8 4
+ferminet_lih/kinetic_T 128 8 1 8
+ferminet_lih/potential_V_ee 136 8 1 8
+ferminet_lih/potential_V_eI 144 8 1 8
+ferminet_lih/potential_V_II 152 8 1 8
+ferminet_lih/local_energy_E_L 160 8 1 8
+ferminet_lih/clip_5p0_mean/loss_energy 168 3 1 3
+ferminet_lih/clip_5p0_mean/clipped_diff 171 8 1 8
+ferminet_lih/clip_5p0_mean/loss_grad_flat 179 2282 1 2282
+ferminet_lih/clip_1p5_mean/loss_energy 2461 3 1 3
+ferminet_lih/clip_1p5_mean/clipped_diff 2464 8 1 8
+ferminet_lih/clip_1p5_mean/loss_grad_flat 2472 2282 1 2282
+ferminet_lih/clip_1p5_med/loss_energy 4754 3 1 3
+ferminet_lih/clip_1p5_med/clipped_diff 4757 8 1 8
+ferminet_lih/clip_1p5_med/loss_grad_flat 4765 2282 1 2282
+psiformer_beh/positions 7047 60 2 4 15
+psiformer_beh/spins 7107 20 2 4 5
+psiformer_beh/kinetic_T 7127 4 1 4
+psiformer_beh/potential_V_ee 7131 4 1 4
+psiformer_beh/potential_V_eI 7135 4 1 4
+psiformer_beh/potential_V_II 7139 4 1 4
+psiformer_beh/local_energy_E_L 7143 4 1 4
+psiformer_beh/clip_5p0_mean/loss_energy 7147 3 1 3
+psiformer_beh/clip_5p0_mean/clipped_diff 7150 4 1 4
+psiformer_beh/clip_5p0_mean/loss_grad_flat 7154 4210 1 4210
+psiformer_beh/clip_1p5_mean/loss_energy 11364 3 1 3
+psiformer_beh/clip_1p5_mean/clipped_diff 11367 4 1 4
+psiformer_beh/clip_1p5_mean/loss_grad_flat 11371 4210 1 4210
+psiformer_beh/clip_1p5_med/loss_energy 15581 3 1 3
+psiformer_beh/clip_1p5_med/clipped_diff 15584 4 1 4
+psiformer_beh/clip_1p5_med/loss_grad_flat 15588 4210 1 4210

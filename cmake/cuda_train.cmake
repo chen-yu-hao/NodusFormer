@@ -1,0 +1,43 @@
+# ------------------------------------------------------------------------------
+# cmake/cuda_train.cmake: Phase 4C Unified GPU Trainer, CLI & Python Integration
+# ------------------------------------------------------------------------------
+
+add_library(ferminet_cuda_train STATIC
+  src/cuda/trainer.cu
+  src/cuda/trainer.cpp
+)
+
+target_include_directories(ferminet_cuda_train PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(ferminet_cuda_train PUBLIC
+  ferminet_cuda_core
+  ferminet_cuda_net
+  ferminet_cuda_ham
+  ferminet_cuda_opt
+  ferminet_train
+)
+
+set_target_properties(ferminet_cuda_train PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+
+if(TARGET ferminet_cli)
+  target_link_libraries(ferminet_cli PRIVATE ferminet_cuda_train)
+  target_compile_definitions(ferminet_cli PRIVATE FERMINET_HAS_CUDA_TRAIN=1)
+endif()
+
+if(TARGET ferminet_cpp_py)
+  target_link_libraries(ferminet_cpp_py PRIVATE ferminet_cuda_train)
+  target_compile_definitions(ferminet_cpp_py PRIVATE FERMINET_HAS_CUDA_TRAIN=1)
+endif()
+
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_train_e2e.cpp")
+  add_executable(test_cuda_train_e2e tests/test_cuda_train_e2e.cpp)
+  target_link_libraries(test_cuda_train_e2e PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_train_e2e COMMAND test_cuda_train_e2e)
+  set_tests_properties(test_cuda_train_e2e PROPERTIES TIMEOUT 3600)
+endif()

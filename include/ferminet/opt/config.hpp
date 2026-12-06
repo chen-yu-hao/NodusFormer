@@ -1,0 +1,318 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "ferminet/core/rng.hpp"
+#include "ferminet/core/tensor.hpp"
+#include "ferminet/opt/optimizers.hpp"
+#include "ferminet/system.hpp"
+
+namespace ferminet::opt {
+
+inline constexpr double kAngstromToBohr = 1.0 / 0.52917721067;  // `utils/units.py` (`ANGSTROM_BOHR = 0.52917721067`)
+inline constexpr double kBohrToAngstrom = 0.52917721067;
+
+/// Periodic table element entry matching `ferminet/utils/elements.py` ($Z = 0 \dots 118$).
+struct ElementInfo {
+  const char* symbol = "X";
+  int atomic_number = 0;
+  int period = 0;
+  int explicit_spin = -1;  ///< `-1` -> infer from main-group Hund's rules
+
+  int group() const noexcept;
+  int spin_config() const;
+  int nalpha() const { return (atomic_number + spin_config()) / 2; }
+  int nbeta() const { return (atomic_number - spin_config()) / 2; }
+};
+
+const ElementInfo& element_by_z(int z);
+const ElementInfo& element_by_symbol(const std::string& symbol);
+
+/// Exact Hund's-rule electron initialization around nuclei (`train.py:85-239` `init_electrons`):
+///   1. Assigns per-atom valence `(n_alpha - core/2, n_beta - core/2)`.
+///   2. Searches random atom spin flips up to `max_iter = 10,000` until `(sum n_a, sum n_b) == sys.nspins`
+///      (falling back to origin-centered Gaussian if unmatched).
+///   3. Orders all `n_alpha` centers followed by all `n_beta` centers, adds `N(0, init_width^2)` jitter,
+///      and wraps into the primitive simulation cell if `sys.pbc.enabled`.
+/// Returns `[batch_size, sys.coord_dim()]` walker coordinate tensor.
+core::Tensor<double> init_electrons(const SystemSpec& sys,
+                                    std::size_t batch_size,
+                                    double init_width,
+                                    core::PCG64& rng,
+                                    std::size_t max_iter = 10000);
+
+// =============================================================================
+// Full Strongly-Typed Configuration Tree (`base_config.py` & `configs/*`)
+// =============================================================================
+
+struct GenEcpConfig {
+  bool enabled = false;
+  std::string path;
+  std::vector<std::string> species;
+  int up_to_l = 2;
+  std::string quadrature_id = "icosahedron_12";
+};
+
+struct PseudoHamiltonianConfig {
+  bool enabled = false;
+  std::string path;
+  std::vector<std::string> species;
+};
+
+struct SystemConfig {
+  std::array<int, 2> electrons{0, 0};
+  int ndim = 3;
+  std::vector<Atom> molecule;
+  int charge = 0;
+  int spin = 0;
+  std::string units = "bohr";  ///< `"bohr"` or `"angstrom"`
+  int states = 0;              ///< `0` -> ground state; `K >= 1` -> `K` excited states
+  LatticeSpec pbc_lattice{};
+  std::string ecp;             ///< e.g. `"ccecp"`
+  std::string ecp_quadrature_id = "icosahedron_12";
+  GenEcpConfig gen_ecp{};
+  PseudoHamiltonianConfig pseudo_hamiltonian{};
+  std::string make_local_energy_fn;
+
+  SystemSpec to_system_spec() const;
+};
+
+struct McmcConfig {
+  int burn_in = 100;
+  int steps = 10;
+  double init_width = 0.8;
+  double move_width = 0.02;
+  int adapt_frequency = 100;
+  bool use_hmc = false;
+  int num_leapfrog_steps = 10;
+  int blocks = 1;
+  bool scale_by_nuclear_distance = false;
+  std::string kernel = "legacy";           ///< `"legacy"|"rwmh"|"multiscale_rwmh"|"unr_mala"|"single_electron"|"hybrid"`
+  std::string adapt_mode = "dual_averaging";///< `"dual_averaging"|"robbins_monro"|"legacy"|"none"`
+  double target_acceptance = 0.0;          ///< `<= 0` -> auto (`0.574` MALA/hybrid, `0.50` RWMH/SE)
+  std::string scale_mode = "softmin";      ///< `"none"|"softmin"|"min"|"harmonic"`
+  double core_scale = 0.5;
+  std::string drift_damping = "unr";       ///< `"unr"|"barker"|"tamed"|"clipped"`
+  double max_drift_norm = 2.5;
+  int single_electron_steps = 0;
+  int mtm_trials = 4;
+};
+
+struct SmcConfig {
+  bool enabled = false;
+  double ess_threshold = 0.5;
+  std::string resampling = "systematic";   ///< `"systematic"|"global_systematic"`
+  double log_weight_clip = 2.0;
+  bool adaptive_steps = false;
+  int min_steps = 2;
+  int max_steps = 20;
+};
+
+struct SymmetrySubConfig {
+  bool enabled = false;
+  double weight = 0.0;
+  std::string group;
+  std::string irrep;
+  bool spin_flip = false;
+  int spin_parity = 0;
+};
+
+struct FermiNetArchConfig {
+  std::vector<std::pair<int, int>> hidden_dims{{256, 32}, {256, 32}, {256, 32}, {256, 32}};
+  bool use_last_layer = false;
+  bool separate_spin_channels = false;
+  std::vector<int> schnet_electron_electron_convolutions;
+  int nuclear_embedding_dim = 0;
+  std::vector<int> electron_nuclear_aux_dims;
+};
+
+struct PsiformerArchConfig {
+  int num_layers = 4;
+  int num_heads = 4;
+  int heads_dim = 64;
+  std::vector<int> mlp_hidden_dims{256};
+  bool use_layer_norm = true;
+};
+
+struct NetworkConfig {
+  std::string network_type = "ferminet";  ///< `"ferminet"` or `"psiformer"`
+  bool complex_output = false;
+  int determinants = 16;
+  bool full_det = true;
+  bool bias_orbitals = false;
+  bool rescale_inputs = false;
+  std::string jastrow = "default";        ///< `"default"|"none"|"simple_ee"`
+  std::string envelope = "isotropic";     ///< `"isotropic"|"diagonal"|"full"|"bottleneck"|"null"|"sto"|"sto_poly"|"multiwave"`
+  std::string make_feature_layer_fn;
+  std::string make_envelope_fn;
+  FermiNetArchConfig ferminet{};
+  PsiformerArchConfig psiformer{};
+  SymmetrySubConfig symmetry_projection{};
+};
+
+struct WqmcConfig {
+  double huber_delta = 1.0;
+  double score_clip = 5.0;
+  double grad_clip = 1.0;
+};
+
+struct VmcOverlapConfig {
+  std::vector<double> weights;
+  double overlap_penalty = 1.0;
+};
+
+struct BasisAnchorConfig {
+  bool enabled = false;
+  int target_state = 1;
+  std::string basis = "cc-pvdz";
+  std::vector<double> penalty_weights;
+  std::string estimator = "guiding";  ///< `"guiding"` or `"two_chain"`
+  double guiding_weight = 0.25;
+  int anchor_batch_size = 4096;
+  int pretrain_iterations = 1000;
+};
+
+struct MaxMinAnchorConfig {
+  bool enabled = false;
+  int subspace_dim = 4;
+  int num_targets = 2;
+  double stiefel_lr = 0.05;
+  int stiefel_steps = 5;
+  std::string retraction = "cayley";  ///< `"cayley"` or `"polar"`
+  double penalty_weight = 2.0;
+  double m_clip = 5.0;
+  int anchor_batch_size = 4096;
+};
+
+struct OptimConfig {
+  std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
+  std::int64_t iterations = 1000000;
+  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"`
+  int max_vmap_batch_size = 0;
+  double clip_local_energy = 5.0;
+  bool clip_median = false;
+  bool center_at_clip = true;
+  bool reset_if_nan = false;
+  double spin_energy = 0.0;
+
+  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  AdamConfig adam{};
+  LambConfig lamb{};
+  KfacConfig kfac{};
+  SpringConfig spring{};
+  KSpringConfig kspring{};
+  EkSpringConfig ekspring{};
+  WqmcConfig wqmc{};
+  VmcOverlapConfig vmc_overlap{};
+  SymmetrySubConfig symmetry{};
+  BasisAnchorConfig basis_anchor{};
+  MaxMinAnchorConfig maxmin_anchor{};
+};
+
+struct LogConfig {
+  int stats_frequency = 1;
+  double save_frequency = 10.0;  ///< Minutes between periodic checkpoints
+  std::string save_path;
+  std::string restore_path;
+};
+
+struct PretrainConfig {
+  std::string method = "hf";     ///< `"hf"` or `"none"`
+  int iterations = 1000;
+  std::string basis = "sto-6g";
+  double scf_fraction = 0.0;
+};
+
+struct ObservablesConfig {
+  bool s2 = false;
+  bool dipole = false;
+  bool density = false;
+  std::string density_basis = "sto-6g";
+  SymmetrySubConfig symmetry{};
+};
+
+struct DebugConfig {
+  bool deterministic = false;
+  bool check_nan = false;
+};
+
+struct FermiNetConfig {
+  std::size_t batch_size = 4096;
+  bool use_x64 = true;
+  std::string config_module = "base_config";
+
+  SystemConfig system{};
+  McmcConfig mcmc{};
+  SmcConfig smc{};
+  NetworkConfig network{};
+  OptimConfig optim{};
+  LogConfig log{};
+  PretrainConfig pretrain{};
+  ObservablesConfig observables{};
+  DebugConfig debug{};
+
+  /// Validate cross-field invariants (`train.py` & optimizer constructor checks); throws `std::invalid_argument` on error.
+  void validate(std::size_t num_ranks = 1) const;
+
+  /// Propagate top-level `optim.{lr, clip_local_energy, clip_median, center_at_clip}` into sub-configs.
+  void sync_subconfigs() noexcept;
+
+  /// Serialize to clean, human-readable JSON string.
+  std::string to_json() const;
+
+  /// Parse `FermiNetConfig` from a JSON string (supports partial override JSONs on top of defaults).
+  static FermiNetConfig from_json(const std::string& json_text);
+
+  static FermiNetConfig load_json_file(const std::string& path);
+  void save_json_file(const std::string& path) const;
+
+  /// Apply `--config.a.b=value` (or `a.b=value`) dotted-key CLI override!
+  void apply_cli_override(const std::string& key_eq_value);
+  void apply_cli_args(int argc, const char* const* argv);
+};
+
+// =============================================================================
+// Built-In Factory Presets for All 20 Benchmark Config Modules (`configs/*`)
+// =============================================================================
+
+namespace presets {
+
+FermiNetConfig make_atom(const std::string& symbol, int charge = 0, int spin_override = -1);
+FermiNetConfig make_diatomic(const std::string& sym1, const std::string& sym2,
+                             double bond_length, const std::string& units = "bohr");
+FermiNetConfig make_ch4();
+FermiNetConfig make_nh3();
+FermiNetConfig make_c2h4();
+FermiNetConfig make_hcl(double bond_length_bohr = 2.4086);
+FermiNetConfig make_h4(double radius_bohr = 3.2843, double angle_deg = 85.0);
+FermiNetConfig make_hn(int n_atoms = 10, double bond_length_bohr = 1.8);
+FermiNetConfig make_organic(const std::string& molecule_name = "bicyclobutane");
+FermiNetConfig make_heg(int n_alpha = 7, int n_beta = 7, double rs = 1.0);
+FermiNetConfig make_li_excited(int num_states = 4);
+FermiNetConfig make_li_wqmc();
+
+// Excited-state benchmark suite (`configs/excited/*`):
+void apply_psiformer_preset(FermiNetConfig& cfg);
+void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
+void apply_kspring_preset(FermiNetConfig& cfg);
+void apply_ekspring_preset(FermiNetConfig& cfg);
+void apply_modern_sampler_preset(FermiNetConfig& cfg, bool enable_smc = false);
+
+FermiNetConfig make_excited_atom(const std::string& symbol = "C", int num_states = 3);
+FermiNetConfig make_carbon_dimer(int num_states = 4, double bond_length_bohr = 2.348);
+FermiNetConfig make_twisted_ethylene(double torsion_deg = 90.0, int num_states = 3);
+FermiNetConfig make_double_excitation(const std::string& name = "nitrosomethane", int num_states = 3);
+FermiNetConfig make_benzene(int num_states = 3);
+FermiNetConfig make_oscillator_eval(const std::string& symbol_or_mol = "Li");
+
+/// Generic named preset dispatcher supporting all 20 module names (`"atom"`, `"ch4"`, `"heg"`, `"excited/benzene"`, etc.).
+FermiNetConfig make_by_name(const std::string& preset_name);
+
+}  // namespace presets
+
+}  // namespace ferminet::opt

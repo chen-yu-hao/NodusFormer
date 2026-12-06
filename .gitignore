@@ -1,0 +1,49 @@
+# CMake & build directories
+/build/
+/build_*/
+build/
+build_*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+Makefile
+Testing/
+_deps/
+
+# Compiled binaries, libraries & shared modules
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.cubin
+*.fatbin
+*.ptx
+*.cudafe*
+*.module_id
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# VMC runtime outputs & checkpoints
+*.npz
+train_stats.csv
+ferminet_20*/
+
+# Editor / OS scratch files
+.DS_Store
+*~
+*.swp
+*.swo
+.vscode/
+.idea/

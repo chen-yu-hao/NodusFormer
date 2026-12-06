@@ -1,0 +1,43 @@
+param/envelope/0/pi 0 40 2 2 20
+param/envelope/0/sigma 40 360 4 3 3 2 20
+param/envelope/1/pi 400 40 2 2 20
+param/envelope/1/sigma 440 360 4 3 3 2 20
+param/jastrow/ee_anti 800 1 1 1
+param/jastrow/ee_par 801 1 1 1
+param/layers/streams/0/double/b 802 8 1 8
+param/layers/streams/0/double/w 810 32 2 4 8
+param/layers/streams/0/single/b 842 16 1 16
+param/layers/streams/0/single/w 858 512 2 32 16
+param/layers/streams/1/double/b 1370 8 1 8
+param/layers/streams/1/double/w 1378 64 2 8 8
+param/layers/streams/1/single/b 1442 16 1 16
+param/layers/streams/1/single/w 1458 1024 2 64 16
+param/orbital/0/w 2482 1280 2 64 20
+param/orbital/1/w 3762 1280 2 64 20
+param_flat 5042 5042 1 5042
+atoms 10084 6 2 2 3
+charges 10090 2 1 2
+positions 10092 60 2 4 15
+spins 10152 20 2 4 5
+orbitals_0 10172 400 4 4 4 5 5
+sign 10572 4 1 4
+log_psi 10576 4 1 4
+grad_r_log_psi 10580 60 2 4 15
+lap_r_log_psi 10640 4 1 4
+grad_params_log_psi_flat 10644 20168 2 4 5042
+grad_param_w0/envelope/0/pi 30812 40 2 2 20
+grad_param_w0/envelope/0/sigma 30852 360 4 3 3 2 20
+grad_param_w0/envelope/1/pi 31212 40 2 2 20
+grad_param_w0/envelope/1/sigma 31252 360 4 3 3 2 20
+grad_param_w0/jastrow/ee_anti 31612 1 1 1
+grad_param_w0/jastrow/ee_par 31613 1 1 1
+grad_param_w0/layers/streams/0/double/b 31614 8 1 8
+grad_param_w0/layers/streams/0/double/w 31622 32 2 4 8
+grad_param_w0/layers/streams/0/single/b 31654 16 1 16
+grad_param_w0/layers/streams/0/single/w 31670 512 2 32 16
+grad_param_w0/layers/streams/1/double/b 32182 8 1 8
+grad_param_w0/layers/streams/1/double/w 32190 64 2 8 8
+grad_param_w0/layers/streams/1/single/b 32254 16 1 16
+grad_param_w0/layers/streams/1/single/w 32270 1024 2 64 16
+grad_param_w0/orbital/0/w 33294 1280 2 64 20
+grad_param_w0/orbital/1/w 34574 1280 2 64 20

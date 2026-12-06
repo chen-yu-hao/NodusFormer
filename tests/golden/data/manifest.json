@@ -1,0 +1,153 @@
+{
+  "format_version": 1,
+  "jax_version": "0.9.2",
+  "jax_enable_x64": true,
+  "binary_format": "Contiguous little-endian IEEE-754 float64 (<f8)",
+  "index_format": "<tensor_name> <offset_doubles> <count_doubles> <ndim> [dim0 dim1 ...]",
+  "cases": [
+    {
+      "case_name": "ferminet_iso_jastrow",
+      "description": "FermiNet on 4e LiH (nalpha=2, nbeta=2) with isotropic envelope, simple_ee Jastrow, full_det=True, bias_orbitals=True.",
+      "bin_file": "ferminet_iso_jastrow.bin",
+      "idx_file": "ferminet_iso_jastrow.idx",
+      "json_file": "ferminet_iso_jastrow.json",
+      "total_doubles": 16362,
+      "total_bytes": 130896,
+      "num_tensors": 43,
+      "checks": {
+        "lap_hessian_vs_folx_max_err": 1.1368683772161603e-13,
+        "grad_r_vs_folx_jac_max_err": 3.1086244689504383e-15
+      }
+    },
+    {
+      "case_name": "ferminet_full_env_jastrow",
+      "description": "FermiNet on spin-polarized 5e BeH (nalpha=3, nbeta=2) with full 3x3 anisotropic envelope, simple_ee Jastrow, rescale_inputs=False, use_last_layer=True.",
+      "bin_file": "ferminet_full_env_jastrow.bin",
+      "idx_file": "ferminet_full_env_jastrow.idx",
+      "json_file": "ferminet_full_env_jastrow.json",
+      "total_doubles": 35854,
+      "total_bytes": 286832,
+      "num_tensors": 43,
+      "checks": {
+        "lap_hessian_vs_folx_max_err": 5.684341886080801e-13,
+        "grad_r_vs_folx_jac_max_err": 7.105427357601002e-15
+      }
+    },
+    {
+      "case_name": "ferminet_block_det",
+      "description": "FermiNet on spin-polarized 5e BeH (nalpha=3, nbeta=2) with full_det=False (block-diagonal Slater determinants) and separate_spin_channels=True.",
+      "bin_file": "ferminet_block_det.bin",
+      "idx_file": "ferminet_block_det.idx",
+      "json_file": "ferminet_block_det.json",
+      "total_doubles": 14718,
+      "total_bytes": 117744,
+      "num_tensors": 44,
+      "checks": {
+        "lap_hessian_vs_folx_max_err": 9.663381206337363e-13,
+        "grad_r_vs_folx_jac_max_err": 1.9984014443252818e-14
+      }
+    },
+    {
+      "case_name": "psiformer_ln_jastrow",
+      "description": "Psiformer on spin-polarized 5e BeH (nalpha=3, nbeta=2) with use_layer_norm=True, isotropic envelope, simple_ee Jastrow, rescale_inputs=True.",
+      "bin_file": "psiformer_ln_jastrow.bin",
+      "idx_file": "psiformer_ln_jastrow.idx",
+      "json_file": "psiformer_ln_jastrow.json",
+      "total_doubles": 30030,
+      "total_bytes": 240240,
+      "num_tensors": 77,
+      "checks": {
+        "lap_hessian_vs_folx_max_err": 3.801403636316536e-13,
+        "grad_r_vs_folx_jac_max_err": 1.0658141036401503e-14
+      }
+    },
+    {
+      "case_name": "psiformer_noln_full_env",
+      "description": "Psiformer on 4e LiH (nalpha=2, nbeta=2) with use_layer_norm=False, full 3x3 anisotropic envelope, simple_ee Jastrow, bias_orbitals=True.",
+      "bin_file": "psiformer_noln_full_env.bin",
+      "idx_file": "psiformer_noln_full_env.idx",
+      "json_file": "psiformer_noln_full_env.json",
+      "total_doubles": 31650,
+      "total_bytes": 253200,
+      "num_tensors": 65,
+      "checks": {
+        "lap_hessian_vs_folx_max_err": 1.758593271006248e-13,
+        "grad_r_vs_folx_jac_max_err": 5.329070518200751e-15
+      }
+    },
+    {
+      "case_name": "local_energy_all_electron",
+      "description": "Exact float64 local energy decomposition (T, V_ee, V_eI, V_II, E_L), MAD local-energy clipping, and unbiased VMC parameter gradient on 8 walkers for FermiNet (LiH 4e) and Psiformer (BeH 5e).",
+      "bin_file": "local_energy_all_electron.bin",
+      "idx_file": "local_energy_all_electron.idx",
+      "json_file": "local_energy_all_electron.json",
+      "total_doubles": 19798,
+      "total_bytes": 158384,
+      "num_tensors": 32,
+      "checks": {
+        "ferminet_lih_T_default_vs_folx": 9.094947017729282e-12,
+        "ferminet_lih_EL_sum_vs_hamiltonian": 1.7763568394002505e-15,
+        "ferminet_lih_EL_default_vs_folx": 9.094947017729282e-12,
+        "ferminet_lih/clip_5p0_mean_custom_jvp_grad_check": 1.3642420526593924e-12,
+        "ferminet_lih/clip_1p5_mean_custom_jvp_grad_check": 1.2505552149377763e-12,
+        "ferminet_lih/clip_1p5_med_custom_jvp_grad_check": 1.8189894035458565e-12,
+        "psiformer_beh_T_default_vs_folx": 2.078337502098293e-13,
+        "psiformer_beh_EL_sum_vs_hamiltonian": 4.440892098500626e-16,
+        "psiformer_beh_EL_default_vs_folx": 2.078337502098293e-13,
+        "psiformer_beh/clip_5p0_mean_custom_jvp_grad_check": 2.842170943040401e-14,
+        "psiformer_beh/clip_1p5_mean_custom_jvp_grad_check": 2.842170943040401e-14,
+        "psiformer_beh/clip_1p5_med_custom_jvp_grad_check": 1.2434497875801753e-14
+      }
+    },
+    {
+      "case_name": "local_energy_ccecp_carbon",
+      "description": "Carbon atom (Z=6, ccECP Z_eff=4, nspins=(3, 1)) nonlocal + local ECP golden reference with exact Gaussian tables, icosahedron-12 quadrature nodes/weights, exact SO(3) rotation matrices per (walker, electron, atom), and fast single-electron vs dense full-eval equivalence check.",
+      "bin_file": "local_energy_ccecp_carbon.bin",
+      "idx_file": "local_energy_ccecp_carbon.idx",
+      "json_file": "local_energy_ccecp_carbon.json",
+      "total_doubles": 4269,
+      "total_bytes": 34152,
+      "num_tensors": 28,
+      "checks": {
+        "vnl_dense_vs_fast_single_electron": 1.5276668818842154e-13,
+        "el_dense_vs_fast_single_electron": 1.5276668818842154e-13,
+        "el_sum_consistency": 8.881784197001252e-16
+      }
+    },
+    {
+      "case_name": "single_electron_ratios",
+      "description": "Exact float64 single-electron wavefunction ratios (sign_ratio, delta_log_psi) for FermiNet (full envelope, BeH 5e) and Psiformer (LayerNorm, BeH 5e), plus explicit Slater matrix Sherman-Morrison rank-1 determinant ratio & inverse update.",
+      "bin_file": "single_electron_ratios.bin",
+      "idx_file": "single_electron_ratios.idx",
+      "json_file": "single_electron_ratios.json",
+      "total_doubles": 410,
+      "total_bytes": 3280,
+      "num_tensors": 15,
+      "checks": {
+        "ferminet_sign_ratio_exact": 0.0,
+        "ferminet_delta_log_psi_exact": 2.5579538487363607e-13,
+        "psiformer_sign_ratio_exact": 0.0,
+        "psiformer_delta_log_psi_exact": 8.570921750106208e-14,
+        "sherman_morrison_det_ratio": 1.1102230246251565e-16,
+        "sherman_morrison_inv_update": 4.618527782440651e-14
+      }
+    },
+    {
+      "case_name": "spring_step_update",
+      "description": "Two consecutive SPRING optimization steps on 8 LiH walkers (ferminet_iso_jastrow): (A) pure IEEE-754 float64 analytical vanilla isotropic SPRING (minSR + Kaczmarz momentum), (B) pure IEEE-754 float64 analytical Preconditioned SPRING (P-SPRING with diagonal Fisher EMA, rank-1 mean-score gauge lock, and Fubini-Study trust region), and (C) exact ferminet.optimizers.spring.SpringOptimizer outputs.",
+      "bin_file": "spring_step_update.bin",
+      "idx_file": "spring_step_update.idx",
+      "json_file": "spring_step_update.json",
+      "total_doubles": 75626,
+      "total_bytes": 605008,
+      "num_tensors": 48,
+      "checks": {
+        "vanilla_f64_step0_primal_dual_kkt_rel": 9.507704246763983e-13,
+        "vanilla_f64_step1_primal_dual_kkt_rel": 3.072060567286105e-14,
+        "pspring_f64_step0_primal_kkt_rel": 3.964233605536524e-13,
+        "pspring_f64_vs_jax_fp32jac_step1_params": 0.002538818061791126,
+        "pspring_f64_step1_primal_kkt_rel": 9.821743371125846e-14
+      }
+    }
+  ]
+}

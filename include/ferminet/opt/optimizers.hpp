@@ -1,0 +1,631 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ferminet/core/arena.hpp"
+#include "ferminet/core/rng.hpp"
+#include "ferminet/core/tensor.hpp"
+#include "ferminet/opt/gram.hpp"
+#include "ferminet/opt/preconditioners.hpp"
+#include "ferminet/opt/rnc.hpp"
+#include "ferminet/opt/schedules.hpp"
+#include "ferminet/wavefunction.hpp"
+
+namespace ferminet::opt {
+
+// =============================================================================
+// Common Optimizer Step Telemetry
+// =============================================================================
+
+struct OptimizerStepStats {
+  std::int64_t step = 0;
+  double loss_re = 0.0;
+  double loss_im = 0.0;
+  double variance = 0.0;
+  double learning_rate = 0.0;
+  double damping = 0.0;
+  double momentum = 0.0;
+  double alpha = 0.0;
+  double trust_scale = 1.0;
+  double buffer_scale = 1.0;
+  double norm_constraint = 0.0;
+  double step_norm = 0.0;
+  double fs_norm_sq = 0.0;
+  double precond_norm_sq = 0.0;
+  double phi_norm_sq = 0.0;
+  double gram_trace_mean = 0.0;
+  double gauge_alpha_norm_sq = 0.0;
+  bool nan_rolled_back = false;
+  RncDiagnostics rnc{};
+};
+
+// =============================================================================
+// 1. First-Order Optimizers: Adam & LAMB (`train.py:1406-1417`)
+// =============================================================================
+
+struct AdamConfig {
+  LrScheduleConfig lr{};
+  double b1 = 0.9;
+  double b2 = 0.999;
+  double eps = 1.0e-8;
+  double eps_root = 0.0;
+};
+
+struct AdamState {
+  std::int64_t step = 0;
+  std::vector<double> mu;  ///< First moment `[P]`
+  std::vector<double> nu;  ///< Second moment `[P]`
+
+  void init(std::size_t num_params) {
+    step = 0;
+    mu.assign(num_params, 0.0);
+    nu.assign(num_params, 0.0);
+  }
+};
+
+class AdamOptimizer {
+ public:
+  explicit AdamOptimizer(AdamConfig cfg = {}) : cfg_(cfg) {}
+
+  void init(std::size_t num_params) { state_.init(num_params); }
+
+  OptimizerStepStats step(double* params_inout,
+                          const double* grad,
+                          std::size_t num_params,
+                          double loss_re = 0.0,
+                          double variance = 0.0);
+
+  const AdamConfig& config() const noexcept { return cfg_; }
+  AdamState& state() noexcept { return state_; }
+  const AdamState& state() const noexcept { return state_; }
+
+ private:
+  AdamConfig cfg_;
+  AdamState state_;
+};
+
+struct LambConfig {
+  LrScheduleConfig lr{};
+  double global_grad_clip = 1.0;
+  double b1 = 0.9;
+  double b2 = 0.999;
+  double eps = 1.0e-7;
+};
+
+class LambOptimizer {
+ public:
+  explicit LambOptimizer(LambConfig cfg = {},
+                         std::vector<ParamBlockMeta> blocks = {})
+      : cfg_(cfg), blocks_(std::move(blocks)) {}
+
+  void init(std::size_t num_params) { state_.init(num_params); }
+
+  void set_blocks(std::vector<ParamBlockMeta> blocks) { blocks_ = std::move(blocks); }
+
+  OptimizerStepStats step(double* params_inout,
+                          const double* grad,
+                          std::size_t num_params,
+                          double loss_re = 0.0,
+                          double variance = 0.0);
+
+  const LambConfig& config() const noexcept { return cfg_; }
+  AdamState& state() noexcept { return state_; }
+  const AdamState& state() const noexcept { return state_; }
+
+ private:
+  LambConfig cfg_;
+  std::vector<ParamBlockMeta> blocks_;
+  AdamState state_;
+};
+
+// =============================================================================
+// 2. Native C++ Kronecker-Factored Curvature Engine & KFAC Optimizer
+// =============================================================================
+
+/// Generic diagonal block estimation mode (`spec_opt_train.md` §4.3 Block Type 5).
+enum class KfacGenericDiagMode {
+  PerWalkerExact,  ///< `(2 / B) * sum_b (O_re_b^2 + O_im_b^2)` (unbiased per-walker Fisher diagonal)
+  KfacJaxNaive,    ///< `(2 / B) * ((sum_b O_re_b)^2 + (sum_b O_im_b)^2)` (exact `kfac_jax.NaiveDiagonal`)
+};
+
+/// Auto-bias-corrected running average matching `kfac_jax.utils.WeightedMovingAverage`.
+struct WeightedMovingAverage {
+  double weight = 0.0;
+  core::Tensor<double> value;
+
+  void init_zeros(std::initializer_list<std::size_t> dims) {
+    weight = 0.0;
+    value.resize(dims, true);
+  }
+
+  void update(const double* batch_stat, double ema_old, double ema_new = 1.0);
+};
+
+/// Native C++ Kronecker-factored curvature estimator supporting all 5 `ParamBlockType`s
+/// (`DenseKronecker`, `RepeatedDenseKronecker`, `QmcBlockedDense`, `ScaleShiftDiagonal`, `Diagonal`),
+/// single-pass `KfacBlockAccumulator` collection, pi-adjusted Kronecker inverses, and EKFAC eigenbases!
+class KfacCurvatureEstimator final : public KfacBlockAccumulator {
+ public:
+  KfacCurvatureEstimator() = default;
+
+  KfacCurvatureEstimator(const std::vector<ParamBlockMeta>& blocks,
+                         std::size_t num_params,
+                         KfacGenericDiagMode generic_mode = KfacGenericDiagMode::PerWalkerExact);
+
+  void init(const std::vector<ParamBlockMeta>& blocks,
+            std::size_t num_params,
+            KfacGenericDiagMode generic_mode = KfacGenericDiagMode::PerWalkerExact);
+
+  std::size_t num_params() const noexcept { return num_params_; }
+  std::size_t num_blocks() const noexcept { return blocks_.size(); }
+  const std::vector<ParamBlockMeta>& blocks() const noexcept { return blocks_; }
+
+  /// Clear scratch batch accumulators before iterating over walkers `0 .. B-1`.
+  void begin_batch();
+
+  // --- `KfacBlockAccumulator` single-walker callbacks ---
+  void accumulate_dense(std::size_t block_idx,
+                        core::ConstMatrixView X,
+                        bool has_bias,
+                        core::ConstMatrixView dY_re,
+                        core::ConstMatrixView dY_im = {}) override;
+
+  void accumulate_qmc_blocked_dense(std::size_t block_idx,
+                                    std::size_t atom_idx,
+                                    core::ConstMatrixView ae_atom,
+                                    core::ConstMatrixView dY_re,
+                                    core::ConstMatrixView dY_im = {}) override;
+
+  void accumulate_diagonal(std::size_t block_idx,
+                           const double* dparam_re,
+                           const double* dparam_im,
+                           std::size_t n) override;
+
+  /// Merge worker batch statistics for a single block `block_idx` (thread-safe across distinct `block_idx`).
+  void merge_block_from(std::size_t block_idx, const KfacCurvatureEstimator& worker);
+
+  /// Merge batch statistics accumulated by a worker thread's `KfacCurvatureEstimator` into `*this`.
+  void merge_batch_from(const KfacCurvatureEstimator& worker);
+
+  /// Normalize accumulated batch statistics by `num_walkers` and update `WeightedMovingAverage`
+  /// factors with `cov_ema_decay` (`ema_old = cov_ema_decay`, `ema_new = 1.0`).
+  void finalize_batch_and_update_ema(std::size_t num_walkers, double cov_ema_decay);
+
+  /// Update cached pi-adjusted Kronecker factor inverses with `identity_weight = damping + l2_reg`.
+  void update_inverses(double identity_weight, core::Arena* scratch = nullptr);
+
+  /// Apply cached `(F_KFAC + identity_weight * I)^{-1}` to `grad_in[0..P-1]` -> `precond_out[0..P-1]`.
+  void apply_inverse(const double* grad_in, double* precond_out) const;
+
+  /// Batched inverse apply across `M` rows: `Z_out[i] = (F_KFAC + id * I)^{-1} O_in[i]` (`[M, P]`).
+  void apply_inverse_batch(core::ConstMatrixView O_in, core::MatrixView<double> Z_out) const;
+
+  /// Apply damped forward operator `(F_KFAC + identity_weight * I) * vec_in` -> `fv_out[0..P-1]`
+  /// (exact `power = +1` block curvature multiply used by K-SPRING `feff` trust-region metric).
+  void apply_damped_forward(const double* vec_in,
+                            double* fv_out,
+                            double identity_weight) const;
+
+  // --- EKFAC Kronecker Eigenbasis Operations (`ekspring.py` Traps A & B) ---
+
+  /// Refresh orthonormal Kronecker eigenvectors `(Q_A, Q_G)` via `eigh_symmetric`.
+  void update_eigenbases(core::Arena* scratch = nullptr);
+
+  /// Project parameter vector into Kronecker eigenbasis: `u_out = P_k^T * v_in` (`[P]`).
+  void project_to_eigenbasis(const double* v_in, double* u_out) const;
+
+  /// Project batch of `M` rows into Kronecker eigenbasis: `U_out = O_in * P_k` (`[M, P]`).
+  void project_batch_to_eigenbasis(core::ConstMatrixView O_in,
+                                   core::MatrixView<double> U_out) const;
+
+  /// Lift vector from Kronecker eigenbasis back to parameter space: `v_out = P_k * u_in` (`[P]`).
+  void lift_from_eigenbasis(const double* u_in, double* v_out) const;
+
+  /// Override eigenvectors of block `block_idx` (used by unit tests to inject +/-1 column sign flips!).
+  void flip_eigenbasis_signs_for_test(std::size_t block_idx, std::uint64_t seed);
+
+  /// Inspect current EMA factor matrices `(A, G)` of a Kronecker block (for unit verification).
+  const core::Tensor<double>& factor_A(std::size_t block_idx, std::size_t sub_idx = 0) const;
+  const core::Tensor<double>& factor_G(std::size_t block_idx, std::size_t sub_idx = 0) const;
+  const core::Tensor<double>& factor_diag(std::size_t block_idx) const;
+
+ private:
+  struct SubKroneckerState {
+    std::size_t d_a = 0;
+    std::size_t d_g = 0;
+    WeightedMovingAverage ema_a;
+    WeightedMovingAverage ema_g;
+    core::Tensor<double> batch_a;
+    core::Tensor<double> batch_g;
+    core::Tensor<double> inv_a_scaled;  ///< `s^{-1/2} * A_hat^{-1}`
+    core::Tensor<double> inv_g_scaled;  ///< `s^{-1/2} * G_hat^{-1}`
+    core::Tensor<double> eig_q_a;       ///< `[d_a, d_a]` orthonormal columns
+    core::Tensor<double> eig_q_g;       ///< `[d_g, d_g]` orthonormal columns
+  };
+
+  struct BlockState {
+    ParamBlockMeta meta;
+    std::vector<SubKroneckerState> kron;  ///< Size 1 for Dense/RepeatedDense, `N_atom` for QmcBlockedDense
+    WeightedMovingAverage ema_diag;
+    core::Tensor<double> batch_diag_sq;   ///< `sum_b 2 * (dw_re^2 + dw_im^2)`
+    core::Tensor<double> batch_sum_re;    ///< `sum_b dw_re` (for `KfacJaxNaive`)
+    core::Tensor<double> batch_sum_im;    ///< `sum_b dw_im` (for `KfacJaxNaive`)
+    std::vector<double> inv_diag;         ///< `1 / (D + id_weight)`
+  };
+
+  std::size_t num_params_ = 0;
+  KfacGenericDiagMode generic_mode_ = KfacGenericDiagMode::PerWalkerExact;
+  std::vector<ParamBlockMeta> blocks_;
+  std::vector<BlockState> states_;
+  std::vector<bool> covered_mask_;  ///< Tracks any parameter indices not covered by `blocks_`
+  WeightedMovingAverage uncovered_ema_;
+  std::vector<double> uncovered_inv_;
+  bool inverses_ready_ = false;
+  bool eigenbases_ready_ = false;
+};
+
+struct KfacConfig {
+  LrScheduleConfig lr{};
+  double damping = 1.0e-3;
+  double min_damping = 1.0e-4;
+  double l2_reg = 0.0;
+  double momentum = 0.0;
+  double norm_constraint = 1.0e-3;
+  double cov_ema_decay = 0.95;
+  int cov_update_every = 1;
+  int invert_every = 1;
+  KfacGenericDiagMode generic_diag_mode = KfacGenericDiagMode::PerWalkerExact;
+};
+
+class KfacOptimizer {
+ public:
+  KfacOptimizer(KfacConfig cfg,
+                const std::vector<ParamBlockMeta>& blocks,
+                std::size_t num_params);
+
+  KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
+  const KfacCurvatureEstimator& estimator() const noexcept { return estimator_; }
+
+  /// Step from already-accumulated curvature batch (`finalize_batch_and_update_ema` called if `batch_walkers > 0`)
+  /// and energy gradient `grad[0..P-1]`.
+  OptimizerStepStats step_from_grad(double* params_inout,
+                                    const double* grad,
+                                    std::size_t batch_walkers = 0,
+                                    double loss_re = 0.0,
+                                    double variance = 0.0);
+
+  /// Full fused 1-backward-pass VMC KFAC step on `Wavefunction`:
+  /// Evaluates `eval_param_grad(..., &kfac_acc)` across all walkers in parallel (accumulating BOTH
+  /// KFAC `(A, G)` statistics AND clipped-energy-weighted parameter gradient `grad` in ONE pass!).
+  OptimizerStepStats step_wavefunction(Wavefunction& wf,
+                                       core::ConstMatrixView positions,
+                                       const double* local_energy_re,
+                                       const double* local_energy_im = nullptr,
+                                       double clip_local_energy = 5.0,
+                                       bool clip_from_median = false,
+                                       bool center_at_clipped_energy = true,
+                                       int num_threads = 0);
+
+  std::int64_t step_count() const noexcept { return step_; }
+  const std::vector<double>& velocities() const noexcept { return velocities_; }
+  std::vector<double>& velocities() noexcept { return velocities_; }
+  void set_step_count(std::int64_t s) noexcept { step_ = s; }
+
+ private:
+  KfacConfig cfg_;
+  KfacCurvatureEstimator estimator_;
+  std::int64_t step_ = 0;
+  std::size_t data_seen_ = 0;
+  std::vector<double> velocities_;
+  // Persistent per-thread scratch buffers (eliminates per-step `[B, P]` mmap & estimator allocs!):
+  std::vector<KfacCurvatureEstimator> thread_accs_;
+  std::vector<std::vector<double>> thread_grads_;
+  std::vector<double> grad_buf_;
+  std::vector<double> theta_buf_;
+  std::vector<double> p_grad_buf_;
+};
+
+// =============================================================================
+// 3. Enhanced Preconditioned SPRING & RNC-SPRING (`spring.py`)
+// =============================================================================
+
+struct SpringConfig {
+  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  double step_scale = 1.0;
+
+  MomentumScheduleConfig momentum{0.99, 0.80, 200};
+  DampingConfig damping{1.0e-3, DampingMode::Fixed, 1.0e-5, 1.0e-1, 0.0, 10000.0, 1.0e-3, 0.95};
+  DiagPrecondConfig precond{0.25, 0.95, 1.0e-8, false, true};
+  GramConfig gram{};
+
+  double norm_constraint = 1.0e-3;
+  TrustRegionMetric trust_region_metric = TrustRegionMetric::FubiniStudy;
+  bool constrain_momentum = true;
+
+  double clip_local_energy = 5.0;
+  bool clip_from_median = false;
+  bool center_at_clipped_energy = true;
+
+  double weight_decay = 0.0;
+  WeightDecayMode weight_decay_mode = WeightDecayMode::Nullspace;
+
+  RncConfig rnc{};
+};
+
+struct SpringState {
+  std::int64_t step = 0;
+  std::vector<double> phi;              ///< `[P]` carried Kaczmarz velocity `phi_{t-1}`
+  std::vector<double> diag_fisher_ema;  ///< `[P]` running EMA of diagonal QGT
+  std::vector<double> anchor_params;    ///< `[P]` initial anchor `theta_0` (`NullspaceAnchor`)
+
+  void init(std::size_t num_params,
+            const double* init_params = nullptr,
+            bool save_anchor = false) {
+    step = 0;
+    phi.assign(num_params, 0.0);
+    diag_fisher_ema.assign(num_params, 0.0);
+    if (save_anchor && init_params != nullptr) {
+      anchor_params.assign(init_params, init_params + num_params);
+    } else {
+      anchor_params.clear();
+    }
+  }
+};
+
+class SpringOptimizer {
+ public:
+  explicit SpringOptimizer(SpringConfig cfg = {},
+                           std::vector<ParamBlockMeta> blocks = {});
+
+  void init(std::size_t num_params, const double* init_params = nullptr);
+
+  /// Core step from arbitrary `WalkerScoreProvider` (`MatrixScoreProvider` or `WavefunctionScoreProvider`)
+  /// and unclipped local energies `local_energy_re` (`[B]`, plus optional `local_energy_im` and `walker_weights`).
+  OptimizerStepStats step(double* params_inout,
+                          const WalkerScoreProvider& score_provider,
+                          const double* local_energy_re,
+                          const double* local_energy_im = nullptr,
+                          const double* walker_weights = nullptr,
+                          const RncCurveEvaluator* rnc_evaluator = nullptr,
+                          core::PCG64* rng = nullptr,
+                          GramWorkspace* workspace_out = nullptr);
+
+  /// Convenience step directly on a `Wavefunction` and walker positions `[B, D]`.
+  OptimizerStepStats step_wavefunction(Wavefunction& wf,
+                                       core::ConstMatrixView positions,
+                                       const double* local_energy_re,
+                                       const double* local_energy_im = nullptr,
+                                       const double* walker_weights = nullptr,
+                                       core::PCG64* rng = nullptr,
+                                       int num_threads = 0);
+
+  const SpringConfig& config() const noexcept { return cfg_; }
+  SpringState& state() noexcept { return state_; }
+  const SpringState& state() const noexcept { return state_; }
+
+ private:
+  SpringConfig cfg_;
+  std::vector<ParamBlockMeta> blocks_;
+  std::vector<double> wd_mask_;
+  SpringState state_;
+  GramWorkspace workspace_cache_;  ///< Persistent workspace avoiding `[M, P]` mmap/munmap per step!
+  std::vector<double> ema_backup_buf_;
+  std::vector<double> delta1_buf_;
+  std::vector<double> o_bar_delta1_buf_;
+  std::vector<double> delta_theta_buf_;
+  std::vector<double> phi_next_buf_;
+  std::vector<double> w_wd_buf_;
+  std::vector<double> v_wd_buf_;
+  std::vector<double> theta_buf_;
+};
+
+// =============================================================================
+// 4. Convex Woodbury Kronecker-Preconditioned SPRING (`K-SPRING`, `kspring.py`)
+// =============================================================================
+
+struct KSpringConfig {
+  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  double step_scale = 1.0;
+
+  std::size_t subsample_size = 128;
+  AlphaScheduleConfig alpha{0.8, AlphaScheduleMode::Fixed, 0.2, 1.0, 10000.0};
+  double momentum = 0.9;
+
+  DampingConfig damping{1.0e-3, DampingMode::Fixed, 1.0e-5, 1.0e-1, 0.0, 10000.0, 1.0e-3, 0.95};
+  double l2_reg = 0.0;
+  double cov_ema_decay = 0.95;
+  int cov_update_every = 1;
+  int invert_every = 5;
+
+  double norm_constraint = 1.0e-3;
+  TrustRegionMetric trust_region_metric = TrustRegionMetric::Feff;
+  bool constrain_momentum = true;
+  bool disjoint_grad = false;
+
+  SolverType solver = SolverType::Cholesky;
+  double mean_score_weight = 0.0;
+
+  double clip_local_energy = 5.0;
+  bool clip_from_median = false;
+  bool center_at_clipped_energy = true;
+
+  double weight_decay = 0.0;
+  WeightDecayMode weight_decay_mode = WeightDecayMode::Nullspace;
+
+  RncConfig rnc{};  ///< Supports `order == 1` or `2` (zero-extra-Cholesky Woodbury RNC)
+};
+
+struct KSpringState {
+  std::int64_t step = 0;
+  std::vector<double> velocity;       ///< `[P]` Heavy-ball velocity `v_{t-1}`
+  std::vector<double> anchor_params;  ///< `[P]` optional anchor
+};
+
+class KSpringOptimizer {
+ public:
+  KSpringOptimizer(KSpringConfig cfg,
+                   const std::vector<ParamBlockMeta>& blocks,
+                   std::size_t num_params,
+                   const double* init_params = nullptr);
+
+  KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
+  const KfacCurvatureEstimator& estimator() const noexcept { return estimator_; }
+
+  /// Step from full-batch gradient `grad_all` (`evaluate_loss` convention!), subsample uncentered
+  /// Jacobians `O_sub_re` (`[r, P]`, optional `O_sub_im`), and optional local energies (for `disjoint_grad`).
+  OptimizerStepStats step_from_subsample(double* params_inout,
+                                         const double* grad_all,
+                                         core::ConstMatrixView O_sub_re,
+                                         core::ConstMatrixView O_sub_im,
+                                         std::size_t full_batch_walkers,
+                                         bool kfac_stats_accumulated,
+                                         double loss_re = 0.0,
+                                         double variance = 0.0,
+                                         const LocalEnergyClipResult* full_clip = nullptr,
+                                         const std::size_t* sub_indices = nullptr,
+                                         const RncCurveEvaluator* sub_rnc_eval = nullptr);
+
+  /// End-to-end step on `Wavefunction` + walker positions `[B, D]`.
+  OptimizerStepStats step_wavefunction(Wavefunction& wf,
+                                       core::ConstMatrixView positions,
+                                       const double* local_energy_re,
+                                       const double* local_energy_im = nullptr,
+                                       int num_threads = 0);
+
+  const KSpringConfig& config() const noexcept { return cfg_; }
+  KSpringState& state() noexcept { return state_; }
+  const KSpringState& state() const noexcept { return state_; }
+
+ private:
+  KSpringConfig cfg_;
+  KfacCurvatureEstimator estimator_;
+  std::vector<double> wd_mask_;
+  KSpringState state_;
+  std::vector<KfacCurvatureEstimator> thread_accs_;
+  core::Tensor<double> O_re_buf_;
+  core::Tensor<double> O_im_buf_;
+};
+
+// =============================================================================
+// 5. Whitened Predictive-Residual EK-SPRING (`ekspring.py`)
+// =============================================================================
+
+enum class SubsampleMode {
+  JitteredStratified,
+  Contiguous,
+};
+
+enum class MomentumGainMode {
+  Calibrated,  ///< `1 - mu_gain = 1 + rho_t * (1 - mu_t)` (unit stationary gain on `ker(A_r)`)
+  Ema,         ///< `1 - mu_gain = 1 - mu_t`
+};
+
+struct EkSpringConfig {
+  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  double step_scale = 1.0;
+
+  std::size_t subsample_size = 64;
+  SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
+  AlphaScheduleConfig alpha{0.8, AlphaScheduleMode::Fixed, 0.2, 1.0, 10000.0};
+
+  MomentumScheduleConfig momentum{0.90, 0.80, 200};
+  MomentumGainMode momentum_gain_mode = MomentumGainMode::Calibrated;
+
+  DampingConfig damping{1.0e-3, DampingMode::Adaptive, 1.0e-5, 1.0e-1, 0.0, 10000.0, 1.0e-3, 0.95};
+  double l2_reg = 0.0;
+
+  double cov_ema_decay = 0.95;
+  int cov_update_every = 5;
+  int eig_update_every = 25;
+  double ekfac_ema_decay = 0.95;
+
+  CosineAnnealConfig norm_anneal{3.0e-3, 1.0e-3, 10000};
+  TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
+  bool constrain_momentum = true;
+  double anti_windup_factor = 2.5;
+  bool disjoint_grad = false;
+
+  SolverType solver = SolverType::Cholesky;
+  double mean_score_weight = 0.0;
+
+  double clip_local_energy = 5.0;
+  bool clip_from_median = false;
+  bool center_at_clipped_energy = true;
+
+  double weight_decay = 0.0;
+  WeightDecayMode weight_decay_mode = WeightDecayMode::Decoupled;
+
+  bool use_geodesic = true;
+  double geodesic_max_ratio = 0.5;
+  std::int64_t geodesic_warmup_steps = 100;
+  RncConfig geodesic_guard{2, 0.5, 0.25, false, 0.85, 0.5, 2, 0.5, 0.25, 100};
+};
+
+struct EkSpringState {
+  std::int64_t step = 0;
+  std::vector<double> velocity;        ///< `[P]` primal-space velocity `v_{k-1}` (sign-flip invariant!)
+  std::vector<double> ekfac_diag_ema;  ///< `[P]` running EMA of eigenbasis squared scores `Lambda_k`
+  AdaptiveVarState adaptive_var{};
+  std::vector<double> anchor_params;
+};
+
+class EkSpringOptimizer {
+ public:
+  EkSpringOptimizer(EkSpringConfig cfg,
+                    const std::vector<ParamBlockMeta>& blocks,
+                    std::size_t num_params,
+                    const double* init_params = nullptr);
+
+  virtual ~EkSpringOptimizer() = default;
+
+  KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
+  const KfacCurvatureEstimator& estimator() const noexcept { return estimator_; }
+
+  /// Step from full-batch gradient `grad_all` and subsample uncentered Jacobians `O_sub_re` (`[r, P]`).
+  /// If `skip_eigen_refresh == true`, keeps current `estimator_` eigenbasis untouched (used by sign-flip tests).
+  OptimizerStepStats step_from_subsample(double* params_inout,
+                                         const double* grad_all,
+                                         core::ConstMatrixView O_sub_re,
+                                         core::ConstMatrixView O_sub_im,
+                                         std::size_t full_batch_walkers,
+                                         bool kfac_stats_accumulated,
+                                         double loss_re = 0.0,
+                                         double clipped_variance = 0.0,
+                                         const LocalEnergyClipResult* full_clip = nullptr,
+                                         const std::size_t* sub_indices = nullptr,
+                                         const RncCurveEvaluator* sub_geodesic_eval = nullptr,
+                                         bool skip_eigen_refresh = false);
+
+  /// End-to-end step on `Wavefunction` + walker positions `[B, D]`.
+  OptimizerStepStats step_wavefunction(Wavefunction& wf,
+                                       core::ConstMatrixView positions,
+                                       const double* local_energy_re,
+                                       const double* local_energy_im = nullptr,
+                                       std::uint64_t base_seed = 42,
+                                       int num_threads = 0);
+
+  const EkSpringConfig& config() const noexcept { return cfg_; }
+  EkSpringState& state() noexcept { return state_; }
+  const EkSpringState& state() const noexcept { return state_; }
+
+ private:
+  EkSpringConfig cfg_;
+  KfacCurvatureEstimator estimator_;
+  std::vector<double> wd_mask_;
+  EkSpringState state_;
+  std::vector<KfacCurvatureEstimator> thread_accs_;
+  core::Tensor<double> O_re_buf_;
+  core::Tensor<double> O_im_buf_;
+};
+
+/// `proximal_ekspring` alias (`ekspring.py` `ProximalEkSpringOptimizer`).
+class ProximalEkSpringOptimizer final : public EkSpringOptimizer {
+ public:
+  using EkSpringOptimizer::EkSpringOptimizer;
+};
+
+}  // namespace ferminet::opt

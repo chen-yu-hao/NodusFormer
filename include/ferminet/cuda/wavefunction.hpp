@@ -1,0 +1,258 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+#include "ferminet/cuda/buffer.hpp"
+#include "ferminet/cuda/runtime.hpp"
+#include "ferminet/system.hpp"
+#include "ferminet/wavefunction.hpp"
+
+namespace ferminet::cuda {
+
+/// Single Kronecker factor pair `(A, G)` in VRAM following the `variance = 0.5` predictive Fisher
+/// convention (`docs/spec_opt_train.md` §4.1–4.3: **factor 1 on `A`, factor 2 on `G`**, averaged
+/// over all `B * M_rep` walker-token instances in the batch).
+template <typename T>
+struct DeviceKfacKroneckerPair {
+  std::size_t d_a = 0;
+  std::size_t d_g = 0;
+  DeviceBuffer<T> d_A;  ///< `[d_a, d_a]` row-major (`in_dim + (has_bias ? 1 : 0)`)
+  DeviceBuffer<T> d_G;  ///< `[d_g, d_g]` row-major (`out_dim`)
+
+  DeviceMatrixView<T> A_view() noexcept { return DeviceMatrixView<T>(d_A.data(), d_a, d_a); }
+  ConstDeviceMatrixView<T> A_view() const noexcept {
+    return ConstDeviceMatrixView<T>(d_A.data(), d_a, d_a);
+  }
+  DeviceMatrixView<T> G_view() noexcept { return DeviceMatrixView<T>(d_G.data(), d_g, d_g); }
+  ConstDeviceMatrixView<T> G_view() const noexcept {
+    return ConstDeviceMatrixView<T>(d_G.data(), d_g, d_g);
+  }
+};
+
+/// Per-parameter-block KFAC batch curvature statistics in VRAM (`blocks[i]` corresponds 1-to-1
+/// with `GpuWavefunction::param_blocks()[i]`).
+template <typename T>
+struct DeviceKfacBlockStats {
+  ParamBlockMeta meta{};
+
+  /// - `DenseKronecker` / `RepeatedDenseKronecker`: `kron.size() == 1` (`d_a = in_dim + has_bias`, `d_g = out_dim`).
+  /// - `QmcBlockedDense` (`Full` / `Sto` / `StoPoly` `sigma`): `kron.size() == N_atom` (`d_a = 3`, `d_g = 3 * N_orb`).
+  /// - `ScaleShiftDiagonal` / `Diagonal` / `Unfactored`: `kron.empty()`.
+  std::vector<DeviceKfacKroneckerPair<T>> kron;
+
+  /// Non-empty (`[meta.size]`) for `ScaleShiftDiagonal`, `Diagonal`, and `Unfactored`:
+  /// - `d_diag`: unbiased per-walker Fisher diagonal `(2 / B) * sum_{b=0}^{B-1} (O_{b, i})^2`.
+  /// - `d_diag_sum`: batch mean sensitivity `(1 / B) * sum_{b=0}^{B-1} O_{b, i}`
+  ///   (so KFAC-JAX `NaiveDiagonal` is `2 * B * (d_diag_sum[i])^2`).
+  DeviceBuffer<T> d_diag;
+  DeviceBuffer<T> d_diag_sum;
+
+  bool has_kronecker() const noexcept { return !kron.empty(); }
+  bool has_diagonal() const noexcept { return !d_diag.empty(); }
+
+  T* d_A_ptr(std::size_t sub_idx = 0) noexcept { return kron[sub_idx].d_A.data(); }
+  const T* d_A_ptr(std::size_t sub_idx = 0) const noexcept { return kron[sub_idx].d_A.data(); }
+  T* d_G_ptr(std::size_t sub_idx = 0) noexcept { return kron[sub_idx].d_G.data(); }
+  const T* d_G_ptr(std::size_t sub_idx = 0) const noexcept { return kron[sub_idx].d_G.data(); }
+};
+
+/// Batch-averaged KFAC curvature statistics container in VRAM (`T = float` or `double`).
+template <typename T>
+class DeviceKfacStats {
+ public:
+  DeviceKfacStats() = default;
+  explicit DeviceKfacStats(const std::vector<ParamBlockMeta>& blocks) { init(blocks); }
+
+  /// Allocate device buffers matching `blocks` (idempotent if already initialized with same layout).
+  void init(const std::vector<ParamBlockMeta>& blocks);
+
+  /// Asynchronously zero all `d_A`, `d_G`, `d_diag`, and `d_diag_sum` buffers on `ctx.stream()`.
+  void zero_async(CudaContext& ctx);
+
+  bool empty() const noexcept { return blocks_.empty(); }
+  std::size_t num_blocks() const noexcept { return blocks_.size(); }
+
+  std::vector<DeviceKfacBlockStats<T>>& blocks() noexcept { return blocks_; }
+  const std::vector<DeviceKfacBlockStats<T>>& blocks() const noexcept { return blocks_; }
+
+  DeviceKfacBlockStats<T>& operator[](std::size_t idx) noexcept { return blocks_[idx]; }
+  const DeviceKfacBlockStats<T>& operator[](std::size_t idx) const noexcept { return blocks_[idx]; }
+
+ private:
+  std::vector<DeviceKfacBlockStats<T>> blocks_;
+};
+
+/// Abstract Walker-Batched GPU Wavefunction Interface (`T = float` or `double`).
+///
+/// Design invariants:
+/// - Parameters live in a single contiguous VRAM buffer `d_params()` (`[num_params()]`) whose flat
+///   offsets match `param_blocks()` (`ParamBlockMeta`) 100% identically to CPU `Wavefunction`,
+///   allowing GPU optimizers (`GpuKfacOptimizer`, `GpuSpringOptimizer`, `GpuAdamOptimizer`) to
+///   update `d_params()` in-place in VRAM with zero host-device copies.
+/// - All batch methods auto-chunk internally over `DeviceArenaScope` (`ctx.arena()`) so arbitrary
+///   walker counts (`B = 4096` for `eval_jet_batch`/`eval_param_grad_batch`, `B = 65536+` for
+///   nonlocal ECP quadrature `eval_log_psi_batch`) execute in bounded VRAM on a 24 GB RTX 4090.
+template <typename T>
+class GpuWavefunction {
+ public:
+  virtual ~GpuWavefunction() = default;
+
+  // ---------------------------------------------------------------------------
+  // System & Parameter Introspection / VRAM Access
+  // ---------------------------------------------------------------------------
+  virtual const SystemSpec& system() const noexcept = 0;
+  virtual std::size_t num_states() const noexcept { return 1; }
+  virtual bool is_complex() const noexcept { return false; }
+  virtual bool full_det() const noexcept { return true; }
+  virtual std::size_t determinants() const noexcept { return 16; }
+
+  virtual std::size_t num_params() const noexcept = 0;
+  virtual const std::vector<ParamBlockMeta>& param_blocks() const noexcept = 0;
+
+  virtual T* d_params() noexcept = 0;
+  virtual const T* d_params() const noexcept = 0;
+
+  /// Upload FP64 host parameters `h_params[0..num_params()-1]` into `d_params()` (converting on-the-fly if `T = float`).
+  virtual void upload_params(CudaContext& ctx, const double* h_params) = 0;
+
+  /// Download `d_params()` into FP64 host buffer `h_params[0..num_params()-1]` (synchronizing `ctx`).
+  virtual void download_params(CudaContext& ctx, double* h_params) const = 0;
+
+  /// Typed host upload/download helpers (`T*`).
+  void upload_params_typed(CudaContext& ctx, const T* h_params) {
+    if (num_params() == 0) return;
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_params(), h_params, num_params() * sizeof(T),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    ctx.synchronize();
+  }
+
+  void download_params_typed(CudaContext& ctx, T* h_params) const {
+    if (num_params() == 0) return;
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_params, d_params(), num_params() * sizeof(T),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Auto-Chunking Configuration (Bounded Peak VRAM)
+  // ---------------------------------------------------------------------------
+  std::size_t log_psi_chunk_size() const noexcept { return log_psi_chunk_size_; }
+  std::size_t jet_chunk_size() const noexcept { return jet_chunk_size_; }
+  std::size_t vjp_chunk_size() const noexcept { return vjp_chunk_size_; }
+
+  void set_chunk_sizes(std::size_t log_psi_chunk,
+                       std::size_t jet_chunk,
+                       std::size_t vjp_chunk) noexcept {
+    if (log_psi_chunk > 0) log_psi_chunk_size_ = log_psi_chunk;
+    if (jet_chunk > 0) jet_chunk_size_ = jet_chunk;
+    if (vjp_chunk > 0) vjp_chunk_size_ = vjp_chunk;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. Batched Primal Log-Wavefunction (`B` up to `65536+`)
+  // ---------------------------------------------------------------------------
+  /// Evaluate `(sign, ln|Psi|)` for `B` walkers at `d_R` (`[B, 3 * N_e]` contiguous in VRAM).
+  /// `d_sign` (`[B]`, may be `nullptr` if caller only needs `ln|Psi|`) and `d_log_abs` (`[B]`).
+  virtual void eval_log_psi_batch(CudaContext& ctx,
+                                  std::size_t B,
+                                  const T* d_R,
+                                  T* d_sign,
+                                  T* d_log_abs) const = 0;
+
+  // ---------------------------------------------------------------------------
+  // 2. Batched Analytical Forward-Laplacian Jet (`Euclidean` & `metric_chol_LT`)
+  // ---------------------------------------------------------------------------
+  /// Evaluate `(sign, ln|Psi|, nabla_R ln|Psi|, Delta_R ln|Psi|)` for `B` walkers at `d_R` (`[B, 3 * N_e]`):
+  ///   - `d_sign`: `[B]` (may be `nullptr`)
+  ///   - `d_log_abs`: `[B]`
+  ///   - `d_grad_r`: `[B, 3 * N_e]` (`L_i^T nabla_{r_i} ln|Psi|` when `d_metric_chol_LT != nullptr`; may be `nullptr`)
+  ///   - `d_lap_r`: `[B]` (`sum_i Tr(M_i H_{r, i})` when `d_metric_chol_LT != nullptr`; may be `nullptr`)
+  ///   - `d_metric_chol_LT`: optional `[B, N_e, 9]` per-walker per-electron `3 x 3` Cholesky blocks `L_i`.
+  virtual void eval_jet_batch(CudaContext& ctx,
+                              std::size_t B,
+                              const T* d_R,
+                              T* d_sign,
+                              T* d_log_abs,
+                              T* d_grad_r,
+                              T* d_lap_r,
+                              const T* d_metric_chol_LT = nullptr) const = 0;
+
+  // ---------------------------------------------------------------------------
+  // 3. Batched Reverse-Mode Parameter VJP + Optional GPU P-SPRING `O` + Optional GPU KFAC Stats
+  // ---------------------------------------------------------------------------
+  /// Evaluate parameter gradients across `B` walkers at `d_R` (`[B, 3 * N_e]`):
+  ///   - `d_walker_weights`: `[B]` per-walker cotangent weights `w_b` (e.g. `2 * (E_clip[b] - mean) / B`;
+  ///     if `nullptr`, defaults to unit weight `1.0` per walker).
+  ///   - `d_grad_params_out`: `[num_params()]` overwritten (`=`) with `sum_{b=0}^{B-1} w_b * nabla_theta ln|Psi(R_b)|`
+  ///     (may be `nullptr` if caller only wants `d_spring_O_out` or `kfac_stats`).
+  ///   - `d_spring_O_out`: optional `[B, num_params()]` matrix in VRAM receiving UNWEIGHTED (unit-seed)
+  ///     per-walker sensitivities `O(b, p) = d(ln|Psi(R_b)|) / d(theta_p)` for `GpuSpringOptimizer`.
+  ///   - `kfac_stats`: optional `DeviceKfacStats<T>*` overwritten with batch-averaged unit-seed KFAC
+  ///     curvature factors `(A, G, diag)` across all `B` walkers (`variance = 0.5` `(1, 2)` convention).
+  ///   - `d_sign_out` / `d_log_abs_out`: optional `[B]` primal wavefunction outputs from the same forward pass.
+  virtual void eval_param_grad_batch_view(CudaContext& ctx,
+                                          std::size_t B,
+                                          const T* d_R,
+                                          const T* d_walker_weights,
+                                          T* d_grad_params_out,
+                                          DeviceMatrixView<T> d_spring_O_out,
+                                          DeviceKfacStats<T>* kfac_stats = nullptr,
+                                          T* d_sign_out = nullptr,
+                                          T* d_log_abs_out = nullptr) const = 0;
+
+  void eval_param_grad_batch(CudaContext& ctx,
+                             std::size_t B,
+                             const T* d_R,
+                             const T* d_walker_weights,
+                             T* d_grad_params_out,
+                             T* d_spring_O_out = nullptr,
+                             DeviceKfacStats<T>* kfac_stats = nullptr,
+                             T* d_sign_out = nullptr,
+                             T* d_log_abs_out = nullptr) const {
+    DeviceMatrixView<T> o_view =
+        (d_spring_O_out != nullptr) ? DeviceMatrixView<T>(d_spring_O_out, B, num_params())
+                                    : DeviceMatrixView<T>{};
+    eval_param_grad_batch_view(ctx, B, d_R, d_walker_weights, d_grad_params_out, o_view,
+                               kfac_stats, d_sign_out, d_log_abs_out);
+  }
+
+  void eval_param_grad_batch(CudaContext& ctx,
+                             std::size_t B,
+                             const T* d_R,
+                             const T* d_walker_weights,
+                             T* d_grad_params_out,
+                             DeviceMatrixView<T> d_spring_O_out,
+                             DeviceKfacStats<T>* kfac_stats = nullptr,
+                             T* d_sign_out = nullptr,
+                             T* d_log_abs_out = nullptr) const {
+    eval_param_grad_batch_view(ctx, B, d_R, d_walker_weights, d_grad_params_out, d_spring_O_out,
+                               kfac_stats, d_sign_out, d_log_abs_out);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Batched On-GPU Hartree-Fock Orbital-MSE Pretraining Loss & Parameter Gradient
+  // ---------------------------------------------------------------------------
+  /// Evaluate exact JAX `pretrain.py` / `Pretrainer::evaluate_loss_and_grad` orbital MSE loss and
+  /// parameter gradient across `B` walkers entirely in VRAM:
+  ///   - `d_R`: `[B, 3 * N_e]`
+  ///   - `d_target_alpha`: `[B, num_states(), N_alpha, N_alpha]` (`nullptr` if `N_alpha == 0`)
+  ///   - `d_target_beta`: `[B, num_states(), N_beta, N_beta]` (`nullptr` if `N_beta == 0`)
+  ///   - `d_grad_params_out`: `[num_params()]` overwritten (`=`) with `nabla_theta L_MSE` (if non-null)
+  /// Returns scalar batch MSE loss `L_MSE`.
+  virtual double eval_orbitals_mse_grad_batch(CudaContext& ctx,
+                                              std::size_t B,
+                                              const T* d_R,
+                                              const T* d_target_alpha,
+                                              const T* d_target_beta,
+                                              T* d_grad_params_out) const = 0;
+
+ protected:
+  std::size_t log_psi_chunk_size_ = 4096;
+  std::size_t jet_chunk_size_ = 256;
+  std::size_t vjp_chunk_size_ = 256;
+};
+
+}  // namespace ferminet::cuda

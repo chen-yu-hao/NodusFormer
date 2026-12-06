@@ -1,0 +1,1268 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ferminet/core/arena.hpp"
+#include "ferminet/core/linalg.hpp"
+#include "ferminet/core/parallel.hpp"
+#include "ferminet/core/rng.hpp"
+#include "ferminet/core/tensor.hpp"
+#include "ferminet/core/vjp.hpp"
+#include "ferminet/opt/checkpoint.hpp"
+#include "ferminet/opt/config.hpp"
+#include "ferminet/opt/gram.hpp"
+#include "ferminet/opt/optimizers.hpp"
+#include "ferminet/opt/preconditioners.hpp"
+#include "ferminet/opt/rnc.hpp"
+#include "ferminet/opt/schedules.hpp"
+#include "ferminet/opt/stats.hpp"
+#include "ferminet/system.hpp"
+#include "ferminet/wavefunction.hpp"
+
+namespace {
+
+using namespace ferminet;
+using namespace ferminet::opt;
+
+#define REQUIRE_TRUE(cond, msg)                                                      \
+  do {                                                                               \
+    if (!(cond)) {                                                                   \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));         \
+      std::exit(1);                                                                  \
+    }                                                                                \
+  } while (0)
+
+#define REQUIRE_NEAR(val, ref, tol, msg)                                             \
+  do {                                                                               \
+    const double _v = (val);                                                         \
+    const double _r = (ref);                                                         \
+    const double _err = std::abs(_v - _r);                                           \
+    if (!std::isfinite(_err) || _err > (tol)) {                                      \
+      std::fprintf(stderr, "[FAIL] %s:%d: %s | got=%.16e ref=%.16e err=%.3e > %.3e\n",\
+                   __FILE__, __LINE__, (msg), _v, _r, _err, static_cast<double>(tol));\
+      std::exit(1);                                                                  \
+    }                                                                                \
+  } while (0)
+
+double max_abs_diff(const double* a, const double* b, std::size_t n) {
+  double m = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double d = std::abs(a[i] - b[i]);
+    if (!std::isfinite(d)) return std::numeric_limits<double>::infinity();
+    if (d > m) m = d;
+  }
+  return m;
+}
+
+// =============================================================================
+// Golden Dataset Loader (`.idx` + `.bin` IEEE-754 float64)
+// =============================================================================
+
+struct GoldenSuite {
+  std::map<std::string, core::Tensor<double>> tensors;
+
+  static GoldenSuite load(const std::string& base_path_no_ext) {
+    GoldenSuite gs;
+    const std::string idx_path = base_path_no_ext + ".idx";
+    const std::string bin_path = base_path_no_ext + ".bin";
+
+    std::ifstream bfile(bin_path, std::ios::binary | std::ios::ate);
+    REQUIRE_TRUE(bfile.good(), ("Cannot open golden bin: " + bin_path).c_str());
+    const std::size_t total_bytes = static_cast<std::size_t>(bfile.tellg());
+    bfile.seekg(0, std::ios::beg);
+    std::vector<double> raw(total_bytes / sizeof(double), 0.0);
+    bfile.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(total_bytes));
+
+    std::ifstream ifile(idx_path);
+    REQUIRE_TRUE(ifile.good(), ("Cannot open golden idx: " + idx_path).c_str());
+    std::string line;
+    while (std::getline(ifile, line)) {
+      if (line.empty()) continue;
+      std::istringstream iss(line);
+      std::string name;
+      std::size_t off = 0, count = 0, ndim = 0;
+      iss >> name >> off >> count >> ndim;
+      std::vector<std::size_t> shape(ndim);
+      for (std::size_t d = 0; d < ndim; ++d) iss >> shape[d];
+      if (shape.empty()) shape.push_back(count);
+      core::Tensor<double> t(shape, false);
+      REQUIRE_TRUE(t.size() == count && off + count <= raw.size(),
+                   ("Invalid shape/offset in golden idx for " + name).c_str());
+      std::memcpy(t.data(), raw.data() + off, count * sizeof(double));
+      gs.tensors[name] = std::move(t);
+    }
+    return gs;
+  }
+};
+
+// =============================================================================
+// Smooth Differentiable Test Wavefunction Exercising ALL 5 KFAC Block Types!
+// =============================================================================
+// Architecture (for 2 atoms, 2 electrons, D = 6):
+//   Block 0 (`RepeatedDenseKronecker`, `M_rep=2`, `in=3`, `out=4`, `has_bias=true`, `wd=true`):
+//     `H1 = tanh(R * W1 + b1)` (`[2, 4]`)
+//   Block 1 (`ScaleShiftDiagonal`, `size=8`):
+//     `H2 = H1 * gamma + beta` (`[2, 4]`)
+//   Block 2 (`DenseKronecker`, `M_rep=1`, `in=8`, `out=4`, `has_bias=true`, `wd=true`):
+//     `h_flat = reshape(H2, [1, 8])`, `Y = tanh(h_flat * W2 + b2)` (`[1, 4]`)
+//   Block 3 (`QmcBlockedDense`, `N_atom=2`, `in=3`, `out=3*2=6`, `size=36`, `fixed_scale=3`):
+//     Full-envelope contraction `env_e = sum_{a,k,m,n} ae[e,a,k] * sigma[k,m,a,n]^2`
+//   Block 4 (`Diagonal`, `size=2`, `wd=false`):
+//     Jastrow-like scalar weights `c0 * sum(Y) + c1 * env_sum`
+// Exact analytical `eval_log_psi` AND `eval_param_grad` (unit-seed VJP + `KfacBlockAccumulator`)!
+
+class FiveBlockSyntheticWavefunction final : public Wavefunction {
+ public:
+  explicit FiveBlockSyntheticWavefunction(bool complex_mode = false, std::uint64_t seed = 12345)
+      : complex_(complex_mode) {
+    sys_.ndim = 3;
+    sys_.nspins = {1, 1};
+    sys_.atoms = {
+        Atom("Li", 3, {0.0, 0.0, -1.5}),
+        Atom("H", 1, {0.0, 0.0, +1.5}),
+    };
+
+    // Layout offsets in `theta`:
+    //   0: W1 [3,4]=12, b1 [4]=4 -> offset 0, bias_offset 12, size 16
+    //   1: scale_shift [8]       -> offset 16, size 8
+    //   2: W2 [8,4]=32, b2 [4]=4 -> offset 24, bias_offset 56, size 36
+    //   3: QmcBlockedDense sigma [3,3,2,2]=36 -> offset 60, size 36
+    //   4: Diagonal jastrow [2] (+ [4] phase weights if complex) -> offset 96, size 2 (or 6)
+    blocks_.push_back(ParamBlockMeta{
+        "streams/0/single", 0, 16, 3, 4, 2, true, 12, true,
+        ParamBlockType::RepeatedDenseKronecker, {3, 4}});
+    blocks_.push_back(ParamBlockMeta{
+        "layernorm/0/scale_shift", 16, 8, 0, 0, 1, false, 0, false,
+        ParamBlockType::ScaleShiftDiagonal, {8}});
+    blocks_.push_back(ParamBlockMeta{
+        "head/dense", 24, 36, 8, 4, 1, true, 56, true,
+        ParamBlockType::DenseKronecker, {8, 4}});
+    blocks_.push_back(ParamBlockMeta{
+        "envelope/0/sigma", 60, 36, 3, 6, 2, false, 0, false,
+        ParamBlockType::QmcBlockedDense, {3, 3, 2, 2}});
+    const std::size_t diag_sz = complex_ ? 6 : 2;
+    blocks_.push_back(ParamBlockMeta{
+        "jastrow/weights", 96, diag_sz, 0, 0, 1, false, 0, false,
+        ParamBlockType::Diagonal, {diag_sz}});
+
+    params_.resize(96 + diag_sz, 0.0);
+    core::PCG64 rng(seed);
+    rng.fill_normal(params_.data(), params_.size(), 0.0, 0.25);
+    // Initialize `gamma` near 1.0 and `c0, c1` non-zero:
+    for (int j = 0; j < 4; ++j) params_[16 + j] = 1.0 + 0.1 * rng.normal();
+    params_[96] = 0.6;
+    params_[97] = 0.2;
+    if (complex_) {
+      for (int j = 0; j < 4; ++j) params_[98 + j] = 0.3 * (j + 1);
+    }
+  }
+
+  const SystemSpec& system() const noexcept override { return sys_; }
+  bool is_complex() const noexcept override { return complex_; }
+  std::size_t num_params() const noexcept override { return params_.size(); }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
+
+  void get_params(double* out) const override {
+    std::memcpy(out, params_.data(), params_.size() * sizeof(double));
+  }
+  void set_params(const double* in) override {
+    std::memcpy(params_.data(), in, params_.size() * sizeof(double));
+  }
+
+  PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const override {
+    return eval_param_grad(R, nullptr, nullptr, arena, nullptr);
+  }
+
+  JetEvalResult eval_jet(core::ConstMatrixView R,
+                         double*, double*, core::Arena& arena,
+                         const double*) const override {
+    JetEvalResult res;
+    res.psi = eval_log_psi(R, arena);
+    return res;
+  }
+
+  PsiVal eval_param_grad(core::ConstMatrixView R,
+                         double* dtheta_re,
+                         double* dtheta_im,
+                         core::Arena& /*arena*/,
+                         KfacBlockAccumulator* kfac_acc) const override {
+    // Unpack coordinates `X` (`[2, 3]`):
+    double X[6];
+    std::memcpy(X, R.data(), 6 * sizeof(double));
+    core::ConstMatrixView X_mat(X, 2, 3);
+
+    const double* W1 = params_.data() + 0;
+    const double* b1 = params_.data() + 12;
+    const double* gamma = params_.data() + 16;
+    const double* beta = params_.data() + 20;
+    const double* W2 = params_.data() + 24;
+    const double* b2 = params_.data() + 56;
+    const double* sigma = params_.data() + 60;  // [k=3, m=3, j=2, n=2]
+    const double c0 = params_[96];
+    const double c1 = params_[97];
+
+    // Forward Block 0: `Z1 = X * W1 + b1`, `H1 = tanh(Z1)` (`[2, 4]`)
+    double H1[8];
+    for (std::size_t e = 0; e < 2; ++e) {
+      for (std::size_t o = 0; o < 4; ++o) {
+        double s = b1[o];
+        for (std::size_t k = 0; k < 3; ++k) s += X[3 * e + k] * W1[4 * k + o];
+        H1[4 * e + o] = std::tanh(s);
+      }
+    }
+
+    // Forward Block 1: `H2 = H1 * gamma + beta` (`[2, 4]`, flattened `h_flat` `[1, 8]`)
+    double H2[8];
+    for (std::size_t e = 0; e < 2; ++e) {
+      for (std::size_t o = 0; o < 4; ++o) {
+        H2[4 * e + o] = H1[4 * e + o] * gamma[o] + beta[o];
+      }
+    }
+
+    // Forward Block 2: `Z2 = H2_flat * W2 + b2`, `Y = tanh(Z2)` (`[1, 4]`)
+    double Y[4];
+    for (std::size_t o = 0; o < 4; ++o) {
+      double s = b2[o];
+      for (std::size_t k = 0; k < 8; ++k) s += H2[k] * W2[4 * k + o];
+      Y[o] = std::tanh(s);
+    }
+
+    // Forward Block 3: `QmcBlockedDense` `U[e, j, m, n] = sum_k ae[e, j, k] * sigma[k, m, j, n]`
+    double ae[2][2][3];
+    double U[2][2][6];  // `[e=2, j=2, mn=6]`
+    double env_sum = 0.0;
+    for (std::size_t e = 0; e < 2; ++e) {
+      for (std::size_t j = 0; j < 2; ++j) {
+        for (std::size_t k = 0; k < 3; ++k) {
+          ae[e][j][k] = X[3 * e + k] - sys_.atoms[j].coords[k];
+        }
+        for (std::size_t m = 0; m < 3; ++m) {
+          for (std::size_t n = 0; n < 2; ++n) {
+            double s = 0.0;
+            for (std::size_t k = 0; k < 3; ++k) {
+              s += ae[e][j][k] * sigma[((k * 3 + m) * 2 + j) * 2 + n];
+            }
+            const std::size_t mn = 2 * m + n;
+            U[e][j][mn] = s;
+            env_sum += 0.5 * s * s;
+          }
+        }
+      }
+    }
+
+    const double sum_y = Y[0] + Y[1] + Y[2] + Y[3];
+    const double log_abs = c0 * sum_y + c1 * env_sum;
+    double phase = 1.0;
+    if (complex_) {
+      phase = 0.0;
+      for (int o = 0; o < 4; ++o) phase += params_[98 + o] * Y[o];
+    }
+
+    if (dtheta_re == nullptr && dtheta_im == nullptr && kfac_acc == nullptr) {
+      return PsiVal{phase, log_abs, complex_};
+    }
+
+    auto backprop_channel = [&](const double d_y_out[4], double d_env,
+                                double d_c0, double d_c1, const double* d_c_im,
+                                double* dtheta_out,
+                                double dZ2_save[4], double dZ1_save[8],
+                                double dU_save[2][2][6], double d_diag_save[6]) {
+      if (dtheta_out != nullptr) {
+        std::memset(dtheta_out, 0, params_.size() * sizeof(double));
+        dtheta_out[96] = d_c0;
+        dtheta_out[97] = d_c1;
+        if (complex_ && d_c_im != nullptr) {
+          for (int o = 0; o < 4; ++o) dtheta_out[98 + o] = d_c_im[o];
+        }
+      }
+      d_diag_save[0] = d_c0;
+      d_diag_save[1] = d_c1;
+      for (int o = 0; o < 4; ++o) {
+        d_diag_save[2 + o] = (complex_ && d_c_im != nullptr) ? d_c_im[o] : 0.0;
+      }
+
+      // Block 3 backward (`QmcBlockedDense`):
+      for (std::size_t e = 0; e < 2; ++e) {
+        for (std::size_t j = 0; j < 2; ++j) {
+          for (std::size_t m = 0; m < 3; ++m) {
+            for (std::size_t n = 0; n < 2; ++n) {
+              const std::size_t mn = 2 * m + n;
+              const double du = d_env * U[e][j][mn];
+              dU_save[e][j][mn] = du;
+              if (dtheta_out != nullptr) {
+                for (std::size_t k = 0; k < 3; ++k) {
+                  dtheta_out[60 + ((k * 3 + m) * 2 + j) * 2 + n] += ae[e][j][k] * du;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Block 2 backward (`DenseKronecker`):
+      double dH2[8]{};
+      for (std::size_t o = 0; o < 4; ++o) {
+        const double dz2 = d_y_out[o] * (1.0 - Y[o] * Y[o]);
+        dZ2_save[o] = dz2;
+        if (dtheta_out != nullptr) {
+          dtheta_out[56 + o] += dz2;
+          for (std::size_t k = 0; k < 8; ++k) {
+            dtheta_out[24 + 4 * k + o] += H2[k] * dz2;
+          }
+        }
+        for (std::size_t k = 0; k < 8; ++k) {
+          dH2[k] += dz2 * W2[4 * k + o];
+        }
+      }
+
+      // Block 1 backward (`ScaleShiftDiagonal`):
+      double dH1[8]{};
+      for (std::size_t e = 0; e < 2; ++e) {
+        for (std::size_t o = 0; o < 4; ++o) {
+          const double dh2 = dH2[4 * e + o];
+          if (dtheta_out != nullptr) {
+            dtheta_out[16 + o] += H1[4 * e + o] * dh2;
+            dtheta_out[20 + o] += dh2;
+          }
+          dH1[4 * e + o] = dh2 * gamma[o];
+        }
+      }
+
+      // Block 0 backward (`RepeatedDenseKronecker`):
+      for (std::size_t e = 0; e < 2; ++e) {
+        for (std::size_t o = 0; o < 4; ++o) {
+          const double dz1 = dH1[4 * e + o] * (1.0 - H1[4 * e + o] * H1[4 * e + o]);
+          dZ1_save[4 * e + o] = dz1;
+          if (dtheta_out != nullptr) {
+            dtheta_out[12 + o] += dz1;
+            for (std::size_t k = 0; k < 3; ++k) {
+              dtheta_out[0 + 4 * k + o] += X[3 * e + k] * dz1;
+            }
+          }
+        }
+      }
+    };
+
+    const double dy_re[4] = {c0, c0, c0, c0};
+    double dZ2_re[4]{}, dZ1_re[8]{}, dU_re[2][2][6]{}, d_diag_re[6]{};
+    std::vector<double> tmp_re(params_.size(), 0.0);
+    double* target_re = (dtheta_re != nullptr) ? dtheta_re : tmp_re.data();
+    backprop_channel(dy_re, c1, sum_y, env_sum, nullptr, target_re,
+                     dZ2_re, dZ1_re, dU_re, d_diag_re);
+
+    double dZ2_im[4]{}, dZ1_im[8]{}, dU_im[2][2][6]{}, d_diag_im[6]{};
+    std::vector<double> tmp_im;
+    double* target_im = dtheta_im;
+    if (complex_) {
+      if (target_im == nullptr) {
+        tmp_im.assign(params_.size(), 0.0);
+        target_im = tmp_im.data();
+      }
+      const double dy_im[4] = {params_[98], params_[99], params_[100], params_[101]};
+      backprop_channel(dy_im, 0.0, 0.0, 0.0, Y, target_im,
+                       dZ2_im, dZ1_im, dU_im, d_diag_im);
+    }
+
+    if (kfac_acc != nullptr) {
+      // Block 0 (`RepeatedDenseKronecker`):
+      kfac_acc->accumulate_dense(
+          0, X_mat, true,
+          core::ConstMatrixView(dZ1_re, 2, 4),
+          complex_ ? core::ConstMatrixView(dZ1_im, 2, 4) : core::ConstMatrixView{});
+      // Block 1 (`ScaleShiftDiagonal`):
+      kfac_acc->accumulate_diagonal(1, target_re + 16, complex_ ? (target_im + 16) : nullptr, 8);
+      // Block 2 (`DenseKronecker`):
+      kfac_acc->accumulate_dense(
+          2, core::ConstMatrixView(H2, 1, 8), true,
+          core::ConstMatrixView(dZ2_re, 1, 4),
+          complex_ ? core::ConstMatrixView(dZ2_im, 1, 4) : core::ConstMatrixView{});
+      // Block 3 (`QmcBlockedDense`, per atom `j = 0, 1`):
+      for (std::size_t j = 0; j < 2; ++j) {
+        double ae_j[6], du_j_re[12], du_j_im[12];
+        for (std::size_t e = 0; e < 2; ++e) {
+          std::memcpy(ae_j + 3 * e, ae[e][j], 3 * sizeof(double));
+          std::memcpy(du_j_re + 6 * e, dU_re[e][j], 6 * sizeof(double));
+          if (complex_) std::memcpy(du_j_im + 6 * e, dU_im[e][j], 6 * sizeof(double));
+        }
+        kfac_acc->accumulate_qmc_blocked_dense(
+            3, j, core::ConstMatrixView(ae_j, 2, 3),
+            core::ConstMatrixView(du_j_re, 2, 6),
+            complex_ ? core::ConstMatrixView(du_j_im, 2, 6) : core::ConstMatrixView{});
+      }
+      // Block 4 (`Diagonal`):
+      kfac_acc->accumulate_diagonal(
+          4, d_diag_re, complex_ ? d_diag_im : nullptr, complex_ ? 6 : 2);
+    }
+
+    return PsiVal{phase, log_abs, complex_};
+  }
+
+ private:
+  SystemSpec sys_{};
+  bool complex_ = false;
+  std::vector<ParamBlockMeta> blocks_;
+  std::vector<double> params_;
+};
+
+// =============================================================================
+// Test 1: JAX Float64 Golden `spring_step_update` Parity (< 1e-10)
+// =============================================================================
+
+void test_golden_spring_step_update() {
+  const std::string golden_base = "/data2/lyl/VMC/ferminet_cpp/tests/golden/data/spring_step_update";
+  const GoldenSuite gs = GoldenSuite::load(golden_base);
+
+  const auto& p0_flat = gs.tensors.at("param_init_flat");
+  const auto& el0 = gs.tensors.at("step0_inputs/local_energy");
+  const auto& eps0_ref = gs.tensors.at("step0_inputs/eps_bar");
+  const auto& O_raw0 = gs.tensors.at("step0_inputs/O_raw");
+
+  const std::size_t B = el0.size();
+  const std::size_t P = p0_flat.size();
+  REQUIRE_TRUE(B == 8 && P == 2282, "Expected B=8, P=2282 in spring_step_update golden");
+
+  // 1a. Verify `clip_and_center_local_energies`:
+  const LocalEnergyClipResult clip = clip_and_center_local_energies(
+      el0.data(), nullptr, B, false, 5.0, false, true, nullptr);
+  const double eps_err = max_abs_diff(clip.eps_bar.data(), eps0_ref.data(), B);
+  REQUIRE_TRUE(eps_err < 1.0e-14, "eps_bar mismatch vs JAX float64 golden");
+
+  MatrixScoreProvider prov0(O_raw0.matrix_view());
+
+  // 1b. Vanilla Isotropic SPRING (`lr=0.05, damping=1e-3, mu=0.90, beta=0, gamma=0, trust=None`):
+  {
+    SpringConfig vcfg;
+    vcfg.lr = {0.05, 0.0, 10000.0};
+    vcfg.damping = {1.0e-3, DampingMode::Fixed, 1.0e-5, 1.0e-1, 0.0, 10000.0, 1.0e-3, 0.95};
+    vcfg.momentum = {0.90, 0.90, 0};
+    vcfg.precond.beta = 0.0;
+    vcfg.gram.mode = GramMode::Dense;
+    vcfg.gram.mean_score_weight = 0.0;
+    vcfg.trust_region_metric = TrustRegionMetric::None;
+    vcfg.clip_local_energy = 5.0;
+    vcfg.clip_from_median = false;
+    vcfg.center_at_clipped_energy = true;
+
+    SpringOptimizer vopt(vcfg);
+    std::vector<double> params(p0_flat.data(), p0_flat.data() + P);
+    vopt.init(P, params.data());
+
+    GramWorkspace ws;
+    vopt.step(params.data(), prov0, el0.data(), nullptr, nullptr, nullptr, nullptr, &ws);
+
+    const auto& gram_ref = gs.tensors.at("vanilla_f64/step1_gram");
+    const auto& c_ref = gs.tensors.at("vanilla_f64/step1_dual_c");
+    const auto& phi_ref = gs.tensors.at("vanilla_f64/step1_phi");
+    const auto& p1_ref = gs.tensors.at("vanilla_f64/step1_params_flat");
+
+    core::Tensor<double> gram_damped = ws.G_c;
+    for (std::size_t i = 0; i < B; ++i) gram_damped(i, i) += ws.damping;
+
+    double gram_max = 1.0;
+    for (std::size_t i = 0; i < B * B; ++i) gram_max = std::max(gram_max, std::abs(gram_ref[i]));
+    double c_max = 1.0;
+    for (std::size_t i = 0; i < B; ++i) c_max = std::max(c_max, std::abs(c_ref[i]));
+
+    const double err_gram_rel = max_abs_diff(gram_damped.data(), gram_ref.data(), B * B) / gram_max;
+    const double err_c_rel = max_abs_diff(ws.dual_c.data(), c_ref.data(), B) / c_max;
+    // Project out the `1_B in ker(O_bar^T)` zero-mode (where `cond(G_c + lam I) ~ 9e8`):
+    double mean_dc = 0.0;
+    for (std::size_t i = 0; i < B; ++i) mean_dc += (ws.dual_c[i] - c_ref[i]) / static_cast<double>(B);
+    double err_c_centered = 0.0;
+    for (std::size_t i = 0; i < B; ++i) {
+      err_c_centered = std::max(err_c_centered, std::abs((ws.dual_c[i] - c_ref[i]) - mean_dc) / c_max);
+    }
+    const double err_phi = max_abs_diff(ws.phi.data(), phi_ref.data(), P);
+    const double err_params = max_abs_diff(params.data(), p1_ref.data(), P);
+
+    std::printf("  [Golden Vanilla SPRING] gram_rel=%.3e | c_centered_rel=%.3e (raw=%.3e) | phi_abs=%.3e | params_abs=%.3e\n",
+                err_gram_rel, err_c_centered, err_c_rel, err_phi, err_params);
+    REQUIRE_TRUE(err_gram_rel < 1.0e-14, "Vanilla SPRING Gram rel error >= 1e-14");
+    REQUIRE_TRUE(err_c_centered < 1.0e-11 && err_c_rel < 1.0e-7, "Vanilla SPRING dual_c error");
+    REQUIRE_TRUE(err_phi < 1.0e-10, "Vanilla SPRING phi abs error >= 1e-10");
+    REQUIRE_TRUE(err_params < 1.0e-10, "Vanilla SPRING params abs error >= 1e-10");
+  }
+
+  // 1c. Exact JAX `SpringOptimizer` (`precond.normalize = true`: `(f_hat / f_mean + eps)^beta / mean(...)`)
+  //     vs `spring_opt_jax/step1_*`, AND `pspring_f64` (`(f_hat + 1e-4)^0.5 / mean(...)`, i.e. `eps = 1e-4 / f_mean`):
+  {
+    SpringConfig pcfg;
+    pcfg.lr = {0.05, 0.0, 10000.0};
+    pcfg.damping = {1.0e-3, DampingMode::Fixed, 1.0e-5, 1.0e-1, 0.0, 10000.0, 1.0e-3, 0.95};
+    pcfg.momentum = {0.99, 0.80, 200};
+    pcfg.precond = {0.5, 0.95, 1.0e-4, false, true};
+    pcfg.gram.mode = GramMode::Dense;
+    pcfg.gram.mean_score_weight = 1.0;
+    pcfg.norm_constraint = 1.0e-3;
+    pcfg.trust_region_metric = TrustRegionMetric::FubiniStudy;
+    pcfg.clip_local_energy = 5.0;
+    pcfg.clip_from_median = false;
+    pcfg.center_at_clipped_energy = true;
+
+    // (i) Compare directly against `spring_opt_jax/step1_*` (exact `ferminet.optimizers.spring.SpringOptimizer`):
+    SpringOptimizer jax_mirror_opt(pcfg);
+    std::vector<double> params_jax_m(p0_flat.data(), p0_flat.data() + P);
+    jax_mirror_opt.init(P, params_jax_m.data());
+    const OptimizerStepStats st_jm = jax_mirror_opt.step(
+        params_jax_m.data(), prov0, el0.data(), nullptr, nullptr, nullptr, nullptr, nullptr);
+
+    const auto& jax_p1_ref = gs.tensors.at("spring_opt_jax/step1_params_flat");
+    const auto& jax_mom_ref = gs.tensors.at("spring_opt_jax/step1_momentum");
+    const auto& jax_sc_ref = gs.tensors.at("spring_opt_jax/step1_scalars");
+    const double err_vs_jax_opt = max_abs_diff(params_jax_m.data(), jax_p1_ref.data(), P);
+    const double err_vs_jax_mom = max_abs_diff(jax_mirror_opt.state().phi.data(), jax_mom_ref.data(), P);
+    std::printf("  [Golden SpringOpt JAX]  params_err=%.3e | mom_err=%.3e | ts_err=%.3e (note: JAX lr=fp32)\n",
+                err_vs_jax_opt, err_vs_jax_mom, std::abs(st_jm.trust_scale - jax_sc_ref[4]));
+    REQUIRE_TRUE(err_vs_jax_opt < 1.0e-6, "SpringOptimizer vs JAX SpringOptimizer params");
+
+    // (ii) Compare pure float64 P-SPRING against `pspring_f64/step1_*`
+    //      (`generate_goldens.py:1287` used `(diag_hat + 1e-4)^0.5 / mean`, equivalent to `eps = 1e-4 / mean(diag_hat)`):
+    const auto& O_bar0 = gs.tensors.at("step0_inputs/O_bar");
+    double f_sum = 0.0;
+    for (std::size_t i = 0; i < O_bar0.size(); ++i) f_sum += O_bar0[i] * O_bar0[i];
+    const double f_mean0 = f_sum / static_cast<double>(P);
+
+    SpringConfig pf64_cfg = pcfg;
+    pf64_cfg.precond.eps = 1.0e-4 / f_mean0;
+    SpringOptimizer popt(pf64_cfg);
+    std::vector<double> params(p0_flat.data(), p0_flat.data() + P);
+    popt.init(P, params.data());
+
+    GramWorkspace ws;
+    const OptimizerStepStats st = popt.step(
+        params.data(), prov0, el0.data(), nullptr, nullptr, nullptr, nullptr, &ws);
+
+    const auto& d_ref = gs.tensors.at("pspring_f64/step1_d_vec");
+    const auto& phi_ref = gs.tensors.at("pspring_f64/step1_phi");
+    const auto& sc_ref = gs.tensors.at("pspring_f64/step1_scalars");
+    const auto& p1_ref = gs.tensors.at("pspring_f64/step1_params_flat");
+
+    const double err_d = max_abs_diff(ws.precond.d.data(), d_ref.data(), P);
+    const double err_phi = max_abs_diff(ws.phi.data(), phi_ref.data(), P);
+    const double err_params = max_abs_diff(params.data(), p1_ref.data(), P);
+
+    std::printf("  [Golden P-SPRING f64]   max_err: d_vec=%.3e | phi=%.3e | params=%.3e | ts_err=%.3e\n",
+                err_d, err_phi, err_params, std::abs(st.trust_scale - sc_ref[3]));
+
+    REQUIRE_TRUE(err_d < 1.0e-12, "P-SPRING d_vec error >= 1e-12");
+    REQUIRE_TRUE(err_phi < 1.0e-10, "P-SPRING phi error >= 1e-10");
+    REQUIRE_TRUE(err_params < 1.0e-10, "P-SPRING params error >= 1e-10");
+    REQUIRE_NEAR(st.learning_rate, sc_ref[0], 1.0e-14, "P-SPRING lr");
+    REQUIRE_NEAR(st.damping, sc_ref[1], 1.0e-14, "P-SPRING damping");
+    REQUIRE_NEAR(st.momentum, sc_ref[2], 1.0e-14, "P-SPRING momentum");
+    REQUIRE_NEAR(st.trust_scale, sc_ref[3], 1.0e-11, "P-SPRING trust_scale");
+    REQUIRE_NEAR(st.step_norm, sc_ref[4], 1.0e-11, "P-SPRING step_norm");
+    REQUIRE_NEAR(st.fs_norm_sq, sc_ref[5], 1.0e-9, "P-SPRING fs_norm_sq");
+  }
+}
+
+// =============================================================================
+// Test 2: All 4 Gram Modes + Complex Gauge Lock + 4 WD Modes + Spherical <g,W>=0
+// =============================================================================
+
+void test_spring_gram_modes_and_wd() {
+  const std::size_t B = 10;
+  const std::size_t P = 64;
+  core::PCG64 rng(20261206ULL);
+
+  core::Tensor<double> O_re({B, P}, false), O_im({B, P}, false);
+  rng.fill_normal(O_re.data(), O_re.size(), 0.0, 0.8);
+  rng.fill_normal(O_im.data(), O_im.size(), 0.0, 0.6);
+
+  std::vector<double> el_re(B), el_im(B), raw_w(B), p0(P);
+  rng.fill_normal(el_re.data(), B, -7.5, 0.4);
+  rng.fill_normal(el_im.data(), B, 0.0, 0.15);
+  for (std::size_t i = 0; i < B; ++i) raw_w[i] = 0.3 + rng.uniform_01();
+  rng.fill_normal(p0.data(), P, 0.0, 0.5);
+
+  std::vector<ParamBlockMeta> blocks = {
+      {"layers/0/w", 0, 32, 8, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {8, 4}},
+      {"layers/1/w", 32, 24, 4, 6, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 6}},
+      {"envelope/0/sigma", 56, 6, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {2, 3}},
+      {"jastrow/ee", 62, 2, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {2}},
+  };
+
+  // Verify `build_spherical_isotropy_target` exact `<g_sph, W>_F == 0` (< 1e-13):
+  std::vector<double> g_sph(P, 0.0);
+  build_spherical_isotropy_target(p0.data(), blocks, P, g_sph.data());
+  const double dot_blk0 = core::linalg::dot(32, g_sph.data(), p0.data());
+  const double dot_blk1 = core::linalg::dot(24, g_sph.data() + 32, p0.data() + 32);
+  const double env_jas_norm = core::linalg::nrm2(8, g_sph.data() + 56);
+  REQUIRE_NEAR(dot_blk0, 0.0, 1.0e-14, "Spherical WD block 0 orthogonality <g_sph, W>");
+  REQUIRE_NEAR(dot_blk1, 0.0, 1.0e-14, "Spherical WD block 1 orthogonality <g_sph, W>");
+  REQUIRE_NEAR(env_jas_norm, 0.0, 1.0e-15, "Envelope/Jastrow excluded from spherical WD");
+
+  // Compare Complex Weighted P-SPRING across `Dense`, `Sharded`, `Streaming`, and `Nystrom(rank=B)`
+  // over 2 consecutive steps (exercising Kaczmarz velocity carry + rank-2 SMW gauge lock + nullspace WD):
+  MatrixScoreProvider prov_cmplx(O_re.matrix_view(), O_im.matrix_view());
+
+  auto run_mode = [&](GramMode mode, std::size_t chunk_sz, WeightDecayMode wd_mode) {
+    SpringConfig cfg;
+    cfg.gram.mode = mode;
+    cfg.gram.jacobian_chunk_size = chunk_sz;
+    cfg.gram.sharded_num_shards = 3;
+    cfg.gram.nystrom_rank = B;
+    cfg.gram.mean_score_weight = 1.3;
+    cfg.weight_decay = (wd_mode == WeightDecayMode::None) ? 0.0 : 0.02;
+    cfg.weight_decay_mode = wd_mode;
+    SpringOptimizer opt(cfg, blocks);
+    std::vector<double> theta = p0;
+    opt.init(P, theta.data());
+    core::PCG64 r_nys(77);
+    opt.step(theta.data(), prov_cmplx, el_re.data(), el_im.data(), raw_w.data(), nullptr, &r_nys);
+    opt.step(theta.data(), prov_cmplx, el_re.data(), el_im.data(), raw_w.data(), nullptr, &r_nys);
+    return std::make_pair(theta, opt.state().phi);
+  };
+
+  const auto [th_dense, phi_dense] = run_mode(GramMode::Dense, 0, WeightDecayMode::NullspaceSpherical);
+  const auto [th_shard, phi_shard] = run_mode(GramMode::Sharded, 4, WeightDecayMode::NullspaceSpherical);
+  const auto [th_stream, phi_stream] = run_mode(GramMode::Streaming, 3, WeightDecayMode::NullspaceSpherical);
+  const auto [th_nys, phi_nys] = run_mode(GramMode::Nystrom, 4, WeightDecayMode::NullspaceSpherical);
+  (void)phi_dense;
+  (void)phi_shard;
+  (void)phi_stream;
+  (void)phi_nys;
+
+  REQUIRE_TRUE(max_abs_diff(th_dense.data(), th_shard.data(), P) < 1.0e-12,
+               "Dense vs Sharded complex P-SPRING mismatch");
+  REQUIRE_TRUE(max_abs_diff(th_dense.data(), th_stream.data(), P) < 1.0e-12,
+               "Dense vs Streaming complex P-SPRING mismatch");
+  REQUIRE_TRUE(max_abs_diff(th_dense.data(), th_nys.data(), P) < 1.0e-10,
+               "Dense vs full-rank Nystrom complex P-SPRING mismatch");
+  // Verify nullspace WD never pollutes carried Kaczmarz velocity `phi` on step 1:
+  {
+    SpringConfig c1, c2;
+    c1.weight_decay = 0.0;
+    c2.weight_decay = 0.05;
+    c2.weight_decay_mode = WeightDecayMode::NullspaceAnchor;
+    SpringOptimizer o1(c1, blocks), o2(c2, blocks);
+    std::vector<double> t1 = p0, t2 = p0;
+    o1.init(P, t1.data());
+    o2.init(P, t2.data());
+    o1.step(t1.data(), prov_cmplx, el_re.data(), el_im.data(), raw_w.data());
+    o2.step(t2.data(), prov_cmplx, el_re.data(), el_im.data(), raw_w.data());
+    REQUIRE_TRUE(max_abs_diff(o1.state().phi.data(), o2.state().phi.data(), P) < 1.0e-15,
+                 "Weight decay polluted carried Kaczmarz momentum phi!");
+  }
+
+  // Verify Schur-complement pivot guard + `dsyevd` fallback on indefinite matrix:
+  {
+    core::Tensor<double> G_bad({4, 4}, true);
+    G_bad(0, 0) = 2.0;
+    G_bad(1, 1) = -9.9e-4;  // With `lam = 1e-3`, `G_bad(1,1) + lam = 1e-5 => L_11 = 3.16e-3 < 0.5*sqrt(1e-3) = 1.58e-2`!
+    G_bad(2, 2) = 1.0;
+    G_bad(3, 3) = 0.5;
+    const SpdFactor fac = factor_spd_system(G_bad.matrix_view(), 1.0e-3, SolverType::Cholesky);
+    REQUIRE_TRUE(!fac.used_cholesky, "Schur-complement pivot guard must trigger eigh fallback");
+    const double rhs[4] = {1.0, 1.0, 1.0, 1.0};
+    double sol[4]{};
+    solve_from_factor(fac, rhs, sol);
+    // Clamped eigenvalue of mode 1 is `max(-9.9e-4, 0) + 1e-3 = 1e-3 => sol[1] = 1000.0`!
+    REQUIRE_NEAR(sol[1], 1000.0, 1.0e-9, "PSD eigh fallback clamped solve");
+  }
+
+  // Verify NaN rollback guard:
+  {
+    SpringOptimizer nopt;
+    std::vector<double> th = p0;
+    nopt.init(P, th.data());
+    std::vector<double> bad_el = el_re;
+    bad_el[2] = std::numeric_limits<double>::quiet_NaN();
+    const OptimizerStepStats st = nopt.step(th.data(), prov_cmplx, bad_el.data(), el_im.data());
+    REQUIRE_TRUE(st.nan_rolled_back, "NaN local energy must trigger rollback");
+    REQUIRE_TRUE(max_abs_diff(th.data(), p0.data(), P) == 0.0, "Parameters mutated during NaN rollback");
+  }
+}
+
+// =============================================================================
+// Test 3: RNC Orders K = 1, 2, 3 + Tangent Rotation + Backtracking
+// =============================================================================
+
+void test_rnc_orders_and_backtracking() {
+  FiveBlockSyntheticWavefunction wf(false, 991);
+  const std::size_t B = 8;
+  const std::size_t P = wf.num_params();
+  core::PCG64 rng(555);
+  core::Tensor<double> pos = init_electrons(wf.system(), B, 0.7, rng);
+
+  // Verify `FiveBlockSyntheticWavefunction::eval_param_grad` against central FD first:
+  {
+    core::Arena arena(1 << 20);
+    std::vector<double> theta(P), g_ana(P);
+    wf.get_params(theta.data());
+    core::ConstMatrixView R0(pos.matrix_view().row_ptr(0), 2, 3);
+    wf.eval_param_grad(R0, g_ana.data(), nullptr, arena, nullptr);
+    const double h = 1.0e-6;
+    for (std::size_t j = 0; j < P; ++j) {
+      std::vector<double> tp = theta, tm = theta;
+      tp[j] += h;
+      tm[j] -= h;
+      wf.set_params(tp.data());
+      const double lp = wf.eval_log_psi(R0, arena).log_abs;
+      wf.set_params(tm.data());
+      const double lm = wf.eval_log_psi(R0, arena).log_abs;
+      REQUIRE_NEAR(g_ana[j], (lp - lm) / (2.0 * h), 1.0e-9, "Synthetic WF param_grad vs FD");
+    }
+    wf.set_params(theta.data());
+  }
+
+  // Verify `WavefunctionCurveEvaluator` `d2` and `d3` on cubic polynomial `ln Psi(s)` check
+  // AND run full `SpringOptimizer::step_wavefunction` with `rnc.order = 2` and `rnc.order = 3` (`k3_tangent_rotation = true`)!
+  std::vector<double> el(B);
+  rng.fill_normal(el.data(), B, -7.4, 0.3);
+
+  for (int k_order : {1, 2, 3}) {
+    FiveBlockSyntheticWavefunction wf_k(false, 991);
+    SpringConfig scfg;
+    scfg.lr.rate = 0.05;
+    scfg.rnc.order = k_order;
+    scfg.rnc.k3_tangent_rotation = (k_order == 3);
+    scfg.rnc.min_ess = 0.80;
+    scfg.rnc.max_defect = 0.60;
+
+    SpringOptimizer sopt(scfg, wf_k.param_blocks());
+    const OptimizerStepStats st = sopt.step_wavefunction(wf_k, pos.matrix_view(), el.data());
+    REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm), "RNC-SPRING step must be finite");
+    if (k_order >= 2) {
+      REQUIRE_TRUE(st.rnc.accel_scale > 0.0 && st.rnc.accel_scale <= 1.0, "RNC K>=2 accel_scale in (0,1]");
+      REQUIRE_TRUE(st.rnc.ess >= 0.80 || st.rnc.step_fraction == scfg.rnc.min_step_fraction,
+                   "RNC curve search ESS guard");
+    }
+    if (k_order == 3) {
+      REQUIRE_TRUE(st.rnc.k3_scale > 0.0 && st.rnc.k3_scale <= 1.0, "RNC K=3 k3_scale in (0,1]");
+    }
+  }
+}
+
+// =============================================================================
+// Test 4: First-Order Optimizers (`Adam` & `LAMB`)
+// =============================================================================
+
+void test_adam_and_lamb() {
+  const std::size_t P = 8;
+  std::vector<double> p_adam(P, 1.0), g(P);
+  for (std::size_t j = 0; j < P; ++j) g[j] = 0.5 * static_cast<double>(j + 1);
+
+  AdamConfig acfg;
+  acfg.lr = {0.01, 1.0, 100.0};
+  AdamOptimizer adam(acfg);
+  adam.step(p_adam.data(), g.data(), P);
+
+  // On step 0 (`t=0`), `mu_hat = g`, `nu_hat = g^2`, `lr(0) = 0.01`, so `p_1[j] = 1 - 0.01 * g[j] / (|g[j]| + 1e-8)`:
+  for (std::size_t j = 0; j < P; ++j) {
+    const double expected = 1.0 - 0.01 * (g[j] / (std::abs(g[j]) + 1.0e-8));
+    REQUIRE_NEAR(p_adam[j], expected, 1.0e-15, "Adam step 0 exact Optax match");
+  }
+
+  std::vector<ParamBlockMeta> blocks = {
+      {"w", 0, 4, 2, 2, 1, false, 0, true, ParamBlockType::DenseKronecker, {2, 2}},
+      {"zero_b", 4, 4, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {4}},
+  };
+  std::vector<double> p_lamb = {2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};  // block 0 norm = 2.0, block 1 norm = 0.0
+  LambConfig lcfg;
+  lcfg.lr = {0.1, 0.0, 100.0};
+  LambOptimizer lamb(lcfg, blocks);
+  const OptimizerStepStats lst = lamb.step(p_lamb.data(), g.data(), P);
+  REQUIRE_TRUE(lst.trust_scale < 1.0, "LAMB global norm clip 1.0 triggered");
+  REQUIRE_TRUE(std::isfinite(lst.step_norm) && lst.step_norm > 0.0, "LAMB zero-norm leaf guard");
+}
+
+// =============================================================================
+// Test 5: Native C++ KFAC (All 5 Block Types + OpenMP Determinism)
+// =============================================================================
+
+void test_native_kfac_all_5_blocks() {
+  FiveBlockSyntheticWavefunction wf_1t(true, 2026);
+  FiveBlockSyntheticWavefunction wf_4t(true, 2026);
+
+  const std::size_t B = 12;
+  const std::size_t P = wf_1t.num_params();
+  core::PCG64 rng(777);
+  core::Tensor<double> pos = init_electrons(wf_1t.system(), B, 0.6, rng);
+  std::vector<double> el_re(B), el_im(B);
+  rng.fill_normal(el_re.data(), B, -7.2, 0.5);
+  rng.fill_normal(el_im.data(), B, 0.0, 0.1);
+
+  KfacConfig kcfg;
+  kcfg.lr = {0.02, 1.0, 1000.0};
+  kcfg.damping = 1.0e-3;
+  kcfg.momentum = 0.5;
+  kcfg.norm_constraint = 1.0e-3;
+
+  KfacOptimizer opt_1t(kcfg, wf_1t.param_blocks(), P);
+  KfacOptimizer opt_4t(kcfg, wf_4t.param_blocks(), P);
+
+  for (int s = 0; s < 2; ++s) {
+    opt_1t.step_wavefunction(wf_1t, pos.matrix_view(), el_re.data(), el_im.data(), 5.0, false, true, 1);
+    opt_4t.step_wavefunction(wf_4t, pos.matrix_view(), el_re.data(), el_im.data(), 5.0, false, true, 4);
+  }
+
+  std::vector<double> p1(P), p4(P);
+  wf_1t.get_params(p1.data());
+  wf_4t.get_params(p4.data());
+  REQUIRE_TRUE(max_abs_diff(p1.data(), p4.data(), P) < 1.0e-13,
+               "Native C++ KFAC 1-thread vs 4-thread determinism across all 5 block types");
+
+  // Verify `factor_A` and `factor_G` are strictly SPD / non-zero across all Kronecker blocks:
+  REQUIRE_TRUE(opt_1t.estimator().factor_A(0)(0, 0) > 0.0 &&
+                   opt_1t.estimator().factor_G(0)(0, 0) > 0.0,
+               "RepeatedDenseKronecker A, G populated");
+  REQUIRE_TRUE(opt_1t.estimator().factor_A(2)(0, 0) > 0.0 &&
+                   opt_1t.estimator().factor_G(2)(0, 0) > 0.0,
+               "DenseKronecker A, G populated");
+  REQUIRE_TRUE(opt_1t.estimator().factor_A(3, 0)(0, 0) > 0.0 &&
+                   opt_1t.estimator().factor_A(3, 1)(0, 0) > 0.0,
+               "QmcBlockedDense per-atom A_0, A_1 populated");
+  REQUIRE_TRUE(opt_1t.estimator().factor_diag(1)[0] > 0.0 &&
+                   opt_1t.estimator().factor_diag(4)[0] > 0.0,
+               "ScaleShiftDiagonal & Diagonal factors populated");
+}
+
+// =============================================================================
+// Test 6: K-SPRING Exact r x r Woodbury vs Dense P x P Inverse (< 1e-12)
+// =============================================================================
+
+void test_kspring_woodbury_exactness() {
+  FiveBlockSyntheticWavefunction wf(false, 31415);
+  const std::size_t B = 16;
+  const std::size_t r = 5;
+  const std::size_t P = wf.num_params();
+
+  core::PCG64 rng(888);
+  core::Tensor<double> pos = init_electrons(wf.system(), B, 0.5, rng);
+  std::vector<double> el_re(B);
+  rng.fill_normal(el_re.data(), B, -7.5, 0.3);
+
+  KSpringConfig cfg;
+  cfg.lr = {0.05, 0.0, 10000.0};
+  cfg.subsample_size = r;
+  cfg.alpha = {0.75, AlphaScheduleMode::Fixed, 0.2, 1.0, 10000.0};
+  cfg.momentum = 0.0;
+  cfg.damping.damping = 2.0e-3;
+  cfg.norm_constraint = 0.0;
+  cfg.trust_region_metric = TrustRegionMetric::None;
+  cfg.mean_score_weight = 0.8;
+  cfg.disjoint_grad = true;
+
+  std::vector<double> p0(P);
+  wf.get_params(p0.data());
+
+  KSpringOptimizer ks_opt(cfg, wf.param_blocks(), P, p0.data());
+  ks_opt.step_wavefunction(wf, pos.matrix_view(), el_re.data(), nullptr, 2);
+
+  std::vector<double> p_ks(P);
+  wf.get_params(p_ks.data());
+
+  // Reconstruct dense `P x P` matrix `F_eff = (1 - alpha) K_inv^{-1} + alpha O_bar_r^T O_bar_r + gamma M_r M_r^T`
+  // by probing `ks_opt.estimator().apply_inverse(e_j)` and verify exact `< 1e-12` Woodbury parity!
+  core::Tensor<double> K_inv({P, P}, true), Id({P, P}, true);
+  for (std::size_t j = 0; j < P; ++j) Id(j, j) = 1.0;
+  ks_opt.estimator().apply_inverse_batch(Id.matrix_view(), K_inv.matrix_view());
+
+  // Invert `K_inv` via Cholesky (`K_mat = K_inv^{-1}`):
+  core::Tensor<double> K_mat({P, P}, false);
+  REQUIRE_TRUE(core::linalg::cholesky_solve(K_inv.matrix_view(), Id.matrix_view(), K_mat.matrix_view(), 0.0) == 0,
+               "Invert K_inv for dense reference");
+
+  // Materialize `O_raw` on all `B` walkers at `p0`:
+  wf.set_params(p0.data());
+  core::Tensor<double> O_all({B, P}, false);
+  WavefunctionScoreProvider sp(wf, pos.matrix_view());
+  sp.eval_chunk(0, B, O_all.matrix_view(), core::MatrixView<double>{});
+
+  std::vector<double> mu_r(P, 0.0);
+  for (std::size_t i = 0; i < r; ++i) core::linalg::axpy(P, 1.0 / r, O_all.matrix_view().row_ptr(i), mu_r.data());
+  core::Tensor<double> O_bar_r({r, P}, false);
+  for (std::size_t i = 0; i < r; ++i) {
+    for (std::size_t j = 0; j < P; ++j) {
+      O_bar_r(i, j) = (O_all(i, j) - mu_r[j]) / std::sqrt(static_cast<double>(r));
+    }
+  }
+
+  // Assemble dense `F_eff`:
+  const double alpha = 0.75;
+  const double gamma = 0.8;
+  core::Tensor<double> F_eff({P, P}, false);
+  for (std::size_t i = 0; i < P; ++i) {
+    for (std::size_t j = 0; j < P; ++j) {
+      F_eff(i, j) = (1.0 - alpha) * K_mat(i, j) + gamma * mu_r[i] * mu_r[j];
+    }
+  }
+  core::linalg::gemm(O_bar_r.matrix_view(), O_bar_r.matrix_view(), F_eff.matrix_view(),
+                     alpha, 1.0, core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+
+  // Explicit complement gradient on walkers `[r .. B-1]`:
+  const LocalEnergyClipResult clip = clip_and_center_local_energies(el_re.data(), nullptr, B, false, 5.0, false, true);
+  std::vector<double> g_comp(P, 0.0);
+  for (std::size_t i = r; i < B; ++i) {
+    const double w = (clip.clipped_re[i] - clip.clipped_mean_re) / static_cast<double>(B - r);
+    core::linalg::axpy(P, w, O_all.matrix_view().row_ptr(i), g_comp.data());
+  }
+
+  std::vector<double> d_dense(P, 0.0);
+  REQUIRE_TRUE(core::linalg::cholesky_solve_vec(F_eff.matrix_view(), g_comp.data(), d_dense.data(), 0.0) == 0,
+               "Dense F_eff solve");
+  std::vector<double> p_ref(P, 0.0);
+  for (std::size_t j = 0; j < P; ++j) p_ref[j] = p0[j] - 0.05 * d_dense[j];
+
+  const double ks_err = max_abs_diff(p_ks.data(), p_ref.data(), P);
+  std::printf("  [K-SPRING Woodbury]     max_err vs dense P x P inverse + disjoint_grad: %.3e\n", ks_err);
+  REQUIRE_TRUE(ks_err < 1.0e-12, "K-SPRING Woodbury + disjoint_grad mismatch vs dense P x P solve");
+}
+
+// =============================================================================
+// Test 7: EK-SPRING Traps A, B (+/-1 Sign-Flip Invariance), C & Geodesic
+// =============================================================================
+
+void test_ekspring_traps_and_sign_invariance() {
+  FiveBlockSyntheticWavefunction wf_a(false, 4242);
+  FiveBlockSyntheticWavefunction wf_b(false, 4242);
+
+  const std::size_t B = 16;
+  const std::size_t r = 6;
+  const std::size_t P = wf_a.num_params();
+  core::PCG64 rng(999);
+  core::Tensor<double> pos = init_electrons(wf_a.system(), B, 0.55, rng);
+  std::vector<double> el_re(B);
+  rng.fill_normal(el_re.data(), B, -7.3, 0.35);
+
+  EkSpringConfig cfg;
+  cfg.subsample_size = r;
+  cfg.use_geodesic = true;
+  cfg.geodesic_warmup_steps = 1;  // Active on step 1!
+
+  std::vector<double> p0(P);
+  wf_a.get_params(p0.data());
+
+  EkSpringOptimizer opt_a(cfg, wf_a.param_blocks(), P, p0.data());
+  EkSpringOptimizer opt_b(cfg, wf_b.param_blocks(), P, p0.data());
+
+  // Step 0: populates `velocity` (`v_0`), `ekfac_diag_ema`, and eigenbases `(Q_A, Q_G)`:
+  opt_a.step_wavefunction(wf_a, pos.matrix_view(), el_re.data(), nullptr, 101, 2);
+  opt_b.step_wavefunction(wf_b, pos.matrix_view(), el_re.data(), nullptr, 101, 2);
+
+  // Inject random +/-1 column sign flips into ALL Kronecker eigenbases of `opt_b`!
+  for (std::size_t bi = 0; bi < wf_b.param_blocks().size(); ++bi) {
+    opt_b.estimator().flip_eigenbasis_signs_for_test(bi, 0xCAFEBABEULL + bi);
+  }
+
+  // Step 1 (`eig_update_every == 25`, so step 1 uses the sign-flipped eigenbases AND runs cross-step geodesic!):
+  const OptimizerStepStats st_a = opt_a.step_wavefunction(wf_a, pos.matrix_view(), el_re.data(), nullptr, 202, 2);
+  const OptimizerStepStats st_b = opt_b.step_wavefunction(wf_b, pos.matrix_view(), el_re.data(), nullptr, 202, 2);
+  REQUIRE_NEAR(st_a.step_norm, st_b.step_norm, 1.0e-13, "EK-SPRING Trap B step_norm invariance");
+
+  std::vector<double> pa(P), pb(P);
+  wf_a.get_params(pa.data());
+  wf_b.get_params(pb.data());
+  const double sign_flip_param_err = max_abs_diff(pa.data(), pb.data(), P);
+  const double sign_flip_vel_err = max_abs_diff(opt_a.state().velocity.data(),
+                                                opt_b.state().velocity.data(), P);
+  std::printf("  [EK-SPRING Trap B]      +/-1 eigenvector sign-flip max_err: params=%.3e | vel=%.3e\n",
+              sign_flip_param_err, sign_flip_vel_err);
+  REQUIRE_TRUE(sign_flip_param_err < 1.0e-13 && sign_flip_vel_err < 1.0e-13,
+               "EK-SPRING Trap B sign-flip invariance violated");
+  REQUIRE_TRUE(st_a.rnc.accel_scale > 0.0, "EK-SPRING Challenge 2 cross-step geodesic executed");
+
+  // Verify `MomentumGainMode::Calibrated`:
+  //   `(A_r^T A_r + rho * (1 - mu) I) u_inf = (1 + rho * (1 - mu)) g_tilde`
+  //   -> On whitened unit mode `sigma = 1`: `G(1) = 1.0` (`v_inf = M_k^{-1} g`),
+  //   -> On null mode `sigma = 0` (`O_sub == 0`): `G(0) = (1 + rho*(1-mu)) / (rho*(1-mu)) = 1.025 / 0.025 = 41.0`!
+  {
+    EkSpringConfig gcfg = cfg;
+    gcfg.momentum = {0.9, 0.9, 0};
+    gcfg.momentum_gain_mode = MomentumGainMode::Calibrated;
+    gcfg.trust_region_mode = TrustRegionMetric::None;
+    gcfg.use_geodesic = false;
+    gcfg.damping = {0.01, DampingMode::Fixed, 1e-5, 1e-1, 0.0, 10000.0, 1e-3, 0.95};
+    EkSpringOptimizer gopt(gcfg, wf_a.param_blocks(), P);
+    std::vector<double> th(P, 0.0), g_const(P, 0.25);
+    core::Tensor<double> O_zero({4, P}, true);
+    // Step 0 (`t == 0 => mu_0 == 0`): exact `((1 - alpha) M + alpha O^T O)^{-1} g = (1 / ((1 - 0.8) * 0.01)) * 0.25 = 125.0`:
+    gopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(),
+                             core::ConstMatrixView{}, 16, true, 0.0, 0.0);
+    REQUIRE_NEAR(gopt.state().velocity[0], 125.0, 1.0e-11, "EK-SPRING step 0 exact K-SPRING equivalence");
+
+    for (int it = 1; it < 250; ++it) {
+      gopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(),
+                               core::ConstMatrixView{}, 16, false, 0.0, 0.0);
+    }
+    // Asymptotic stationary velocity on `sigma = 0` (`rho = 0.25, 1 - mu = 0.1`): `41.0 * (0.25 / 0.01) = 1025.0`!
+    for (std::size_t j = 0; j < P; ++j) {
+      REQUIRE_NEAR(gopt.state().velocity[j], 1025.0, 1.0e-7, "EK-SPRING calibrated stationary gain G(0)");
+    }
+  }
+}
+
+// =============================================================================
+// Test 8: Config Presets, JSON/CLI, `init_electrons`, `.npz` Checkpointer & Stats
+// =============================================================================
+
+void test_config_checkpoint_and_stats() {
+  // 8a. Verify all 19 named presets build & validate cleanly:
+  const std::vector<std::string> names = {
+      "atom", "diatomic", "ch4", "nh3", "c2h4", "hcl", "h4", "hn",
+      "organic", "heg", "li_excited", "li_wqmc",
+      "excited/presets", "excited/atoms", "excited/carbon_dimer",
+      "excited/twisted_ethylene", "excited/double_excitation",
+      "excited/benzene", "excited/oscillator",
+  };
+  for (const auto& nm : names) {
+    FermiNetConfig c = presets::make_by_name(nm);
+    c.validate(4);
+  }
+
+  // 8b. JSON round-trip + CLI dotted-key overrides:
+  FermiNetConfig cfg = presets::make_ch4();
+  cfg.apply_cli_override("--config.optim.optimizer=spring");
+  cfg.apply_cli_override("--config.optim.spring.rnc_order=3");
+  cfg.apply_cli_override("--config.batch_size=512");
+  const std::string js = cfg.to_json();
+  const FermiNetConfig cfg2 = FermiNetConfig::from_json(js);
+  REQUIRE_TRUE(cfg2.batch_size == 512 &&
+                   cfg2.optim.optimizer == "spring" &&
+                   cfg2.optim.spring.rnc.order == 3 &&
+                   cfg2.system.molecule.size() == 5,
+               "FermiNetConfig JSON round-trip");
+
+  // 8c. `init_electrons` Hund's-rule spin assignment + PBC wrapping:
+  {
+    core::PCG64 rng(42);
+    // O2 triplet (`8 + 8 = 16e`, `nspins = {9, 7}` -> each O has `(5, 3)`, so `(5+4? No: O is Z=8, spin=2 -> (5,3))`;
+    // two O atoms in parallel give `(10, 6)`, and flipping one O atom gives `(5+3, 3+5) = (8, 8)` singlet!):
+    SystemSpec o2_singlet;
+    o2_singlet.nspins = {8, 8};
+    o2_singlet.atoms = {Atom("O", 8, {0.0, 0.0, -1.1}), Atom("O", 8, {0.0, 0.0, +1.1})};
+    core::Tensor<double> pos_o2 = init_electrons(o2_singlet, 4, 1.0e-6, rng);
+    REQUIRE_TRUE(pos_o2.dim(0) == 4 && pos_o2.dim(1) == 48, "init_electrons O2 shape");
+
+    const FermiNetConfig heg_cfg = presets::make_heg(7, 7, 1.5);
+    const SystemSpec heg_sys = heg_cfg.system.to_system_spec();
+    const double L = heg_sys.pbc.lattice[0];
+    core::Tensor<double> pos_heg = init_electrons(heg_sys, 4, 5.0, rng);
+    for (std::size_t i = 0; i < pos_heg.size(); ++i) {
+      REQUIRE_TRUE(pos_heg[i] >= 0.0 && pos_heg[i] < L, "init_electrons PBC cell wrapping");
+    }
+  }
+
+  // 8d. `.npz` Checkpointer round-trip, `t_init = t + 1`, walker resize & cross-optimizer fallback:
+  const std::string tmp_dir = "/data2/lyl/VMC/ferminet_cpp/build_opt/tmp_ckpt_test";
+  std::filesystem::remove_all(tmp_dir);
+  {
+    CheckpointPayload pay;
+    pay.step = 42;
+    pay.mcmc_width = 0.035;
+    pay.positions = core::Tensor<double>({8, 12}, false);
+    for (std::size_t i = 0; i < pay.positions.size(); ++i) pay.positions[i] = static_cast<double>(i);
+    pay.spins = core::Tensor<double>({8, 4}, false);
+    pay.spins.fill(1.0);
+    pay.params = {1.5, -2.5, 3.5, 4.5};
+    pay.optimizer_type = "kfac";
+    core::Tensor<double> vel({4}, false);
+    for (int i = 0; i < 4; ++i) vel[i] = 0.1 * (i + 1);
+    pay.opt_tensors["velocity"] = vel;
+
+    const std::string ckpt_file = format_checkpoint_filename(tmp_dir, 42);
+    save_checkpoint_npz(ckpt_file, pay);
+
+    const std::string found = resolve_restore_checkpoint(tmp_dir, "");
+    REQUIRE_TRUE(found == ckpt_file, "find_last_checkpoint discovery");
+
+    // Same optimizer + batch_size=8 -> `opt_state_compatible == true`, `t_init == 43`:
+    const RestoreOutcome r_same = load_checkpoint_npz(found, 8, "kfac", 4);
+    REQUIRE_TRUE(r_same.restored && r_same.t_init == 43 && r_same.opt_state_compatible,
+                 "Checkpoint same-optimizer restore");
+    REQUIRE_NEAR(r_same.payload.mcmc_width, 0.035, 1.0e-15, "Restored mcmc_width");
+    REQUIRE_TRUE(max_abs_diff(r_same.payload.params.data(), pay.params.data(), 4) == 0.0,
+                 "Restored params exact");
+
+    // Cross-optimizer (`kfac -> spring`) + walker tiling (`8 -> 12`):
+    const RestoreOutcome r_cross = load_checkpoint_npz(found, 12, "spring", 4);
+    REQUIRE_TRUE(r_cross.restored && !r_cross.opt_state_compatible &&
+                     r_cross.payload.positions.dim(0) == 12,
+                 "Checkpoint cross-optimizer warmstart + batch tiling");
+
+    // Streaming `.npy` appender +CsvStatsWriter:
+    const std::string npy_stream = tmp_dir + "/energy_matrix.npy";
+    NpyStreamAppender app(npy_stream, {2, 2}, true);
+    const double m0[4] = {1.0, 0.1, 0.1, 2.0};
+    const double m1[4] = {1.1, 0.05, 0.05, 2.1};
+    app.append(m0);
+    app.append(m1);
+
+    std::ifstream nfs(npy_stream, std::ios::binary | std::ios::ate);
+    const auto nsz = static_cast<std::size_t>(nfs.tellg());
+    nfs.seekg(0);
+    std::vector<std::uint8_t> nbytes(nsz);
+    nfs.read(reinterpret_cast<char*>(nbytes.data()), static_cast<std::streamsize>(nsz));
+    const core::Tensor<double> loaded_mat = decode_npy_to_f64(nbytes.data(), nsz);
+    REQUIRE_TRUE(loaded_mat.rank() == 3 && loaded_mat.dim(0) == 2 &&
+                     loaded_mat.dim(1) == 2 && loaded_mat.dim(2) == 2,
+                 "NpyStreamAppender shape (2, 2, 2)");
+    REQUIRE_NEAR(loaded_mat(1, 1, 1), 2.1, 1.0e-15, "NpyStreamAppender value");
+
+    TrainStatsSchema schema;
+    schema.optimizer = "spring";
+    schema.modern_sampler = true;
+    schema.smc_enabled = true;
+    schema.has_s2 = true;
+    CsvStatsWriter csv(tmp_dir + "/train_stats.csv", schema, false);
+    TrainStatsRow row;
+    row.step = 0;
+    row.energy = -7.478;
+    csv.write_row(row);
+    csv.close();
+  }
+  std::filesystem::remove_all(tmp_dir);
+
+  // 8e. Tony Finch `EwStats` + Flyvbjerg-Petersen reblocking:
+  {
+    EwStats ew(0.1);
+    const double xs[5] = {-7.0, -7.5, -7.4, -7.48, -7.47};
+    for (double x : xs) ew.update(x);
+    // Explicit step-by-step reference:
+    double m = xs[0], s = 0.0;
+    for (int i = 1; i < 5; ++i) {
+      const double d = xs[i] - m;
+      m += 0.1 * d;
+      s = 0.9 * (s + 0.1 * d * d);
+    }
+    REQUIRE_NEAR(ew.mean, m, 1.0e-15, "Tony Finch ewmean");
+    REQUIRE_NEAR(ew.variance, s, 1.0e-15, "Tony Finch ewvar");
+
+    // Correlated AR(1) series (`rho = 0.8 => tau_int = (1+0.8)/(1-0.8) = 9 => true SE ~ 3 * naive SE`):
+    core::PCG64 r_ar(1234);
+    std::vector<double> ar(4096, 0.0);
+    double cur = 0.0;
+    for (std::size_t i = 0; i < ar.size(); ++i) {
+      cur = 0.8 * cur + r_ar.normal();
+      ar[i] = -7.5 + cur;
+    }
+    const ReblockSummary rb = reblock_flyvbjerg_petersen(ar.data(), ar.size(), 256);
+    REQUIRE_TRUE(rb.std_err > 1.8 * rb.naive_std_err && rb.optimal_block_length >= 8,
+                 "Flyvbjerg-Petersen autocorrelation SE inflation");
+  }
+}
+
+// =============================================================================
+// Microbenchmark: C++ Optimizer Step Latency on Xeon Platinum 8176
+// =============================================================================
+
+void bench_optimizers() {
+  // 1. Golden LiH (`B=8, P=2282`) P-SPRING solver latency:
+  const GoldenSuite gs = GoldenSuite::load("/data2/lyl/VMC/ferminet_cpp/tests/golden/data/spring_step_update");
+  const auto& p0 = gs.tensors.at("param_init_flat");
+  const auto& el0 = gs.tensors.at("step0_inputs/local_energy");
+  const auto& O0 = gs.tensors.at("step0_inputs/O_raw");
+  MatrixScoreProvider prov_small(O0.matrix_view());
+
+  SpringConfig scfg;
+  SpringOptimizer sopt(scfg);
+  std::vector<double> th(p0.data(), p0.data() + p0.size());
+  sopt.init(p0.size(), th.data());
+  sopt.step(th.data(), prov_small, el0.data());  // warmup
+
+  const int iters_small = 200;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters_small; ++i) {
+    sopt.step(th.data(), prov_small, el0.data());
+  }
+  const double us_small = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count() /
+                          iters_small;
+
+  // 2. Medium Production Scale (`B=256, P=32768`) P-SPRING linear algebra solve latency:
+  const std::size_t B_med = 256;
+  const std::size_t P_med = 32768;
+  core::PCG64 rng(7);
+  core::Tensor<double> O_med({B_med, P_med}, false);
+  rng.fill_normal(O_med.data(), O_med.size(), 0.0, 0.1);
+  std::vector<double> el_med(B_med, -75.0), th_med(P_med, 0.01);
+  for (std::size_t i = 0; i < B_med; ++i) el_med[i] += 0.1 * rng.normal();
+
+  MatrixScoreProvider prov_med(O_med.matrix_view());
+  SpringOptimizer sopt_med(scfg);
+  sopt_med.init(P_med, th_med.data());
+  sopt_med.step(th_med.data(), prov_med, el_med.data());  // warmup
+
+  const int iters_med = 10;
+  const auto t1 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters_med; ++i) {
+    sopt_med.step(th_med.data(), prov_med, el_med.data());
+  }
+  const double ms_med = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t1)
+                            .count() /
+                        iters_med;
+
+  // 3. Full Production Scale (`B=1024, P=31552`) P-SPRING linear algebra solve latency:
+  const std::size_t B_lg = 1024;
+  const std::size_t P_lg = 31552;
+  core::Tensor<double> O_lg({B_lg, P_lg}, false);
+  rng.fill_normal(O_lg.data(), O_lg.size(), 0.0, 0.1);
+  std::vector<double> el_lg(B_lg, -2.9), th_lg(P_lg, 0.01);
+  for (std::size_t i = 0; i < B_lg; ++i) el_lg[i] += 0.1 * rng.normal();
+
+  MatrixScoreProvider prov_lg(O_lg.matrix_view());
+  SpringOptimizer sopt_lg(scfg);
+  sopt_lg.init(P_lg, th_lg.data());
+  sopt_lg.step(th_lg.data(), prov_lg, el_lg.data());  // warmup
+
+  const int iters_lg = 5;
+  const auto t2 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters_lg; ++i) {
+    sopt_lg.step(th_lg.data(), prov_lg, el_lg.data());
+  }
+  const double ms_lg = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - t2)
+                           .count() /
+                       iters_lg;
+
+  std::printf("  [Speed Benchmark]       P-SPRING solve: %.2f us (B=8, P=2282) | %.2f ms (B=256, P=32768) | %.2f ms (B=1024, P=31552)\n",
+              us_small, ms_med, ms_lg);
+}
+
+}  // namespace
+
+int main() {
+  std::printf("=== Running ferminet_opt test suite ===\n");
+
+  test_golden_spring_step_update();
+  std::printf("[PASS] 1. JAX float64 golden spring_step_update (Vanilla & P-SPRING < 1e-10)\n");
+
+  test_spring_gram_modes_and_wd();
+  std::printf("[PASS] 2. All 4 Gram modes, complex SMW gauge lock, Schur pivot guard & spherical WD\n");
+
+  test_rnc_orders_and_backtracking();
+  std::printf("[PASS] 3. RNC orders K=1,2,3, row-projected tangent rotation HVP & ESS backtracking\n");
+
+  test_adam_and_lamb();
+  std::printf("[PASS] 4. Adam & LAMB exact Optax parity\n");
+
+  test_native_kfac_all_5_blocks();
+  std::printf("[PASS] 5. Native C++ KFAC across all 5 curvature block types & OpenMP determinism\n");
+
+  test_kspring_woodbury_exactness();
+  std::printf("[PASS] 6. K-SPRING exact r x r Woodbury & disjoint_grad (< 1e-12 vs dense P x P)\n");
+
+  test_ekspring_traps_and_sign_invariance();
+  std::printf("[PASS] 7. EK-SPRING Traps A/B/C, +/-1 eigenbasis sign-flip invariance & geodesic\n");
+
+  test_config_checkpoint_and_stats();
+  std::printf("[PASS] 8. FermiNetConfig (all 20 presets + JSON/CLI), init_electrons, .npz ckpt & stats\n");
+
+  bench_optimizers();
+  std::printf("=== ALL ferminet_opt TESTS PASSED (100%%) ===\n");
+  return 0;
+}

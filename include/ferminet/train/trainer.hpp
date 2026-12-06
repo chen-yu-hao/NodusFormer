@@ -1,0 +1,211 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ferminet/core/parallel.hpp"
+#include "ferminet/core/rng.hpp"
+#include "ferminet/core/tensor.hpp"
+#include "ferminet/ham/hamiltonian.hpp"
+#include "ferminet/ham/scf.hpp"
+#include "ferminet/opt/checkpoint.hpp"
+#include "ferminet/opt/config.hpp"
+#include "ferminet/opt/optimizers.hpp"
+#include "ferminet/opt/stats.hpp"
+#include "ferminet/system.hpp"
+#include "ferminet/vmc/anchors.hpp"
+#include "ferminet/vmc/loss.hpp"
+#include "ferminet/vmc/pretrain.hpp"
+#include "ferminet/vmc/samplers.hpp"
+#include "ferminet/wavefunction.hpp"
+
+namespace ferminet::train {
+
+/// Runtime options that are not part of `opt::FermiNetConfig`.
+struct TrainerOptions {
+  std::uint64_t seed = 42;    ///< Master seed (walker init, MCMC, ECP rotations, param init)
+  int num_threads = 0;        ///< OpenMP walker threads (`0` -> `omp_get_max_threads()`)
+  bool verbose = true;        ///< Print per-step progress to stdout
+  int print_every = 10;       ///< Progress print frequency (steps)
+  bool write_outputs = true;  ///< Write `train_stats.csv` and `.npz` checkpoints into `log.save_path`
+};
+
+/// Per-step training telemetry.
+struct TrainStepStats {
+  std::int64_t step = 0;
+  double energy = 0.0;        ///< Mean (unclipped) local energy (trace for ensemble states)
+  double energy_imag = 0.0;
+  double variance = 0.0;
+  double ewmean = 0.0;
+  double ewvar = 0.0;
+  double pmove = 0.0;
+  double mcmc_width = 0.0;
+  double step_time_ms = 0.0;
+  double mcmc_time_ms = 0.0;
+  double energy_time_ms = 0.0;
+  double update_time_ms = 0.0;
+  opt::OptimizerStepStats opt{};
+  std::vector<double> state_energies;  ///< `[S]` diagonal energies (multi-state only)
+  double penalty = 0.0;                ///< Overlap / anchor penalty (excited-state objectives)
+  double s2 = 0.0;
+  bool finite = true;
+};
+
+/// Wall-clock benchmark of the core training stages at the current state (ms per call).
+struct BenchmarkReport {
+  std::size_t batch_size = 0;
+  std::size_t num_params = 0;
+  int num_threads = 0;
+  double log_psi_ms = 0.0;      ///< Batched `eval_log_psi`
+  double local_energy_ms = 0.0; ///< Batched local energy (Forward-Laplacian + potentials [+ ECP])
+  double mcmc_ms = 0.0;         ///< One MCMC sweep (`mcmc.steps` substeps)
+  double param_grad_ms = 0.0;   ///< Batched `eval_param_grad`
+  double train_step_ms = 0.0;   ///< Full `Trainer::step()` (MCMC + E_L + optimizer)
+};
+
+/// End-to-end VMC training driver wiring `opt::FermiNetConfig` -> `SystemSpec` -> network ->
+/// pretraining -> sampler -> `ham::LocalEnergyEvaluator` -> loss -> optimizer -> checkpoints & stats.
+class Trainer {
+ public:
+  explicit Trainer(opt::FermiNetConfig cfg, TrainerOptions opts = {});
+  ~Trainer();
+
+  Trainer(const Trainer&) = delete;
+  Trainer& operator=(const Trainer&) = delete;
+
+  // ---------------------------------------------------------------------------
+  // Optional external inputs (call BEFORE `initialize()`)
+  // ---------------------------------------------------------------------------
+
+  /// Provide Hartree-Fock / CISD orbitals (e.g. from PySCF) for pretraining and default anchors.
+  void set_scf_spec(ham::ScfSpec spec);
+
+  /// Provide frozen reference wavefunctions for `basis_anchor` (`k` anchors) or `maxmin_anchor`
+  /// (`P` subspace references). Must outlive the Trainer (shared ownership).
+  void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs);
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle
+  // ---------------------------------------------------------------------------
+
+  /// Build system, wavefunction, Hamiltonian, sampler, loss, optimizer, walkers; restore checkpoint.
+  void initialize();
+  bool initialized() const noexcept { return initialized_; }
+
+  /// Hartree-Fock pretraining (`pretrain.method == "hf"`); skipped (empty history) if no SCF available.
+  vmc::PretrainHistory pretrain(int iterations = -1);
+
+  /// MCMC burn-in without parameter updates (`steps < 0` -> `mcmc.burn_in`).
+  void burn_in(int steps = -1);
+
+  /// One full training (or inference, if `optimizer == "none"`) iteration.
+  TrainStepStats step();
+
+  /// Run `num_steps` iterations (`< 0` -> remaining `optim.iterations`). Callback may return `false` to stop.
+  std::vector<TrainStepStats> run(std::int64_t num_steps = -1,
+                                  const std::function<bool(const TrainStepStats&)>& callback = {});
+
+  /// Measure stage timings (`iters` repetitions each) without changing parameters.
+  BenchmarkReport benchmark(int iters = 5);
+
+  // ---------------------------------------------------------------------------
+  // Checkpointing
+  // ---------------------------------------------------------------------------
+  std::string save_checkpoint(const std::string& dir = "");
+  bool restore_checkpoint(const std::string& npz_path);
+
+  // ---------------------------------------------------------------------------
+  // Accessors
+  // ---------------------------------------------------------------------------
+  const opt::FermiNetConfig& config() const noexcept { return cfg_; }
+  const SystemSpec& system() const noexcept { return sys_; }
+  Wavefunction& wavefunction() noexcept { return *wf_; }
+  const Wavefunction& wavefunction() const noexcept { return *wf_; }
+  std::shared_ptr<Wavefunction> wavefunction_ptr() const noexcept { return wf_; }
+  const Wavefunction& sampling_wavefunction() const noexcept { return *sample_wf_; }
+  const ham::LocalEnergyEvaluator& hamiltonian() const noexcept { return *ham_; }
+  core::Tensor<double>& walkers() noexcept { return walkers_; }
+  const core::Tensor<double>& walkers() const noexcept { return walkers_; }
+  std::int64_t current_step() const noexcept { return t_; }
+  double mcmc_width() const noexcept;
+  const std::vector<double>& last_local_energies() const noexcept { return el_re_; }
+  const std::string& save_dir() const noexcept { return save_dir_; }
+  std::size_t num_states() const noexcept { return num_states_; }
+  bool has_scf() const noexcept { return static_cast<bool>(scf_wf_); }
+  const ham::ScfWavefunction* scf_wavefunction() const noexcept { return scf_wf_.get(); }
+
+  /// Evaluate mean local energy & variance on the current walkers without updating anything.
+  std::pair<double, double> evaluate_energy();
+
+ private:
+  struct OptimizerBundle;
+
+  void build_system_and_hamiltonian();
+  void build_wavefunction();
+  void build_sampler();
+  void build_optimizer();
+  void build_anchor_objectives();
+  void init_walkers();
+
+  double run_mcmc(std::uint64_t step_seed_idx, double* smc_weights);
+  void compute_local_energies(std::uint64_t step_idx);
+  TrainStepStats update_parameters(std::uint64_t step_idx, const double* smc_weights);
+  void fused_spring_update(std::uint64_t step_idx, const double* smc_weights, TrainStepStats& st);
+  vmc::FullLocalEnergyFn make_full_local_energy_fn() const;
+  vmc::RealLocalEnergyFn make_real_local_energy_fn() const;
+  opt::CheckpointPayload make_checkpoint_payload() const;
+  void log_step(const TrainStepStats& st);
+
+  opt::FermiNetConfig cfg_;
+  TrainerOptions opts_;
+  bool initialized_ = false;
+
+  SystemSpec sys_;  ///< Valence (core-stripped) system with effective charges
+  std::size_t num_states_ = 1;
+  std::unique_ptr<ham::LocalEnergyEvaluator> ham_;
+  std::unique_ptr<ham::LocalEnergyEvaluator> ham_state_specific_;
+
+  std::shared_ptr<Wavefunction> wf_;           ///< Trainable base network (owns parameters)
+  std::shared_ptr<Wavefunction> sample_wf_;    ///< Wavefunction sampled by MCMC (ensemble/trace wrapper or `wf_`)
+  std::shared_ptr<Wavefunction> opt_wf_;       ///< Wavefunction differentiated by the optimizer (forwards set_params)
+  std::unique_ptr<Wavefunction> ensemble_;     ///< `vmc::EnsembleWavefunction` / `StateTraceWavefunction`
+
+  std::shared_ptr<ham::ScfWavefunction> scf_wf_;
+  std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
+
+  std::unique_ptr<vmc::QmcSampler> sampler_;
+  vmc::SamplerState sampler_state_{};
+  double legacy_width_ = 0.02;
+  std::vector<double> legacy_pmoves_;
+
+  std::unique_ptr<OptimizerBundle> optb_;
+  std::unique_ptr<vmc::VmcLossEvaluator> vmc_loss_;
+  std::unique_ptr<vmc::WqmcLossEvaluator> wqmc_loss_;
+  std::unique_ptr<vmc::EnergyOverlapLossEvaluator> overlap_loss_;
+  std::unique_ptr<vmc::BasisAnchorEvaluator> anchor_loss_;
+  std::unique_ptr<vmc::MaxMinLossEvaluator> maxmin_loss_;
+  std::unique_ptr<vmc::MaxMinAnchorOptimizer> maxmin_opt_;
+  std::vector<core::Tensor<double>> anchor_cache_storage_;
+
+  core::Tensor<double> walkers_;  ///< `[B, S * D]`
+  std::vector<double> el_re_, el_im_;
+  std::vector<double> theta_, grad_;
+  core::Tensor<double> score_matrix_;  ///< Fused SPRING `[B, P]` (reused, zero per-step allocation)
+
+  std::int64_t t_ = 0;
+  opt::EwStats ew_{0.1};
+  core::ThreadArenaPool pool_;
+  std::unique_ptr<opt::CsvStatsWriter> csv_;
+  std::unique_ptr<opt::PeriodicCheckpointer> ckpt_;
+  std::string save_dir_;
+};
+
+/// Build a `ferminet::opt::FermiNetConfig` from a short CLI preset name
+/// (`he`, `li`, `be`, `c`, `n`, `ne`, `h2`, `lih`, `n2`, `ch4`, `h4`, `c_ccecp`, or any `presets::make_by_name` key).
+opt::FermiNetConfig make_preset(const std::string& name);
+
+}  // namespace ferminet::train

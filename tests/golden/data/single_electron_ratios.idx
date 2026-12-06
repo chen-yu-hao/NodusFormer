@@ -1,0 +1,15 @@
+base_positions 0 30 2 2 15
+spins 30 10 2 2 5
+atoms 40 6 2 2 3
+charges 46 2 1 2
+candidate_positions 48 120 4 2 5 4 3
+ferminet/sign_ratio 168 40 3 2 5 4
+ferminet/delta_log_psi 208 40 3 2 5 4
+psiformer/sign_ratio 248 40 3 2 5 4
+psiformer/delta_log_psi 288 40 3 2 5 4
+sm_test/A 328 25 2 5 5
+sm_test/A_inv 353 25 2 5 5
+sm_test/moved_row_index 378 1 1 1
+sm_test/new_row 379 5 1 5
+sm_test/det_ratio 384 1 1 1
+sm_test/A_new_inv 385 25 2 5 5

@@ -1,0 +1,364 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ferminet/cuda/blas.hpp"
+#include "ferminet/cuda/buffer.hpp"
+#include "ferminet/cuda/kernels.hpp"
+#include "ferminet/cuda/runtime.hpp"
+
+#if defined(__CUDACC__) && !defined(__extension__)
+#define FERMINET_CUDA_HAM_UNDEF_EXT 1
+#define __extension__
+#endif
+#include "ferminet/ham/ecp.hpp"
+#include "ferminet/ham/ewald.hpp"
+#include "ferminet/ham/scf.hpp"
+#include "ferminet/system.hpp"
+#include "ferminet/vmc/loss.hpp"
+#include "ferminet/vmc/samplers.hpp"
+#if !defined(__CUDACC__)
+#include "ferminet/ham/hamiltonian.hpp"
+#else
+namespace ferminet::ham {
+struct HamiltonianOptions;
+class LocalEnergyEvaluator;
+}  // namespace ferminet::ham
+#endif
+#if defined(FERMINET_CUDA_HAM_UNDEF_EXT)
+#undef __extension__
+#undef FERMINET_CUDA_HAM_UNDEF_EXT
+#endif
+
+namespace ferminet::cuda {
+
+// =============================================================================
+// 1. Decoupled Device Wavefunction Batch Callbacks (`T = float` & `T = double`)
+// =============================================================================
+
+template <typename T>
+using GpuLogPsiBatchFn = std::function<void(CudaContext& ctx,
+                                            std::size_t batch_size,
+                                            const T* d_R_b_x_d,
+                                            T* d_sign_out,
+                                            T* d_log_abs_out)>;
+
+template <typename T>
+using GpuJetBatchFn = std::function<void(CudaContext& ctx,
+                                         std::size_t batch_size,
+                                         const T* d_R_b_x_d,
+                                         T* d_sign_out,
+                                         T* d_log_abs_out,
+                                         T* d_grad_r_out,
+                                         T* d_lap_r_out,
+                                         const T* d_metric_chol_LT_b_x_ne_x_9)>;
+
+template <typename T>
+using GpuValGradBatchFn = std::function<void(CudaContext& ctx,
+                                             std::size_t batch_size,
+                                             const T* d_R_b_x_d,
+                                             T* d_sign_out,
+                                             T* d_log_abs_out,
+                                             T* d_grad_r_out)>;
+
+// =============================================================================
+// 2. `GpuLocalEnergy<T>`: OBC / PBC Ewald / Local & Batched Nonlocal ECP / PH & GenECP
+// =============================================================================
+
+template <typename T>
+class GpuLocalEnergy {
+ public:
+  /// Construct all-electron OBC or 3D PBC Ewald GPU evaluator from `SystemSpec`.
+  explicit GpuLocalEnergy(const SystemSpec& sys);
+
+  /// Construct from `SystemSpec` and full `ham::HamiltonianOptions` (OBC/PBC, `ccecp`, `bfd`, `ph`, `gen_ecp`).
+  GpuLocalEnergy(const SystemSpec& sys, const ham::HamiltonianOptions& opts);
+
+  /// Convenience constructor from `SystemSpec`, `ham::PPOptions`, and optional global `pp_type` (`"ccecp"`, `"bfd"`, etc.).
+  GpuLocalEnergy(const SystemSpec& sys,
+                 const ham::PPOptions& pp_opts,
+                 const std::string& pp_type = "",
+                 const std::vector<std::string>& pp_symbols = {});
+
+  /// Construct directly from an already-initialized CPU `ham::LocalEnergyEvaluator`.
+  explicit GpuLocalEnergy(const ham::LocalEnergyEvaluator& cpu_eval);
+
+  ~GpuLocalEnergy();
+
+  GpuLocalEnergy(const GpuLocalEnergy&) = delete;
+  GpuLocalEnergy& operator=(const GpuLocalEnergy&) = delete;
+  GpuLocalEnergy(GpuLocalEnergy&&) noexcept;
+  GpuLocalEnergy& operator=(GpuLocalEnergy&&) noexcept;
+
+  const SystemSpec& effective_system() const noexcept;
+  const ham::LocalEnergyEvaluator& cpu_evaluator() const noexcept;
+  std::size_t num_electrons() const noexcept;
+  std::size_t coord_dim() const noexcept;
+  bool is_pbc() const noexcept;
+  bool has_metric_mass() const noexcept;
+  bool has_nonlocal_ecp() const noexcept;
+  double nuclear_repulsion() const noexcept;
+
+  void set_max_ecp_quad_batch(std::size_t max_quad_batch) noexcept {
+    max_ecp_quad_batch_ = (max_quad_batch > 0) ? max_quad_batch : 65536;
+  }
+  std::size_t max_ecp_quad_batch() const noexcept { return max_ecp_quad_batch_; }
+
+  void eval_local_potentials_batch(CudaContext& ctx,
+                                   std::size_t batch_size,
+                                   const T* d_R_b_x_d,
+                                   T* d_v_local_total_out,
+                                   T* d_v_ee_out = nullptr,
+                                   T* d_v_ei_out = nullptr) const;
+
+  void eval_metric_chol_and_drift_batch(CudaContext& ctx,
+                                        std::size_t batch_size,
+                                        const T* d_R_b_x_d,
+                                        T* d_metric_chol_LT_out,
+                                        T* d_drift_b_out = nullptr,
+                                        double* d_u_vec_f64_out = nullptr) const;
+
+  void eval_nonlocal_ecp_batch(CudaContext& ctx,
+                               std::size_t batch_size,
+                               const T* d_R_b_x_d,
+                               const T* d_denom_sign,
+                               const T* d_denom_log_abs,
+                               const GpuLogPsiBatchFn<T>& log_psi_fn,
+                               std::uint64_t base_seed,
+                               std::uint64_t step,
+                               T* d_v_nl_out,
+                               const double* d_fixed_so3_rotations_f64 = nullptr) const;
+
+  void eval_batch(CudaContext& ctx,
+                  std::size_t batch_size,
+                  const T* d_R_b_x_d,
+                  const GpuJetBatchFn<T>& jet_fn,
+                  const GpuLogPsiBatchFn<T>& log_psi_fn,
+                  std::uint64_t base_seed,
+                  std::uint64_t step,
+                  T* d_E_L_out,
+                  T* d_sign_out = nullptr,
+                  T* d_log_abs_out = nullptr,
+                  T* d_grad_r_out = nullptr,
+                  const double* d_fixed_so3_rotations_f64 = nullptr) const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+  std::size_t max_ecp_quad_batch_ = 65536;
+
+  void init_from_extracted(void* extracted_ptr);
+};
+
+// =============================================================================
+// 3. `GpuSampler<T>`: 100% VRAM-Resident MCMC (`RWMH`, `Multiscale`, `UNR-MALA`, `Barker`)
+// =============================================================================
+
+template <typename T>
+struct GpuSamplerState {
+  vmc::SamplerState host{};
+  double legacy_width = 0.02;
+  std::vector<double> legacy_pmoves{};
+
+  DeviceBuffer<T> d_sign;
+  DeviceBuffer<T> d_log_abs;
+  DeviceBuffer<T> d_grad_r;
+  bool cache_valid = false;
+  bool grad_cache_valid = false;
+
+  void init(std::size_t batch_size,
+            std::size_t coord_dim,
+            double move_width = 0.02,
+            double secondary_move_width = 0.0,
+            double target_pmove = 0.574) {
+    host = vmc::init_sampler_state(batch_size, move_width, secondary_move_width, target_pmove);
+    legacy_width = host.width;
+    legacy_pmoves.clear();
+    d_sign.resize(batch_size);
+    d_log_abs.resize(batch_size);
+    d_grad_r.resize(batch_size * coord_dim);
+    cache_valid = false;
+    grad_cache_valid = false;
+  }
+
+  void invalidate_cache() noexcept {
+    cache_valid = false;
+    grad_cache_valid = false;
+  }
+};
+
+struct GpuSamplerOptions {
+  vmc::SamplerConfig sampler{};
+  bool legacy_harmonic_scale = false;
+  bool legacy_padded_blocks = false;
+  int legacy_adapt_frequency = 0;
+  double legacy_pmove_min = 0.50;
+  double legacy_pmove_max = 0.55;
+};
+
+template <typename T>
+class GpuSampler {
+ public:
+  GpuSampler(const SystemSpec& sys, const GpuSamplerOptions& opts = {});
+  GpuSampler(const SystemSpec& sys, const vmc::SamplerConfig& cfg);
+  ~GpuSampler();
+
+  GpuSampler(const GpuSampler&) = delete;
+  GpuSampler& operator=(const GpuSampler&) = delete;
+  GpuSampler(GpuSampler&&) noexcept;
+  GpuSampler& operator=(GpuSampler&&) noexcept;
+
+  const SystemSpec& system() const noexcept { return sys_; }
+  const GpuSamplerOptions& options() const noexcept { return opts_; }
+  double effective_target_pmove() const noexcept { return eff_target_pmove_; }
+
+  void wrap_to_cell_batch(CudaContext& ctx, std::size_t batch_size, T* d_walkers_b_x_d) const;
+
+  vmc::SamplerDiagnostics step(CudaContext& ctx,
+                               std::size_t batch_size,
+                               T* d_walkers_b_x_d,
+                               GpuSamplerState<T>& state,
+                               const GpuLogPsiBatchFn<T>& log_psi_fn,
+                               const GpuJetBatchFn<T>& jet_fn,
+                               std::uint64_t base_seed,
+                               std::uint64_t step_idx,
+                               bool should_adapt = true,
+                               bool reuse_cached_psi = false,
+                               const GpuValGradBatchFn<T>& custom_val_grad_fn = {}) const;
+
+ private:
+  struct Impl;
+  SystemSpec sys_;
+  GpuSamplerOptions opts_;
+  vmc::LocalScaleConfig eff_scale_;
+  double eff_target_pmove_ = 0.50;
+  std::unique_ptr<Impl> impl_;
+
+  void upload_geometry();
+};
+
+// =============================================================================
+// 4. `GpuLossClipper<T>`: On-Device Mean / Median Total-Variation Outlier Clipping
+// =============================================================================
+
+struct GpuLossStats {
+  double energy_mean = 0.0;
+  double energy_var = 0.0;
+  double energy_std = 0.0;
+  double clipped_energy_mean = 0.0;
+  double diff_center = 0.0;
+};
+
+struct GpuLossClipConfig {
+  double clip_local_energy = 5.0;
+  bool clip_from_median = true;
+  bool center_at_clipped_energy = true;
+  bool use_p95_cap = false;
+};
+
+template <typename T>
+class GpuLossClipper {
+ public:
+  explicit GpuLossClipper(GpuLossClipConfig cfg = {}) : cfg_(cfg) {}
+  explicit GpuLossClipper(const vmc::VmcLossConfig& vcfg) {
+    cfg_.clip_local_energy = vcfg.clip_local_energy;
+    cfg_.clip_from_median = vcfg.clip_from_median;
+    cfg_.center_at_clipped_energy = vcfg.center_at_clipped_energy;
+  }
+
+  const GpuLossClipConfig& config() const noexcept { return cfg_; }
+
+  GpuLossStats clip_and_weight(CudaContext& ctx,
+                               std::size_t batch_size,
+                               const T* d_E_L,
+                               T* d_grad_weights_out = nullptr,
+                               T* d_spring_eps_bar_out = nullptr,
+                               T* d_E_clipped_out = nullptr,
+                               const T* d_smc_weights = nullptr) const;
+
+ private:
+  GpuLossClipConfig cfg_{};
+};
+
+// =============================================================================
+// 5. `GpuScfTarget<T>`: GPU GTO Basis, Pretraining Target MO Matrices & SCF Wavefunction
+// =============================================================================
+
+template <typename T>
+class GpuScfTarget {
+ public:
+  explicit GpuScfTarget(ham::ScfSpec spec);
+  ~GpuScfTarget();
+
+  GpuScfTarget(const GpuScfTarget&) = delete;
+  GpuScfTarget& operator=(const GpuScfTarget&) = delete;
+  GpuScfTarget(GpuScfTarget&&) noexcept;
+  GpuScfTarget& operator=(GpuScfTarget&&) noexcept;
+
+  const ham::ScfSpec& spec() const noexcept { return spec_; }
+  const SystemSpec& system() const noexcept { return spec_.system; }
+  std::size_t num_ao() const noexcept { return spec_.basis.num_ao(); }
+  std::size_t num_dets() const noexcept { return spec_.num_dets; }
+  std::size_t num_alpha() const noexcept { return static_cast<std::size_t>(spec_.system.nspins[0]); }
+  std::size_t num_beta() const noexcept { return static_cast<std::size_t>(spec_.system.nspins[1]); }
+  std::size_t num_electrons() const noexcept { return spec_.system.num_electrons(); }
+  std::size_t coord_dim() const noexcept { return spec_.system.coord_dim(); }
+
+  void eval_ao_batch(CudaContext& ctx,
+                     std::size_t num_points,
+                     const T* d_pts_x_3,
+                     T* d_ao_out) const;
+
+  void eval_target_matrices_batch(CudaContext& ctx,
+                                  std::size_t batch_size,
+                                  const T* d_R_b_x_d,
+                                  T* d_target_alpha_out,
+                                  T* d_target_beta_out) const;
+
+  void eval_full_det_target_batch(CudaContext& ctx,
+                                  std::size_t batch_size,
+                                  const T* d_R_b_x_d,
+                                  T* d_target_full_out) const;
+
+  void eval_log_psi_batch(CudaContext& ctx,
+                          std::size_t batch_size,
+                          const T* d_R_b_x_d,
+                          T* d_sign_out,
+                          T* d_log_abs_out) const;
+
+  void eval_jet_batch(CudaContext& ctx,
+                      std::size_t batch_size,
+                      const T* d_R_b_x_d,
+                      T* d_sign_out,
+                      T* d_log_abs_out,
+                      T* d_grad_r_out,
+                      T* d_lap_r_out,
+                      const T* d_metric_chol_LT_b_x_ne_x_9 = nullptr) const;
+
+  GpuLogPsiBatchFn<T> make_log_psi_fn() const {
+    return [this](CudaContext& ctx, std::size_t B, const T* d_R, T* d_s, T* d_la) {
+      this->eval_log_psi_batch(ctx, B, d_R, d_s, d_la);
+    };
+  }
+
+  GpuJetBatchFn<T> make_jet_fn() const {
+    return [this](CudaContext& ctx, std::size_t B, const T* d_R, T* d_s, T* d_la, T* d_g, T* d_lap,
+                  const T* d_chol) {
+      this->eval_jet_batch(ctx, B, d_R, d_s, d_la, d_g, d_lap, d_chol);
+    };
+  }
+
+ private:
+  struct Impl;
+  ham::ScfSpec spec_;
+  std::unique_ptr<Impl> impl_;
+
+  void upload_basis_and_mos();
+};
+
+}  // namespace ferminet::cuda

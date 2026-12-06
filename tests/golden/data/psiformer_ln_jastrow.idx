@@ -1,0 +1,77 @@
+param/envelope/0/pi 0 40 2 2 20
+param/envelope/0/sigma 40 40 2 2 20
+param/envelope/1/pi 80 40 2 2 20
+param/envelope/1/sigma 120 40 2 2 20
+param/jastrow/ee_anti 160 1 1 1
+param/jastrow/ee_par 161 1 1 1
+param/layers/attention/0/attn_output 162 256 2 16 16
+param/layers/attention/0/k_w 418 256 2 16 16
+param/layers/attention/0/q_w 674 256 2 16 16
+param/layers/attention/0/v_w 930 256 2 16 16
+param/layers/attention/1/attn_output 1186 256 2 16 16
+param/layers/attention/1/k_w 1442 256 2 16 16
+param/layers/attention/1/q_w 1698 256 2 16 16
+param/layers/attention/1/v_w 1954 256 2 16 16
+param/layers/embed 2210 144 2 9 16
+param/layers/ln/0/0/offset 2354 16 1 16
+param/layers/ln/0/0/scale 2370 16 1 16
+param/layers/ln/0/1/offset 2386 16 1 16
+param/layers/ln/0/1/scale 2402 16 1 16
+param/layers/ln/1/0/offset 2418 16 1 16
+param/layers/ln/1/0/scale 2434 16 1 16
+param/layers/ln/1/1/offset 2450 16 1 16
+param/layers/ln/1/1/scale 2466 16 1 16
+param/layers/mlp/0/0/b 2482 16 1 16
+param/layers/mlp/0/0/w 2498 256 2 16 16
+param/layers/mlp/0/1/b 2754 16 1 16
+param/layers/mlp/0/1/w 2770 256 2 16 16
+param/layers/mlp/1/0/b 3026 16 1 16
+param/layers/mlp/1/0/w 3042 256 2 16 16
+param/layers/mlp/1/1/b 3298 16 1 16
+param/layers/mlp/1/1/w 3314 256 2 16 16
+param/orbital/0/w 3570 320 2 16 20
+param/orbital/1/w 3890 320 2 16 20
+param_flat 4210 4210 1 4210
+atoms 8420 6 2 2 3
+charges 8426 2 1 2
+positions 8428 60 2 4 15
+spins 8488 20 2 4 5
+orbitals_0 8508 400 4 4 4 5 5
+sign 8908 4 1 4
+log_psi 8912 4 1 4
+grad_r_log_psi 8916 60 2 4 15
+lap_r_log_psi 8976 4 1 4
+grad_params_log_psi_flat 8980 16840 2 4 4210
+grad_param_w0/envelope/0/pi 25820 40 2 2 20
+grad_param_w0/envelope/0/sigma 25860 40 2 2 20
+grad_param_w0/envelope/1/pi 25900 40 2 2 20
+grad_param_w0/envelope/1/sigma 25940 40 2 2 20
+grad_param_w0/jastrow/ee_anti 25980 1 1 1
+grad_param_w0/jastrow/ee_par 25981 1 1 1
+grad_param_w0/layers/attention/0/attn_output 25982 256 2 16 16
+grad_param_w0/layers/attention/0/k_w 26238 256 2 16 16
+grad_param_w0/layers/attention/0/q_w 26494 256 2 16 16
+grad_param_w0/layers/attention/0/v_w 26750 256 2 16 16
+grad_param_w0/layers/attention/1/attn_output 27006 256 2 16 16
+grad_param_w0/layers/attention/1/k_w 27262 256 2 16 16
+grad_param_w0/layers/attention/1/q_w 27518 256 2 16 16
+grad_param_w0/layers/attention/1/v_w 27774 256 2 16 16
+grad_param_w0/layers/embed 28030 144 2 9 16
+grad_param_w0/layers/ln/0/0/offset 28174 16 1 16
+grad_param_w0/layers/ln/0/0/scale 28190 16 1 16
+grad_param_w0/layers/ln/0/1/offset 28206 16 1 16
+grad_param_w0/layers/ln/0/1/scale 28222 16 1 16
+grad_param_w0/layers/ln/1/0/offset 28238 16 1 16
+grad_param_w0/layers/ln/1/0/scale 28254 16 1 16
+grad_param_w0/layers/ln/1/1/offset 28270 16 1 16
+grad_param_w0/layers/ln/1/1/scale 28286 16 1 16
+grad_param_w0/layers/mlp/0/0/b 28302 16 1 16
+grad_param_w0/layers/mlp/0/0/w 28318 256 2 16 16
+grad_param_w0/layers/mlp/0/1/b 28574 16 1 16
+grad_param_w0/layers/mlp/0/1/w 28590 256 2 16 16
+grad_param_w0/layers/mlp/1/0/b 28846 16 1 16
+grad_param_w0/layers/mlp/1/0/w 28862 256 2 16 16
+grad_param_w0/layers/mlp/1/1/b 29118 16 1 16
+grad_param_w0/layers/mlp/1/1/w 29134 256 2 16 16
+grad_param_w0/orbital/0/w 29390 320 2 16 20
+grad_param_w0/orbital/1/w 29710 320 2 16 20

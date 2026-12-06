@@ -1,0 +1,1195 @@
+#include "ferminet/opt/config.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+
+namespace ferminet::opt {
+
+// =============================================================================
+// Periodic Table (`ferminet/utils/elements.py`, Z = 0 .. 118)
+// =============================================================================
+
+namespace {
+
+constexpr ElementInfo kElements[119] = {
+    {"X", 0, 0, 0},
+    {"H", 1, 1, -1},   {"He", 2, 1, -1},
+    {"Li", 3, 2, -1},  {"Be", 4, 2, -1},  {"B", 5, 2, -1},   {"C", 6, 2, -1},
+    {"N", 7, 2, -1},   {"O", 8, 2, -1},   {"F", 9, 2, -1},   {"Ne", 10, 2, -1},
+    {"Na", 11, 3, -1}, {"Mg", 12, 3, -1}, {"Al", 13, 3, -1}, {"Si", 14, 3, -1},
+    {"P", 15, 3, -1},  {"S", 16, 3, -1},  {"Cl", 17, 3, -1}, {"Ar", 18, 3, -1},
+    {"K", 19, 4, -1},  {"Ca", 20, 4, -1},
+    {"Sc", 21, 4, 1},  {"Ti", 22, 4, 2},  {"V", 23, 4, 3},   {"Cr", 24, 4, 6},
+    {"Mn", 25, 4, 5},  {"Fe", 26, 4, 4},  {"Co", 27, 4, 3},  {"Ni", 28, 4, 2},
+    {"Cu", 29, 4, 1},  {"Zn", 30, 4, 0},
+    {"Ga", 31, 4, -1}, {"Ge", 32, 4, -1}, {"As", 33, 4, -1}, {"Se", 34, 4, -1},
+    {"Br", 35, 4, -1}, {"Kr", 36, 4, -1},
+    {"Rb", 37, 5, -1}, {"Sr", 38, 5, -1},
+    {"Y", 39, 5, 1},   {"Zr", 40, 5, 2},  {"Nb", 41, 5, 5},  {"Mo", 42, 5, 6},
+    {"Tc", 43, 5, 5},  {"Ru", 44, 5, 4},  {"Rh", 45, 5, 3},  {"Pd", 46, 5, 0},
+    {"Ag", 47, 5, 1},  {"Cd", 48, 5, 0},
+    {"In", 49, 5, -1}, {"Sn", 50, 5, -1}, {"Sb", 51, 5, -1}, {"Te", 52, 5, -1},
+    {"I", 53, 5, -1},  {"Xe", 54, 5, -1},
+    {"Cs", 55, 6, -1}, {"Ba", 56, 6, -1}, {"La", 57, 6, 1},
+    {"Ce", 58, 6, 0},  {"Pr", 59, 6, 3},  {"Nd", 60, 6, 4},  {"Pm", 61, 6, 5},
+    {"Sm", 62, 6, 6},  {"Eu", 63, 6, 7},  {"Gd", 64, 6, 8},  {"Tb", 65, 6, 5},
+    {"Dy", 66, 6, 4},  {"Ho", 67, 6, 3},  {"Er", 68, 6, 2},  {"Tm", 69, 6, 1},
+    {"Yb", 70, 6, 0},  {"Lu", 71, 6, 1},
+    {"Hf", 72, 6, 2},  {"Ta", 73, 6, 3},  {"W", 74, 6, 4},   {"Re", 75, 6, 5},
+    {"Os", 76, 6, 4},  {"Ir", 77, 6, 3},  {"Pt", 78, 6, 2},  {"Au", 79, 6, 1},
+    {"Hg", 80, 6, 0},
+    {"Tl", 81, 6, -1}, {"Pb", 82, 6, -1}, {"Bi", 83, 6, -1}, {"Po", 84, 6, -1},
+    {"At", 85, 6, -1}, {"Rn", 86, 6, -1},
+    {"Fr", 87, 7, -1}, {"Ra", 88, 7, -1}, {"Ac", 89, 7, 1},
+    {"Th", 90, 7, 2},  {"Pa", 91, 7, 3},  {"U", 92, 7, 4},   {"Np", 93, 7, 5},
+    {"Pu", 94, 7, 6},  {"Am", 95, 7, 7},  {"Cm", 96, 7, 8},  {"Bk", 97, 7, 5},
+    {"Cf", 98, 7, 4},  {"Es", 99, 7, 3},  {"Fm", 100, 7, 2}, {"Md", 101, 7, 1},
+    {"No", 102, 7, 0}, {"Lr", 103, 7, 1},
+    {"Rf", 104, 7, 2}, {"Db", 105, 7, 3}, {"Sg", 106, 7, 4}, {"Bh", 107, 7, 5},
+    {"Hs", 108, 7, 4}, {"Mt", 109, 7, 3}, {"Ds", 110, 7, 2}, {"Rg", 111, 7, 1},
+    {"Cn", 112, 7, 0}, {"Nh", 113, 7, -1},{"Fl", 114, 7, -1},{"Mc", 115, 7, -1},
+    {"Lv", 116, 7, -1},{"Ts", 117, 7, -1},{"Og", 118, 7, -1},
+};
+
+}  // namespace
+
+int ElementInfo::group() const noexcept {
+  if (atomic_number <= 0) return 0;
+  if ((58 <= atomic_number && atomic_number <= 71) ||
+      (90 <= atomic_number && atomic_number <= 103)) {
+    return -1;
+  }
+  if (atomic_number == 2) return 18;
+  constexpr int kPeriodStarts[7] = {1, 3, 11, 19, 37, 55, 87};
+  int g = atomic_number - kPeriodStarts[period - 1] + 1;
+  if (period < 4 && g > 2) g += 10;
+  if (period >= 6 && g > 3) g -= 14;
+  return g;
+}
+
+int ElementInfo::spin_config() const {
+  if (explicit_spin >= 0) return explicit_spin;
+  switch (group()) {
+    case 1: return 1;
+    case 2: return 0;
+    case 13: return 1;
+    case 14: return 2;
+    case 15: return 3;
+    case 16: return 2;
+    case 17: return 1;
+    case 18: return 0;
+    default:
+      throw std::invalid_argument(std::string("Spin configuration not set for element ") + symbol);
+  }
+}
+
+const ElementInfo& element_by_z(int z) {
+  if (z < 0 || z > 118) {
+    throw std::out_of_range("Atomic number out of [0, 118]");
+  }
+  return kElements[z];
+}
+
+const ElementInfo& element_by_symbol(const std::string& symbol) {
+  for (const auto& el : kElements) {
+    if (symbol == el.symbol) return el;
+  }
+  throw std::invalid_argument("Unknown chemical element symbol: " + symbol);
+}
+
+// =============================================================================
+// Exact `init_electrons` (`train.py:85-239`)
+// =============================================================================
+
+core::Tensor<double> init_electrons(const SystemSpec& sys,
+                                    std::size_t batch_size,
+                                    double init_width,
+                                    core::PCG64& rng,
+                                    std::size_t max_iter) {
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t nd = static_cast<std::size_t>(sys.ndim);
+  const std::size_t D = ne * nd;
+  core::Tensor<double> pos({batch_size, D}, true);
+  if (batch_size == 0 || D == 0) {
+    return pos;
+  }
+
+  auto wrap_pbc_if_needed = [&]() {
+    if (!sys.pbc.enabled || nd != 3) return;
+    const auto& A = sys.pbc.lattice;
+    const auto& invA = sys.pbc.inv_lattice;
+    for (std::size_t w = 0; w < batch_size; ++w) {
+      double* row = pos.matrix_view().row_ptr(w);
+      for (std::size_t e = 0; e < ne; ++e) {
+        double* r = row + 3 * e;
+        double s[3];
+        for (int k = 0; k < 3; ++k) {
+          s[k] = invA[3 * k + 0] * r[0] + invA[3 * k + 1] * r[1] + invA[3 * k + 2] * r[2];
+          s[k] -= std::floor(s[k]);
+        }
+        for (int k = 0; k < 3; ++k) {
+          r[k] = A[3 * k + 0] * s[0] + A[3 * k + 1] * s[1] + A[3 * k + 2] * s[2];
+        }
+      }
+    }
+  };
+
+  const std::size_t n_atoms = sys.atoms.size();
+  if (n_atoms == 0) {
+    rng.fill_normal(pos.data(), pos.size(), 0.0, init_width);
+    wrap_pbc_if_needed();
+    return pos;
+  }
+
+  int total_val_z = 0;
+  for (const auto& atom : sys.atoms) {
+    total_val_z += static_cast<int>(std::llround(atom.charge));
+  }
+
+  std::vector<std::pair<int, int>> atom_spins;
+  bool matched = false;
+
+  if (total_val_z != static_cast<int>(ne)) {
+    if (n_atoms == 1) {
+      atom_spins.push_back({sys.nspins[0], sys.nspins[1]});
+      matched = true;
+    }
+  } else {
+    atom_spins.reserve(n_atoms);
+    for (const auto& atom : sys.atoms) {
+      const ElementInfo& el = atom.atomic_number > 0
+                                  ? element_by_z(atom.atomic_number)
+                                  : element_by_symbol(atom.symbol);
+      const int core_half = atom.core_electrons / 2;
+      atom_spins.push_back({el.nalpha() - core_half, el.nbeta() - core_half});
+    }
+
+    auto sum_spins = [&]() {
+      int sa = 0, sb = 0;
+      for (const auto& p : atom_spins) {
+        sa += p.first;
+        sb += p.second;
+      }
+      return std::make_pair(sa, sb);
+    };
+
+    auto cur = sum_spins();
+    if (cur.first == sys.nspins[0] && cur.second == sys.nspins[1]) {
+      matched = true;
+    } else if (cur.first == sys.nspins[1] && cur.second == sys.nspins[0]) {
+      for (auto& p : atom_spins) std::swap(p.first, p.second);
+      matched = true;
+    } else {
+      for (std::size_t it = 0; it < max_iter; ++it) {
+        const std::size_t ia = static_cast<std::size_t>(rng.bounded_u64(n_atoms));
+        std::swap(atom_spins[ia].first, atom_spins[ia].second);
+        cur = sum_spins();
+        if (cur.first == sys.nspins[0] && cur.second == sys.nspins[1]) {
+          matched = true;
+          break;
+        }
+        if (cur.first == sys.nspins[1] && cur.second == sys.nspins[0]) {
+          for (auto& p : atom_spins) std::swap(p.first, p.second);
+          matched = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!matched) {
+    rng.fill_normal(pos.data(), pos.size(), 0.0, init_width);
+    wrap_pbc_if_needed();
+    return pos;
+  }
+
+  // Order all `n_alpha` centers first, then all `n_beta` centers (`train.py:210-228`):
+  std::vector<double> centers;
+  centers.reserve(D);
+  for (std::size_t a = 0; a < n_atoms; ++a) {
+    for (int c = 0; c < atom_spins[a].first; ++c) {
+      for (std::size_t d = 0; d < nd; ++d) {
+        centers.push_back(d < 3 ? sys.atoms[a].coords[d] : 0.0);
+      }
+    }
+  }
+  for (std::size_t a = 0; a < n_atoms; ++a) {
+    for (int c = 0; c < atom_spins[a].second; ++c) {
+      for (std::size_t d = 0; d < nd; ++d) {
+        centers.push_back(d < 3 ? sys.atoms[a].coords[d] : 0.0);
+      }
+    }
+  }
+
+  for (std::size_t w = 0; w < batch_size; ++w) {
+    double* row = pos.matrix_view().row_ptr(w);
+    for (std::size_t j = 0; j < D; ++j) {
+      row[j] = centers[j] + init_width * rng.normal();
+    }
+  }
+  wrap_pbc_if_needed();
+  return pos;
+}
+
+// =============================================================================
+// SystemConfig::to_system_spec & FermiNetConfig Validation
+// =============================================================================
+
+SystemSpec SystemConfig::to_system_spec() const {
+  SystemSpec spec;
+  spec.ndim = ndim;
+  spec.nspins = electrons;
+  spec.pbc = pbc_lattice;
+  const double unit_scale = (units == "angstrom") ? kAngstromToBohr : 1.0;
+  spec.atoms = molecule;
+  if (unit_scale != 1.0) {
+    for (auto& a : spec.atoms) {
+      a.coords[0] *= unit_scale;
+      a.coords[1] *= unit_scale;
+      a.coords[2] *= unit_scale;
+    }
+  }
+  return spec;
+}
+
+void FermiNetConfig::sync_subconfigs() noexcept {
+  optim.adam.lr = optim.lr;
+  optim.lamb.lr = optim.lr;
+  optim.kfac.lr = optim.lr;
+  optim.spring.lr = optim.lr;
+  optim.spring.clip_local_energy = optim.clip_local_energy;
+  optim.spring.clip_from_median = optim.clip_median;
+  optim.spring.center_at_clipped_energy = optim.center_at_clip;
+  optim.kspring.lr = optim.lr;
+  optim.kspring.clip_local_energy = optim.clip_local_energy;
+  optim.kspring.clip_from_median = optim.clip_median;
+  optim.kspring.center_at_clipped_energy = optim.center_at_clip;
+  optim.ekspring.lr = optim.lr;
+  optim.ekspring.clip_local_energy = optim.clip_local_energy;
+  optim.ekspring.clip_from_median = optim.clip_median;
+  optim.ekspring.center_at_clipped_energy = optim.center_at_clip;
+}
+
+void FermiNetConfig::validate(std::size_t num_ranks) const {
+  if (batch_size == 0 || (num_ranks > 0 && (batch_size % num_ranks) != 0)) {
+    throw std::invalid_argument("batch_size must be positive and divisible by num_ranks");
+  }
+  if (mcmc.kernel == "legacy" && smc.enabled) {
+    throw std::invalid_argument("smc.enabled=true requires a modern mcmc.kernel (!= 'legacy')");
+  }
+  if (mcmc.kernel != "legacy" && mcmc.blocks != 1) {
+    throw std::invalid_argument("mcmc.blocks > 1 is only supported when mcmc.kernel == 'legacy'");
+  }
+  if (optim.objective != "vmc" && optim.objective != "wqmc" && optim.objective != "vmc_overlap") {
+    throw std::invalid_argument("Unrecognized optim.objective: " + optim.objective);
+  }
+  if (optim.objective == "wqmc" &&
+      (optim.optimizer == "spring" || optim.optimizer == "kspring" ||
+       optim.optimizer == "ekspring" || optim.optimizer == "proximal_ekspring")) {
+    throw std::invalid_argument("SPRING family optimizers cannot be combined with objective='wqmc'");
+  }
+  if (optim.optimizer != "none" && optim.optimizer != "adam" && optim.optimizer != "lamb" &&
+      optim.optimizer != "kfac" && optim.optimizer != "spring" && optim.optimizer != "kspring" &&
+      optim.optimizer != "ekspring" && optim.optimizer != "proximal_ekspring") {
+    throw std::invalid_argument("Unrecognized optim.optimizer: " + optim.optimizer);
+  }
+  if (optim.spring.gram.mode == GramMode::Nystrom && optim.spring.rnc.order > 1) {
+    throw std::invalid_argument("spring.gram.mode='nystrom' cannot be combined with rnc.order > 1");
+  }
+}
+
+// =============================================================================
+// Lightweight Recursive-Descent JSON Parser & Dotted-Key Mapper
+// =============================================================================
+
+namespace {
+
+struct JsonVal {
+  enum Type { kNull, kBool, kNum, kStr, kArr, kObj } type = kNull;
+  bool b = false;
+  double num = 0.0;
+  std::string str;
+  std::vector<JsonVal> arr;
+  std::map<std::string, JsonVal> obj;
+};
+
+class JsonParser {
+ public:
+  explicit JsonParser(const std::string& src) : s_(src) {}
+
+  JsonVal parse() {
+    skip_ws();
+    JsonVal v = parse_value();
+    skip_ws();
+    return v;
+  }
+
+ private:
+  void skip_ws() {
+    while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+  }
+
+  char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
+  char get() { return pos_ < s_.size() ? s_[pos_++] : '\0'; }
+
+  JsonVal parse_value() {
+    skip_ws();
+    const char c = peek();
+    if (c == '{') return parse_obj();
+    if (c == '[') return parse_arr();
+    if (c == '"') {
+      JsonVal v;
+      v.type = JsonVal::kStr;
+      v.str = parse_string();
+      return v;
+    }
+    if (c == 't' || c == 'f') return parse_bool();
+    if (c == 'n') return parse_null();
+    return parse_number();
+  }
+
+  std::string parse_string() {
+    if (get() != '"') throw std::invalid_argument("Expected '\"' in JSON");
+    std::string out;
+    while (pos_ < s_.size()) {
+      const char c = get();
+      if (c == '"') return out;
+      if (c == '\\') {
+        const char esc = get();
+        switch (esc) {
+          case '"': out.push_back('"'); break;
+          case '\\': out.push_back('\\'); break;
+          case '/': out.push_back('/'); break;
+          case 'n': out.push_back('\n'); break;
+          case 'r': out.push_back('\r'); break;
+          case 't': out.push_back('\t'); break;
+          default: out.push_back(esc); break;
+        }
+      } else {
+        out.push_back(c);
+      }
+    }
+    throw std::invalid_argument("Unterminated string in JSON");
+  }
+
+  JsonVal parse_bool() {
+    JsonVal v;
+    v.type = JsonVal::kBool;
+    if (s_.compare(pos_, 4, "true") == 0) {
+      pos_ += 4;
+      v.b = true;
+      return v;
+    }
+    if (s_.compare(pos_, 5, "false") == 0) {
+      pos_ += 5;
+      v.b = false;
+      return v;
+    }
+    throw std::invalid_argument("Invalid boolean token in JSON");
+  }
+
+  JsonVal parse_null() {
+    if (s_.compare(pos_, 4, "null") == 0) {
+      pos_ += 4;
+      return JsonVal{};
+    }
+    throw std::invalid_argument("Invalid null token in JSON");
+  }
+
+  JsonVal parse_number() {
+    const std::size_t start = pos_;
+    if (peek() == '-' || peek() == '+') ++pos_;
+    while (pos_ < s_.size() && (std::isdigit(static_cast<unsigned char>(s_[pos_])) ||
+                                s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E' ||
+                                s_[pos_] == '+' || s_[pos_] == '-')) {
+      ++pos_;
+    }
+    if (pos_ == start) throw std::invalid_argument("Expected number in JSON");
+    JsonVal v;
+    v.type = JsonVal::kNum;
+    v.num = std::stod(s_.substr(start, pos_ - start));
+    return v;
+  }
+
+  JsonVal parse_arr() {
+    get();  // '['
+    JsonVal v;
+    v.type = JsonVal::kArr;
+    skip_ws();
+    if (peek() == ']') {
+      get();
+      return v;
+    }
+    while (true) {
+      v.arr.push_back(parse_value());
+      skip_ws();
+      const char c = get();
+      if (c == ']') break;
+      if (c != ',') throw std::invalid_argument("Expected ',' or ']' in JSON array");
+    }
+    return v;
+  }
+
+  JsonVal parse_obj() {
+    get();  // '{'
+    JsonVal v;
+    v.type = JsonVal::kObj;
+    skip_ws();
+    if (peek() == '}') {
+      get();
+      return v;
+    }
+    while (true) {
+      skip_ws();
+      const std::string k = parse_string();
+      skip_ws();
+      if (get() != ':') throw std::invalid_argument("Expected ':' after JSON key");
+      v.obj[k] = parse_value();
+      skip_ws();
+      const char c = get();
+      if (c == '}') break;
+      if (c != ',') throw std::invalid_argument("Expected ',' or '}' in JSON object");
+    }
+    return v;
+  }
+
+  const std::string& s_;
+  std::size_t pos_ = 0;
+};
+
+std::string json_escape(const std::string& s) {
+  std::string out = "\"";
+  for (char c : s) {
+    if (c == '"') out += "\\\"";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+DampingMode parse_damping_mode(const std::string& s) {
+  if (s == "fixed") return DampingMode::Fixed;
+  if (s == "decay") return DampingMode::Decay;
+  if (s == "spectral") return DampingMode::Spectral;
+  if (s == "variance") return DampingMode::Variance;
+  if (s == "adaptive") return DampingMode::Adaptive;
+  throw std::invalid_argument("Unknown damping_mode: " + s);
+}
+
+std::string damping_mode_str(DampingMode m) {
+  switch (m) {
+    case DampingMode::Fixed: return "fixed";
+    case DampingMode::Decay: return "decay";
+    case DampingMode::Spectral: return "spectral";
+    case DampingMode::Variance: return "variance";
+    case DampingMode::Adaptive: return "adaptive";
+  }
+  return "fixed";
+}
+
+GramMode parse_gram_mode(const std::string& s) {
+  if (s == "auto") return GramMode::Auto;
+  if (s == "dense") return GramMode::Dense;
+  if (s == "sharded") return GramMode::Sharded;
+  if (s == "streaming") return GramMode::Streaming;
+  if (s == "nystrom") return GramMode::Nystrom;
+  throw std::invalid_argument("Unknown gram_mode: " + s);
+}
+
+std::string gram_mode_str(GramMode m) {
+  switch (m) {
+    case GramMode::Auto: return "auto";
+    case GramMode::Dense: return "dense";
+    case GramMode::Sharded: return "sharded";
+    case GramMode::Streaming: return "streaming";
+    case GramMode::Nystrom: return "nystrom";
+  }
+  return "auto";
+}
+
+WeightDecayMode parse_wd_mode(const std::string& s) {
+  if (s == "none") return WeightDecayMode::None;
+  if (s == "decoupled") return WeightDecayMode::Decoupled;
+  if (s == "nullspace") return WeightDecayMode::Nullspace;
+  if (s == "nullspace_anchor") return WeightDecayMode::NullspaceAnchor;
+  if (s == "nullspace_spherical") return WeightDecayMode::NullspaceSpherical;
+  throw std::invalid_argument("Unknown weight_decay_mode: " + s);
+}
+
+std::string wd_mode_str(WeightDecayMode m) {
+  switch (m) {
+    case WeightDecayMode::None: return "none";
+    case WeightDecayMode::Decoupled: return "decoupled";
+    case WeightDecayMode::Nullspace: return "nullspace";
+    case WeightDecayMode::NullspaceAnchor: return "nullspace_anchor";
+    case WeightDecayMode::NullspaceSpherical: return "nullspace_spherical";
+  }
+  return "nullspace";
+}
+
+void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::string& raw_val) {
+  auto as_bool = [&]() {
+    return raw_val == "true" || raw_val == "True" || raw_val == "1";
+  };
+  auto as_int = [&]() { return std::stoi(raw_val); };
+  auto as_i64 = [&]() { return static_cast<std::int64_t>(std::stoll(raw_val)); };
+  auto as_u64 = [&]() { return static_cast<std::size_t>(std::stoull(raw_val)); };
+  auto as_dbl = [&]() { return std::stod(raw_val); };
+
+  if (key == "batch_size") cfg.batch_size = as_u64();
+  else if (key == "use_x64") cfg.use_x64 = as_bool();
+  else if (key == "config_module") cfg.config_module = raw_val;
+  // System:
+  else if (key == "system.ndim") cfg.system.ndim = as_int();
+  else if (key == "system.charge") cfg.system.charge = as_int();
+  else if (key == "system.spin") cfg.system.spin = as_int();
+  else if (key == "system.units") cfg.system.units = raw_val;
+  else if (key == "system.states") cfg.system.states = as_int();
+  else if (key == "system.ecp") cfg.system.ecp = raw_val;
+  else if (key == "system.ecp_quadrature_id") cfg.system.ecp_quadrature_id = raw_val;
+  // MCMC & SMC:
+  else if (key == "mcmc.burn_in") cfg.mcmc.burn_in = as_int();
+  else if (key == "mcmc.steps") cfg.mcmc.steps = as_int();
+  else if (key == "mcmc.init_width") cfg.mcmc.init_width = as_dbl();
+  else if (key == "mcmc.move_width") cfg.mcmc.move_width = as_dbl();
+  else if (key == "mcmc.adapt_frequency") cfg.mcmc.adapt_frequency = as_int();
+  else if (key == "mcmc.blocks") cfg.mcmc.blocks = as_int();
+  else if (key == "mcmc.kernel") cfg.mcmc.kernel = raw_val;
+  else if (key == "mcmc.adapt_mode") cfg.mcmc.adapt_mode = raw_val;
+  else if (key == "mcmc.target_acceptance") cfg.mcmc.target_acceptance = as_dbl();
+  else if (key == "mcmc.scale_mode") cfg.mcmc.scale_mode = raw_val;
+  else if (key == "mcmc.core_scale") cfg.mcmc.core_scale = as_dbl();
+  else if (key == "mcmc.drift_damping") cfg.mcmc.drift_damping = raw_val;
+  else if (key == "mcmc.max_drift_norm") cfg.mcmc.max_drift_norm = as_dbl();
+  else if (key == "mcmc.single_electron_steps") cfg.mcmc.single_electron_steps = as_int();
+  else if (key == "mcmc.mtm_trials") cfg.mcmc.mtm_trials = as_int();
+  else if (key == "smc.enabled") cfg.smc.enabled = as_bool();
+  else if (key == "smc.ess_threshold") cfg.smc.ess_threshold = as_dbl();
+  else if (key == "smc.resampling") cfg.smc.resampling = raw_val;
+  else if (key == "smc.log_weight_clip") cfg.smc.log_weight_clip = as_dbl();
+  else if (key == "smc.adaptive_steps") cfg.smc.adaptive_steps = as_bool();
+  // Network:
+  else if (key == "network.network_type") cfg.network.network_type = raw_val;
+  else if (key == "network.complex") cfg.network.complex_output = as_bool();
+  else if (key == "network.determinants") cfg.network.determinants = as_int();
+  else if (key == "network.full_det") cfg.network.full_det = as_bool();
+  else if (key == "network.bias_orbitals") cfg.network.bias_orbitals = as_bool();
+  else if (key == "network.rescale_inputs") cfg.network.rescale_inputs = as_bool();
+  else if (key == "network.jastrow") cfg.network.jastrow = raw_val;
+  else if (key == "network.envelope") cfg.network.envelope = raw_val;
+  else if (key == "network.psiformer.num_layers") cfg.network.psiformer.num_layers = as_int();
+  else if (key == "network.psiformer.num_heads") cfg.network.psiformer.num_heads = as_int();
+  else if (key == "network.psiformer.heads_dim") cfg.network.psiformer.heads_dim = as_int();
+  else if (key == "network.psiformer.use_layer_norm") cfg.network.psiformer.use_layer_norm = as_bool();
+  // Optim:
+  else if (key == "optim.objective") cfg.optim.objective = raw_val;
+  else if (key == "optim.iterations") cfg.optim.iterations = as_i64();
+  else if (key == "optim.optimizer") cfg.optim.optimizer = raw_val;
+  else if (key == "optim.clip_local_energy") cfg.optim.clip_local_energy = as_dbl();
+  else if (key == "optim.clip_median") cfg.optim.clip_median = as_bool();
+  else if (key == "optim.center_at_clip") cfg.optim.center_at_clip = as_bool();
+  else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
+  else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
+  else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
+  else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
+  else if (key == "optim.lr.delay") cfg.optim.lr.delay = as_dbl();
+  else if (key == "optim.adam.b1") cfg.optim.adam.b1 = as_dbl();
+  else if (key == "optim.adam.b2") cfg.optim.adam.b2 = as_dbl();
+  else if (key == "optim.adam.eps") cfg.optim.adam.eps = as_dbl();
+  else if (key == "optim.kfac.damping") cfg.optim.kfac.damping = as_dbl();
+  else if (key == "optim.kfac.l2_reg") cfg.optim.kfac.l2_reg = as_dbl();
+  else if (key == "optim.kfac.momentum") cfg.optim.kfac.momentum = as_dbl();
+  else if (key == "optim.kfac.norm_constraint") cfg.optim.kfac.norm_constraint = as_dbl();
+  else if (key == "optim.kfac.cov_ema_decay") cfg.optim.kfac.cov_ema_decay = as_dbl();
+  else if (key == "optim.kfac.invert_every") cfg.optim.kfac.invert_every = as_int();
+  else if (key == "optim.spring.mu") cfg.optim.spring.momentum.mu = as_dbl();
+  else if (key == "optim.spring.mu_init") cfg.optim.spring.momentum.mu_init = as_dbl();
+  else if (key == "optim.spring.mu_warmup_steps") cfg.optim.spring.momentum.warmup_steps = as_i64();
+  else if (key == "optim.spring.damping") cfg.optim.spring.damping.damping = as_dbl();
+  else if (key == "optim.spring.damping_mode") cfg.optim.spring.damping.mode = parse_damping_mode(raw_val);
+  else if (key == "optim.spring.precond_power") cfg.optim.spring.precond.beta = as_dbl();
+  else if (key == "optim.spring.precond_ema_decay") cfg.optim.spring.precond.ema_decay = as_dbl();
+  else if (key == "optim.spring.precond_eps") cfg.optim.spring.precond.eps = as_dbl();
+  else if (key == "optim.spring.norm_constraint") cfg.optim.spring.norm_constraint = as_dbl();
+  else if (key == "optim.spring.gram_mode") cfg.optim.spring.gram.mode = parse_gram_mode(raw_val);
+  else if (key == "optim.spring.nystrom_rank") cfg.optim.spring.gram.nystrom_rank = as_u64();
+  else if (key == "optim.spring.mean_score_weight") cfg.optim.spring.gram.mean_score_weight = as_dbl();
+  else if (key == "optim.spring.weight_decay") cfg.optim.spring.weight_decay = as_dbl();
+  else if (key == "optim.spring.weight_decay_mode") cfg.optim.spring.weight_decay_mode = parse_wd_mode(raw_val);
+  else if (key == "optim.spring.rnc_order") cfg.optim.spring.rnc.order = as_int();
+  else if (key == "optim.spring.rnc_k3_tangent_rotation") cfg.optim.spring.rnc.k3_tangent_rotation = as_bool();
+  else if (key == "optim.kspring.subsample_size") cfg.optim.kspring.subsample_size = as_u64();
+  else if (key == "optim.kspring.alpha") cfg.optim.kspring.alpha.alpha = as_dbl();
+  else if (key == "optim.kspring.damping") cfg.optim.kspring.damping.damping = as_dbl();
+  else if (key == "optim.kspring.disjoint_grad") cfg.optim.kspring.disjoint_grad = as_bool();
+  else if (key == "optim.kspring.rnc_order") cfg.optim.kspring.rnc.order = as_int();
+  else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
+  else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
+  else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
+  else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
+  else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
+  else if (key == "optim.maxmin_anchor.enabled") cfg.optim.maxmin_anchor.enabled = as_bool();
+  // Log, Pretrain, Observables, Debug:
+  else if (key == "log.stats_frequency") cfg.log.stats_frequency = as_int();
+  else if (key == "log.save_frequency") cfg.log.save_frequency = as_dbl();
+  else if (key == "log.save_path") cfg.log.save_path = raw_val;
+  else if (key == "log.restore_path") cfg.log.restore_path = raw_val;
+  else if (key == "pretrain.method") cfg.pretrain.method = raw_val;
+  else if (key == "pretrain.iterations") cfg.pretrain.iterations = as_int();
+  else if (key == "pretrain.basis") cfg.pretrain.basis = raw_val;
+  else if (key == "pretrain.scf_fraction") cfg.pretrain.scf_fraction = as_dbl();
+  else if (key == "observables.s2") cfg.observables.s2 = as_bool();
+  else if (key == "observables.dipole") cfg.observables.dipole = as_bool();
+  else if (key == "observables.density") cfg.observables.density = as_bool();
+  else if (key == "debug.deterministic") cfg.debug.deterministic = as_bool();
+  else if (key == "debug.check_nan") cfg.debug.check_nan = as_bool();
+  else {
+    throw std::invalid_argument("Unknown FermiNetConfig key: " + key);
+  }
+}
+
+void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVal& v) {
+  if (prefix == "system.electrons" && v.type == JsonVal::kArr && v.arr.size() == 2) {
+    cfg.system.electrons = {static_cast<int>(v.arr[0].num), static_cast<int>(v.arr[1].num)};
+    return;
+  }
+  if (prefix == "system.molecule" && v.type == JsonVal::kArr) {
+    cfg.system.molecule.clear();
+    for (const auto& item : v.arr) {
+      if (item.type != JsonVal::kObj) continue;
+      Atom a;
+      if (item.obj.count("symbol")) a.symbol = item.obj.at("symbol").str;
+      if (item.obj.count("atomic_number")) a.atomic_number = static_cast<int>(item.obj.at("atomic_number").num);
+      else if (!a.symbol.empty()) a.atomic_number = element_by_symbol(a.symbol).atomic_number;
+      if (item.obj.count("core_electrons")) a.core_electrons = static_cast<int>(item.obj.at("core_electrons").num);
+      if (item.obj.count("charge")) a.charge = item.obj.at("charge").num;
+      else a.charge = static_cast<double>(a.atomic_number - a.core_electrons);
+      if (item.obj.count("coords") && item.obj.at("coords").arr.size() == 3) {
+        const auto& ca = item.obj.at("coords").arr;
+        a.coords = {ca[0].num, ca[1].num, ca[2].num};
+      }
+      cfg.system.molecule.push_back(std::move(a));
+    }
+    return;
+  }
+  if (prefix == "system.pbc_lattice" && v.type == JsonVal::kArr && v.arr.size() == 9) {
+    double A[9];
+    for (int i = 0; i < 9; ++i) A[i] = v.arr[static_cast<std::size_t>(i)].num;
+    cfg.system.pbc_lattice = LatticeSpec::from_lattice(A);
+    return;
+  }
+  if (prefix == "network.ferminet.hidden_dims" && v.type == JsonVal::kArr) {
+    cfg.network.ferminet.hidden_dims.clear();
+    for (const auto& pair : v.arr) {
+      if (pair.type == JsonVal::kArr && pair.arr.size() == 2) {
+        cfg.network.ferminet.hidden_dims.emplace_back(
+            static_cast<int>(pair.arr[0].num), static_cast<int>(pair.arr[1].num));
+      }
+    }
+    return;
+  }
+  if (prefix == "network.psiformer.mlp_hidden_dims" && v.type == JsonVal::kArr) {
+    cfg.network.psiformer.mlp_hidden_dims.clear();
+    for (const auto& x : v.arr) cfg.network.psiformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
+    return;
+  }
+
+  if (v.type == JsonVal::kObj) {
+    for (const auto& kv : v.obj) {
+      const std::string sub = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+      walk_json_tree(cfg, sub, kv.second);
+    }
+    return;
+  }
+  if (v.type == JsonVal::kBool) {
+    apply_scalar_path(cfg, prefix, v.b ? "true" : "false");
+  } else if (v.type == JsonVal::kStr) {
+    apply_scalar_path(cfg, prefix, v.str);
+  } else if (v.type == JsonVal::kNum) {
+    std::ostringstream oss;
+    oss.precision(17);
+    oss << v.num;
+    apply_scalar_path(cfg, prefix, oss.str());
+  }
+}
+
+}  // namespace
+
+std::string FermiNetConfig::to_json() const {
+  std::ostringstream o;
+  o.precision(16);
+  o << "{\n";
+  o << "  \"batch_size\": " << batch_size << ",\n";
+  o << "  \"use_x64\": " << (use_x64 ? "true" : "false") << ",\n";
+  o << "  \"config_module\": " << json_escape(config_module) << ",\n";
+
+  o << "  \"system\": {\n";
+  o << "    \"electrons\": [" << system.electrons[0] << ", " << system.electrons[1] << "],\n";
+  o << "    \"ndim\": " << system.ndim << ",\n";
+  o << "    \"charge\": " << system.charge << ",\n";
+  o << "    \"spin\": " << system.spin << ",\n";
+  o << "    \"units\": " << json_escape(system.units) << ",\n";
+  o << "    \"states\": " << system.states << ",\n";
+  o << "    \"ecp\": " << json_escape(system.ecp) << ",\n";
+  o << "    \"ecp_quadrature_id\": " << json_escape(system.ecp_quadrature_id) << ",\n";
+  if (system.pbc_lattice.enabled) {
+    o << "    \"pbc_lattice\": [";
+    for (int i = 0; i < 9; ++i) o << (i ? ", " : "") << system.pbc_lattice.lattice[i];
+    o << "],\n";
+  }
+  o << "    \"molecule\": [";
+  for (std::size_t i = 0; i < system.molecule.size(); ++i) {
+    const auto& a = system.molecule[i];
+    o << (i ? ", " : "") << "{\"symbol\": " << json_escape(a.symbol)
+      << ", \"atomic_number\": " << a.atomic_number
+      << ", \"charge\": " << a.charge
+      << ", \"core_electrons\": " << a.core_electrons
+      << ", \"coords\": [" << a.coords[0] << ", " << a.coords[1] << ", " << a.coords[2] << "]}";
+  }
+  o << "]\n  },\n";
+
+  o << "  \"mcmc\": {\n";
+  o << "    \"burn_in\": " << mcmc.burn_in << ", \"steps\": " << mcmc.steps
+    << ", \"init_width\": " << mcmc.init_width << ", \"move_width\": " << mcmc.move_width
+    << ", \"adapt_frequency\": " << mcmc.adapt_frequency << ", \"blocks\": " << mcmc.blocks
+    << ", \"kernel\": " << json_escape(mcmc.kernel)
+    << ", \"adapt_mode\": " << json_escape(mcmc.adapt_mode)
+    << ", \"scale_mode\": " << json_escape(mcmc.scale_mode)
+    << ", \"core_scale\": " << mcmc.core_scale
+    << ", \"drift_damping\": " << json_escape(mcmc.drift_damping)
+    << ", \"max_drift_norm\": " << mcmc.max_drift_norm
+    << ", \"single_electron_steps\": " << mcmc.single_electron_steps
+    << ", \"mtm_trials\": " << mcmc.mtm_trials << "\n  },\n";
+
+  o << "  \"smc\": {\"enabled\": " << (smc.enabled ? "true" : "false")
+    << ", \"ess_threshold\": " << smc.ess_threshold
+    << ", \"resampling\": " << json_escape(smc.resampling)
+    << ", \"log_weight_clip\": " << smc.log_weight_clip
+    << ", \"adaptive_steps\": " << (smc.adaptive_steps ? "true" : "false") << "},\n";
+
+  o << "  \"network\": {\n";
+  o << "    \"network_type\": " << json_escape(network.network_type)
+    << ", \"complex\": " << (network.complex_output ? "true" : "false")
+    << ", \"determinants\": " << network.determinants
+    << ", \"full_det\": " << (network.full_det ? "true" : "false")
+    << ", \"bias_orbitals\": " << (network.bias_orbitals ? "true" : "false")
+    << ", \"rescale_inputs\": " << (network.rescale_inputs ? "true" : "false")
+    << ", \"jastrow\": " << json_escape(network.jastrow)
+    << ", \"envelope\": " << json_escape(network.envelope) << ",\n";
+  o << "    \"ferminet\": {\"hidden_dims\": [";
+  for (std::size_t i = 0; i < network.ferminet.hidden_dims.size(); ++i) {
+    o << (i ? ", " : "") << "[" << network.ferminet.hidden_dims[i].first << ", "
+      << network.ferminet.hidden_dims[i].second << "]";
+  }
+  o << "]},\n";
+  o << "    \"psiformer\": {\"num_layers\": " << network.psiformer.num_layers
+    << ", \"num_heads\": " << network.psiformer.num_heads
+    << ", \"heads_dim\": " << network.psiformer.heads_dim
+    << ", \"use_layer_norm\": " << (network.psiformer.use_layer_norm ? "true" : "false") << "}\n  },\n";
+
+  o << "  \"optim\": {\n";
+  o << "    \"objective\": " << json_escape(optim.objective)
+    << ", \"iterations\": " << optim.iterations
+    << ", \"optimizer\": " << json_escape(optim.optimizer)
+    << ", \"clip_local_energy\": " << optim.clip_local_energy
+    << ", \"clip_median\": " << (optim.clip_median ? "true" : "false")
+    << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
+    << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
+    << ", \"spin_energy\": " << optim.spin_energy << ",\n";
+  o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
+    << ", \"delay\": " << optim.lr.delay << "},\n";
+  o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg
+    << ", \"momentum\": " << optim.kfac.momentum << ", \"norm_constraint\": " << optim.kfac.norm_constraint
+    << ", \"cov_ema_decay\": " << optim.kfac.cov_ema_decay << ", \"invert_every\": " << optim.kfac.invert_every << "},\n";
+  o << "    \"spring\": {\"mu\": " << optim.spring.momentum.mu
+    << ", \"mu_init\": " << optim.spring.momentum.mu_init
+    << ", \"mu_warmup_steps\": " << optim.spring.momentum.warmup_steps
+    << ", \"damping\": " << optim.spring.damping.damping
+    << ", \"damping_mode\": " << json_escape(damping_mode_str(optim.spring.damping.mode))
+    << ", \"precond_power\": " << optim.spring.precond.beta
+    << ", \"precond_ema_decay\": " << optim.spring.precond.ema_decay
+    << ", \"precond_eps\": " << optim.spring.precond.eps
+    << ", \"norm_constraint\": " << optim.spring.norm_constraint
+    << ", \"gram_mode\": " << json_escape(gram_mode_str(optim.spring.gram.mode))
+    << ", \"nystrom_rank\": " << optim.spring.gram.nystrom_rank
+    << ", \"mean_score_weight\": " << optim.spring.gram.mean_score_weight
+    << ", \"weight_decay\": " << optim.spring.weight_decay
+    << ", \"weight_decay_mode\": " << json_escape(wd_mode_str(optim.spring.weight_decay_mode))
+    << ", \"rnc_order\": " << optim.spring.rnc.order
+    << ", \"rnc_k3_tangent_rotation\": " << (optim.spring.rnc.k3_tangent_rotation ? "true" : "false") << "},\n";
+  o << "    \"kspring\": {\"subsample_size\": " << optim.kspring.subsample_size
+    << ", \"alpha\": " << optim.kspring.alpha.alpha
+    << ", \"damping\": " << optim.kspring.damping.damping
+    << ", \"disjoint_grad\": " << (optim.kspring.disjoint_grad ? "true" : "false")
+    << ", \"rnc_order\": " << optim.kspring.rnc.order << "},\n";
+  o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
+    << ", \"alpha\": " << optim.ekspring.alpha.alpha
+    << ", \"damping\": " << optim.ekspring.damping.damping
+    << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false") << "},\n";
+  o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false") << "},\n";
+  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false") << "}\n  },\n";
+
+  o << "  \"log\": {\"stats_frequency\": " << log.stats_frequency
+    << ", \"save_frequency\": " << log.save_frequency
+    << ", \"save_path\": " << json_escape(log.save_path)
+    << ", \"restore_path\": " << json_escape(log.restore_path) << "},\n";
+  o << "  \"pretrain\": {\"method\": " << json_escape(pretrain.method)
+    << ", \"iterations\": " << pretrain.iterations
+    << ", \"basis\": " << json_escape(pretrain.basis)
+    << ", \"scf_fraction\": " << pretrain.scf_fraction << "},\n";
+  o << "  \"observables\": {\"s2\": " << (observables.s2 ? "true" : "false")
+    << ", \"dipole\": " << (observables.dipole ? "true" : "false")
+    << ", \"density\": " << (observables.density ? "true" : "false") << "},\n";
+  o << "  \"debug\": {\"deterministic\": " << (debug.deterministic ? "true" : "false")
+    << ", \"check_nan\": " << (debug.check_nan ? "true" : "false") << "}\n";
+  o << "}\n";
+  return o.str();
+}
+
+FermiNetConfig FermiNetConfig::from_json(const std::string& json_text) {
+  FermiNetConfig cfg;
+  JsonParser parser(json_text);
+  JsonVal root = parser.parse();
+  walk_json_tree(cfg, "", root);
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig FermiNetConfig::load_json_file(const std::string& path) {
+  std::ifstream ifs(path);
+  if (!ifs) throw std::runtime_error("Cannot open JSON config file: " + path);
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  return from_json(ss.str());
+}
+
+void FermiNetConfig::save_json_file(const std::string& path) const {
+  std::ofstream ofs(path, std::ios::trunc);
+  if (!ofs) throw std::runtime_error("Cannot write JSON config file: " + path);
+  ofs << to_json();
+}
+
+void FermiNetConfig::apply_cli_override(const std::string& key_eq_value) {
+  const std::size_t eq = key_eq_value.find('=');
+  if (eq == std::string::npos) {
+    throw std::invalid_argument("Expected key=value in CLI override: " + key_eq_value);
+  }
+  std::string key = key_eq_value.substr(0, eq);
+  const std::string val = key_eq_value.substr(eq + 1);
+  if (key.rfind("--config.", 0) == 0) {
+    key = key.substr(9);
+  } else if (key.rfind("--", 0) == 0) {
+    key = key.substr(2);
+  }
+  apply_scalar_path(*this, key, val);
+  sync_subconfigs();
+}
+
+void FermiNetConfig::apply_cli_args(int argc, const char* const* argv) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg(argv[i]);
+    if (arg.rfind("--config=", 0) == 0) {
+      *this = load_json_file(arg.substr(9));
+    } else if (arg.find('=') != std::string::npos && arg.rfind("--", 0) == 0) {
+      apply_cli_override(arg);
+    }
+  }
+}
+
+// =============================================================================
+// Built-In Presets for All 20 Benchmark Config Modules (`ferminet/configs/*`)
+// =============================================================================
+
+namespace presets {
+
+FermiNetConfig make_atom(const std::string& symbol, int charge, int spin_override) {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.atom";
+  const ElementInfo& el = element_by_symbol(symbol);
+  const int ne = el.atomic_number - charge;
+  const int sp = spin_override >= 0 ? spin_override : (charge == 0 ? el.spin_config() : (ne % 2));
+  cfg.system.charge = charge;
+  cfg.system.spin = sp;
+  cfg.system.electrons = {(ne + sp) / 2, (ne - sp) / 2};
+  cfg.system.molecule = {Atom(symbol, el.atomic_number, {0.0, 0.0, 0.0})};
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_diatomic(const std::string& sym1, const std::string& sym2,
+                             double bond_length, const std::string& units) {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.diatomic";
+  cfg.system.units = units;
+  const ElementInfo& e1 = element_by_symbol(sym1);
+  const ElementInfo& e2 = element_by_symbol(sym2);
+  const int z_tot = e1.atomic_number + e2.atomic_number;
+  const int sp = z_tot % 2;
+  cfg.system.electrons = {(z_tot + sp) / 2, (z_tot - sp) / 2};
+  cfg.system.molecule = {
+      Atom(sym1, e1.atomic_number, {0.0, 0.0, -0.5 * bond_length}),
+      Atom(sym2, e2.atomic_number, {0.0, 0.0, +0.5 * bond_length}),
+  };
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_ch4() {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.ch4";
+  cfg.system.electrons = {5, 5};
+  const double d = 1.18886;  // Tetrahedral C-H in Bohr (`r_CH = 2.059 Bohr -> d = r/sqrt(3)`)
+  cfg.system.molecule = {
+      Atom("C", 6, {0.0, 0.0, 0.0}),
+      Atom("H", 1, {+d, +d, +d}),
+      Atom("H", 1, {+d, -d, -d}),
+      Atom("H", 1, {-d, +d, -d}),
+      Atom("H", 1, {-d, -d, +d}),
+  };
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_nh3() {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.nh3";
+  cfg.system.electrons = {5, 5};
+  cfg.system.units = "bohr";
+  cfg.system.molecule = {
+      Atom("N", 7, {0.0, 0.0, 0.22013}),
+      Atom("H", 1, {0.0, 1.77583, -0.51364}),
+      Atom("H", 1, {1.53791, -0.88791, -0.51364}),
+      Atom("H", 1, {-1.53791, -0.88791, -0.51364}),
+  };
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_c2h4() {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.c2h4";
+  cfg.system.electrons = {8, 8};
+  cfg.system.molecule = {
+      Atom("C", 6, {0.0, 0.0, +1.26517}),
+      Atom("C", 6, {0.0, 0.0, -1.26517}),
+      Atom("H", 1, {0.0, +1.74365, +2.32889}),
+      Atom("H", 1, {0.0, -1.74365, +2.32889}),
+      Atom("H", 1, {0.0, +1.74365, -2.32889}),
+      Atom("H", 1, {0.0, -1.74365, -2.32889}),
+  };
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_hcl(double bond_length_bohr) {
+  FermiNetConfig cfg = make_diatomic("H", "Cl", bond_length_bohr, "bohr");
+  cfg.config_module = "ferminet.configs.hcl";
+  cfg.system.electrons = {9, 9};
+  return cfg;
+}
+
+FermiNetConfig make_h4(double radius_bohr, double angle_deg) {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.h4";
+  cfg.system.electrons = {2, 2};
+  const double th = 0.5 * angle_deg * (3.14159265358979323846 / 180.0);
+  const double x = radius_bohr * std::cos(th);
+  const double y = radius_bohr * std::sin(th);
+  cfg.system.molecule = {
+      Atom("H", 1, {+x, +y, 0.0}),
+      Atom("H", 1, {-x, +y, 0.0}),
+      Atom("H", 1, {-x, -y, 0.0}),
+      Atom("H", 1, {+x, -y, 0.0}),
+  };
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_hn(int n_atoms, double bond_length_bohr) {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.hn";
+  const int na = (n_atoms + 1) / 2;
+  const int nb = n_atoms - na;
+  cfg.system.electrons = {na, nb};
+  for (int i = 0; i < n_atoms; ++i) {
+    cfg.system.molecule.emplace_back("H", 1, std::array<double, 3>{0.0, 0.0, i * bond_length_bohr});
+  }
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_organic(const std::string& molecule_name) {
+  FermiNetConfig cfg = (molecule_name == "ethylene") ? make_c2h4() : make_ch4();
+  cfg.config_module = "ferminet.configs.organic";
+  return cfg;
+}
+
+FermiNetConfig make_heg(int n_alpha, int n_beta, double rs) {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.heg";
+  cfg.system.electrons = {n_alpha, n_beta};
+  const int ne = n_alpha + n_beta;
+  const double vol = (4.0 * 3.14159265358979323846 / 3.0) * (rs * rs * rs) * static_cast<double>(ne);
+  const double L = std::cbrt(vol);
+  const double A[9] = {L, 0.0, 0.0, 0.0, L, 0.0, 0.0, 0.0, L};
+  cfg.system.pbc_lattice = LatticeSpec::from_lattice(A);
+  cfg.network.envelope = "null";
+  cfg.pretrain.method = "none";
+  cfg.pretrain.iterations = 0;
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_li_excited(int num_states) {
+  FermiNetConfig cfg = make_atom("Li");
+  cfg.config_module = "ferminet.configs.li_excited";
+  cfg.system.states = num_states;
+  apply_psiformer_preset(cfg);
+  return cfg;
+}
+
+FermiNetConfig make_li_wqmc() {
+  FermiNetConfig cfg = make_atom("Li");
+  cfg.config_module = "ferminet.configs.li_wqmc";
+  cfg.optim.objective = "wqmc";
+  cfg.optim.optimizer = "adam";
+  cfg.optim.lr.rate = 1.0e-3;
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+void apply_psiformer_preset(FermiNetConfig& cfg) {
+  cfg.network.network_type = "psiformer";
+  cfg.network.full_det = true;
+  cfg.network.jastrow = "simple_ee";
+  cfg.sync_subconfigs();
+}
+
+void apply_spring_preset(FermiNetConfig& cfg, int rnc_order) {
+  cfg.optim.optimizer = "spring";
+  cfg.optim.spring.rnc.order = rnc_order;
+  cfg.sync_subconfigs();
+}
+
+void apply_kspring_preset(FermiNetConfig& cfg) {
+  cfg.optim.optimizer = "kspring";
+  cfg.sync_subconfigs();
+}
+
+void apply_ekspring_preset(FermiNetConfig& cfg) {
+  cfg.optim.optimizer = "ekspring";
+  cfg.sync_subconfigs();
+}
+
+void apply_modern_sampler_preset(FermiNetConfig& cfg, bool enable_smc) {
+  cfg.mcmc.kernel = "unr_mala";
+  cfg.mcmc.adapt_mode = "dual_averaging";
+  cfg.smc.enabled = enable_smc;
+}
+
+FermiNetConfig make_excited_atom(const std::string& symbol, int num_states) {
+  FermiNetConfig cfg = make_atom(symbol);
+  cfg.config_module = "ferminet.configs.excited.atoms";
+  cfg.system.states = num_states;
+  apply_psiformer_preset(cfg);
+  return cfg;
+}
+
+FermiNetConfig make_carbon_dimer(int num_states, double bond_length_bohr) {
+  FermiNetConfig cfg = make_diatomic("C", "C", bond_length_bohr, "bohr");
+  cfg.config_module = "ferminet.configs.excited.carbon_dimer";
+  cfg.system.electrons = {6, 6};
+  cfg.system.states = num_states;
+  apply_psiformer_preset(cfg);
+  return cfg;
+}
+
+FermiNetConfig make_twisted_ethylene(double torsion_deg, int num_states) {
+  FermiNetConfig cfg = make_c2h4();
+  cfg.config_module = "ferminet.configs.excited.twisted_ethylene";
+  const double tau = torsion_deg * (3.14159265358979323846 / 180.0);
+  const double c = std::cos(tau);
+  const double s = std::sin(tau);
+  // Rotate second CH2 group (atoms 4, 5) around z-axis by `torsion_deg`:
+  for (std::size_t idx : {std::size_t(4), std::size_t(5)}) {
+    const double y = cfg.system.molecule[idx].coords[1];
+    cfg.system.molecule[idx].coords[0] = -s * y;
+    cfg.system.molecule[idx].coords[1] = c * y;
+  }
+  cfg.system.states = num_states;
+  apply_psiformer_preset(cfg);
+  return cfg;
+}
+
+FermiNetConfig make_double_excitation(const std::string& name, int num_states) {
+  FermiNetConfig cfg = make_c2h4();
+  cfg.config_module = "ferminet.configs.excited.double_excitation:" + name;
+  cfg.system.states = num_states;
+  apply_psiformer_preset(cfg);
+  return cfg;
+}
+
+FermiNetConfig make_benzene(int num_states) {
+  FermiNetConfig cfg;
+  cfg.config_module = "ferminet.configs.excited.benzene";
+  cfg.system.electrons = {21, 21};
+  const double r_cc = 2.636;  // ~1.395 A in Bohr
+  const double r_ch = 4.685;  // ~2.479 A in Bohr
+  for (int k = 0; k < 6; ++k) {
+    const double ang = k * (3.14159265358979323846 / 3.0);
+    cfg.system.molecule.emplace_back("C", 6, std::array<double, 3>{r_cc * std::cos(ang), r_cc * std::sin(ang), 0.0});
+    cfg.system.molecule.emplace_back("H", 1, std::array<double, 3>{r_ch * std::cos(ang), r_ch * std::sin(ang), 0.0});
+  }
+  cfg.system.states = num_states;
+  apply_psiformer_preset(cfg);
+  return cfg;
+}
+
+FermiNetConfig make_oscillator_eval(const std::string& symbol_or_mol) {
+  FermiNetConfig cfg = make_atom(symbol_or_mol);
+  cfg.config_module = "ferminet.configs.excited.oscillator";
+  cfg.optim.optimizer = "none";
+  cfg.observables.dipole = true;
+  cfg.sync_subconfigs();
+  return cfg;
+}
+
+FermiNetConfig make_by_name(const std::string& name) {
+  if (name == "atom") return make_atom("Li");
+  if (name == "diatomic") return make_diatomic("N", "N", 2.074);
+  if (name == "ch4") return make_ch4();
+  if (name == "nh3") return make_nh3();
+  if (name == "c2h4") return make_c2h4();
+  if (name == "hcl") return make_hcl();
+  if (name == "h4") return make_h4();
+  if (name == "hn") return make_hn();
+  if (name == "organic") return make_organic();
+  if (name == "heg") return make_heg();
+  if (name == "li_excited") return make_li_excited();
+  if (name == "li_wqmc") return make_li_wqmc();
+  if (name == "excited/presets") {
+    FermiNetConfig c = make_ch4();
+    apply_psiformer_preset(c);
+    apply_spring_preset(c, 2);
+    return c;
+  }
+  if (name == "excited/atoms") return make_excited_atom();
+  if (name == "excited/carbon_dimer") return make_carbon_dimer();
+  if (name == "excited/twisted_ethylene") return make_twisted_ethylene();
+  if (name == "excited/double_excitation") return make_double_excitation();
+  if (name == "excited/benzene") return make_benzene();
+  if (name == "excited/oscillator") return make_oscillator_eval();
+  throw std::invalid_argument("Unknown preset config name: " + name);
+}
+
+}  // namespace presets
+
+}  // namespace ferminet::opt

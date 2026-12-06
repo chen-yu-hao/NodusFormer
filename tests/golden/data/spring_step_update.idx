@@ -1,0 +1,48 @@
+param_init/envelope/0/pi 0 32 2 2 16
+param_init/envelope/0/sigma 32 32 2 2 16
+param_init/envelope/1/pi 64 32 2 2 16
+param_init/envelope/1/sigma 96 32 2 2 16
+param_init/jastrow/ee_anti 128 1 1 1
+param_init/jastrow/ee_par 129 1 1 1
+param_init/layers/streams/0/double/b 130 8 1 8
+param_init/layers/streams/0/double/w 138 32 2 4 8
+param_init/layers/streams/0/single/b 170 16 1 16
+param_init/layers/streams/0/single/w 186 512 2 32 16
+param_init/layers/streams/1/single/b 698 16 1 16
+param_init/layers/streams/1/single/w 714 1024 2 64 16
+param_init/orbital/0/b 1738 16 1 16
+param_init/orbital/0/w 1754 256 2 16 16
+param_init/orbital/1/b 2010 16 1 16
+param_init/orbital/1/w 2026 256 2 16 16
+param_init_flat 2282 2282 1 2282
+positions 4564 96 2 8 12
+spins 4660 32 2 8 4
+atoms 4692 6 2 2 3
+charges 4698 2 1 2
+step0_inputs/local_energy 4700 8 1 8
+step0_inputs/eps_bar 4708 8 1 8
+step0_inputs/O_raw 4716 18256 2 8 2282
+step0_inputs/mu_O 22972 2282 1 2282
+step0_inputs/O_bar 25254 18256 2 8 2282
+vanilla_f64/step1_gram 43510 64 2 8 8
+vanilla_f64/step1_dual_c 43574 8 1 8
+vanilla_f64/step1_phi 43582 2282 1 2282
+vanilla_f64/step1_params_flat 45864 2282 1 2282
+vanilla_f64/step2_gram 48146 64 2 8 8
+vanilla_f64/step2_dual_c 48210 8 1 8
+vanilla_f64/step2_phi 48218 2282 1 2282
+vanilla_f64/step2_params_flat 50500 2282 1 2282
+pspring_f64/step1_d_vec 52782 2282 1 2282
+pspring_f64/step1_phi 55064 2282 1 2282
+pspring_f64/step1_scalars 57346 6 1 6
+pspring_f64/step1_params_flat 57352 2282 1 2282
+spring_opt_jax/step1_scalars 59634 6 1 6
+spring_opt_jax/step1_momentum 59640 2282 1 2282
+spring_opt_jax/step1_params_flat 61922 2282 1 2282
+pspring_f64/step2_d_vec 64204 2282 1 2282
+pspring_f64/step2_phi 66486 2282 1 2282
+pspring_f64/step2_scalars 68768 6 1 6
+pspring_f64/step2_params_flat 68774 2282 1 2282
+spring_opt_jax/step2_scalars 71056 6 1 6
+spring_opt_jax/step2_momentum 71062 2282 1 2282
+spring_opt_jax/step2_params_flat 73344 2282 1 2282

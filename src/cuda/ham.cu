@@ -1,0 +1,3121 @@
+#include "ferminet/cuda/ham_vmc.hpp"
+
+#if defined(__CUDACC__) && !defined(__extension__)
+#define FERMINET_CUDA_HAM_CU_UNDEF_EXT 1
+#define __extension__
+#endif
+#include "../ham/tables_internal.hpp"
+#if defined(FERMINET_CUDA_HAM_CU_UNDEF_EXT)
+#undef __extension__
+#undef FERMINET_CUDA_HAM_CU_UNDEF_EXT
+#endif
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ferminet::cuda {
+
+namespace {
+
+constexpr unsigned int kFullWarpMask = 0xffffffffu;
+constexpr double kInvSqrtPi = 0.564189583547756286948079451560772586;
+constexpr int kMaxGtoL = 6;
+constexpr int kMaxCart = (kMaxGtoL + 1) * (kMaxGtoL + 2) / 2;  // 28
+constexpr int kMaxEcpChannels = 8;
+
+// =============================================================================
+// Device Math, Warp Reduction & Stateless Philox4x32-10 Helpers (IEEE FP64 internal)
+// =============================================================================
+
+__device__ __forceinline__ double warp_sum_f64(double val) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(kFullWarpMask, val, offset);
+  }
+  return val;
+}
+
+__device__ __forceinline__ uint4 philox4x32_10_ham(uint4 ctr, uint2 key) {
+  constexpr std::uint32_t kM0 = 0xD2511F53u;
+  constexpr std::uint32_t kM1 = 0xCD9E8D57u;
+  constexpr std::uint32_t kW0 = 0x9E3779B9u;
+  constexpr std::uint32_t kW1 = 0xBB67AE85u;
+#pragma unroll
+  for (int r = 0; r < 10; ++r) {
+    const std::uint32_t hi0 = __umulhi(kM0, ctr.x);
+    const std::uint32_t lo0 = kM0 * ctr.x;
+    const std::uint32_t hi1 = __umulhi(kM1, ctr.z);
+    const std::uint32_t lo1 = kM1 * ctr.z;
+    ctr = make_uint4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+    key.x += kW0;
+    key.y += kW1;
+  }
+  return ctr;
+}
+
+__device__ __forceinline__ double u32_pair_open01_ham(std::uint32_t lo, std::uint32_t hi) {
+  const std::uint64_t u53 = ((static_cast<std::uint64_t>(hi) << 32) | lo) >> 11;
+  return (static_cast<double>(u53) + 0.5) * 0x1.0p-53;
+}
+
+__device__ __forceinline__ void sample_so3_philox_dev(std::uint64_t seed,
+                                                      std::uint64_t step,
+                                                      std::uint64_t pair_uid,
+                                                      double R_out[9]) {
+  const uint2 key = make_uint2(static_cast<std::uint32_t>(seed ^ 0x517CC1B7u),
+                               static_cast<std::uint32_t>((seed >> 32) ^ 0x27220A95u));
+  const uint4 c0 = make_uint4(static_cast<std::uint32_t>(pair_uid * 2ULL + 0ULL),
+                              static_cast<std::uint32_t>((pair_uid * 2ULL + 0ULL) >> 32),
+                              static_cast<std::uint32_t>(step),
+                              static_cast<std::uint32_t>(step >> 32));
+  const uint4 c1 = make_uint4(static_cast<std::uint32_t>(pair_uid * 2ULL + 1ULL),
+                              static_cast<std::uint32_t>((pair_uid * 2ULL + 1ULL) >> 32),
+                              static_cast<std::uint32_t>(step),
+                              static_cast<std::uint32_t>(step >> 32));
+  const uint4 r0 = philox4x32_10_ham(c0, key);
+  const uint4 r1 = philox4x32_10_ham(c1, key);
+
+  const double u0 = u32_pair_open01_ham(r0.x, r0.y);
+  const double u1 = u32_pair_open01_ham(r0.z, r0.w);
+  const double u2 = u32_pair_open01_ham(r1.x, r1.y);
+  const double u3 = u32_pair_open01_ham(r1.z, r1.w);
+
+  const double m0 = sqrt(-2.0 * log(u0));
+  const double m1 = sqrt(-2.0 * log(u2));
+  double s0 = 0.0, cs0 = 0.0, s1 = 0.0, cs1 = 0.0;
+  sincos(6.283185307179586476925286766559 * u1, &s0, &cs0);
+  sincos(6.283185307179586476925286766559 * u3, &s1, &cs1);
+
+  double q0 = m0 * cs0;
+  double q1 = m0 * s0;
+  double q2 = m1 * cs1;
+  double q3 = m1 * s1;
+  const double n2 = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+  if (n2 > 1e-24) {
+    const double inv_n = rsqrt(n2);
+    q0 *= inv_n;
+    q1 *= inv_n;
+    q2 *= inv_n;
+    q3 *= inv_n;
+  } else {
+    q0 = 1.0;
+    q1 = q2 = q3 = 0.0;
+  }
+
+  R_out[0] = 1.0 - 2.0 * (q2 * q2 + q3 * q3);
+  R_out[1] = 2.0 * (q1 * q2 - q0 * q3);
+  R_out[2] = 2.0 * (q1 * q3 + q0 * q2);
+  R_out[3] = 2.0 * (q1 * q2 + q0 * q3);
+  R_out[4] = 1.0 - 2.0 * (q1 * q1 + q3 * q3);
+  R_out[5] = 2.0 * (q2 * q3 - q0 * q1);
+  R_out[6] = 2.0 * (q1 * q3 - q0 * q2);
+  R_out[7] = 2.0 * (q2 * q3 + q0 * q1);
+  R_out[8] = 1.0 - 2.0 * (q1 * q1 + q2 * q2);
+}
+
+__device__ __forceinline__ void reduce_to_centered_cell_dev(const double d_in[3],
+                                                            const double A_lll[9],
+                                                            const double inv_A_lll[9],
+                                                            double d_out[3]) {
+  const double s0 = inv_A_lll[0] * d_in[0] + inv_A_lll[1] * d_in[1] + inv_A_lll[2] * d_in[2];
+  const double s1 = inv_A_lll[3] * d_in[0] + inv_A_lll[4] * d_in[1] + inv_A_lll[5] * d_in[2];
+  const double s2 = inv_A_lll[6] * d_in[0] + inv_A_lll[7] * d_in[1] + inv_A_lll[8] * d_in[2];
+  const double n0 = rint(s0);
+  const double n1 = rint(s1);
+  const double n2 = rint(s2);
+  d_out[0] = d_in[0] - (A_lll[0] * n0 + A_lll[1] * n1 + A_lll[2] * n2);
+  d_out[1] = d_in[1] - (A_lll[3] * n0 + A_lll[4] * n1 + A_lll[5] * n2);
+  d_out[2] = d_in[2] - (A_lll[6] * n0 + A_lll[7] * n1 + A_lll[8] * n2);
+}
+
+__device__ __forceinline__ double int_pow_pos_dev(double r, double r2, int p) {
+  if (p <= 0) return 1.0;
+  if (p == 1) return r;
+  if (p == 2) return r2;
+  if (p == 3) return r2 * r;
+  if (p == 4) return r2 * r2;
+  double acc = 1.0;
+  double base = r;
+  int e = p;
+  while (e > 0) {
+    if (e & 1) acc *= base;
+    base *= base;
+    e >>= 1;
+  }
+  return acc;
+}
+
+__device__ __forceinline__ double erf_over_r_exact_dev(double r, double r2, double gamma) {
+  const double u = (gamma * gamma) * r2;
+  if (u < 0.25) {
+    constexpr double c[12] = {
+        1.0,
+        -1.0 / 3.0,
+        1.0 / 10.0,
+        -1.0 / 42.0,
+        1.0 / 216.0,
+        -1.0 / 1320.0,
+        1.0 / 9360.0,
+        -1.0 / 75600.0,
+        1.0 / 685440.0,
+        -1.0 / 6894720.0,
+        1.0 / 76204800.0,
+        -1.0 / 918086400.0,
+    };
+    double poly = c[11];
+#pragma unroll
+    for (int k = 10; k >= 0; --k) {
+      poly = fma(poly, u, c[k]);
+    }
+    return (2.0 * gamma * kInvSqrtPi) * poly;
+  }
+  return erf(gamma * r) / r;
+}
+
+__device__ __forceinline__ double psi1_over_r_with_e_dev(double r, double r2, double b, double e) {
+  const double x = b * r2;
+  if (x < 0.25) {
+    constexpr double c[12] = {
+        1.0 / 2.0,
+        -1.0 / 6.0,
+        1.0 / 24.0,
+        -1.0 / 120.0,
+        1.0 / 720.0,
+        -1.0 / 5040.0,
+        1.0 / 40320.0,
+        -1.0 / 362880.0,
+        1.0 / 3628800.0,
+        -1.0 / 39916800.0,
+        1.0 / 479001600.0,
+        -1.0 / 6227020800.0,
+    };
+    double poly = c[11];
+#pragma unroll
+    for (int k = 10; k >= 0; --k) {
+      poly = fma(poly, x, c[k]);
+    }
+    return (b * b) * (r2 * r) * poly;
+  }
+  return (e - 1.0 + x) / r;
+}
+
+__device__ __forceinline__ double r_expm1_negx_with_e_dev(double r, double r2, double b, double e) {
+  const double x = b * r2;
+  if (x < 0.25) {
+    constexpr double c[12] = {
+        1.0,
+        -1.0 / 2.0,
+        1.0 / 6.0,
+        -1.0 / 24.0,
+        1.0 / 120.0,
+        -1.0 / 720.0,
+        1.0 / 5040.0,
+        -1.0 / 40320.0,
+        1.0 / 362880.0,
+        -1.0 / 3628800.0,
+        1.0 / 39916800.0,
+        -1.0 / 479001600.0,
+    };
+    double poly = c[11];
+#pragma unroll
+    for (int k = 10; k >= 0; --k) {
+      poly = fma(poly, x, c[k]);
+    }
+    return -b * (r2 * r) * poly;
+  }
+  return r * (e - 1.0);
+}
+
+__device__ __forceinline__ double catmull_rom_eval_1d_dev(const double* pad_row,
+                                                          double r,
+                                                          double inv_dr,
+                                                          int n_grid) {
+  const double max_u = static_cast<double>(n_grid - 1) - 1e-6;
+  const double u = fmin(fmax(r * inv_dr, 0.0), max_u);
+  const double i_f = floor(u);
+  const int i = static_cast<int>(i_f);
+  const double t = u - i_f;
+
+  const double p0 = pad_row[i];
+  const double p1 = pad_row[i + 1];
+  const double p2 = pad_row[i + 2];
+  const double p3 = pad_row[i + 3];
+
+  const double c0 = p1;
+  const double c1 = 0.5 * (p2 - p0);
+  const double c2 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+  const double c3 = 0.5 * (p3 - p0) + 1.5 * (p1 - p2);
+  return fma(fma(fma(c3, t, c2), t, c1), t, c0);
+}
+
+// =============================================================================
+// Flattened POD Device Structs for LocalECP, PH, GenECP, Ewald & NonlocalECP
+// =============================================================================
+
+struct DevExpGroup {
+  double alpha;
+  double c0;
+  double c1;
+  double c2;
+  double c3;
+  int higher_offset;
+  int higher_count;
+};
+
+struct DevHigherPower {
+  int n_power;
+  double coeff;
+};
+
+struct DevLocalECPAtom {
+  int atom_idx;
+  double z_eff;
+  double z_res;
+  double delta_lin;
+  double r_cut;
+  int group_offset;
+  int group_count;
+};
+
+struct DevPHAtom {
+  int atom_idx;
+  int species_id;
+  double z_val;
+  double r_cut_loc;
+  double r_cut_l2;
+};
+
+struct DevGenSharedExp {
+  double alpha;
+  int a_offset;
+  int a_count;
+  int g_offset;
+  int g_count;
+};
+
+struct DevGenMassAtom {
+  int atom_idx;
+  double r_cut_mass;
+  int group_offset;
+  int group_count;
+};
+
+struct DevGenErfTerm {
+  int n_power;
+  double alpha;
+  double coeff;
+};
+
+struct DevGenErfAtom {
+  int atom_idx;
+  double z_eff;
+  double erf_alpha;
+  double r_cut;
+  int term_offset;
+  int term_count;
+};
+
+enum class DevHookKind : int {
+  kNone = 0,
+  kLocalEcp = 1,
+  kPh = 2,
+  kGenErf = 3,
+};
+
+struct DevEwaldAtomHook {
+  int hook_kind;        // DevHookKind
+  int local_entry_idx;  // index in DevLocalECPAtom / DevPHAtom / DevGenErfAtom
+  int common_offset;
+  int common_count;
+  int ew_only_offset;
+  int ew_only_count;
+  int loc_only_offset;
+  int loc_only_count;
+};
+
+struct DevNlGaussianTerm {
+  int n_power;
+  double alpha;
+  double coeff;
+};
+
+struct DevNlAtom {
+  int atom_idx;
+  int l_max;
+  int n_channels;
+  double r_cut;
+  int core_rule_idx;
+  int ch_term_offset[kMaxEcpChannels];
+  int ch_term_count[kMaxEcpChannels];
+};
+
+struct DevQuadRule {
+  int n_points;
+  int degree;
+  int pts_offset;      // offset in double [3 * total_pts]
+  int weights_offset;  // offset in double [total_pts]
+};
+
+struct DevActiveNlPair {
+  int walker_idx;
+  int elec_idx;
+  int nl_atom_idx;
+  int orig_pair_id;
+  int rule_idx;
+  int nq;
+  double dx;
+  double dy;
+  double dz;
+  double r;
+  double v_ch[kMaxEcpChannels];
+};
+
+// =============================================================================
+// Device Evaluators for LocalECP, PH, GenErf
+// =============================================================================
+
+__device__ __forceinline__ double eval_local_ecp_u_loc_dev(const DevLocalECPAtom& ae,
+                                                           const DevExpGroup* groups,
+                                                           const DevHigherPower* higher,
+                                                           double r,
+                                                           double r2) {
+  const double r_safe = fmax(r, 1e-12);
+  double acc = 0.0;
+  for (int g_i = 0; g_i < ae.group_count; ++g_i) {
+    const DevExpGroup& g = groups[ae.group_offset + g_i];
+    const double e = exp(-g.alpha * r2);
+    if (g.c2 != 0.0) acc += g.c2 * e;
+    if (g.c1 != 0.0) acc += g.c1 * e / r_safe;
+    if (g.c3 != 0.0) acc += g.c3 * r * e;
+    if (g.c0 != 0.0) acc += g.c0 * e / (r_safe * r_safe);
+    for (int h_i = 0; h_i < g.higher_count; ++h_i) {
+      const DevHigherPower& hp = higher[g.higher_offset + h_i];
+      acc += hp.coeff * int_pow_pos_dev(r, r2, hp.n_power - 2) * e;
+    }
+  }
+  return acc;
+}
+
+__device__ __forceinline__ double eval_local_ecp_coulomb_plus_loc_dev(
+    const DevLocalECPAtom& ae,
+    const DevExpGroup* groups,
+    const DevHigherPower* higher,
+    double r,
+    double r2) {
+  const double r_safe = fmax(r, 1e-12);
+  double acc = 0.0;
+  if (ae.z_res != 0.0) acc -= ae.z_res / r_safe;
+  if (ae.delta_lin != 0.0) acc += ae.delta_lin * r;
+  for (int g_i = 0; g_i < ae.group_count; ++g_i) {
+    const DevExpGroup& g = groups[ae.group_offset + g_i];
+    const double e = exp(-g.alpha * r2);
+    if (g.c1 != 0.0) acc += g.c1 * psi1_over_r_with_e_dev(r, r2, g.alpha, e);
+    if (g.c2 != 0.0) acc += g.c2 * e;
+    if (g.c3 != 0.0) acc += g.c3 * r_expm1_negx_with_e_dev(r, r2, g.alpha, e);
+    if (g.c0 != 0.0) acc += g.c0 * e / (r_safe * r_safe);
+    for (int h_i = 0; h_i < g.higher_count; ++h_i) {
+      const DevHigherPower& hp = higher[g.higher_offset + h_i];
+      acc += hp.coeff * int_pow_pos_dev(r, r2, hp.n_power - 2) * e;
+    }
+  }
+  return acc;
+}
+
+__device__ __forceinline__ double eval_ph_v_loc_dev(const DevPHAtom& pa,
+                                                    const double* v_loc_padded,
+                                                    int pad_cols,
+                                                    int n_grid,
+                                                    double inv_dr,
+                                                    double r) {
+  if (r >= pa.r_cut_loc) {
+    return -pa.z_val / fmax(r, 1e-12);
+  }
+  return catmull_rom_eval_1d_dev(v_loc_padded + pa.species_id * pad_cols, r, inv_dr, n_grid);
+}
+
+__device__ __forceinline__ double eval_ph_v_l2_dev(const DevPHAtom& pa,
+                                                   const double* v_l2_padded,
+                                                   int pad_cols,
+                                                   int n_grid,
+                                                   double inv_dr,
+                                                   double r) {
+  if (r >= pa.r_cut_l2) return 0.0;
+  return catmull_rom_eval_1d_dev(v_l2_padded + pa.species_id * pad_cols, r, inv_dr, n_grid);
+}
+
+__device__ __forceinline__ double eval_gen_erf_sr_dev(const DevGenErfAtom& ge,
+                                                      const DevGenErfTerm* terms,
+                                                      double r,
+                                                      double r2) {
+  const double r_safe = fmax(r, 1e-12);
+  double v = 0.0;
+  for (int k = 0; k < ge.term_count; ++k) {
+    const DevGenErfTerm& t = terms[ge.term_offset + k];
+    if (t.coeff == 0.0) continue;
+    const double e = exp(-t.alpha * r2);
+    switch (t.n_power) {
+      case 0: v += t.coeff * e / (r_safe * r_safe); break;
+      case 1: v += t.coeff * e / r_safe; break;
+      case 2: v += t.coeff * e; break;
+      case 3: v += t.coeff * r * e; break;
+      default: v += t.coeff * int_pow_pos_dev(r, r2, t.n_power - 2) * e; break;
+    }
+  }
+  return v;
+}
+
+__device__ __forceinline__ double eval_gen_erf_obc_dev(const DevGenErfAtom& ge,
+                                                       const DevGenErfTerm* terms,
+                                                       double r,
+                                                       double r2) {
+  return -ge.z_eff * erf_over_r_exact_dev(r, r2, ge.erf_alpha) +
+         eval_gen_erf_sr_dev(ge, terms, r, r2);
+}
+
+// =============================================================================
+// 1. OBC & 3D PBC Ewald Local Potential Kernels (Warp-Cooperative, FP64 Accum)
+// =============================================================================
+
+template <typename T>
+__global__ void obc_local_potentials_kernel(std::size_t B,
+                                            int ne,
+                                            int na,
+                                            const T* R_b_x_d,
+                                            const double* atom_coords_3a,
+                                            const double* atom_charges,
+                                            const int* atom_replaces_coulomb,
+                                            const int* atom_to_local_ecp,
+                                            const DevLocalECPAtom* loc_ecp_atoms,
+                                            const DevExpGroup* loc_ecp_groups,
+                                            const DevHigherPower* loc_ecp_higher,
+                                            int n_ph_atoms,
+                                            const DevPHAtom* ph_atoms,
+                                            const double* ph_v_loc_padded,
+                                            int ph_pad_cols,
+                                            int ph_n_grid,
+                                            double ph_inv_dr,
+                                            int n_gen_erf_atoms,
+                                            const DevGenErfAtom* gen_erf_atoms,
+                                            const DevGenErfTerm* gen_erf_terms,
+                                            double v_ii_obc,
+                                            double* v_tot_f64_out,
+                                            T* v_tot_t_out,
+                                            T* v_ee_t_out,
+                                            T* v_ei_t_out) {
+  const std::size_t global_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t warp_id = global_tid >> 5;
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  if (warp_id >= B) return;
+
+  const T* Rw = R_b_x_d + warp_id * static_cast<std::size_t>(3 * ne);
+
+  // 1. Electron-electron upper triangle `0 <= i < j < ne`
+  double v_ee_lane = 0.0;
+  const int total_ee = (ne * (ne - 1)) / 2;
+  for (int pair_idx = lane; pair_idx < total_ee; pair_idx += 32) {
+    // Invert upper-triangular index cleanly
+    const int i = ne - 2 -
+                  static_cast<int>(floor(sqrt(static_cast<double>(-8 * pair_idx + 4 * ne * (ne - 1) - 7)) * 0.5 - 0.5));
+    const int j = pair_idx + i + 1 - (ne * (ne - 1)) / 2 + ((ne - i) * ((ne - i) - 1)) / 2;
+    const double dx = static_cast<double>(Rw[3 * i + 0]) - static_cast<double>(Rw[3 * j + 0]);
+    const double dy = static_cast<double>(Rw[3 * i + 1]) - static_cast<double>(Rw[3 * j + 1]);
+    const double dz = static_cast<double>(Rw[3 * i + 2]) - static_cast<double>(Rw[3 * j + 2]);
+    const double r = fmax(1e-12, sqrt(dx * dx + dy * dy + dz * dz));
+    v_ee_lane += 1.0 / r;
+  }
+  const double v_ee = warp_sum_f64(v_ee_lane);
+
+  // 2. Electron-nuclear + LocalECP + PH_loc + GenErf
+  double v_ei_lane = 0.0;
+  const int total_ea = ne * na;
+  for (int ea = lane; ea < total_ea; ea += 32) {
+    const int ia = ea / ne;
+    const int ie = ea % ne;
+    if (atom_replaces_coulomb != nullptr && atom_replaces_coulomb[ia] != 0) {
+      continue;
+    }
+    const double dx = static_cast<double>(Rw[3 * ie + 0]) - atom_coords_3a[3 * ia + 0];
+    const double dy = static_cast<double>(Rw[3 * ie + 1]) - atom_coords_3a[3 * ia + 1];
+    const double dz = static_cast<double>(Rw[3 * ie + 2]) - atom_coords_3a[3 * ia + 2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double r = sqrt(r2);
+    const int le_idx = (atom_to_local_ecp != nullptr) ? atom_to_local_ecp[ia] : -1;
+    if (le_idx >= 0) {
+      v_ei_lane += eval_local_ecp_coulomb_plus_loc_dev(
+          loc_ecp_atoms[le_idx], loc_ecp_groups, loc_ecp_higher, r, r2);
+    } else {
+      const double z_i = atom_charges[ia];
+      if (z_i != 0.0) {
+        v_ei_lane -= z_i / fmax(1e-12, r);
+      }
+    }
+  }
+
+  for (int idx = lane; idx < ne * n_ph_atoms; idx += 32) {
+    const int ph_i = idx / ne;
+    const int ie = idx % ne;
+    const DevPHAtom& pa = ph_atoms[ph_i];
+    const int ia = pa.atom_idx;
+    const double dx = static_cast<double>(Rw[3 * ie + 0]) - atom_coords_3a[3 * ia + 0];
+    const double dy = static_cast<double>(Rw[3 * ie + 1]) - atom_coords_3a[3 * ia + 1];
+    const double dz = static_cast<double>(Rw[3 * ie + 2]) - atom_coords_3a[3 * ia + 2];
+    const double r = sqrt(dx * dx + dy * dy + dz * dz);
+    v_ei_lane += eval_ph_v_loc_dev(pa, ph_v_loc_padded, ph_pad_cols, ph_n_grid, ph_inv_dr, r);
+  }
+
+  for (int idx = lane; idx < ne * n_gen_erf_atoms; idx += 32) {
+    const int ge_i = idx / ne;
+    const int ie = idx % ne;
+    const DevGenErfAtom& ge = gen_erf_atoms[ge_i];
+    const int ia = ge.atom_idx;
+    const double dx = static_cast<double>(Rw[3 * ie + 0]) - atom_coords_3a[3 * ia + 0];
+    const double dy = static_cast<double>(Rw[3 * ie + 1]) - atom_coords_3a[3 * ia + 1];
+    const double dz = static_cast<double>(Rw[3 * ie + 2]) - atom_coords_3a[3 * ia + 2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double r = sqrt(r2);
+    v_ei_lane += eval_gen_erf_obc_dev(ge, gen_erf_terms, r, r2);
+  }
+
+  const double v_ei = warp_sum_f64(v_ei_lane);
+  if (lane == 0) {
+    const double v_tot = v_ee + v_ei + v_ii_obc;
+    if (v_tot_f64_out != nullptr) v_tot_f64_out[warp_id] = v_tot;
+    if (v_tot_t_out != nullptr) v_tot_t_out[warp_id] = static_cast<T>(v_tot);
+    if (v_ee_t_out != nullptr) v_ee_t_out[warp_id] = static_cast<T>(v_ee);
+    if (v_ei_t_out != nullptr) v_ei_t_out[warp_id] = static_cast<T>(v_ei);
+  }
+}
+
+template <typename T>
+__global__ void pbc_ewald_local_potentials_kernel(std::size_t B,
+                                                  int ne,
+                                                  int na,
+                                                  const T* R_b_x_d,
+                                                  const double* atom_coords_3a,
+                                                  const double* atom_charges,
+                                                  const double* A_lll_9,
+                                                  const double* inv_A_lll_9,
+                                                  double gamma,
+                                                  double v_ii,
+                                                  double v_ei_const,
+                                                  double v_ee_const,
+                                                  int n_ew_shifts,
+                                                  const double* ew_shifts_3s,
+                                                  int num_g,
+                                                  const double* g_vecs_3g,
+                                                  const double* g_weights,
+                                                  const double* s_ion_re,
+                                                  const double* s_ion_im,
+                                                  const DevEwaldAtomHook* atom_hooks,
+                                                  const double* hook_shifts_3s,
+                                                  const DevLocalECPAtom* loc_ecp_atoms,
+                                                  const DevExpGroup* loc_ecp_groups,
+                                                  const DevHigherPower* loc_ecp_higher,
+                                                  const DevPHAtom* ph_atoms,
+                                                  const double* ph_v_loc_padded,
+                                                  int ph_pad_cols,
+                                                  int ph_n_grid,
+                                                  double ph_inv_dr,
+                                                  const DevGenErfAtom* gen_erf_atoms,
+                                                  const DevGenErfTerm* gen_erf_terms,
+                                                  double* v_tot_f64_out,
+                                                  T* v_tot_t_out,
+                                                  T* v_ee_t_out,
+                                                  T* v_ei_t_out) {
+  // 1 warp (32 lanes) per walker `warp_id`
+  const std::size_t global_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t warp_id = global_tid >> 5;
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  if (warp_id >= B) return;
+
+  double A_lll[9], inv_A_lll[9];
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    A_lll[k] = A_lll_9[k];
+    inv_A_lll[k] = inv_A_lll_9[k];
+  }
+
+  const T* Rw = R_b_x_d + warp_id * static_cast<std::size_t>(3 * ne);
+
+  // 1. Reciprocal-space structure factor sum across `m in [0, num_g)`
+  double v_ee_rec_lane = 0.0;
+  double v_ei_rec_lane = 0.0;
+  for (int m = lane; m < num_g; m += 32) {
+    const double gx = g_vecs_3g[3 * m + 0];
+    const double gy = g_vecs_3g[3 * m + 1];
+    const double gz = g_vecs_3g[3 * m + 2];
+    double se_re = 0.0;
+    double se_im = 0.0;
+    for (int ie = 0; ie < ne; ++ie) {
+      const double rx = static_cast<double>(Rw[3 * ie + 0]);
+      const double ry = static_cast<double>(Rw[3 * ie + 1]);
+      const double rz = static_cast<double>(Rw[3 * ie + 2]);
+      double s = 0.0, c = 0.0;
+      sincos(gx * rx + gy * ry + gz * rz, &s, &c);
+      se_re += c;
+      se_im += s;
+    }
+    const double w = g_weights[m];
+    v_ee_rec_lane += w * (se_re * se_re + se_im * se_im);
+    v_ei_rec_lane -= 2.0 * w * (s_ion_re[m] * se_re + s_ion_im[m] * se_im);
+  }
+
+  // 2. Real-space e-e upper triangle `0 <= i < j < ne`
+  double v_ee_real_lane = 0.0;
+  const int total_ee = (ne * (ne - 1)) / 2;
+  for (int pair_idx = lane; pair_idx < total_ee; pair_idx += 32) {
+    const int i = ne - 2 -
+                  static_cast<int>(floor(sqrt(static_cast<double>(-8 * pair_idx + 4 * ne * (ne - 1) - 7)) * 0.5 - 0.5));
+    const int j = pair_idx + i + 1 - (ne * (ne - 1)) / 2 + ((ne - i) * ((ne - i) - 1)) / 2;
+    const double d_raw[3] = {
+        static_cast<double>(Rw[3 * i + 0]) - static_cast<double>(Rw[3 * j + 0]),
+        static_cast<double>(Rw[3 * i + 1]) - static_cast<double>(Rw[3 * j + 1]),
+        static_cast<double>(Rw[3 * i + 2]) - static_cast<double>(Rw[3 * j + 2]),
+    };
+    double dw[3];
+    reduce_to_centered_cell_dev(d_raw, A_lll, inv_A_lll, dw);
+    for (int s = 0; s < n_ew_shifts; ++s) {
+      const double dx = dw[0] + ew_shifts_3s[3 * s + 0];
+      const double dy = dw[1] + ew_shifts_3s[3 * s + 1];
+      const double dz = dw[2] + ew_shifts_3s[3 * s + 2];
+      const double r = fmax(1e-12, sqrt(dx * dx + dy * dy + dz * dz));
+      v_ee_real_lane += erfc(gamma * r) / r;
+    }
+  }
+
+  // 3. Real-space e-I + disjoint 3-set core local hooks (`LocalECP`, `PH`, `GenErf`)
+  double v_ei_real_lane = 0.0;
+  const int total_ea = ne * na;
+  for (int ea = lane; ea < total_ea; ea += 32) {
+    const int ia = ea / ne;
+    const int ie = ea % ne;
+    const double z_i = atom_charges[ia];
+    const double d_raw[3] = {
+        static_cast<double>(Rw[3 * ie + 0]) - atom_coords_3a[3 * ia + 0],
+        static_cast<double>(Rw[3 * ie + 1]) - atom_coords_3a[3 * ia + 1],
+        static_cast<double>(Rw[3 * ie + 2]) - atom_coords_3a[3 * ia + 2],
+    };
+    double dw[3];
+    reduce_to_centered_cell_dev(d_raw, A_lll, inv_A_lll, dw);
+
+    const DevEwaldAtomHook hk = atom_hooks[ia];
+    if (hk.hook_kind == static_cast<int>(DevHookKind::kNone)) {
+      if (z_i == 0.0) continue;
+      double pair_acc = 0.0;
+      for (int s = 0; s < n_ew_shifts; ++s) {
+        const double dx = dw[0] + ew_shifts_3s[3 * s + 0];
+        const double dy = dw[1] + ew_shifts_3s[3 * s + 1];
+        const double dz = dw[2] + ew_shifts_3s[3 * s + 2];
+        const double r = fmax(1e-12, sqrt(dx * dx + dy * dy + dz * dz));
+        pair_acc += erfc(gamma * r) / r;
+      }
+      v_ei_real_lane -= z_i * pair_acc;
+    } else {
+      // (a) Common shifts (`S_ew cap S_loc`) — cancellation-free!
+      for (int s = 0; s < hk.common_count; ++s) {
+        const double* sh = hook_shifts_3s + 3 * (hk.common_offset + s);
+        const double dx = dw[0] + sh[0];
+        const double dy = dw[1] + sh[1];
+        const double dz = dw[2] + sh[2];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        const double r = sqrt(r2);
+        if (hk.hook_kind == static_cast<int>(DevHookKind::kLocalEcp)) {
+          const DevLocalECPAtom& ae = loc_ecp_atoms[hk.local_entry_idx];
+          v_ei_real_lane += eval_local_ecp_coulomb_plus_loc_dev(ae, loc_ecp_groups, loc_ecp_higher, r, r2) +
+                            ae.z_eff * erf_over_r_exact_dev(r, r2, gamma);
+        } else if (hk.hook_kind == static_cast<int>(DevHookKind::kPh)) {
+          const DevPHAtom& pa = ph_atoms[hk.local_entry_idx];
+          v_ei_real_lane += eval_ph_v_loc_dev(pa, ph_v_loc_padded, ph_pad_cols, ph_n_grid, ph_inv_dr, r) +
+                            pa.z_val * erf_over_r_exact_dev(r, r2, gamma);
+        } else {
+          const DevGenErfAtom& ge = gen_erf_atoms[hk.local_entry_idx];
+          v_ei_real_lane += ge.z_eff * (erf_over_r_exact_dev(r, r2, gamma) -
+                                        erf_over_r_exact_dev(r, r2, ge.erf_alpha)) +
+                            eval_gen_erf_sr_dev(ge, gen_erf_terms, r, r2);
+        }
+      }
+      // (b) Ewald-only shifts (`S_ew \ S_loc`)
+      for (int s = 0; s < hk.ew_only_count; ++s) {
+        const double* sh = hook_shifts_3s + 3 * (hk.ew_only_offset + s);
+        const double dx = dw[0] + sh[0];
+        const double dy = dw[1] + sh[1];
+        const double dz = dw[2] + sh[2];
+        const double r = fmax(1e-12, sqrt(dx * dx + dy * dy + dz * dz));
+        v_ei_real_lane -= z_i * (erfc(gamma * r) / r);
+      }
+      // (c) Local-only shifts (`S_loc \ S_ew`)
+      for (int s = 0; s < hk.loc_only_count; ++s) {
+        const double* sh = hook_shifts_3s + 3 * (hk.loc_only_offset + s);
+        const double dx = dw[0] + sh[0];
+        const double dy = dw[1] + sh[1];
+        const double dz = dw[2] + sh[2];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        const double r = sqrt(r2);
+        if (hk.hook_kind == static_cast<int>(DevHookKind::kLocalEcp)) {
+          const DevLocalECPAtom& ae = loc_ecp_atoms[hk.local_entry_idx];
+          v_ei_real_lane += eval_local_ecp_u_loc_dev(ae, loc_ecp_groups, loc_ecp_higher, r, r2);
+        } else if (hk.hook_kind == static_cast<int>(DevHookKind::kPh)) {
+          const DevPHAtom& pa = ph_atoms[hk.local_entry_idx];
+          v_ei_real_lane += eval_ph_v_loc_dev(pa, ph_v_loc_padded, ph_pad_cols, ph_n_grid, ph_inv_dr, r) +
+                            pa.z_val / fmax(r, 1e-12);
+        } else {
+          const DevGenErfAtom& ge = gen_erf_atoms[hk.local_entry_idx];
+          const double r_safe = fmax(r, 1e-12);
+          v_ei_real_lane += ge.z_eff * (erfc(ge.erf_alpha * r_safe) / r_safe) +
+                            eval_gen_erf_sr_dev(ge, gen_erf_terms, r, r2);
+        }
+      }
+    }
+  }
+
+  const double v_ee = v_ee_const + warp_sum_f64(v_ee_rec_lane + v_ee_real_lane);
+  const double v_ei = v_ei_const + warp_sum_f64(v_ei_rec_lane + v_ei_real_lane);
+  if (lane == 0) {
+    const double v_tot = v_ii + v_ei + v_ee;
+    if (v_tot_f64_out != nullptr) v_tot_f64_out[warp_id] = v_tot;
+    if (v_tot_t_out != nullptr) v_tot_t_out[warp_id] = static_cast<T>(v_tot);
+    if (v_ee_t_out != nullptr) v_ee_t_out[warp_id] = static_cast<T>(v_ee);
+    if (v_ei_t_out != nullptr) v_ei_t_out[warp_id] = static_cast<T>(v_ei);
+  }
+}
+
+// =============================================================================
+// 2. PH & GenECP Cholesky Metric `L_i` + Drift `b_i` + Kinetic Kernels
+// =============================================================================
+
+__device__ __forceinline__ void horner_val_and_deriv_dev(double s,
+                                                         const double* coeffs,
+                                                         int count,
+                                                         double& val_out,
+                                                         double& deriv_out) {
+  if (count <= 0) {
+    val_out = 0.0;
+    deriv_out = 0.0;
+    return;
+  }
+  const int deg = count - 1;
+  double v = coeffs[deg];
+  double d = 0.0;
+  for (int k = deg; k > 0; --k) {
+    d = fma(d, s, v);
+    v = fma(v, s, coeffs[k - 1]);
+  }
+  val_out = v;
+  deriv_out = d;
+}
+
+template <typename T>
+__global__ void compute_metric_chol_and_u_kernel(std::size_t B,
+                                                 int ne,
+                                                 const T* R_b_x_d,
+                                                 const double* atom_coords_3a,
+                                                 bool pbc_enabled,
+                                                 const double* A_lll_9,
+                                                 const double* inv_A_lll_9,
+                                                 int n_gen_mass_atoms,
+                                                 const DevGenMassAtom* gen_mass_atoms,
+                                                 const DevGenSharedExp* gen_groups,
+                                                 const double* gen_poly_coeffs,
+                                                 int n_gen_shifts,
+                                                 const double* gen_shifts_3s,
+                                                 int n_ph_atoms,
+                                                 const DevPHAtom* ph_atoms,
+                                                 const double* ph_v_l2_padded,
+                                                 int ph_pad_cols,
+                                                 int ph_n_grid,
+                                                 double ph_inv_dr,
+                                                 int n_ph_shifts,
+                                                 const double* ph_shifts_3s,
+                                                 T* chol_LT_out,
+                                                 T* drift_b_out,
+                                                 double* u_vec_f64_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = B * static_cast<std::size_t>(ne);
+  if (idx >= total) return;
+
+  const std::size_t b = idx / static_cast<std::size_t>(ne);
+  const int ie = static_cast<int>(idx % static_cast<std::size_t>(ne));
+  const T* re_t = R_b_x_d + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(ie)) * 3;
+  const double rx = static_cast<double>(re_t[0]);
+  const double ry = static_cast<double>(re_t[1]);
+  const double rz = static_cast<double>(re_t[2]);
+
+  double M[9] = {0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5};
+  double b_vec[3] = {0.0, 0.0, 0.0};
+
+  double A_lll[9], inv_A_lll[9];
+  if (pbc_enabled) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      A_lll[k] = A_lll_9[k];
+      inv_A_lll[k] = inv_A_lll_9[k];
+    }
+  }
+
+  // 1. GenECP analytic polynomial-Gaussian mass perturbation
+  for (int gm_i = 0; gm_i < n_gen_mass_atoms; ++gm_i) {
+    const DevGenMassAtom& entry = gen_mass_atoms[gm_i];
+    const int ia = entry.atom_idx;
+    const double rc2 = entry.r_cut_mass * entry.r_cut_mass;
+    double d0[3] = {
+        rx - atom_coords_3a[3 * ia + 0],
+        ry - atom_coords_3a[3 * ia + 1],
+        rz - atom_coords_3a[3 * ia + 2],
+    };
+    if (pbc_enabled) {
+      reduce_to_centered_cell_dev(d0, A_lll, inv_A_lll, d0);
+    }
+    for (int sh_i = 0; sh_i < n_gen_shifts; ++sh_i) {
+      const double dx = d0[0] + gen_shifts_3s[3 * sh_i + 0];
+      const double dy = d0[1] + gen_shifts_3s[3 * sh_i + 1];
+      const double dz = d0[2] + gen_shifts_3s[3 * sh_i + 2];
+      const double s = dx * dx + dy * dy + dz * dz;
+      if (entry.r_cut_mass > 0.0 && s >= rc2) continue;
+
+      double a_tot = 0.0;
+      double g_tot = 0.0;
+      double beta_tot = 0.0;
+      for (int g_k = 0; g_k < entry.group_count; ++g_k) {
+        const DevGenSharedExp& eg = gen_groups[entry.group_offset + g_k];
+        const double e = exp(-eg.alpha * s);
+        if (eg.a_count > 0) {
+          double pa = 0.0, pap = 0.0;
+          horner_val_and_deriv_dev(s, gen_poly_coeffs + eg.a_offset, eg.a_count, pa, pap);
+          a_tot += pa * e;
+          beta_tot -= 2.0 * (pap - eg.alpha * pa) * e;
+        }
+        if (eg.g_count > 0) {
+          double pg = 0.0, pgp = 0.0;
+          horner_val_and_deriv_dev(s, gen_poly_coeffs + eg.g_offset, eg.g_count, pg, pgp);
+          const double g_e = pg * e;
+          const double g_deriv = (pgp - eg.alpha * pg) * e;
+          g_tot += g_e;
+          beta_tot -= (4.0 * g_e + 2.0 * s * g_deriv);
+        }
+      }
+
+      M[0] += a_tot + g_tot * dx * dx;
+      M[1] += g_tot * dx * dy;
+      M[2] += g_tot * dx * dz;
+      M[3] += g_tot * dy * dx;
+      M[4] += a_tot + g_tot * dy * dy;
+      M[5] += g_tot * dy * dz;
+      M[6] += g_tot * dz * dx;
+      M[7] += g_tot * dz * dy;
+      M[8] += a_tot + g_tot * dz * dz;
+
+      b_vec[0] += beta_tot * dx;
+      b_vec[1] += beta_tot * dy;
+      b_vec[2] += beta_tot * dz;
+    }
+  }
+
+  // 2. Tabulated Ne-core PH angular mass perturbation
+  for (int ph_i = 0; ph_i < n_ph_atoms; ++ph_i) {
+    const DevPHAtom& pa = ph_atoms[ph_i];
+    const int ia = pa.atom_idx;
+    const double rc2 = pa.r_cut_l2 * pa.r_cut_l2;
+    double d0[3] = {
+        rx - atom_coords_3a[3 * ia + 0],
+        ry - atom_coords_3a[3 * ia + 1],
+        rz - atom_coords_3a[3 * ia + 2],
+    };
+    if (pbc_enabled) {
+      reduce_to_centered_cell_dev(d0, A_lll, inv_A_lll, d0);
+    }
+    for (int sh_i = 0; sh_i < n_ph_shifts; ++sh_i) {
+      const double dx = d0[0] + ph_shifts_3s[3 * sh_i + 0];
+      const double dy = d0[1] + ph_shifts_3s[3 * sh_i + 1];
+      const double dz = d0[2] + ph_shifts_3s[3 * sh_i + 2];
+      const double r2 = dx * dx + dy * dy + dz * dz;
+      if (r2 >= rc2) continue;
+      const double r = sqrt(r2);
+      const double vl2 = eval_ph_v_l2_dev(pa, ph_v_l2_padded, ph_pad_cols, ph_n_grid, ph_inv_dr, r);
+      if (vl2 == 0.0) continue;
+
+      M[0] += vl2 * (r2 - dx * dx);
+      M[1] -= vl2 * (dx * dy);
+      M[2] -= vl2 * (dx * dz);
+      M[3] -= vl2 * (dy * dx);
+      M[4] += vl2 * (r2 - dy * dy);
+      M[5] -= vl2 * (dy * dz);
+      M[6] -= vl2 * (dz * dx);
+      M[7] -= vl2 * (dz * dy);
+      M[8] += vl2 * (r2 - dz * dz);
+
+      b_vec[0] += 2.0 * vl2 * dx;
+      b_vec[1] += 2.0 * vl2 * dy;
+      b_vec[2] += 2.0 * vl2 * dz;
+    }
+  }
+
+  // Exact 3x3 Cholesky M = L * L^T + forward solve L * u = b_vec in IEEE FP64!
+  constexpr double kMinDiag = 1e-12;
+  const double l00 = sqrt(fmax(M[0], kMinDiag));
+  const double l10 = M[3] / l00;
+  const double l20 = M[6] / l00;
+  const double l11 = sqrt(fmax(M[4] - l10 * l10, kMinDiag));
+  const double l21 = (M[7] - l20 * l10) / l11;
+  const double l22 = sqrt(fmax(M[8] - l20 * l20 - l21 * l21, kMinDiag));
+
+  if (chol_LT_out != nullptr) {
+    T* L = chol_LT_out + idx * 9;
+    L[0] = static_cast<T>(l00); L[1] = T(0);                L[2] = T(0);
+    L[3] = static_cast<T>(l10); L[4] = static_cast<T>(l11); L[5] = T(0);
+    L[6] = static_cast<T>(l20); L[7] = static_cast<T>(l21); L[8] = static_cast<T>(l22);
+  }
+  if (drift_b_out != nullptr) {
+    T* bo = drift_b_out + idx * 3;
+    bo[0] = static_cast<T>(b_vec[0]);
+    bo[1] = static_cast<T>(b_vec[1]);
+    bo[2] = static_cast<T>(b_vec[2]);
+  }
+  if (u_vec_f64_out != nullptr) {
+    const double u0 = b_vec[0] / l00;
+    const double u1 = (b_vec[1] - l10 * u0) / l11;
+    const double u2 = (b_vec[2] - l20 * u0 - l21 * u1) / l22;
+    double* uo = u_vec_f64_out + idx * 3;
+    uo[0] = u0;
+    uo[1] = u1;
+    uo[2] = u2;
+  }
+}
+
+template <typename T>
+__global__ void recover_euclidean_grad_kernel(std::size_t total_elecs,
+                                              const T* chol_LT,
+                                              const T* g_tilde,
+                                              T* g_euclid_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_elecs) return;
+  const T* L = chol_LT + idx * 9;
+  const double l00 = static_cast<double>(L[0]);
+  const double l10 = static_cast<double>(L[3]);
+  const double l11 = static_cast<double>(L[4]);
+  const double l20 = static_cast<double>(L[6]);
+  const double l21 = static_cast<double>(L[7]);
+  const double l22 = static_cast<double>(L[8]);
+
+  const double gt0 = static_cast<double>(g_tilde[3 * idx + 0]);
+  const double gt1 = static_cast<double>(g_tilde[3 * idx + 1]);
+  const double gt2 = static_cast<double>(g_tilde[3 * idx + 2]);
+
+  const double g2 = gt2 / l22;
+  const double g1 = (gt1 - l21 * g2) / l11;
+  const double g0 = (gt0 - l10 * g1 - l20 * g2) / l00;
+
+  g_euclid_out[3 * idx + 0] = static_cast<T>(g0);
+  g_euclid_out[3 * idx + 1] = static_cast<T>(g1);
+  g_euclid_out[3 * idx + 2] = static_cast<T>(g2);
+}
+
+template <typename T>
+__global__ void assemble_kinetic_and_local_kernel(std::size_t B,
+                                                  int D,
+                                                  bool has_metric,
+                                                  const T* grad_r,
+                                                  const T* lap_r,
+                                                  const double* u_vec_f64,
+                                                  const double* v_loc_f64,
+                                                  const double* v_nl_f64,
+                                                  T* E_L_out) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+
+  const T* g = grad_r + b * static_cast<std::size_t>(D);
+  double g2 = 0.0;
+  double u_dot = 0.0;
+  for (int d = 0; d < D; ++d) {
+    const double gd = static_cast<double>(g[d]);
+    g2 = fma(gd, gd, g2);
+    if (has_metric && u_vec_f64 != nullptr) {
+      u_dot = fma(u_vec_f64[b * static_cast<std::size_t>(D) + static_cast<std::size_t>(d)], gd, u_dot);
+    }
+  }
+
+  const double lap = static_cast<double>(lap_r[b]);
+  const double e_kin = has_metric ? (-(lap + g2) + u_dot) : (-0.5 * (lap + g2));
+  const double v_loc = (v_loc_f64 != nullptr) ? v_loc_f64[b] : 0.0;
+  const double v_nl = (v_nl_f64 != nullptr) ? v_nl_f64[b] : 0.0;
+  E_L_out[b] = static_cast<T>(e_kin + v_loc + v_nl);
+}
+
+// =============================================================================
+// 3. Deterministic 2-Level Exclusive Prefix Sum (`std::size_t`) + Nonlocal ECP Kernels
+// =============================================================================
+
+constexpr int kScanBlockThreads = 256;
+
+__global__ void scan_block_exclusive_kernel(const int* counts,
+                                            std::size_t* prefix_out,
+                                            std::size_t* block_totals,
+                                            std::size_t n) {
+  __shared__ std::size_t warp_sums[kScanBlockThreads / 32];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const std::size_t gid = static_cast<std::size_t>(blockIdx.x) * kScanBlockThreads + tid;
+
+  const std::size_t val = (gid < n) ? static_cast<std::size_t>(counts[gid]) : 0ULL;
+  std::size_t incl = val;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const std::size_t other = __shfl_up_sync(kFullWarpMask, incl, off);
+    if (lane >= off) incl += other;
+  }
+  if (lane == 31) {
+    warp_sums[wid] = incl;
+  }
+  __syncthreads();
+
+  if (wid == 0) {
+    std::size_t wv = (lane < (kScanBlockThreads / 32)) ? warp_sums[lane] : 0ULL;
+#pragma unroll
+    for (int off = 1; off < (kScanBlockThreads / 32); off <<= 1) {
+      const std::size_t other = __shfl_up_sync(kFullWarpMask, wv, off);
+      if (lane >= off) wv += other;
+    }
+    if (lane < (kScanBlockThreads / 32)) {
+      warp_sums[lane] = wv;
+    }
+  }
+  __syncthreads();
+
+  const std::size_t warp_base = (wid > 0) ? warp_sums[wid - 1] : 0ULL;
+  const std::size_t excl = warp_base + incl - val;
+  if (gid < n) {
+    prefix_out[gid] = excl;
+  }
+  if (tid == kScanBlockThreads - 1) {
+    const std::size_t blk_tot = warp_sums[(kScanBlockThreads / 32) - 1];
+    if (block_totals != nullptr) {
+      block_totals[blockIdx.x] = blk_tot;
+    } else if (n <= kScanBlockThreads) {
+      prefix_out[n] = blk_tot;
+    }
+  }
+}
+
+__global__ void scan_blocks_inplace_kernel(std::size_t* block_totals, std::size_t num_blocks) {
+  // Single-block parallel warp scan up to `1024 * 32` blocks, or sequential loop if larger
+  if (threadIdx.x == 0) {
+    std::size_t acc = 0;
+    for (std::size_t i = 0; i < num_blocks; ++i) {
+      const std::size_t v = block_totals[i];
+      block_totals[i] = acc;
+      acc += v;
+    }
+    block_totals[num_blocks] = acc;
+  }
+}
+
+__global__ void scan_add_block_offsets_kernel(std::size_t* prefix_out,
+                                              const std::size_t* block_offsets,
+                                              std::size_t n,
+                                              std::size_t num_blocks) {
+  const std::size_t gid = static_cast<std::size_t>(blockIdx.x) * kScanBlockThreads + threadIdx.x;
+  if (gid < n) {
+    prefix_out[gid] += block_offsets[blockIdx.x];
+  }
+  if (gid == 0) {
+    prefix_out[n] = block_offsets[num_blocks];
+  }
+}
+
+void exclusive_scan_int_to_size_t(CudaContext& ctx,
+                                  const int* d_counts,
+                                  std::size_t* d_prefix_out,
+                                  std::size_t n) {
+  if (n == 0) {
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_prefix_out, 0, sizeof(std::size_t), ctx.stream()));
+    return;
+  }
+  const std::size_t num_blocks = (n + kScanBlockThreads - 1) / kScanBlockThreads;
+  if (num_blocks == 1) {
+    scan_block_exclusive_kernel<<<1, kScanBlockThreads, 0, ctx.stream()>>>(
+        d_counts, d_prefix_out, nullptr, n);
+    return;
+  }
+  DeviceArenaScope scope(ctx.arena());
+  std::size_t* d_blk = ctx.arena().alloc<std::size_t>(num_blocks + 1);
+  scan_block_exclusive_kernel<<<static_cast<unsigned int>(num_blocks), kScanBlockThreads, 0,
+                                ctx.stream()>>>(d_counts, d_prefix_out, d_blk, n);
+  scan_blocks_inplace_kernel<<<1, 1, 0, ctx.stream()>>>(d_blk, num_blocks);
+  scan_add_block_offsets_kernel<<<static_cast<unsigned int>(num_blocks), kScanBlockThreads, 0,
+                                  ctx.stream()>>>(d_prefix_out, d_blk, n, num_blocks);
+}
+
+template <typename T>
+__global__ void prescreen_nonlocal_pairs_kernel(std::size_t B,
+                                                int ne,
+                                                int n_nl,
+                                                int n_img,
+                                                const T* R_b_x_d,
+                                                const T* denom_sign,
+                                                const T* denom_log_abs,
+                                                const double* atom_coords_3a,
+                                                bool pbc_enabled,
+                                                const double* A_lll_9,
+                                                const double* inv_A_lll_9,
+                                                const double* nl_shifts_3s,
+                                                const DevNlAtom* nl_atoms,
+                                                const DevNlGaussianTerm* nl_terms,
+                                                const DevQuadRule* rules,
+                                                double cutoff_tol,
+                                                bool adaptive_quad,
+                                                int outer_rule_idx,
+                                                double adaptive_v_threshold,
+                                                double rr_tol,
+                                                bool has_fixed_rot,
+                                                std::uint64_t seed,
+                                                std::uint64_t step,
+                                                int* active_flags_out,
+                                                DevActiveNlPair* cand_pairs_out) {
+  const std::size_t cid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t pairs_per_w = static_cast<std::size_t>(ne * n_nl * n_img);
+  const std::size_t total_cand = B * pairs_per_w;
+  if (cid >= total_cand) return;
+
+  active_flags_out[cid] = 0;
+
+  const std::size_t b = cid / pairs_per_w;
+  const int orig_pair_id = static_cast<int>(cid % pairs_per_w);
+  const int im = orig_pair_id % n_img;
+  const int tmp = orig_pair_id / n_img;
+  const int ia_nl = tmp % n_nl;
+  const int ie = tmp / n_nl;
+
+  const double d_la = static_cast<double>(denom_log_abs[b]);
+  const double d_sg = static_cast<double>(denom_sign[b]);
+  if (!isfinite(d_la) || d_sg == 0.0) return;
+
+  const DevNlAtom& ace = nl_atoms[ia_nl];
+  const int ia = ace.atom_idx;
+  const T* re = R_b_x_d + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(ie)) * 3;
+  double d0[3] = {
+      static_cast<double>(re[0]) - atom_coords_3a[3 * ia + 0],
+      static_cast<double>(re[1]) - atom_coords_3a[3 * ia + 1],
+      static_cast<double>(re[2]) - atom_coords_3a[3 * ia + 2],
+  };
+  if (pbc_enabled) {
+    double A_lll[9], inv_A_lll[9];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      A_lll[k] = A_lll_9[k];
+      inv_A_lll[k] = inv_A_lll_9[k];
+    }
+    reduce_to_centered_cell_dev(d0, A_lll, inv_A_lll, d0);
+  }
+
+  const double dx = d0[0] + nl_shifts_3s[3 * im + 0];
+  const double dy = d0[1] + nl_shifts_3s[3 * im + 1];
+  const double dz = d0[2] + nl_shifts_3s[3 * im + 2];
+  const double r2 = dx * dx + dy * dy + dz * dz;
+  if (cutoff_tol > 0.0 && r2 > ace.r_cut * ace.r_cut) return;
+
+  const double r = sqrt(r2);
+  const double r_safe = fmax(r, 1e-12);
+
+  double v_ch[kMaxEcpChannels] = {0.0};
+  double w_pair = 0.0;
+  for (int l = 0; l < ace.n_channels; ++l) {
+    double sum = 0.0;
+    const int off = ace.ch_term_offset[l];
+    const int cnt = ace.ch_term_count[l];
+    for (int k = 0; k < cnt; ++k) {
+      const DevNlGaussianTerm& t = nl_terms[off + k];
+      const double e = exp(-t.alpha * r2);
+      switch (t.n_power) {
+        case 0: sum += t.coeff * e / (r_safe * r_safe); break;
+        case 1: sum += t.coeff * e / r_safe; break;
+        case 2: sum += t.coeff * e; break;
+        case 3: sum += t.coeff * r * e; break;
+        default: sum += t.coeff * int_pow_pos_dev(r, r2, t.n_power - 2) * e; break;
+      }
+    }
+    v_ch[l] = sum;
+    w_pair += static_cast<double>(2 * l + 1) * fabs(sum);
+  }
+  if (cutoff_tol > 0.0 && !(w_pair > cutoff_tol)) return;
+
+  // Optional unbiased Russian Roulette on weak tail pairs
+  if (rr_tol > 0.0 && !has_fixed_rot && w_pair < rr_tol) {
+    if (!(w_pair > 0.0)) return;
+    const uint2 key = make_uint2(static_cast<std::uint32_t>(seed ^ 0xCAFEBABEu),
+                                 static_cast<std::uint32_t>((seed >> 32) ^ 0xDEADBEEFu));
+    const uint4 ctr = make_uint4(static_cast<std::uint32_t>(cid),
+                                 static_cast<std::uint32_t>(cid >> 32),
+                                 static_cast<std::uint32_t>(step),
+                                 static_cast<std::uint32_t>(step >> 32));
+    const uint4 rv = philox4x32_10_ham(ctr, key);
+    const double u_rr = u32_pair_open01_ham(rv.x, rv.y);
+    const double p_surv = w_pair / rr_tol;
+    if (u_rr >= p_surv) return;
+    const double scale_rr = rr_tol / w_pair;
+    for (int l = 0; l < ace.n_channels; ++l) v_ch[l] *= scale_rr;
+  }
+
+  int rule_idx = ace.core_rule_idx;
+  if (adaptive_quad && w_pair <= fmax(adaptive_v_threshold, cutoff_tol)) {
+    rule_idx = outer_rule_idx;
+  }
+  const int nq = rules[rule_idx].n_points;
+
+  DevActiveNlPair ap{};
+  ap.walker_idx = static_cast<int>(b);
+  ap.elec_idx = ie;
+  ap.nl_atom_idx = ia_nl;
+  ap.orig_pair_id = orig_pair_id;
+  ap.rule_idx = rule_idx;
+  ap.nq = nq;
+  ap.dx = dx;
+  ap.dy = dy;
+  ap.dz = dz;
+  ap.r = r;
+#pragma unroll
+  for (int l = 0; l < kMaxEcpChannels; ++l) ap.v_ch[l] = v_ch[l];
+
+  active_flags_out[cid] = 1;
+  cand_pairs_out[cid] = ap;
+}
+
+__global__ void compact_active_pairs_kernel(std::size_t total_cand,
+                                            const int* active_flags,
+                                            const std::size_t* active_prefix,
+                                            const DevActiveNlPair* cand_pairs,
+                                            DevActiveNlPair* compacted_pairs_out,
+                                            int* compacted_nq_out) {
+  const std::size_t cid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (cid >= total_cand) return;
+  if (active_flags[cid] != 0) {
+    const std::size_t dst = active_prefix[cid];
+    const DevActiveNlPair ap = cand_pairs[cid];
+    compacted_pairs_out[dst] = ap;
+    compacted_nq_out[dst] = ap.nq;
+  }
+}
+
+template <typename T>
+__global__ void build_nonlocal_quad_positions_kernel(std::size_t m_begin,
+                                                     std::size_t m_end,
+                                                     std::size_t q_chunk_base,
+                                                     int ne,
+                                                     std::size_t pairs_per_w,
+                                                     const T* R_b_x_d,
+                                                     const DevActiveNlPair* active_pairs,
+                                                     const std::size_t* quad_offsets,
+                                                     const DevQuadRule* rules,
+                                                     const double* quad_pts_xyz,
+                                                     const double* fixed_so3_rots_f64,
+                                                     std::uint64_t seed,
+                                                     std::uint64_t step,
+                                                     T* R_quad_out,
+                                                     double* cos_theta_out) {
+  const std::size_t m = m_begin + static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= m_end) return;
+
+  const DevActiveNlPair ap = active_pairs[m];
+  const std::size_t b = static_cast<std::size_t>(ap.walker_idx);
+  const int D = 3 * ne;
+  const std::size_t pair_uid = b * pairs_per_w + static_cast<std::size_t>(ap.orig_pair_id);
+
+  double rot[9];
+  if (fixed_so3_rots_f64 != nullptr) {
+    const double* src = fixed_so3_rots_f64 + pair_uid * 9;
+#pragma unroll
+    for (int k = 0; k < 9; ++k) rot[k] = src[k];
+  } else {
+    sample_so3_philox_dev(seed, step, pair_uid, rot);
+  }
+
+  double r_hat[3] = {0.0, 0.0, 1.0};
+  if (ap.r > 1e-12) {
+    const double inv_r = 1.0 / ap.r;
+    r_hat[0] = ap.dx * inv_r;
+    r_hat[1] = ap.dy * inv_r;
+    r_hat[2] = ap.dz * inv_r;
+  }
+
+  const DevQuadRule& rl = rules[ap.rule_idx];
+  const double* u_pts = quad_pts_xyz + rl.pts_offset;
+  const T* R_orig = R_b_x_d + b * static_cast<std::size_t>(D);
+  const double orig_x = static_cast<double>(R_orig[3 * ap.elec_idx + 0]);
+  const double orig_y = static_cast<double>(R_orig[3 * ap.elec_idx + 1]);
+  const double orig_z = static_cast<double>(R_orig[3 * ap.elec_idx + 2]);
+
+  const std::size_t q0_local = quad_offsets[m] - q_chunk_base;
+  for (int q = 0; q < ap.nq; ++q) {
+    const double ux = u_pts[3 * q + 0];
+    const double uy = u_pts[3 * q + 1];
+    const double uz = u_pts[3 * q + 2];
+
+    const double dir_x = rot[0] * ux + rot[1] * uy + rot[2] * uz;
+    const double dir_y = rot[3] * ux + rot[4] * uy + rot[5] * uz;
+    const double dir_z = rot[6] * ux + rot[7] * uy + rot[8] * uz;
+
+    const double cth = fmin(fmax(r_hat[0] * dir_x + r_hat[1] * dir_y + r_hat[2] * dir_z, -1.0), 1.0);
+    cos_theta_out[q0_local + static_cast<std::size_t>(q)] = cth;
+
+    T* R_dst = R_quad_out + (q0_local + static_cast<std::size_t>(q)) * static_cast<std::size_t>(D);
+    for (int d = 0; d < D; ++d) {
+      R_dst[d] = R_orig[d];
+    }
+    R_dst[3 * ap.elec_idx + 0] = static_cast<T>(orig_x + (ap.r * dir_x - ap.dx));
+    R_dst[3 * ap.elec_idx + 1] = static_cast<T>(orig_y + (ap.r * dir_y - ap.dy));
+    R_dst[3 * ap.elec_idx + 2] = static_cast<T>(orig_z + (ap.r * dir_z - ap.dz));
+  }
+}
+
+template <typename T>
+__global__ void reduce_nonlocal_pairs_kernel(std::size_t m_begin,
+                                             std::size_t m_end,
+                                             std::size_t q_chunk_base,
+                                             const DevActiveNlPair* active_pairs,
+                                             const std::size_t* quad_offsets,
+                                             const DevNlAtom* nl_atoms,
+                                             const DevQuadRule* rules,
+                                             const double* quad_weights,
+                                             const T* denom_sign,
+                                             const T* denom_log_abs,
+                                             const T* quad_sign,
+                                             const T* quad_log_abs,
+                                             const double* cos_theta,
+                                             bool use_expm1_centering,
+                                             double log_ratio_clip,
+                                             double* pair_vnl_out) {
+  const std::size_t m = m_begin + static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= m_end) return;
+
+  const DevActiveNlPair ap = active_pairs[m];
+  const DevNlAtom& ace = nl_atoms[ap.nl_atom_idx];
+  const DevQuadRule& rl = rules[ap.rule_idx];
+  const double* w_arr = quad_weights + rl.weights_offset;
+
+  const bool centered = use_expm1_centering && (rl.degree >= ace.n_channels - 1);
+  const double den_s = static_cast<double>(denom_sign[ap.walker_idx]);
+  const double den_la = static_cast<double>(denom_log_abs[ap.walker_idx]);
+  const std::size_t q0_local = quad_offsets[m] - q_chunk_base;
+
+  double sum = 0.0;
+  for (int q = 0; q < ap.nq; ++q) {
+    const std::size_t qi = q0_local + static_cast<std::size_t>(q);
+    const double x = cos_theta[qi];
+
+    // Bonnet Legendre kernel `w_q * sum_{l=0}^{L-1} (2*l + 1) * v_l * P_l(x)`
+    double leg = ap.v_ch[0];
+    if (ace.n_channels >= 2) {
+      double p_prev2 = 1.0;
+      double p_prev1 = x;
+      leg += 3.0 * ap.v_ch[1] * x;
+      for (int l = 2; l < ace.n_channels; ++l) {
+        const double p_curr =
+            ((2.0 * static_cast<double>(l) - 1.0) * x * p_prev1 -
+             (static_cast<double>(l) - 1.0) * p_prev2) /
+            static_cast<double>(l);
+        leg = fma((2.0 * static_cast<double>(l) + 1.0) * ap.v_ch[l], p_curr, leg);
+        p_prev2 = p_prev1;
+        p_prev1 = p_curr;
+      }
+    }
+    const double k_cq = w_arr[q] * leg;
+
+    const double num_s = static_cast<double>(quad_sign[qi]);
+    const double num_la = static_cast<double>(quad_log_abs[qi]);
+    const double s_rat = num_s * den_s;
+    double rt = 0.0;
+    if (s_rat == 0.0 || !isfinite(num_la)) {
+      rt = centered ? -1.0 : 0.0;
+    } else {
+      const double dlog = fmin(num_la - den_la, log_ratio_clip);
+      if (centered) {
+        rt = (s_rat > 0.0) ? expm1(dlog) : (-exp(dlog) - 1.0);
+      } else {
+        rt = (s_rat > 0.0 ? 1.0 : -1.0) * exp(dlog);
+      }
+    }
+    sum = fma(k_cq, rt, sum);
+  }
+  if (centered) {
+    sum += ap.v_ch[0];
+  }
+  pair_vnl_out[m] = sum;
+}
+
+template <typename T>
+__global__ void sum_walker_nonlocal_ecp_kernel(std::size_t B,
+                                               std::size_t pairs_per_w,
+                                               const std::size_t* active_prefix,
+                                               const double* pair_vnl,
+                                               double* v_nl_f64_out,
+                                               T* v_nl_t_out) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  const std::size_t start = active_prefix[b * pairs_per_w];
+  const std::size_t end = active_prefix[(b + 1) * pairs_per_w];
+  double acc = 0.0;
+  for (std::size_t m = start; m < end; ++m) {
+    acc += pair_vnl[m];
+  }
+  if (v_nl_f64_out != nullptr) v_nl_f64_out[b] = acc;
+  if (v_nl_t_out != nullptr) v_nl_t_out[b] = static_cast<T>(acc);
+}
+
+// =============================================================================
+// 4. GPU GTO Basis & Analytical Hessian Kernels for `GpuScfTarget<T>`
+// =============================================================================
+
+struct DevGtoShell {
+  double center[3];
+  int l;
+  int n_prim;
+  int n_ctr;
+  int n_cart;
+  int n_ang;
+  int ao_offset;
+  int exp_offset;
+  int coeff_offset;
+  int c2s_offset;  // -1 if Cartesian
+};
+
+template <typename T>
+__global__ void eval_ao_gpu_kernel(std::size_t num_pts,
+                                   int num_ao,
+                                   int n_shells,
+                                   const T* pts_x_3,
+                                   const DevGtoShell* shells,
+                                   const double* exps,
+                                   const double* norm_coeffs,
+                                   const double* c2s_pool,
+                                   bool pbc_enabled,
+                                   const double* A_lll_9,
+                                   const double* inv_A_lll_9,
+                                   int n_pbc_shifts,
+                                   const double* pbc_shifts_3s,
+                                   T* ao_out) {
+  const std::size_t p_idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (p_idx >= num_pts) return;
+
+  const double rx = static_cast<double>(pts_x_3[3 * p_idx + 0]);
+  const double ry = static_cast<double>(pts_x_3[3 * p_idx + 1]);
+  const double rz = static_cast<double>(pts_x_3[3 * p_idx + 2]);
+  T* dst_row = ao_out + p_idx * static_cast<std::size_t>(num_ao);
+
+  double A_lll[9], inv_A_lll[9];
+  if (pbc_enabled) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      A_lll[k] = A_lll_9[k];
+      inv_A_lll[k] = inv_A_lll_9[k];
+    }
+  }
+
+  double poly[kMaxCart];
+  double ang[kMaxCart];
+  double px[kMaxGtoL + 1], py[kMaxGtoL + 1], pz[kMaxGtoL + 1];
+  px[0] = py[0] = pz[0] = 1.0;
+
+  for (int s_i = 0; s_i < n_shells; ++s_i) {
+    const DevGtoShell& sh = shells[s_i];
+    double d0[3] = {rx - sh.center[0], ry - sh.center[1], rz - sh.center[2]};
+    if (pbc_enabled) {
+      reduce_to_centered_cell_dev(d0, A_lll, inv_A_lll, d0);
+    }
+
+    for (int ic0 = 0; ic0 < sh.n_ctr; ic0 += 4) {
+      const int nc_blk = (sh.n_ctr - ic0 < 4) ? (sh.n_ctr - ic0) : 4;
+      double sh_acc[4 * kMaxCart];
+      for (int k = 0; k < nc_blk * sh.n_ang; ++k) sh_acc[k] = 0.0;
+
+      for (int shf = 0; shf < n_pbc_shifts; ++shf) {
+        const double x = d0[0] + pbc_shifts_3s[3 * shf + 0];
+        const double y = d0[1] + pbc_shifts_3s[3 * shf + 1];
+        const double z = d0[2] + pbc_shifts_3s[3 * shf + 2];
+        const double r2 = x * x + y * y + z * z;
+
+        for (int k = 1; k <= sh.l; ++k) {
+          px[k] = px[k - 1] * x;
+          py[k] = py[k - 1] * y;
+          pz[k] = pz[k - 1] * z;
+        }
+        int c_idx = 0;
+        for (int lx = sh.l; lx >= 0; --lx) {
+          for (int ly = sh.l - lx; ly >= 0; --ly) {
+            poly[c_idx++] = px[lx] * py[ly] * pz[sh.l - lx - ly];
+          }
+        }
+
+        if (sh.c2s_offset < 0) {
+          for (int m = 0; m < sh.n_ang; ++m) ang[m] = poly[m];
+        } else {
+          const double* c2s = c2s_pool + sh.c2s_offset;
+          for (int m = 0; m < sh.n_ang; ++m) {
+            double s_val = 0.0;
+            for (int c = 0; c < sh.n_cart; ++c) {
+              s_val = fma(poly[c], c2s[c * sh.n_ang + m], s_val);
+            }
+            ang[m] = s_val;
+          }
+        }
+
+        double rad_blk[4] = {0.0, 0.0, 0.0, 0.0};
+        for (int p = 0; p < sh.n_prim; ++p) {
+          const double e = exp(-exps[sh.exp_offset + p] * r2);
+          const double* cp = norm_coeffs + sh.coeff_offset + p * sh.n_ctr + ic0;
+          for (int b_c = 0; b_c < nc_blk; ++b_c) {
+            rad_blk[b_c] = fma(cp[b_c], e, rad_blk[b_c]);
+          }
+        }
+        for (int b_c = 0; b_c < nc_blk; ++b_c) {
+          const double rad = rad_blk[b_c];
+          for (int m = 0; m < sh.n_ang; ++m) {
+            sh_acc[b_c * sh.n_ang + m] = fma(rad, ang[m], sh_acc[b_c * sh.n_ang + m]);
+          }
+        }
+      }
+
+      for (int k = 0; k < nc_blk * sh.n_ang; ++k) {
+        dst_row[sh.ao_offset + ic0 * sh.n_ang + k] = static_cast<T>(sh_acc[k]);
+      }
+    }
+  }
+}
+
+/// Evaluates `[num_pts, 10, num_ao]` in IEEE `double` (`0=val, 1..3=gx,gy,gz, 4..9=hxx,hxy,hxz,hyy,hyz,hzz`).
+template <typename T>
+__global__ void eval_ao_val_grad_hess_f64_kernel(std::size_t num_pts,
+                                                 int num_ao,
+                                                 int n_shells,
+                                                 const T* pts_x_3,
+                                                 const DevGtoShell* shells,
+                                                 const double* exps,
+                                                 const double* norm_coeffs,
+                                                 const double* c2s_pool,
+                                                 bool pbc_enabled,
+                                                 const double* A_lll_9,
+                                                 const double* inv_A_lll_9,
+                                                 int n_pbc_shifts,
+                                                 const double* pbc_shifts_3s,
+                                                 double* ao_10_out) {
+  const std::size_t p_idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (p_idx >= num_pts) return;
+
+  const double rx = static_cast<double>(pts_x_3[3 * p_idx + 0]);
+  const double ry = static_cast<double>(pts_x_3[3 * p_idx + 1]);
+  const double rz = static_cast<double>(pts_x_3[3 * p_idx + 2]);
+  double* dst_base = ao_10_out + p_idx * static_cast<std::size_t>(10 * num_ao);
+  for (int k = 0; k < 10 * num_ao; ++k) dst_base[k] = 0.0;
+
+  double A_lll[9], inv_A_lll[9];
+  if (pbc_enabled) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      A_lll[k] = A_lll_9[k];
+      inv_A_lll[k] = inv_A_lll_9[k];
+    }
+  }
+
+  double px[kMaxGtoL + 1], dpx[kMaxGtoL + 1], ddpx[kMaxGtoL + 1];
+  double py[kMaxGtoL + 1], dpy[kMaxGtoL + 1], ddpy[kMaxGtoL + 1];
+  double pz[kMaxGtoL + 1], dpz[kMaxGtoL + 1], ddpz[kMaxGtoL + 1];
+  px[0] = py[0] = pz[0] = 1.0;
+  dpx[0] = dpy[0] = dpz[0] = 0.0;
+  ddpx[0] = ddpy[0] = ddpz[0] = 0.0;
+
+  double P[kMaxCart], Px[kMaxCart], Py[kMaxCart], Pz[kMaxCart];
+  double Pxx[kMaxCart], Pxy[kMaxCart], Pxz[kMaxCart], Pyy[kMaxCart], Pyz[kMaxCart], Pzz[kMaxCart];
+  double A0[kMaxCart], Ax[kMaxCart], Ay[kMaxCart], Az[kMaxCart];
+  double Axx[kMaxCart], Axy[kMaxCart], Axz[kMaxCart], Ayy[kMaxCart], Ayz[kMaxCart], Azz[kMaxCart];
+
+  for (int s_i = 0; s_i < n_shells; ++s_i) {
+    const DevGtoShell& sh = shells[s_i];
+    double d0[3] = {rx - sh.center[0], ry - sh.center[1], rz - sh.center[2]};
+    if (pbc_enabled) {
+      reduce_to_centered_cell_dev(d0, A_lll, inv_A_lll, d0);
+    }
+
+    for (int shf = 0; shf < n_pbc_shifts; ++shf) {
+      const double x = d0[0] + pbc_shifts_3s[3 * shf + 0];
+      const double y = d0[1] + pbc_shifts_3s[3 * shf + 1];
+      const double z = d0[2] + pbc_shifts_3s[3 * shf + 2];
+      const double r2 = x * x + y * y + z * z;
+
+      for (int k = 1; k <= sh.l; ++k) {
+        px[k] = px[k - 1] * x;
+        py[k] = py[k - 1] * y;
+        pz[k] = pz[k - 1] * z;
+        dpx[k] = static_cast<double>(k) * px[k - 1];
+        dpy[k] = static_cast<double>(k) * py[k - 1];
+        dpz[k] = static_cast<double>(k) * pz[k - 1];
+        ddpx[k] = (k >= 2) ? static_cast<double>(k * (k - 1)) * px[k - 2] : 0.0;
+        ddpy[k] = (k >= 2) ? static_cast<double>(k * (k - 1)) * py[k - 2] : 0.0;
+        ddpz[k] = (k >= 2) ? static_cast<double>(k * (k - 1)) * pz[k - 2] : 0.0;
+      }
+
+      int idx = 0;
+      for (int lx = sh.l; lx >= 0; --lx) {
+        for (int ly = sh.l - lx; ly >= 0; --ly) {
+          const int lz = sh.l - lx - ly;
+          P[idx] = px[lx] * py[ly] * pz[lz];
+          Px[idx] = dpx[lx] * py[ly] * pz[lz];
+          Py[idx] = px[lx] * dpy[ly] * pz[lz];
+          Pz[idx] = px[lx] * py[ly] * dpz[lz];
+          Pxx[idx] = ddpx[lx] * py[ly] * pz[lz];
+          Pxy[idx] = dpx[lx] * dpy[ly] * pz[lz];
+          Pxz[idx] = dpx[lx] * py[ly] * dpz[lz];
+          Pyy[idx] = px[lx] * ddpy[ly] * pz[lz];
+          Pyz[idx] = px[lx] * dpy[ly] * dpz[lz];
+          Pzz[idx] = px[lx] * py[ly] * ddpz[lz];
+          ++idx;
+        }
+      }
+
+      if (sh.c2s_offset < 0) {
+        for (int m = 0; m < sh.n_ang; ++m) {
+          A0[m] = P[m];   Ax[m] = Px[m];   Ay[m] = Py[m];   Az[m] = Pz[m];
+          Axx[m] = Pxx[m]; Axy[m] = Pxy[m]; Axz[m] = Pxz[m];
+          Ayy[m] = Pyy[m]; Ayz[m] = Pyz[m]; Azz[m] = Pzz[m];
+        }
+      } else {
+        const double* c2s = c2s_pool + sh.c2s_offset;
+        for (int m = 0; m < sh.n_ang; ++m) {
+          double s0 = 0.0, sx = 0.0, sy = 0.0, sz = 0.0;
+          double sxx = 0.0, sxy = 0.0, sxz = 0.0, syy = 0.0, syz = 0.0, szz = 0.0;
+          for (int c = 0; c < sh.n_cart; ++c) {
+            const double t = c2s[c * sh.n_ang + m];
+            s0 += P[c] * t;   sx += Px[c] * t;   sy += Py[c] * t;   sz += Pz[c] * t;
+            sxx += Pxx[c] * t; sxy += Pxy[c] * t; sxz += Pxz[c] * t;
+            syy += Pyy[c] * t; syz += Pyz[c] * t; szz += Pzz[c] * t;
+          }
+          A0[m] = s0;   Ax[m] = sx;   Ay[m] = sy;   Az[m] = sz;
+          Axx[m] = sxx; Axy[m] = sxy; Axz[m] = sxz;
+          Ayy[m] = syy; Ayz[m] = syz; Azz[m] = szz;
+        }
+      }
+
+      for (int ic = 0; ic < sh.n_ctr; ++ic) {
+        double R0 = 0.0, R1 = 0.0, R2 = 0.0;
+        for (int p = 0; p < sh.n_prim; ++p) {
+          const double alpha = exps[sh.exp_offset + p];
+          const double ce = norm_coeffs[sh.coeff_offset + p * sh.n_ctr + ic] * exp(-alpha * r2);
+          R0 += ce;
+          R1 -= 2.0 * alpha * ce;
+          R2 += 4.0 * alpha * alpha * ce;
+        }
+        const double xR1 = x * R1;
+        const double yR1 = y * R1;
+        const double zR1 = z * R1;
+        const double R1_xxR2 = R1 + x * x * R2;
+        const double R1_yyR2 = R1 + y * y * R2;
+        const double R1_zzR2 = R1 + z * z * R2;
+        const double xyR2 = x * y * R2;
+        const double xzR2 = x * z * R2;
+        const double yzR2 = y * z * R2;
+
+        const int off = sh.ao_offset + ic * sh.n_ang;
+        for (int m = 0; m < sh.n_ang; ++m) {
+          const double a0 = A0[m], ax = Ax[m], ay = Ay[m], az = Az[m];
+          dst_base[0 * num_ao + off + m] += R0 * a0;
+          dst_base[1 * num_ao + off + m] += R0 * ax + xR1 * a0;
+          dst_base[2 * num_ao + off + m] += R0 * ay + yR1 * a0;
+          dst_base[3 * num_ao + off + m] += R0 * az + zR1 * a0;
+          dst_base[4 * num_ao + off + m] += R0 * Axx[m] + 2.0 * xR1 * ax + R1_xxR2 * a0;
+          dst_base[5 * num_ao + off + m] += R0 * Axy[m] + xR1 * ay + yR1 * ax + xyR2 * a0;
+          dst_base[6 * num_ao + off + m] += R0 * Axz[m] + xR1 * az + zR1 * ax + xzR2 * a0;
+          dst_base[7 * num_ao + off + m] += R0 * Ayy[m] + 2.0 * yR1 * ay + R1_yyR2 * a0;
+          dst_base[8 * num_ao + off + m] += R0 * Ayz[m] + yR1 * az + zR1 * ay + yzR2 * a0;
+          dst_base[9 * num_ao + off + m] += R0 * Azz[m] + 2.0 * zR1 * az + R1_zzR2 * a0;
+        }
+      }
+    }
+  }
+}
+
+template <typename T>
+__global__ void slice_spin_coords_kernel(std::size_t B,
+                                         int ne,
+                                         int e_offset,
+                                         int n_spin,
+                                         const T* R_b_x_d,
+                                         T* pts_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = B * static_cast<std::size_t>(n_spin) * 3ULL;
+  if (idx >= total) return;
+  const int c = static_cast<int>(idx % 3);
+  const std::size_t tmp = idx / 3;
+  const int i_s = static_cast<int>(tmp % static_cast<std::size_t>(n_spin));
+  const std::size_t b = tmp / static_cast<std::size_t>(n_spin);
+  pts_out[idx] = R_b_x_d[(b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(e_offset + i_s)) * 3 + c];
+}
+
+/// Permutes `[B, n_spin, K_det, n_spin]` -> `[B, K_det, n_spin, n_spin]`.
+template <typename T>
+__global__ void permute_bnkn_to_bknn_kernel(std::size_t B,
+                                            int K_det,
+                                            int n_spin,
+                                            const T* src_bnkn,
+                                            T* dst_bknn) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t nn = static_cast<std::size_t>(n_spin * n_spin);
+  const std::size_t total = B * static_cast<std::size_t>(K_det) * nn;
+  if (idx >= total) return;
+  const int j = static_cast<int>(idx % static_cast<std::size_t>(n_spin));
+  std::size_t tmp = idx / static_cast<std::size_t>(n_spin);
+  const int i = static_cast<int>(tmp % static_cast<std::size_t>(n_spin));
+  tmp /= static_cast<std::size_t>(n_spin);
+  const int k = static_cast<int>(tmp % static_cast<std::size_t>(K_det));
+  const std::size_t b = tmp / static_cast<std::size_t>(K_det);
+
+  dst_bknn[idx] = src_bnkn[((b * static_cast<std::size_t>(n_spin) + static_cast<std::size_t>(i)) *
+                                static_cast<std::size_t>(K_det) +
+                            static_cast<std::size_t>(k)) *
+                               static_cast<std::size_t>(n_spin) +
+                           static_cast<std::size_t>(j)];
+}
+
+template <typename T>
+__global__ void scatter_block_diag_full_det_kernel(std::size_t B,
+                                                   int K_det,
+                                                   int n_alpha,
+                                                   int n_beta,
+                                                   const T* alpha_bknn,
+                                                   const T* beta_bknn,
+                                                   T* full_out) {
+  const int ne = n_alpha + n_beta;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = B * static_cast<std::size_t>(K_det * ne * ne);
+  if (idx >= total) return;
+
+  const int col = static_cast<int>(idx % static_cast<std::size_t>(ne));
+  std::size_t tmp = idx / static_cast<std::size_t>(ne);
+  const int row = static_cast<int>(tmp % static_cast<std::size_t>(ne));
+  const std::size_t bk = tmp / static_cast<std::size_t>(ne);
+
+  T val = T(0);
+  if (row < n_alpha && col < n_alpha && alpha_bknn != nullptr) {
+    val = alpha_bknn[bk * static_cast<std::size_t>(n_alpha * n_alpha) +
+                     static_cast<std::size_t>(row * n_alpha + col)];
+  } else if (row >= n_alpha && col >= n_alpha && beta_bknn != nullptr) {
+    const int rb = row - n_alpha;
+    const int cb = col - n_alpha;
+    val = beta_bknn[bk * static_cast<std::size_t>(n_beta * n_beta) +
+                    static_cast<std::size_t>(rb * n_beta + cb)];
+  }
+  full_out[idx] = val;
+}
+
+/// Packs contracted MO derivatives `[B * n_spin * 10, K_det * n_spin]` (`double`) into
+/// `DeviceJetView<double>` (`[B, D + 2, K_det, n_spin * n_spin]`) for full-precision Slater VJP.
+template <typename T>
+__global__ void pack_mo_hess_to_slater_jet_kernel(std::size_t B,
+                                                  int ne,
+                                                  int e_offset,
+                                                  int n_spin,
+                                                  int K_det,
+                                                  const double* mo_10_f64,
+                                                  const T* metric_chol_LT,
+                                                  DeviceJetView<double> slater_jet) {
+  // Zero-initialized `slater_jet`; 1 thread per `(b, i_s, k, j)`!
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = B * static_cast<std::size_t>(n_spin * K_det * n_spin);
+  if (idx >= total) return;
+
+  const int j = static_cast<int>(idx % static_cast<std::size_t>(n_spin));
+  std::size_t tmp = idx / static_cast<std::size_t>(n_spin);
+  const int k = static_cast<int>(tmp % static_cast<std::size_t>(K_det));
+  tmp /= static_cast<std::size_t>(K_det);
+  const int i_s = static_cast<int>(tmp % static_cast<std::size_t>(n_spin));
+  const std::size_t b = tmp / static_cast<std::size_t>(n_spin);
+
+  const int cols = K_det * n_spin;
+  const int col = k * n_spin + j;
+  const std::size_t base_row = (b * static_cast<std::size_t>(n_spin) + static_cast<std::size_t>(i_s)) * 10ULL;
+  const double v0  = mo_10_f64[(base_row + 0) * static_cast<std::size_t>(cols) + col];
+  const double gx  = mo_10_f64[(base_row + 1) * static_cast<std::size_t>(cols) + col];
+  const double gy  = mo_10_f64[(base_row + 2) * static_cast<std::size_t>(cols) + col];
+  const double gz  = mo_10_f64[(base_row + 3) * static_cast<std::size_t>(cols) + col];
+  const double hxx = mo_10_f64[(base_row + 4) * static_cast<std::size_t>(cols) + col];
+  const double hxy = mo_10_f64[(base_row + 5) * static_cast<std::size_t>(cols) + col];
+  const double hxz = mo_10_f64[(base_row + 6) * static_cast<std::size_t>(cols) + col];
+  const double hyy = mo_10_f64[(base_row + 7) * static_cast<std::size_t>(cols) + col];
+  const double hyz = mo_10_f64[(base_row + 8) * static_cast<std::size_t>(cols) + col];
+  const double hzz = mo_10_f64[(base_row + 9) * static_cast<std::size_t>(cols) + col];
+
+  const int ie = e_offset + i_s;
+  const std::size_t entry_off =
+      static_cast<std::size_t>(k * n_spin * n_spin + i_s * n_spin + j);
+
+  slater_jet.val_ptr(b)[entry_off] = v0;
+
+  if (metric_chol_LT == nullptr) {
+    slater_jet.grad_ptr(b, static_cast<std::size_t>(3 * ie + 0))[entry_off] = gx;
+    slater_jet.grad_ptr(b, static_cast<std::size_t>(3 * ie + 1))[entry_off] = gy;
+    slater_jet.grad_ptr(b, static_cast<std::size_t>(3 * ie + 2))[entry_off] = gz;
+    slater_jet.lap_ptr(b)[entry_off] = hxx + hyy + hzz;
+  } else {
+    const T* L = metric_chol_LT + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(ie)) * 9;
+    const double l00 = static_cast<double>(L[0]);
+    const double l10 = static_cast<double>(L[3]);
+    const double l11 = static_cast<double>(L[4]);
+    const double l20 = static_cast<double>(L[6]);
+    const double l21 = static_cast<double>(L[7]);
+    const double l22 = static_cast<double>(L[8]);
+
+    // L^T * g:
+    const double gt0 = l00 * gx + l10 * gy + l20 * gz;
+    const double gt1 = l11 * gy + l21 * gz;
+    const double gt2 = l22 * gz;
+
+    // M = L * L^T:
+    const double m00 = l00 * l00;
+    const double m01 = l00 * l10;
+    const double m02 = l00 * l20;
+    const double m11 = l10 * l10 + l11 * l11;
+    const double m12 = l10 * l20 + l11 * l21;
+    const double m22 = l20 * l20 + l21 * l21 + l22 * l22;
+
+    slater_jet.grad_ptr(b, static_cast<std::size_t>(3 * ie + 0))[entry_off] = gt0;
+    slater_jet.grad_ptr(b, static_cast<std::size_t>(3 * ie + 1))[entry_off] = gt1;
+    slater_jet.grad_ptr(b, static_cast<std::size_t>(3 * ie + 2))[entry_off] = gt2;
+    slater_jet.lap_ptr(b)[entry_off] =
+        m00 * hxx + m11 * hyy + m22 * hzz + 2.0 * (m01 * hxy + m02 * hxz + m12 * hyz);
+  }
+}
+
+template <typename T>
+__global__ void cast_f64_array_to_t_kernel(std::size_t n, const double* src, T* dst) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = static_cast<T>(src[i]);
+}
+
+}  // namespace
+
+namespace detail {
+
+constexpr int kBridgeMaxEcpChannels = 8;
+
+struct BridgeExpGroup {
+  double alpha;
+  double c0;
+  double c1;
+  double c2;
+  double c3;
+  int higher_offset;
+  int higher_count;
+};
+
+struct BridgeHigherPower {
+  int n_power;
+  double coeff;
+};
+
+struct BridgeLocalECPAtom {
+  int atom_idx;
+  double z_eff;
+  double z_res;
+  double delta_lin;
+  double r_cut;
+  int group_offset;
+  int group_count;
+};
+
+struct BridgePHAtom {
+  int atom_idx;
+  int species_id;
+  double z_val;
+  double r_cut_loc;
+  double r_cut_l2;
+};
+
+struct BridgeGenSharedExp {
+  double alpha;
+  int a_offset;
+  int a_count;
+  int g_offset;
+  int g_count;
+};
+
+struct BridgeGenMassAtom {
+  int atom_idx;
+  double r_cut_mass;
+  int group_offset;
+  int group_count;
+};
+
+struct BridgeGenErfTerm {
+  int n_power;
+  double alpha;
+  double coeff;
+};
+
+struct BridgeGenErfAtom {
+  int atom_idx;
+  double z_eff;
+  double erf_alpha;
+  double r_cut;
+  int term_offset;
+  int term_count;
+};
+
+struct BridgeEwaldAtomHook {
+  int hook_kind;
+  int local_entry_idx;
+  int common_offset;
+  int common_count;
+  int ew_only_offset;
+  int ew_only_count;
+  int loc_only_offset;
+  int loc_only_count;
+};
+
+struct BridgeNlGaussianTerm {
+  int n_power;
+  double alpha;
+  double coeff;
+};
+
+struct BridgeNlAtom {
+  int atom_idx;
+  int l_max;
+  int n_channels;
+  double r_cut;
+  int core_rule_idx;
+  int ch_term_offset[kBridgeMaxEcpChannels];
+  int ch_term_count[kBridgeMaxEcpChannels];
+};
+
+struct BridgeQuadRule {
+  int n_points;
+  int degree;
+  int pts_offset;
+  int weights_offset;
+};
+
+struct ExtractedHamTables {
+  std::shared_ptr<void> cpu_eval_erased;
+  SystemSpec eff_sys{};
+  ham::PPOptions nl_pp_opts{};
+  bool has_metric_mass = false;
+  bool has_nonlocal_ecp = false;
+  bool pbc_enabled = false;
+  double v_ii_obc = 0.0;
+
+  std::vector<double> atom_coords;
+  std::vector<double> atom_charges;
+  std::vector<int> atom_replaces_coulomb;
+  std::vector<int> atom_to_local_ecp;
+
+  std::vector<BridgeLocalECPAtom> loc_ecp_atoms;
+  std::vector<BridgeExpGroup> loc_ecp_groups;
+  std::vector<BridgeHigherPower> loc_ecp_higher;
+
+  int n_ph_atoms = 0;
+  int ph_pad_cols = 0;
+  int ph_n_grid = 1;
+  double ph_inv_dr = 1000.0;
+  int n_ph_shifts = 0;
+  std::vector<BridgePHAtom> ph_atoms;
+  std::vector<double> ph_v_loc_padded;
+  std::vector<double> ph_v_l2_padded;
+  std::vector<double> ph_shifts;
+
+  int n_gen_mass_atoms = 0;
+  int n_gen_shifts = 0;
+  std::vector<BridgeGenMassAtom> gen_mass_atoms;
+  std::vector<BridgeGenSharedExp> gen_groups;
+  std::vector<double> gen_poly_coeffs;
+  std::vector<double> gen_shifts;
+
+  int n_gen_erf_atoms = 0;
+  std::vector<BridgeGenErfAtom> gen_erf_atoms;
+  std::vector<BridgeGenErfTerm> gen_erf_terms;
+
+  double ew_gamma = 0.0;
+  double ew_v_ii = 0.0;
+  double ew_v_ei_const = 0.0;
+  double ew_v_ee_const = 0.0;
+  int n_ew_shifts = 0;
+  int num_g = 0;
+  std::array<double, 9> A_lll{};
+  std::array<double, 9> inv_A_lll{};
+  std::vector<double> ew_shifts;
+  std::vector<double> g_vecs;
+  std::vector<double> g_weights;
+  std::vector<double> s_ion_re;
+  std::vector<double> s_ion_im;
+  std::vector<BridgeEwaldAtomHook> ewald_atom_hooks;
+  std::vector<double> ewald_hook_shifts;
+
+  int n_nl_atoms = 0;
+  int n_nl_img = 1;
+  int outer_rule_idx = 0;
+  int max_rule_nq = 1;
+  std::vector<BridgeNlAtom> nl_atoms;
+  std::vector<BridgeNlGaussianTerm> nl_terms;
+  std::vector<BridgeQuadRule> quad_rules;
+  std::vector<double> quad_pts;
+  std::vector<double> quad_weights;
+  std::vector<double> nl_shifts;
+};
+
+ExtractedHamTables* make_extracted_from_sys(const SystemSpec& sys);
+ExtractedHamTables* make_extracted_from_opts(const SystemSpec& sys,
+                                             const ham::HamiltonianOptions& opts);
+ExtractedHamTables* make_extracted_from_pp(const SystemSpec& sys,
+                                           const ham::PPOptions& pp_opts,
+                                           const std::string& pp_type,
+                                           const std::vector<std::string>& pp_symbols);
+ExtractedHamTables* make_extracted_from_eval(const ham::LocalEnergyEvaluator& cpu_eval);
+void free_extracted_tables(ExtractedHamTables* p) noexcept;
+
+}  // namespace detail
+
+// =============================================================================
+// `GpuLocalEnergy<T>` Implementation
+// =============================================================================
+
+template <typename T>
+struct GpuLocalEnergy<T>::Impl {
+  std::shared_ptr<void> cpu_eval_erased;
+  SystemSpec eff_sys{};
+  ham::PPOptions nl_pp_opts{};
+  bool has_metric_mass = false;
+  bool has_nonlocal_ecp = false;
+
+  int ne = 0;
+  int na = 0;
+  bool pbc_enabled = false;
+  double v_ii_obc = 0.0;
+
+  DeviceBuffer<double> d_atom_coords;
+  DeviceBuffer<double> d_atom_charges;
+  DeviceBuffer<int> d_atom_replaces_coulomb;
+  DeviceBuffer<int> d_atom_to_local_ecp;
+
+  // LocalECP
+  DeviceBuffer<DevLocalECPAtom> d_loc_ecp_atoms;
+  DeviceBuffer<DevExpGroup> d_loc_ecp_groups;
+  DeviceBuffer<DevHigherPower> d_loc_ecp_higher;
+
+  // PH
+  int n_ph_atoms = 0;
+  int ph_pad_cols = 0;
+  int ph_n_grid = 1;
+  double ph_inv_dr = 1000.0;
+  int n_ph_shifts = 0;
+  DeviceBuffer<DevPHAtom> d_ph_atoms;
+  DeviceBuffer<double> d_ph_v_loc_padded;
+  DeviceBuffer<double> d_ph_v_l2_padded;
+  DeviceBuffer<double> d_ph_shifts;
+
+  // GenECP Mass & GenErf Local
+  int n_gen_mass_atoms = 0;
+  int n_gen_shifts = 0;
+  DeviceBuffer<DevGenMassAtom> d_gen_mass_atoms;
+  DeviceBuffer<DevGenSharedExp> d_gen_groups;
+  DeviceBuffer<double> d_gen_poly_coeffs;
+  DeviceBuffer<double> d_gen_shifts;
+
+  int n_gen_erf_atoms = 0;
+  DeviceBuffer<DevGenErfAtom> d_gen_erf_atoms;
+  DeviceBuffer<DevGenErfTerm> d_gen_erf_terms;
+
+  // PBC Ewald
+  double ew_gamma = 0.0;
+  double ew_v_ii = 0.0;
+  double ew_v_ei_const = 0.0;
+  double ew_v_ee_const = 0.0;
+  int n_ew_shifts = 0;
+  int num_g = 0;
+  DeviceBuffer<double> d_A_lll;
+  DeviceBuffer<double> d_inv_A_lll;
+  DeviceBuffer<double> d_ew_shifts;
+  DeviceBuffer<double> d_g_vecs;
+  DeviceBuffer<double> d_g_weights;
+  DeviceBuffer<double> d_s_ion_re;
+  DeviceBuffer<double> d_s_ion_im;
+  DeviceBuffer<DevEwaldAtomHook> d_ewald_atom_hooks;
+  DeviceBuffer<double> d_ewald_hook_shifts;
+
+  // Nonlocal ECP
+  int n_nl_atoms = 0;
+  int n_nl_img = 1;
+  int outer_rule_idx = 0;
+  int max_rule_nq = 1;
+  DeviceBuffer<DevNlAtom> d_nl_atoms;
+  DeviceBuffer<DevNlGaussianTerm> d_nl_terms;
+  DeviceBuffer<DevQuadRule> d_quad_rules;
+  DeviceBuffer<double> d_quad_pts;
+  DeviceBuffer<double> d_quad_weights;
+  DeviceBuffer<double> d_nl_shifts;
+};
+
+namespace {
+struct ExtractedGuard {
+  detail::ExtractedHamTables* p = nullptr;
+  ~ExtractedGuard() { detail::free_extracted_tables(p); }
+};
+}  // namespace
+
+template <typename T>
+GpuLocalEnergy<T>::GpuLocalEnergy(const SystemSpec& sys) {
+  ExtractedGuard g{detail::make_extracted_from_sys(sys)};
+  init_from_extracted(g.p);
+}
+
+template <typename T>
+GpuLocalEnergy<T>::GpuLocalEnergy(const SystemSpec& sys, const ham::HamiltonianOptions& opts) {
+  ExtractedGuard g{detail::make_extracted_from_opts(sys, opts)};
+  init_from_extracted(g.p);
+}
+
+template <typename T>
+GpuLocalEnergy<T>::GpuLocalEnergy(const SystemSpec& sys,
+                                  const ham::PPOptions& pp_opts,
+                                  const std::string& pp_type,
+                                  const std::vector<std::string>& pp_symbols) {
+  ExtractedGuard g{detail::make_extracted_from_pp(sys, pp_opts, pp_type, pp_symbols)};
+  init_from_extracted(g.p);
+}
+
+template <typename T>
+GpuLocalEnergy<T>::GpuLocalEnergy(const ham::LocalEnergyEvaluator& cpu_eval) {
+  ExtractedGuard g{detail::make_extracted_from_eval(cpu_eval)};
+  init_from_extracted(g.p);
+}
+
+template <typename T>
+GpuLocalEnergy<T>::~GpuLocalEnergy() = default;
+
+template <typename T>
+GpuLocalEnergy<T>::GpuLocalEnergy(GpuLocalEnergy&&) noexcept = default;
+
+template <typename T>
+GpuLocalEnergy<T>& GpuLocalEnergy<T>::operator=(GpuLocalEnergy&&) noexcept = default;
+
+template <typename T>
+const SystemSpec& GpuLocalEnergy<T>::effective_system() const noexcept {
+  return impl_->eff_sys;
+}
+
+template <typename T>
+const ham::LocalEnergyEvaluator& GpuLocalEnergy<T>::cpu_evaluator() const noexcept {
+  return *static_cast<const ham::LocalEnergyEvaluator*>(impl_->cpu_eval_erased.get());
+}
+
+template <typename T>
+std::size_t GpuLocalEnergy<T>::num_electrons() const noexcept {
+  return impl_->eff_sys.num_electrons();
+}
+
+template <typename T>
+std::size_t GpuLocalEnergy<T>::coord_dim() const noexcept {
+  return impl_->eff_sys.coord_dim();
+}
+
+template <typename T>
+bool GpuLocalEnergy<T>::is_pbc() const noexcept {
+  return impl_->pbc_enabled;
+}
+
+template <typename T>
+bool GpuLocalEnergy<T>::has_metric_mass() const noexcept {
+  return impl_->has_metric_mass;
+}
+
+template <typename T>
+bool GpuLocalEnergy<T>::has_nonlocal_ecp() const noexcept {
+  return impl_->has_nonlocal_ecp;
+}
+
+template <typename T>
+double GpuLocalEnergy<T>::nuclear_repulsion() const noexcept {
+  return impl_->v_ii_obc;
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
+  static_assert(sizeof(detail::BridgeExpGroup) == sizeof(DevExpGroup));
+  static_assert(sizeof(detail::BridgeHigherPower) == sizeof(DevHigherPower));
+  static_assert(sizeof(detail::BridgeLocalECPAtom) == sizeof(DevLocalECPAtom));
+  static_assert(sizeof(detail::BridgePHAtom) == sizeof(DevPHAtom));
+  static_assert(sizeof(detail::BridgeGenSharedExp) == sizeof(DevGenSharedExp));
+  static_assert(sizeof(detail::BridgeGenMassAtom) == sizeof(DevGenMassAtom));
+  static_assert(sizeof(detail::BridgeGenErfTerm) == sizeof(DevGenErfTerm));
+  static_assert(sizeof(detail::BridgeGenErfAtom) == sizeof(DevGenErfAtom));
+  static_assert(sizeof(detail::BridgeEwaldAtomHook) == sizeof(DevEwaldAtomHook));
+  static_assert(sizeof(detail::BridgeNlGaussianTerm) == sizeof(DevNlGaussianTerm));
+  static_assert(sizeof(detail::BridgeNlAtom) == sizeof(DevNlAtom));
+  static_assert(sizeof(detail::BridgeQuadRule) == sizeof(DevQuadRule));
+
+  auto& ex = *static_cast<detail::ExtractedHamTables*>(extracted_ptr);
+  impl_ = std::make_unique<Impl>();
+  impl_->cpu_eval_erased = std::move(ex.cpu_eval_erased);
+  impl_->eff_sys = std::move(ex.eff_sys);
+  impl_->nl_pp_opts = std::move(ex.nl_pp_opts);
+  impl_->has_metric_mass = ex.has_metric_mass;
+  impl_->has_nonlocal_ecp = ex.has_nonlocal_ecp;
+  impl_->ne = static_cast<int>(impl_->eff_sys.num_electrons());
+  impl_->na = static_cast<int>(impl_->eff_sys.atoms.size());
+  impl_->pbc_enabled = ex.pbc_enabled;
+  impl_->v_ii_obc = ex.v_ii_obc;
+
+  if (!ex.atom_coords.empty()) impl_->d_atom_coords.upload(ex.atom_coords.data(), ex.atom_coords.size());
+  if (!ex.atom_charges.empty()) impl_->d_atom_charges.upload(ex.atom_charges.data(), ex.atom_charges.size());
+  if (!ex.atom_replaces_coulomb.empty()) {
+    impl_->d_atom_replaces_coulomb.upload(ex.atom_replaces_coulomb.data(), ex.atom_replaces_coulomb.size());
+  }
+  if (!ex.atom_to_local_ecp.empty()) {
+    impl_->d_atom_to_local_ecp.upload(ex.atom_to_local_ecp.data(), ex.atom_to_local_ecp.size());
+  }
+
+  if (!ex.loc_ecp_atoms.empty()) {
+    impl_->d_loc_ecp_atoms.upload(
+        reinterpret_cast<const DevLocalECPAtom*>(ex.loc_ecp_atoms.data()), ex.loc_ecp_atoms.size());
+  }
+  if (!ex.loc_ecp_groups.empty()) {
+    impl_->d_loc_ecp_groups.upload(
+        reinterpret_cast<const DevExpGroup*>(ex.loc_ecp_groups.data()), ex.loc_ecp_groups.size());
+  }
+  if (!ex.loc_ecp_higher.empty()) {
+    impl_->d_loc_ecp_higher.upload(
+        reinterpret_cast<const DevHigherPower*>(ex.loc_ecp_higher.data()), ex.loc_ecp_higher.size());
+  }
+
+  impl_->n_ph_atoms = ex.n_ph_atoms;
+  impl_->ph_pad_cols = ex.ph_pad_cols;
+  impl_->ph_n_grid = ex.ph_n_grid;
+  impl_->ph_inv_dr = ex.ph_inv_dr;
+  impl_->n_ph_shifts = ex.n_ph_shifts;
+  if (!ex.ph_atoms.empty()) {
+    impl_->d_ph_atoms.upload(
+        reinterpret_cast<const DevPHAtom*>(ex.ph_atoms.data()), ex.ph_atoms.size());
+  }
+  if (!ex.ph_v_loc_padded.empty()) impl_->d_ph_v_loc_padded.upload(ex.ph_v_loc_padded.data(), ex.ph_v_loc_padded.size());
+  if (!ex.ph_v_l2_padded.empty()) impl_->d_ph_v_l2_padded.upload(ex.ph_v_l2_padded.data(), ex.ph_v_l2_padded.size());
+  if (!ex.ph_shifts.empty()) impl_->d_ph_shifts.upload(ex.ph_shifts.data(), ex.ph_shifts.size());
+
+  impl_->n_gen_mass_atoms = ex.n_gen_mass_atoms;
+  impl_->n_gen_shifts = ex.n_gen_shifts;
+  if (!ex.gen_mass_atoms.empty()) {
+    impl_->d_gen_mass_atoms.upload(
+        reinterpret_cast<const DevGenMassAtom*>(ex.gen_mass_atoms.data()), ex.gen_mass_atoms.size());
+  }
+  if (!ex.gen_groups.empty()) {
+    impl_->d_gen_groups.upload(
+        reinterpret_cast<const DevGenSharedExp*>(ex.gen_groups.data()), ex.gen_groups.size());
+  }
+  if (!ex.gen_poly_coeffs.empty()) impl_->d_gen_poly_coeffs.upload(ex.gen_poly_coeffs.data(), ex.gen_poly_coeffs.size());
+  if (!ex.gen_shifts.empty()) impl_->d_gen_shifts.upload(ex.gen_shifts.data(), ex.gen_shifts.size());
+
+  impl_->n_gen_erf_atoms = ex.n_gen_erf_atoms;
+  if (!ex.gen_erf_atoms.empty()) {
+    impl_->d_gen_erf_atoms.upload(
+        reinterpret_cast<const DevGenErfAtom*>(ex.gen_erf_atoms.data()), ex.gen_erf_atoms.size());
+  }
+  if (!ex.gen_erf_terms.empty()) {
+    impl_->d_gen_erf_terms.upload(
+        reinterpret_cast<const DevGenErfTerm*>(ex.gen_erf_terms.data()), ex.gen_erf_terms.size());
+  }
+
+  if (impl_->pbc_enabled) {
+    impl_->ew_gamma = ex.ew_gamma;
+    impl_->ew_v_ii = ex.ew_v_ii;
+    impl_->ew_v_ei_const = ex.ew_v_ei_const;
+    impl_->ew_v_ee_const = ex.ew_v_ee_const;
+    impl_->n_ew_shifts = ex.n_ew_shifts;
+    impl_->num_g = ex.num_g;
+    impl_->d_A_lll.upload(ex.A_lll.data(), 9);
+    impl_->d_inv_A_lll.upload(ex.inv_A_lll.data(), 9);
+    if (!ex.ew_shifts.empty()) impl_->d_ew_shifts.upload(ex.ew_shifts.data(), ex.ew_shifts.size());
+    if (!ex.g_vecs.empty()) {
+      impl_->d_g_vecs.upload(ex.g_vecs.data(), ex.g_vecs.size());
+      impl_->d_g_weights.upload(ex.g_weights.data(), ex.g_weights.size());
+      impl_->d_s_ion_re.upload(ex.s_ion_re.data(), ex.s_ion_re.size());
+      impl_->d_s_ion_im.upload(ex.s_ion_im.data(), ex.s_ion_im.size());
+    }
+    if (!ex.ewald_atom_hooks.empty()) {
+      impl_->d_ewald_atom_hooks.upload(
+          reinterpret_cast<const DevEwaldAtomHook*>(ex.ewald_atom_hooks.data()), ex.ewald_atom_hooks.size());
+    }
+    if (!ex.ewald_hook_shifts.empty()) {
+      impl_->d_ewald_hook_shifts.upload(ex.ewald_hook_shifts.data(), ex.ewald_hook_shifts.size());
+    }
+  }
+
+  impl_->n_nl_atoms = ex.n_nl_atoms;
+  impl_->n_nl_img = ex.n_nl_img;
+  impl_->outer_rule_idx = ex.outer_rule_idx;
+  impl_->max_rule_nq = ex.max_rule_nq;
+  if (!ex.nl_atoms.empty()) {
+    impl_->d_nl_atoms.upload(
+        reinterpret_cast<const DevNlAtom*>(ex.nl_atoms.data()), ex.nl_atoms.size());
+  }
+  if (!ex.nl_terms.empty()) {
+    impl_->d_nl_terms.upload(
+        reinterpret_cast<const DevNlGaussianTerm*>(ex.nl_terms.data()), ex.nl_terms.size());
+  }
+  if (!ex.quad_rules.empty()) {
+    impl_->d_quad_rules.upload(
+        reinterpret_cast<const DevQuadRule*>(ex.quad_rules.data()), ex.quad_rules.size());
+  }
+  if (!ex.quad_pts.empty()) impl_->d_quad_pts.upload(ex.quad_pts.data(), ex.quad_pts.size());
+  if (!ex.quad_weights.empty()) impl_->d_quad_weights.upload(ex.quad_weights.data(), ex.quad_weights.size());
+  if (!ex.nl_shifts.empty()) impl_->d_nl_shifts.upload(ex.nl_shifts.data(), ex.nl_shifts.size());
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
+                                                    std::size_t batch_size,
+                                                    const T* d_R_b_x_d,
+                                                    T* d_v_local_total_out,
+                                                    T* d_v_ee_out,
+                                                    T* d_v_ei_out) const {
+  if (batch_size == 0) return;
+  const unsigned int threads = 256;  // 8 warps (= 8 walkers) per block
+  const unsigned int blocks = static_cast<unsigned int>((batch_size * 32ULL + threads - 1) / threads);
+
+  if (!impl_->pbc_enabled) {
+    obc_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+        batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+        impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+        impl_->d_atom_replaces_coulomb.data(), impl_->d_atom_to_local_ecp.data(),
+        impl_->d_loc_ecp_atoms.data(), impl_->d_loc_ecp_groups.data(), impl_->d_loc_ecp_higher.data(),
+        impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
+        impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
+        impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+        impl_->v_ii_obc, nullptr, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+  } else {
+    pbc_ewald_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+        batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+        impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+        impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
+        impl_->ew_gamma, impl_->ew_v_ii, impl_->ew_v_ei_const, impl_->ew_v_ee_const,
+        impl_->n_ew_shifts, impl_->d_ew_shifts.data(),
+        impl_->num_g, impl_->d_g_vecs.data(), impl_->d_g_weights.data(),
+        impl_->d_s_ion_re.data(), impl_->d_s_ion_im.data(),
+        impl_->d_ewald_atom_hooks.data(), impl_->d_ewald_hook_shifts.data(),
+        impl_->d_loc_ecp_atoms.data(), impl_->d_loc_ecp_groups.data(), impl_->d_loc_ecp_higher.data(),
+        impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
+        impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
+        impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+        nullptr, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+  }
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::eval_metric_chol_and_drift_batch(CudaContext& ctx,
+                                                         std::size_t batch_size,
+                                                         const T* d_R_b_x_d,
+                                                         T* d_metric_chol_LT_out,
+                                                         T* d_drift_b_out,
+                                                         double* d_u_vec_f64_out) const {
+  if (batch_size == 0 || impl_->ne == 0) return;
+  const std::size_t total = batch_size * static_cast<std::size_t>(impl_->ne);
+  const unsigned int threads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+  compute_metric_chol_and_u_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+      batch_size, impl_->ne, d_R_b_x_d, impl_->d_atom_coords.data(),
+      impl_->pbc_enabled, impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
+      impl_->n_gen_mass_atoms, impl_->d_gen_mass_atoms.data(), impl_->d_gen_groups.data(),
+      impl_->d_gen_poly_coeffs.data(), impl_->n_gen_shifts, impl_->d_gen_shifts.data(),
+      impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_l2_padded.data(),
+      impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
+      impl_->n_ph_shifts, impl_->d_ph_shifts.data(),
+      d_metric_chol_LT_out, d_drift_b_out, d_u_vec_f64_out);
+}
+
+namespace {
+
+template <typename T>
+void eval_nonlocal_ecp_internal(CudaContext& ctx,
+                                std::size_t batch_size,
+                                int ne,
+                                int n_nl_atoms,
+                                int n_nl_img,
+                                int outer_rule_idx,
+                                int max_rule_nq,
+                                std::size_t max_ecp_quad_batch,
+                                const ham::PPOptions& pp_opts,
+                                const T* d_R_b_x_d,
+                                const T* d_denom_sign,
+                                const T* d_denom_log_abs,
+                                const double* d_atom_coords,
+                                bool pbc_enabled,
+                                const double* d_A_lll,
+                                const double* d_inv_A_lll,
+                                const double* d_nl_shifts,
+                                const DevNlAtom* d_nl_atoms,
+                                const DevNlGaussianTerm* d_nl_terms,
+                                const DevQuadRule* d_quad_rules,
+                                const double* d_quad_pts,
+                                const double* d_quad_weights,
+                                const GpuLogPsiBatchFn<T>& log_psi_fn,
+                                std::uint64_t base_seed,
+                                std::uint64_t step,
+                                const double* d_fixed_so3_rotations_f64,
+                                double* d_v_nl_f64_out,
+                                T* d_v_nl_t_out) {
+  if (batch_size == 0) return;
+  if (n_nl_atoms <= 0 || ne <= 0) {
+    if (d_v_nl_f64_out != nullptr) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_nl_f64_out, 0, batch_size * sizeof(double), ctx.stream()));
+    }
+    if (d_v_nl_t_out != nullptr) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_nl_t_out, 0, batch_size * sizeof(T), ctx.stream()));
+    }
+    return;
+  }
+
+  const std::size_t pairs_per_w = static_cast<std::size_t>(ne * n_nl_atoms * n_nl_img);
+  const std::size_t total_cand = batch_size * pairs_per_w;
+  const std::size_t D = static_cast<std::size_t>(3 * ne);
+
+  DeviceArenaScope scope(ctx.arena());
+  int* d_active_flags = ctx.arena().alloc<int>(total_cand);
+  std::size_t* d_active_prefix = ctx.arena().alloc<std::size_t>(total_cand + 1);
+  DevActiveNlPair* d_cand_pairs = ctx.arena().alloc<DevActiveNlPair>(total_cand);
+
+  constexpr unsigned int kThreads = 256;
+  const unsigned int cand_blocks = static_cast<unsigned int>((total_cand + kThreads - 1) / kThreads);
+  prescreen_nonlocal_pairs_kernel<T><<<cand_blocks, kThreads, 0, ctx.stream()>>>(
+      batch_size, ne, n_nl_atoms, n_nl_img, d_R_b_x_d, d_denom_sign, d_denom_log_abs,
+      d_atom_coords, pbc_enabled, d_A_lll, d_inv_A_lll, d_nl_shifts,
+      d_nl_atoms, d_nl_terms, d_quad_rules,
+      pp_opts.cutoff_tol, pp_opts.adaptive_quad, outer_rule_idx,
+      pp_opts.adaptive_v_threshold, pp_opts.russian_roulette_tol,
+      d_fixed_so3_rotations_f64 != nullptr, base_seed, step,
+      d_active_flags, d_cand_pairs);
+
+  exclusive_scan_int_to_size_t(ctx, d_active_flags, d_active_prefix, total_cand);
+
+  std::size_t* h_count = ctx.staging_ptr<std::size_t>(2);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+      h_count, d_active_prefix + total_cand, sizeof(std::size_t), cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+  const std::size_t m_active = h_count[0];
+
+  if (m_active == 0) {
+    if (d_v_nl_f64_out != nullptr) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_nl_f64_out, 0, batch_size * sizeof(double), ctx.stream()));
+    }
+    if (d_v_nl_t_out != nullptr) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_nl_t_out, 0, batch_size * sizeof(T), ctx.stream()));
+    }
+    return;
+  }
+
+  DevActiveNlPair* d_active_pairs = ctx.arena().alloc<DevActiveNlPair>(m_active);
+  int* d_active_nq = ctx.arena().alloc<int>(m_active);
+  std::size_t* d_quad_offsets = ctx.arena().alloc<std::size_t>(m_active + 1);
+  double* d_pair_vnl = ctx.arena().alloc<double>(m_active);
+
+  compact_active_pairs_kernel<<<cand_blocks, kThreads, 0, ctx.stream()>>>(
+      total_cand, d_active_flags, d_active_prefix, d_cand_pairs, d_active_pairs, d_active_nq);
+  exclusive_scan_int_to_size_t(ctx, d_active_nq, d_quad_offsets, m_active);
+
+  const std::size_t max_pairs_per_chunk =
+      std::max<std::size_t>(1, max_ecp_quad_batch / static_cast<std::size_t>(std::max(1, max_rule_nq)));
+
+  for (std::size_t m0 = 0; m0 < m_active; m0 += max_pairs_per_chunk) {
+    const std::size_t m1 = std::min(m0 + max_pairs_per_chunk, m_active);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+        h_count + 0, d_quad_offsets + m0, sizeof(std::size_t), cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+        h_count + 1, d_quad_offsets + m1, sizeof(std::size_t), cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    const std::size_t q_begin = h_count[0];
+    const std::size_t q_end = h_count[1];
+    const std::size_t chunk_nq = q_end - q_begin;
+    if (chunk_nq == 0) continue;
+
+    DeviceArenaScope chunk_scope(ctx.arena());
+    T* d_R_quad = ctx.arena().alloc<T>(chunk_nq * D);
+    T* d_quad_sign = ctx.arena().alloc<T>(chunk_nq);
+    T* d_quad_log_abs = ctx.arena().alloc<T>(chunk_nq);
+    double* d_cos_theta = ctx.arena().alloc<double>(chunk_nq);
+
+    const unsigned int m_blocks = static_cast<unsigned int>(((m1 - m0) + kThreads - 1) / kThreads);
+    build_nonlocal_quad_positions_kernel<T><<<m_blocks, kThreads, 0, ctx.stream()>>>(
+        m0, m1, q_begin, ne, pairs_per_w, d_R_b_x_d, d_active_pairs, d_quad_offsets,
+        d_quad_rules, d_quad_pts, d_fixed_so3_rotations_f64, base_seed, step,
+        d_R_quad, d_cos_theta);
+
+    log_psi_fn(ctx, chunk_nq, d_R_quad, d_quad_sign, d_quad_log_abs);
+
+    reduce_nonlocal_pairs_kernel<T><<<m_blocks, kThreads, 0, ctx.stream()>>>(
+        m0, m1, q_begin, d_active_pairs, d_quad_offsets, d_nl_atoms, d_quad_rules,
+        d_quad_weights, d_denom_sign, d_denom_log_abs, d_quad_sign, d_quad_log_abs,
+        d_cos_theta, pp_opts.use_expm1_centering, pp_opts.log_ratio_clip, d_pair_vnl);
+  }
+
+  const unsigned int w_blocks = static_cast<unsigned int>((batch_size + kThreads - 1) / kThreads);
+  sum_walker_nonlocal_ecp_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+      batch_size, pairs_per_w, d_active_prefix, d_pair_vnl, d_v_nl_f64_out, d_v_nl_t_out);
+}
+
+}  // namespace
+
+template <typename T>
+void GpuLocalEnergy<T>::eval_nonlocal_ecp_batch(CudaContext& ctx,
+                                                std::size_t batch_size,
+                                                const T* d_R_b_x_d,
+                                                const T* d_denom_sign,
+                                                const T* d_denom_log_abs,
+                                                const GpuLogPsiBatchFn<T>& log_psi_fn,
+                                                std::uint64_t base_seed,
+                                                std::uint64_t step,
+                                                T* d_v_nl_out,
+                                                const double* d_fixed_so3_rotations_f64) const {
+  eval_nonlocal_ecp_internal<T>(
+      ctx, batch_size, impl_->ne, impl_->n_nl_atoms, impl_->n_nl_img,
+      impl_->outer_rule_idx, impl_->max_rule_nq, max_ecp_quad_batch_,
+      impl_->nl_pp_opts, d_R_b_x_d, d_denom_sign, d_denom_log_abs,
+      impl_->d_atom_coords.data(), impl_->pbc_enabled, impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
+      impl_->d_nl_shifts.data(), impl_->d_nl_atoms.data(), impl_->d_nl_terms.data(),
+      impl_->d_quad_rules.data(), impl_->d_quad_pts.data(), impl_->d_quad_weights.data(),
+      log_psi_fn, base_seed, step, d_fixed_so3_rotations_f64, nullptr, d_v_nl_out);
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
+                                   std::size_t batch_size,
+                                   const T* d_R_b_x_d,
+                                   const GpuJetBatchFn<T>& jet_fn,
+                                   const GpuLogPsiBatchFn<T>& log_psi_fn,
+                                   std::uint64_t base_seed,
+                                   std::uint64_t step,
+                                   T* d_E_L_out,
+                                   T* d_sign_out,
+                                   T* d_log_abs_out,
+                                   T* d_grad_r_out,
+                                   const double* d_fixed_so3_rotations_f64) const {
+  if (batch_size == 0) return;
+  const std::size_t D = coord_dim();
+  const bool use_metric = has_metric_mass();
+  const bool use_nl = has_nonlocal_ecp();
+
+  DeviceArenaScope scope(ctx.arena());
+  T* d_sign = (d_sign_out != nullptr) ? d_sign_out : ctx.arena().alloc<T>(batch_size);
+  T* d_log_abs = (d_log_abs_out != nullptr) ? d_log_abs_out : ctx.arena().alloc<T>(batch_size);
+  T* d_grad_jet = (d_grad_r_out != nullptr && !use_metric)
+                      ? d_grad_r_out
+                      : ctx.arena().alloc<T>(batch_size * D);
+  T* d_lap = ctx.arena().alloc<T>(batch_size);
+
+  T* d_chol = nullptr;
+  double* d_u_vec_f64 = nullptr;
+  if (use_metric) {
+    d_chol = ctx.arena().alloc<T>(batch_size * static_cast<std::size_t>(impl_->ne) * 9ULL);
+    d_u_vec_f64 = ctx.arena().alloc<double>(batch_size * D);
+    eval_metric_chol_and_drift_batch(ctx, batch_size, d_R_b_x_d, d_chol, nullptr, d_u_vec_f64);
+  }
+
+  // 1. Forward-Laplacian Jet pass (Euclidean or 1-pass Cholesky metric)
+  jet_fn(ctx, batch_size, d_R_b_x_d, d_sign, d_log_abs, d_grad_jet, d_lap, d_chol);
+
+  // Recover Euclidean gradient `L^{-T} g_tilde` if requested under PH/GenECP
+  if (use_metric && d_grad_r_out != nullptr && impl_->ne > 0) {
+    const std::size_t total_elecs = batch_size * static_cast<std::size_t>(impl_->ne);
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((total_elecs + threads - 1) / threads);
+    recover_euclidean_grad_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+        total_elecs, d_chol, d_grad_jet, d_grad_r_out);
+  }
+
+  // 2. Local potentials in IEEE `double`
+  double* d_v_loc_f64 = ctx.arena().alloc<double>(batch_size);
+  {
+    const unsigned int threads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((batch_size * 32ULL + threads - 1) / threads);
+    if (!impl_->pbc_enabled) {
+      obc_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+          batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+          impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+          impl_->d_atom_replaces_coulomb.data(), impl_->d_atom_to_local_ecp.data(),
+          impl_->d_loc_ecp_atoms.data(), impl_->d_loc_ecp_groups.data(), impl_->d_loc_ecp_higher.data(),
+          impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
+          impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
+          impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+          impl_->v_ii_obc, d_v_loc_f64, nullptr, nullptr, nullptr);
+    } else {
+      pbc_ewald_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+          batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+          impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+          impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
+          impl_->ew_gamma, impl_->ew_v_ii, impl_->ew_v_ei_const, impl_->ew_v_ee_const,
+          impl_->n_ew_shifts, impl_->d_ew_shifts.data(),
+          impl_->num_g, impl_->d_g_vecs.data(), impl_->d_g_weights.data(),
+          impl_->d_s_ion_re.data(), impl_->d_s_ion_im.data(),
+          impl_->d_ewald_atom_hooks.data(), impl_->d_ewald_hook_shifts.data(),
+          impl_->d_loc_ecp_atoms.data(), impl_->d_loc_ecp_groups.data(), impl_->d_loc_ecp_higher.data(),
+          impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
+          impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
+          impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+          d_v_loc_f64, nullptr, nullptr, nullptr);
+    }
+  }
+
+  // 3. Batched Nonlocal ECP in IEEE `double` (if active)
+  double* d_v_nl_f64 = nullptr;
+  if (use_nl) {
+    if (!log_psi_fn) {
+      throw std::invalid_argument("GpuLocalEnergy::eval_batch: nonlocal ECP active but log_psi_fn is empty");
+    }
+    d_v_nl_f64 = ctx.arena().alloc<double>(batch_size);
+    eval_nonlocal_ecp_internal<T>(
+        ctx, batch_size, impl_->ne, impl_->n_nl_atoms, impl_->n_nl_img,
+        impl_->outer_rule_idx, impl_->max_rule_nq, max_ecp_quad_batch_,
+        impl_->nl_pp_opts, d_R_b_x_d, d_sign, d_log_abs,
+        impl_->d_atom_coords.data(), impl_->pbc_enabled, impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
+        impl_->d_nl_shifts.data(), impl_->d_nl_atoms.data(), impl_->d_nl_terms.data(),
+        impl_->d_quad_rules.data(), impl_->d_quad_pts.data(), impl_->d_quad_weights.data(),
+        log_psi_fn, base_seed, step, d_fixed_so3_rotations_f64, d_v_nl_f64, nullptr);
+  }
+
+  // 4. Assemble total `E_L = T_kin + V_loc + V_nl` in IEEE `double`!
+  const unsigned int threads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((batch_size + threads - 1) / threads);
+  assemble_kinetic_and_local_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+      batch_size, static_cast<int>(D), use_metric, d_grad_jet, d_lap,
+      d_u_vec_f64, d_v_loc_f64, d_v_nl_f64, d_E_L_out);
+}
+
+// =============================================================================
+// `GpuScfTarget<T>` Implementation
+// =============================================================================
+
+template <typename T>
+struct GpuScfTarget<T>::Impl {
+  int n_ao = 0;
+  int n_shells = 0;
+  int n_alpha = 0;
+  int n_beta = 0;
+  int ne = 0;
+  int K_det = 1;
+  bool pbc_enabled = false;
+  int n_pbc_shifts = 1;
+
+  DeviceBuffer<DevGtoShell> d_shells;
+  DeviceBuffer<double> d_exps;
+  DeviceBuffer<double> d_norm_coeffs;
+  DeviceBuffer<double> d_c2s_pool;
+  DeviceBuffer<double> d_A_lll;
+  DeviceBuffer<double> d_inv_A_lll;
+  DeviceBuffer<double> d_pbc_shifts;
+
+  // Pre-packed occupied MO coefficient matrices (`[N_AO, K_det * N_s]`) in both `T` and `double`!
+  DeviceBuffer<T> d_C_occ_alpha_t;
+  DeviceBuffer<T> d_C_occ_beta_t;
+  DeviceBuffer<double> d_C_occ_alpha_f64;
+  DeviceBuffer<double> d_C_occ_beta_f64;
+  DeviceBuffer<T> d_ci_weights_t;
+  DeviceBuffer<double> d_ci_weights_f64;
+};
+
+template <typename T>
+GpuScfTarget<T>::GpuScfTarget(ham::ScfSpec spec)
+    : spec_(std::move(spec)), impl_(std::make_unique<Impl>()) {
+  upload_basis_and_mos();
+}
+
+template <typename T>
+GpuScfTarget<T>::~GpuScfTarget() = default;
+
+template <typename T>
+GpuScfTarget<T>::GpuScfTarget(GpuScfTarget&&) noexcept = default;
+
+template <typename T>
+GpuScfTarget<T>& GpuScfTarget<T>::operator=(GpuScfTarget&&) noexcept = default;
+
+template <typename T>
+void GpuScfTarget<T>::upload_basis_and_mos() {
+  if (spec_.num_dets == 0) spec_.num_dets = 1;
+  if (spec_.num_states == 0) spec_.num_states = 1;
+
+  impl_->n_ao = static_cast<int>(spec_.basis.num_ao());
+  impl_->n_alpha = spec_.system.nspins[0];
+  impl_->n_beta = spec_.system.nspins[1];
+  impl_->ne = impl_->n_alpha + impl_->n_beta;
+  impl_->K_det = static_cast<int>(spec_.num_dets);
+
+  if (spec_.occ_alpha.empty() && impl_->n_alpha > 0) {
+    spec_.occ_alpha.resize(static_cast<std::size_t>(impl_->K_det * impl_->n_alpha));
+    for (int k = 0; k < impl_->K_det; ++k) {
+      for (int i = 0; i < impl_->n_alpha; ++i) {
+        spec_.occ_alpha[static_cast<std::size_t>(k * impl_->n_alpha + i)] = i;
+      }
+    }
+  }
+  if (spec_.occ_beta.empty() && impl_->n_beta > 0) {
+    spec_.occ_beta.resize(static_cast<std::size_t>(impl_->K_det * impl_->n_beta));
+    for (int k = 0; k < impl_->K_det; ++k) {
+      for (int i = 0; i < impl_->n_beta; ++i) {
+        spec_.occ_beta[static_cast<std::size_t>(k * impl_->n_beta + i)] = i;
+      }
+    }
+  }
+  if (spec_.ci_weights.empty()) {
+    spec_.ci_weights.assign(static_cast<std::size_t>(impl_->K_det), 1.0);
+  }
+
+  const bool is_cart = spec_.basis.is_cartesian();
+  std::vector<DevGtoShell> h_shells;
+  std::vector<double> h_exps;
+  std::vector<double> h_coeffs;
+  std::vector<double> h_c2s;
+  std::array<int, kMaxGtoL + 1> c2s_offsets;
+  c2s_offsets.fill(-1);
+
+  if (!is_cart) {
+    for (int l = 0; l <= kMaxGtoL; ++l) {
+      std::size_t nc = 0, ns = 0;
+      const double* ptr = ham::detail::raw_cart2sph_sp(l, nc, ns);
+      c2s_offsets[static_cast<std::size_t>(l)] = static_cast<int>(h_c2s.size());
+      h_c2s.insert(h_c2s.end(), ptr, ptr + nc * ns);
+    }
+  }
+
+  const auto& shells = spec_.basis.shells();
+  impl_->n_shells = static_cast<int>(shells.size());
+  double min_alpha = std::numeric_limits<double>::infinity();
+  int running_ao_off = 0;
+
+  for (std::size_t s = 0; s < shells.size(); ++s) {
+    const auto& sh = shells[s];
+    const int n_cart = (sh.l + 1) * (sh.l + 2) / 2;
+    const int n_ang = is_cart ? n_cart : (2 * sh.l + 1);
+    DevGtoShell ds{};
+    ds.center[0] = sh.center[0];
+    ds.center[1] = sh.center[1];
+    ds.center[2] = sh.center[2];
+    ds.l = sh.l;
+    ds.n_prim = static_cast<int>(sh.n_prim);
+    ds.n_ctr = static_cast<int>(sh.n_ctr);
+    ds.n_cart = n_cart;
+    ds.n_ang = n_ang;
+    ds.ao_offset = running_ao_off;
+    running_ao_off += ds.n_ctr * n_ang;
+    ds.exp_offset = static_cast<int>(h_exps.size());
+    ds.coeff_offset = static_cast<int>(h_coeffs.size());
+    ds.c2s_offset = is_cart ? -1 : c2s_offsets[static_cast<std::size_t>(sh.l)];
+    h_exps.insert(h_exps.end(), sh.exponents.begin(), sh.exponents.end());
+    h_coeffs.insert(h_coeffs.end(), sh.norm_coeffs.begin(), sh.norm_coeffs.end());
+    for (double a : sh.exponents) min_alpha = std::min(min_alpha, a);
+    h_shells.push_back(ds);
+  }
+
+  if (!h_shells.empty()) impl_->d_shells.upload(h_shells.data(), h_shells.size());
+  if (!h_exps.empty()) impl_->d_exps.upload(h_exps.data(), h_exps.size());
+  if (!h_coeffs.empty()) impl_->d_norm_coeffs.upload(h_coeffs.data(), h_coeffs.size());
+  if (!h_c2s.empty()) impl_->d_c2s_pool.upload(h_c2s.data(), h_c2s.size());
+
+  impl_->pbc_enabled = spec_.system.pbc.enabled;
+  std::vector<std::array<double, 3>> pbc_sh;
+  if (impl_->pbc_enabled && !shells.empty() && std::isfinite(min_alpha) && min_alpha > 0.0) {
+    const LatticeSpec lat = (spec_.system.pbc.volume > 0.0)
+                                ? spec_.system.pbc
+                                : LatticeSpec::from_lattice(spec_.system.pbc.lattice.data());
+    impl_->d_A_lll.upload(lat.lattice.data(), 9);
+    impl_->d_inv_A_lll.upload(lat.inv_lattice.data(), 9);
+    pbc_sh = ham::compute_pbc_lattice_shifts(lat.lattice.data(), std::sqrt(40.0 / min_alpha), true);
+  } else {
+    pbc_sh.push_back({0.0, 0.0, 0.0});
+  }
+  impl_->n_pbc_shifts = static_cast<int>(pbc_sh.size());
+  std::vector<double> flat_sh(pbc_sh.size() * 3);
+  for (std::size_t i = 0; i < pbc_sh.size(); ++i) {
+    flat_sh[3 * i + 0] = pbc_sh[i][0];
+    flat_sh[3 * i + 1] = pbc_sh[i][1];
+    flat_sh[3 * i + 2] = pbc_sh[i][2];
+  }
+  impl_->d_pbc_shifts.upload(flat_sh.data(), flat_sh.size());
+
+  // Pre-pack occupied MO matrices `[N_AO, K_det * N_s]`
+  auto pack_spin_mos = [&](const core::Tensor<double>& mo_c,
+                           const std::vector<int>& occ,
+                           int n_spin,
+                           DeviceBuffer<T>& out_t,
+                           DeviceBuffer<double>& out_f64) {
+    if (n_spin <= 0 || impl_->n_ao <= 0) return;
+    const int cols = impl_->K_det * n_spin;
+    std::vector<double> h_f64(static_cast<std::size_t>(impl_->n_ao * cols), 0.0);
+    std::vector<T> h_t(static_cast<std::size_t>(impl_->n_ao * cols), T(0));
+    for (int mu = 0; mu < impl_->n_ao; ++mu) {
+      for (int k = 0; k < impl_->K_det; ++k) {
+        for (int j = 0; j < n_spin; ++j) {
+          const int mo_col = occ[static_cast<std::size_t>(k * n_spin + j)];
+          const double v = mo_c(static_cast<std::size_t>(mu), static_cast<std::size_t>(mo_col));
+          const std::size_t dst = static_cast<std::size_t>(mu * cols + k * n_spin + j);
+          h_f64[dst] = v;
+          h_t[dst] = static_cast<T>(v);
+        }
+      }
+    }
+    out_f64.upload(h_f64.data(), h_f64.size());
+    out_t.upload(h_t.data(), h_t.size());
+  };
+
+  pack_spin_mos(spec_.mo_coeff_alpha, spec_.occ_alpha, impl_->n_alpha,
+                impl_->d_C_occ_alpha_t, impl_->d_C_occ_alpha_f64);
+  const core::Tensor<double>& mo_b =
+      (spec_.restricted || spec_.mo_coeff_beta.empty()) ? spec_.mo_coeff_alpha : spec_.mo_coeff_beta;
+  pack_spin_mos(mo_b, spec_.occ_beta, impl_->n_beta,
+                impl_->d_C_occ_beta_t, impl_->d_C_occ_beta_f64);
+
+  std::vector<T> h_w(static_cast<std::size_t>(impl_->K_det), T(1));
+  for (int k = 0; k < impl_->K_det; ++k) {
+    h_w[static_cast<std::size_t>(k)] = static_cast<T>(spec_.ci_weights[static_cast<std::size_t>(k)]);
+  }
+  impl_->d_ci_weights_t.upload(h_w.data(), h_w.size());
+  impl_->d_ci_weights_f64.upload(spec_.ci_weights.data(), static_cast<std::size_t>(impl_->K_det));
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_ao_batch(CudaContext& ctx,
+                                    std::size_t num_points,
+                                    const T* d_pts_x_3,
+                                    T* d_ao_out) const {
+  if (num_points == 0 || impl_->n_ao == 0) return;
+  const unsigned int threads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((num_points + threads - 1) / threads);
+  eval_ao_gpu_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+      num_points, impl_->n_ao, impl_->n_shells, d_pts_x_3,
+      impl_->d_shells.data(), impl_->d_exps.data(), impl_->d_norm_coeffs.data(),
+      impl_->d_c2s_pool.data(), impl_->pbc_enabled,
+      impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
+      impl_->n_pbc_shifts, impl_->d_pbc_shifts.data(), d_ao_out);
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_target_matrices_batch(CudaContext& ctx,
+                                                 std::size_t batch_size,
+                                                 const T* d_R_b_x_d,
+                                                 T* d_target_alpha_out,
+                                                 T* d_target_beta_out) const {
+  if (batch_size == 0) return;
+  DeviceArenaScope scope(ctx.arena());
+
+  auto eval_channel = [&](int e_offset, int n_spin, const T* d_C_occ, T* d_out) {
+    if (n_spin <= 0 || d_out == nullptr) return;
+    const std::size_t n_pts = batch_size * static_cast<std::size_t>(n_spin);
+    T* d_pts = ctx.arena().alloc<T>(n_pts * 3ULL);
+    T* d_ao = ctx.arena().alloc<T>(n_pts * static_cast<std::size_t>(impl_->n_ao));
+    const int cols = impl_->K_det * n_spin;
+    T* d_bnkn = (impl_->K_det == 1) ? d_out : ctx.arena().alloc<T>(n_pts * static_cast<std::size_t>(cols));
+
+    const unsigned int threads = 256;
+    const unsigned int s_blocks = static_cast<unsigned int>((n_pts * 3ULL + threads - 1) / threads);
+    slice_spin_coords_kernel<T><<<s_blocks, threads, 0, ctx.stream()>>>(
+        batch_size, impl_->ne, e_offset, n_spin, d_R_b_x_d, d_pts);
+
+    eval_ao_batch(ctx, n_pts, d_pts, d_ao);
+
+    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                  n_pts, static_cast<std::size_t>(cols), static_cast<std::size_t>(impl_->n_ao),
+                  T(1), d_ao, static_cast<std::size_t>(impl_->n_ao),
+                  d_C_occ, static_cast<std::size_t>(cols),
+                  T(0), d_bnkn, static_cast<std::size_t>(cols));
+
+    if (impl_->K_det > 1) {
+      const std::size_t total_el = batch_size * static_cast<std::size_t>(impl_->K_det * n_spin * n_spin);
+      const unsigned int p_blocks = static_cast<unsigned int>((total_el + threads - 1) / threads);
+      permute_bnkn_to_bknn_kernel<T><<<p_blocks, threads, 0, ctx.stream()>>>(
+          batch_size, impl_->K_det, n_spin, d_bnkn, d_out);
+    }
+  };
+
+  eval_channel(0, impl_->n_alpha, impl_->d_C_occ_alpha_t.data(), d_target_alpha_out);
+  eval_channel(impl_->n_alpha, impl_->n_beta, impl_->d_C_occ_beta_t.data(), d_target_beta_out);
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_full_det_target_batch(CudaContext& ctx,
+                                                 std::size_t batch_size,
+                                                 const T* d_R_b_x_d,
+                                                 T* d_target_full_out) const {
+  if (batch_size == 0 || d_target_full_out == nullptr) return;
+  DeviceArenaScope scope(ctx.arena());
+  T* d_a = (impl_->n_alpha > 0)
+               ? ctx.arena().alloc<T>(
+                     batch_size * static_cast<std::size_t>(impl_->K_det * impl_->n_alpha * impl_->n_alpha))
+               : nullptr;
+  T* d_b = (impl_->n_beta > 0)
+               ? ctx.arena().alloc<T>(
+                     batch_size * static_cast<std::size_t>(impl_->K_det * impl_->n_beta * impl_->n_beta))
+               : nullptr;
+  eval_target_matrices_batch(ctx, batch_size, d_R_b_x_d, d_a, d_b);
+
+  const std::size_t total = batch_size * static_cast<std::size_t>(impl_->K_det * impl_->ne * impl_->ne);
+  const unsigned int threads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+  scatter_block_diag_full_det_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+      batch_size, impl_->K_det, impl_->n_alpha, impl_->n_beta, d_a, d_b, d_target_full_out);
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_log_psi_batch(CudaContext& ctx,
+                                         std::size_t batch_size,
+                                         const T* d_R_b_x_d,
+                                         T* d_sign_out,
+                                         T* d_log_abs_out) const {
+  if (batch_size == 0) return;
+  // Chunk at 4096 walkers so large NonlocalECP batches (`65536`) keep tiny temporary footprint!
+  constexpr std::size_t kChunk = 4096;
+  for (std::size_t b0 = 0; b0 < batch_size; b0 += kChunk) {
+    const std::size_t bc = std::min(kChunk, batch_size - b0);
+    DeviceArenaScope scope(ctx.arena());
+    // Note: `coord_dim = 0` gives `num_planes = 2` (only plane 0 primal is read when `grad/lap == nullptr`!)
+    DeviceJetView<T> jet_a{}, jet_b{};
+    if (impl_->n_alpha > 0) {
+      jet_a = make_device_arena_jet<T>(
+          ctx.arena(), bc, 0, static_cast<std::size_t>(impl_->K_det),
+          static_cast<std::size_t>(impl_->n_alpha * impl_->n_alpha), true, ctx.stream());
+      // Fill plane 0 of each walker `b` via temporary `[bc, K_det, n_a, n_a]`
+      T* d_ta = ctx.arena().alloc<T>(bc * static_cast<std::size_t>(impl_->K_det * impl_->n_alpha * impl_->n_alpha));
+      eval_target_matrices_batch(ctx, bc, d_R_b_x_d + b0 * coord_dim(), d_ta, nullptr);
+      // Copy `[bc, K*N_a^2]` into `jet_a.val_ptr(b)` (stride `2 * K * N_a^2`) via `cudaMemcpy2DAsync`!
+      const std::size_t row_bytes =
+          static_cast<std::size_t>(impl_->K_det * impl_->n_alpha * impl_->n_alpha) * sizeof(T);
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+          jet_a.data(), 2 * row_bytes, d_ta, row_bytes, row_bytes, bc,
+          cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+    if (impl_->n_beta > 0) {
+      jet_b = make_device_arena_jet<T>(
+          ctx.arena(), bc, 0, static_cast<std::size_t>(impl_->K_det),
+          static_cast<std::size_t>(impl_->n_beta * impl_->n_beta), true, ctx.stream());
+      T* d_tb = ctx.arena().alloc<T>(bc * static_cast<std::size_t>(impl_->K_det * impl_->n_beta * impl_->n_beta));
+      eval_target_matrices_batch(ctx, bc, d_R_b_x_d + b0 * coord_dim(), nullptr, d_tb);
+      const std::size_t row_bytes =
+          static_cast<std::size_t>(impl_->K_det * impl_->n_beta * impl_->n_beta) * sizeof(T);
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+          jet_b.data(), 2 * row_bytes, d_tb, row_bytes, row_bytes, bc,
+          cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+
+    cuda_slater_spin_block_slogdet_jet_vjp<T>(
+        ctx, jet_a, static_cast<std::size_t>(impl_->n_alpha),
+        jet_b, static_cast<std::size_t>(impl_->n_beta),
+        impl_->d_ci_weights_t.data(), nullptr,
+        d_sign_out + b0, d_log_abs_out + b0, nullptr, nullptr);
+  }
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_jet_batch(CudaContext& ctx,
+                                     std::size_t batch_size,
+                                     const T* d_R_b_x_d,
+                                     T* d_sign_out,
+                                     T* d_log_abs_out,
+                                     T* d_grad_r_out,
+                                     T* d_lap_r_out,
+                                     const T* d_metric_chol_LT_b_x_ne_x_9) const {
+  if (batch_size == 0) return;
+  const std::size_t D = coord_dim();
+  constexpr std::size_t kChunk = 512;
+
+  for (std::size_t b0 = 0; b0 < batch_size; b0 += kChunk) {
+    const std::size_t bc = std::min(kChunk, batch_size - b0);
+    DeviceArenaScope scope(ctx.arena());
+
+    const T* R_sub = d_R_b_x_d + b0 * D;
+    const T* chol_sub = (d_metric_chol_LT_b_x_ne_x_9 != nullptr)
+                            ? (d_metric_chol_LT_b_x_ne_x_9 + b0 * static_cast<std::size_t>(impl_->ne) * 9ULL)
+                            : nullptr;
+
+    auto build_spin_jet = [&](int e_offset, int n_spin, const double* d_C_f64) -> DeviceJetView<double> {
+      if (n_spin <= 0) return DeviceJetView<double>{};
+      DeviceJetView<double> sjet = make_device_arena_jet<double>(
+          ctx.arena(), bc, D, static_cast<std::size_t>(impl_->K_det),
+          static_cast<std::size_t>(n_spin * n_spin), true, ctx.stream());
+
+      const std::size_t n_pts = bc * static_cast<std::size_t>(n_spin);
+      T* d_pts = ctx.arena().alloc<T>(n_pts * 3ULL);
+      double* d_ao_10 = ctx.arena().alloc<double>(n_pts * 10ULL * static_cast<std::size_t>(impl_->n_ao));
+      const int cols = impl_->K_det * n_spin;
+      double* d_mo_10 = ctx.arena().alloc<double>(n_pts * 10ULL * static_cast<std::size_t>(cols));
+
+      const unsigned int threads = 256;
+      const unsigned int s_blocks = static_cast<unsigned int>((n_pts * 3ULL + threads - 1) / threads);
+      slice_spin_coords_kernel<T><<<s_blocks, threads, 0, ctx.stream()>>>(
+          bc, impl_->ne, e_offset, n_spin, R_sub, d_pts);
+
+      const unsigned int p_blocks = static_cast<unsigned int>((n_pts + threads - 1) / threads);
+      eval_ao_val_grad_hess_f64_kernel<T><<<p_blocks, threads, 0, ctx.stream()>>>(
+          n_pts, impl_->n_ao, impl_->n_shells, d_pts,
+          impl_->d_shells.data(), impl_->d_exps.data(), impl_->d_norm_coeffs.data(),
+          impl_->d_c2s_pool.data(), impl_->pbc_enabled,
+          impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
+          impl_->n_pbc_shifts, impl_->d_pbc_shifts.data(), d_ao_10);
+
+      blas::gemm<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                         n_pts * 10ULL, static_cast<std::size_t>(cols), static_cast<std::size_t>(impl_->n_ao),
+                         1.0, d_ao_10, static_cast<std::size_t>(impl_->n_ao),
+                         d_C_f64, static_cast<std::size_t>(cols),
+                         0.0, d_mo_10, static_cast<std::size_t>(cols));
+
+      const std::size_t total_pack = bc * static_cast<std::size_t>(n_spin * impl_->K_det * n_spin);
+      const unsigned int k_blocks = static_cast<unsigned int>((total_pack + threads - 1) / threads);
+      pack_mo_hess_to_slater_jet_kernel<T><<<k_blocks, threads, 0, ctx.stream()>>>(
+          bc, impl_->ne, e_offset, n_spin, impl_->K_det, d_mo_10, chol_sub, sjet);
+      return sjet;
+    };
+
+    DeviceJetView<double> jet_a = build_spin_jet(0, impl_->n_alpha, impl_->d_C_occ_alpha_f64.data());
+    DeviceJetView<double> jet_b = build_spin_jet(impl_->n_alpha, impl_->n_beta, impl_->d_C_occ_beta_f64.data());
+
+    if constexpr (std::is_same_v<T, double>) {
+      cuda_slater_spin_block_slogdet_jet_vjp<double>(
+          ctx, jet_a, static_cast<std::size_t>(impl_->n_alpha),
+          jet_b, static_cast<std::size_t>(impl_->n_beta),
+          impl_->d_ci_weights_f64.data(), nullptr,
+          d_sign_out + b0,
+          d_log_abs_out + b0,
+          (d_grad_r_out != nullptr) ? (d_grad_r_out + b0 * D) : nullptr,
+          (d_lap_r_out != nullptr) ? (d_lap_r_out + b0) : nullptr);
+    } else {
+      double* s_d = ctx.arena().alloc<double>(bc);
+      double* la_d = ctx.arena().alloc<double>(bc);
+      double* g_d = (d_grad_r_out != nullptr) ? ctx.arena().alloc<double>(bc * D) : nullptr;
+      double* lap_d = (d_lap_r_out != nullptr) ? ctx.arena().alloc<double>(bc) : nullptr;
+
+      cuda_slater_spin_block_slogdet_jet_vjp<double>(
+          ctx, jet_a, static_cast<std::size_t>(impl_->n_alpha),
+          jet_b, static_cast<std::size_t>(impl_->n_beta),
+          impl_->d_ci_weights_f64.data(), nullptr,
+          s_d, la_d, g_d, lap_d);
+
+      const unsigned int threads = 256;
+      const unsigned int b_blocks = static_cast<unsigned int>((bc + threads - 1) / threads);
+      cast_f64_array_to_t_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(bc, s_d, d_sign_out + b0);
+      cast_f64_array_to_t_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(bc, la_d, d_log_abs_out + b0);
+      if (d_grad_r_out != nullptr && bc * D > 0) {
+        const unsigned int g_blocks = static_cast<unsigned int>((bc * D + threads - 1) / threads);
+        cast_f64_array_to_t_kernel<T><<<g_blocks, threads, 0, ctx.stream()>>>(bc * D, g_d, d_grad_r_out + b0 * D);
+      }
+      if (d_lap_r_out != nullptr) {
+        cast_f64_array_to_t_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(bc, lap_d, d_lap_r_out + b0);
+      }
+    }
+  }
+}
+
+// Explicit template instantiations (`float` & `double`)
+template class GpuLocalEnergy<float>;
+template class GpuLocalEnergy<double>;
+template class GpuScfTarget<float>;
+template class GpuScfTarget<double>;
+
+}  // namespace ferminet::cuda
