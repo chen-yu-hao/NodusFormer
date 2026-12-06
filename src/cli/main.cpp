@@ -132,10 +132,11 @@ int main(int argc, char** argv) {
     bool use_cuda = false;
 #ifdef FERMINET_HAS_CUDA_TRAIN
     const std::string opt_lc = to_lower(cfg.optim.optimizer);
+    const std::string obj_lc = to_lower(cfg.optim.objective);
     const bool cfg_gpu_compatible =
-        (cfg.system.states == 0) && !cfg.network.complex_output &&
-        (cfg.optim.objective == "vmc") &&
-        !cfg.optim.basis_anchor.enabled && !cfg.optim.maxmin_anchor.enabled &&
+        !cfg.network.complex_output &&
+        (obj_lc == "vmc" || obj_lc == "vmc_overlap") &&
+        (cfg.system.states <= 16) &&
         (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
          opt_lc == "ekspring" || opt_lc == "proximal_ekspring" ||
          opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none");

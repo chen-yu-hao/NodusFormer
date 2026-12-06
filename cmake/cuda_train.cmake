@@ -3,6 +3,7 @@
 # ------------------------------------------------------------------------------
 
 add_library(ferminet_cuda_train STATIC
+  src/cuda/excited.cu
   src/cuda/trainer.cu
   src/cuda/trainer.cpp
 )
@@ -53,4 +54,11 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fde_c
   target_link_libraries(test_fde_cuda PRIVATE ferminet_cuda_train)
   add_test(NAME test_fde_cuda COMMAND test_fde_cuda)
   set_tests_properties(test_fde_cuda PROPERTIES TIMEOUT 900)
+endif()
+
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_excited.cpp")
+  add_executable(test_cuda_excited tests/test_cuda_excited.cpp)
+  target_link_libraries(test_cuda_excited PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_excited COMMAND test_cuda_excited)
+  set_tests_properties(test_cuda_excited PROPERTIES TIMEOUT 1200)
 endif()

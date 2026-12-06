@@ -1,6 +1,6 @@
 # Copyright 2026 NodusFormer Contributors.
-# Cross-PR integration tests verifying PRs #1, #2, #3, #4, and #5 together
-# across CPU C++17, CUDA GPU (FP32 & FP64), and zero-JAX PySCF FDE.
+# Cross-PR integration tests verifying PRs #1, #2, #3, #4, #5, and #6 together
+# across CPU C++17, CUDA GPU (FP32 & FP64), Excited-State VMC, and zero-JAX PySCF FDE.
 
 from __future__ import annotations
 
@@ -346,3 +346,125 @@ def test_pyscf_fde_with_nodusformer_ekspring_ghmc():
       gpu_hist = gpu_tr.run(3)
       assert np.all(np.isfinite(gpu_hist["energy"]))
       assert np.all(np.isfinite(gpu_hist["s2"]))
+
+
+def test_nodusformer_multistate_nes_vmc_ekspring():
+  """PR #2 (EK-SPRING v2 + UNR-GHMC) + PR #4 (NodusFormer) + PR #6 (Multi-State NES-VMC)."""
+  cfg = fcpp.FermiNetConfig.preset("he")
+  cfg.batch_size = 32
+  cfg.set("system.states", 2)
+  cfg.set("pretrain.method", "none")
+  for k, v in _make_compact_nodusformer_overrides().items():
+    cfg.set(k, v)
+  cfg.set("mcmc.kernel", "unr_ghmc")
+  cfg.set("mcmc.steps", 3)
+  cfg.set("mcmc.burn_in", 4)
+  cfg.set("mcmc.metric_drift", True)
+  cfg.set("optim.objective", "vmc")
+  cfg.set("optim.optimizer", "ekspring")
+  cfg.set("optim.lr.rate", 0.01)
+  cfg.set("optim.ekspring.subsample_size", 16)
+  cfg.set("optim.ekspring.use_ekfac", True)
+  cfg.set("optim.ekspring.use_oos_trust_region", True)
+  cfg.set("optim.ekspring.oos_subsample_size", 16)
+  cfg.validate()
+
+  cpu_tr = fcpp.Trainer(cfg, seed=909, threads=4, verbose=False, write_outputs=False)
+  cpu_tr.initialize()
+  cpu_tr.burn_in(3)
+  st_cpu = cpu_tr.step()
+  assert np.isfinite(st_cpu["energy"])
+
+  if HAS_CUDA:
+    for prec in ("fp64", "fp32"):
+      gpu_tr = fcpp.GpuTrainer(cfg, precision=prec, seed=909, verbose=False, write_outputs=False)
+      gpu_tr.initialize()
+      if prec == "fp64":
+        gpu_tr.walkers = cpu_tr.walkers
+        gpu_tr.params = cpu_tr.wavefunction.get_params()
+        e_cpu, _ = cpu_tr.evaluate_energy()
+        e_gpu, _ = gpu_tr.evaluate_energy()
+        assert abs(e_cpu - e_gpu) < 1e-10
+      gpu_tr.burn_in(3)
+      st_gpu = gpu_tr.step()
+      assert np.isfinite(st_gpu["energy"])
+
+
+def test_nodusformer_fde_basis_anchored_excited_vmc():
+  """PR #4 (NodusFormer) + PR #5 (FDE) + PR #6 (BasisAnchor + PointGroupSymmetry + FP32->FP64 Diagnostics)."""
+  cfg = fcpp.FermiNetConfig.preset("h2")
+  cfg.batch_size = 48
+  cfg.set("pretrain.method", "hf")
+  cfg.set("pretrain.iterations", 6)
+  for k, v in _make_compact_nodusformer_overrides().items():
+    cfg.set(k, v)
+  cfg.set("mcmc.kernel", "unr_ghmc")
+  cfg.set("mcmc.steps", 3)
+  cfg.set("mcmc.burn_in", 4)
+  cfg.set("optim.optimizer", "kfac")
+  cfg.set("optim.lr.rate", 0.01)
+  cfg.set("optim.basis_anchor.enabled", True)
+  cfg.set("optim.basis_anchor.anchor_batch_size", 64)
+  cfg.set("optim.basis_anchor.pretrain_orbital_iterations", 6)
+  cfg.set("optim.basis_anchor.pretrain_iterations", 8)
+  cfg.set("optim.basis_anchor.penalty_weights", "5.0")
+  cfg.validate()
+
+  sys_spec = cfg.system_spec()
+  shells = [
+      fcpp.BasisShellSpec.single_primitive(0, 0, 1.2),
+      fcpp.BasisShellSpec.single_primitive(1, 0, 1.2),
+  ]
+  ao_params = fcpp.build_ao_params(sys_spec, shells, is_cart=False)
+  mo = np.array([[1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)],
+                 [1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)]], dtype=np.float64)
+  det_gs = fcpp.canonicalize_determinants([1.0], [[0]], [[0]], 1, 1)
+  ref_gs = fcpp.BasisAnchorWavefunction(sys_spec, fcpp.build_ref_params(ao_params, mo, None, det_gs))
+  det_ex = fcpp.canonicalize_determinants(
+      [1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)], [[0], [1]], [[1], [0]], 1, 1
+  )
+  ref_ex = fcpp.BasisAnchorWavefunction(sys_spec, fcpp.build_ref_params(ao_params, mo, None, det_ex))
+
+  pg_symm = fcpp.build_d2h_symmetry(sys_spec, "SU+", omega_symm=1.0, omega_symm_var=1.0)
+  assert fcpp.verify_nuclear_invariance(sys_spec, pg_symm)
+
+  # Symmetric FDE potential preserving D_{inf h} / D_{2h} symmetry
+  nx, ny, nz = 12, 12, 16
+  origin = np.array([-3.0, -3.0, -4.0], dtype=np.float64)
+  spacings = np.array([6.0 / (nx - 1), 6.0 / (ny - 1), 8.0 / (nz - 1)], dtype=np.float64)
+  xs = origin[0] + np.arange(nx) * spacings[0]
+  ys = origin[1] + np.arange(ny) * spacings[1]
+  zs = origin[2] + np.arange(nz) * spacings[2]
+  X, Y, Z = np.meshgrid(xs, ys, zs, indexing="ij")
+  v_grid = -0.05 * np.exp(-0.2 * (X**2 + Y**2 + Z**2))
+  r_B = np.array([[0.0, 0.0, -5.0], [0.0, 0.0, +5.0]], dtype=np.float64)
+  q_B = np.array([0.1, 0.1], dtype=np.float64)
+  fde_spec = fcpp.FDEPotentialSpec(v_grid, origin, spacings, r_B, q_B, -0.02)
+
+  cpu_tr = fcpp.Trainer(cfg, seed=515, threads=4, verbose=False, write_outputs=False)
+  cpu_tr.set_fde(fde_spec)
+  cpu_tr.set_anchor_references([ref_gs])
+  cpu_tr.set_point_group_symmetry(pg_symm)
+  cpu_tr.initialize()
+  cpu_tr.burn_in(3)
+  st_cpu = cpu_tr.step()
+  assert np.isfinite(st_cpu["energy"])
+
+  if HAS_CUDA:
+    gpu_tr = fcpp.GpuTrainer(cfg, precision="fp32", seed=515, verbose=False, write_outputs=False)
+    gpu_tr.set_fde(fde_spec)
+    gpu_tr.set_anchor_references([ref_gs], pretrain_target_ref=ref_ex)
+    gpu_tr.set_point_group_symmetry(pg_symm)
+    gpu_tr.initialize()
+    pre_losses = gpu_tr.pretrain(6)
+    assert len(pre_losses) == 2 and np.all(np.isfinite(pre_losses))
+    gpu_tr.burn_in(3)
+    st_gpu = gpu_tr.step()
+    assert np.isfinite(st_gpu["energy"])
+    diag = gpu_tr.evaluate_excited_diagnostics(
+        n_energy_samples=128, n_guide_samples=128, promote_fp64=True
+    )
+    assert np.isfinite(diag["final_energy"])
+    assert np.isfinite(diag["s2"])
+    assert len(diag["anchors"]) == 1
+    assert "symmetry" in diag and np.isfinite(diag["symmetry"]["max_abs_err"])

@@ -425,9 +425,171 @@ struct AnchorSpec {
   double anchor_fidelity_prior = 1.0;
 };
 
+// =============================================================================
+// 3a. Point-Group Symmetry Constraints (`symmetry_constraints.py`)
+// =============================================================================
+
+enum class PointGroupOpKind {
+  kMirror = 0,
+  kInversion = 1,
+  kRotation = 2,
+  kImproperRotation = 3,
+  kMatrix = 4,
+};
+
+struct PointGroupOpSpec {
+  PointGroupOpKind kind = PointGroupOpKind::kMirror;
+  double target = 1.0;                          ///< Target character `C_g` (typically `+1` or `-1`)
+  std::array<double, 3> axis{0.0, 0.0, 1.0};    ///< Unit normal / rotation axis
+  double angle = 0.0;                           ///< Rotation angle in radians (`kRotation` / `kImproperRotation`)
+  std::string name;
+  std::optional<std::array<double, 3>> origin;  ///< Optional per-op symmetry center in Bohr
+  double weight = 1.0;                          ///< Multiplier on `omega_symm`
+  double var_weight = 1.0;                      ///< Multiplier on `omega_symm_var`
+  std::array<double, 9> matrix{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+
+  std::array<double, 9> orthogonal_matrix() const;
+  std::array<double, 3> resolved_origin(
+      const std::array<double, 3>& default_origin = {0.0, 0.0, 0.0}) const noexcept;
+
+  static PointGroupOpSpec mirror(int axis_idx,
+                                 double target,
+                                 std::string name = "",
+                                 double weight = 1.0,
+                                 double var_weight = 1.0);
+  static PointGroupOpSpec mirror_vec(const std::array<double, 3>& axis_vec,
+                                     double target,
+                                     std::string name = "",
+                                     double weight = 1.0,
+                                     double var_weight = 1.0);
+  static PointGroupOpSpec inversion(double target,
+                                    std::string name = "inversion",
+                                    double weight = 1.0,
+                                    double var_weight = 1.0);
+  static PointGroupOpSpec rotation(int axis_idx,
+                                   double angle_rad,
+                                   double target,
+                                   std::string name = "",
+                                   double weight = 1.0,
+                                   double var_weight = 1.0);
+  static PointGroupOpSpec rotation_vec(const std::array<double, 3>& axis_vec,
+                                       double angle_rad,
+                                       double target,
+                                       std::string name = "",
+                                       double weight = 1.0,
+                                       double var_weight = 1.0);
+  static PointGroupOpSpec improper_rotation_vec(const std::array<double, 3>& axis_vec,
+                                                double angle_rad,
+                                                double target,
+                                                std::string name = "",
+                                                double weight = 1.0,
+                                                double var_weight = 1.0);
+};
+
+struct PointGroupSymmetryConfig {
+  std::vector<PointGroupOpSpec> ops;
+  std::array<double, 3> origin{0.0, 0.0, 0.0};
+  double omega_symm = 1.0;         ///< Base weight on `0.5 * (E[O_g] - C_g)^2`
+  double omega_symm_var = 1.0;     ///< Base weight on `0.5 * E[(O_g - C_g)^2]`
+  std::vector<double> per_op_omega_symm;
+  std::vector<double> per_op_omega_symm_var;
+  bool equalize_residuals = false; ///< Dynamic `|E[O_g] - C_g| / max_j |E[O_j] - C_j|` scaling
+  double clip_log_ratio = 10.0;    ///< Clamp `ln|psi(gR)| - ln|psi(R)|` to `[-c, +c]` (`<= 0` disables)
+  double clip_symm_ratio = 5.0;    ///< Symmetric median `min(TV, 2 * P95)` clipping (`<= 0` disables)
+  double clip_symm_abs_max = 0.0;  ///< Hard cap `|O_g| <= clip_symm_abs_max` (`<= 0` disables)
+  bool clip_from_median = true;
+  std::string point_group;
+  std::string irrep;
+
+  std::size_t n_ops() const noexcept { return ops.size(); }
+  std::vector<double> resolved_mean_weights() const;
+  std::vector<double> resolved_var_weights() const;
+};
+
+struct PointGroupOpDiagnostic {
+  std::string name;
+  double target = 1.0;
+  double mean = 0.0;
+  double std_err = 0.0;
+  double abs_err = 0.0;
+  double variance = 0.0;
+  double target_msd = 0.0;
+};
+
+struct PointGroupSymmetryReport {
+  std::string point_group;
+  std::string irrep;
+  double max_abs_err = 0.0;
+  double max_target_msd = 0.0;
+  std::vector<PointGroupOpDiagnostic> ops;
+};
+
+struct RydbergExtentStats {
+  double mean_sum_r2 = 0.0;  ///< `<sum_i ||r_i - origin||^2>` in `a_0^2`
+  double se_sum_r2 = 0.0;    ///< Blocking SE of `<sum_i r_i^2>`
+  double mean_r_max = 0.0;   ///< `<max_i ||r_i - origin||>` in `a_0`
+  double p95_r_max = 0.0;    ///< 95th percentile of `max_i ||r_i - origin||` in `a_0`
+};
+
+/// Charge-weighted nuclear centroid `(3,)` in Bohr (`(0,0,0)` when `sys.atoms.empty()`).
+std::array<double, 3> nuclear_center_of_charge(const SystemSpec& sys) noexcept;
+
+/// Verify bijective charge-matched nuclear invariance under all ops in `cfg` (`throws std::invalid_argument` on mismatch).
+std::vector<double> verify_nuclear_invariance(const SystemSpec& sys,
+                                              const PointGroupSymmetryConfig& cfg,
+                                              double tol = 1.0e-5);
+
+/// Auto-detect symmetry axes/planes from molecular geometry and build verified `PointGroupSymmetryConfig`:
+PointGroupSymmetryConfig build_c2v_symmetry(const SystemSpec& sys,
+                                            const std::string& irrep,
+                                            double omega_symm = 1.0,
+                                            double omega_symm_var = 1.0,
+                                            bool equalize_residuals = false,
+                                            double tol = 1.0e-5);
+
+/// Supports `D2h` irreps (`Ag, B1g, B2g, B3g, Au, B1u, B2u, B3u`) AND linear `D_inf_h` irreps
+/// (`Sg+, Sg-, Su+, Su-, Dg, Du, Pg, Pu`, with optional spin/state prefix like `"1Sg+"`, `"B1Dg"`, `"A1Pu"`).
+PointGroupSymmetryConfig build_d2h_symmetry(const SystemSpec& sys,
+                                            const std::string& irrep,
+                                            double omega_symm = 1.0,
+                                            double omega_symm_var = 1.0,
+                                            bool equalize_residuals = false,
+                                            double tol = 1.0e-5);
+
+PointGroupSymmetryConfig build_c3v_symmetry(const SystemSpec& sys,
+                                            const std::string& irrep,
+                                            double omega_symm = 1.0,
+                                            double omega_symm_var = 1.0,
+                                            bool equalize_residuals = false,
+                                            double tol = 1.0e-5);
+
+PointGroupSymmetryConfig build_cs_symmetry(const SystemSpec& sys,
+                                           const std::string& irrep,
+                                           double omega_symm = 1.0,
+                                           double omega_symm_var = 1.0,
+                                           bool equalize_residuals = false,
+                                           double tol = 1.0e-5);
+
+/// Evaluate Stage-3 blocking symmetry diagnostics on `[n_samples, D]` configurations.
+PointGroupSymmetryReport evaluate_point_group_symmetry_diagnostics(
+    const Wavefunction& wf,
+    core::ConstMatrixView samples_n_x_d,
+    const PointGroupSymmetryConfig& cfg,
+    int n_blocks = 32,
+    core::ThreadArenaPool& pool = core::global_arena_pool());
+
+/// Evaluate Rydberg spatial extent statistics (`<sum r^2> +/- SE`, `P95(r_max)`) around charge centroid.
+RydbergExtentStats evaluate_rydberg_extent_stats(
+    const SystemSpec& sys,
+    core::ConstMatrixView samples_n_x_d);
+
+/// Clamp `SimpleEE` Jastrow parameters (`alpha_par`, `alpha_anti`) to `>= min_alpha` so `alpha + r` has no pole.
+void clamp_jastrow_params_host(Wavefunction& wf, double min_alpha = 1.0e-2);
+
 /// Stage-1 excited-state reference pretraining (`pretrain_to_reference_wf`):
 /// aligns both nodal sign and amplitude of `wf` onto `target_cache` (`R_m ~ |Phi_k^ref|^2`) using
-/// overflow-free `asinh(exp(d))` + Cauchy-Schwarz batch fidelity + learnable `log_c` with `Adam`.
+/// overflow-free `asinh(exp(d))` + Cauchy-Schwarz batch fidelity + learnable `log_c` with `Adam`,
+/// Jastrow positivity clamping, and NaN-safe rollback.
 /// Returns final mini-batch Cauchy-Schwarz fidelity in `[0, 1]`.
 double pretrain_to_reference_wf(Wavefunction& wf,
                                 const AnchorCache& target_cache,
@@ -435,7 +597,8 @@ double pretrain_to_reference_wf(Wavefunction& wf,
                                 int iterations = 250,
                                 std::size_t batch_size = 256,
                                 double learning_rate = 3.0e-3,
-                                core::ThreadArenaPool& pool = core::global_arena_pool());
+                                core::ThreadArenaPool& pool = core::global_arena_pool(),
+                                double max_grad_norm = 0.0);
 
 struct BasisAnchoredLossConfig {
   std::size_t anchor_batch_size = 256;
@@ -443,10 +606,11 @@ struct BasisAnchoredLossConfig {
   double clip_overlap = 5.0;
   bool clip_from_median = true;
   bool center_at_clipped_energy = true;
+  std::optional<PointGroupSymmetryConfig> symmetry_config = std::nullopt;
 };
 
 struct BasisAnchoredAuxData {
-  double loss = 0.0;                  ///< `energy + penalty_loss`
+  double loss = 0.0;                  ///< `energy + penalty_loss + symm_loss`
   double energy = 0.0;
   double variance = 0.0;
   double clipped_energy = 0.0;
@@ -454,10 +618,17 @@ struct BasisAnchoredAuxData {
   std::vector<double> fidelities;     ///< `[k]`
   core::Tensor<double> local_energy;  ///< `[B]`
   core::Tensor<double> local_fidelities; ///< `[B, k]`
+  double symm_loss = 0.0;
+  std::vector<double> symm_mean;       ///< `[n_symm]`
+  std::vector<double> symm_err;        ///< `[n_symm]`
+  std::vector<double> symm_var;        ///< `[n_symm]`
+  std::vector<double> symm_target_msd; ///< `[n_symm]`
+  core::Tensor<double> local_symm_ratios; ///< `[B, n_symm]`
 };
 
 /// Stage-2 log-domain scale-invariant Basis-Anchored VMC loss & single-pass custom-JVP evaluator
-/// (`make_basis_anchored_loss` in `basis_anchored_vmc.py`).
+/// (`make_basis_anchored_loss` in `basis_anchored_vmc.py`), supporting `k >= 0` anchors and optional
+/// point-group symmetry constraints (`n_symm >= 0`) with exact KFAC live-walker curvature registration.
 /// Invariant to arbitrary global shifts `ln|psi_theta| -> ln|psi_theta| + C` (even `C = +220`)!
 class BasisAnchorEvaluator {
  public:
@@ -510,10 +681,12 @@ struct PostConvergenceReport {
   std::optional<double> total_delta_E_shift;
   std::optional<double> total_delta_E_shift_se;
   std::optional<double> bias_corrected_energy;
+  RydbergExtentStats rydberg_extent{};
+  std::optional<PointGroupSymmetryReport> symmetry_report;
 };
 
-/// Stage-3 post-convergence Guiding overlap, multiplier `mu_j^2`, and P2 variational bias report
-/// (`evaluate_post_convergence_diagnostics` in `basis_anchored_vmc.py`).
+/// Stage-3 post-convergence Guiding overlap, multiplier `mu_j^2`, Rydberg spatial extent,
+/// point-group symmetry, and P2 variational bias report (`evaluate_post_convergence_diagnostics`).
 PostConvergenceReport evaluate_post_convergence_diagnostics(
     const Wavefunction& wf,
     const RealLocalEnergyFn& local_energy_fn,
@@ -525,7 +698,8 @@ PostConvergenceReport evaluate_post_convergence_diagnostics(
     int burn_in_steps = 200,
     int thin_steps = 5,
     double step_size = 0.35,
-    core::ThreadArenaPool& pool = core::global_arena_pool());
+    core::ThreadArenaPool& pool = core::global_arena_pool(),
+    const std::optional<PointGroupSymmetryConfig>& symmetry_config = std::nullopt);
 
 // =============================================================================
 // 4. Stiefel Max-Min Subspace Optimizer (`maxmin_anchor.py`)

@@ -1029,10 +1029,11 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
     h_to_orb = f_last;
   }
 
-  const double s0_scale = cfg_.state_scale.empty() ? 0.0 : cfg_.state_scale[0];
+  const std::size_t s_idx = this->active_state();
+  const double s_scale = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
   detail::cuda_eval_orbitals_and_slater_primal_batch<T>(
-      ctx, B_c, orb_spec_, env_spec_, jas_spec_, P, d_kpoints_.data(), s0_scale, h_to_orb, d_ae,
-      d_r_ae, d_ee, d_r_ee, d_sign_c, d_log_abs_c);
+      ctx, B_c, orb_spec_, env_spec_, jas_spec_, P, d_kpoints_.data(), s_scale, h_to_orb, d_ae,
+      d_r_ae, d_ee, d_r_ee, d_sign_c, d_log_abs_c, s_idx);
 }
 
 template <typename T>
@@ -1290,10 +1291,11 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
     build_sym_jet(stream_layers_[num_layers], h_to_orb_jet);
   }
 
-  const double s0_scale = cfg_.state_scale.empty() ? 0.0 : cfg_.state_scale[0];
+  const std::size_t s_idx = this->active_state();
+  const double s_scale = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
   detail::cuda_eval_orbitals_and_slater_jet_batch<T>(
-      ctx, B_c, orb_spec_, env_spec_, jas_spec_, P, d_kpoints_.data(), s0_scale, h_to_orb_jet,
-      ae_loc_5p, rae_loc_5p, d_R_c, d_metric_c, d_sign_c, d_log_abs_c, d_grad_c, d_lap_c);
+      ctx, B_c, orb_spec_, env_spec_, jas_spec_, P, d_kpoints_.data(), s_scale, h_to_orb_jet,
+      ae_loc_5p, rae_loc_5p, d_R_c, d_metric_c, d_sign_c, d_log_abs_c, d_grad_c, d_lap_c, s_idx);
 }
 
 template <typename T>
@@ -1555,11 +1557,12 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
   // Head VJP (`orbital`, `envelope`, `jastrow`, `Warp-Slater`):
   DeviceMatrixView<T> dh_orb =
       make_device_arena_matrix<T>(ctx.arena(), B_c * ne, orb_spec_.d_orb_in);
-  const double s0_scale = cfg_.state_scale.empty() ? 0.0 : cfg_.state_scale[0];
+  const std::size_t s_idx = this->active_state();
+  const double s_scale = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
   detail::cuda_eval_orbitals_and_slater_vjp_batch<T>(
-      ctx, B_c, B_total, orb_spec_, env_spec_, jas_spec_, P, d_kpoints_.data(), s0_scale, h_to_orb,
+      ctx, B_c, B_total, orb_spec_, env_spec_, jas_spec_, P, d_kpoints_.data(), s_scale, h_to_orb,
       d_ae, d_r_ae, d_ee, d_r_ee, inner_upstream, dh_orb, inner_dp, O_c, kfac_stats, d_sign_c,
-      d_log_abs_c);
+      d_log_abs_c, s_idx);
 
   // Backprop through FermiNet streams:
   auto run_linear_bwd = [&](const net::FermiNetWavefunction::LinearLayerRef& lr,

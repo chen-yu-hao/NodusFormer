@@ -1569,7 +1569,8 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
                                                 const T* d_ee,
                                                 const T* d_r_ee,
                                                 T* d_sign_out,
-                                                T* d_log_abs_out) {
+                                                T* d_log_abs_out,
+                                                std::size_t state_idx) {
   if (B_c == 0) return;
   DeviceArenaScope scope(ctx.arena());
 
@@ -1630,6 +1631,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
   T* d_sign_dst = (d_sign_out != nullptr) ? d_sign_out : ctx.arena().alloc<T>(B_c);
   T* d_log_dst = (d_log_abs_out != nullptr) ? d_log_abs_out : ctx.arena().alloc<T>(B_c);
 
+  const std::size_t s_use = (state_idx < orb_spec.num_states) ? state_idx : 0;
   if (orb_spec.full_det) {
     DeviceJetView<T> A_jet = make_device_arena_jet<T>(ctx.arena(), B_c, 0, K_det, ne * ne);
     for (std::size_t c = 0; c < nch; ++c) {
@@ -1637,7 +1639,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
       const std::size_t tot = B_c * hm.n_elec_ch * K_det * ne;
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, 1, 2, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, 0, K_det, ne,
+              B_c, 1, 2, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne,
               phi_ch[c].data(), 1, A_jet.data());
     }
     cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, ne, nullptr, nullptr, d_sign_dst, d_log_dst,
@@ -1649,7 +1651,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
       const std::size_t tot = B_c * nc * K_det * nc;
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, 1, 2, nc, 0, orb_spec.k_tot, 0, K_det, nc, phi_ch[0].data(), 1, A_jet.data());
+              B_c, 1, 2, nc, 0, orb_spec.k_tot, s_use, K_det, nc, phi_ch[0].data(), 1, A_jet.data());
       cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, nc, nullptr, nullptr, d_sign_dst, d_log_dst,
                                      nullptr, nullptr, nullptr);
     } else {
@@ -1659,11 +1661,11 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
       DeviceJetView<T> Ab = make_device_arena_jet<T>(ctx.arena(), B_c, 0, K_det, nb * nb);
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * na * K_det * na + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, 1, 2, na, 0, orb_spec.k_tot, 0, K_det, na, phi_ch[0].data(), 1,
+             ctx.stream()>>>(B_c, 1, 2, na, 0, orb_spec.k_tot, s_use, K_det, na, phi_ch[0].data(), 1,
                              Aa.data());
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * nb * K_det * nb + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, 1, 2, nb, 0, orb_spec.k_tot, 0, K_det, nb, phi_ch[1].data(), 1,
+             ctx.stream()>>>(B_c, 1, 2, nb, 0, orb_spec.k_tot, s_use, K_det, nb, phi_ch[1].data(), 1,
                              Ab.data());
       cuda_slater_spin_block_slogdet_jet_vjp<T>(ctx, Aa, na, Ab, nb, nullptr, nullptr, d_sign_dst,
                                                 d_log_dst, nullptr, nullptr, nullptr, nullptr);
@@ -1701,7 +1703,8 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
                                              T* d_sign_out,
                                              T* d_log_abs_out,
                                              T* d_grad_r_out,
-                                             T* d_lap_r_out) {
+                                             T* d_lap_r_out,
+                                             std::size_t state_idx) {
   if (B_c == 0) return;
   DeviceArenaScope scope(ctx.arena());
 
@@ -1746,6 +1749,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
   T* d_sign_dst = (d_sign_out != nullptr) ? d_sign_out : ctx.arena().alloc<T>(B_c);
   T* d_log_dst = (d_log_abs_out != nullptr) ? d_log_abs_out : ctx.arena().alloc<T>(B_c);
 
+  const std::size_t s_use = (state_idx < orb_spec.num_states) ? state_idx : 0;
   if (orb_spec.full_det) {
     DeviceJetView<T> A_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, K_det, ne * ne);
     for (std::size_t c = 0; c < nch; ++c) {
@@ -1753,7 +1757,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
       const std::size_t tot = B_c * planes * hm.n_elec_ch * K_det * ne;
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, planes, planes, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, 0, K_det, ne,
+              B_c, planes, planes, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne,
               phi_jets[c].data(), planes, A_jet.data());
     }
     cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, ne, nullptr, nullptr, d_sign_dst, d_log_dst,
@@ -1765,7 +1769,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
       const std::size_t tot = B_c * planes * nc * K_det * nc;
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, planes, planes, nc, 0, orb_spec.k_tot, 0, K_det, nc, phi_jets[0].data(), planes,
+              B_c, planes, planes, nc, 0, orb_spec.k_tot, s_use, K_det, nc, phi_jets[0].data(), planes,
               A_jet.data());
       cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, nc, nullptr, nullptr, d_sign_dst, d_log_dst,
                                      d_grad_r_out, d_lap_r_out, nullptr);
@@ -1776,11 +1780,11 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
       DeviceJetView<T> Ab = make_device_arena_jet<T>(ctx.arena(), B_c, D, K_det, nb * nb);
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * planes * na * K_det * na + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, planes, planes, na, 0, orb_spec.k_tot, 0, K_det, na,
+             ctx.stream()>>>(B_c, planes, planes, na, 0, orb_spec.k_tot, s_use, K_det, na,
                              phi_jets[0].data(), planes, Aa.data());
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * planes * nb * K_det * nb + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, planes, planes, nb, 0, orb_spec.k_tot, 0, K_det, nb,
+             ctx.stream()>>>(B_c, planes, planes, nb, 0, orb_spec.k_tot, s_use, K_det, nb,
                              phi_jets[1].data(), planes, Ab.data());
       cuda_slater_spin_block_slogdet_jet_vjp<T>(ctx, Aa, na, Ab, nb, nullptr, nullptr, d_sign_dst,
                                                 d_log_dst, d_grad_r_out, d_lap_r_out, nullptr,
@@ -1817,7 +1821,8 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
                                              DeviceMatrixView<T> spring_dO,
                                              DeviceKfacStats<T>* kfac_stats,
                                              T* d_sign_out,
-                                             T* d_log_abs_out) {
+                                             T* d_log_abs_out,
+                                             std::size_t state_idx) {
   if (B_c == 0) return;
   DeviceArenaScope scope(ctx.arena());
 
@@ -1899,6 +1904,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
     }
   }
 
+  const std::size_t s_use = (state_idx < orb_spec.num_states) ? state_idx : 0;
   if (orb_spec.full_det) {
     DeviceJetView<T> A_jet = make_device_arena_jet<T>(ctx.arena(), B_c, 0, K_det, ne * ne);
     for (std::size_t c = 0; c < nch; ++c) {
@@ -1906,7 +1912,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       const std::size_t tot = B_c * hm.n_elec_ch * K_det * ne;
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, 1, 2, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, 0, K_det, ne,
+              B_c, 1, 2, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne,
               phi_post_env[c].data(), 1, A_jet.data());
     }
     T* d_A_bar = ctx.arena().alloc<T>(B_c * K_det * ne * ne);
@@ -1917,7 +1923,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       const std::size_t tot = B_c * hm.n_elec_ch * K_det * ne;
       unpack_det_bar_to_dphi_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
-              B_c, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, 0, K_det, ne, d_A_bar, nullptr,
+              B_c, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne, d_A_bar, nullptr,
               dPhi_post[c].data());
     }
   } else {
@@ -1926,14 +1932,14 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       DeviceJetView<T> A_jet = make_device_arena_jet<T>(ctx.arena(), B_c, 0, K_det, nc * nc);
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * nc * K_det * nc + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, 1, 2, nc, 0, orb_spec.k_tot, 0, K_det, nc,
+             ctx.stream()>>>(B_c, 1, 2, nc, 0, orb_spec.k_tot, s_use, K_det, nc,
                              phi_post_env[0].data(), 1, A_jet.data());
       T* d_A_bar = ctx.arena().alloc<T>(B_c * K_det * nc * nc);
       cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, nc, nullptr, d_upstream_dlog, d_sign_dst,
                                      d_log_dst, nullptr, nullptr, d_A_bar);
       unpack_det_bar_to_dphi_kernel<T>
           <<<static_cast<unsigned int>((B_c * nc * K_det * nc + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, nc, 0, orb_spec.k_tot, 0, K_det, nc, d_A_bar, nullptr,
+             ctx.stream()>>>(B_c, nc, 0, orb_spec.k_tot, s_use, K_det, nc, d_A_bar, nullptr,
                              dPhi_post[0].data());
     } else {
       const std::size_t na = orb_spec.heads[0].n_elec_ch;
@@ -1942,11 +1948,11 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       DeviceJetView<T> Ab = make_device_arena_jet<T>(ctx.arena(), B_c, 0, K_det, nb * nb);
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * na * K_det * na + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, 1, 2, na, 0, orb_spec.k_tot, 0, K_det, na,
+             ctx.stream()>>>(B_c, 1, 2, na, 0, orb_spec.k_tot, s_use, K_det, na,
                              phi_post_env[0].data(), 1, Aa.data());
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * nb * K_det * nb + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, 1, 2, nb, 0, orb_spec.k_tot, 0, K_det, nb,
+             ctx.stream()>>>(B_c, 1, 2, nb, 0, orb_spec.k_tot, s_use, K_det, nb,
                              phi_post_env[1].data(), 1, Ab.data());
       T* d_Aa_bar = ctx.arena().alloc<T>(B_c * K_det * na * na);
       T* d_Ab_bar = ctx.arena().alloc<T>(B_c * K_det * nb * nb);
@@ -1955,11 +1961,11 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
                                                 d_Ab_bar);
       unpack_det_bar_to_dphi_kernel<T>
           <<<static_cast<unsigned int>((B_c * na * K_det * na + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, na, 0, orb_spec.k_tot, 0, K_det, na, d_Aa_bar, nullptr,
+             ctx.stream()>>>(B_c, na, 0, orb_spec.k_tot, s_use, K_det, na, d_Aa_bar, nullptr,
                              dPhi_post[0].data());
       unpack_det_bar_to_dphi_kernel<T>
           <<<static_cast<unsigned int>((B_c * nb * K_det * nb + 255) / 256), 256, 0,
-             ctx.stream()>>>(B_c, nb, 0, orb_spec.k_tot, 0, K_det, nb, d_Ab_bar, nullptr,
+             ctx.stream()>>>(B_c, nb, 0, orb_spec.k_tot, s_use, K_det, nb, d_Ab_bar, nullptr,
                              dPhi_post[1].data());
     }
   }
@@ -2272,16 +2278,17 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
   template void cuda_eval_orbitals_and_slater_primal_batch<T>(                                     \
       CudaContext&, std::size_t, const net::OrbitalDetSpec&, const net::EnvelopeSpec&,             \
       const net::JastrowSpec&, const T*, const T*, double, ConstDeviceMatrixView<T>, const T*,     \
-      const T*, const T*, const T*, T*, T*);                                                       \
+      const T*, const T*, const T*, T*, T*, std::size_t);                                          \
   template void cuda_eval_orbitals_and_slater_jet_batch<T>(                                        \
       CudaContext&, std::size_t, const net::OrbitalDetSpec&, const net::EnvelopeSpec&,             \
       const net::JastrowSpec&, const T*, const T*, double, DeviceJetView<T>,                       \
-      ConstDeviceJetView<T>, ConstDeviceJetView<T>, const T*, const T*, T*, T*, T*, T*);           \
+      ConstDeviceJetView<T>, ConstDeviceJetView<T>, const T*, const T*, T*, T*, T*, T*,            \
+      std::size_t);                                                                                \
   template void cuda_eval_orbitals_and_slater_vjp_batch<T>(                                        \
       CudaContext&, std::size_t, std::size_t, const net::OrbitalDetSpec&,                          \
       const net::EnvelopeSpec&, const net::JastrowSpec&, const T*, const T*, double,               \
       ConstDeviceMatrixView<T>, const T*, const T*, const T*, const T*, const T*,                  \
-      DeviceMatrixView<T>, T*, DeviceMatrixView<T>, DeviceKfacStats<T>*, T*, T*);                  \
+      DeviceMatrixView<T>, T*, DeviceMatrixView<T>, DeviceKfacStats<T>*, T*, T*, std::size_t);     \
   template double cuda_eval_orbitals_mse_vjp_batch<T>(                                             \
       CudaContext&, std::size_t, std::size_t, const net::OrbitalDetSpec&,                          \
       const net::EnvelopeSpec&, const net::JastrowSpec&, const T*, const T*,                       \

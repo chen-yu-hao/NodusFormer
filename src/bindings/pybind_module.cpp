@@ -1294,6 +1294,132 @@ PYBIND11_MODULE(ferminet_cpp, m) {
         py::arg("batch") = py::none(),
         "Evaluate FDE embedding potential sum_i v_emb(r_i) on CPU (scalar for (N_A, 3)/(3*N_A,), (B,) array for batch)");
 
+  // --------------------------------------------------------------------------- Excited-State Reference & Symmetry
+  py::class_<vmc::BasisShellSpec>(m, "BasisShellSpec")
+      .def_static("from_raw_contractions",
+                  [](int atom_idx, int l, std::vector<double> exponents, F64Array raw_coeffs) {
+                    const std::size_t np = exponents.size();
+                    if (np == 0 || static_cast<std::size_t>(raw_coeffs.size()) % np != 0) {
+                      throw std::invalid_argument("raw_coeffs size must be a multiple of len(exponents)");
+                    }
+                    const std::size_t nc = static_cast<std::size_t>(raw_coeffs.size()) / np;
+                    return vmc::BasisShellSpec::from_raw_contractions(
+                        atom_idx, l, std::move(exponents), core::ConstMatrixView(raw_coeffs.data(), np, nc));
+                  },
+                  py::arg("atom_idx"), py::arg("angular_momentum"), py::arg("exponents"), py::arg("raw_coeffs"))
+      .def_static("single_primitive", &vmc::BasisShellSpec::single_primitive,
+                  py::arg("atom_idx"), py::arg("angular_momentum"), py::arg("exponent"));
+
+  py::class_<vmc::AOBasisParams>(m, "AOBasisParams")
+      .def_readonly("nao", &vmc::AOBasisParams::nao)
+      .def_readonly("n_ao_cart", &vmc::AOBasisParams::n_ao_cart)
+      .def_readonly("l_max", &vmc::AOBasisParams::l_max)
+      .def_readonly("is_cart", &vmc::AOBasisParams::is_cart);
+
+  m.def("build_ao_params", &vmc::build_ao_params,
+        py::arg("system"), py::arg("shells"), py::arg("is_cart") = false);
+
+  py::class_<vmc::CanonicalDeterminants>(m, "CanonicalDeterminants")
+      .def_readonly("ci_coeffs", &vmc::CanonicalDeterminants::ci_coeffs);
+
+  m.def("canonicalize_determinants", &vmc::canonicalize_determinants,
+        py::arg("ci_coeffs"), py::arg("occ_alpha"), py::arg("occ_beta"),
+        py::arg("n_alpha"), py::arg("n_beta"),
+        py::arg("prune_tol") = 1.0e-12, py::arg("normalize_ci") = true);
+
+  m.def("determinants_from_ci_matrix",
+        [](F64Array ci_mat, int n_cas, int n_elec_cas_a, int n_elec_cas_b, int n_core,
+           double prune_tol, bool normalize_ci) {
+          if (ci_mat.ndim() != 2) throw std::invalid_argument("ci_mat must be 2D");
+          return vmc::determinants_from_ci_matrix(
+              core::ConstMatrixView(ci_mat.data(), static_cast<std::size_t>(ci_mat.shape(0)),
+                                    static_cast<std::size_t>(ci_mat.shape(1))),
+              n_cas, n_elec_cas_a, n_elec_cas_b, n_core, prune_tol, normalize_ci);
+        },
+        py::arg("ci_mat"), py::arg("n_cas"), py::arg("n_elec_cas_a"), py::arg("n_elec_cas_b"),
+        py::arg("n_core") = 0, py::arg("prune_tol") = 1.0e-12, py::arg("normalize_ci") = true);
+
+  py::class_<vmc::RefWavefunctionParams>(m, "RefWavefunctionParams")
+      .def_readonly("n_det", &vmc::RefWavefunctionParams::n_det)
+      .def_readonly("n_alpha", &vmc::RefWavefunctionParams::n_alpha)
+      .def_readonly("n_beta", &vmc::RefWavefunctionParams::n_beta);
+
+  m.def("build_ref_params",
+        [](const vmc::AOBasisParams& ao, F64Array mo_a, py::object mo_b,
+           const vmc::CanonicalDeterminants& dets) {
+          if (mo_a.ndim() != 2) throw std::invalid_argument("mo_coeff_alpha must be 2D [nao, nmo]");
+          const core::ConstMatrixView ma(
+              mo_a.data(), static_cast<std::size_t>(mo_a.shape(0)), static_cast<std::size_t>(mo_a.shape(1)));
+          if (mo_b.is_none()) {
+            return vmc::build_ref_params(ao, ma, ma, dets);
+          }
+          F64Array mb_arr = mo_b.cast<F64Array>();
+          if (mb_arr.ndim() != 2) throw std::invalid_argument("mo_coeff_beta must be 2D [nao, nmo]");
+          const core::ConstMatrixView mb(
+              mb_arr.data(), static_cast<std::size_t>(mb_arr.shape(0)), static_cast<std::size_t>(mb_arr.shape(1)));
+          return vmc::build_ref_params(ao, ma, mb, dets);
+        },
+        py::arg("ao_params"), py::arg("mo_coeff_alpha"), py::arg("mo_coeff_beta") = py::none(),
+        py::arg("dets") = vmc::CanonicalDeterminants{});
+
+  py::class_<vmc::BasisAnchorWavefunction, Wavefunction, std::shared_ptr<vmc::BasisAnchorWavefunction>>(
+      m, "BasisAnchorWavefunction")
+      .def(py::init<SystemSpec, vmc::RefWavefunctionParams>(), py::arg("system"), py::arg("ref_params"))
+      .def_property_readonly("n_det", [](const vmc::BasisAnchorWavefunction& w) {
+        return w.ref_params().n_det;
+      });
+
+  py::class_<vmc::PointGroupOpSpec>(m, "PointGroupOpSpec")
+      .def_readwrite("target", &vmc::PointGroupOpSpec::target)
+      .def_readwrite("name", &vmc::PointGroupOpSpec::name)
+      .def_readwrite("weight", &vmc::PointGroupOpSpec::weight)
+      .def_readwrite("var_weight", &vmc::PointGroupOpSpec::var_weight)
+      .def_static("mirror", &vmc::PointGroupOpSpec::mirror,
+                  py::arg("axis"), py::arg("target"), py::arg("name") = "",
+                  py::arg("weight") = 1.0, py::arg("var_weight") = 1.0)
+      .def_static("mirror_vec", &vmc::PointGroupOpSpec::mirror_vec,
+                  py::arg("axis_vec"), py::arg("target"), py::arg("name") = "",
+                  py::arg("weight") = 1.0, py::arg("var_weight") = 1.0)
+      .def_static("inversion", &vmc::PointGroupOpSpec::inversion,
+                  py::arg("target"), py::arg("name") = "inversion",
+                  py::arg("weight") = 1.0, py::arg("var_weight") = 1.0)
+      .def_static("rotation", &vmc::PointGroupOpSpec::rotation,
+                  py::arg("axis"), py::arg("angle_rad"), py::arg("target"), py::arg("name") = "",
+                  py::arg("weight") = 1.0, py::arg("var_weight") = 1.0)
+      .def_static("rotation_vec", &vmc::PointGroupOpSpec::rotation_vec,
+                  py::arg("axis_vec"), py::arg("angle_rad"), py::arg("target"), py::arg("name") = "",
+                  py::arg("weight") = 1.0, py::arg("var_weight") = 1.0)
+      .def_static("improper_rotation_vec", &vmc::PointGroupOpSpec::improper_rotation_vec,
+                  py::arg("axis_vec"), py::arg("angle_rad"), py::arg("target"), py::arg("name") = "",
+                  py::arg("weight") = 1.0, py::arg("var_weight") = 1.0);
+
+  py::class_<vmc::PointGroupSymmetryConfig>(m, "PointGroupSymmetryConfig")
+      .def(py::init<>())
+      .def_readwrite("ops", &vmc::PointGroupSymmetryConfig::ops)
+      .def_readwrite("origin", &vmc::PointGroupSymmetryConfig::origin)
+      .def_readwrite("omega_symm", &vmc::PointGroupSymmetryConfig::omega_symm)
+      .def_readwrite("omega_symm_var", &vmc::PointGroupSymmetryConfig::omega_symm_var)
+      .def_readwrite("equalize_residuals", &vmc::PointGroupSymmetryConfig::equalize_residuals)
+      .def_readwrite("clip_log_ratio", &vmc::PointGroupSymmetryConfig::clip_log_ratio)
+      .def_readwrite("clip_symm_ratio", &vmc::PointGroupSymmetryConfig::clip_symm_ratio)
+      .def_readwrite("point_group", &vmc::PointGroupSymmetryConfig::point_group)
+      .def_readwrite("irrep", &vmc::PointGroupSymmetryConfig::irrep);
+
+  m.def("build_c2v_symmetry", &vmc::build_c2v_symmetry,
+        py::arg("system"), py::arg("irrep"), py::arg("omega_symm") = 1.0,
+        py::arg("omega_symm_var") = 1.0, py::arg("equalize_residuals") = false, py::arg("tol") = 1.0e-5);
+  m.def("build_d2h_symmetry", &vmc::build_d2h_symmetry,
+        py::arg("system"), py::arg("irrep"), py::arg("omega_symm") = 1.0,
+        py::arg("omega_symm_var") = 1.0, py::arg("equalize_residuals") = false, py::arg("tol") = 1.0e-5);
+  m.def("build_c3v_symmetry", &vmc::build_c3v_symmetry,
+        py::arg("system"), py::arg("irrep"), py::arg("omega_symm") = 1.0,
+        py::arg("omega_symm_var") = 1.0, py::arg("equalize_residuals") = false, py::arg("tol") = 1.0e-5);
+  m.def("build_cs_symmetry", &vmc::build_cs_symmetry,
+        py::arg("system"), py::arg("irrep"), py::arg("omega_symm") = 1.0,
+        py::arg("omega_symm_var") = 1.0, py::arg("equalize_residuals") = false, py::arg("tol") = 1.0e-5);
+  m.def("verify_nuclear_invariance", &vmc::verify_nuclear_invariance,
+        py::arg("system"), py::arg("symmetry_config"), py::arg("tol") = 1.0e-5);
+
   // --------------------------------------------------------------------------- Hamiltonian
   m.def("builtin_gen_ecp_elements", &ham::builtin_gen_ecp_elements,
         "List all built-in Gen-PH / GenECP registry element symbols.");
@@ -1494,6 +1620,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("scf_wavefunction"))
       .def("set_fde", [](train::Trainer& t, const ham::FDEPotentialSpec& fde) { t.set_fde_spec(fde); },
            py::arg("fde_spec"))
+      .def("set_anchor_references", &train::Trainer::set_anchor_references, py::arg("refs"))
+      .def("set_point_group_symmetry", &train::Trainer::set_point_group_symmetry, py::arg("symmetry_config"))
       .def("initialize", [](train::Trainer& t) { py::gil_scoped_release g; t.initialize(); })
       .def("pretrain", [](train::Trainer& t, int iters) {
              vmc::PretrainHistory h;
@@ -1666,6 +1794,54 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       .def("set_fde", [](cuda::CudaTrainerRunner& t, const ham::FDEPotentialSpec& fde) {
              t.set_fde_spec(fde);
            }, py::arg("fde_spec"))
+      .def("set_anchor_references",
+           [](cuda::CudaTrainerRunner& t, std::vector<std::shared_ptr<const Wavefunction>> refs,
+              std::shared_ptr<const Wavefunction> pretrain_target_ref) {
+             t.set_anchor_references(std::move(refs), std::move(pretrain_target_ref));
+           },
+           py::arg("refs"), py::arg("pretrain_target_ref") = nullptr)
+      .def("set_point_group_symmetry", &cuda::CudaTrainerRunner::set_point_group_symmetry,
+           py::arg("symmetry_config"))
+      .def("evaluate_excited_diagnostics",
+           [](cuda::CudaTrainerRunner& t, std::size_t n_energy, std::size_t n_guide, bool promote_fp64) {
+             cuda::GpuPostConvergenceReport rep;
+             { py::gil_scoped_release g; rep = t.evaluate_excited_diagnostics(n_energy, n_guide, promote_fp64); }
+             py::dict d;
+             d["final_energy"] = rep.report.final_energy.value;
+             d["final_energy_se"] = rep.report.final_energy.std_err;
+             d["s2"] = rep.s2_mean;
+             d["mean_sum_r2"] = rep.report.rydberg_extent.mean_sum_r2;
+             d["se_sum_r2"] = rep.report.rydberg_extent.se_sum_r2;
+             d["mean_r_max"] = rep.report.rydberg_extent.mean_r_max;
+             d["p95_r_max"] = rep.report.rydberg_extent.p95_r_max;
+             if (rep.report.total_delta_E_shift.has_value()) {
+               d["total_delta_E_shift"] = *rep.report.total_delta_E_shift;
+               d["bias_corrected_energy"] = *rep.report.bias_corrected_energy;
+             }
+             py::list ancs;
+             for (const auto& a : rep.report.anchor_diagnostics) {
+               py::dict ad;
+               ad["name"] = a.name;
+               ad["fidelity"] = a.overlap.fidelity.value;
+               ad["fidelity_se"] = a.overlap.fidelity.std_err;
+               ad["mu_squared"] = a.multiplier.mu_squared.value;
+               ad["mu_squared_se"] = a.multiplier.mu_squared.std_err;
+               if (a.delta_E_j.has_value()) ad["delta_E_j"] = *a.delta_E_j;
+               ancs.append(std::move(ad));
+             }
+             d["anchors"] = std::move(ancs);
+             if (rep.report.symmetry_report.has_value()) {
+               py::dict sd;
+               sd["point_group"] = rep.report.symmetry_report->point_group;
+               sd["irrep"] = rep.report.symmetry_report->irrep;
+               sd["max_abs_err"] = rep.report.symmetry_report->max_abs_err;
+               sd["max_target_msd"] = rep.report.symmetry_report->max_target_msd;
+               d["symmetry"] = std::move(sd);
+             }
+             return d;
+           },
+           py::arg("n_energy_samples") = 2048, py::arg("n_guide_samples") = 2048,
+           py::arg("promote_fp64") = true)
       .def("initialize", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; t.initialize(); })
       .def("pretrain", [](cuda::CudaTrainerRunner& t, int iters) {
              vmc::PretrainHistory h;

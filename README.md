@@ -13,7 +13,7 @@
 - **Wavefunctions (`ferminet_net`, `ferminet_cuda_net`, `python/nodusformer`)**: **`NodusFormer`** (5-plane 1e-sparse Loop Transformer + 8-plane pair-sparse smooth RBF & bounded short-range neural pair Jastrow + factored pair-biased attention + $O(N^3)$ low-rank backflow determinant, see [`docs/nodusformer.md`](docs/nodusformer.md)), `FermiNet` (full/block determinants, SchNet $e$-$e$ & $e$-$I$ convolutions, separate spin channels), and `Psiformer` (self-attention + LayerNorm + GeLU/tanh MLP), isotropic/diagonal/full/STO/PBC-multiwave envelopes, `simple_ee` Jastrow, complex wavefunctions ($\ln|\Psi| + i\varphi$), and CPU/GPU $C_3 / D_{6h}$ / mirror / inversion hard point-group symmetry projection (`ST-VMC`).
 - **Forward-Laplacian AD & VJP (`ferminet_core`, `ferminet_cuda_core`)**: Stacked `(3N_e + 2)` Forward-Laplacian `Jet` (plus `5`-plane relative $e$-$e$ stream propagation), CUDA Warp-Slater (`__shfl_sync` for $N \le 32$ with `FP64` internal LU/trace promotion) + cuSOLVER fallback, analytical reverse-mode parameter VJP, and auto-chunked persistent `256 MiB` `DeviceArena`.
 - **Hamiltonians, FDE & Native SCF (`ferminet_ham`, `ferminet_cuda_ham`, `python/nodusformer_fde`)**: All-electron OBC Coulomb, 3D periodic Ewald summation, native CPU/CUDA **Frozen Density Embedding (`FDE`)** with zero-JAX PySCF GGA/Pipek-Mezey front-end (`nodusformer_fde`), nonlocal pseudopotentials (`ccECP` & `bfd` tables + 10-element built-in `Gen-PH`/`GenECP` registry `C, N, O, F, Si, P, S, Cl, Fe, Cu` + dedicated hypervalent `SF6` presets `gen_ph_sf6`/`gen_ph_sf6_pure`, randomized spherical quadrature with fast single-electron updates), Pseudo-Hamiltonians, and built-in STO-3G RHF/ROHF + arbitrary PySCF `AOBasis` solver (`ScfWavefunction` & GPU `GpuScfTarget<T>`).
-- **Samplers, Symmetry & Objectives (`ferminet_vmc`, `ferminet_cuda_ham`, `ferminet_cuda_net`)**: Legacy & modern RWMH, multiscale RWMH, UNR-MALA (Barker / TULA / Fokker-Planck `metric_drift`), persistent-momentum **UNR-GHMC**, MTM single-electron sweeps, hybrid kernels, adaptive SMC, VMC energy loss (mean/median TV clipping), **ST-VMC** Hermitian conjugacy-class & random $SO(3)$ symmetry penalties, $\langle \hat{S}^2 \rangle$ spin-contamination penalty, WQMC, multi-state ensemble (`vmc_overlap`), and `BasisAnchor` / Stiefel `MaxMinAnchor` excited-state penalties.
+- **Samplers, Symmetry & Excited-State Objectives (`ferminet_vmc`, `ferminet_cuda_ham`, `ferminet_cuda_train`)**: Legacy & modern RWMH, multiscale RWMH, UNR-MALA (Barker / TULA / Fokker-Planck `metric_drift`), persistent-momentum **UNR-GHMC**, MTM single-electron sweeps, hybrid kernels, adaptive SMC, VMC energy loss (mean/median TV clipping), **ST-VMC** Hermitian conjugacy-class & random $SO(3)$ symmetry penalties, auto-built `C2v`/`D2h`/`D_inf_h`/`C3v`/`Cs` point-group symmetry constraints, $\langle \hat{S}^2 \rangle$ spin-contamination penalty & observable, WQMC, VRAM-resident multi-state **NES-VMC** & `vmc_overlap`, two-stage GPU GTO/CASCI/Frozen-NN **`BasisAnchor`** & Stiefel **`MaxMinAnchor`** excited-state VMC, and Stage-3 `fp32 -> fp64` post-convergence promotion diagnostics.
 - **Optimizers & Checkpointing (`ferminet_opt`, `ferminet_cuda_opt`)**: `Adam`, `LAMB`, native block-Kronecker `KFAC` (`FP64`-damped Cholesky inverse), `P-SPRING` (dense cuBLAS/MKL Gram, memory-bounded streaming/column-sharded `step_column_sharded` for $>12\text{ GiB}$ Jacobians, Nyström + RNC), CPU/GPU **`K-SPRING`** and **`EK-SPRING v2`** (trace-matched EKFAC + $\pi$-adjusted cross-damping + disjoint out-of-sample Fubini-Study trust region), CSV telemetry, and **bidirectional CPU ↔ GPU `.npz` checkpoint interchangeability**.
 - **Interfaces**: Standalone `ferminet_cli` (`--device=cpu|cuda --precision=fp32|tf32|fp64`), C++17 `Trainer` / `GpuTrainer`, and GIL-releasing `pybind11` module `ferminet_cpp`.
 
@@ -27,7 +27,7 @@ NodusFormer/
 ├── cmake/                      # Modular CPU & CUDA target definitions + pybind11 bindings
 ├── include/ferminet/           # Public C++17 & CUDA headers (core, net, ham, vmc, opt, train, cuda)
 ├── src/                        # CPU & CUDA (.cu) implementations, ferminet_cli, pybind11 module
-├── tests/                      # 9 CPU + 8 CUDA CTest suites + Python/PySCF/JAX suites & golden harnesses
+├── tests/                      # 9 CPU + 9 CUDA CTest suites + Python/PySCF/JAX suites & golden harnesses
 │   ├── golden/                 # generate_goldens.py, generate_nodusformer_goldens.py, h2h_{,gpu_}bench.py, data/
 │   └── python/                 # PySCF FDE, GPU FDE VMC E2E, and cross-module integration pytest suites
 ├── python/
@@ -55,7 +55,7 @@ cmake -S . -B build_cuda -DCMAKE_BUILD_TYPE=Release \
   -DFERMINET_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
 cmake --build build_cuda -j$(nproc)
 
-# Run all 17 CTest suites (9 host + 8 CUDA suites)
+# Run all 18 CTest suites (9 host + 9 CUDA suites)
 ctest --test-dir build_cuda --output-on-failure
 ```
 

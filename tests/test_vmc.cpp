@@ -2161,6 +2161,168 @@ void test_anchors_dpp_guiding_and_stiefel_maxmin() {
   }
 }
 
+void test_point_group_symmetry_constraints() {
+  std::cout << "[Test] Point-Group Symmetry Constraints (C2v/D2h/D_inf_h/C3v/Cs + Custom-JVP)...\n";
+
+  // 1. Molecule-aware builders (`C2v`, `D2h`, `D_inf_h` B1Dg/1Pu, `C3v`, `Cs`) + bijective check
+  {
+    SystemSpec h2o;
+    h2o.atoms = {
+        Atom("O", 8, {0.0, 0.0, 0.1173}, 8.0),
+        Atom("H", 1, {0.0, 1.4323, -0.4692}, 1.0),
+        Atom("H", 1, {0.0, -1.4323, -0.4692}, 1.0),
+    };
+    h2o.nspins = {5, 5};
+    const auto c2v_b1 = build_c2v_symmetry(h2o, "B1", 2.0, 1.5, true);
+    CHECK_TRUE(c2v_b1.n_ops() == 3, "H2O C2v B1 has 3 non-identity group elements (C2, sv1, sv2)");
+
+    // Broken geometry must throw on `verify_nuclear_invariance`
+    SystemSpec broken_h2o = h2o;
+    broken_h2o.atoms[1].coords[1] += 0.25;
+    bool threw = false;
+    try {
+      verify_nuclear_invariance(broken_h2o, c2v_b1, 1.0e-5);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK_TRUE(threw, "verify_nuclear_invariance rejects asymmetric nuclear geometry");
+
+    // Linear C2 (`D_inf_h` spectroscopic irreps `B1Dg` and `1Pu`)
+    SystemSpec c2;
+    c2.atoms = {
+        Atom("C", 6, {0.0, 0.0, -1.174}, 6.0),
+        Atom("C", 6, {0.0, 0.0, +1.174}, 6.0),
+    };
+    c2.nspins = {6, 6};
+    const auto c2_dg = build_d2h_symmetry(c2, "B1Dg");
+    const auto c2_pu = build_d2h_symmetry(c2, "1Pu");
+    CHECK_TRUE(c2_dg.n_ops() >= 4, "Linear C2 B1Dg includes C4_z = -1 generator");
+    CHECK_TRUE(c2_pu.n_ops() >= 4, "Linear C2 1Pu includes mirror/C2 generators");
+
+    // Pyramidal NH3 (`C3v` A1 / A2)
+    const double r_xy = 1.771;
+    const double pi = 3.14159265358979323846;
+    SystemSpec nh3;
+    nh3.atoms = {
+        Atom("N", 7, {0.0, 0.0, 0.22}, 7.0),
+        Atom("H", 1, {r_xy, 0.0, -0.50}, 1.0),
+        Atom("H", 1, {r_xy * std::cos(2.0 * pi / 3.0), r_xy * std::sin(2.0 * pi / 3.0), -0.50}, 1.0),
+        Atom("H", 1, {r_xy * std::cos(4.0 * pi / 3.0), r_xy * std::sin(4.0 * pi / 3.0), -0.50}, 1.0),
+    };
+    nh3.nspins = {5, 5};
+    const auto nh3_a2 = build_c3v_symmetry(nh3, "1A2");
+    CHECK_TRUE(nh3_a2.n_ops() == 2, "NH3 C3v 1A2 has C3 + sigma_v generators");
+
+    // Planar asymmetric HNO (`Cs` A' / A'')
+    SystemSpec hno;
+    hno.atoms = {
+        Atom("N", 7, {0.0, 0.0, 0.0}, 7.0),
+        Atom("O", 8, {2.28, 0.0, 0.0}, 8.0),
+        Atom("H", 1, {-0.95, 1.72, 0.0}, 1.0),
+    };
+    hno.nspins = {8, 8};
+    const auto hno_app = build_cs_symmetry(hno, "A''");
+    CHECK_TRUE(hno_app.n_ops() == 1 && hno_app.ops[0].target == -1.0, "HNO Cs A'' target == -1");
+  }
+
+  // 2. Exact Custom-JVP Half-Gradient (`0.5 * grad_theta L_symm`) + `+220` Log-Shift Invariance
+  {
+    constexpr std::size_t B = 24;
+    core::Tensor<double> walkers({B, 3}, false);
+    core::PCG64 rng(20261206ULL, 99ULL);
+    rng.fill_normal(walkers.data(), walkers.size(), 0.0, 0.75);
+
+    const std::array<double, 9> p_init = {1.15, 0.92, 1.08, 0.25, -0.18, 0.31, 0.4, 0.0, 0.0};
+    ParametricSmoothWavefunction wf0(p_init, false);
+    ParametricSmoothWavefunction wf220 = wf0;
+    wf220.set_log_shift(220.0);
+
+    auto zero_el = [](core::ConstMatrixView, core::PCG64&, core::Arena&) -> double { return 0.0; };
+
+    PointGroupSymmetryConfig scfg;
+    scfg.origin = {0.0, 0.0, 0.0};
+    scfg.omega_symm = 2.5;
+    scfg.omega_symm_var = 1.7;
+    scfg.clip_log_ratio = 0.0;
+    scfg.clip_symm_ratio = 0.0;
+    scfg.ops = {
+        PointGroupOpSpec::mirror(2, -1.0, "sigma_xy"),
+        PointGroupOpSpec::inversion(-1.0, "inversion"),
+    };
+
+    BasisAnchoredLossConfig lcfg;
+    lcfg.clip_local_energy = 0.0;
+    lcfg.symmetry_config = scfg;
+
+    BasisAnchorEvaluator ev(zero_el, {}, lcfg);
+    std::vector<double> g0(7, 0.0), g220(7, 0.0);
+    const auto aux0 = ev.evaluate(wf0, walkers.matrix_view(), 11ULL, 0ULL, g0.data());
+    const auto aux220 = ev.evaluate(wf220, walkers.matrix_view(), 11ULL, 0ULL, g220.data());
+
+    CHECK_NEAR(aux0.symm_loss, aux220.symm_loss, 1.0e-12, "Symmetry +220 log-shift loss invariance");
+    for (int p = 0; p < 7; ++p) {
+      CHECK_NEAR(g0[p], g220[p], 1.0e-12, "Symmetry +220 log-shift gradient invariance");
+    }
+
+    // Verify `g0 == 0.5 * grad_theta E_{R ~ |psi_theta|^2}[symm_loss(theta)]` at fixed walker density
+    // via 4-pt FD of the importance-reweighted functional `E_{R ~ |psi_0|^2}[ (|psi_theta(R)|^2 / Z) ... ]`!
+    std::vector<double> th0(7);
+    wf0.get_params(th0.data());
+    core::Arena a_ref(8192);
+    std::vector<double> la0(B);
+    for (std::size_t b = 0; b < B; ++b) {
+      la0[b] = wf0.eval_log_psi(walkers.matrix_view().row_slice(b, 1), a_ref).log_abs;
+    }
+
+    const auto fd_half = central_fd_4pt(
+        [&](const std::vector<double>& th) -> double {
+          ParametricSmoothWavefunction tmp = wf0;
+          tmp.set_params(th.data());
+          core::Arena arena(8192);
+          std::vector<double> w_imp(B, 0.0);
+          double w_sum = 0.0;
+          for (std::size_t b = 0; b < B; ++b) {
+            const double la = tmp.eval_log_psi(walkers.matrix_view().row_slice(b, 1), arena).log_abs;
+            w_imp[b] = std::exp(2.0 * (la - la0[b]));
+            w_sum += w_imp[b];
+          }
+          for (double& w : w_imp) w /= w_sum;
+
+          double loss_tot = 0.0;
+          for (std::size_t g = 0; g < scfg.ops.size(); ++g) {
+            const auto R_mat = scfg.ops[g].orthogonal_matrix();
+            std::vector<double> ob(B, 0.0);
+            double mean_g = 0.0;
+            for (std::size_t b = 0; b < B; ++b) {
+              const double* r = walkers.matrix_view().row_ptr(b);
+              double rg[3] = {
+                  R_mat[0] * r[0] + R_mat[1] * r[1] + R_mat[2] * r[2],
+                  R_mat[3] * r[0] + R_mat[4] * r[1] + R_mat[5] * r[2],
+                  R_mat[6] * r[0] + R_mat[7] * r[1] + R_mat[8] * r[2],
+              };
+              const PsiVal p0 = tmp.eval_log_psi(core::ConstMatrixView(r, 1, 3), arena);
+              const PsiVal pg = tmp.eval_log_psi(core::ConstMatrixView(rg, 1, 3), arena);
+              ob[b] = (p0.sign_or_phase * pg.sign_or_phase) * std::exp(pg.log_abs - p0.log_abs);
+              mean_g += w_imp[b] * ob[b];
+            }
+            double msd_g = 0.0;
+            for (std::size_t b = 0; b < B; ++b) {
+              const double dc = ob[b] - scfg.ops[g].target;
+              msd_g += w_imp[b] * dc * dc;
+            }
+            const double dm = mean_g - scfg.ops[g].target;
+            loss_tot += 0.5 * scfg.omega_symm * dm * dm + 0.5 * scfg.omega_symm_var * msd_g;
+          }
+          return 0.5 * loss_tot;  // exact half-gradient convention!
+        },
+        th0);
+
+    for (int p = 0; p < 7; ++p) {
+      CHECK_NEAR(g0[p], fd_half[p], 1.0e-10, "Symmetry custom-JVP exact half-gradient vs importance FD");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2169,6 +2331,7 @@ int main() {
     test_loss_evaluators_exact_gradients();
     test_pretrainer();
     test_anchors_dpp_guiding_and_stiefel_maxmin();
+    test_point_group_symmetry_constraints();
   } catch (const std::exception& e) {
     std::cerr << "[FATAL EXCEPTION] " << e.what() << "\n";
     return 1;

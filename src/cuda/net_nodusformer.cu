@@ -405,8 +405,8 @@ __global__ void fp64_slogdet_and_inv_kernel(std::size_t M_mats,
   }
 }
 
-// Combine K determinants via logsumexp + post-det jastrow + state0_scale, optionally writing
-// dA_k = w_k * A^{-T} * walker_weight for VJP!
+// Combine K determinants via logsumexp + post-det jastrow + state_scale, optionally writing
+// dA_k = w_k * A^{-T} * walker_weight for VJP (`state_idx` selects state `0 .. num_states-1`).
 template <typename T>
 __global__ void combine_logsumexp_primal_vjp_kernel(std::size_t B_c,
                                                     std::size_t k_tot,
@@ -417,15 +417,17 @@ __global__ void combine_logsumexp_primal_vjp_kernel(std::size_t B_c,
                                                     const double* ainv_k,
                                                     const T* j_simple,
                                                     const T* j_neural,
-                                                    double state0_scale,
+                                                    double state_scale,
                                                     const T* walker_weights,
                                                     T* sign_out,
                                                     T* log_abs_out,
-                                                    T* dA_out) {
+                                                    T* dA_out,
+                                                    std::size_t state_idx = 0) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B_c) return;
 
-  const std::size_t k0 = b * k_tot;  // state 0 uses determinants 0..K_det-1
+  const std::size_t k_base = state_idx * K_det;
+  const std::size_t k0 = b * k_tot + k_base;
   double max_ld = -INFINITY;
   for (std::size_t k = 0; k < K_det; ++k) {
     if (logdets_k[k0 + k] > max_ld) max_ld = logdets_k[k0 + k];
@@ -440,7 +442,7 @@ __global__ void combine_logsumexp_primal_vjp_kernel(std::size_t B_c,
   double la = (sum_s == 0.0) ? -INFINITY : (log(fabs(sum_s)) + max_ld);
   if (j_simple) la += static_cast<double>(j_simple[b]);
   if (j_neural) la += static_cast<double>(j_neural[b]);
-  la += state0_scale;
+  la += state_scale;
   if (sign_out) sign_out[b] = static_cast<T>(sgn);
   if (log_abs_out) log_abs_out[b] = static_cast<T>(la);
 
@@ -448,12 +450,14 @@ __global__ void combine_logsumexp_primal_vjp_kernel(std::size_t B_c,
     const double ww = walker_weights ? static_cast<double>(walker_weights[b]) : 1.0;
     const double inv_sum = (sum_s != 0.0 && isfinite(max_ld)) ? (1.0 / sum_s) : 0.0;
     const std::size_t nn = ne * ne;
+    const std::size_t kb = b * k_tot;
     for (std::size_t k = 0; k < k_tot; ++k) {
-      const double wk = (k < K_det && inv_sum != 0.0)
-                            ? (signs_k[k0 + k] * exp(logdets_k[k0 + k] - max_ld) * inv_sum * ww)
+      const bool in_state = (k >= k_base && k < k_base + K_det);
+      const double wk = (in_state && inv_sum != 0.0)
+                            ? (signs_k[kb + k] * exp(logdets_k[kb + k] - max_ld) * inv_sum * ww)
                             : 0.0;
-      const double* inv = ainv_k + (k0 + k) * nn;
-      T* dAk = dA_out + (k0 + k) * nn;
+      const double* inv = ainv_k + (kb + k) * nn;
+      T* dAk = dA_out + (kb + k) * nn;
       for (std::size_t i = 0; i < ne; ++i) {
         for (std::size_t j = 0; j < ne; ++j) {
           dAk[i * ne + j] = static_cast<T>(wk * inv[j * ne + i]);
@@ -1580,7 +1584,7 @@ __global__ void nj_damped_tanh_jet_accum_kernel(std::size_t B_c,
   lap_r_io[b] = static_cast<T>(static_cast<double>(lap_r_io[b]) + j_lap);
 }
 
-// Combine K determinants via logsumexp Forward-Laplacian for state 0 (1 thread per walker).
+// Combine K determinants via logsumexp Forward-Laplacian for `state_idx` (1 thread per walker).
 template <typename T>
 __global__ void combine_logsumexp_jet_kernel(std::size_t B_c,
                                              std::size_t k_tot,
@@ -1590,14 +1594,15 @@ __global__ void combine_logsumexp_jet_kernel(std::size_t B_c,
                                              const double* logdets_k,
                                              const double* dlog_k,
                                              const double* llog_k,
-                                             double state0_scale,
+                                             double state_scale,
                                              T* sign_out,
                                              T* log_abs_out,
                                              T* grad_r_out,
-                                             T* lap_r_out) {
+                                             T* lap_r_out,
+                                             std::size_t state_idx = 0) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B_c) return;
-  const std::size_t k0 = b * k_tot;
+  const std::size_t k0 = b * k_tot + state_idx * K_det;
   double max_ld = -INFINITY;
   for (std::size_t k = 0; k < K_det; ++k) {
     if (logdets_k[k0 + k] > max_ld) max_ld = logdets_k[k0 + k];
@@ -1610,7 +1615,7 @@ __global__ void combine_logsumexp_jet_kernel(std::size_t B_c,
   }
   const double sgn = (sum_s > 0.0) ? 1.0 : ((sum_s < 0.0) ? -1.0 : 0.0);
   double la = (sum_s == 0.0) ? -INFINITY : (log(fabs(sum_s)) + max_ld);
-  la += state0_scale;
+  la += state_scale;
   sign_out[b] = static_cast<T>(sgn);
   log_abs_out[b] = static_cast<T>(la);
 
@@ -2311,11 +2316,12 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
             B_c, ne, cfg_.pair_jastrow_scale, alpha, d_ee, z_mat.data(), j_neural, nullptr, nullptr);
   }
 
-  const double s0_scale = cfg_.state_scale.empty() ? 0.0 : cfg_.state_scale[0];
+  const std::size_t s_idx = (this->active_state() < lay_.num_states) ? this->active_state() : 0;
+  const double s_scale = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
   combine_logsumexp_primal_vjp_kernel<T>
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, k_tot, cfg_.determinants, ne, signs_k, logdets_k, nullptr,
-          j_simple, j_neural, s0_scale, nullptr, d_sign_c, d_log_abs_c, nullptr);
+          j_simple, j_neural, s_scale, nullptr, d_sign_c, d_log_abs_c, nullptr, s_idx);
 }
 
 template <typename T>
@@ -2539,11 +2545,12 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
           B_c, k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
           P + lay_.off_lowrank_v, det_scr, piv_scr, signs_k, logdets_k, dlog_k, llog_k);
 
-  const double s0_scale = cfg_.state_scale.empty() ? 0.0 : cfg_.state_scale[0];
+  const std::size_t s_idx = (this->active_state() < lay_.num_states) ? this->active_state() : 0;
+  const double s_scale = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
   combine_logsumexp_jet_kernel<T>
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, k_tot, cfg_.determinants, D, signs_k, logdets_k, dlog_k, llog_k,
-          s0_scale, d_sign_c, d_log_abs_c, d_grad_c, d_lap_c);
+          s_scale, d_sign_c, d_log_abs_c, d_grad_c, d_lap_c, s_idx);
 
   // 6. Post-det Jastrows (simple_ee + bounded short-range neural pair Jastrow)
   if (lay_.jas_spec.kind == net::JastrowKind::kSimpleEE) {
@@ -2883,11 +2890,12 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
   }
 
   T* dA = ctx.arena().alloc<T>(B_c * k_tot * ne * ne);
-  const double s0_scale = cfg_.state_scale.empty() ? 0.0 : cfg_.state_scale[0];
+  const std::size_t s_idx = (this->active_state() < lay_.num_states) ? this->active_state() : 0;
+  const double s_scale = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
   combine_logsumexp_primal_vjp_kernel<T>
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, k_tot, cfg_.determinants, ne, signs_k, logdets_k, ainv_k,
-          j_simple, j_neural, s0_scale, eff_weights, d_sign_c, d_log_abs_c, dA);
+          j_simple, j_neural, s_scale, eff_weights, d_sign_c, d_log_abs_c, dA, s_idx);
 
   // ---------------- BACKWARD PASS ----------------
   DeviceMatrixView<T> dg_cur = make_device_arena_matrix<T>(ctx.arena(), B_c * ne, d_g);

@@ -249,10 +249,71 @@ class GpuWavefunction {
                                               const T* d_target_beta,
                                               T* d_grad_params_out) const = 0;
 
+  // ---------------------------------------------------------------------------
+  // 5. Multi-State Selection & Batched Excited-State Evaluation (`S = num_states()`)
+  // ---------------------------------------------------------------------------
+  std::size_t active_state() const noexcept { return active_state_idx_; }
+  void set_active_state(std::size_t s) const noexcept {
+    active_state_idx_ = (s < num_states()) ? s : 0;
+  }
+
+  class ScopedActiveState {
+   public:
+    ScopedActiveState(const GpuWavefunction<T>& wf, std::size_t s) noexcept
+        : wf_(wf), prev_(wf.active_state()) {
+      wf_.set_active_state(s);
+    }
+    ~ScopedActiveState() { wf_.set_active_state(prev_); }
+    ScopedActiveState(const ScopedActiveState&) = delete;
+    ScopedActiveState& operator=(const ScopedActiveState&) = delete;
+
+   private:
+    const GpuWavefunction<T>& wf_;
+    std::size_t prev_;
+  };
+
+  /// Evaluate `(sign, ln|Psi_s|)` across all `S = num_states()` states in `[S, B]` contiguous layout.
+  virtual void eval_states_log_psi_batch(CudaContext& ctx,
+                                         std::size_t B,
+                                         const T* d_R,
+                                         T* d_sign_s_x_b,
+                                         T* d_log_abs_s_x_b) const {
+    const std::size_t S = num_states();
+    for (std::size_t s = 0; s < S; ++s) {
+      ScopedActiveState guard(*this, s);
+      eval_log_psi_batch(ctx, B, d_R,
+                         (d_sign_s_x_b != nullptr) ? (d_sign_s_x_b + s * B) : nullptr,
+                         (d_log_abs_s_x_b != nullptr) ? (d_log_abs_s_x_b + s * B) : nullptr);
+    }
+  }
+
+  /// Evaluate Forward-Laplacian Jet across all `S = num_states()` states in `[S, B]` / `[S, B * D]` layout.
+  virtual void eval_states_jet_batch(CudaContext& ctx,
+                                     std::size_t B,
+                                     const T* d_R,
+                                     T* d_sign_s_x_b,
+                                     T* d_log_abs_s_x_b,
+                                     T* d_grad_r_s_x_bd,
+                                     T* d_lap_r_s_x_b,
+                                     const T* d_metric_chol_LT = nullptr) const {
+    const std::size_t S = num_states();
+    const std::size_t D = system().coord_dim();
+    for (std::size_t s = 0; s < S; ++s) {
+      ScopedActiveState guard(*this, s);
+      eval_jet_batch(ctx, B, d_R,
+                     (d_sign_s_x_b != nullptr) ? (d_sign_s_x_b + s * B) : nullptr,
+                     (d_log_abs_s_x_b != nullptr) ? (d_log_abs_s_x_b + s * B) : nullptr,
+                     (d_grad_r_s_x_bd != nullptr) ? (d_grad_r_s_x_bd + s * B * D) : nullptr,
+                     (d_lap_r_s_x_b != nullptr) ? (d_lap_r_s_x_b + s * B) : nullptr,
+                     d_metric_chol_LT);
+    }
+  }
+
  protected:
   std::size_t log_psi_chunk_size_ = 4096;
   std::size_t jet_chunk_size_ = 256;
   std::size_t vjp_chunk_size_ = 256;
+  mutable std::size_t active_state_idx_ = 0;
 };
 
 }  // namespace ferminet::cuda
