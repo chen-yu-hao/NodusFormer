@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -86,6 +87,7 @@ class GpuTrainer {
   GpuTrainer& operator=(const GpuTrainer&) = delete;
 
   void set_scf_spec(ham::ScfSpec spec);
+  void set_fde_spec(const ham::FDEPotentialSpec& spec);
 
   void initialize();
   bool initialized() const noexcept { return initialized_; }
@@ -161,6 +163,7 @@ class GpuTrainer {
   bool has_scf_spec_ = false;
   ham::ScfSpec scf_spec_;
   std::unique_ptr<GpuScfTarget<T>> scf_target_;
+  std::optional<ham::FDEPotentialSpec> fde_spec_;
 
   std::unique_ptr<GpuSampler<T>> sampler_;
   GpuSamplerState<T> sampler_state_;
@@ -211,6 +214,7 @@ class CudaTrainerRunner {
   CudaTrainerRunner& operator=(const CudaTrainerRunner&) = delete;
 
   void set_scf_spec(ham::ScfSpec spec);
+  void set_fde_spec(const ham::FDEPotentialSpec& spec);
   void initialize();
   bool initialized() const noexcept;
 

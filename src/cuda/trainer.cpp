@@ -149,6 +149,15 @@ void GpuTrainer<T>::set_scf_spec(ham::ScfSpec spec) {
 }
 
 template <typename T>
+void GpuTrainer<T>::set_fde_spec(const ham::FDEPotentialSpec& spec) {
+  if (initialized_) {
+    throw std::logic_error("GpuTrainer::set_fde_spec must be called before initialize()");
+  }
+  spec.validate();
+  fde_spec_ = spec;
+}
+
+template <typename T>
 double GpuTrainer<T>::mcmc_width() const noexcept {
   return (lower(cfg_.mcmc.kernel) == "legacy") ? sampler_state_.legacy_width
                                                : sampler_state_.host.width;
@@ -209,6 +218,9 @@ void GpuTrainer<T>::build_system_and_hamiltonian() {
   }
 
   sys_ = full;
+  if (fde_spec_.has_value()) {
+    hopts.fde = fde_spec_;
+  }
   cpu_ham_ = std::make_unique<ham::LocalEnergyEvaluator>(sys_, hopts);
   sys_ = cpu_ham_->effective_system();
   ham_ = std::make_unique<GpuLocalEnergy<T>>(*cpu_ham_);
@@ -1486,6 +1498,11 @@ CudaTrainerRunner::~CudaTrainerRunner() = default;
 void CudaTrainerRunner::set_scf_spec(ham::ScfSpec spec) {
   if (f64_) f64_->set_scf_spec(std::move(spec));
   else f32_->set_scf_spec(std::move(spec));
+}
+
+void CudaTrainerRunner::set_fde_spec(const ham::FDEPotentialSpec& spec) {
+  if (f64_) f64_->set_fde_spec(spec);
+  else f32_->set_fde_spec(spec);
 }
 
 void CudaTrainerRunner::initialize() {

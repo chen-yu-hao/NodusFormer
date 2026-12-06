@@ -167,6 +167,14 @@ void Trainer::set_scf_spec(ham::ScfSpec spec) {
   scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(spec));
 }
 
+void Trainer::set_fde_spec(const ham::FDEPotentialSpec& spec) {
+  if (initialized_) {
+    throw std::logic_error("Trainer::set_fde_spec must be called before initialize()");
+  }
+  spec.validate();
+  fde_spec_ = spec;
+}
+
 void Trainer::set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs) {
   anchor_refs_ = std::move(refs);
 }
@@ -216,6 +224,9 @@ void Trainer::build_system_and_hamiltonian() {
     full = valence;
   }
   sys_ = full;
+  if (fde_spec_.has_value()) {
+    hopts.fde = fde_spec_;
+  }
   ham_ = std::make_unique<ham::LocalEnergyEvaluator>(sys_, hopts);
   sys_ = ham_->effective_system();
 

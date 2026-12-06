@@ -182,6 +182,15 @@ struct ExtractedHamTables {
   std::vector<double> quad_pts;
   std::vector<double> quad_weights;
   std::vector<double> nl_shifts;
+
+  bool fde_enabled = false;
+  std::array<int, 3> fde_grid_shape{0, 0, 0};
+  std::array<double, 3> fde_box_origin{0.0, 0.0, 0.0};
+  std::array<double, 3> fde_spacings{1.0, 1.0, 1.0};
+  double fde_const_energy = 0.0;
+  std::vector<double> fde_v_emb_3d;
+  std::vector<double> fde_r_atoms_B;
+  std::vector<double> fde_q_eff_B;
 };
 
 namespace {
@@ -729,6 +738,19 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       out.nl_shifts[3 * i + 1] = nl_sh[i][1];
       out.nl_shifts[3 * i + 2] = nl_sh[i][2];
     }
+  }
+
+  // 6. Frozen Density Embedding (FDE)
+  if (cpu_eval.has_fde()) {
+    const auto& fs = cpu_eval.fde().spec();
+    out.fde_enabled = true;
+    out.fde_grid_shape = fs.grid_shape;
+    out.fde_box_origin = fs.box_origin;
+    out.fde_spacings = fs.spacings;
+    out.fde_const_energy = fs.const_energy;
+    out.fde_v_emb_3d = fs.v_emb_3d;
+    out.fde_r_atoms_B = fs.r_atoms_B;
+    out.fde_q_eff_B = fs.q_eff_B;
   }
 
   return out_ptr.release();

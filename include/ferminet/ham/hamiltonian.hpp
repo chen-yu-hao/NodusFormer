@@ -3,6 +3,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/ham/ecp.hpp"
 #include "ferminet/ham/ewald.hpp"
+#include "ferminet/ham/fde.hpp"
 #include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/pseudo_hamiltonian.hpp"
 #include "ferminet/system.hpp"
@@ -49,6 +51,9 @@ struct HamiltonianOptions {
   /// Optional spatial gradient of local energy `nabla_R E_L` via central finite difference (WQMC).
   bool compute_energy_grad_r = false;
   double energy_grad_fd_step = 1e-5;
+
+  /// Optional Frozen Density Embedding (FDE) external potential + constant energy offset.
+  std::optional<FDEPotentialSpec> fde;
 };
 
 /// Detailed single-walker local energy decomposition (`total = kinetic + v_ee + v_ei_or_local + v_ii + v_nonlocal`).
@@ -104,6 +109,7 @@ class LocalEnergyEvaluator {
   const HamiltonianOptions& options() const noexcept { return opts_; }
   bool has_metric_mass() const noexcept { return ph_table_.active() || gen_mass_table_.active(); }
   bool has_nonlocal_ecp() const noexcept { return nonlocal_ecp_.active(); }
+  bool has_fde() const noexcept { return fde_eval_.active(); }
   bool is_pbc() const noexcept { return eff_sys_.pbc.enabled; }
   double nuclear_repulsion() const noexcept { return v_ii_obc_; }
 
@@ -112,6 +118,7 @@ class LocalEnergyEvaluator {
   const NonlocalECPTable& nonlocal_ecp() const noexcept { return nonlocal_ecp_; }
   const PHTable& ph_table() const noexcept { return ph_table_; }
   const GenMassTable& gen_mass_table() const noexcept { return gen_mass_table_; }
+  const FDEEvaluator& fde() const noexcept { return fde_eval_; }
 
   /// Evaluate local potential terms `(v_ee, v_ei_or_local, v_ii)` without touching the wavefunction.
   void eval_local_potentials(core::ConstMatrixView R,
@@ -178,6 +185,7 @@ class LocalEnergyEvaluator {
   GenMassTable gen_mass_table_;
   GenErfLocalTable gen_erf_table_;
   EwaldEvaluator ewald_;
+  FDEEvaluator fde_eval_;
 
   double v_ii_obc_ = 0.0;
 };

@@ -42,7 +42,7 @@ std::vector<double> normalize_gto_contraction(int l,
 /// Completely free of spherical polar coordinate singularities at `r = 0` or `x = y = 0`.
 class AOBasis {
  public:
-  AOBasis() = default;
+  explicit AOBasis(bool cartesian = false);
 
   AOBasis(std::vector<GTOShell> shells,
           bool cartesian = false,
@@ -67,6 +67,24 @@ class AOBasis {
                                           const std::vector<double>& exponents,
                                           const std::vector<double>& bas_env_coeffs,
                                           std::size_t n_ctr = 1);
+
+  /// Append a PySCF GTO shell in-place.
+  /// `coeff_mode`:
+  ///   - `"bas_env"` (default): `coeffs` (`[n_prim, n_ctr]` row-major) comes from PySCF
+  ///     `mol._env[ptr_coeff : ptr_coeff + nprim * nctr].reshape(nctr, nprim).T`
+  ///     (already scaled by `gto_norm` and contraction self-overlap; C++ multiplies by
+  ///     `1/sqrt(4*pi)` for `l=0`, `sqrt(3/(4*pi))` for `l=1`, `1.0` for `l>=2`).
+  ///   - `"raw"`: `coeffs` comes from `mol.bas_ctr_coeff(ib)` or unnormalized raw basis weights
+  ///     (C++ applies `normalize_gto_contraction`).
+  ///   - `"norm"`: `coeffs` is already fully normalized (`bas_env * angular_sp_prefactor(l)`).
+  void add_pyscf_shell(const std::array<double, 3>& center_bohr,
+                       int l,
+                       const std::vector<double>& exponents,
+                       const std::vector<double>& coeffs,
+                       std::size_t n_ctr = 1,
+                       bool cartesian = false,
+                       const std::string& coeff_mode = "bas_env",
+                       std::size_t atom_idx = 0);
 
   std::size_t num_ao() const noexcept { return num_ao_; }
   std::size_t num_shells() const noexcept { return shells_.size(); }

@@ -89,6 +89,9 @@ class Trainer {
   /// Provide Hartree-Fock / CISD orbitals (e.g. from PySCF) for pretraining and default anchors.
   void set_scf_spec(ham::ScfSpec spec);
 
+  /// Provide Frozen Density Embedding (FDE) external potential specification before `initialize()`.
+  void set_fde_spec(const ham::FDEPotentialSpec& spec);
+
   /// Provide frozen reference wavefunctions for `basis_anchor` (`k` anchors) or `maxmin_anchor`
   /// (`P` subspace references). Must outlive the Trainer (shared ownership).
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs);
@@ -141,6 +144,7 @@ class Trainer {
   const std::string& save_dir() const noexcept { return save_dir_; }
   std::size_t num_states() const noexcept { return num_states_; }
   bool has_scf() const noexcept { return static_cast<bool>(scf_wf_); }
+  bool has_fde() const noexcept { return fde_spec_.has_value() && fde_spec_->enabled(); }
   const ham::ScfWavefunction* scf_wavefunction() const noexcept { return scf_wf_.get(); }
 
   /// Evaluate mean local energy & variance on the current walkers without updating anything.
@@ -187,6 +191,7 @@ class Trainer {
   std::unique_ptr<net::SymmetryObservableEvaluator> symm_obs_;
 
   std::shared_ptr<ham::ScfWavefunction> scf_wf_;
+  std::optional<ham::FDEPotentialSpec> fde_spec_;
   std::vector<std::shared_ptr<const Wavefunction>> anchor_refs_;
 
   std::unique_ptr<vmc::QmcSampler> sampler_;
