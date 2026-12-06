@@ -162,6 +162,21 @@ void CsvStatsWriter::open(const std::string& csv_path,
     }
   }
 
+  if (schema_.has_spin_pmove) columns_.push_back("spin_pmove");
+  if (schema_.has_ema_energy) columns_.push_back("ema_energy");
+  if (schema_.has_zora_scaled) {
+    columns_.insert(columns_.end(), {"zora_d_ibp", "zora_d", "zora_scaled_energy"});
+  }
+  if (schema_.has_spin_orbit) {
+    columns_.insert(columns_.end(), {"e_so", "sz", "lz", "jz"});
+  }
+  if (schema_.has_bp_so_2e) {
+    columns_.insert(columns_.end(), {"bp_sso", "bp_soo", "bp_so_2e"});
+  }
+  if (schema_.has_breit_pauli) {
+    columns_.insert(columns_.end(), {"bp_mv", "bp_d1", "bp_d2", "bp_ssc", "bp_oo", "bp_total"});
+  }
+
   bool exists_nonempty = false;
   if (append_if_exists) {
     std::ifstream chk(csv_path, std::ios::ate | std::ios::binary);
@@ -226,6 +241,21 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
     for (std::size_t i = 0; i < schema_.symmetry_irreps.size(); ++i) {
       ofs_ << ',' << (i < r.symm_weights.size() ? r.symm_weights[i] : 0.0);
     }
+  }
+  if (schema_.has_spin_pmove) ofs_ << ',' << r.spin_pmove;
+  if (schema_.has_ema_energy) ofs_ << ',' << r.ema_energy;
+  if (schema_.has_zora_scaled) {
+    ofs_ << ',' << r.zora_d_ibp << ',' << r.zora_d << ',' << r.zora_scaled_energy;
+  }
+  if (schema_.has_spin_orbit) {
+    ofs_ << ',' << r.e_so << ',' << r.sz << ',' << r.lz << ',' << r.jz;
+  }
+  if (schema_.has_bp_so_2e) {
+    ofs_ << ',' << r.bp_sso << ',' << r.bp_soo << ',' << r.bp_so_2e;
+  }
+  if (schema_.has_breit_pauli) {
+    ofs_ << ',' << r.bp_mv << ',' << r.bp_d1 << ',' << r.bp_d2
+         << ',' << r.bp_ssc << ',' << r.bp_oo << ',' << r.bp_total;
   }
   ofs_ << '\n';
   if (flush_now) ofs_.flush();

@@ -792,8 +792,256 @@ __global__ void pbc_ewald_local_potentials_kernel(std::size_t B,
 }
 
 // =============================================================================
-// 2. PH & GenECP Cholesky Metric `L_i` + Drift `b_i` + Kinetic Kernels
+// 2. PH, GenECP & ZORA Cholesky Metric `L_i` + Drift `b_i` + Kinetic Kernels
 // =============================================================================
+
+__device__ __forceinline__ void eval_zora_electron_k_gk_w_dev(int na,
+                                                              const double re[3],
+                                                              const double* atom_coords_3a,
+                                                              const double* atom_charges,
+                                                              int pot_kind,
+                                                              int so_screening,
+                                                              double c_light,
+                                                              double mapa_p,
+                                                              const double* yukawa_amps_3a,
+                                                              const double* yukawa_alphas_3a,
+                                                              double& k_out,
+                                                              double gk_out[3],
+                                                              double w_so_out[3]) {
+  constexpr double kTfLen = 0.88534;
+  constexpr double kMolA[3] = {0.35, 0.55, 0.10};
+  constexpr double kMolB[3] = {0.3, 1.2, 6.0};
+
+  double u_max = 0.0;
+  if (pot_kind == 2 && na > 1 && mapa_p > 1.0) {
+    for (int a = 0; a < na; ++a) {
+      const double dx = re[0] - atom_coords_3a[3 * a + 0];
+      const double dy = re[1] - atom_coords_3a[3 * a + 1];
+      const double dz = re[2] - atom_coords_3a[3 * a + 2];
+      const double r = fmax(sqrt(dx * dx + dy * dy + dz * dz), 1e-30);
+      const double z = atom_charges[a];
+      double phi = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        phi += yukawa_amps_3a[3 * a + k] * exp(-yukawa_alphas_3a[3 * a + k] * r);
+      }
+      const double u_a = fmax(z * phi / r, 0.0);
+      if (u_a > u_max) u_max = u_a;
+    }
+  }
+
+  double mapa_denom = 1.0;
+  if (pot_kind == 2 && na > 1 && mapa_p > 1.0 && u_max > 0.0) {
+    double s_pow = 0.0;
+    for (int a = 0; a < na; ++a) {
+      const double dx = re[0] - atom_coords_3a[3 * a + 0];
+      const double dy = re[1] - atom_coords_3a[3 * a + 1];
+      const double dz = re[2] - atom_coords_3a[3 * a + 2];
+      const double r = fmax(sqrt(dx * dx + dy * dy + dz * dz), 1e-30);
+      const double z = atom_charges[a];
+      double phi = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        phi += yukawa_amps_3a[3 * a + k] * exp(-yukawa_alphas_3a[3 * a + k] * r);
+      }
+      const double sc = fmax(z * phi / r, 0.0) / u_max;
+      s_pow += pow(sc, mapa_p);
+    }
+    mapa_denom = pow(s_pow, 1.0 - 1.0 / mapa_p);
+  }
+
+  double v_sum = 0.0;
+  double gv[3] = {0.0, 0.0, 0.0};
+  double gw[3] = {0.0, 0.0, 0.0};
+
+  for (int a = 0; a < na; ++a) {
+    const double dx = re[0] - atom_coords_3a[3 * a + 0];
+    const double dy = re[1] - atom_coords_3a[3 * a + 1];
+    const double dz = re[2] - atom_coords_3a[3 * a + 2];
+    const double r = fmax(sqrt(dx * dx + dy * dy + dz * dz), 1e-30);
+    const double z = atom_charges[a];
+    double v_a = 0.0;
+    double dv_a = 0.0;
+
+    if (pot_kind == 0) {
+      v_a = -z / r;
+      dv_a = z / (r * r);
+    } else if (pot_kind == 1) {
+      const double z_safe = fmax(z, 1.0);
+      const double b_len = kTfLen * pow(z_safe, -1.0 / 3.0);
+      double phi = 0.0, dphi = 0.0;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const double al = kMolB[k] / b_len;
+        const double e = exp(-al * r);
+        phi += kMolA[k] * e;
+        dphi -= kMolA[k] * al * e;
+      }
+      v_a = -z * phi / r;
+      dv_a = z * phi / (r * r) - z * dphi / r;
+    } else {
+      double phi = 0.0, dphi = 0.0;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const double am = yukawa_amps_3a[3 * a + k];
+        const double al = yukawa_alphas_3a[3 * a + k];
+        const double e = exp(-al * r);
+        phi += am * e;
+        dphi -= am * al * e;
+      }
+      v_a = -z * phi / r;
+      dv_a = z * phi / (r * r) - z * dphi / r;
+      if (pot_kind == 2 && na > 1 && mapa_p > 1.0) {
+        if (u_max > 0.0 && mapa_denom > 0.0) {
+          const double sc = fmax(-v_a, 0.0) / u_max;
+          const double w_eul = pow(sc, mapa_p - 1.0) / mapa_denom;
+          v_a *= w_eul;
+          dv_a *= w_eul;
+        } else {
+          v_a = 0.0;
+          dv_a = 0.0;
+        }
+      }
+    }
+
+    v_sum += v_a;
+    const double fac = dv_a / r;
+    gv[0] += fac * dx;
+    gv[1] += fac * dy;
+    gv[2] += fac * dz;
+
+    double lam = 1.0;
+    if (so_screening == 1 && z > 2.0) {
+      const double qp = fmin(2.34, 0.8 * z);
+      const double r0 = 0.20 / fmax(z, 1.0);
+      const double u = r / r0;
+      lam = 1.0 - (qp / z) * (1.0 - exp(-u * u));
+    }
+    const double fac_w = lam * fac;
+    gw[0] += fac_w * dx;
+    gw[1] += fac_w * dy;
+    gw[2] += fac_w * dz;
+  }
+
+  const double c2 = c_light * c_light;
+  const double k_i = c2 / (2.0 * c2 - v_sum);
+  const double k2_c2 = (k_i * k_i) / c2;
+  k_out = k_i;
+  gk_out[0] = k2_c2 * gv[0];
+  gk_out[1] = k2_c2 * gv[1];
+  gk_out[2] = k2_c2 * gv[2];
+  w_so_out[0] = k2_c2 * gw[0];
+  w_so_out[1] = k2_c2 * gw[1];
+  w_so_out[2] = k2_c2 * gw[2];
+}
+
+template <typename T>
+__global__ void compute_zora_fields_kernel(std::size_t B,
+                                           int ne,
+                                           int na,
+                                           const T* R_b_x_d,
+                                           const double* atom_coords_3a,
+                                           const double* atom_charges,
+                                           int pot_kind,
+                                           int so_screening,
+                                           double c_light,
+                                           double mapa_p,
+                                           const double* yukawa_amps_3a,
+                                           const double* yukawa_alphas_3a,
+                                           T* chol_LT_out,
+                                           T* drift_b_out,
+                                           double* u_vec_f64_out,
+                                           double* k_ne_f64_out,
+                                           double* gk_3ne_f64_out,
+                                           double* w_so_3ne_f64_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = B * static_cast<std::size_t>(ne);
+  if (idx >= total) return;
+
+  const T* re_t = R_b_x_d + idx * 3;
+  const double re[3] = {static_cast<double>(re_t[0]),
+                        static_cast<double>(re_t[1]),
+                        static_cast<double>(re_t[2])};
+  double k_i = 0.5;
+  double gk[3]{0.0, 0.0, 0.0};
+  double w_so[3]{0.0, 0.0, 0.0};
+  eval_zora_electron_k_gk_w_dev(na, re, atom_coords_3a, atom_charges, pot_kind, so_screening,
+                                c_light, mapa_p, yukawa_amps_3a, yukawa_alphas_3a, k_i, gk, w_so);
+
+  const double sq = sqrt(fmax(k_i, 1e-300));
+  if (chol_LT_out != nullptr) {
+    T* L = chol_LT_out + idx * 9;
+    L[0] = static_cast<T>(sq); L[1] = T(0);               L[2] = T(0);
+    L[3] = T(0);               L[4] = static_cast<T>(sq); L[5] = T(0);
+    L[6] = T(0);               L[7] = T(0);               L[8] = static_cast<T>(sq);
+  }
+  if (drift_b_out != nullptr) {
+    drift_b_out[idx * 3 + 0] = static_cast<T>(-gk[0]);
+    drift_b_out[idx * 3 + 1] = static_cast<T>(-gk[1]);
+    drift_b_out[idx * 3 + 2] = static_cast<T>(-gk[2]);
+  }
+  if (u_vec_f64_out != nullptr) {
+    u_vec_f64_out[idx * 3 + 0] = -gk[0] / sq;
+    u_vec_f64_out[idx * 3 + 1] = -gk[1] / sq;
+    u_vec_f64_out[idx * 3 + 2] = -gk[2] / sq;
+  }
+  if (k_ne_f64_out != nullptr) k_ne_f64_out[idx] = k_i;
+  if (gk_3ne_f64_out != nullptr) {
+    gk_3ne_f64_out[idx * 3 + 0] = gk[0];
+    gk_3ne_f64_out[idx * 3 + 1] = gk[1];
+    gk_3ne_f64_out[idx * 3 + 2] = gk[2];
+  }
+  if (w_so_3ne_f64_out != nullptr) {
+    w_so_3ne_f64_out[idx * 3 + 0] = w_so[0];
+    w_so_3ne_f64_out[idx * 3 + 1] = w_so[1];
+    w_so_3ne_f64_out[idx * 3 + 2] = w_so[2];
+  }
+}
+
+template <typename T>
+__global__ void compute_scaled_zora_d_ibp_kernel(std::size_t B,
+                                                 int ne,
+                                                 double c_light,
+                                                 const double* k_ne_f64,
+                                                 const T* grad_re_b_x_d,
+                                                 const T* grad_im_b_x_d,
+                                                 T* d_ibp_out) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  const double inv_c2 = 1.0 / (c_light * c_light);
+  double acc = 0.0;
+  for (int i = 0; i < ne; ++i) {
+    const std::size_t ei = b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i);
+    const double ki = k_ne_f64[ei];
+    const double wi = (ki * ki) * inv_c2;
+    double g2 = 0.0;
+#pragma unroll
+    for (int d = 0; d < 3; ++d) {
+      const double gr = static_cast<double>(grad_re_b_x_d[3 * ei + d]);
+      const double gi = (grad_im_b_x_d != nullptr) ? static_cast<double>(grad_im_b_x_d[3 * ei + d]) : 0.0;
+      g2 += gr * gr + gi * gi;
+    }
+    acc += wi * g2;
+  }
+  d_ibp_out[b] = static_cast<T>(acc);
+}
+
+template <typename T>
+__global__ void build_scaled_zora_d_chol_u_kernel(std::size_t total_elecs,
+                                                  double c_light,
+                                                  const double* k_ne_f64,
+                                                  const double* gk_3ne_f64,
+                                                  T* chol_D_out,
+                                                  double* u_D_f64_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_elecs) return;
+  const double ld = fmax(k_ne_f64[idx] / c_light, 1e-300);
+  T* L = chol_D_out + idx * 9;
+  L[0] = static_cast<T>(ld); L[1] = T(0);               L[2] = T(0);
+  L[3] = T(0);               L[4] = static_cast<T>(ld); L[5] = T(0);
+  L[6] = T(0);               L[7] = T(0);               L[8] = static_cast<T>(ld);
+  u_D_f64_out[idx * 3 + 0] = -(2.0 / c_light) * gk_3ne_f64[idx * 3 + 0];
+  u_D_f64_out[idx * 3 + 1] = -(2.0 / c_light) * gk_3ne_f64[idx * 3 + 1];
+  u_D_f64_out[idx * 3 + 2] = -(2.0 / c_light) * gk_3ne_f64[idx * 3 + 2];
+}
 
 __device__ __forceinline__ void horner_val_and_deriv_dev(double s,
                                                          const double* coeffs,
@@ -2067,6 +2315,14 @@ struct ExtractedHamTables {
   std::vector<double> quad_pts;
   std::vector<double> quad_weights;
   std::vector<double> nl_shifts;
+
+  bool zora_active = false;
+  int zora_potential_kind = 0;
+  int zora_so_screening = 0;
+  double zora_c = 137.035999084;
+  double zora_mapa_p = 8.0;
+  std::vector<double> zora_yukawa_amps;
+  std::vector<double> zora_yukawa_alphas;
 };
 
 ExtractedHamTables* make_extracted_from_sys(const SystemSpec& sys);
@@ -2159,6 +2415,15 @@ struct GpuLocalEnergy<T>::Impl {
   DeviceBuffer<double> d_quad_pts;
   DeviceBuffer<double> d_quad_weights;
   DeviceBuffer<double> d_nl_shifts;
+
+  // Relativistic ZORA
+  bool zora_active = false;
+  int zora_potential_kind = 0;
+  int zora_so_screening = 0;
+  double zora_c = 137.035999084;
+  double zora_mapa_p = 8.0;
+  DeviceBuffer<double> d_zora_yukawa_amps;
+  DeviceBuffer<double> d_zora_yukawa_alphas;
 };
 
 namespace {
@@ -2232,6 +2497,11 @@ bool GpuLocalEnergy<T>::is_pbc() const noexcept {
 template <typename T>
 bool GpuLocalEnergy<T>::has_metric_mass() const noexcept {
   return impl_->has_metric_mass;
+}
+
+template <typename T>
+bool GpuLocalEnergy<T>::has_zora() const noexcept {
+  return impl_->zora_active;
 }
 
 template <typename T>
@@ -2373,6 +2643,18 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
   if (!ex.quad_pts.empty()) impl_->d_quad_pts.upload(ex.quad_pts.data(), ex.quad_pts.size());
   if (!ex.quad_weights.empty()) impl_->d_quad_weights.upload(ex.quad_weights.data(), ex.quad_weights.size());
   if (!ex.nl_shifts.empty()) impl_->d_nl_shifts.upload(ex.nl_shifts.data(), ex.nl_shifts.size());
+
+  impl_->zora_active = ex.zora_active;
+  impl_->zora_potential_kind = ex.zora_potential_kind;
+  impl_->zora_so_screening = ex.zora_so_screening;
+  impl_->zora_c = ex.zora_c;
+  impl_->zora_mapa_p = ex.zora_mapa_p;
+  if (!ex.zora_yukawa_amps.empty()) {
+    impl_->d_zora_yukawa_amps.upload(ex.zora_yukawa_amps.data(), ex.zora_yukawa_amps.size());
+  }
+  if (!ex.zora_yukawa_alphas.empty()) {
+    impl_->d_zora_yukawa_alphas.upload(ex.zora_yukawa_alphas.data(), ex.zora_yukawa_alphas.size());
+  }
 }
 
 template <typename T>
@@ -2425,6 +2707,17 @@ void GpuLocalEnergy<T>::eval_metric_chol_and_drift_batch(CudaContext& ctx,
   const std::size_t total = batch_size * static_cast<std::size_t>(impl_->ne);
   const unsigned int threads = 256;
   const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+  if (impl_->zora_active) {
+    compute_zora_fields_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+        batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+        impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+        impl_->zora_potential_kind, impl_->zora_so_screening,
+        impl_->zora_c, impl_->zora_mapa_p,
+        impl_->d_zora_yukawa_amps.data(), impl_->d_zora_yukawa_alphas.data(),
+        d_metric_chol_LT_out, d_drift_b_out, d_u_vec_f64_out,
+        nullptr, nullptr, nullptr);
+    return;
+  }
   compute_metric_chol_and_u_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
       batch_size, impl_->ne, d_R_b_x_d, impl_->d_atom_coords.data(),
       impl_->pbc_enabled, impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
@@ -2434,6 +2727,85 @@ void GpuLocalEnergy<T>::eval_metric_chol_and_drift_batch(CudaContext& ctx,
       impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
       impl_->n_ph_shifts, impl_->d_ph_shifts.data(),
       d_metric_chol_LT_out, d_drift_b_out, d_u_vec_f64_out);
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::eval_zora_fields_batch(CudaContext& ctx,
+                                               std::size_t batch_size,
+                                               const T* d_R_b_x_d,
+                                               double* d_k_ne_f64_out,
+                                               double* d_grad_k_3ne_f64_out,
+                                               double* d_w_so_3ne_f64_out) const {
+  if (batch_size == 0 || impl_->ne == 0 || !impl_->zora_active) return;
+  const std::size_t total = batch_size * static_cast<std::size_t>(impl_->ne);
+  const unsigned int threads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
+  compute_zora_fields_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+      batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+      impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+      impl_->zora_potential_kind, impl_->zora_so_screening,
+      impl_->zora_c, impl_->zora_mapa_p,
+      impl_->d_zora_yukawa_amps.data(), impl_->d_zora_yukawa_alphas.data(),
+      nullptr, nullptr, nullptr,
+      d_k_ne_f64_out, d_grad_k_3ne_f64_out, d_w_so_3ne_f64_out);
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::eval_scaled_zora_d_ibp_batch(CudaContext& ctx,
+                                                     std::size_t batch_size,
+                                                     const T* d_R_b_x_d,
+                                                     const T* d_grad_re_b_x_d,
+                                                     const T* d_grad_im_b_x_d,
+                                                     T* d_d_ibp_out) const {
+  if (batch_size == 0 || d_d_ibp_out == nullptr) return;
+  if (!impl_->zora_active || impl_->ne == 0 || d_grad_re_b_x_d == nullptr) {
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_d_ibp_out, 0, batch_size * sizeof(T), ctx.stream()));
+    return;
+  }
+  DeviceArenaScope scope(ctx.arena());
+  double* d_k = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
+  eval_zora_fields_batch(ctx, batch_size, d_R_b_x_d, d_k, nullptr, nullptr);
+  compute_scaled_zora_d_ibp_kernel<T>
+      <<<static_cast<unsigned int>((batch_size + 255) / 256), 256, 0, ctx.stream()>>>(
+          batch_size, impl_->ne, impl_->zora_c, d_k, d_grad_re_b_x_d, d_grad_im_b_x_d, d_d_ibp_out);
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::eval_scaled_zora_d_op_batch(CudaContext& ctx,
+                                                    std::size_t batch_size,
+                                                    const T* d_R_b_x_d,
+                                                    const GpuJetBatchFn<T>& jet_fn,
+                                                    T* d_d_op_out) const {
+  if (batch_size == 0 || d_d_op_out == nullptr) return;
+  if (!impl_->zora_active || impl_->ne == 0) {
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_d_op_out, 0, batch_size * sizeof(T), ctx.stream()));
+    return;
+  }
+  const std::size_t ne = static_cast<std::size_t>(impl_->ne);
+  const std::size_t D = 3 * ne;
+  const std::size_t total_e = batch_size * ne;
+
+  DeviceArenaScope scope(ctx.arena());
+  double* d_k = ctx.arena().alloc<double>(total_e);
+  double* d_gk = ctx.arena().alloc<double>(batch_size * D);
+  eval_zora_fields_batch(ctx, batch_size, d_R_b_x_d, d_k, d_gk, nullptr);
+
+  T* d_chol_D = ctx.arena().alloc<T>(total_e * 9);
+  double* d_u_D = ctx.arena().alloc<double>(batch_size * D);
+  build_scaled_zora_d_chol_u_kernel<T>
+      <<<static_cast<unsigned int>((total_e + 255) / 256), 256, 0, ctx.stream()>>>(
+          total_e, impl_->zora_c, d_k, d_gk, d_chol_D, d_u_D);
+
+  T* d_s = ctx.arena().alloc<T>(batch_size);
+  T* d_la = ctx.arena().alloc<T>(batch_size);
+  T* d_gt = ctx.arena().alloc<T>(batch_size * D);
+  T* d_lap = ctx.arena().alloc<T>(batch_size);
+  jet_fn(ctx, batch_size, d_R_b_x_d, d_s, d_la, d_gt, d_lap, d_chol_D);
+
+  assemble_kinetic_and_local_kernel<T>
+      <<<static_cast<unsigned int>((batch_size + 255) / 256), 256, 0, ctx.stream()>>>(
+          batch_size, static_cast<int>(D), /*has_metric=*/true, d_gt, d_lap, d_u_D,
+          nullptr, nullptr, d_d_op_out);
 }
 
 namespace {

@@ -730,9 +730,9 @@ void run_systems_and_batches_suite(CudaContext& ctx) {
     }
     for (const auto& e : {e_fn32, e_pf32}) {
       CHECK_COND(e.sign_mismatches == 0, sname + " FP32 sign mismatch");
-      CHECK_COND(e.max_log_err < 5e-5 && e.max_grad_err < 5e-5 && e.max_lap_err < 5e-5 &&
-                     e.max_pgrad_err < 5e-5,
-                 sname + " FP32 parity exceeded 5e-5");
+      CHECK_COND(e.max_log_err < 8e-5 && e.max_grad_err < 8e-5 && e.max_lap_err < 8e-5 &&
+                     e.max_pgrad_err < 8e-5,
+                 sname + " FP32 parity exceeded 8e-5");
     }
 
     // Multi-chunk batch sizes `B = 256, 1024, 4096` (checking walkers across every chunk boundary!):

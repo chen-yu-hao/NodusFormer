@@ -78,6 +78,14 @@ struct TrainStatsSchema {
   bool has_dipole = false;
   bool has_symmetry = false;
   std::vector<std::string> symmetry_irreps;
+
+  // Relativistic & spinor telemetry:
+  bool has_spin_pmove = false;
+  bool has_ema_energy = false;
+  bool has_zora_scaled = false;
+  bool has_spin_orbit = false;
+  bool has_bp_so_2e = false;
+  bool has_breit_pauli = false;
 };
 
 struct TrainStatsRow {
@@ -107,6 +115,26 @@ struct TrainStatsRow {
   double dipole[3]{0.0, 0.0, 0.0};
   double symm_proj = 0.0;
   std::vector<double> symm_weights;
+
+  // Relativistic & spinor telemetry:
+  double spin_pmove = 0.0;
+  double ema_energy = 0.0;
+  double zora_d_ibp = 0.0;
+  double zora_d = 0.0;
+  double zora_scaled_energy = 0.0;
+  double e_so = 0.0;
+  double sz = 0.0;
+  double lz = 0.0;
+  double jz = 0.0;
+  double bp_sso = 0.0;
+  double bp_soo = 0.0;
+  double bp_so_2e = 0.0;
+  double bp_mv = 0.0;
+  double bp_d1 = 0.0;
+  double bp_d2 = 0.0;
+  double bp_ssc = 0.0;
+  double bp_oo = 0.0;
+  double bp_total = 0.0;
 };
 
 class CsvStatsWriter {

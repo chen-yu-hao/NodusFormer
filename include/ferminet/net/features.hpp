@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <vector>
 
 #include "ferminet/core/arena.hpp"
 #include "ferminet/core/jet.hpp"
@@ -19,9 +20,10 @@ struct FeatureLayerConfig {
   FeatureLayerKind kind = FeatureLayerKind::kStandard;
   bool rescale_inputs = false;  ///< `log(1 + r)` rescaling (`r_ae` & `r_ee` in OBC; `r_ae` only in PBC)
   bool include_r_ae = true;     ///< PBC only: set false for homogeneous electron gas / ghost atoms
+  bool zora_features = false;   ///< Append `[log(1 + Z_A r_ae), Z_A ae / (1 + Z_A r_ae)]` (`make_zora_features`)
 };
 
-/// Precomputed constants and dimension metadata for OBC / PBC input feature construction.
+/// Precomputed constants and dimension metadata for OBC / PBC / ZORA input feature construction.
 struct FeatureLayerSpec {
   FeatureLayerConfig cfg{};
   std::size_t natoms = 0;
@@ -29,6 +31,7 @@ struct FeatureLayerSpec {
   std::size_t ndim = 3;
   std::size_t d1_in = 0;  ///< 1-electron feature dim per electron
   std::size_t d2_in = 0;  ///< 2-electron feature dim per pair `(i, j)`
+  std::vector<double> z_scale;  ///< `[natoms]` `max(charge_A, 1.0)` for `zora_features`
 
   // PBC precomputed matrices (row-major 3x3):
   std::array<double, 9> lattice{1, 0, 0, 0, 1, 0, 0, 0, 1};       ///< `L` (cols = lattice vectors)

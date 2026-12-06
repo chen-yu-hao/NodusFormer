@@ -6,6 +6,7 @@ add_library(ferminet_cuda_net STATIC
   src/cuda/net_envelopes_orbitals.cu
   src/cuda/net_ferminet.cu
   src/cuda/net_psiformer.cu
+  src/cuda/spinor.cu
 )
 
 target_include_directories(ferminet_cuda_net

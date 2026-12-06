@@ -12,7 +12,8 @@
 
 - **Wavefunctions (`ferminet_net`, `ferminet_cuda_net`)**: `FermiNet` (full/block determinants, SchNet $e$-$e$ & $e$-$I$ convolutions, separate spin channels) and `Psiformer` (self-attention + LayerNorm + GeLU/tanh MLP), isotropic/diagonal/full/STO/PBC-multiwave envelopes, `simple_ee` Jastrow, complex wavefunctions ($\ln|\Psi| + i\varphi$), and $C_3 / D_{6h}$ point-group symmetry projection.
 - **Forward-Laplacian AD & VJP (`ferminet_core`, `ferminet_cuda_core`)**: Stacked `(3N_e + 2)` Forward-Laplacian `Jet` (plus `5`-plane relative $e$-$e$ stream propagation), CUDA Warp-Slater (`__shfl_sync` for $N \le 32$ with `FP64` internal LU/trace promotion) + cuSOLVER fallback, analytical reverse-mode parameter VJP, and auto-chunked persistent `256 MiB` `DeviceArena`.
-- **Hamiltonians & Native SCF (`ferminet_ham`, `ferminet_cuda_ham`)**: All-electron OBC Coulomb, 3D periodic Ewald summation, nonlocal pseudopotentials (`ccECP` & `bfd` tables + Gaussian `GenECP`, randomized icosahedral quadrature with fast single-electron updates), Pseudo-Hamiltonians, and built-in STO-3G RHF/ROHF solver (`ScfWavefunction` & GPU `GpuScfTarget<T>`) with zero PySCF runtime dependency.
+- **Hamiltonians & Native SCF (`ferminet_ham`, `ferminet_cuda_ham`)**: All-electron OBC Coulomb, 3D periodic Ewald summation, nonlocal pseudopotentials (`ccECP` & `bfd` tables + Gaussian `GenECP`, randomized icosahedral quadrature with fast single-electron updates), Pseudo-Hamiltonians, **all-electron scalar ZORA & Scaled ZORA** (`nuclear`, Molière `screened`, 92-element Salvat 3-Yukawa `atomic` $L_8$-MAPA & `atomic_sapa`), **two-component ZORA + Spin-Orbit (`zora_so` + Boettger SNSO)**, **two-component relativistic `SO-ECP` (`AREP + SOREP`)**, **explicit 2e Breit–Pauli `SSO + SOO` (`bp_so_2e`)**, and built-in STO-3G RHF/ROHF/GHF solver + zero-JAX PySCF bridge (`nodusformer_relativistic`).
+- **Two-Component Spinor Networks & Symmetry Projectors (`ferminet_net`, `ferminet_cuda_net`)**: `SpinorPsiformer` & `SpinorFermiNet` (`discrete` & `continuous` spin, `simple_ee` & $SO(3)\times SU(2)$-invariant `spatial_ee` Jastrow, `(r/(r+\rho))^s` nuclear singularity, hyperboloid $s_{1/2}$ + Padé–Thomson $p_{1/2}$ cusps, `zora_features`), cyclic $C_K$ $M_J$ projection, chiral `T`/`O`/`D4_A2` $J$-projection, spatial parity projection, $2^N$ spin-marginalized & $2\times 2$ Woodbury GPU MCMC, and complex Wirtinger `KFAC` + `P-SPRING`.
 - **Samplers & Objectives (`ferminet_vmc`, `ferminet_cuda_ham`)**: Legacy & modern RWMH, multiscale RWMH, UNR-MALA (Barker / TULA drift damping), MTM single-electron sweeps, hybrid kernels, adaptive SMC, VMC energy loss (mean/median TV clipping), WQMC, multi-state ensemble (`vmc_overlap`), and `BasisAnchor` / Stiefel `MaxMinAnchor` excited-state penalties.
 - **Optimizers & Checkpointing (`ferminet_opt`, `ferminet_cuda_opt`)**: `Adam`, `LAMB`, native block-Kronecker `KFAC` (`FP64`-damped Cholesky inverse), `P-SPRING` (dense cuBLAS/MKL Gram, memory-bounded streaming/column-sharded `step_column_sharded` for $>12\text{ GiB}$ Jacobians, Nyström + RNC), `K-SPRING`, `EK-SPRING`, CSV telemetry, and **bidirectional CPU ↔ GPU `.npz` checkpoint interchangeability**.
 - **Interfaces**: Standalone `ferminet_cli` (`--device=cpu|cuda --precision=fp32|tf32|fp64`), C++17 `Trainer` / `GpuTrainer`, and GIL-releasing `pybind11` module `ferminet_cpp`.
@@ -27,9 +28,10 @@ NodusFormer/
 ├── cmake/                      # Modular CPU & CUDA target definitions + pybind11 bindings
 ├── include/ferminet/           # Public C++17 & CUDA headers (core, net, ham, vmc, opt, train, cuda)
 ├── src/                        # CPU & CUDA (.cu) implementations, ferminet_cli, pybind11 module
-├── tests/                      # 7 CPU + 5 CUDA CTest suites + JAX golden & H2H benchmark harnesses
+├── python/                     # Zero-JAX PySCF relativistic SCF / SO-ECP / 2c-GHF bridge
+├── tests/                      # 8 CPU + 6 CUDA CTest suites + JAX golden & H2H benchmark harnesses
 │   └── golden/                 # generate_goldens.py, h2h_{,gpu_}bench.py, convergence_{,gpu_}bench.py, data/
-└── docs/                       # Subsystem specs, CPU benchmark_report.md & GPU gpu_benchmark_report.md
+└── docs/                       # Subsystem specs, relativistic.md, CPU & GPU benchmark reports
 ```
 
 | Target | Backend | Description |
@@ -51,7 +53,7 @@ cmake -S . -B build_cuda -DCMAKE_BUILD_TYPE=Release \
   -DFERMINET_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
 cmake --build build_cuda -j$(nproc)
 
-# Run all 12 CTest suites (7 host + 5 CUDA suites)
+# Run all 14 CTest suites (8 host + 6 CUDA suites)
 ctest --test-dir build_cuda --output-on-failure
 ```
 
@@ -160,10 +162,20 @@ Complete methodology, `FP64`/`FP32` parity across all 14 `(system, arch)` combin
 | **`C_ccecp` ($4e$, `-5.41751 Ha`)** | `750` `P-SPRING` (icosahedron-12 ECP) | `76.16 s` (`-5.41202 Ha`) | **`18.94 s` (`-5.41413 Ha`)** | **`4.02×`** (`1.60×` steady) |
 | **`CH4` ($10e$, `-40.5140 Ha`)** | `300` STO-3G HF + `350` `P-SPRING` | `69.40 s` (`-40.3160 Ha`) | **`31.81 s` (`-39.9904 Ha`)** | **`2.18×`** |
 
+### 3. Relativistic & Two-Component Spinor GPU Speedups (`NVIDIA H200` vs `28c` Xeon CPU)
+
+| Relativistic Workload (`1.66M–1.91M` params, `0 s` JIT) | `28c` Xeon CPU (`w/s`) | **H200 `FP64` (`w/s`)** | **H200 `FP32` (`w/s`)** | **H200 Speedup vs `28c` CPU** |
+|---|---:|---:|---:|---:|
+| **`Ne` Scalar ZORA + Scaled ZORA `P-SPRING` (`ne_zora`, $10e$)** | `207` (`E_L`: `1,075`) | **`2,221`** (`E_L`: **`8,285`**) | **`2,089`** (`E_L`: **`10,728`**) | **`10.7×` step / `26.6×` `log_psi` / `10.0×` `E_L`** |
+| **`B` 2c `ZORA+SOC` ($2^5$ Spin-Marginalized `P-SPRING`, $5e$)** | `67` (`VJP`: `555`) | **`285`** (`VJP`: **`2,581`**) | **`249`** (`VJP`: **`4,633`**) | **`4.3×` step / `28.1×` `log_psi` / `8.3×` `VJP`** |
+| **`Ne` 2c `ZORA+SOC` (Woodbury Spin-MCMC + `P-SPRING`, $10e$)** | `66` (`E_L`: `451`) | **`639`** (`E_L`: **`6,446`**) | **`418`** (`E_L`: **`7,460`**) | **`9.7×` step / `91.8×` `log_psi` / `16.5×` `E_L`** |
+| **`Pb` 2c `SO-ECP` (`crenbl` 26-pt Lebedev + `P-SPRING`, $14e$ val)** | `14.7` (`E_L`: `24.5`) | **`237.9`** (`E_L`: **`368.4`**) | **`219.5`** (`E_L`: **`425.2`**) | **`16.2×` step / `59.7×` `log_psi` / `17.4×` `E_L`** |
+
 ---
 
 ## Documentation & Subsystem Specifications
 
+- [`docs/relativistic.md`](docs/relativistic.md) — Scalar ZORA, Scaled ZORA, 2c `zora_so`, `SO-ECP`, 2c spinor networks, symmetry projectors, `bp_so_2e`, and CUDA GPU acceleration
 - [`docs/gpu_benchmark_report.md`](docs/gpu_benchmark_report.md) — RTX 4090 CUDA verification, `FP64`/`FP32` parity, 3-way throughput (`B = 256, 1024, 4096`), and GPU convergence report
 - [`docs/benchmark_report.md`](docs/benchmark_report.md) — `28`-core & `56`-core Xeon CPU verification, `float64` parity, and CPU convergence report
 - [`docs/jax_baseline.md`](docs/jax_baseline.md) — Reference JAX `0.9.2` + `folx` baseline profiling and bottleneck breakdown

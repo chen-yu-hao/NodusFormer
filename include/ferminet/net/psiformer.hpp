@@ -30,6 +30,12 @@ struct PsiformerConfig {
   std::size_t heads_dim = 64;
   std::vector<std::size_t> mlp_hidden_dims{256};
   bool use_layer_norm = false;
+  std::string norm_type;             ///< `""` (use `use_layer_norm`), `"none"`, `"layer"`, or `"rms"`
+  std::string norm_position = "post";///< `"post"` or `"pre"`
+  bool final_norm = false;
+  bool mlp_linear_out = false;
+  double residual_init_scale = 1.0;
+  bool zora_envelope_init = false;
 
   std::vector<double> state_scale{};
 };
@@ -104,7 +110,10 @@ class PsiformerWavefunction final : public Wavefunction {
                               core::Arena& arena,
                               KfacBlockAccumulator* kfac_acc = nullptr) const override;
 
-  bool supports_single_electron() const noexcept override { return cfg_.num_layers >= 1; }
+  bool supports_single_electron() const noexcept override {
+    return cfg_.num_layers >= 1 && norm_kind_ != 2 && !pre_norm_ && !use_final_norm_ &&
+           !cfg_.mlp_linear_out;
+  }
 
   std::unique_ptr<SingleElectronState> init_single_electron(core::ConstMatrixView R,
                                                             core::Arena& arena) const override;
@@ -148,11 +157,18 @@ class PsiformerWavefunction final : public Wavefunction {
   };
 
   struct LayerNormRef {
+    bool has_offset = true;
     std::size_t off_offset = 0;
     std::size_t off_scale = 0;
     std::size_t blk_offset = 0;
     std::size_t blk_scale = 0;
   };
+
+  int norm_kind() const noexcept { return norm_kind_; }
+  bool pre_norm() const noexcept { return pre_norm_; }
+  bool post_norm() const noexcept { return post_norm_; }
+  bool use_final_norm() const noexcept { return use_final_norm_; }
+  const LayerNormRef& final_ln_ref() const noexcept { return final_ln_ref_; }
 
  private:
   void eval_equivariant_primal(const RawCoordFeatures& raw,
@@ -187,7 +203,13 @@ class PsiformerWavefunction final : public Wavefunction {
   LinearRef embed_ref_;
   std::vector<AttentionRef> attn_refs_;
   std::vector<std::pair<LayerNormRef, LayerNormRef>> ln_refs_;
+  LayerNormRef final_ln_ref_;
   std::vector<std::vector<LinearRef>> mlp_refs_;
+
+  int norm_kind_ = 0;  ///< `0` = none, `1` = layer, `2` = rms
+  bool pre_norm_ = false;
+  bool post_norm_ = false;
+  bool use_final_norm_ = false;
 
   std::vector<ParamBlockMeta> blocks_;
   std::vector<double> theta_;

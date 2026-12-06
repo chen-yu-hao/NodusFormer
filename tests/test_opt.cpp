@@ -419,8 +419,12 @@ class FiveBlockSyntheticWavefunction final : public Wavefunction {
 // Test 1: JAX Float64 Golden `spring_step_update` Parity (< 1e-10)
 // =============================================================================
 
+#ifndef FERMINET_GOLDEN_DIR
+#define FERMINET_GOLDEN_DIR "../tests/golden/data"
+#endif
+
 void test_golden_spring_step_update() {
-  const std::string golden_base = "/data2/lyl/VMC/ferminet_cpp/tests/golden/data/spring_step_update";
+  const std::string golden_base = std::string(FERMINET_GOLDEN_DIR) + "/spring_step_update";
   const GoldenSuite gs = GoldenSuite::load(golden_base);
 
   const auto& p0_flat = gs.tensors.at("param_init_flat");
@@ -1056,7 +1060,7 @@ void test_config_checkpoint_and_stats() {
   }
 
   // 8d. `.npz` Checkpointer round-trip, `t_init = t + 1`, walker resize & cross-optimizer fallback:
-  const std::string tmp_dir = "/data2/lyl/VMC/ferminet_cpp/build_opt/tmp_ckpt_test";
+  const std::string tmp_dir = "./tmp_ckpt_test";
   std::filesystem::remove_all(tmp_dir);
   {
     CheckpointPayload pay;
@@ -1160,7 +1164,7 @@ void test_config_checkpoint_and_stats() {
 
 void bench_optimizers() {
   // 1. Golden LiH (`B=8, P=2282`) P-SPRING solver latency:
-  const GoldenSuite gs = GoldenSuite::load("/data2/lyl/VMC/ferminet_cpp/tests/golden/data/spring_step_update");
+  const GoldenSuite gs = GoldenSuite::load(std::string(FERMINET_GOLDEN_DIR) + "/spring_step_update");
   const auto& p0 = gs.tensors.at("param_init_flat");
   const auto& el0 = gs.tensors.at("step0_inputs/local_energy");
   const auto& O0 = gs.tensors.at("step0_inputs/O_raw");

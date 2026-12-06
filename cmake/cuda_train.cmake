@@ -41,3 +41,10 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   add_test(NAME test_cuda_train_e2e COMMAND test_cuda_train_e2e)
   set_tests_properties(test_cuda_train_e2e PROPERTIES TIMEOUT 3600)
 endif()
+
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_relativistic.cpp")
+  add_executable(test_cuda_relativistic tests/test_cuda_relativistic.cpp)
+  target_link_libraries(test_cuda_relativistic PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_relativistic COMMAND test_cuda_relativistic)
+  set_tests_properties(test_cuda_relativistic PROPERTIES TIMEOUT 3600)
+endif()

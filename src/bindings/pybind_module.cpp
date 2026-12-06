@@ -5,17 +5,23 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ferminet/core/parallel.hpp"
 #include "ferminet/ham/gto.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
+#include "ferminet/ham/relativistic.hpp"
 #include "ferminet/ham/scf.hpp"
 #include "ferminet/net/ferminet.hpp"
 #include "ferminet/net/psiformer.hpp"
+#include "ferminet/net/spinor.hpp"
 #include "ferminet/opt/config.hpp"
 #include "ferminet/opt/optimizers.hpp"
 #include "ferminet/train/trainer.hpp"
@@ -26,7 +32,9 @@
 #include "ferminet/cuda/ham_vmc.hpp"
 #include "ferminet/cuda/net.hpp"
 #include "ferminet/cuda/opt.hpp"
+#include "ferminet/cuda/relativistic.hpp"
 #include "ferminet/cuda/runtime.hpp"
+#include "ferminet/cuda/spinor.hpp"
 #include "ferminet/cuda/trainer.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
 #endif
@@ -87,6 +95,24 @@ py::dict step_stats_dict(const train::TrainStepStats& s) {
   d["state_energies"] = s.state_energies;
   d["penalty"] = s.penalty;
   d["s2"] = s.s2;
+  d["spin_pmove"] = s.spin_pmove;
+  d["ema_energy"] = s.ema_energy;
+  d["zora_d_ibp"] = s.zora_d_ibp;
+  d["zora_d"] = s.zora_d;
+  d["zora_scaled_energy"] = s.zora_scaled_energy;
+  d["e_so"] = s.e_so;
+  d["sz"] = s.sz;
+  d["lz"] = s.lz;
+  d["jz"] = s.jz;
+  d["bp_sso"] = s.bp_sso;
+  d["bp_soo"] = s.bp_soo;
+  d["bp_so_2e"] = s.bp_so_2e;
+  d["bp_mv"] = s.bp_mv;
+  d["bp_d1"] = s.bp_d1;
+  d["bp_d2"] = s.bp_d2;
+  d["bp_ssc"] = s.bp_ssc;
+  d["bp_oo"] = s.bp_oo;
+  d["bp_total"] = s.bp_total;
   return d;
 }
 
@@ -128,6 +154,7 @@ net::EnvelopeKind parse_envelope(const std::string& n) {
 }
 
 net::JastrowKind parse_jastrow(const std::string& n) {
+  if (n == "spatial_ee") return net::JastrowKind::kSpatialEE;
   if (n == "simple_ee") return net::JastrowKind::kSimpleEE;
   if (n == "none") return net::JastrowKind::kNone;
   throw std::invalid_argument("unknown jastrow: " + n);
@@ -184,6 +211,17 @@ struct PyGpuFermiNet final : PyGpuWavefunction<T> {};
 
 template <typename T>
 struct PyGpuPsiformer final : PyGpuWavefunction<T> {};
+
+template <typename T>
+struct PyGpuSpinorWavefunction final : PyGpuWavefunction<T> {
+  cuda::GpuSpinorWavefunction<T>* spinor = nullptr;
+};
+
+template <typename T>
+struct PyGpuRelativisticEngine {
+  std::shared_ptr<cuda::CudaContext> ctx;
+  std::unique_ptr<cuda::GpuRelativisticEngine<T>> eng;
+};
 
 template <typename T>
 struct PyGpuLocalEnergy {
@@ -660,6 +698,180 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              }
              return opt_stats_dict(st);
            }, py::arg("wf"), py::arg("walkers"), py::arg("local_energy"));
+
+  const std::string sp_wf_name = "GpuSpinorWavefunction" + sfx;
+  const std::string rel_eng_name = "GpuRelativisticEngine" + sfx;
+
+  py::class_<PyGpuSpinorWavefunction<T>, PyGpuWavefunction<T>,
+             std::shared_ptr<PyGpuSpinorWavefunction<T>>>(m, sp_wf_name.c_str())
+      .def(py::init([](const net::SpinorWavefunction& cpu_wf,
+                       std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuSpinorWavefunction<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             auto g = std::make_unique<cuda::GpuSpinorWavefunction<T>>(*h->ctx, cpu_wf);
+             h->spinor = g.get();
+             h->wf = std::move(g);
+             return h;
+           }),
+           py::arg("cpu_wf"), py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+      .def("log_psi_with_spins", [](const PyGpuSpinorWavefunction<T>& w, F64Array pos, F64Array spins) {
+             const std::size_t D = w.spinor->system().coord_dim();
+             const std::size_t ne = w.spinor->system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             if (S.rows() != B) throw std::invalid_argument("spins batch size mismatch");
+             F64Array ph(static_cast<py::ssize_t>(B)), la(static_cast<py::ssize_t>(B));
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D);
+               cuda::DeviceBuffer<double> d_S(B * ne), d_ph(B), d_la(B);
+               upload_from_f64(*w.ctx, X.data(), B * D, d_R);
+               d_S.upload(S.data(), B * ne, w.ctx->stream());
+               w.spinor->eval_log_psi_with_spins_fp64_batch(
+                   *w.ctx, B, d_R.data(), d_S.data(), d_ph.data(), d_la.data());
+               d_ph.download(ph.mutable_data(), B, w.ctx->stream());
+               d_la.download(la.mutable_data(), B, w.ctx->stream());
+               w.ctx->synchronize();
+             }
+             return py::make_tuple(ph, la);
+           }, py::arg("positions"), py::arg("spins"))
+      .def("jet_with_spins", [](const PyGpuSpinorWavefunction<T>& w, F64Array pos, F64Array spins) {
+             const std::size_t D = w.spinor->system().coord_dim();
+             const std::size_t ne = w.spinor->system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             if (S.rows() != B) throw std::invalid_argument("spins batch size mismatch");
+             F64Array ph(static_cast<py::ssize_t>(B)), la(static_cast<py::ssize_t>(B)),
+                      lr(static_cast<py::ssize_t>(B)), li(static_cast<py::ssize_t>(B));
+             F64Array gr({static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)}),
+                      gi({static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)});
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D);
+               cuda::DeviceBuffer<double> d_S(B * ne), d_ph(B), d_la(B), d_gr(B * D), d_gi(B * D),
+                                          d_lr(B), d_li(B);
+               upload_from_f64(*w.ctx, X.data(), B * D, d_R);
+               d_S.upload(S.data(), B * ne, w.ctx->stream());
+               w.spinor->eval_jet_with_spins_fp64_batch(
+                   *w.ctx, B, d_R.data(), d_S.data(), d_ph.data(), d_la.data(),
+                   d_gr.data(), d_gi.data(), d_lr.data(), d_li.data());
+               d_ph.download(ph.mutable_data(), B, w.ctx->stream());
+               d_la.download(la.mutable_data(), B, w.ctx->stream());
+               d_gr.download(gr.mutable_data(), B * D, w.ctx->stream());
+               d_gi.download(gi.mutable_data(), B * D, w.ctx->stream());
+               d_lr.download(lr.mutable_data(), B, w.ctx->stream());
+               d_li.download(li.mutable_data(), B, w.ctx->stream());
+               w.ctx->synchronize();
+             }
+             return py::make_tuple(ph, la, gr, gi, lr, li);
+           }, py::arg("positions"), py::arg("spins"))
+      .def("param_grad_complex", [](const PyGpuSpinorWavefunction<T>& w, F64Array pos, F64Array spins) {
+             const std::size_t D = w.spinor->system().coord_dim();
+             const std::size_t ne = w.spinor->system().num_electrons();
+             const std::size_t P = w.spinor->num_params();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             if (S.rows() != B) throw std::invalid_argument("spins batch size mismatch");
+             F64Array ore({static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(P)}),
+                      oim({static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(P)});
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D), d_Or(B * P), d_Oi(B * P);
+               cuda::DeviceBuffer<double> d_S(B * ne);
+               upload_from_f64(*w.ctx, X.data(), B * D, d_R);
+               d_S.upload(S.data(), B * ne, w.ctx->stream());
+               w.spinor->eval_param_grad_complex_batch(
+                   *w.ctx, B, d_R.data(), d_S.data(), nullptr, nullptr, nullptr,
+                   d_Or.matrix_view(B, P), d_Oi.matrix_view(B, P));
+               download_to_f64(*w.ctx, d_Or, B * P, ore.mutable_data());
+               download_to_f64(*w.ctx, d_Oi, B * P, oim.mutable_data());
+             }
+             return py::make_tuple(ore, oim);
+           }, py::arg("positions"), py::arg("spins"));
+
+  py::class_<PyGpuRelativisticEngine<T>, std::shared_ptr<PyGpuRelativisticEngine<T>>>(
+      m, rel_eng_name.c_str())
+      .def(py::init([](const ham::LocalEnergyEvaluator& cpu_ham,
+                       std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuRelativisticEngine<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->eng = std::make_unique<cuda::GpuRelativisticEngine<T>>(*h->ctx, cpu_ham);
+             return h;
+           }),
+           py::arg("cpu_ham"), py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+      .def("zora_so_energy", [](const PyGpuRelativisticEngine<T>& h,
+                                const PyGpuSpinorWavefunction<T>& w, F64Array pos, F64Array spins) {
+             const std::size_t D = w.spinor->system().coord_dim();
+             const std::size_t ne = w.spinor->system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             F64Array er(static_cast<py::ssize_t>(B)), ei(static_cast<py::ssize_t>(B));
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D);
+               cuda::DeviceBuffer<double> d_S(B * ne), d_er(B), d_ei(B);
+               upload_from_f64(*h.ctx, X.data(), B * D, d_R);
+               d_S.upload(S.data(), B * ne, h.ctx->stream());
+               h.eng->eval_zora_so_energy_batch(
+                   *h.ctx, *w.spinor, B, d_R.data(), d_S.data(), d_er.data(), d_ei.data());
+               d_er.download(er.mutable_data(), B, h.ctx->stream());
+               d_ei.download(ei.mutable_data(), B, h.ctx->stream());
+               h.ctx->synchronize();
+             }
+             return py::make_tuple(er, ei);
+           }, py::arg("wf"), py::arg("positions"), py::arg("spins"))
+      .def("so_ecp_energy", [](const PyGpuRelativisticEngine<T>& h,
+                               const PyGpuSpinorWavefunction<T>& w, F64Array pos, F64Array spins,
+                               std::uint64_t seed, std::uint64_t step) {
+             const std::size_t D = w.spinor->system().coord_dim();
+             const std::size_t ne = w.spinor->system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             F64Array er(static_cast<py::ssize_t>(B)), ei(static_cast<py::ssize_t>(B));
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D);
+               cuda::DeviceBuffer<double> d_S(B * ne), d_er(B), d_ei(B);
+               upload_from_f64(*h.ctx, X.data(), B * D, d_R);
+               d_S.upload(S.data(), B * ne, h.ctx->stream());
+               h.eng->eval_so_ecp_energy_batch(
+                   *h.ctx, *w.spinor, B, d_R.data(), d_S.data(), seed, step,
+                   d_er.data(), d_ei.data());
+               d_er.download(er.mutable_data(), B, h.ctx->stream());
+               d_ei.download(ei.mutable_data(), B, h.ctx->stream());
+               h.ctx->synchronize();
+             }
+             return py::make_tuple(er, ei);
+           }, py::arg("wf"), py::arg("positions"), py::arg("spins"), py::arg("seed") = 42, py::arg("step") = 0)
+      .def("bp_so_2e_observable", [](const PyGpuRelativisticEngine<T>& h,
+                                     const PyGpuSpinorWavefunction<T>& w, F64Array pos, F64Array spins,
+                                     double switch_width, bool marginalize_spins) {
+             const std::size_t D = w.spinor->system().coord_dim();
+             const std::size_t ne = w.spinor->system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             F64Array obs({static_cast<py::ssize_t>(B), py::ssize_t(3)});
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D);
+               cuda::DeviceBuffer<double> d_S(B * ne), d_o(B * 3);
+               upload_from_f64(*h.ctx, X.data(), B * D, d_R);
+               d_S.upload(S.data(), B * ne, h.ctx->stream());
+               h.eng->eval_bp_so_2e_observable_batch(
+                   *h.ctx, *w.spinor, B, d_R.data(), d_S.data(), switch_width,
+                   marginalize_spins, d_o.data());
+               d_o.download(obs.mutable_data(), B * 3, h.ctx->stream());
+               h.ctx->synchronize();
+             }
+             return obs;
+           }, py::arg("wf"), py::arg("positions"), py::arg("spins"),
+           py::arg("switch_width") = 0.0, py::arg("marginalize_spins") = false);
 }
 
 #endif  // FERMINET_HAS_CUDA_TRAIN
@@ -667,6 +879,16 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
 }  // namespace
 
 PYBIND11_MODULE(ferminet_cpp, m) {
+#if defined(__linux__) && defined(FERMINET_USE_MKL)
+  // Promote split Intel MKL shared libraries from Python's default `RTLD_LOCAL` to `RTLD_GLOBAL`
+  // so `libmkl_core.so`'s internal `dlopen("libmkl_avx512.so")` resolves MKL service symbols.
+  for (const char* soname : {"libmkl_core.so.2", "libmkl_gnu_thread.so.2",
+                             "libmkl_sequential.so.2", "libmkl_intel_lp64.so.2",
+                             "libmkl_core.so", "libmkl_gnu_thread.so",
+                             "libmkl_sequential.so", "libmkl_intel_lp64.so"}) {
+    (void)dlopen(soname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+  }
+#endif
   m.doc() = "ferminet_cpp: high-performance C++/CUDA FermiNet & Psiformer VMC (AVX-512 + MKL + CUDA sm_89)";
   m.def("max_threads", &core::max_threads, "Number of OpenMP walker threads");
 #ifdef FERMINET_HAS_CUDA_TRAIN
@@ -731,6 +953,14 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            }, py::arg("key"), py::arg("value"), "Dotted-key override, e.g. cfg.set('optim.optimizer', 'spring')")
       .def("validate", [](const opt::FermiNetConfig& c) { c.validate(); })
       .def("system_spec", [](const opt::FermiNetConfig& c) { return c.system.to_system_spec(); })
+      .def("set_system", [](opt::FermiNetConfig& c, const SystemSpec& s) {
+             c.system.molecule = s.atoms;
+             c.system.electrons = s.nspins;
+             c.system.ndim = s.ndim;
+             c.system.units = "bohr";
+             c.system.pbc_lattice = s.pbc;
+             c.sync_subconfigs();
+           }, py::arg("system"))
       .def_readwrite("batch_size", &opt::FermiNetConfig::batch_size)
       .def("__repr__", &opt::FermiNetConfig::to_json);
 
@@ -858,6 +1088,42 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("complex_output") = false, py::arg("rescale_inputs") = false, py::arg("states") = 0,
            py::arg("seed") = 42);
 
+  py::class_<ham::GTOShell>(m, "GTOShell")
+      .def_static("from_raw", [](std::size_t atom_idx, std::array<double, 3> center, int l,
+                                 std::vector<double> exps, std::vector<double> raw_coeffs,
+                                 std::size_t n_ctr) {
+             return ham::AOBasis::make_shell_from_raw(atom_idx, center, l, exps, raw_coeffs, n_ctr);
+           },
+           py::arg("atom_idx"), py::arg("center"), py::arg("l"), py::arg("exponents"),
+           py::arg("raw_coeffs"), py::arg("n_ctr") = 1)
+      .def_static("from_bas_env", [](std::size_t atom_idx, std::array<double, 3> center, int l,
+                                     std::vector<double> exps, std::vector<double> bas_env_coeffs,
+                                     std::size_t n_ctr) {
+             return ham::AOBasis::make_shell_from_bas_env(atom_idx, center, l, exps, bas_env_coeffs, n_ctr);
+           },
+           py::arg("atom_idx"), py::arg("center"), py::arg("l"), py::arg("exponents"),
+           py::arg("bas_env_coeffs"), py::arg("n_ctr") = 1);
+
+  py::class_<ham::AOBasis>(m, "AOBasis")
+      .def(py::init<std::vector<ham::GTOShell>, bool>(),
+           py::arg("shells"), py::arg("cartesian") = false)
+      .def_static("sto3g", &ham::AOBasis::sto3g, py::arg("system"), py::arg("cartesian") = false)
+      .def_property_readonly("num_ao", &ham::AOBasis::num_ao)
+      .def_property_readonly("num_shells", &ham::AOBasis::num_shells)
+      .def_property_readonly("is_cartesian", &ham::AOBasis::is_cartesian)
+      .def("eval_ao_batch", [](const ham::AOBasis& b, F64Array pts_n_x_3) {
+             const core::ConstMatrixView P = as_matrix(pts_n_x_3, 3);
+             const std::size_t N = P.rows();
+             const std::size_t nao = b.num_ao();
+             F64Array out({static_cast<py::ssize_t>(N), static_cast<py::ssize_t>(nao)});
+             core::MatrixView<double> M(out.mutable_data(), N, nao);
+             {
+               py::gil_scoped_release nogil;
+               b.eval_ao_batch(P, M);
+             }
+             return out;
+           }, py::arg("points"));
+
   py::class_<ham::ScfWavefunction, Wavefunction, std::shared_ptr<ham::ScfWavefunction>>(m, "ScfWavefunction")
       .def(py::init([](const SystemSpec& sys, F64Array mo_alpha, py::object mo_beta) {
              ham::ScfSpec spec;
@@ -875,19 +1141,286 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              return std::make_shared<ham::ScfWavefunction>(std::move(spec));
            }),
            py::arg("system"), py::arg("mo_coeff_alpha"), py::arg("mo_coeff_beta") = py::none(),
-           "Hartree-Fock Slater determinant on the built-in STO-3G basis (PySCF 'sto-3g' AO order)");
+           "Hartree-Fock Slater determinant on the built-in STO-3G basis (PySCF 'sto-3g' AO order)")
+      .def(py::init([](const SystemSpec& sys, const ham::AOBasis& basis, F64Array mo_alpha, py::object mo_beta) {
+             ham::ScfSpec spec;
+             spec.system = sys;
+             spec.basis = basis;
+             if (mo_alpha.ndim() != 2) throw std::invalid_argument("mo_coeff_alpha must be [nao, nmo]");
+             spec.mo_coeff_alpha.resize({static_cast<std::size_t>(mo_alpha.shape(0)), static_cast<std::size_t>(mo_alpha.shape(1))}, false);
+             std::copy(mo_alpha.data(), mo_alpha.data() + mo_alpha.size(), spec.mo_coeff_alpha.data());
+             if (!mo_beta.is_none()) {
+               F64Array mb = mo_beta.cast<F64Array>();
+               spec.restricted = false;
+               spec.mo_coeff_beta.resize({static_cast<std::size_t>(mb.shape(0)), static_cast<std::size_t>(mb.shape(1))}, false);
+               std::copy(mb.data(), mb.data() + mb.size(), spec.mo_coeff_beta.data());
+             }
+             return std::make_shared<ham::ScfWavefunction>(std::move(spec));
+           }),
+           py::arg("system"), py::arg("basis"), py::arg("mo_coeff_alpha"), py::arg("mo_coeff_beta") = py::none());
+
+  py::class_<ham::SpinorGhfSpec>(m, "SpinorGhfSpec")
+      .def(py::init([](const SystemSpec& sys, const ham::AOBasis& basis, F64Array mo_re, F64Array mo_im) {
+             if (mo_re.ndim() != 2 || mo_im.ndim() != 2) {
+               throw std::invalid_argument("mo_coeff_re and mo_coeff_im must be 2D [2*nao, n_el]");
+             }
+             ham::SpinorGhfSpec g;
+             g.system = sys;
+             g.basis = basis;
+             g.mo_coeff_re.resize({static_cast<std::size_t>(mo_re.shape(0)),
+                                   static_cast<std::size_t>(mo_re.shape(1))}, false);
+             g.mo_coeff_im.resize({static_cast<std::size_t>(mo_im.shape(0)),
+                                   static_cast<std::size_t>(mo_im.shape(1))}, false);
+             std::copy(mo_re.data(), mo_re.data() + mo_re.size(), g.mo_coeff_re.data());
+             std::copy(mo_im.data(), mo_im.data() + mo_im.size(), g.mo_coeff_im.data());
+             return g;
+           }),
+           py::arg("system"), py::arg("basis"), py::arg("mo_coeff_re"), py::arg("mo_coeff_im"))
+      .def_property_readonly("valid", &ham::SpinorGhfSpec::valid);
+
+  // --------------------------------------------------------------------------- Relativistic Primitives & Spinor
+  m.def("dirac_one_electron_energy", &ham::exact_dirac_1e_energy,
+        py::arg("z"), py::arg("n") = 1, py::arg("kappa_dirac") = -1, py::arg("speed_of_light") = ham::kSpeedOfLight);
+  m.def("zora_one_electron_energy", &ham::exact_zora_1e_energy,
+        py::arg("z"), py::arg("n") = 1, py::arg("kappa_dirac") = -1, py::arg("speed_of_light") = ham::kSpeedOfLight);
+  m.def("nuclear_singularity_exponent", &ham::nuclear_singularity_exponent,
+        py::arg("z"), py::arg("speed_of_light") = ham::kSpeedOfLight, py::arg("ell") = 0);
+  m.def("scaled_zora_energy_linearized", [](F64Array e_series, F64Array d_series) {
+          if (e_series.size() != d_series.size()) {
+            throw std::invalid_argument("energy_series and d_series must have the same length");
+          }
+          const auto s = ham::scaled_zora_energy_linearized(
+              e_series.data(), d_series.data(), static_cast<std::size_t>(e_series.size()));
+          py::dict d;
+          d["scaled_energy"] = s.scaled_energy;
+          d["std_error"] = s.scaled_standard_error;
+          d["mean_energy"] = s.mean_energy;
+          d["mean_d"] = s.mean_d;
+          return d;
+        }, py::arg("energy_series"), py::arg("d_series"));
+
+  py::class_<ham::ZoraEvaluator>(m, "ZoraEvaluator")
+      .def(py::init([](const SystemSpec& sys, const std::string& potential, double speed_of_light,
+                       bool spin_orbit, const std::string& so_screening) {
+             ham::ZoraOptions zo;
+             zo.potential = ham::parse_zora_potential(potential);
+             zo.speed_of_light = speed_of_light;
+             zo.spin_orbit = spin_orbit;
+             zo.so_screening = ham::parse_so_screening(so_screening);
+             return ham::ZoraEvaluator(sys, zo);
+           }),
+           py::arg("system"), py::arg("potential") = "nuclear",
+           py::arg("speed_of_light") = ham::kSpeedOfLight, py::arg("spin_orbit") = false,
+           py::arg("so_screening") = "none")
+      .def("eval_grid_k_and_so", [](const ham::ZoraEvaluator& z, F64Array pts_n_x_3) {
+             const core::ConstMatrixView P = as_matrix(pts_n_x_3, 3);
+             const std::size_t N = P.rows();
+             F64Array k_out(static_cast<py::ssize_t>(N));
+             F64Array w_out({static_cast<py::ssize_t>(N), py::ssize_t(3)});
+             double* pk = k_out.mutable_data();
+             double* pw = w_out.mutable_data();
+             {
+               py::gil_scoped_release nogil;
+               SystemSpec sys1 = z.system();
+               sys1.nspins = {1, 0};
+               ham::ZoraEvaluator z1(sys1, z.options());
+               core::parallel_for_walkers(N, 0, 0, [&](std::size_t i, core::Arena&, core::PCG64&) {
+                 const core::ConstMatrixView ri(P.row_ptr(i), 1, 3);
+                 z1.eval_k_and_grad(ri, &pk[i], nullptr);
+                 z1.eval_spin_orbit_field(ri, pw + 3 * i);
+               });
+             }
+             return py::make_tuple(k_out, w_out);
+           }, py::arg("points"));
+
+  py::class_<ham::SOECPPrimitive>(m, "SOECPPrimitive")
+      .def(py::init<>())
+      .def(py::init([](int l, bool is_so, int n, double alpha, double coeff) {
+             return ham::SOECPPrimitive{l, is_so, n, alpha, coeff};
+           }),
+           py::arg("l"), py::arg("is_so"), py::arg("n"), py::arg("alpha"), py::arg("coeff"))
+      .def_readwrite("l", &ham::SOECPPrimitive::l)
+      .def_readwrite("is_so", &ham::SOECPPrimitive::is_so)
+      .def_readwrite("n", &ham::SOECPPrimitive::n)
+      .def_readwrite("alpha", &ham::SOECPPrimitive::alpha)
+      .def_readwrite("coeff", &ham::SOECPPrimitive::coeff);
+
+  py::class_<ham::SOECPAtomSpec>(m, "SOECPAtomSpec")
+      .def(py::init<>())
+      .def_static("parse", &ham::parse_so_ecp_spec, py::arg("text"), py::arg("target_symbol") = "")
+      .def_readwrite("symbol", &ham::SOECPAtomSpec::symbol)
+      .def_readwrite("core_electrons", &ham::SOECPAtomSpec::core_electrons)
+      .def_readwrite("l_max", &ham::SOECPAtomSpec::l_max)
+      .def_readwrite("terms", &ham::SOECPAtomSpec::terms);
+
+  py::class_<net::SpinorWavefunction, Wavefunction, std::shared_ptr<net::SpinorWavefunction>>(
+      m, "SpinorWavefunction")
+      .def(py::init([](const SystemSpec& sys, const std::string& backbone, int determinants,
+                       const std::string& spin_representation, int spin_in_backbone,
+                       bool so_adapted_orbitals, bool thomson_cusp, bool nuclear_singularity,
+                       double singularity_radius, double speed_of_light, const std::string& jastrow,
+                       int parity, py::object target_mj, int mj_projection_order,
+                       const std::string& j0_projection, int num_layers, int num_heads,
+                       int heads_dim, std::vector<int> mlp_hidden_dims, bool zora_features,
+                       std::uint64_t seed) {
+             net::SpinorConfig c;
+             c.backbone = backbone;
+             c.determinants = static_cast<std::size_t>(determinants);
+             c.spin_representation = spin_representation;
+             c.spin_in_backbone = spin_in_backbone;
+             c.so_adapted_orbitals = so_adapted_orbitals;
+             c.thomson_cusp = thomson_cusp;
+             c.nuclear_singularity = nuclear_singularity;
+             c.singularity_radius = singularity_radius;
+             c.speed_of_light = speed_of_light;
+             c.jastrow = parse_jastrow(jastrow);
+             c.parity = parity;
+             if (!target_mj.is_none()) {
+               c.has_target_mj = true;
+               c.target_mj = target_mj.cast<double>();
+             }
+             c.mj_projection_order = mj_projection_order;
+             c.j0_projection = j0_projection;
+             c.symmetry_center = (sys.atoms.size() == 1) ? sys.atoms[0].coords
+                                                         : std::array<double, 3>{0.0, 0.0, 0.0};
+             c.num_layers = static_cast<std::size_t>(num_layers);
+             c.num_heads = static_cast<std::size_t>(num_heads);
+             c.heads_dim = static_cast<std::size_t>(heads_dim);
+             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.zora_features = zora_features;
+             return std::make_shared<net::SpinorWavefunction>(sys, c, seed);
+           }),
+           py::arg("system"), py::arg("backbone") = "psiformer", py::arg("determinants") = 16,
+           py::arg("spin_representation") = "discrete", py::arg("spin_in_backbone") = -1,
+           py::arg("so_adapted_orbitals") = true, py::arg("thomson_cusp") = true,
+           py::arg("nuclear_singularity") = true, py::arg("singularity_radius") = 0.0,
+           py::arg("speed_of_light") = ham::kSpeedOfLight, py::arg("jastrow") = "simple_ee",
+           py::arg("parity") = 0, py::arg("target_mj") = py::none(),
+           py::arg("mj_projection_order") = 4, py::arg("j0_projection") = "",
+           py::arg("num_layers") = 4, py::arg("num_heads") = 4, py::arg("heads_dim") = 64,
+           py::arg("mlp_hidden_dims") = std::vector<int>{256}, py::arg("zora_features") = false,
+           py::arg("seed") = 42)
+      .def("log_psi_with_spins", [](const net::SpinorWavefunction& wf, F64Array pos, F64Array spins) {
+             const std::size_t D = wf.system().coord_dim();
+             const std::size_t ne = wf.system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             if (S.rows() != B) throw std::invalid_argument("spins batch size mismatch");
+             F64Array ph(static_cast<py::ssize_t>(B)), la(static_cast<py::ssize_t>(B));
+             double* pph = ph.mutable_data();
+             double* pla = la.mutable_data();
+             {
+               py::gil_scoped_release nogil;
+               core::parallel_for_walkers(B, 0, 0, [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+                 const auto p = wf.eval_log_psi_with_spins(
+                     core::ConstMatrixView(X.row_ptr(w), ne, 3), S.row_ptr(w), arena);
+                 pph[w] = p.sign_or_phase;
+                 pla[w] = p.log_abs;
+               });
+             }
+             return py::make_tuple(ph, la);
+           }, py::arg("positions"), py::arg("spins"))
+      .def("bp_so_2e_observable", [](const net::SpinorWavefunction& wf, F64Array pos, F64Array spins,
+                                     double switch_width, double speed_of_light, bool marginalize_spins) {
+             const std::size_t D = wf.system().coord_dim();
+             const std::size_t ne = wf.system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             if (S.rows() != B) throw std::invalid_argument("spins batch size mismatch");
+             F64Array obs({static_cast<py::ssize_t>(B), py::ssize_t(3)});
+             double* po = obs.mutable_data();
+             {
+               py::gil_scoped_release nogil;
+               core::parallel_for_walkers(B, 0, 0, [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+                 const auto r = ham::eval_bp_so_2e_observable(
+                     wf, core::ConstMatrixView(X.row_ptr(w), ne, 3), S.row_ptr(w),
+                     switch_width, speed_of_light, marginalize_spins, arena);
+                 po[3 * w + 0] = r.sso;
+                 po[3 * w + 1] = r.soo;
+                 po[3 * w + 2] = r.total;
+               });
+             }
+             return obs;
+           }, py::arg("positions"), py::arg("spins"), py::arg("switch_width") = 0.0,
+           py::arg("speed_of_light") = ham::kSpeedOfLight, py::arg("marginalize_spins") = false);
 
   // --------------------------------------------------------------------------- Hamiltonian
   py::class_<ham::LocalEnergyEvaluator, std::shared_ptr<ham::LocalEnergyEvaluator>>(m, "LocalEnergyEvaluator")
-      .def(py::init([](const SystemSpec& sys, const std::string& pp_type, const std::string& quad_rule) {
+      .def(py::init([](const SystemSpec& sys, const std::string& pp_type, const std::string& quad_rule,
+                       const std::string& relativistic, const std::string& zora_potential,
+                       double speed_of_light, bool spin_orbit, const std::string& so_screening,
+                       int marginal_spin_max_electrons, int so_ecp_quad_points,
+                       std::unordered_map<std::string, ham::SOECPAtomSpec> custom_so_ecp) {
              ham::HamiltonianOptions o;
              o.pp_type = pp_type;
              if (!quad_rule.empty()) o.pp_options.quad_rule = quad_rule;
+             if (relativistic == "zora") {
+               o.relativistic = spin_orbit ? ham::RelativisticHamiltonianKind::kZoraSo
+                                           : ham::RelativisticHamiltonianKind::kZora;
+             } else if (relativistic == "zora_so") {
+               o.relativistic = ham::RelativisticHamiltonianKind::kZoraSo;
+             } else if (relativistic == "so_ecp") {
+               o.relativistic = ham::RelativisticHamiltonianKind::kSoEcp;
+             }
+             o.zora_options.potential = ham::parse_zora_potential(zora_potential);
+             o.zora_options.speed_of_light = speed_of_light;
+             o.zora_options.spin_orbit = (relativistic == "zora_so") || spin_orbit;
+             o.zora_options.so_screening = ham::parse_so_screening(so_screening);
+             o.zora_options.marginalize_spins = (marginal_spin_max_electrons > 0);
+             o.zora_options.marginal_spin_max_electrons = marginal_spin_max_electrons;
+             o.so_ecp_options.quad_points = so_ecp_quad_points;
+             o.so_ecp_options.marginalize_spins = (marginal_spin_max_electrons > 0);
+             o.so_ecp_options.marginal_spin_max_electrons = marginal_spin_max_electrons;
+             o.custom_so_ecp_specs = std::move(custom_so_ecp);
              return std::make_shared<ham::LocalEnergyEvaluator>(sys, o);
            }),
-           py::arg("system"), py::arg("pp_type") = "", py::arg("quad_rule") = "")
+           py::arg("system"), py::arg("pp_type") = "", py::arg("quad_rule") = "",
+           py::arg("relativistic") = "none", py::arg("zora_potential") = "nuclear",
+           py::arg("speed_of_light") = ham::kSpeedOfLight, py::arg("spin_orbit") = false,
+           py::arg("so_screening") = "none", py::arg("marginal_spin_max_electrons") = 8,
+           py::arg("so_ecp_quad_points") = 26,
+           py::arg("custom_so_ecp") = std::unordered_map<std::string, ham::SOECPAtomSpec>{})
       .def_property_readonly("effective_system", &ham::LocalEnergyEvaluator::effective_system, py::return_value_policy::copy)
       .def_property_readonly("nuclear_repulsion", &ham::LocalEnergyEvaluator::nuclear_repulsion)
+      .def("local_energy_spinor", [](const ham::LocalEnergyEvaluator& h, const net::SpinorWavefunction& wf,
+                                     F64Array pos, F64Array spins, std::uint64_t seed, std::uint64_t step) {
+             const std::size_t D = wf.system().coord_dim();
+             const std::size_t ne = wf.system().num_electrons();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const core::ConstMatrixView S = as_matrix(spins, ne);
+             const std::size_t B = X.rows();
+             if (S.rows() != B) throw std::invalid_argument("spins batch size mismatch");
+             F64Array er(static_cast<py::ssize_t>(B)), ei(static_cast<py::ssize_t>(B));
+             double* per = er.mutable_data();
+             double* pei = ei.mutable_data();
+             {
+               py::gil_scoped_release nogil;
+               core::parallel_for_walkers(B, seed, step, [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
+                 const core::ConstMatrixView R(X.row_ptr(w), ne, 3);
+                 double vee = 0.0, vei = 0.0, vii = 0.0;
+                 h.eval_local_potentials(R, arena, vee, vei, vii);
+                 const double vc = vee + vei + vii;
+                 if (h.options().relativistic == ham::RelativisticHamiltonianKind::kZoraSo ||
+                     h.options().relativistic == ham::RelativisticHamiltonianKind::kZora) {
+                   const auto c = ham::eval_zora_so_walker_energy(
+                       wf, h.zora(), R, S.row_ptr(w), vc, arena);
+                   per[w] = c.real();
+                   pei[w] = c.imag();
+                 } else {
+                   double* gr = arena.alloc<double>(D);
+                   double* gi = arena.alloc<double>(D);
+                   const auto jr = wf.eval_jet_with_spins(R, S.row_ptr(w), gr, gi, arena, nullptr);
+                   const auto kin = ham::compute_euclidean_kinetic_from_jet(D, jr, gr, gi);
+                   const auto vnl = h.so_ecp().eval_nonlocal(wf, R, S.row_ptr(w), rng, arena, false, false, nullptr);
+                   per[w] = kin.real() + vc + vnl.real();
+                   pei[w] = kin.imag() + vnl.imag();
+                 }
+               });
+             }
+             return py::make_tuple(er, ei);
+           }, py::arg("wf"), py::arg("positions"), py::arg("spins"), py::arg("seed") = 42, py::arg("step") = 0)
       .def("local_energy", [](const ham::LocalEnergyEvaluator& h, const Wavefunction& wf, F64Array pos,
                               std::uint64_t seed, std::uint64_t step) {
              const core::ConstMatrixView X = as_matrix(pos, walker_width(wf));
@@ -1060,6 +1593,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("write_outputs") = false, py::arg("print_every") = 10)
       .def("set_scf", [](train::Trainer& t, std::shared_ptr<ham::ScfWavefunction> scf) { t.set_scf_spec(scf->spec()); },
            py::arg("scf_wavefunction"))
+      .def("set_spinor_ghf", &train::Trainer::set_spinor_ghf_spec, py::arg("ghf_spec"))
+      .def("set_custom_so_ecp", &train::Trainer::set_custom_so_ecp_specs, py::arg("so_ecp_specs"))
       .def("initialize", [](train::Trainer& t) { py::gil_scoped_release g; t.initialize(); })
       .def("pretrain", [](train::Trainer& t, int iters) {
              vmc::PretrainHistory h;
@@ -1101,6 +1636,14 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                       if (static_cast<std::size_t>(w.size()) != dst.size()) throw std::invalid_argument("walker shape mismatch");
                       std::copy(w.data(), w.data() + w.size(), dst.data());
                     })
+      .def_property("spins",
+                    [](const train::Trainer& t) { return tensor_to_np(t.walker_spins()); },
+                    [](train::Trainer& t, F64Array s) {
+                      auto& dst = t.walker_spins();
+                      if (static_cast<std::size_t>(s.size()) != dst.size()) throw std::invalid_argument("spins shape mismatch");
+                      std::copy(s.data(), s.data() + s.size(), dst.data());
+                    })
+      .def_property_readonly("ema_params", [](const train::Trainer& t) { return vec_to_np(t.ema_params()); })
       .def_property_readonly("local_energies", [](const train::Trainer& t) { return vec_to_np(t.last_local_energies()); });
 
 #ifdef FERMINET_HAS_CUDA_TRAIN
@@ -1143,6 +1686,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       .def("set_scf", [](cuda::CudaTrainerRunner& t, std::shared_ptr<ham::ScfWavefunction> scf) {
              t.set_scf_spec(scf->spec());
            }, py::arg("scf_wavefunction"))
+      .def("set_spinor_ghf", &cuda::CudaTrainerRunner::set_spinor_ghf_spec, py::arg("ghf_spec"))
+      .def("set_custom_so_ecp", &cuda::CudaTrainerRunner::set_custom_so_ecp_specs, py::arg("so_ecp_specs"))
       .def("initialize", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; t.initialize(); })
       .def("pretrain", [](cuda::CudaTrainerRunner& t, int iters) {
              vmc::PretrainHistory h;
@@ -1206,6 +1751,19 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                       py::gil_scoped_release g;
                       t.upload_params(p.data(), static_cast<std::size_t>(p.size()));
                     })
+      .def_property("spins",
+                    [](cuda::CudaTrainerRunner& t) {
+                      core::Tensor<double> s;
+                      { py::gil_scoped_release g; s = t.download_spins(); }
+                      return tensor_to_np(s);
+                    },
+                    [](cuda::CudaTrainerRunner& t, F64Array s) {
+                      py::gil_scoped_release g;
+                      t.upload_spins(s.data(), static_cast<std::size_t>(s.size()));
+                    })
+      .def_property_readonly("ema_params", [](const cuda::CudaTrainerRunner& t) {
+        return vec_to_np(t.ema_params());
+      })
       .def_property_readonly("local_energies", [](cuda::CudaTrainerRunner& t) {
         std::vector<double> el;
         { py::gil_scoped_release g; el = t.download_local_energies(); }

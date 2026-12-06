@@ -144,6 +144,7 @@ if(MKL_LP64_LIB AND MKL_CORE_LIB AND MKL_THREAD_LIB)
   target_link_libraries(ferminet_blas_lapack INTERFACE
     "-L${MKL_LIB_DIR}"
     "-Wl,--no-as-needed"
+    "-Wl,--disable-new-dtags"
     "-Wl,-rpath,/usr/lib64:${MKL_LIB_DIR}"
     "-lmkl_intel_lp64"
     "-l${_mkl_thread_name}"

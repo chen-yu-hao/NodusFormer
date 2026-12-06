@@ -1670,8 +1670,9 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
     }
   }
 
-  if (jas_spec.kind == net::JastrowKind::kSimpleEE && jas_spec.nelec >= 2 &&
-      d_log_abs_out != nullptr) {
+  if ((jas_spec.kind == net::JastrowKind::kSimpleEE ||
+       jas_spec.kind == net::JastrowKind::kSpatialEE) &&
+      jas_spec.nelec >= 2 && d_log_abs_out != nullptr) {
     T* d_j_val = ctx.arena().alloc<T>(B_c);
     cuda_eval_jastrow_primal_batch<T>(ctx, B_c, GpuJastrowParams::from_spec(jas_spec), d_params,
                                       d_ee, d_r_ee, d_j_val);
@@ -1965,7 +1966,9 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
   }
 
   // Jastrow primal (if `d_log_abs_out != nullptr`) & VJP:
-  if (jas_spec.kind == net::JastrowKind::kSimpleEE && jas_spec.nelec >= 2) {
+  if ((jas_spec.kind == net::JastrowKind::kSimpleEE ||
+       jas_spec.kind == net::JastrowKind::kSpatialEE) &&
+      jas_spec.nelec >= 2) {
     const auto jp = GpuJastrowParams::from_spec(jas_spec);
     if (d_log_abs_out != nullptr) {
       T* d_j_val = ctx.arena().alloc<T>(B_c);
@@ -2119,7 +2122,9 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
   }
 
   T* d_j_scale = nullptr;
-  const bool has_jas = (jas_spec.kind == net::JastrowKind::kSimpleEE && jas_spec.nelec >= 2);
+  const bool has_jas = ((jas_spec.kind == net::JastrowKind::kSimpleEE ||
+                         jas_spec.kind == net::JastrowKind::kSpatialEE) &&
+                        jas_spec.nelec >= 2);
   if (has_jas) {
     T* d_j_val = ctx.arena().alloc<T>(B_c);
     d_j_scale = ctx.arena().alloc<T>(B_c);

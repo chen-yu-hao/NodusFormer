@@ -639,9 +639,6 @@ GpuFermiNet<T>::GpuFermiNet(CudaContext& ctx, const net::FermiNetWavefunction& c
   if (cfg_.complex_output) {
     throw std::invalid_argument("GpuFermiNet: complex_output is not supported on GPU");
   }
-  if (sys_.num_electrons() > 32) {
-    throw std::invalid_argument("GpuFermiNet: Warp-Slater requires num_electrons <= 32");
-  }
 
   feat_spec_ = net::FeatureLayerSpec::from_system(sys_, cfg_.feature_layer);
   const std::size_t num_layers = cfg_.hidden_dims.size();

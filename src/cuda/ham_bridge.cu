@@ -182,6 +182,14 @@ struct ExtractedHamTables {
   std::vector<double> quad_pts;
   std::vector<double> quad_weights;
   std::vector<double> nl_shifts;
+
+  bool zora_active = false;
+  int zora_potential_kind = 0;
+  int zora_so_screening = 0;
+  double zora_c = 137.035999084;
+  double zora_mapa_p = 8.0;
+  std::vector<double> zora_yukawa_amps;
+  std::vector<double> zora_yukawa_alphas;
 };
 
 namespace {
@@ -732,6 +740,25 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       out.nl_shifts[3 * i + 0] = nl_sh[i][0];
       out.nl_shifts[3 * i + 1] = nl_sh[i][1];
       out.nl_shifts[3 * i + 2] = nl_sh[i][2];
+    }
+  }
+
+  // 6. Relativistic ZORA tables
+  if (cpu_eval.zora().active()) {
+    const auto& zo = cpu_eval.zora().options();
+    out.zora_active = true;
+    out.zora_potential_kind = static_cast<int>(zo.potential);
+    out.zora_so_screening = static_cast<int>(zo.so_screening);
+    out.zora_c = zo.speed_of_light;
+    out.zora_mapa_p = zo.mapa_smooth_p;
+    const auto& yk = cpu_eval.zora().yukawa_params();
+    out.zora_yukawa_amps.resize(yk.size() * 3);
+    out.zora_yukawa_alphas.resize(yk.size() * 3);
+    for (std::size_t a = 0; a < yk.size(); ++a) {
+      for (int k = 0; k < 3; ++k) {
+        out.zora_yukawa_amps[3 * a + k] = yk[a].amps[k];
+        out.zora_yukawa_alphas[3 * a + k] = yk[a].alphas[k];
+      }
     }
   }
 

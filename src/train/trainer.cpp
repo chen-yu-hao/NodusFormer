@@ -165,6 +165,15 @@ void Trainer::set_scf_spec(ham::ScfSpec spec) {
   scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(spec));
 }
 
+void Trainer::set_spinor_ghf_spec(ham::SpinorGhfSpec spec) {
+  ghf_spec_ = std::move(spec);
+  has_ghf_spec_ = true;
+}
+
+void Trainer::set_custom_so_ecp_specs(std::unordered_map<std::string, ham::SOECPAtomSpec> specs) {
+  custom_so_ecp_specs_ = std::move(specs);
+}
+
 void Trainer::set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs) {
   anchor_refs_ = std::move(refs);
 }
@@ -192,8 +201,37 @@ void Trainer::build_system_and_hamiltonian() {
   std::replace(quad.begin(), quad.end(), '_', '-');
   if (!quad.empty()) hopts.pp_options.quad_rule = quad;
 
+  const auto& rc = cfg_.system.relativistic;
+  const std::string rh = lower(rc.hamiltonian);
+  if (rh == "zora") {
+    hopts.relativistic = rc.spin_orbit ? ham::RelativisticHamiltonianKind::kZoraSo
+                                       : ham::RelativisticHamiltonianKind::kZora;
+  } else if (rh == "zora_so") {
+    hopts.relativistic = ham::RelativisticHamiltonianKind::kZoraSo;
+  } else if (rh == "so_ecp") {
+    hopts.relativistic = ham::RelativisticHamiltonianKind::kSoEcp;
+  } else {
+    hopts.relativistic = ham::RelativisticHamiltonianKind::kNone;
+  }
+
+  hopts.zora_options.speed_of_light = rc.speed_of_light;
+  hopts.zora_options.spin_orbit = (rh == "zora_so") || rc.spin_orbit;
+  hopts.zora_options.potential = ham::parse_zora_potential(rc.zora_potential);
+  hopts.zora_options.so_screening = ham::parse_so_screening(rc.so_screening);
+  hopts.zora_options.marginalize_spins = (rc.marginal_spin_max_electrons > 0);
+  hopts.zora_options.marginal_spin_max_electrons = rc.marginal_spin_max_electrons;
+
+  hopts.so_ecp_options.quad_points = rc.so_ecp_quad_points;
+  hopts.so_ecp_options.marginalize_spins = (rc.marginal_spin_max_electrons > 0);
+  hopts.so_ecp_options.marginal_spin_max_electrons = rc.marginal_spin_max_electrons;
+  hopts.so_ecp_spec = !rc.so_ecp.empty() ? rc.so_ecp : cfg_.system.ecp;
+  hopts.custom_so_ecp_specs = custom_so_ecp_specs_;
+  if (hopts.relativistic == ham::RelativisticHamiltonianKind::kSoEcp) {
+    hopts.pp_type.clear();  // Handled directly by `SOECPEvaluator`
+  }
+
   // Discover stripped core electrons, then rebuild the evaluator on the valence system.
-  if (!hopts.pp_type.empty()) {
+  if (!hopts.pp_type.empty() || hopts.relativistic == ham::RelativisticHamiltonianKind::kSoEcp) {
     const ham::LocalEnergyEvaluator probe(full, hopts);
     int core_total = 0;
     int z_total = 0;
@@ -227,18 +265,102 @@ void Trainer::build_system_and_hamiltonian() {
 
 void Trainer::build_wavefunction() {
   const auto& nc = cfg_.network;
+  const auto& rc = cfg_.system.relativistic;
+  const std::string rh = lower(rc.hamiltonian);
+  const bool is_zora_so = (rh == "zora_so");
+  const bool is_so_ecp = (rh == "so_ecp");
+  const bool use_zora = (rh == "zora" || rh == "zora_so");
+  const bool use_so = is_zora_so || rc.spin_orbit;
+  const bool use_spinor = is_zora_so || is_so_ecp || use_so || nc.spinor;
   const bool pbc = sys_.pbc.enabled;
-
-  net::FeatureLayerConfig feat;
-  feat.kind = pbc ? net::FeatureLayerKind::kPbc : net::FeatureLayerKind::kStandard;
-  feat.rescale_inputs = nc.rescale_inputs;
-  net::EnvelopeConfig env;
-  env.kind = envelope_kind(nc.envelope, pbc);
 
   const std::string jas = lower(nc.jastrow);
   const bool psiformer = lower(nc.network_type) == "psiformer";
   net::JastrowKind jkind = net::JastrowKind::kNone;
-  if (jas == "simple_ee" || (jas == "default" && psiformer)) jkind = net::JastrowKind::kSimpleEE;
+  if (jas == "spatial_ee") jkind = net::JastrowKind::kSpatialEE;
+  else if (jas == "simple_ee" || (jas == "default" && psiformer)) jkind = net::JastrowKind::kSimpleEE;
+
+  if (use_spinor) {
+    net::SpinorConfig sc;
+    sc.backbone = psiformer ? "psiformer" : "ferminet";
+    sc.determinants = static_cast<std::size_t>(nc.determinants);
+    sc.bias_orbitals = nc.bias_orbitals;
+
+    if (!rc.spin_representation.empty()) {
+      sc.spin_representation = lower(rc.spin_representation);
+    } else if (is_so_ecp || cfg_.mcmc.spin_sampling || (is_zora_so && psiformer)) {
+      sc.spin_representation = "discrete";
+    } else {
+      sc.spin_representation = is_zora_so ? "continuous" : "discrete";
+    }
+
+    if (!rc.j0_projection.empty()) {
+      sc.spin_in_backbone = 0;
+    } else if (nc.psiformer.spin_in_backbone >= 0) {
+      sc.spin_in_backbone = nc.psiformer.spin_in_backbone;
+    } else if (sc.spin_representation == "continuous" || is_so_ecp) {
+      sc.spin_in_backbone = 0;
+    } else if (use_so) {
+      sc.spin_in_backbone =
+          (static_cast<int>(sys_.num_electrons()) <= rc.spin_backbone_max_electrons) ? 1 : 0;
+    } else {
+      sc.spin_in_backbone = 1;
+    }
+
+    sc.so_adapted_orbitals = is_so_ecp ? false : rc.so_adapted_orbitals;
+    sc.nuclear_singularity = is_so_ecp ? false : (use_zora && rc.nuclear_singularity);
+    sc.thomson_cusp = sc.nuclear_singularity && rc.thomson_cusp;
+    sc.singularity_radius = rc.singularity_radius;
+    sc.speed_of_light = rc.speed_of_light;
+    sc.zora_envelope_init = use_zora;
+    sc.zora_features = nc.zora_features;
+    sc.rescale_inputs = nc.rescale_inputs;
+    sc.jastrow = jkind;
+    sc.parity = cfg_.system.parity;
+    sc.has_target_mj = rc.has_target_mj;
+    sc.target_mj = rc.target_mj;
+    sc.mj_projection_order = rc.mj_projection_order;
+    sc.j0_projection = rc.j0_projection;
+    sc.symmetry_center = (sys_.atoms.size() == 1) ? sys_.atoms[0].coords
+                                                  : std::array<double, 3>{0.0, 0.0, 0.0};
+
+    sc.num_layers = static_cast<std::size_t>(nc.psiformer.num_layers);
+    sc.num_heads = static_cast<std::size_t>(nc.psiformer.num_heads);
+    sc.heads_dim = static_cast<std::size_t>(nc.psiformer.heads_dim);
+    sc.mlp_hidden_dims.assign(nc.psiformer.mlp_hidden_dims.begin(),
+                              nc.psiformer.mlp_hidden_dims.end());
+    const std::string nt = lower(nc.psiformer.norm_type);
+    if (nt == "rms") sc.norm_type = net::SpinorNormKind::kRmsNorm;
+    else if (nt == "none") sc.norm_type = net::SpinorNormKind::kNone;
+    else if (nt == "layer") sc.norm_type = net::SpinorNormKind::kLayerNorm;
+    else sc.norm_type = nc.psiformer.use_layer_norm ? net::SpinorNormKind::kLayerNorm
+                                                    : net::SpinorNormKind::kNone;
+    sc.norm_position = (lower(nc.psiformer.norm_position) == "pre")
+                           ? net::SpinorNormPosition::kPre
+                           : net::SpinorNormPosition::kPost;
+    sc.final_norm = nc.psiformer.final_norm;
+    sc.mlp_linear_out = nc.psiformer.mlp_linear_out;
+    sc.residual_init_scale = nc.psiformer.residual_init_scale;
+
+    sc.ferminet_hidden_dims.clear();
+    for (const auto& hd : nc.ferminet.hidden_dims) {
+      sc.ferminet_hidden_dims.emplace_back(static_cast<std::size_t>(hd.first),
+                                           static_cast<std::size_t>(hd.second));
+    }
+
+    spinor_wf_ = std::make_shared<net::SpinorWavefunction>(sys_, sc, opts_.seed);
+    wf_ = spinor_wf_;
+    sample_wf_ = wf_;
+    opt_wf_ = wf_;
+    return;
+  }
+
+  net::FeatureLayerConfig feat;
+  feat.kind = pbc ? net::FeatureLayerKind::kPbc : net::FeatureLayerKind::kStandard;
+  feat.rescale_inputs = nc.rescale_inputs;
+  feat.zora_features = nc.zora_features;
+  net::EnvelopeConfig env;
+  env.kind = envelope_kind(nc.envelope, pbc);
 
   const std::size_t states = static_cast<std::size_t>(std::max(cfg_.system.states, 0));
   std::shared_ptr<Wavefunction> base;
@@ -257,6 +379,22 @@ void Trainer::build_wavefunction() {
     pc.mlp_hidden_dims.assign(nc.psiformer.mlp_hidden_dims.begin(),
                               nc.psiformer.mlp_hidden_dims.end());
     pc.use_layer_norm = nc.psiformer.use_layer_norm;
+    pc.norm_type = nc.psiformer.norm_type;
+    pc.norm_position = nc.psiformer.norm_position;
+    pc.final_norm = nc.psiformer.final_norm;
+    pc.mlp_linear_out = nc.psiformer.mlp_linear_out;
+    pc.residual_init_scale = nc.psiformer.residual_init_scale;
+    pc.zora_envelope_init = use_zora;
+    if (use_zora && pc.norm_type.empty()) {
+      pc.norm_type = "rms";
+      pc.norm_position = "pre";
+      pc.final_norm = false;
+      pc.mlp_linear_out = true;
+      if (pc.residual_init_scale == 1.0) {
+        pc.residual_init_scale =
+            1.0 / std::sqrt(2.0 * static_cast<double>(std::max<std::size_t>(pc.num_layers, 1)));
+      }
+    }
     base = std::make_shared<net::PsiformerWavefunction>(sys_, pc, opts_.seed);
   } else {
     net::FermiNetConfig fc;
@@ -282,6 +420,12 @@ void Trainer::build_wavefunction() {
     fc.electron_nuclear_aux_dims.assign(nc.ferminet.electron_nuclear_aux_dims.begin(),
                                         nc.ferminet.electron_nuclear_aux_dims.end());
     base = std::make_shared<net::FermiNetWavefunction>(sys_, fc, opts_.seed);
+  }
+
+  inner_scalar_wf_ = base;
+  if (use_zora && rc.nuclear_singularity) {
+    base = std::make_shared<ham::NuclearSingularityWavefunction>(
+        base, ham::NuclearSingularitySpec::build(sys_, rc.speed_of_light, rc.singularity_radius, 0));
   }
 
   const auto& sp = nc.symmetry_projection;
@@ -500,6 +644,7 @@ void Trainer::build_anchor_objectives() {
 void Trainer::init_walkers() {
   const std::size_t B = cfg_.batch_size;
   const std::size_t D = sys_.coord_dim();
+  const std::size_t ne = sys_.num_electrons();
   const std::size_t S = (cfg_.system.states > 0) ? num_states_ : 1;
   walkers_.resize({B, S * D}, false);
   core::PCG64 rng = core::PCG64::for_walker(opts_.seed, 0xC0FFEE, 0);
@@ -509,8 +654,24 @@ void Trainer::init_walkers() {
       std::memcpy(walkers_.data() + b * S * D + s * D, w.data() + b * D, D * sizeof(double));
     }
   }
+  walker_spins_.resize({B, ne}, false);
+  if (spinor_wf_ && spinor_wf_->is_continuous_spin()) {
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    for (std::size_t i = 0; i < B * ne; ++i) {
+      walker_spins_.data()[i] = kTwoPi * rng.uniform_01();
+    }
+  } else {
+    const std::vector<double> can = sys_.canonical_spins();
+    for (std::size_t b = 0; b < B; ++b) {
+      for (std::size_t i = 0; i < ne; ++i) {
+        walker_spins_(b, i) = can[i % can.size()];
+      }
+    }
+  }
   el_re_.assign(B, 0.0);
   el_im_.assign(B, 0.0);
+  grad_r_re_cache_.assign(B * D, 0.0);
+  grad_r_im_cache_.assign(B * D, 0.0);
 }
 
 void Trainer::initialize() {
@@ -520,18 +681,51 @@ void Trainer::initialize() {
   build_wavefunction();
 
 #ifdef FERMINET_TRAIN_HAS_HF
-  if (!scf_wf_ && lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
+  const bool is_so_ecp = (lower(cfg_.system.relativistic.hamiltonian) == "so_ecp");
+  if (lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
       cfg_.system.ecp.empty() && !cfg_.system.gen_ecp.enabled &&
-      !cfg_.system.pseudo_hamiltonian.enabled) {
-    try {
-      const ham::AOBasis basis = ham::AOBasis::sto3g(sys_);
-      ham::HartreeFockResult hf = ham::run_hartree_fock(sys_, basis);
-      if (hf.converged) {
-        scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(hf.spec));
-        if (opts_.verbose) std::printf("[trainer] Hartree-Fock (STO-3G) E = %.8f Ha\n", hf.energy);
+      !cfg_.system.pseudo_hamiltonian.enabled && !is_so_ecp) {
+    if (spinor_wf_ && !has_ghf_spec_) {
+      try {
+        const ham::AOBasis basis = ham::AOBasis::sto3g(sys_);
+        ham::HartreeFockResult hf = ham::run_hartree_fock(sys_, basis);
+        if (hf.converged) {
+          const std::size_t nao = basis.num_ao();
+          const std::size_t na = sys_.n_alpha();
+          const std::size_t nb = sys_.n_beta();
+          const std::size_t ne = na + nb;
+          ham::SpinorGhfSpec gspec;
+          gspec.system = sys_;
+          gspec.basis = basis;
+          gspec.mo_coeff_re.resize({2 * nao, ne}, true);
+          gspec.mo_coeff_im.resize({2 * nao, ne}, true);
+          for (std::size_t ao = 0; ao < nao; ++ao) {
+            for (std::size_t c = 0; c < na; ++c) {
+              gspec.mo_coeff_re(ao, c) = hf.spec.mo_coeff_alpha(ao, c);
+            }
+            const auto& cb = hf.spec.restricted ? hf.spec.mo_coeff_alpha : hf.spec.mo_coeff_beta;
+            for (std::size_t c = 0; c < nb; ++c) {
+              gspec.mo_coeff_re(nao + ao, na + c) = cb(ao, c);
+            }
+          }
+          ghf_spec_ = std::move(gspec);
+          has_ghf_spec_ = true;
+          if (opts_.verbose) std::printf("[trainer] Spinor GHF (STO-3G) E = %.8f Ha\n", hf.energy);
+        }
+      } catch (const std::exception& e) {
+        if (opts_.verbose) std::printf("[trainer] Spinor STO-3G unavailable: %s\n", e.what());
       }
-    } catch (const std::exception& e) {
-      if (opts_.verbose) std::printf("[trainer] Hartree-Fock unavailable: %s\n", e.what());
+    } else if (!spinor_wf_ && !scf_wf_) {
+      try {
+        const ham::AOBasis basis = ham::AOBasis::sto3g(sys_);
+        ham::HartreeFockResult hf = ham::run_hartree_fock(sys_, basis);
+        if (hf.converged) {
+          scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(hf.spec));
+          if (opts_.verbose) std::printf("[trainer] Hartree-Fock (STO-3G) E = %.8f Ha\n", hf.energy);
+        }
+      } catch (const std::exception& e) {
+        if (opts_.verbose) std::printf("[trainer] Hartree-Fock unavailable: %s\n", e.what());
+      }
     }
   }
 #endif
@@ -546,12 +740,18 @@ void Trainer::initialize() {
     const std::string ckpt = opt::resolve_restore_checkpoint(save_dir_, cfg_.log.restore_path);
     if (!ckpt.empty()) restore_checkpoint(ckpt);
     opt::TrainStatsSchema schema;
-    schema.is_complex = cfg_.network.complex_output;
-    schema.modern_sampler = cfg_.mcmc.kernel != "legacy";
+    schema.is_complex = wf_->is_complex();
+    schema.modern_sampler = (!spinor_wf_) && (cfg_.mcmc.kernel != "legacy");
     schema.smc_enabled = cfg_.smc.enabled;
     schema.optimizer = cfg_.optim.optimizer;
     schema.num_states = static_cast<std::size_t>(std::max(cfg_.system.states, 0));
     schema.has_s2 = cfg_.observables.s2;
+    schema.has_spin_pmove = static_cast<bool>(spinor_wf_);
+    schema.has_ema_energy = (cfg_.optim.ema_decay > 0.0);
+    schema.has_zora_scaled = cfg_.observables.zora_scaled;
+    schema.has_spin_orbit = cfg_.observables.spin_orbit;
+    schema.has_bp_so_2e = cfg_.observables.bp_so_2e;
+    schema.has_breit_pauli = cfg_.observables.breit_pauli;
     csv_ = std::make_unique<opt::CsvStatsWriter>(save_dir_ + "/train_stats.csv", schema, t_ > 0);
     ckpt_ = std::make_unique<opt::PeriodicCheckpointer>(save_dir_, cfg_.log.save_frequency);
   } else if (!cfg_.log.restore_path.empty()) {
@@ -561,10 +761,11 @@ void Trainer::initialize() {
   initialized_ = true;
 
   if (opts_.verbose) {
-    std::printf("[trainer] %s | N_e=(%d,%d) atoms=%zu states=%zu | params=%zu | B=%zu | opt=%s | mcmc=%s\n",
-                cfg_.network.network_type.c_str(), sys_.nspins[0], sys_.nspins[1], sys_.num_atoms(),
+    std::printf("[trainer] %s%s | N_e=(%d,%d) atoms=%zu states=%zu | params=%zu | B=%zu | opt=%s | ham=%s\n",
+                cfg_.network.network_type.c_str(), spinor_wf_ ? "(spinor)" : "",
+                sys_.nspins[0], sys_.nspins[1], sys_.num_atoms(),
                 num_states_, wf_->num_params(), cfg_.batch_size, cfg_.optim.optimizer.c_str(),
-                cfg_.mcmc.kernel.c_str());
+                cfg_.system.relativistic.hamiltonian.c_str());
   }
 }
 
@@ -613,6 +814,83 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   vmc::PretrainHistory hist;
   const int iters = (iterations >= 0) ? iterations : cfg_.pretrain.iterations;
   if (lower(cfg_.pretrain.method) != "hf" || iters <= 0 || t_ > 0) return hist;
+
+  // Two-component Spinor 2c-GHF orbital-MSE pretraining (`spinor.py::make_ghf_pretrain_step`):
+  if (spinor_wf_) {
+    if (!has_ghf_spec_) {
+      if (opts_.verbose) std::printf("[trainer] spinor pretrain skipped: no GHF reference (set_spinor_ghf_spec)\n");
+      return hist;
+    }
+    const auto t0 = Clock::now();
+    const std::size_t B = walkers_.dim(0);
+    const std::size_t ne = sys_.num_electrons();
+    const std::size_t P = spinor_wf_->num_params();
+    const int nthr = (opts_.num_threads > 0) ? opts_.num_threads : core::max_threads();
+
+    opt::AdamConfig acfg;
+    acfg.lr = {3.0e-4, 0.0, 1.0};
+    opt::AdamOptimizer pre_adam(acfg);
+    pre_adam.init(P);
+    spinor_wf_->get_params(theta_.data());
+
+    net::SpinorMcmcConfig mcfg;
+    mcfg.steps = 1;
+    mcfg.move_width = 0.02;
+    mcfg.scale_by_nuclear_distance = cfg_.mcmc.scale_by_nuclear_distance;
+    mcfg.spin_sampling = true;
+    mcfg.spin_flips = 1;
+    mcfg.marginalize_spins = false;
+
+    std::vector<std::vector<double>> tl_g(static_cast<std::size_t>(nthr), std::vector<double>(P, 0.0));
+    std::vector<double> w_losses(B, 0.0);
+    const int every = std::max(1, iters / 10);
+
+    for (int s = 0; s < iters; ++s) {
+      for (auto& g : tl_g) std::fill(g.begin(), g.end(), 0.0);
+      core::parallel_for_walkers(
+          B, opts_.seed + 77ULL, static_cast<std::uint64_t>(s),
+          [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+            core::ArenaScope scope(arena);
+            const core::ConstMatrixView R(walkers_.matrix_view().row_ptr(w), ne, 3);
+            const double* sp = walker_spins_.matrix_view().row_ptr(w);
+            double* tgt_re = arena.alloc<double>(ne * ne);
+            double* tgt_im = arena.alloc<double>(ne * ne);
+            ham::eval_spinor_ghf_slater_matrix(ghf_spec_, R, sp, spinor_wf_->is_continuous_spin(),
+                                               tgt_re, tgt_im, nullptr, arena);
+            double* g_loc = tl_g[static_cast<std::size_t>(core::thread_id()) % tl_g.size()].data();
+            w_losses[w] = spinor_wf_->eval_ghf_orbitals_mse_vjp(R, sp, tgt_re, tgt_im, g_loc, arena);
+          },
+          pool_, opts_.num_threads);
+
+      double mean_loss = 0.0;
+      for (double l : w_losses) mean_loss += l;
+      mean_loss /= static_cast<double>(B);
+
+      std::fill(grad_.begin(), grad_.end(), 0.0);
+      const double inv_b = 1.0 / static_cast<double>(B);
+      for (const auto& g : tl_g) {
+        core::linalg::axpy(P, inv_b, g.data(), grad_.data());
+      }
+      pre_adam.step(theta_.data(), grad_.data(), P, mean_loss, 0.0);
+      spinor_wf_->set_params(theta_.data());
+
+      const auto mst = net::run_spinor_mcmc_batch(
+          *spinor_wf_, walkers_.matrix_view(), walker_spins_.matrix_view(), mcfg,
+          opts_.seed + 88ULL, static_cast<std::uint64_t>(s), pool_, opts_.num_threads);
+      hist.losses.push_back(mean_loss);
+      hist.pmoves.push_back(mst.pmove);
+      if (opts_.verbose && (s % every == 0 || s == iters - 1)) {
+        std::printf("[pretrain] iter %5d | spinor GHF MSE = %.6e | pmove = %.3f\n",
+                    s, mean_loss, mst.pmove);
+      }
+    }
+    if (optb_ && optb_->spring) optb_->spring->init(P, theta_.data());
+    if (opts_.verbose) {
+      std::printf("[trainer] spinor pretrain (%d iters) done in %.1f s\n", iters, ms_since(t0) / 1e3);
+    }
+    return hist;
+  }
+
   if (!scf_wf_) {
     if (opts_.verbose) std::printf("[trainer] pretrain skipped: no SCF reference (set_scf_spec)\n");
     return hist;
@@ -623,10 +901,12 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   }
   const auto t0 = Clock::now();
 
-  // Preferred path (`pretrain.py`): exact orbital-MSE matching with the analytic network-orbital VJP.
-  const bool orbital_vjp = !wf_->is_complex() &&
-                           (dynamic_cast<const net::FermiNetWavefunction*>(wf_.get()) != nullptr ||
-                            dynamic_cast<const net::PsiformerWavefunction*>(wf_.get()) != nullptr);
+  // Preferred path (`pretrain.py`): exact orbital-MSE matching with the analytic network-orbital VJP
+  // (unwrapping `NuclearSingularityWavefunction` when scalar ZORA is active!).
+  Wavefunction* inner_wf = inner_scalar_wf_ ? inner_scalar_wf_.get() : wf_.get();
+  const bool orbital_vjp = !inner_wf->is_complex() &&
+                           (dynamic_cast<const net::FermiNetWavefunction*>(inner_wf) != nullptr ||
+                            dynamic_cast<const net::PsiformerWavefunction*>(inner_wf) != nullptr);
   if (orbital_vjp) {
     const std::size_t na = sys_.n_alpha(), nb = sys_.n_beta();
     const bool full_det = lower(cfg_.network.network_type) == "psiformer" || cfg_.network.full_det;
@@ -647,7 +927,6 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
       if (nb) { out.beta.resize({1, nb, nb}, false); std::memcpy(out.beta.data(), vb[0].data(), nb * nb * sizeof(double)); }
     };
 
-    // Net layout: full_det -> 1 tensor [K, N, N]; block -> one [K, n_c, n_c] per ACTIVE spin channel.
     auto to_netorbs = [=](const std::vector<core::Tensor<double>>& o, vmc::NetworkOrbitals& dst) {
       dst.allocate(1, ndet, na, nb, full_det, false, false);
       if (full_det) {
@@ -682,10 +961,14 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
           from_netorbs(c, cot);
         };
       }
-      if (const auto* f = dynamic_cast<const net::FermiNetWavefunction*>(&wf)) {
+      const Wavefunction* uw = &wf;
+      if (const auto* nw = dynamic_cast<const ham::NuclearSingularityWavefunction*>(uw)) {
+        uw = &nw->base();
+      }
+      if (const auto* f = dynamic_cast<const net::FermiNetWavefunction*>(uw)) {
         f->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       } else {
-        dynamic_cast<const net::PsiformerWavefunction&>(wf).eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
+        dynamic_cast<const net::PsiformerWavefunction&>(*uw).eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       }
       if (!net_mk) to_netorbs(orbs, fwd);
     };
@@ -705,6 +988,7 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
                    },
                    pool_);
     wf_->get_params(theta_.data());
+    if (optb_ && optb_->spring) optb_->spring->init(wf_->num_params(), theta_.data());
     if (opts_.verbose) {
       std::printf("[trainer] pretrain (orbital MSE, %d iters) done in %.1f s\n", iters, ms_since(t0) / 1e3);
     }
@@ -732,8 +1016,31 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   return hist;
 }
 
-double Trainer::run_mcmc(std::uint64_t step_idx, double* smc_weights) {
+double Trainer::run_mcmc(std::uint64_t step_idx, double* smc_weights, double* spin_pmove_out) {
   core::MatrixView<double> W = walkers_.matrix_view();
+  if (spin_pmove_out != nullptr) *spin_pmove_out = 0.0;
+  if (spinor_wf_) {
+    const auto& rc = cfg_.system.relativistic;
+    const std::string rh = lower(rc.hamiltonian);
+    const bool use_spin_samp = (rh == "zora_so" || rh == "so_ecp" || rc.spin_orbit ||
+                                cfg_.mcmc.spin_sampling || spinor_wf_->is_continuous_spin());
+    net::SpinorMcmcConfig scfg;
+    scfg.steps = cfg_.mcmc.steps;
+    scfg.move_width = legacy_width_;
+    scfg.scale_by_nuclear_distance = cfg_.mcmc.scale_by_nuclear_distance;
+    scfg.spin_sampling = use_spin_samp;
+    scfg.spin_flips = cfg_.mcmc.spin_flips;
+    scfg.marginalize_spins = use_spin_samp && (rc.marginal_spin_max_electrons > 0);
+    scfg.marginal_spin_max_electrons = rc.marginal_spin_max_electrons;
+    const auto st = net::run_spinor_mcmc_batch(
+        *spinor_wf_, W, walker_spins_.matrix_view(), scfg, opts_.seed, step_idx, pool_,
+        opts_.num_threads);
+    vmc::update_mcmc_width(static_cast<int>(step_idx), legacy_width_, cfg_.mcmc.adapt_frequency,
+                           st.pmove, legacy_pmoves_);
+    sampler_state_.width = legacy_width_;
+    if (spin_pmove_out != nullptr) *spin_pmove_out = st.spin_pmove;
+    return st.pmove;
+  }
   if (cfg_.mcmc.kernel == "legacy") {
     vmc::LegacyMcmcConfig lc;
     lc.steps = cfg_.mcmc.steps;
@@ -768,13 +1075,66 @@ void Trainer::burn_in(int steps) {
 // Training step
 // =============================================================================
 
+std::complex<double> Trainer::eval_spinor_walker_energy(std::size_t w,
+                                                        core::ConstMatrixView R,
+                                                        core::PCG64& rng,
+                                                        core::Arena& arena,
+                                                        double* grad_re_out,
+                                                        double* grad_im_out) const {
+  const std::size_t ne = sys_.num_electrons();
+  const std::size_t D = 3 * ne;
+  const double* spins_w = walker_spins_.matrix_view().row_ptr(w);
+  double v_ee = 0.0, v_ei = 0.0, v_ii = 0.0;
+  ham_->eval_local_potentials(R, arena, v_ee, v_ei, v_ii);
+  const double v_coul = v_ee + v_ei + v_ii;
+
+  const auto rel = ham_->options().relativistic;
+  if (rel == ham::RelativisticHamiltonianKind::kZoraSo ||
+      rel == ham::RelativisticHamiltonianKind::kZora) {
+    return ham::eval_zora_so_walker_energy(
+        *spinor_wf_, ham_->zora(), R, spins_w, v_coul, arena, grad_re_out, grad_im_out, nullptr);
+  }
+
+  core::ArenaScope scope(arena);
+  double* gr = (grad_re_out != nullptr) ? grad_re_out : arena.alloc<double>(D);
+  double* gi = (grad_im_out != nullptr) ? grad_im_out : arena.alloc<double>(D);
+  const JetEvalResult jres = spinor_wf_->eval_jet_with_spins(R, spins_w, gr, gi, arena, nullptr);
+  const auto kin = ham::compute_euclidean_kinetic_from_jet(D, jres, gr, gi);
+  std::complex<double> vnl{0.0, 0.0};
+  if (ham_->so_ecp().active()) {
+    vnl = ham_->so_ecp().eval_nonlocal(*spinor_wf_, R, spins_w, rng, arena, false, false, nullptr);
+  }
+  return kin + std::complex<double>(v_coul, 0.0) + vnl;
+}
+
 void Trainer::compute_local_energies(std::uint64_t step_idx) {
   const std::size_t B = walkers_.dim(0);
+  const std::size_t ne = sys_.num_electrons();
+  const std::size_t D = 3 * ne;
+  if (spinor_wf_) {
+    const bool cache_grad = cfg_.observables.zora_scaled || cfg_.observables.spin_orbit;
+    if (cache_grad) {
+      grad_r_re_cache_.resize(B * D);
+      grad_r_im_cache_.resize(B * D);
+    }
+    core::parallel_for_walkers(
+        B, opts_.seed ^ 0xE1E1ULL, step_idx,
+        [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
+          const core::ConstMatrixView R(walkers_.matrix_view().row_ptr(w), ne, 3);
+          const auto e = eval_spinor_walker_energy(
+              w, R, rng, arena,
+              cache_grad ? (grad_r_re_cache_.data() + w * D) : nullptr,
+              cache_grad ? (grad_r_im_cache_.data() + w * D) : nullptr);
+          el_re_[w] = e.real();
+          el_im_[w] = e.imag();
+        },
+        pool_, opts_.num_threads);
+    return;
+  }
   if (cfg_.system.states > 0) {
     const ham::LocalEnergyEvaluator* h = ham_.get();
     const Wavefunction* base = wf_.get();
     const std::size_t S = num_states_;
-    const std::size_t ne = sys_.num_electrons();
     core::parallel_for_walkers(
         B, opts_.seed ^ 0xE1E1ULL, step_idx,
         [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
@@ -787,8 +1147,13 @@ void Trainer::compute_local_energies(std::uint64_t step_idx) {
         pool_, opts_.num_threads);
     return;
   }
+  core::MatrixView<double> g_view{};
+  if (cfg_.observables.zora_scaled) {
+    grad_r_re_cache_.resize(B * D);
+    g_view = core::MatrixView<double>(grad_r_re_cache_.data(), B, D);
+  }
   ham_->eval_batch(*wf_, walkers_.matrix_view(), opts_.seed ^ 0xE1E1ULL, step_idx, el_re_.data(),
-                   el_im_.data(), nullptr, {}, {}, pool_, opts_.num_threads);
+                   el_im_.data(), nullptr, g_view, {}, pool_, opts_.num_threads);
 }
 
 void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weights,
@@ -798,9 +1163,15 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
   const std::size_t P = wf_->num_params();
   const bool cmplx = wf_->is_complex();
   const std::size_t ne = sys_.num_electrons();
+  const std::size_t D = 3 * ne;
   if (score_matrix_.rank() != 2 || score_matrix_.dim(0) != (cmplx ? 2 * B : B) ||
       score_matrix_.dim(1) != P) {
     score_matrix_.resize({cmplx ? 2 * B : B, P}, false);
+  }
+  const bool cache_grad = cfg_.observables.zora_scaled || cfg_.observables.spin_orbit;
+  if (cache_grad) {
+    grad_r_re_cache_.resize(B * D);
+    if (cmplx) grad_r_im_cache_.resize(B * D);
   }
   const auto t0 = Clock::now();
   const ham::LocalEnergyEvaluator* h = ham_.get();
@@ -809,11 +1180,25 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
       B, opts_.seed ^ 0xE1E1ULL, step_idx,
       [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
         const core::ConstMatrixView R(walkers_.data() + w * walkers_.dim(1), ne, 3);
-        const auto br = h->eval_walker(*wf, R, rng, arena);
-        el_re_[w] = br.total_re;
-        el_im_[w] = br.total_im;
-        wf->eval_param_grad(R, score_matrix_.data() + w * P,
-                            cmplx ? score_matrix_.data() + (B + w) * P : nullptr, arena, nullptr);
+        if (spinor_wf_) {
+          const auto e = eval_spinor_walker_energy(
+              w, R, rng, arena,
+              cache_grad ? (grad_r_re_cache_.data() + w * D) : nullptr,
+              cache_grad ? (grad_r_im_cache_.data() + w * D) : nullptr);
+          el_re_[w] = e.real();
+          el_im_[w] = e.imag();
+          spinor_wf_->eval_param_grad_with_spins(
+              R, walker_spins_.matrix_view().row_ptr(w), score_matrix_.data() + w * P,
+              score_matrix_.data() + (B + w) * P, arena, nullptr);
+        } else {
+          const auto br = h->eval_walker(
+              *wf, R, rng, arena, cache_grad ? (grad_r_re_cache_.data() + w * D) : nullptr,
+              (cache_grad && cmplx) ? (grad_r_im_cache_.data() + w * D) : nullptr);
+          el_re_[w] = br.total_re;
+          el_im_[w] = br.total_im;
+          wf->eval_param_grad(R, score_matrix_.data() + w * P,
+                              cmplx ? score_matrix_.data() + (B + w) * P : nullptr, arena, nullptr);
+        }
       },
       pool_, opts_.num_threads);
   st.energy_time_ms = ms_since(t0);
@@ -898,6 +1283,68 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     return st;
   }
 
+  // ---- Spinor per-walker spin path for Adam / LAMB / KFAC / none ----
+  if (spinor_wf_) {
+    const auto t0 = Clock::now();
+    compute_local_energies(step_idx);
+    st.energy_time_ms = ms_since(t0);
+    if (optb_->type == "none") return st;
+
+    const auto t1 = Clock::now();
+    double mean_re = 0.0, var_re = 0.0, mean_im = 0.0, var_im = 0.0;
+    mean_var(el_re_, mean_re, var_re);
+    mean_var(el_im_, mean_im, var_im);
+    std::vector<double> diff_re(B, 0.0), diff_im(B, 0.0);
+    double c_re = 0.0, c_im = 0.0;
+    vmc::clip_local_values_complex(
+        el_re_.data(), el_im_.data(), B, mean_re, mean_im, oc.clip_local_energy, oc.clip_median,
+        oc.center_at_clip, false, c_re, c_im, diff_re.data(), diff_im.data(), smc_weights);
+
+    const int nthr = (opts_.num_threads > 0) ? opts_.num_threads : core::max_threads();
+    std::vector<std::vector<double>> tl_g(static_cast<std::size_t>(nthr), std::vector<double>(P, 0.0));
+    std::vector<std::unique_ptr<opt::KfacCurvatureEstimator>> tl_k;
+    if (kacc) {
+      kacc->begin_batch();
+      tl_k.resize(static_cast<std::size_t>(nthr));
+      for (int ti = 0; ti < nthr; ++ti) {
+        tl_k[static_cast<std::size_t>(ti)] =
+            std::make_unique<opt::KfacCurvatureEstimator>(wf_->param_blocks(), P);
+        tl_k[static_cast<std::size_t>(ti)]->begin_batch();
+      }
+    }
+
+    const std::size_t ne = sys_.num_electrons();
+    const double inv_b = 1.0 / static_cast<double>(B);
+    core::parallel_for_walkers(
+        B, opts_.seed ^ 0x9999ULL, step_idx,
+        [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+          core::ArenaScope scope(arena);
+          const std::size_t tid = static_cast<std::size_t>(core::thread_id()) % tl_g.size();
+          double* d_re = arena.alloc<double>(P);
+          double* d_im = arena.alloc<double>(P);
+          const core::ConstMatrixView R(walkers_.matrix_view().row_ptr(w), ne, 3);
+          spinor_wf_->eval_param_grad_with_spins(
+              R, walker_spins_.matrix_view().row_ptr(w), d_re, d_im, arena,
+              kacc ? tl_k[tid].get() : nullptr);
+          const double wr = 2.0 * diff_re[w] * inv_b;
+          const double wi = 2.0 * (diff_im[w] + c_im) * inv_b;
+          double* g_dst = tl_g[tid].data();
+          for (std::size_t p = 0; p < P; ++p) {
+            g_dst[p] += wr * d_re[p] + wi * d_im[p];
+          }
+        },
+        pool_, opts_.num_threads);
+
+    std::fill(grad_.begin(), grad_.end(), 0.0);
+    for (const auto& g : tl_g) core::linalg::axpy(P, 1.0, g.data(), grad_.data());
+    if (kacc) {
+      for (const auto& wk : tl_k) kacc->merge_batch_from(*wk);
+    }
+    apply_grad(mean_re, var_re);
+    st.update_time_ms = ms_since(t1);
+    return st;
+  }
+
   if (optb_->gradient_based() || optb_->type == "none") {
     const auto t0 = Clock::now();
     double* g = optb_->gradient_based() ? grad_.data() : nullptr;
@@ -938,24 +1385,156 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
   return st;
 }
 
+void Trainer::evaluate_relativistic_observables(std::uint64_t step_idx, TrainStepStats& st) {
+  const std::size_t B = walkers_.dim(0);
+  const std::size_t ne = sys_.num_electrons();
+  const std::size_t D = 3 * ne;
+  if (B == 0 || cfg_.system.states > 0) return;
+
+  if (cfg_.observables.zora_scaled && ham_->zora().active()) {
+    std::vector<double> d_ibp_b(B, 0.0), d_op_b(B, 0.0);
+    const bool have_g = (grad_r_re_cache_.size() == B * D);
+    core::parallel_for_walkers(
+        B, opts_.seed ^ 0xD1B9ULL, step_idx,
+        [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+          const core::ConstMatrixView R(walkers_.matrix_view().row_ptr(w), ne, 3);
+          const double* sp = spinor_wf_ ? walker_spins_.matrix_view().row_ptr(w) : nullptr;
+          if (have_g) {
+            d_ibp_b[w] = ham_->zora().eval_scaled_zora_d_ibp(
+                R, grad_r_re_cache_.data() + w * D,
+                wf_->is_complex() ? (grad_r_im_cache_.data() + w * D) : nullptr);
+          } else {
+            core::ArenaScope scope(arena);
+            double* gr = arena.alloc<double>(D);
+            double* gi = wf_->is_complex() ? arena.alloc<double>(D) : nullptr;
+            if (spinor_wf_) spinor_wf_->eval_jet_with_spins(R, sp, gr, gi, arena, nullptr);
+            else wf_->eval_jet(R, gr, gi, arena, nullptr);
+            d_ibp_b[w] = ham_->zora().eval_scaled_zora_d_ibp(R, gr, gi);
+          }
+          d_op_b[w] = ham_->zora().eval_scaled_zora_d_op(*wf_, R, arena, sp);
+        },
+        pool_, opts_.num_threads);
+    double v_tmp = 0.0;
+    mean_var(d_ibp_b, st.zora_d_ibp, v_tmp);
+    mean_var(d_op_b, st.zora_d, v_tmp);
+    st.zora_scaled_energy = st.energy / (1.0 + st.zora_d_ibp);
+  }
+
+  if (cfg_.observables.spin_orbit && spinor_wf_) {
+    std::vector<double> eso_b(B, 0.0), sz_b(B, 0.0), lz_b(B, 0.0), jz_b(B, 0.0);
+    const std::array<double, 3> ctr =
+        cfg_.observables.has_spin_orbit_center
+            ? cfg_.observables.spin_orbit_center
+            : ((sys_.atoms.size() == 1) ? sys_.atoms[0].coords : std::array<double, 3>{0.0, 0.0, 0.0});
+    const bool is_so_ecp = ham_->so_ecp().active();
+    core::parallel_for_walkers(
+        B, opts_.seed ^ 0x50EBULL, step_idx,
+        [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
+          const core::ConstMatrixView R(walkers_.matrix_view().row_ptr(w), ne, 3);
+          const double* sp = walker_spins_.matrix_view().row_ptr(w);
+          if (is_so_ecp) {
+            core::ArenaScope scope(arena);
+            double* gr = arena.alloc<double>(D);
+            double* gi = arena.alloc<double>(D);
+            spinor_wf_->eval_jet_with_spins(R, sp, gr, gi, arena, nullptr);
+            const auto v_so = ham_->so_ecp().eval_nonlocal(*spinor_wf_, R, sp, rng, arena, true, true, nullptr);
+            double sz_w = 0.0, lz_w = 0.0;
+            for (std::size_t i = 0; i < ne; ++i) {
+              sz_w += 0.5 * sp[i];
+              const double xr = R(i, 0) - ctr[0];
+              const double yr = R(i, 1) - ctr[1];
+              lz_w += xr * gi[3 * i + 1] - yr * gi[3 * i + 0];
+            }
+            eso_b[w] = v_so.real();
+            sz_b[w] = sz_w;
+            lz_b[w] = lz_w;
+            jz_b[w] = lz_w + sz_w;
+          } else {
+            const auto obs = ham::eval_zora_spin_orbit_observable(
+                *spinor_wf_, ham_->zora(), R, sp, ctr, arena);
+            eso_b[w] = obs.e_so;
+            sz_b[w] = obs.sz;
+            lz_b[w] = obs.lz;
+            jz_b[w] = obs.jz;
+          }
+        },
+        pool_, opts_.num_threads);
+    double v_tmp = 0.0;
+    mean_var(eso_b, st.e_so, v_tmp);
+    mean_var(sz_b, st.sz, v_tmp);
+    mean_var(lz_b, st.lz, v_tmp);
+    mean_var(jz_b, st.jz, v_tmp);
+  }
+
+  if (cfg_.observables.bp_so_2e && spinor_wf_ && !spinor_wf_->is_continuous_spin()) {
+    std::vector<double> sso_b(B, 0.0), soo_b(B, 0.0), tot_b(B, 0.0);
+    core::parallel_for_walkers(
+        B, opts_.seed ^ 0xB950ULL, step_idx,
+        [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+          const core::ConstMatrixView R(walkers_.matrix_view().row_ptr(w), ne, 3);
+          const auto bp = ham::eval_bp_so_2e_observable(
+              *spinor_wf_, R, walker_spins_.matrix_view().row_ptr(w), cfg_.observables.bp_so_2e_width,
+              cfg_.system.relativistic.speed_of_light,
+              cfg_.system.relativistic.marginal_spin_max_electrons > 0,
+              arena);
+          sso_b[w] = bp.sso;
+          soo_b[w] = bp.soo;
+          tot_b[w] = bp.total;
+        },
+        pool_, opts_.num_threads);
+    double v_tmp = 0.0;
+    mean_var(sso_b, st.bp_sso, v_tmp);
+    mean_var(soo_b, st.bp_soo, v_tmp);
+    mean_var(tot_b, st.bp_so_2e, v_tmp);
+  }
+
+  if (cfg_.observables.breit_pauli && !spinor_wf_) {
+    std::vector<double> mv_b(B), d1_b(B), d2_b(B), ssc_b(B), oo_b(B), tot_b(B);
+    core::parallel_for_walkers(
+        B, opts_.seed ^ 0xB91EULL, step_idx,
+        [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+          const core::ConstMatrixView R(walkers_.matrix_view().row_ptr(w), ne, 3);
+          const auto bp = ham::eval_breit_pauli_scalar(
+              *wf_, R, cfg_.observables.breit_pauli_width,
+              cfg_.system.relativistic.speed_of_light, arena);
+          mv_b[w] = bp.mv;
+          d1_b[w] = bp.d1;
+          d2_b[w] = bp.d2;
+          ssc_b[w] = bp.ssc;
+          oo_b[w] = bp.oo;
+          tot_b[w] = bp.total;
+        },
+        pool_, opts_.num_threads);
+    double v_tmp = 0.0;
+    mean_var(mv_b, st.bp_mv, v_tmp);
+    mean_var(d1_b, st.bp_d1, v_tmp);
+    mean_var(d2_b, st.bp_d2, v_tmp);
+    mean_var(ssc_b, st.bp_ssc, v_tmp);
+    mean_var(oo_b, st.bp_oo, v_tmp);
+    mean_var(tot_b, st.bp_total, v_tmp);
+  }
+}
+
 TrainStepStats Trainer::step() {
   initialize();
   const auto t0 = Clock::now();
   const std::uint64_t step_idx = static_cast<std::uint64_t>(t_);
   std::vector<double> smc_w;
   double* smc_ptr = nullptr;
-  if (cfg_.smc.enabled && cfg_.mcmc.kernel != "legacy") {
+  if (cfg_.smc.enabled && cfg_.mcmc.kernel != "legacy" && !spinor_wf_) {
     smc_w.assign(cfg_.batch_size, 1.0);
     smc_ptr = smc_w.data();
   }
 
   const auto tm = Clock::now();
-  const double pmove = run_mcmc(step_idx, smc_ptr);
+  double spin_pmove = 0.0;
+  const double pmove = run_mcmc(step_idx, smc_ptr, &spin_pmove);
   const double mcmc_ms = ms_since(tm);
 
   TrainStepStats st = update_parameters(step_idx, smc_ptr);
   st.step = t_;
   st.pmove = pmove;
+  st.spin_pmove = spin_pmove;
   st.mcmc_time_ms = mcmc_ms;
   st.mcmc_width = mcmc_width();
   mean_var(el_re_, st.energy, st.variance);
@@ -968,6 +1547,22 @@ TrainStepStats Trainer::step() {
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
 
+  // Optional second-half evaluation parameter EMA (`optim.ema_decay` in `(0, 1)`):
+  if (cfg_.optim.ema_decay > 0.0 && t_ >= cfg_.optim.iterations / 2) {
+    const std::size_t P = wf_->num_params();
+    wf_->get_params(theta_.data());
+    if (!ema_initialized_ || ema_params_.size() != P) {
+      ema_params_ = theta_;
+      ema_initialized_ = true;
+    } else {
+      const double dec = cfg_.optim.ema_decay;
+      for (std::size_t j = 0; j < P; ++j) {
+        ema_params_[j] = dec * ema_params_[j] + (1.0 - dec) * theta_[j];
+      }
+    }
+    st.ema_energy = st.ewmean;
+  }
+
   if (cfg_.observables.s2 && cfg_.system.states == 0) {
     std::vector<double> s2(walkers_.dim(0), 0.0);
     const Wavefunction* wf = wf_.get();
@@ -975,12 +1570,19 @@ TrainStepStats Trainer::step() {
     core::parallel_for_walkers(
         walkers_.dim(0), opts_.seed, step_idx,
         [&](std::size_t w, core::Arena& arena, core::PCG64&) {
-          s2[w] = ham::eval_s2_local(*wf, core::ConstMatrixView(walkers_.data() + w * walkers_.dim(1), ne, 3), arena);
+          const core::ConstMatrixView R(walkers_.data() + w * walkers_.dim(1), ne, 3);
+          if (spinor_wf_) {
+            s2[w] = ham::eval_spinor_marginalized_s2(*spinor_wf_, R, arena);
+          } else {
+            s2[w] = ham::eval_s2_local(*wf, R, arena);
+          }
         },
         pool_, opts_.num_threads);
     double v = 0.0;
     mean_var(s2, st.s2, v);
   }
+
+  evaluate_relativistic_observables(step_idx, st);
 
   st.step_time_ms = ms_since(t0);
   log_step(st);
@@ -1029,6 +1631,24 @@ void Trainer::log_step(const TrainStepStats& st) {
     row.opt = st.opt;
     row.state_energies = st.state_energies;
     row.s2 = st.s2;
+    row.spin_pmove = st.spin_pmove;
+    row.ema_energy = st.ema_energy;
+    row.zora_d_ibp = st.zora_d_ibp;
+    row.zora_d = st.zora_d;
+    row.zora_scaled_energy = st.zora_scaled_energy;
+    row.e_so = st.e_so;
+    row.sz = st.sz;
+    row.lz = st.lz;
+    row.jz = st.jz;
+    row.bp_sso = st.bp_sso;
+    row.bp_soo = st.bp_soo;
+    row.bp_so_2e = st.bp_so_2e;
+    row.bp_mv = st.bp_mv;
+    row.bp_d1 = st.bp_d1;
+    row.bp_d2 = st.bp_d2;
+    row.bp_ssc = st.bp_ssc;
+    row.bp_oo = st.bp_oo;
+    row.bp_total = st.bp_total;
     csv_->write_row(row, false);
   }
   if (opts_.verbose && opts_.print_every > 0 && st.step % opts_.print_every == 0) {
@@ -1067,7 +1687,9 @@ BenchmarkReport Trainer::benchmark(int iters) {
     core::parallel_for_walkers(
         B, 1, 1,
         [&](std::size_t w, core::Arena& arena, core::PCG64&) {
-          sink[w] = swf->eval_log_psi(core::ConstMatrixView(walkers_.data() + w * walkers_.dim(1), rows, 3), arena).log_abs;
+          const core::ConstMatrixView R(walkers_.data() + w * walkers_.dim(1), rows, 3);
+          sink[w] = spinor_wf_ ? spinor_wf_->eval_log_psi_with_spins(R, walker_spins_.matrix_view().row_ptr(w), arena).log_abs
+                               : swf->eval_log_psi(R, arena).log_abs;
         },
         pool_, opts_.num_threads);
   });
@@ -1076,20 +1698,30 @@ BenchmarkReport Trainer::benchmark(int iters) {
   const std::size_t P = opt_wf_->num_params();
   const int nthr = rep.num_threads;
   std::vector<std::vector<double>> tl(static_cast<std::size_t>(nthr), std::vector<double>(P, 0.0));
+  std::vector<std::vector<double>> tl_im(spinor_wf_ ? static_cast<std::size_t>(nthr) : 0,
+                                         std::vector<double>(spinor_wf_ ? P : 0, 0.0));
   const Wavefunction* owf = opt_wf_.get();
   rep.param_grad_ms = time_it([&] {
     core::parallel_for_walkers(
         B, 1, 1,
         [&](std::size_t w, core::Arena& arena, core::PCG64&) {
-          owf->eval_param_grad(core::ConstMatrixView(walkers_.data() + w * walkers_.dim(1), rows, 3),
-                               tl[static_cast<std::size_t>(core::thread_id()) % tl.size()].data(), nullptr, arena, nullptr);
+          const std::size_t tid = static_cast<std::size_t>(core::thread_id()) % tl.size();
+          const core::ConstMatrixView R(walkers_.data() + w * walkers_.dim(1), rows, 3);
+          if (spinor_wf_) {
+            spinor_wf_->eval_param_grad_with_spins(
+                R, walker_spins_.matrix_view().row_ptr(w), tl[tid].data(), tl_im[tid].data(), arena, nullptr);
+          } else {
+            owf->eval_param_grad(R, tl[tid].data(), nullptr, arena, nullptr);
+          }
         },
         pool_, opts_.num_threads);
   });
 
   const core::Tensor<double> saved_walkers = walkers_;
+  const core::Tensor<double> saved_spins = walker_spins_;
   rep.mcmc_ms = time_it([&] { run_mcmc(0xBE7C4ULL, nullptr); });
   walkers_ = saved_walkers;
+  walker_spins_ = saved_spins;
 
   const bool verbose = opts_.verbose;
   opts_.verbose = false;
@@ -1111,10 +1743,19 @@ opt::CheckpointPayload Trainer::make_checkpoint_payload() const {
   p.positions = walkers_;
   const std::size_t B = walkers_.dim(0);
   const std::size_t ne_tot = walkers_.dim(1) / 3;
-  p.spins.resize({B, ne_tot}, false);
-  const std::vector<double> spins = sys_.canonical_spins();
-  for (std::size_t b = 0; b < B; ++b) {
-    for (std::size_t i = 0; i < ne_tot; ++i) p.spins(b, i) = spins[i % spins.size()];
+  if (!walker_spins_.empty() && walker_spins_.dim(0) == B && walker_spins_.dim(1) == ne_tot) {
+    p.spins = walker_spins_;
+  } else {
+    p.spins.resize({B, ne_tot}, false);
+    const std::vector<double> spins = sys_.canonical_spins();
+    for (std::size_t b = 0; b < B; ++b) {
+      for (std::size_t i = 0; i < ne_tot; ++i) p.spins(b, i) = spins[i % spins.size()];
+    }
+  }
+  if (ema_initialized_ && !ema_params_.empty()) {
+    core::Tensor<double> ema_t({ema_params_.size()}, false);
+    std::copy(ema_params_.begin(), ema_params_.end(), ema_t.data());
+    p.extra_tensors["ema_params"] = std::move(ema_t);
   }
   p.atoms = sys_.atom_coords_tensor();
   p.charges = sys_.atom_charges();
@@ -1172,6 +1813,15 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
       p.positions.dim(0) == walkers_.dim(0)) {
     walkers_ = p.positions;
   }
+  if (p.spins.rank() == 2 && p.spins.dim(0) == walker_spins_.dim(0) &&
+      p.spins.dim(1) == walker_spins_.dim(1)) {
+    walker_spins_ = p.spins;
+  }
+  if (auto it_ema = p.extra_tensors.find("ema_params");
+      it_ema != p.extra_tensors.end() && it_ema->second.size() == wf_->num_params()) {
+    ema_params_.assign(it_ema->second.data(), it_ema->second.data() + it_ema->second.size());
+    ema_initialized_ = true;
+  }
   legacy_width_ = p.mcmc_width;
   sampler_state_.width = p.mcmc_width;
   t_ = r.t_init;
@@ -1218,6 +1868,45 @@ opt::FermiNetConfig make_preset(const std::string& name) {
   if (n == "c_ccecp" || n == "c-ccecp") {
     opt::FermiNetConfig c = opt::presets::make_atom("C");
     c.system.ecp = "ccecp";
+    return c;
+  }
+  if (n == "he_zora" || n == "he-zora") {
+    opt::FermiNetConfig c = opt::presets::make_atom("He");
+    opt::presets::apply_psiformer_preset(c);
+    opt::presets::apply_spring_preset(c, 1);
+    c.system.relativistic.hamiltonian = "zora";
+    c.system.relativistic.zora_potential = "atomic";
+    c.observables.zora_scaled = true;
+    return c;
+  }
+  if (n == "ne_zora" || n == "ne-zora") {
+    opt::FermiNetConfig c = opt::presets::make_atom("Ne");
+    opt::presets::apply_psiformer_preset(c);
+    opt::presets::apply_spring_preset(c, 1);
+    c.system.relativistic.hamiltonian = "zora";
+    c.system.relativistic.zora_potential = "atomic";
+    c.observables.zora_scaled = true;
+    return c;
+  }
+  if (n == "b_zora_so" || n == "b-zora-so") {
+    opt::FermiNetConfig c = opt::presets::make_atom("B");
+    opt::presets::apply_psiformer_preset(c);
+    opt::presets::apply_spring_preset(c, 1);
+    c.system.relativistic.hamiltonian = "zora_so";
+    c.system.relativistic.zora_potential = "atomic";
+    c.system.relativistic.so_screening = "boettger";
+    c.observables.spin_orbit = true;
+    c.observables.zora_scaled = true;
+    return c;
+  }
+  if (n == "ne_zora_so" || n == "ne-zora-so") {
+    opt::FermiNetConfig c = opt::presets::make_atom("Ne");
+    opt::presets::apply_psiformer_preset(c);
+    opt::presets::apply_spring_preset(c, 1);
+    c.system.relativistic.hamiltonian = "zora_so";
+    c.system.relativistic.zora_potential = "atomic";
+    c.system.relativistic.so_screening = "boettger";
+    c.observables.spin_orbit = true;
     return c;
   }
   // Single-atom presets by element symbol (`he`, `li`, `be`, `c`, `n`, `o`, `ne`, ...).

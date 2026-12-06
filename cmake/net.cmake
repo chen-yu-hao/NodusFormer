@@ -8,6 +8,7 @@ add_library(ferminet_net STATIC
   src/net/orbital_det.cpp
   src/net/ferminet.cpp
   src/net/psiformer.cpp
+  src/net/spinor.cpp
   src/net/symmetry.cpp
 )
 

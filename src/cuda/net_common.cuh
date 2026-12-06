@@ -29,18 +29,21 @@ struct GpuFeatureParams {
   int kind = 0;            // 0 = kStandard, 1 = kPbc
   int rescale_inputs = 0;  // 0 or 1
   int include_r_ae = 1;    // 0 or 1
+  int zora_features = 0;   // 0 or 1
   int natoms = 0;
   int nelec = 0;
   int d1_in = 0;
   int d2_in = 0;
   double inv_lattice[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
   double metric[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+  double z_scale[64]{};
 
   static GpuFeatureParams from_spec(const net::FeatureLayerSpec& s) noexcept {
     GpuFeatureParams p;
     p.kind = (s.cfg.kind == net::FeatureLayerKind::kPbc) ? 1 : 0;
     p.rescale_inputs = s.cfg.rescale_inputs ? 1 : 0;
     p.include_r_ae = s.cfg.include_r_ae ? 1 : 0;
+    p.zora_features = s.cfg.zora_features ? 1 : 0;
     p.natoms = static_cast<int>(s.natoms);
     p.nelec = static_cast<int>(s.nelec);
     p.d1_in = static_cast<int>(s.d1_in);
@@ -49,29 +52,40 @@ struct GpuFeatureParams {
       p.inv_lattice[i] = s.inv_lattice[static_cast<std::size_t>(i)];
       p.metric[i] = s.metric[static_cast<std::size_t>(i)];
     }
+    for (int i = 0; i < 64; ++i) {
+      p.z_scale[i] =
+          (static_cast<std::size_t>(i) < s.z_scale.size()) ? s.z_scale[static_cast<std::size_t>(i)] : 1.0;
+    }
     return p;
   }
 };
 
 /// Device-passable POD summary of `JastrowSpec`.
 struct GpuJastrowParams {
-  int enabled = 0;
+  int enabled = 0;      // 0 = kNone, 1 = kSimpleEE, 2 = kSpatialEE
   int pbc_enabled = 0;
   int n_alpha = 0;
   int nelec = 0;
+  double spatial_cusp = 0.5;
   std::size_t off_ee_anti = 0;
   std::size_t off_ee_par = 0;
+  std::size_t off_ee_iso = 0;
   double inv_lattice[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
   double metric[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
 
   static GpuJastrowParams from_spec(const net::JastrowSpec& s) noexcept {
     GpuJastrowParams p;
-    p.enabled = (s.kind == net::JastrowKind::kSimpleEE && s.nelec >= 2) ? 1 : 0;
+    if (s.nelec >= 2) {
+      if (s.kind == net::JastrowKind::kSimpleEE) p.enabled = 1;
+      else if (s.kind == net::JastrowKind::kSpatialEE) p.enabled = 2;
+    }
     p.pbc_enabled = s.pbc_enabled ? 1 : 0;
     p.n_alpha = static_cast<int>(s.n_alpha);
     p.nelec = static_cast<int>(s.nelec);
+    p.spatial_cusp = s.spatial_cusp;
     p.off_ee_anti = s.off_ee_anti;
     p.off_ee_par = s.off_ee_par;
+    p.off_ee_iso = s.off_ee_iso;
     for (int i = 0; i < 9; ++i) {
       p.inv_lattice[i] = s.inv_lattice[static_cast<std::size_t>(i)];
       p.metric[i] = s.metric[static_cast<std::size_t>(i)];

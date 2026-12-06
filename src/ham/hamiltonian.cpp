@@ -142,11 +142,48 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
 
   owned_ecp_specs_.resize(na);
   owned_gen_specs_.resize(na);
+  owned_so_ecp_specs_.resize(na);
   std::vector<const ECPAtomSpec*> ecp_ptrs(na, nullptr);
   std::vector<const GenECPElementSpec*> gen_ptrs(na, nullptr);
+  std::vector<const SOECPAtomSpec*> so_ecp_ptrs(na, nullptr);
   std::vector<std::size_t> ph_indices;
 
+  if (opts_.relativistic == RelativisticHamiltonianKind::kSoEcp) {
+    for (std::size_t ia = 0; ia < na; ++ia) {
+      Atom& atom = eff_sys_.atoms[ia];
+      if (atom.symbol.empty() && atom.atomic_number > 0) {
+        atom.symbol = element_by_atomic_number(atom.atomic_number).symbol;
+      }
+      const std::string canon = canonical_element_symbol(atom.symbol);
+      auto it_so = opts_.custom_so_ecp_specs.find(atom.symbol);
+      if (it_so == opts_.custom_so_ecp_specs.end()) {
+        it_so = opts_.custom_so_ecp_specs.find(canon);
+      }
+      if (it_so != opts_.custom_so_ecp_specs.end() && symbol_selected(atom.symbol)) {
+        owned_so_ecp_specs_[ia] = it_so->second;
+      } else if (!opts_.so_ecp_spec.empty() && symbol_selected(atom.symbol)) {
+        owned_so_ecp_specs_[ia] = parse_so_ecp_spec(opts_.so_ecp_spec, canon);
+      } else {
+        continue;
+      }
+      apply_core_reduction(atom, owned_so_ecp_specs_[ia].core_electrons);
+      so_ecp_ptrs[ia] = &owned_so_ecp_specs_[ia];
+      // Route ONLY local channel (`l == -1`) into `LocalECPTable`; AREP + SOREP go to `SOECPEvaluator`!
+      ECPAtomSpec loc_only;
+      loc_only.symbol = owned_so_ecp_specs_[ia].symbol;
+      loc_only.core_electrons = owned_so_ecp_specs_[ia].core_electrons;
+      for (const auto& t : owned_so_ecp_specs_[ia].terms) {
+        if (!t.is_so && t.l < 0) {
+          loc_only.terms.push_back(ECPGaussianTerm{t.l, t.n, t.alpha, t.coeff});
+        }
+      }
+      owned_ecp_specs_[ia] = std::move(loc_only);
+      ecp_ptrs[ia] = &owned_ecp_specs_[ia];
+    }
+  }
+
   for (std::size_t ia = 0; ia < na; ++ia) {
+    if (so_ecp_ptrs[ia] != nullptr) continue;
     Atom& atom = eff_sys_.atoms[ia];
     if (atom.symbol.empty() && atom.atomic_number > 0) {
       atom.symbol = element_by_atomic_number(atom.atomic_number).symbol;
@@ -240,6 +277,25 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
   gen_mass_table_ = GenMassTable(eff_sys_, gen_ptrs, 1e-12);
   gen_erf_table_ = GenErfLocalTable(eff_sys_, gen_ptrs, opts_.pp_options.local_cutoff_tol);
 
+  if (opts_.relativistic == RelativisticHamiltonianKind::kZora ||
+      opts_.relativistic == RelativisticHamiltonianKind::kZoraSo) {
+    if (eff_sys_.ndim != 3) {
+      throw std::invalid_argument("ZORA Hamiltonian requires ndim == 3");
+    }
+    if (local_ecp_.active() || nonlocal_ecp_.active() || ph_table_.active() ||
+        gen_mass_table_.active() || gen_erf_table_.active()) {
+      throw std::invalid_argument(
+          "ZORA is an all-electron Hamiltonian and cannot be combined with pseudopotentials.");
+    }
+    ZoraOptions zo = opts_.zora_options;
+    if (opts_.relativistic == RelativisticHamiltonianKind::kZoraSo) {
+      zo.spin_orbit = true;
+    }
+    zora_ = ZoraEvaluator(eff_sys_, zo);
+  } else if (opts_.relativistic == RelativisticHamiltonianKind::kSoEcp) {
+    so_ecp_ = SOECPEvaluator(eff_sys_, so_ecp_ptrs, opts_.so_ecp_options);
+  }
+
   if (eff_sys_.pbc.enabled) {
     std::vector<CoreLocalEwaldHook> hooks;
     if (local_ecp_.active()) hooks.push_back(local_ecp_.make_ewald_hook());
@@ -295,6 +351,10 @@ void LocalEnergyEvaluator::eval_metric_chol_and_u(core::ConstMatrixView R,
                                                   double* metric_chol_LT_out,
                                                   double* u_vec_out,
                                                   core::Arena& arena) const {
+  if (zora_.active()) {
+    zora_.eval_metric_chol_and_u(R, metric_chol_LT_out, u_vec_out);
+    return;
+  }
   const std::size_t ne = eff_sys_.num_electrons();
   core::ArenaScope scope(arena);
   double* M_all = arena.alloc_zero<double>(9 * ne);
@@ -333,12 +393,29 @@ LocalEnergyBreakdown LocalEnergyEvaluator::eval_walker(const Wavefunction& wf,
   LocalEnergyBreakdown out{};
   core::ArenaScope scope(arena);
 
+  // Relativistic two-component ZORA + Spin-Orbit (`zora_so`) fast path:
+  if (opts_.relativistic == RelativisticHamiltonianKind::kZoraSo) {
+    const auto* swf = dynamic_cast<const SpinorCapableWavefunction*>(&wf);
+    if (swf == nullptr) {
+      throw std::invalid_argument(
+          "LocalEnergyEvaluator (zora_so): requires a SpinorCapableWavefunction");
+    }
+    eval_local_potentials(R3, arena, out.v_ee, out.v_ei_or_local, out.v_ii);
+    const double v_coul = out.v_ee + out.v_ei_or_local + out.v_ii;
+    const auto e_tot = eval_zora_so_walker_energy(
+        *swf, zora_, R3, nullptr, v_coul, arena, grad_log_abs_out, grad_phase_out, &out.psi);
+    out.kinetic_re = e_tot.real() - v_coul;
+    out.kinetic_im = e_tot.imag();
+    out.total_re = e_tot.real();
+    out.total_im = e_tot.imag();
+    return out;
+  }
+
   // 1. Kinetic energy + primal Psi + grad_log_abs (+ grad_phase) in ONE SINGLE `eval_jet` pass!
   double* g_re_buf = (grad_log_abs_out != nullptr) ? grad_log_abs_out : arena.alloc<double>(D);
-  const bool need_gp = is_complex && ((grad_phase_out != nullptr) || nonlocal_ecp_.active());
   double* g_im_buf = (grad_phase_out != nullptr)
                          ? grad_phase_out
-                         : (need_gp ? arena.alloc<double>(D) : nullptr);
+                         : (is_complex ? arena.alloc<double>(D) : nullptr);
 
   if (has_metric_mass()) {
     double* chol_LT = arena.alloc<double>(9 * ne);
@@ -361,18 +438,74 @@ LocalEnergyBreakdown LocalEnergyEvaluator::eval_walker(const Wavefunction& wf,
       recover_euclidean_grad_from_chol(ne, chol_LT, gt_im, g_im_buf);
     }
   } else {
+    const auto* swf_marg =
+        so_ecp_.active() ? dynamic_cast<const SpinorCapableWavefunction*>(&wf) : nullptr;
+    const bool do_so_ecp_marg_kin =
+        (swf_marg != nullptr) && so_ecp_.options().marginalize_spins &&
+        swf_marg->has_spin_free_components() && !swf_marg->is_continuous_spin() &&
+        (ne >= 1) && (static_cast<int>(ne) <= so_ecp_.options().marginal_spin_max_electrons) &&
+        (ne <= 10);
     const JetEvalResult jres = wf.eval_jet(R3, g_re_buf, g_im_buf, arena, nullptr);
     out.psi = jres.psi;
-    const auto t_c = compute_euclidean_kinetic_from_jet(D, jres, g_re_buf, g_im_buf);
-    out.kinetic_re = t_c.real();
-    out.kinetic_im = t_c.imag();
+    if (!do_so_ecp_marg_kin) {
+      const auto t_c = compute_euclidean_kinetic_from_jet(D, jres, g_re_buf, g_im_buf);
+      out.kinetic_re = t_c.real();
+      out.kinetic_im = t_c.imag();
+    } else {
+      const std::size_t n_cfg = (std::size_t{1} << ne);
+      double* lp_all = arena.alloc<double>(n_cfg);
+      std::complex<double>* t_all = arena.alloc<std::complex<double>>(n_cfg);
+      double* gr_m = arena.alloc<double>(D);
+      double* gi_m = arena.alloc<double>(D);
+      double sp_m[16]{};
+      double max_lp = -std::numeric_limits<double>::infinity();
+      for (std::size_t m = 0; m < n_cfg; ++m) {
+        for (std::size_t i = 0; i < ne; ++i) {
+          sp_m[i] = (((m >> (ne - 1 - i)) & 1U) != 0U) ? -1.0 : 1.0;
+        }
+        const JetEvalResult jm = swf_marg->eval_jet_with_spins(R3, sp_m, gr_m, gi_m, arena, nullptr);
+        t_all[m] = compute_euclidean_kinetic_from_jet(D, jm, gr_m, gi_m);
+        lp_all[m] = std::isfinite(jm.psi.log_abs)
+                        ? (2.0 * jm.psi.log_abs)
+                        : -std::numeric_limits<double>::infinity();
+        if (std::isfinite(lp_all[m]) && lp_all[m] > max_lp) max_lp = lp_all[m];
+      }
+      if (!std::isfinite(max_lp)) {
+        out.kinetic_re = 0.0;
+        out.kinetic_im = 0.0;
+      } else {
+        double denom = 0.0;
+        std::complex<double> num{0.0, 0.0};
+        for (std::size_t m = 0; m < n_cfg; ++m) {
+          if (std::isfinite(lp_all[m])) {
+            const double wm = std::exp(lp_all[m] - max_lp);
+            denom += wm;
+            num += wm * t_all[m];
+          }
+        }
+        const auto t_marg = (denom > 0.0) ? (num / denom) : std::complex<double>{0.0, 0.0};
+        out.kinetic_re = t_marg.real();
+        out.kinetic_im = t_marg.imag();
+      }
+    }
   }
 
   // 2. Local potentials (OBC Coulomb + Local ECP/PH/GenErf or PBC Ewald):
   eval_local_potentials(R3, arena, out.v_ee, out.v_ei_or_local, out.v_ii);
 
-  // 3. Nonlocal ECP (reusing `out.psi` and `g_im_buf` from `eval_jet`!):
-  if (nonlocal_ecp_.active()) {
+  // 3. Nonlocal ECP / 2c SO-ECP (reusing `out.psi` and `g_im_buf` from `eval_jet`!):
+  if (so_ecp_.active()) {
+    const auto* swf = dynamic_cast<const SpinorCapableWavefunction*>(&wf);
+    if (swf == nullptr) {
+      throw std::invalid_argument(
+          "LocalEnergyEvaluator (so_ecp): requires a SpinorCapableWavefunction");
+    }
+    const auto vnl = so_ecp_.eval_nonlocal(
+        *swf, R3, nullptr, rng, arena, /*sorep_only=*/false, /*use_obs_grid=*/false,
+        fixed_so3_rotations);
+    out.v_nonlocal_re = vnl.real();
+    out.v_nonlocal_im = vnl.imag();
+  } else if (nonlocal_ecp_.active()) {
     const auto vnl = nonlocal_ecp_.eval_walker(
         wf, R3, rng, arena, &out.psi, g_im_buf, fixed_so3_rotations);
     out.v_nonlocal_re = vnl.real();

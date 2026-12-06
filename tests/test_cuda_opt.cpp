@@ -107,8 +107,12 @@ struct GoldenSuite {
 // Test 1: JAX Float64 Golden `spring_step_update` Parity (GPU FP64 & FP32)
 // =============================================================================
 
+#ifndef FERMINET_GOLDEN_DIR
+#define FERMINET_GOLDEN_DIR "../tests/golden/data"
+#endif
+
 void test_jax_golden_spring_gpu(CudaContext& ctx) {
-  const std::string golden_base = "/data2/lyl/VMC/ferminet_cpp/tests/golden/data/spring_step_update";
+  const std::string golden_base = std::string(FERMINET_GOLDEN_DIR) + "/spring_step_update";
   const GoldenSuite gs = GoldenSuite::load(golden_base);
 
   const auto& p0_flat = gs.tensors.at("param_init_flat");

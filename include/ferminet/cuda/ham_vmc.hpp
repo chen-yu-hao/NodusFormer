@@ -101,6 +101,7 @@ class GpuLocalEnergy {
   std::size_t coord_dim() const noexcept;
   bool is_pbc() const noexcept;
   bool has_metric_mass() const noexcept;
+  bool has_zora() const noexcept;
   bool has_nonlocal_ecp() const noexcept;
   double nuclear_repulsion() const noexcept;
 
@@ -122,6 +123,30 @@ class GpuLocalEnergy {
                                         T* d_metric_chol_LT_out,
                                         T* d_drift_b_out = nullptr,
                                         double* d_u_vec_f64_out = nullptr) const;
+
+  /// Evaluate ZORA `K(r_i)` (`[B, N_e]`), `nabla_i K(r_i)` (`[B, 3 * N_e]`), and spin-orbit field
+  /// `w_i` (`[B, 3 * N_e]`, honoring `none` or `boettger` screening) in IEEE FP64 on GPU.
+  void eval_zora_fields_batch(CudaContext& ctx,
+                              std::size_t batch_size,
+                              const T* d_R_b_x_d,
+                              double* d_k_ne_f64_out,
+                              double* d_grad_k_3ne_f64_out = nullptr,
+                              double* d_w_so_3ne_f64_out = nullptr) const;
+
+  /// Zero-extra-pass GPU Scaled ZORA `zora_d_ibp` (`[B]`) from Euclidean `grad_log_abs` (+ optional `grad_phase`).
+  void eval_scaled_zora_d_ibp_batch(CudaContext& ctx,
+                                    std::size_t batch_size,
+                                    const T* d_R_b_x_d,
+                                    const T* d_grad_re_b_x_d,
+                                    const T* d_grad_im_b_x_d,
+                                    T* d_d_ibp_out) const;
+
+  /// 1-pass GPU Scaled ZORA Hermitian operator estimator `zora_d` (`[B]`) via `jet_fn`.
+  void eval_scaled_zora_d_op_batch(CudaContext& ctx,
+                                   std::size_t batch_size,
+                                   const T* d_R_b_x_d,
+                                   const GpuJetBatchFn<T>& jet_fn,
+                                   T* d_d_op_out) const;
 
   void eval_nonlocal_ecp_batch(CudaContext& ctx,
                                std::size_t batch_size,

@@ -645,6 +645,81 @@ void layernorm_jet(ConstJetView in,
   }
 }
 
+void rmsnorm_jet(ConstJetView in,
+                 const double* gamma,
+                 double eps,
+                 JetView<double> out) noexcept {
+  assert(in.coord_dim() == out.coord_dim());
+  assert(in.num_tokens() == out.num_tokens() && in.channels() == out.channels());
+  const std::size_t D = in.coord_dim();
+  const std::size_t T = in.num_tokens();
+  const std::size_t C = in.channels();
+  if (T == 0 || C == 0) return;
+
+  const double inv_c = 1.0 / static_cast<double>(C);
+  std::vector<double> u(C);
+  std::vector<double> lap_u(C);
+  std::vector<double> gn2_u(C);
+  std::vector<double> cross_ds_du(C);
+
+  for (std::size_t t = 0; t < T; ++t) {
+    const double* x = in.val_matrix().row_ptr(t);
+    const double* lx = in.lap_matrix().row_ptr(t);
+    double* y = out.val_matrix().row_ptr(t);
+    double* ly = out.lap_matrix().row_ptr(t);
+
+    double ms = 0.0;
+    for (std::size_t c = 0; c < C; ++c) {
+      u[c] = x[c];
+      ms = std::fma(x[c], x[c], ms);
+      lap_u[c] = lx[c];
+      gn2_u[c] = 0.0;
+      cross_ds_du[c] = 0.0;
+    }
+    ms *= inv_c;
+
+    const double s = 1.0 / std::sqrt(ms + eps);
+    const double s3 = s * s * s;
+    const double s5 = s3 * s * s;
+
+    double dv_norm2 = 0.0;
+    for (std::size_t d = 0; d < D; ++d) {
+      const double* gx = in.grad_matrix(d).row_ptr(t);
+      double* gy = out.grad_matrix(d).row_ptr(t);
+
+      double sum_u_gx = 0.0;
+      for (std::size_t c = 0; c < C; ++c) {
+        sum_u_gx = std::fma(u[c], gx[c], sum_u_gx);
+      }
+      const double dv = 2.0 * inv_c * sum_u_gx;
+      dv_norm2 = std::fma(dv, dv, dv_norm2);
+      const double ds = -0.5 * s3 * dv;
+
+      for (std::size_t c = 0; c < C; ++c) {
+        const double du_c = gx[c];
+        gn2_u[c] = std::fma(du_c, du_c, gn2_u[c]);
+        cross_ds_du[c] = std::fma(ds, du_c, cross_ds_du[c]);
+        const double dxhat = ds * u[c] + s * du_c;
+        gy[c] = (gamma != nullptr) ? (gamma[c] * dxhat) : dxhat;
+      }
+    }
+
+    double sum_lap_v = 0.0;
+    for (std::size_t c = 0; c < C; ++c) {
+      sum_lap_v += gn2_u[c] + u[c] * lap_u[c];
+    }
+    const double lap_v = 2.0 * inv_c * sum_lap_v;
+    const double lap_s = 0.75 * s5 * dv_norm2 - 0.5 * s3 * lap_v;
+
+    for (std::size_t c = 0; c < C; ++c) {
+      const double g_scale = (gamma != nullptr) ? gamma[c] : 1.0;
+      y[c] = g_scale * (s * u[c]);
+      const double lap_xhat = lap_s * u[c] + 2.0 * cross_ds_du[c] + s * lap_u[c];
+      ly[c] = g_scale * lap_xhat;
+    }
+  }
+}
+
 void softmax_jet(ConstJetView in, JetView<double> out) noexcept {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.num_tokens() == out.num_tokens() && in.channels() == out.channels());

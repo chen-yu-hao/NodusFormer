@@ -32,13 +32,15 @@ JastrowSpec JastrowSpec::build(const SystemSpec& sys,
                                JastrowKind kind,
                                std::size_t& cur_offset,
                                std::vector<ParamBlockMeta>& blocks,
-                               std::vector<double>& init_theta) {
+                               std::vector<double>& init_theta,
+                               double spatial_cusp) {
   JastrowSpec spec;
   spec.kind = kind;
   spec.n_alpha = sys.n_alpha();
   spec.n_beta = sys.n_beta();
   spec.nelec = sys.num_electrons();
   spec.pbc_enabled = sys.pbc.enabled;
+  spec.spatial_cusp = spatial_cusp;
   if (sys.pbc.enabled) {
     spec.inv_lattice = sys.pbc.inv_lattice;
     for (int m = 0; m < 3; ++m) {
@@ -52,6 +54,22 @@ JastrowSpec JastrowSpec::build(const SystemSpec& sys,
     }
   }
   if (kind == JastrowKind::kNone) {
+    return spec;
+  }
+
+  if (kind == JastrowKind::kSpatialEE) {
+    spec.off_ee_iso = cur_offset;
+    spec.block_idx_ee_iso = blocks.size();
+    ParamBlockMeta b;
+    b.name = "jastrow/ee_iso";
+    b.offset = cur_offset;
+    b.size = 1;
+    b.weight_decay = false;
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.shape = {1};
+    blocks.push_back(std::move(b));
+    init_theta.push_back(1.0);
+    cur_offset += 1;
     return spec;
   }
 
@@ -95,8 +113,22 @@ double eval_jastrow_primal(const JastrowSpec& spec,
   if (spec.kind == JastrowKind::kNone || spec.nelec < 2) {
     return 0.0;
   }
-  const double a_anti = theta[spec.off_ee_anti];
-  const double a_par = theta[spec.off_ee_par];
+  if (spec.kind == JastrowKind::kSpatialEE) {
+    const double a = std::abs(theta[spec.off_ee_iso]);
+    const double num = -spec.spatial_cusp * a * a;
+    double j_iso = 0.0;
+    for (std::size_t i = 0; i < spec.nelec; ++i) {
+      for (std::size_t j = i + 1; j < spec.nelec; ++j) {
+        const double r = spec.pbc_enabled
+                             ? pair_dist(spec, raw.ee(i, j, 0), raw.ee(i, j, 1), raw.ee(i, j, 2))
+                             : raw.r_ee(i, j);
+        j_iso += num / (a + r);
+      }
+    }
+    return j_iso;
+  }
+  const double a_anti = std::abs(theta[spec.off_ee_anti]);
+  const double a_par = std::abs(theta[spec.off_ee_par]);
   const double num_par = -kCuspPar3D * a_par * a_par;
   const double num_anti = -kCuspAnti3D * a_anti * a_anti;
 
@@ -128,8 +160,22 @@ double eval_jastrow_single_electron_delta(const JastrowSpec& spec,
   if (spec.kind == JastrowKind::kNone || spec.nelec < 2) {
     return 0.0;
   }
-  const double a_anti = theta[spec.off_ee_anti];
-  const double a_par = theta[spec.off_ee_par];
+  if (spec.kind == JastrowKind::kSpatialEE) {
+    const double a = std::abs(theta[spec.off_ee_iso]);
+    const double num = -spec.spatial_cusp * a * a;
+    double delta = 0.0;
+    for (std::size_t j = 0; j < spec.nelec; ++j) {
+      if (j == elec_idx) continue;
+      const double r_new = pair_dist(
+          spec, R_base_ne3(j, 0) - r_e_new[0], R_base_ne3(j, 1) - r_e_new[1], R_base_ne3(j, 2) - r_e_new[2]);
+      const double r_old = pair_dist(
+          spec, R_base_ne3(j, 0) - r_e_old[0], R_base_ne3(j, 1) - r_e_old[1], R_base_ne3(j, 2) - r_e_old[2]);
+      delta += (num / (a + r_new)) - (num / (a + r_old));
+    }
+    return delta;
+  }
+  const double a_anti = std::abs(theta[spec.off_ee_anti]);
+  const double a_par = std::abs(theta[spec.off_ee_par]);
   const bool e_up = (elec_idx < spec.n_alpha);
 
   double delta = 0.0;
@@ -160,8 +206,10 @@ std::pair<double, double> eval_jastrow_jet_accum(const JastrowSpec& spec,
     return {0.0, 0.0};
   }
   const std::size_t ne = spec.nelec;
-  const double a_anti = theta[spec.off_ee_anti];
-  const double a_par = theta[spec.off_ee_par];
+  const bool is_spatial = (spec.kind == JastrowKind::kSpatialEE);
+  const double a_iso = is_spatial ? std::abs(theta[spec.off_ee_iso]) : 0.0;
+  const double a_anti = is_spatial ? a_iso : std::abs(theta[spec.off_ee_anti]);
+  const double a_par = is_spatial ? a_iso : std::abs(theta[spec.off_ee_par]);
 
   // Reuse the exact 5-plane relative pair distance jet from `FeatureLayerSpec` (`d_ij = R[j] - R[i]`):
   FeatureLayerSpec fl_spec;
@@ -191,8 +239,8 @@ std::pair<double, double> eval_jastrow_jet_accum(const JastrowSpec& spec,
     for (std::size_t j = i + 1; j < ne; ++j) {
       const std::size_t p = i * ne + j;
       const bool same_spin = ((j < spec.n_alpha) == i_up);
-      const double alpha = same_spin ? a_par : a_anti;
-      const double cusp = same_spin ? kCuspPar3D : kCuspAnti3D;
+      const double alpha = is_spatial ? a_iso : (same_spin ? a_par : a_anti);
+      const double cusp = is_spatial ? spec.spatial_cusp : (same_spin ? kCuspPar3D : kCuspAnti3D);
 
       // Channel 0 of `ee_rel` is the exact distance `r_ij` (Euclidean in OBC, periodic norm in PBC)!
       const double r = ee_rel.val_matrix()(p, 0);
@@ -255,8 +303,37 @@ void eval_jastrow_vjp(const JastrowSpec& spec,
   if (spec.kind == JastrowKind::kNone || spec.nelec < 2) {
     return;
   }
-  const double a_anti = theta[spec.off_ee_anti];
-  const double a_par = theta[spec.off_ee_par];
+  auto sgn_abs = [](double x) noexcept -> double {
+    return (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0);
+  };
+  if (spec.kind == JastrowKind::kSpatialEE) {
+    const double raw_iso = theta[spec.off_ee_iso];
+    const double a_iso = std::abs(raw_iso);
+    const double s_iso = sgn_abs(raw_iso);
+    double dj_iso = 0.0;
+    for (std::size_t i = 0; i < spec.nelec; ++i) {
+      for (std::size_t j = i + 1; j < spec.nelec; ++j) {
+        const double r = spec.pbc_enabled
+                             ? pair_dist(spec, raw.ee(i, j, 0), raw.ee(i, j, 1), raw.ee(i, j, 2))
+                             : raw.r_ee(i, j);
+        const double inv = 1.0 / (a_iso + r);
+        dj_iso += -spec.spatial_cusp * s_iso * a_iso * (a_iso + 2.0 * r) * inv * inv;
+      }
+    }
+    if (dtheta_re != nullptr) {
+      dtheta_re[spec.off_ee_iso] += d_log_abs * dj_iso;
+    }
+    if (kfac_acc != nullptr) {
+      kfac_acc->accumulate_diagonal(spec.block_idx_ee_iso, &dj_iso, nullptr, 1);
+    }
+    return;
+  }
+  const double raw_anti = theta[spec.off_ee_anti];
+  const double raw_par = theta[spec.off_ee_par];
+  const double a_anti = std::abs(raw_anti);
+  const double a_par = std::abs(raw_par);
+  const double s_anti = sgn_abs(raw_anti);
+  const double s_par = sgn_abs(raw_par);
 
   double dj_anti = 0.0;
   double dj_par = 0.0;
@@ -269,10 +346,10 @@ void eval_jastrow_vjp(const JastrowSpec& spec,
                            : raw.r_ee(i, j);
       if (same_spin) {
         const double inv = 1.0 / (a_par + r);
-        dj_par += -kCuspPar3D * a_par * (a_par + 2.0 * r) * inv * inv;
+        dj_par += -kCuspPar3D * s_par * a_par * (a_par + 2.0 * r) * inv * inv;
       } else {
         const double inv = 1.0 / (a_anti + r);
-        dj_anti += -kCuspAnti3D * a_anti * (a_anti + 2.0 * r) * inv * inv;
+        dj_anti += -kCuspAnti3D * s_anti * a_anti * (a_anti + 2.0 * r) * inv * inv;
       }
     }
   }

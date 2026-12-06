@@ -146,7 +146,7 @@ class Arena {
   T* alloc_zero(std::size_t count, std::size_t align = kCacheLineAlign) {
     T* ptr = alloc<T>(count, align);
     if (count > 0) {
-      std::memset(ptr, 0, count * sizeof(T));
+      std::memset(static_cast<void*>(ptr), 0, count * sizeof(T));
     }
     return ptr;
   }
