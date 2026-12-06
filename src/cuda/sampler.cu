@@ -93,6 +93,21 @@ struct DevPhiloxStream {
     return u1;
   }
 
+  __device__ __forceinline__ void normal_pair_at(std::uint32_t d_idx, double& z0, double& z1) const {
+    const uint4 ctr = make_uint4(static_cast<std::uint32_t>(walker_id),
+                                 static_cast<std::uint32_t>(walker_id >> 32),
+                                 static_cast<std::uint32_t>(step_tag ^ (static_cast<std::uint64_t>(d_idx) * 0xBF58476D1CE4E5B9ULL)),
+                                 static_cast<std::uint32_t>((step_tag >> 32) + d_idx));
+    const uint4 r = philox4x32_10_smp(ctr, key);
+    const double u1 = u32_pair_open01_smp(r.x, r.y);
+    const double u2 = u32_pair_open01_smp(r.z, r.w);
+    const double mag = sqrt(-2.0 * log(u1));
+    double s = 0.0, c = 0.0;
+    sincos(6.283185307179586476925286766559 * u2, &s, &c);
+    z0 = mag * c;
+    z1 = mag * s;
+  }
+
   __device__ __forceinline__ double normal() {
     if (has_cached_norm) {
       has_cached_norm = false;
@@ -617,6 +632,87 @@ __global__ void propose_rwmh_substep_kernel(std::size_t B,
     x2[3 * i + 1] = static_cast<T>(r2[1]);
     x2[3 * i + 2] = static_cast<T>(r2[2]);
   }
+}
+
+// High-occupancy per-electron RWMH proposal kernel (1 thread per (b, i), bit-for-bit identical Philox RNG).
+template <typename T>
+__global__ void propose_rwmh_substep_1e_kernel(std::size_t B,
+                                               int ne,
+                                               int natoms,
+                                               double width,
+                                               bool legacy_harmonic,
+                                               const std::uint8_t* active_mask_ne,
+                                               bool use_nuclear_scale,
+                                               int scale_mode,
+                                               double c_core,
+                                               double s_min,
+                                               double s_max,
+                                               double softmin_beta,
+                                               bool pbc_enabled,
+                                               const double* lat_9,
+                                               const double* inv_9,
+                                               const double* atom_coords_3a,
+                                               const double* atom_charges,
+                                               std::uint64_t seed,
+                                               std::uint64_t step_tag,
+                                               const T* R_curr,
+                                               T* R_prop_out,
+                                               double* sig1_b_x_ne_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t ne_sz = static_cast<std::size_t>(ne);
+  if (idx >= B * ne_sz) return;
+  const std::size_t b = idx / ne_sz;
+  const int i = static_cast<int>(idx % ne_sz);
+
+  double lat[9] = {0.0}, inv[9] = {0.0};
+  if (pbc_enabled) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      lat[k] = lat_9[k];
+      inv[k] = inv_9[k];
+    }
+  }
+
+  const std::size_t off = (b * ne_sz + static_cast<std::size_t>(i)) * 3;
+  const double r1[3] = {
+      static_cast<double>(R_curr[off + 0]),
+      static_cast<double>(R_curr[off + 1]),
+      static_cast<double>(R_curr[off + 2]),
+  };
+  double s_i = 1.0;
+  if (legacy_harmonic && natoms > 0) {
+    s_i = legacy_harmonic_scale_1e_dev(r1, natoms, atom_coords_3a);
+  } else if (use_nuclear_scale && natoms > 0) {
+    s_i = local_scale_1e_dev(r1, natoms, atom_coords_3a, atom_charges,
+                             true, scale_mode, c_core, s_min, s_max, softmin_beta,
+                             pbc_enabled, lat, inv);
+  }
+  const double sigma = width * s_i;
+  if (sig1_b_x_ne_out != nullptr) sig1_b_x_ne_out[idx] = sigma;
+
+  const bool active = (active_mask_ne == nullptr) || (active_mask_ne[i] != 0);
+  double r2[3] = {r1[0], r1[1], r1[2]};
+  if (active) {
+    DevPhiloxStream rng(seed, step_tag, b);
+    const std::uint32_t m = static_cast<std::uint32_t>(i >> 1);
+    double ex = 0.0, ey = 0.0, ez = 0.0, unused = 0.0;
+    if ((i & 1) == 0) {
+      rng.normal_pair_at(3u * m, ex, ey);
+      rng.normal_pair_at(3u * m + 1u, ez, unused);
+    } else {
+      rng.normal_pair_at(3u * m + 1u, unused, ex);
+      rng.normal_pair_at(3u * m + 2u, ey, ez);
+    }
+    r2[0] += sigma * ex;
+    r2[1] += sigma * ey;
+    r2[2] += sigma * ez;
+  }
+  if (pbc_enabled) {
+    wrap_point_to_cell_dev(r2, lat, inv);
+  }
+  R_prop_out[off + 0] = static_cast<T>(r2[0]);
+  R_prop_out[off + 1] = static_cast<T>(r2[1]);
+  R_prop_out[off + 2] = static_cast<T>(r2[2]);
 }
 
 template <typename T>
@@ -1459,14 +1555,26 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
               : nullptr;
       const std::uint64_t sub_tag = chain_tag * 1048576ULL + static_cast<std::uint64_t>(sub);
 
-      propose_rwmh_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-          batch_size, impl_->ne, impl_->natoms, width,
-          use_legacy_harmonic, opts_.legacy_padded_blocks, std::max(scfg.blocks, 1), sub, d_mask,
-          scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
-          scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
-          impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
-          impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
-          base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
+      if (opts_.legacy_padded_blocks && scfg.blocks > 1) {
+        propose_rwmh_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, impl_->natoms, width,
+            use_legacy_harmonic, opts_.legacy_padded_blocks, std::max(scfg.blocks, 1), sub, d_mask,
+            scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
+            scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+            base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
+      } else {
+        const unsigned int e_blocks = static_cast<unsigned int>(
+            (batch_size * static_cast<std::size_t>(impl_->ne) + kThreads - 1) / kThreads);
+        propose_rwmh_substep_1e_kernel<T><<<e_blocks, kThreads, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, impl_->natoms, width, use_legacy_harmonic, d_mask,
+            scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
+            scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+            base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
+      }
 
       log_psi_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop);
 

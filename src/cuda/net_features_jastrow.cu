@@ -927,10 +927,11 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
                                            const T* ee,
                                            const T* r_ee,
                                            T* j_val_out) {
-  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x);
   if (b >= B_c) return;
+  const int tid = static_cast<int>(threadIdx.x);
   if (!jp.enabled) {
-    j_val_out[b] = T(0);
+    if (tid == 0) j_val_out[b] = T(0);
     return;
   }
 
@@ -942,35 +943,42 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
   const int na = jp.n_alpha;
   const std::size_t npairs = static_cast<std::size_t>(ne * ne);
 
-  double j_par = 0.0;
-  double j_anti = 0.0;
-  for (int i = 0; i < ne; ++i) {
-    const bool i_up = (i < na);
-    for (int j = i + 1; j < ne; ++j) {
-      const std::size_t idx = b * npairs + static_cast<std::size_t>(i * ne + j);
-      double r = 0.0;
-      if (!jp.pbc_enabled) {
-        r = static_cast<double>(r_ee[idx]);
-      } else {
-        const double vx = static_cast<double>(ee[idx * 3 + 0]);
-        const double vy = static_cast<double>(ee[idx * 3 + 1]);
-        const double vz = static_cast<double>(ee[idx * 3 + 2]);
-        double s[3];
+  double j_loc = 0.0;
+  for (std::size_t p = static_cast<std::size_t>(tid); p < npairs; p += 128) {
+    const int i = static_cast<int>(p / static_cast<std::size_t>(ne));
+    const int j = static_cast<int>(p % static_cast<std::size_t>(ne));
+    if (j <= i) continue;
+    const std::size_t idx = b * npairs + p;
+    double r = 0.0;
+    if (!jp.pbc_enabled) {
+      r = static_cast<double>(r_ee[idx]);
+    } else {
+      const double vx = static_cast<double>(ee[idx * 3 + 0]);
+      const double vy = static_cast<double>(ee[idx * 3 + 1]);
+      const double vz = static_cast<double>(ee[idx * 3 + 2]);
+      double s[3];
 #pragma unroll
-        for (int m = 0; m < 3; ++m) {
-          s[m] = jp.inv_lattice[3 * m + 0] * vx + jp.inv_lattice[3 * m + 1] * vy +
-                 jp.inv_lattice[3 * m + 2] * vz;
-        }
-        r = pbc_periodic_norm_3d_dev(jp.metric, s);
+      for (int m = 0; m < 3; ++m) {
+        s[m] = jp.inv_lattice[3 * m + 0] * vx + jp.inv_lattice[3 * m + 1] * vy +
+               jp.inv_lattice[3 * m + 2] * vz;
       }
-      if ((j < na) == i_up) {
-        j_par += num_par / (a_par + r);
-      } else {
-        j_anti += num_anti / (a_anti + r);
-      }
+      r = pbc_periodic_norm_3d_dev(jp.metric, s);
+    }
+    if ((j < na) == (i < na)) {
+      j_loc += num_par / (a_par + r);
+    } else {
+      j_loc += num_anti / (a_anti + r);
     }
   }
-  j_val_out[b] = static_cast<T>(j_anti + j_par);
+  for (int off = 16; off > 0; off >>= 1) {
+    j_loc += __shfl_xor_sync(0xffffffffu, j_loc, off);
+  }
+  __shared__ double s_w[4];
+  if ((tid & 31) == 0) s_w[tid >> 5] = j_loc;
+  __syncthreads();
+  if (tid == 0) {
+    j_val_out[b] = static_cast<T>(s_w[0] + s_w[1] + s_w[2] + s_w[3]);
+  }
 }
 
 template <typename T>
@@ -982,141 +990,173 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
                                               T* log_abs_inout,
                                               T* grad_r_inout,
                                               T* lap_r_inout) {
-  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x);
   if (b >= B_c || !jp.enabled) return;
+  const int tid = static_cast<int>(threadIdx.x);
 
   const double a_anti = static_cast<double>(params[jp.off_ee_anti]);
   const double a_par = static_cast<double>(params[jp.off_ee_par]);
   const int ne = jp.nelec;
   const int na = jp.n_alpha;
   const std::size_t D = static_cast<std::size_t>(3 * ne);
+  const std::size_t npairs = static_cast<std::size_t>(ne * ne);
 
-  double grad_acc[96];  // N_e <= 32 -> D <= 96
-  for (std::size_t d = 0; d < D; ++d) grad_acc[d] = 0.0;
+  constexpr int kMaxJastrowNelec = 128;
+  const bool use_buf = (ne <= kMaxJastrowNelec);
+  __shared__ double grad_acc[3 * kMaxJastrowNelec];
+  __shared__ double s_val[4];
+  __shared__ double s_lap[4];
+  if (use_buf) {
+    for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) grad_acc[d] = 0.0;
+  }
+  __syncthreads();
 
   double j_val = 0.0;
   double j_lap = 0.0;
+  T* gr_out = (grad_r_inout != nullptr) ? (grad_r_inout + b * D) : nullptr;
 
-  for (int i = 0; i < ne; ++i) {
+  for (std::size_t p = static_cast<std::size_t>(tid); p < npairs; p += 128) {
+    const int i = static_cast<int>(p / static_cast<std::size_t>(ne));
+    const int j = static_cast<int>(p % static_cast<std::size_t>(ne));
+    if (j <= i) continue;
     const bool i_up = (i < na);
     const T* ri = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i)) * 3;
-    for (int j = i + 1; j < ne; ++j) {
-      const T* rj = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 3;
-      const double u_val[3] = {static_cast<double>(rj[0]) - static_cast<double>(ri[0]),
-                               static_cast<double>(rj[1]) - static_cast<double>(ri[1]),
-                               static_cast<double>(rj[2]) - static_cast<double>(ri[2])};
-      double u_grad[3][3]{};
-      const double u_lap[3]{0.0, 0.0, 0.0};
-      GpuPairMetricMap pm{};
-      bool custom_metric = false;
+    const T* rj = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 3;
+    const double u_val[3] = {static_cast<double>(rj[0]) - static_cast<double>(ri[0]),
+                             static_cast<double>(rj[1]) - static_cast<double>(ri[1]),
+                             static_cast<double>(rj[2]) - static_cast<double>(ri[2])};
+    double u_grad[3][3]{};
+    const double u_lap[3]{0.0, 0.0, 0.0};
+    GpuPairMetricMap pm{};
+    bool custom_metric = false;
 
-      if (metric_chol_LT == nullptr) {
-        u_grad[0][0] = 1.0;
-        u_grad[1][1] = 1.0;
-        u_grad[2][2] = 1.0;
+    if (metric_chol_LT == nullptr) {
+      u_grad[0][0] = 1.0;
+      u_grad[1][1] = 1.0;
+      u_grad[2][2] = 1.0;
+    } else {
+      custom_metric = true;
+      const T* Li =
+          metric_chol_LT + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i)) * 9;
+      const T* Lj =
+          metric_chol_LT + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 9;
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+#pragma unroll
+        for (int col = 0; col < 3; ++col) {
+          pm.Li_T[3 * col + a] = static_cast<double>(Li[3 * a + col]);
+          pm.Lj_T[3 * col + a] = static_cast<double>(Lj[3 * a + col]);
+        }
+      }
+      double Mij[9];
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+#pragma unroll
+        for (int col = 0; col < 3; ++col) {
+          double s = 0.0;
+#pragma unroll
+          for (int k = 0; k < 3; ++k) {
+            s += static_cast<double>(Li[3 * a + k]) * static_cast<double>(Li[3 * col + k]) +
+                 static_cast<double>(Lj[3 * a + k]) * static_cast<double>(Lj[3 * col + k]);
+          }
+          Mij[3 * a + col] = s;
+        }
+      }
+      double Cij[9];
+      if (chol3x3_and_inv_t_dev(Mij, Cij, pm.C_inv_T)) {
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+#pragma unroll
+          for (int d = 0; d < 3; ++d) u_grad[d][a] = Cij[3 * a + d];
+        }
       } else {
-        custom_metric = true;
-        const T* Li =
-            metric_chol_LT + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i)) * 9;
-        const T* Lj =
-            metric_chol_LT + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 9;
-#pragma unroll
-        for (int a = 0; a < 3; ++a) {
-#pragma unroll
-          for (int col = 0; col < 3; ++col) {
-            pm.Li_T[3 * col + a] = static_cast<double>(Li[3 * a + col]);
-            pm.Lj_T[3 * col + a] = static_cast<double>(Lj[3 * a + col]);
-          }
-        }
-        double Mij[9];
-#pragma unroll
-        for (int a = 0; a < 3; ++a) {
-#pragma unroll
-          for (int col = 0; col < 3; ++col) {
-            double s = 0.0;
-#pragma unroll
-            for (int k = 0; k < 3; ++k) {
-              s += static_cast<double>(Li[3 * a + k]) * static_cast<double>(Li[3 * col + k]) +
-                   static_cast<double>(Lj[3 * a + k]) * static_cast<double>(Lj[3 * col + k]);
-            }
-            Mij[3 * a + col] = s;
-          }
-        }
-        double Cij[9];
-        if (chol3x3_and_inv_t_dev(Mij, Cij, pm.C_inv_T)) {
-#pragma unroll
-          for (int a = 0; a < 3; ++a) {
-#pragma unroll
-            for (int d = 0; d < 3; ++d) u_grad[d][a] = Cij[3 * a + d];
-          }
-        } else {
-          pm.fallback_zero = 1;
-        }
+        pm.fallback_zero = 1;
       }
+    }
 
-      double r = 0.0, gr[3]{0.0, 0.0, 0.0}, lap_r = 0.0;
-      if (!jp.pbc_enabled) {
-        l2_norm_3d_5p_dev(u_val, u_grad, u_lap, r, gr, lap_r);
-      } else {
-        double f7[5][7];
-        eval_pbc_pair_5p_dev(jp.inv_lattice, jp.metric, u_val, u_grad, u_lap, true, false, f7);
-        r = f7[0][0];
-        gr[0] = f7[1][0];
-        gr[1] = f7[2][0];
-        gr[2] = f7[3][0];
-        lap_r = f7[4][0];
+    double r = 0.0, gr[3]{0.0, 0.0, 0.0}, lap_r = 0.0;
+    if (!jp.pbc_enabled) {
+      l2_norm_3d_5p_dev(u_val, u_grad, u_lap, r, gr, lap_r);
+    } else {
+      double f7[5][7];
+      eval_pbc_pair_5p_dev(jp.inv_lattice, jp.metric, u_val, u_grad, u_lap, true, false, f7);
+      r = f7[0][0];
+      gr[0] = f7[1][0];
+      gr[1] = f7[2][0];
+      gr[2] = f7[3][0];
+      lap_r = f7[4][0];
+    }
+
+    const bool same_spin = ((j < na) == i_up);
+    const double alpha = same_spin ? a_par : a_anti;
+    const double cusp = same_spin ? kCuspPar3D : kCuspAnti3D;
+    const double inv_apr = 1.0 / (alpha + r);
+    const double inv_apr2 = inv_apr * inv_apr;
+    const double ca2 = cusp * alpha * alpha;
+    const double f_val = -ca2 * inv_apr;
+    const double df = ca2 * inv_apr2;
+    const double d2f = -2.0 * ca2 * inv_apr2 * inv_apr;
+
+    j_val += f_val;
+    const double gz0 = df * gr[0];
+    const double gz1 = df * gr[1];
+    const double gz2 = df * gr[2];
+    const double gr_norm2 = gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2];
+    const double lap_z = df * lap_r + d2f * gr_norm2;
+
+    auto add_grad = [&](std::size_t idx, double delta) {
+      if (use_buf) {
+        atomicAdd(&grad_acc[idx], delta);
+      } else if (gr_out != nullptr) {
+        atomicAdd(&gr_out[idx], static_cast<T>(delta));
       }
+    };
 
-      const bool same_spin = ((j < na) == i_up);
-      const double alpha = same_spin ? a_par : a_anti;
-      const double cusp = same_spin ? kCuspPar3D : kCuspAnti3D;
-      const double inv_apr = 1.0 / (alpha + r);
-      const double inv_apr2 = inv_apr * inv_apr;
-      const double ca2 = cusp * alpha * alpha;
-      const double f_val = -ca2 * inv_apr;
-      const double df = ca2 * inv_apr2;
-      const double d2f = -2.0 * ca2 * inv_apr2 * inv_apr;
-
-      j_val += f_val;
-      const double gz0 = df * gr[0];
-      const double gz1 = df * gr[1];
-      const double gz2 = df * gr[2];
-      const double gr_norm2 = gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2];
-      const double lap_z = df * lap_r + d2f * gr_norm2;
-
-      if (!custom_metric) {
-        grad_acc[3 * j + 0] += gz0;
-        grad_acc[3 * j + 1] += gz1;
-        grad_acc[3 * j + 2] += gz2;
-        grad_acc[3 * i + 0] -= gz0;
-        grad_acc[3 * i + 1] -= gz1;
-        grad_acc[3 * i + 2] -= gz2;
-        j_lap += 2.0 * lap_z;
-      } else if (!pm.fallback_zero) {
-        const double gd0 = pm.C_inv_T[0] * gz0 + pm.C_inv_T[1] * gz1 + pm.C_inv_T[2] * gz2;
-        const double gd1 = pm.C_inv_T[4] * gz1 + pm.C_inv_T[5] * gz2;
-        const double gd2 = pm.C_inv_T[8] * gz2;
+    if (!custom_metric) {
+      add_grad(static_cast<std::size_t>(3 * j + 0), gz0);
+      add_grad(static_cast<std::size_t>(3 * j + 1), gz1);
+      add_grad(static_cast<std::size_t>(3 * j + 2), gz2);
+      add_grad(static_cast<std::size_t>(3 * i + 0), -gz0);
+      add_grad(static_cast<std::size_t>(3 * i + 1), -gz1);
+      add_grad(static_cast<std::size_t>(3 * i + 2), -gz2);
+      j_lap += 2.0 * lap_z;
+    } else if (!pm.fallback_zero) {
+      const double gd0 = pm.C_inv_T[0] * gz0 + pm.C_inv_T[1] * gz1 + pm.C_inv_T[2] * gz2;
+      const double gd1 = pm.C_inv_T[4] * gz1 + pm.C_inv_T[5] * gz2;
+      const double gd2 = pm.C_inv_T[8] * gz2;
 #pragma unroll
-        for (int a = 0; a < 3; ++a) {
-          grad_acc[3 * j + a] +=
-              pm.Lj_T[3 * a + 0] * gd0 + pm.Lj_T[3 * a + 1] * gd1 + pm.Lj_T[3 * a + 2] * gd2;
-          grad_acc[3 * i + a] -=
-              pm.Li_T[3 * a + 0] * gd0 + pm.Li_T[3 * a + 1] * gd1 + pm.Li_T[3 * a + 2] * gd2;
-        }
-        j_lap += lap_z;
+      for (int a = 0; a < 3; ++a) {
+        add_grad(static_cast<std::size_t>(3 * j + a),
+                 pm.Lj_T[3 * a + 0] * gd0 + pm.Lj_T[3 * a + 1] * gd1 + pm.Lj_T[3 * a + 2] * gd2);
+        add_grad(static_cast<std::size_t>(3 * i + a),
+                 -(pm.Li_T[3 * a + 0] * gd0 + pm.Li_T[3 * a + 1] * gd1 + pm.Li_T[3 * a + 2] * gd2));
       }
+      j_lap += lap_z;
     }
   }
 
-  if (log_abs_inout != nullptr) {
-    log_abs_inout[b] = static_cast<T>(static_cast<double>(log_abs_inout[b]) + j_val);
+  for (int off = 16; off > 0; off >>= 1) {
+    j_val += __shfl_xor_sync(0xffffffffu, j_val, off);
+    j_lap += __shfl_xor_sync(0xffffffffu, j_lap, off);
   }
-  if (lap_r_inout != nullptr) {
-    lap_r_inout[b] = static_cast<T>(static_cast<double>(lap_r_inout[b]) + j_lap);
+  if ((tid & 31) == 0) {
+    s_val[tid >> 5] = j_val;
+    s_lap[tid >> 5] = j_lap;
   }
-  if (grad_r_inout != nullptr) {
-    T* gr_out = grad_r_inout + b * D;
-    for (std::size_t d = 0; d < D; ++d) {
+  __syncthreads();
+
+  if (tid == 0) {
+    const double tot_val = s_val[0] + s_val[1] + s_val[2] + s_val[3];
+    const double tot_lap = s_lap[0] + s_lap[1] + s_lap[2] + s_lap[3];
+    if (log_abs_inout != nullptr) {
+      log_abs_inout[b] = static_cast<T>(static_cast<double>(log_abs_inout[b]) + tot_val);
+    }
+    if (lap_r_inout != nullptr) {
+      lap_r_inout[b] = static_cast<T>(static_cast<double>(lap_r_inout[b]) + tot_lap);
+    }
+  }
+  if (use_buf && gr_out != nullptr) {
+    for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
       gr_out[d] = static_cast<T>(static_cast<double>(gr_out[d]) + grad_acc[d]);
     }
   }
@@ -1469,7 +1509,7 @@ void cuda_eval_jastrow_primal_batch(CudaContext& ctx,
     return;
   }
   eval_jastrow_primal_kernel<T>
-      <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+      <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
           B_c, jp, d_params, d_ee, d_r_ee, d_j_val_out);
 }
 
@@ -1485,7 +1525,7 @@ void cuda_eval_jastrow_jet_accum_batch(CudaContext& ctx,
                                        T* d_lap_r_inout) {
   if (B_c == 0 || !jp.enabled) return;
   eval_jastrow_jet_accum_kernel<T>
-      <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
+      <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
           B_c, jp, d_params, d_R_b_x_3ne, d_metric_chol_LT, d_log_abs_inout, d_grad_r_inout,
           d_lap_r_inout);
 }

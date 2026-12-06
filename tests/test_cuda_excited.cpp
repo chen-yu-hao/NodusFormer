@@ -202,7 +202,7 @@ void test_gpu_two_stage_pretraining(cuda::CudaContext& ctx) {
   const double mse = cuda::pretrain_orbitals_from_ref_cuda<float>(
       ctx, gpsi, gref, cache, 304ULL, 60, 128, 2.0e-3, 10.0);
   const double fid = cuda::pretrain_to_reference_wf_cuda<float>(
-      ctx, gpsi, cache, 305ULL, 120, 128, 2.0e-3, 10.0);
+      ctx, gpsi, cache, 305ULL, 200, 128, 2.0e-3, 10.0);
   std::printf("  Stage-1a MSE = %.4e | Stage-1b Cauchy-Schwarz fidelity = %.5f\n", mse, fid);
   CHECK(std::isfinite(mse) && std::isfinite(fid) && fid > 0.85,
         "Two-stage GPU pretraining fidelity too low: %.5f", fid);

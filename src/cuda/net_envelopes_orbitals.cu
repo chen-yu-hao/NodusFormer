@@ -94,13 +94,17 @@ __global__ void env_isotropic_primal_kernel(std::size_t B_c,
   const std::size_t bi_glob = b * ne_tot + row_off + i_loc;
   const T* r_ae = r_ae_all + bi_glob * na;
 
-  double acc = 0.0;
+  T acc = T(0);
   for (std::size_t I = 0; I < na; ++I) {
-    const double r = static_cast<double>(r_ae[I]);
+    const T r = r_ae[I];
     const std::size_t pm = I * D_out + m;
-    acc += static_cast<double>(pi[pm]) * exp(-static_cast<double>(sigma[pm]) * r);
+    if constexpr (std::is_same_v<T, float>) {
+      acc = fmaf(pi[pm], expf(-sigma[pm] * r), acc);
+    } else {
+      acc = fma(pi[pm], exp(-sigma[pm] * r), acc);
+    }
   }
-  env_out[idx] = static_cast<T>(acc);
+  env_out[idx] = acc;
 }
 
 template <typename T>
@@ -596,6 +600,7 @@ __global__ void fuse_env_5p_self_kernel(std::size_t B_c,
 }
 
 /// Step 2 of sparse 5-plane envelope fusion: pure scalar multiply on all other `d != d_self..d_self+2`.
+/// Each thread loads `em` ONCE into a register and multiplies a 16-plane slice along `d`.
 template <typename T>
 __global__ void fuse_env_5p_other_grads_kernel(std::size_t B_c,
                                                std::size_t row_off,
@@ -606,21 +611,23 @@ __global__ void fuse_env_5p_other_grads_kernel(std::size_t B_c,
                                                DeviceJetView<T> target_jet) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t stride_el = n_el * D_out;
-  const std::size_t total = B_c * D_coord * stride_el;
-  if (idx >= total) return;
+  if (idx >= B_c * stride_el) return;
+
+  const std::size_t d0 = static_cast<std::size_t>(blockIdx.y) * 16;
+  const std::size_t d1 = (d0 + 16 < D_coord) ? (d0 + 16) : D_coord;
 
   const std::size_t m = idx % D_out;
-  std::size_t rem = idx / D_out;
-  const std::size_t i_loc = rem % n_el;
-  rem /= n_el;
-  const std::size_t d = rem % D_coord;
-  const std::size_t b = rem / D_coord;
+  const std::size_t bi = idx / D_out;
+  const std::size_t b = bi / n_el;
+  const std::size_t i_loc = bi % n_el;
 
   const std::size_t d_self = 3 * (row_off + i_loc);
-  if (d >= d_self && d < d_self + 3) return;
-
-  const T em = env_5p.val_ptr(b * n_el + i_loc)[m];
-  target_jet.grad_ptr(b, d)[i_loc * D_out + m] *= em;
+  const T em = env_5p.val_ptr(bi)[m];
+  const std::size_t elem_off = i_loc * D_out + m;
+  for (std::size_t d = d0; d < d1; ++d) {
+    if (d >= d_self && d < d_self + 3) continue;
+    target_jet.grad_ptr(b, d)[elem_off] *= em;
+  }
 }
 
 // =============================================================================
@@ -649,21 +656,29 @@ __global__ void env_isotropic_vjp_per_walker_kernel(std::size_t B_c,
   const std::size_t I = pm / D_out;
   const std::size_t m = pm % D_out;
 
-  const double pi_v = static_cast<double>(pi[pm]);
-  const double sig_v = static_cast<double>(sigma[pm]);
+  const T pi_v = pi[pm];
+  const T sig_v = sigma[pm];
 
-  double g_pi = 0.0;
-  double g_sig = 0.0;
+  T g_pi = T(0);
+  T g_sig = T(0);
   for (std::size_t i_loc = 0; i_loc < n_el; ++i_loc) {
     const std::size_t bi_glob = b * ne_tot + row_off + i_loc;
-    const double r = static_cast<double>(r_ae_all[bi_glob * na + I]);
-    const double ex = exp(-sig_v * r);
-    const double de = static_cast<double>(dEnv[(b * n_el + i_loc) * D_out + m]);
-    g_pi += de * ex;
-    g_sig += -de * pi_v * r * ex;
+    const T r = r_ae_all[bi_glob * na + I];
+    const T de = dEnv[(b * n_el + i_loc) * D_out + m];
+    if constexpr (std::is_same_v<T, float>) {
+      const float ex = expf(-sig_v * r);
+      const float dex = de * ex;
+      g_pi += dex;
+      g_sig = fmaf(-dex * pi_v, r, g_sig);
+    } else {
+      const double ex = exp(-sig_v * r);
+      const double dex = de * ex;
+      g_pi += dex;
+      g_sig = fma(-dex * pi_v, r, g_sig);
+    }
   }
-  dpi_b_out[idx] = static_cast<T>(g_pi);
-  dsig_b_out[idx] = static_cast<T>(g_sig);
+  dpi_b_out[idx] = g_pi;
+  dsig_b_out[idx] = g_sig;
 }
 
 template <typename T>
@@ -689,36 +704,44 @@ __global__ void env_diagonal_vjp_per_walker_kernel(std::size_t B_c,
   const std::size_t I = pm / D_out;
   const std::size_t m = pm % D_out;
 
-  const double pi_v = static_cast<double>(pi[pm]);
-  const double s0 = static_cast<double>(sigma[(I * 3 + 0) * D_out + m]);
-  const double s1 = static_cast<double>(sigma[(I * 3 + 1) * D_out + m]);
-  const double s2 = static_cast<double>(sigma[(I * 3 + 2) * D_out + m]);
+  const T pi_v = pi[pm];
+  const T s0 = sigma[(I * 3 + 0) * D_out + m];
+  const T s1 = sigma[(I * 3 + 1) * D_out + m];
+  const T s2 = sigma[(I * 3 + 2) * D_out + m];
 
-  double g_pi = 0.0;
-  double gs0 = 0.0, gs1 = 0.0, gs2 = 0.0;
+  T g_pi = T(0);
+  T gs0 = T(0), gs1 = T(0), gs2 = T(0);
   for (std::size_t i_loc = 0; i_loc < n_el; ++i_loc) {
     const std::size_t bi_glob = b * ne_tot + row_off + i_loc;
     const T* ae_e = ae_all + (bi_glob * na + I) * 3;
-    const double ux = static_cast<double>(ae_e[0]);
-    const double uy = static_cast<double>(ae_e[1]);
-    const double uz = static_cast<double>(ae_e[2]);
-    const double vx = ux * s0, vy = uy * s1, vz = uz * s2;
-    const double r = sqrt(vx * vx + vy * vy + vz * vz);
-    const double ex = exp(-r);
-    const double inv_r = (r > 1e-30) ? (1.0 / r) : 0.0;
-    const double de = static_cast<double>(dEnv[(b * n_el + i_loc) * D_out + m]);
-
-    g_pi += de * ex;
-    const double coeff = -de * pi_v * ex * inv_r;
-    gs0 += coeff * vx * ux;
-    gs1 += coeff * vy * uy;
-    gs2 += coeff * vz * uz;
+    const T ux = ae_e[0], uy = ae_e[1], uz = ae_e[2];
+    const T vx = ux * s0, vy = uy * s1, vz = uz * s2;
+    const T de = dEnv[(b * n_el + i_loc) * D_out + m];
+    if constexpr (std::is_same_v<T, float>) {
+      const float r = sqrtf(vx * vx + vy * vy + vz * vz);
+      const float ex = expf(-r);
+      const float inv_r = (r > 1e-20f) ? (1.0f / r) : 0.0f;
+      g_pi = fmaf(de, ex, g_pi);
+      const float scale_e = -de * pi_v * ex;
+      gs0 = fmaf(scale_e * (vx * inv_r), ux, gs0);
+      gs1 = fmaf(scale_e * (vy * inv_r), uy, gs1);
+      gs2 = fmaf(scale_e * (vz * inv_r), uz, gs2);
+    } else {
+      const double r = sqrt(vx * vx + vy * vy + vz * vz);
+      const double ex = exp(-r);
+      const double inv_r = (r > 1e-30) ? (1.0 / r) : 0.0;
+      g_pi = fma(de, ex, g_pi);
+      const double scale_e = -de * pi_v * ex;
+      gs0 = fma(scale_e * (vx * inv_r), ux, gs0);
+      gs1 = fma(scale_e * (vy * inv_r), uy, gs1);
+      gs2 = fma(scale_e * (vz * inv_r), uz, gs2);
+    }
   }
 
-  dpi_b_out[idx] = static_cast<T>(g_pi);
-  dsig_b_out[b * sz_sig + (I * 3 + 0) * D_out + m] = static_cast<T>(gs0);
-  dsig_b_out[b * sz_sig + (I * 3 + 1) * D_out + m] = static_cast<T>(gs1);
-  dsig_b_out[b * sz_sig + (I * 3 + 2) * D_out + m] = static_cast<T>(gs2);
+  dpi_b_out[idx] = g_pi;
+  dsig_b_out[b * sz_sig + (I * 3 + 0) * D_out + m] = gs0;
+  dsig_b_out[b * sz_sig + (I * 3 + 1) * D_out + m] = gs1;
+  dsig_b_out[b * sz_sig + (I * 3 + 2) * D_out + m] = gs2;
 }
 
 template <typename T, int kMode>  // 0 = Full, 1 = Sto, 2 = StoPoly
@@ -1346,10 +1369,10 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
 
   const std::size_t D_coord = target_jet.coord_dim();
   if (D_coord > 0) {
-    const std::size_t tot_other = B_c * D_coord * n_el * D_out;
-    fuse_env_5p_other_grads_kernel<T>
-        <<<static_cast<unsigned int>((tot_other + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, row_offset, n_el, D_coord, D_out, env_5p, target_jet);
+    const dim3 grid_other(static_cast<unsigned int>((tot + 255) / 256),
+                          static_cast<unsigned int>((D_coord + 15) / 16));
+    fuse_env_5p_other_grads_kernel<T><<<grid_other, 256, 0, ctx.stream()>>>(
+        B_c, row_offset, n_el, D_coord, D_out, env_5p, target_jet);
   }
 }
 

@@ -429,16 +429,19 @@ __global__ void kfac_bias_border_kernel(ConstDeviceMatrixView<T> X,
   if (i > cin || rows == 0) return;
 
   if (i == cin) {
-    A_acc(cin, cin) = static_cast<T>(static_cast<double>(A_acc(cin, cin)) + scale_a);
+    if (blockIdx.y == 0) {
+      A_acc(cin, cin) += static_cast<T>(scale_a);
+    }
     return;
   }
-  double sum = 0.0;
-  for (std::size_t r = 0; r < rows; ++r) {
-    sum += static_cast<double>(X(r, i));
+  const std::size_t stripe = static_cast<std::size_t>(gridDim.y);
+  T sum = T(0);
+  for (std::size_t r = static_cast<std::size_t>(blockIdx.y); r < rows; r += stripe) {
+    sum += X(r, i);
   }
-  const double v = (scale_a / static_cast<double>(rows)) * sum;
-  A_acc(i, cin) = static_cast<T>(static_cast<double>(A_acc(i, cin)) + v);
-  A_acc(cin, i) = static_cast<T>(static_cast<double>(A_acc(cin, i)) + v);
+  const T v = (static_cast<T>(scale_a) / static_cast<T>(rows)) * sum;
+  atomicAdd(&A_acc(i, cin), v);
+  atomicAdd(&A_acc(cin, i), v);
 }
 
 template <typename T>
@@ -1532,9 +1535,9 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
     blas::gemm<T>(ctx, X_bt_x_cin, X_bt_x_cin, A_ww, inv_bt, T(1), blas::Transpose::kTrans,
                   blas::Transpose::kNoTrans);
     if (kfac_has_bias) {
-      kfac_bias_border_kernel<T>
-          <<<static_cast<unsigned int>((Cin + 256) / 256), 256, 0, ctx.stream()>>>(X_bt_x_cin,
-                                                                                   kfac_A, 1.0);
+      const unsigned int gx = static_cast<unsigned int>((Cin + 1 + 31) / 32);
+      const unsigned int gy = static_cast<unsigned int>(std::min<std::size_t>(128, std::max<std::size_t>(1, (BT + 255) / 256)));
+      kfac_bias_border_kernel<T><<<dim3(gx, gy, 1), 32, 0, ctx.stream()>>>(X_bt_x_cin, kfac_A, 1.0);
     }
   }
   if (!kfac_G.empty()) {
