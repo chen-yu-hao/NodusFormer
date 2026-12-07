@@ -563,6 +563,69 @@ __global__ void set_scaled_identity_batched_kernel(T* const* mats,
   mats[g][idx] = ((idx / n) == (idx % n)) ? diag_vals[g] : T(0);
 }
 
+__global__ void check_chol_lower_f32_single_kernel(const float* chol_lower,
+                                                   std::size_t n,
+                                                   float min_pivot,
+                                                   const int* d_cusolver_info,
+                                                   int* d_ok_out) {
+  __shared__ int s_bad;
+  __shared__ float s_min_d[8];
+  __shared__ float s_max_d[8];
+  if (threadIdx.x == 0) {
+    s_bad = (*d_cusolver_info != 0) ? 1 : 0;
+  }
+  __syncthreads();
+  if (s_bad != 0) {
+    if (threadIdx.x == 0) *d_ok_out = 0;
+    return;
+  }
+  float loc_min = 1.0e38f;
+  float loc_max = 0.0f;
+  const std::size_t tot = n * n;
+  for (std::size_t idx = threadIdx.x; idx < tot; idx += blockDim.x) {
+    const std::size_t r = idx / n;
+    const std::size_t c = idx % n;
+    if (r >= c) {
+      const float v = chol_lower[idx];
+      if (!isfinite(v) || (r == c && v < min_pivot)) {
+        s_bad = 1;
+        break;
+      }
+      if (r == c) {
+        loc_min = fminf(loc_min, v);
+        loc_max = fmaxf(loc_max, v);
+      }
+    }
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    loc_min = fminf(loc_min, __shfl_xor_sync(kFullWarpMask, loc_min, offset));
+    loc_max = fmaxf(loc_max, __shfl_xor_sync(kFullWarpMask, loc_max, offset));
+  }
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  if (lane == 0 && wid < 8) {
+    s_min_d[wid] = loc_min;
+    s_max_d[wid] = loc_max;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const int nw = static_cast<int>(blockDim.x >> 5);
+    float gmin = s_min_d[0];
+    float gmax = s_max_d[0];
+    for (int w = 1; w < nw; ++w) {
+      gmin = fminf(gmin, s_min_d[w]);
+      gmax = fmaxf(gmax, s_max_d[w]);
+    }
+    if (!(gmin > 0.0f) || gmin < 5.0e-4f * gmax) s_bad = 1;
+    *d_ok_out = (s_bad == 0) ? 1 : 0;
+  }
+}
+
+__global__ void add_f32_to_f64_kernel(const float* delta_f32, double* x_f64, std::size_t n) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) x_f64[idx] += static_cast<double>(delta_f32[idx]);
+}
+
 template <typename T>
 __global__ void check_chol_lower_batched_kernel(T* const* chol_ptrs,
                                                 std::size_t n,
@@ -601,18 +664,18 @@ __global__ void check_chol_lower_batched_kernel(T* const* chol_ptrs,
   }
 }
 
-template <typename T>
-__global__ void symmetrize_cast_f64_to_T_batched_kernel(const double* const* src_ptrs,
-                                                        T* const* dst_ptrs,
-                                                        std::size_t n,
-                                                        std::size_t bsz) {
+template <typename SrcT, typename DstT>
+__global__ void symmetrize_cast_batched_kernel(const SrcT* const* src_ptrs,
+                                               DstT* const* dst_ptrs,
+                                               std::size_t n,
+                                               std::size_t bsz) {
   const std::size_t g = static_cast<std::size_t>(blockIdx.y);
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (g >= bsz || idx >= n * n) return;
   const std::size_t r = idx / n;
   const std::size_t c = idx % n;
-  const double* src = src_ptrs[g];
-  dst_ptrs[g][idx] = static_cast<T>(0.5 * (src[r * n + c] + src[c * n + r]));
+  const SrcT* src = src_ptrs[g];
+  dst_ptrs[g][idx] = static_cast<DstT>(SrcT(0.5) * (src[r * n + c] + src[c * n + r]));
 }
 
 template <typename T>
@@ -624,6 +687,14 @@ __global__ void invert_1x1_scaled_f64_kernel(const double* d_hat,
     const double v = fmax(d_hat[0], 1.0e-30);
     dst[0] = static_cast<T>(scale_out / v);
     if (ok_out) ok_out[0] = 1;
+  }
+}
+
+template <typename SrcT, typename DstT>
+__global__ void invert_1x1_scaled_kernel(const SrcT* d_hat, DstT* dst, double scale_out) {
+  if (threadIdx.x == 0) {
+    const double v = fmax(static_cast<double>(d_hat[0]), 1.0e-30);
+    dst[0] = static_cast<DstT>(scale_out / v);
   }
 }
 
@@ -1180,8 +1251,9 @@ void launch_gram_syrk_fast(CudaContext& ctx,
                            std::size_t lda,
                            T beta,
                            T* d_G) {
-  if (B <= 512 && nc >= 65536) {
-    const std::size_t num_slices = 16;
+  ScopedHighPrecisionMatmul hp_mm(ctx);
+  if (B <= 2048 && nc >= 65536) {
+    const std::size_t num_slices = (B <= 512) ? 16 : 8;
     const std::size_t k_slice = (nc / num_slices) & ~static_cast<std::size_t>(3);  // 16B-aligned slice offset!
     if (k_slice >= 1024) {
       DeviceArenaScope scope(ctx.arena());
@@ -1224,19 +1296,51 @@ __global__ void row_dots_2vec_partials_kernel(ConstDeviceMatrixView<T> A,
   double s0 = 0.0;
   double s1 = 0.0;
   const std::size_t stride = static_cast<std::size_t>(kSplitK) * blockDim.x;
-  if (x0 != nullptr && x1 != nullptr) {
-    for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
-      const double a = static_cast<double>(a_row[j]);
-      s0 = fma(a, static_cast<double>(x0[j]), s0);
-      s1 = fma(a, static_cast<double>(x1[j]), s1);
+  if constexpr (std::is_same_v<T, float>) {
+    constexpr std::size_t kChunk = 64;
+    if (x0 != nullptr && x1 != nullptr) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc;) {
+        float c0 = 0.0f, c1 = 0.0f;
+        for (std::size_t u = 0; u < kChunk && j < nc; ++u, j += stride) {
+          const float a = a_row[j];
+          c0 = fmaf(a, x0[j], c0);
+          c1 = fmaf(a, x1[j], c1);
+        }
+        s0 += static_cast<double>(c0);
+        s1 += static_cast<double>(c1);
+      }
+    } else if (x0 != nullptr) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc;) {
+        float c0 = 0.0f;
+        for (std::size_t u = 0; u < kChunk && j < nc; ++u, j += stride) {
+          c0 = fmaf(a_row[j], x0[j], c0);
+        }
+        s0 += static_cast<double>(c0);
+      }
+    } else if (x1 != nullptr) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc;) {
+        float c1 = 0.0f;
+        for (std::size_t u = 0; u < kChunk && j < nc; ++u, j += stride) {
+          c1 = fmaf(a_row[j], x1[j], c1);
+        }
+        s1 += static_cast<double>(c1);
+      }
     }
-  } else if (x0 != nullptr) {
-    for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
-      s0 = fma(static_cast<double>(a_row[j]), static_cast<double>(x0[j]), s0);
-    }
-  } else if (x1 != nullptr) {
-    for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
-      s1 = fma(static_cast<double>(a_row[j]), static_cast<double>(x1[j]), s1);
+  } else {
+    if (x0 != nullptr && x1 != nullptr) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
+        const double a = static_cast<double>(a_row[j]);
+        s0 = fma(a, static_cast<double>(x0[j]), s0);
+        s1 = fma(a, static_cast<double>(x1[j]), s1);
+      }
+    } else if (x0 != nullptr) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
+        s0 = fma(static_cast<double>(a_row[j]), static_cast<double>(x0[j]), s0);
+      }
+    } else if (x1 != nullptr) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
+        s1 = fma(static_cast<double>(a_row[j]), static_cast<double>(x1[j]), s1);
+      }
     }
   }
 
@@ -2439,16 +2543,16 @@ void GpuKfacOptimizer<T>::update_inverses(CudaContext& ctx, double identity_weig
   const double id_safe = std::max(identity_weight, 1.0e-30);
   last_identity_weight_ = id_safe;
 
-  // Asynchronous pipelined FP64 batched Cholesky inversion across all Kronecker factors
-  // (1 batched pi_adjusted + grouped cusolverDnDpotrfBatched + cublasDtrsmBatched,
-  // with automatic FP64 `invert_psd_scaled_fp64_on_gpu` syevd fallback if any block fails Cholesky):
+  // Asynchronous pipelined native-T (`SpotrfBatched`+`StrsmBatched` for `float`, `DpotrfBatched`+`DtrsmBatched`
+  // for `double`) batched Cholesky inversion across all Kronecker factors, with automatic per-factor
+  // FP64 `invert_psd_scaled_fp64_on_gpu` (`Dsyevd`) fallback if any factor fails Cholesky or pivot check:
   struct PendingMat {
     SubKroneckerGpu* sk = nullptr;
     bool is_a = true;
     std::size_t n = 0;
     double inv_sqrt_s = 1.0;
-    double* d_chol = nullptr;
-    double* d_X = nullptr;
+    T* d_chol = nullptr;
+    T* d_X = nullptr;
   };
 
   DeviceArenaScope scope(ctx.arena());
@@ -2473,118 +2577,169 @@ void GpuKfacOptimizer<T>::update_inverses(CudaContext& ctx, double identity_weig
     const std::size_t num_pairs = nm / 2;
     int* d_oks = ctx.arena().alloc<int>(nm);
 
-    // 1. Launch ALL `pi_adjusted_2d_batched_kernel<double>` pairs in ONE single kernel launch:
-    std::vector<PiPairDesc<double>> h_pairs(num_pairs);
+    // 1. Launch ALL `pi_adjusted_2d_batched_kernel<T>` pairs in ONE single kernel launch:
+    std::vector<PiPairDesc<T>> h_pairs(num_pairs);
     for (std::size_t p = 0; p < num_pairs; ++p) {
       PendingMat& ma = mats[2 * p];
       PendingMat& mg = mats[2 * p + 1];
       SubKroneckerGpu& sk = *ma.sk;
       const double s = 1.0 / (ma.inv_sqrt_s * ma.inv_sqrt_s);
-      ma.d_chol = ctx.arena().alloc<double>(ma.n * ma.n);
-      mg.d_chol = ctx.arena().alloc<double>(mg.n * mg.n);
-      h_pairs[p] = PiPairDesc<double>{sk.d_ema_a.data(), sk.d_ema_g.data(), ma.n, mg.n,
-                                      id_safe / s, ma.d_chol, mg.d_chol};
+      ma.d_chol = ctx.arena().alloc<T>(ma.n * ma.n);
+      mg.d_chol = ctx.arena().alloc<T>(mg.n * mg.n);
+      h_pairs[p] = PiPairDesc<T>{sk.d_ema_a.data(), sk.d_ema_g.data(), ma.n, mg.n,
+                                 id_safe / s, ma.d_chol, mg.d_chol};
     }
-    PiPairDesc<double>* d_pairs = ctx.arena().alloc<PiPairDesc<double>>(num_pairs);
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_pairs, h_pairs.data(),
-                                        num_pairs * sizeof(PiPairDesc<double>),
-                                        cudaMemcpyHostToDevice, ctx.stream()));
-    pi_adjusted_2d_batched_kernel<double>
-        <<<static_cast<unsigned int>(num_pairs), kBlockThreads, 0, ctx.stream()>>>(d_pairs, num_pairs);
 
-    // 2. Group factors by dimension `n` and run batched FP64 Cholesky + batched FP64 TRSM:
-    struct GroupHostStaging {
-      std::vector<std::size_t> grp;
-      std::vector<double*> chol_ptrs;
-      std::vector<double*> x_ptrs;
-      std::vector<T*> out_ptrs;
-      std::vector<double> diags;
+    // Group factors by dimension `n` on CPU first so we upload ALL metadata in ONE pinned H2D copy:
+    struct DimGroup {
+      std::size_t n = 0;
+      std::vector<std::size_t> indices;
     };
-    std::vector<GroupHostStaging> host_staging;
-    host_staging.reserve(nm);
-
+    std::vector<DimGroup> groups;
+    std::vector<std::size_t> ones_indices;
     std::vector<bool> handled(nm, false);
+    std::size_t total_grp_elems = 0;
     for (std::size_t idx = 0; idx < nm; ++idx) {
       if (handled[idx]) continue;
       const std::size_t n = mats[idx].n;
       if (n == 1) {
         handled[idx] = true;
-        PendingMat& pm = mats[idx];
-        DeviceBuffer<T>& out_buf = pm.is_a ? pm.sk->d_inv_a_scaled : pm.sk->d_inv_g_scaled;
-        out_buf.resize(1, false, ctx.stream());
-        invert_1x1_scaled_f64_kernel<T>
-            <<<1, 1, 0, ctx.stream()>>>(pm.d_chol, out_buf.data(), pm.inv_sqrt_s, d_oks + idx);
+        ones_indices.push_back(idx);
         continue;
       }
-
-      host_staging.emplace_back();
-      GroupHostStaging& hs = host_staging.back();
+      DimGroup dg;
+      dg.n = n;
       for (std::size_t k = idx; k < nm; ++k) {
         if (!handled[k] && mats[k].n == n) {
           handled[k] = true;
-          hs.grp.push_back(k);
+          dg.indices.push_back(k);
         }
       }
-      const std::size_t bsz = hs.grp.size();
+      total_grp_elems += dg.indices.size();
+      groups.push_back(std::move(dg));
+    }
+
+    // Pack `h_pairs` + all group arrays (`chol_ptrs`, `x_ptrs`, `out_ptrs`, `diags`, `orig_idx`, `ones_oks`)
+    // into pinned staging for a SINGLE asynchronous H2D transfer!
+    const std::size_t pairs_bytes = ((num_pairs * sizeof(PiPairDesc<T>) + 15) / 16) * 16;
+    const std::size_t ptrs_bytes = ((total_grp_elems * sizeof(T*) + 15) / 16) * 16;
+    const std::size_t diags_bytes = ((total_grp_elems * sizeof(T) + 15) / 16) * 16;
+    const std::size_t idx_bytes = ((total_grp_elems * sizeof(std::size_t) + 15) / 16) * 16;
+    const std::size_t total_meta_bytes =
+        pairs_bytes + 3 * ptrs_bytes + diags_bytes + idx_bytes;
+
+    std::uint8_t* h_meta = ctx.staging_ptr<std::uint8_t>(std::max<std::size_t>(total_meta_bytes, 16));
+    std::uint8_t* d_meta = ctx.arena().alloc<std::uint8_t>(std::max<std::size_t>(total_meta_bytes, 16));
+
+    std::memcpy(h_meta, h_pairs.data(), num_pairs * sizeof(PiPairDesc<T>));
+    auto* h_chol_all = reinterpret_cast<T**>(h_meta + pairs_bytes);
+    auto* h_x_all = reinterpret_cast<T**>(h_meta + pairs_bytes + ptrs_bytes);
+    auto* h_out_all = reinterpret_cast<T**>(h_meta + pairs_bytes + 2 * ptrs_bytes);
+    auto* h_diag_all = reinterpret_cast<T*>(h_meta + pairs_bytes + 3 * ptrs_bytes);
+    auto* h_orig_all = reinterpret_cast<std::size_t*>(h_meta + pairs_bytes + 3 * ptrs_bytes + diags_bytes);
+
+    auto* d_pairs = reinterpret_cast<PiPairDesc<T>*>(d_meta);
+    auto* d_chol_all = reinterpret_cast<T**>(d_meta + pairs_bytes);
+    auto* d_x_all = reinterpret_cast<T**>(d_meta + pairs_bytes + ptrs_bytes);
+    auto* d_out_all = reinterpret_cast<T**>(d_meta + pairs_bytes + 2 * ptrs_bytes);
+    auto* d_diag_all = reinterpret_cast<T*>(d_meta + pairs_bytes + 3 * ptrs_bytes);
+    auto* d_orig_all = reinterpret_cast<std::size_t*>(d_meta + pairs_bytes + 3 * ptrs_bytes + diags_bytes);
+
+    std::size_t cursor = 0;
+    for (const auto& dg : groups) {
+      const std::size_t nn = dg.n * dg.n;
+      for (std::size_t g = 0; g < dg.indices.size(); ++g) {
+        PendingMat& pm = mats[dg.indices[g]];
+        DeviceBuffer<T>& out_buf = pm.is_a ? pm.sk->d_inv_a_scaled : pm.sk->d_inv_g_scaled;
+        out_buf.resize(nn, false, ctx.stream());
+        pm.d_X = ctx.arena().alloc<T>(nn);
+        h_chol_all[cursor + g] = pm.d_chol;
+        h_x_all[cursor + g] = pm.d_X;
+        h_out_all[cursor + g] = out_buf.data();
+        h_diag_all[cursor + g] = static_cast<T>(pm.inv_sqrt_s);
+        h_orig_all[cursor + g] = dg.indices[g];
+      }
+      cursor += dg.indices.size();
+    }
+
+    FERMINET_CUDA_CHECK(
+        cudaMemcpyAsync(d_meta, h_meta, total_meta_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+
+    pi_adjusted_2d_batched_kernel<T>
+        <<<static_cast<unsigned int>(num_pairs), kBlockThreads, 0, ctx.stream()>>>(d_pairs, num_pairs);
+
+    if (!ones_indices.empty()) {
+      fill_const_kernel<int>
+          <<<static_cast<unsigned int>((nm + kBlockThreads - 1) / kBlockThreads), kBlockThreads, 0,
+             ctx.stream()>>>(d_oks, nm, 1);
+      for (std::size_t idx : ones_indices) {
+        PendingMat& pm = mats[idx];
+        DeviceBuffer<T>& out_buf = pm.is_a ? pm.sk->d_inv_a_scaled : pm.sk->d_inv_g_scaled;
+        out_buf.resize(1, false, ctx.stream());
+        invert_1x1_scaled_kernel<T, T>
+            <<<1, 1, 0, ctx.stream()>>>(pm.d_chol, out_buf.data(), pm.inv_sqrt_s);
+      }
+    }
+
+    // 2. Execute grouped batched Cholesky + batched TRSM in native `T`:
+    int* d_all_infos = (total_grp_elems > 0) ? ctx.arena().alloc<int>(total_grp_elems) : nullptr;
+    cursor = 0;
+    for (const auto& dg : groups) {
+      const std::size_t n = dg.n;
+      const std::size_t bsz = dg.indices.size();
       const std::size_t nn = n * n;
       const int ni = static_cast<int>(n);
       const unsigned int blk = static_cast<unsigned int>((nn + kBlockThreads - 1) / kBlockThreads);
 
-      hs.chol_ptrs.resize(bsz);
-      hs.x_ptrs.resize(bsz);
-      hs.out_ptrs.resize(bsz);
-      hs.diags.resize(bsz);
-      for (std::size_t g = 0; g < bsz; ++g) {
-        PendingMat& pm = mats[hs.grp[g]];
-        DeviceBuffer<T>& out_buf = pm.is_a ? pm.sk->d_inv_a_scaled : pm.sk->d_inv_g_scaled;
-        out_buf.resize(nn, false, ctx.stream());
-        pm.d_X = ctx.arena().alloc<double>(nn);
-        hs.chol_ptrs[g] = pm.d_chol;
-        hs.x_ptrs[g] = pm.d_X;
-        hs.out_ptrs[g] = out_buf.data();
-        hs.diags[g] = pm.inv_sqrt_s;
-      }
+      T** d_chol_array = d_chol_all + cursor;
+      T** d_x_array = d_x_all + cursor;
+      T** d_out_array = d_out_all + cursor;
+      T* d_diags = d_diag_all + cursor;
+      std::size_t* d_orig_idx = d_orig_all + cursor;
+      int* d_grp_infos = d_all_infos + cursor;
+      cursor += bsz;
 
-      double** d_chol_array = ctx.arena().alloc<double*>(bsz);
-      double** d_x_array = ctx.arena().alloc<double*>(bsz);
-      T** d_out_array = ctx.arena().alloc<T*>(bsz);
-      double* d_diags = ctx.arena().alloc<double>(bsz);
-      std::size_t* d_orig_idx = ctx.arena().alloc<std::size_t>(bsz);
-      int* d_grp_infos = ctx.arena().alloc<int>(bsz);
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_chol_array, hs.chol_ptrs.data(), bsz * sizeof(double*),
-                                          cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_x_array, hs.x_ptrs.data(), bsz * sizeof(double*),
-                                          cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out_array, hs.out_ptrs.data(), bsz * sizeof(T*),
-                                          cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diags, hs.diags.data(), bsz * sizeof(double),
-                                          cudaMemcpyHostToDevice, ctx.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_orig_idx, hs.grp.data(), bsz * sizeof(std::size_t),
-                                          cudaMemcpyHostToDevice, ctx.stream()));
-
-      set_scaled_identity_batched_kernel<double>
+      set_scaled_identity_batched_kernel<T>
           <<<dim3(blk, static_cast<unsigned int>(bsz)), kBlockThreads, 0, ctx.stream()>>>(
               d_x_array, d_diags, n, bsz);
 
-      FERMINET_CUSOLVER_CHECK(cusolverDnDpotrfBatched(
-          ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ni, d_chol_array, ni, d_grp_infos,
-          static_cast<int>(bsz)));
-      check_chol_lower_batched_kernel<double>
-          <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
-              d_chol_array, n, 1.0e-30, d_grp_infos, d_orig_idx, d_oks, bsz);
-      const double one = 1.0;
-      FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(
-          ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
-          CUBLAS_DIAG_NON_UNIT, ni, ni, &one, const_cast<const double* const*>(d_chol_array), ni,
-          d_x_array, ni, static_cast<int>(bsz)));
-      FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(
-          ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
-          CUBLAS_DIAG_NON_UNIT, ni, ni, &one, const_cast<const double* const*>(d_chol_array), ni,
-          d_x_array, ni, static_cast<int>(bsz)));
+      if constexpr (std::is_same_v<T, float>) {
+        FERMINET_CUSOLVER_CHECK(cusolverDnSpotrfBatched(
+            ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ni, d_chol_array, ni, d_grp_infos,
+            static_cast<int>(bsz)));
+        check_chol_lower_batched_kernel<float>
+            <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
+                d_chol_array, n, 1.0e-5f, d_grp_infos, d_orig_idx, d_oks, bsz);
+        const float one = 1.0f;
+        FERMINET_CUBLAS_CHECK(cublasStrsmBatched(
+            ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+            CUBLAS_DIAG_NON_UNIT, ni, ni, &one, const_cast<const float* const*>(d_chol_array), ni,
+            d_x_array, ni, static_cast<int>(bsz)));
+        FERMINET_CUBLAS_CHECK(cublasStrsmBatched(
+            ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
+            CUBLAS_DIAG_NON_UNIT, ni, ni, &one, const_cast<const float* const*>(d_chol_array), ni,
+            d_x_array, ni, static_cast<int>(bsz)));
+      } else {
+        FERMINET_CUSOLVER_CHECK(cusolverDnDpotrfBatched(
+            ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ni, d_chol_array, ni, d_grp_infos,
+            static_cast<int>(bsz)));
+        check_chol_lower_batched_kernel<double>
+            <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
+                d_chol_array, n, 1.0e-30, d_grp_infos, d_orig_idx, d_oks, bsz);
+        const double one = 1.0;
+        FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(
+            ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+            CUBLAS_DIAG_NON_UNIT, ni, ni, &one, const_cast<const double* const*>(d_chol_array), ni,
+            d_x_array, ni, static_cast<int>(bsz)));
+        FERMINET_CUBLAS_CHECK(cublasDtrsmBatched(
+            ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_T,
+            CUBLAS_DIAG_NON_UNIT, ni, ni, &one, const_cast<const double* const*>(d_chol_array), ni,
+            d_x_array, ni, static_cast<int>(bsz)));
+      }
 
-      symmetrize_cast_f64_to_T_batched_kernel<T>
+      symmetrize_cast_batched_kernel<T, T>
           <<<dim3(blk, static_cast<unsigned int>(bsz)), kBlockThreads, 0, ctx.stream()>>>(
-              const_cast<const double* const*>(d_x_array), d_out_array, n, bsz);
+              const_cast<const T* const*>(d_x_array), d_out_array, n, bsz);
     }
 
     // 3. Single batch check of `d_oks[0..nm-1]` (exact FP64 `invert_psd_scaled_fp64_on_gpu` fallback):
@@ -3895,7 +4050,76 @@ ferminet::opt::OptimizerStepStats GpuSpringOptimizer<T>::finish_gram_and_update(
 
   const std::size_t k_rhs = use_gauge ? 2 : 1;
   bool used_cholesky = false;
-  if (cfg_.gram.solver == ferminet::opt::SolverType::Cholesky) {
+  bool used_f32_cholesky = false;
+  DeviceArenaScope chol_f32_scope(ctx.arena());
+  float* d_G_chol_f32 = nullptr;
+
+  auto solve_f32_refined_f64 = [&](double* d_b_inout, std::size_t nrhs) {
+    ScopedHighPrecisionMatmul hp_mm(ctx);
+    DeviceArenaScope ref_scope(ctx.arena());
+    const std::size_t tot_rhs = B * nrhs;
+    const unsigned int rhs_blk = static_cast<unsigned int>((tot_rhs + kBlockThreads - 1) / kBlockThreads);
+    const int bi = static_cast<int>(B);
+    const int kr = static_cast<int>(nrhs);
+    double* d_x = ctx.arena().alloc_zero<double>(tot_rhs, ctx.stream());
+    double* d_r = ctx.arena().alloc<double>(tot_rhs);
+    float* d_d_f32 = ctx.arena().alloc<float>(tot_rhs);
+    const float one_f = 1.0f;
+
+    for (int it = 0; it < 3; ++it) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_r, d_b_inout, tot_rhs * sizeof(double),
+                                          cudaMemcpyDeviceToDevice, ctx.stream()));
+      if (it > 0) {
+        // `d_G_chol_f64_` was untouched by `Spotrf` and holds exact `G_sym + lambda_safe * I`!
+        blas::gemm<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, B, nrhs, B,
+                           -1.0, d_G_chol_f64_.data(), B, d_x, nrhs, 1.0, d_r, nrhs);
+      }
+      cast_vec_kernel<double, float><<<rhs_blk, kBlockThreads, 0, ctx.stream()>>>(d_r, d_d_f32, tot_rhs);
+      FERMINET_CUBLAS_CHECK(cublasStrsm(ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER,
+                                        CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT, kr, bi, &one_f,
+                                        d_G_chol_f32, bi, d_d_f32, kr));
+      FERMINET_CUBLAS_CHECK(cublasStrsm(ctx.cublas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER,
+                                        CUBLAS_OP_T, CUBLAS_DIAG_NON_UNIT, kr, bi, &one_f,
+                                        d_G_chol_f32, bi, d_d_f32, kr));
+      add_f32_to_f64_kernel<<<rhs_blk, kBlockThreads, 0, ctx.stream()>>>(d_d_f32, d_x, tot_rhs);
+    }
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_b_inout, d_x, tot_rhs * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+  };
+
+  if constexpr (std::is_same_v<T, float>) {
+    if (cfg_.gram.solver == ferminet::opt::SolverType::Cholesky && B >= 128) {
+      d_G_chol_f32 = ctx.arena().alloc<float>(B * B);
+      const unsigned int bb_blk =
+          static_cast<unsigned int>((B * B + kBlockThreads - 1) / kBlockThreads);
+      cast_vec_kernel<double, float>
+          <<<bb_blk, kBlockThreads, 0, ctx.stream()>>>(d_G_chol_f64_.data(), d_G_chol_f32, B * B);
+      {
+        DeviceArenaScope work_s(ctx.arena());
+        const int bi = static_cast<int>(B);
+        int lwork = 0;
+        FERMINET_CUSOLVER_CHECK(cusolverDnSpotrf_bufferSize(
+            ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, bi, d_G_chol_f32, bi, &lwork));
+        float* d_work = ctx.arena().alloc<float>(static_cast<std::size_t>(std::max(lwork, 1)));
+        FERMINET_CUSOLVER_CHECK(cusolverDnSpotrf(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, bi,
+                                                 d_G_chol_f32, bi, d_work, lwork, d_info_.data()));
+      }
+      const float min_piv_f32 = static_cast<float>(0.5 * std::sqrt(lambda_safe));
+      check_chol_lower_f32_single_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+          d_G_chol_f32, B, min_piv_f32, d_info_.data(), d_info_.data() + 1);
+      int h_ok = 0;
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_ok, d_info_.data() + 1, sizeof(int),
+                                          cudaMemcpyDeviceToHost, ctx.stream()));
+      ctx.synchronize();
+      if (h_ok == 1) {
+        used_cholesky = true;
+        used_f32_cholesky = true;
+        solve_f32_refined_f64(d_rhs_f64_.data(), k_rhs);
+      }
+    }
+  }
+
+  if (!used_cholesky && cfg_.gram.solver == ferminet::opt::SolverType::Cholesky) {
     DeviceArenaScope scope(ctx.arena());
     const int bi = static_cast<int>(B);
     int lwork = 0;
@@ -4065,7 +4289,9 @@ ferminet::opt::OptimizerStepStats GpuSpringOptimizer<T>::finish_gram_and_update(
       const unsigned int b_blk = static_cast<unsigned int>((B + kBlockThreads - 1) / kBlockThreads);
       cast_vec_kernel<T, double><<<b_blk, kBlockThreads, 0, ctx.stream()>>>(d_qw_t, d_cw_f64, B);
       const int bi = static_cast<int>(B);
-      if (used_cholesky) {
+      if (used_f32_cholesky) {
+        solve_f32_refined_f64(d_cw_f64, 1);
+      } else if (used_cholesky) {
         FERMINET_CUSOLVER_CHECK(cusolverDnDpotrs(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, bi, 1,
                                                  d_G_chol_f64_.data(), bi, d_cw_f64, bi,
                                                  d_info_.data()));

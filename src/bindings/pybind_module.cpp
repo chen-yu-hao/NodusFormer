@@ -187,7 +187,7 @@ struct LossHolder {
 std::shared_ptr<cuda::CudaContext> ensure_ctx(std::shared_ptr<cuda::CudaContext> ctx, int device_id = 0) {
   if (ctx) return ctx;
   return std::make_shared<cuda::CudaContext>(device_id, 256ULL * 1024ULL * 1024ULL,
-                                             cuda::MatmulPrecision::kPedanticFp32);
+                                             cuda::MatmulPrecision::kDefaultFp32);
 }
 
 template <typename T>
@@ -324,6 +324,23 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                download_to_f64(*w.ctx, d_la, B, logabs.mutable_data());
              }
              return py::make_tuple(sign, logabs);
+           }, py::arg("positions"))
+      .def("val_grad", [](const PyGpuWavefunction<T>& w, F64Array pos) {
+             const std::size_t D = w.wf->system().coord_dim();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const std::size_t B = X.rows();
+             F64Array sign(static_cast<py::ssize_t>(B)), logabs(static_cast<py::ssize_t>(B));
+             F64Array grad({static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)});
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D), d_s(B), d_la(B), d_g(B * D);
+               upload_from_f64(*w.ctx, X.data(), B * D, d_R);
+               w.wf->eval_val_grad_batch(*w.ctx, B, d_R.data(), d_s.data(), d_la.data(), d_g.data());
+               download_to_f64(*w.ctx, d_s, B, sign.mutable_data());
+               download_to_f64(*w.ctx, d_la, B, logabs.mutable_data());
+               download_to_f64(*w.ctx, d_g, B * D, grad.mutable_data());
+             }
+             return py::make_tuple(sign, logabs, grad);
            }, py::arg("positions"))
       .def("jet", [](const PyGpuWavefunction<T>& w, F64Array pos) {
              const std::size_t D = w.wf->system().coord_dim();
@@ -612,8 +629,12 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                                                     T* lap, const T* chol) {
                  wf_ptr->eval_jet_batch(c, b, r, sg, la, g, lap, chol);
                };
+               cuda::GpuValGradBatchFn<T> vgf = [wf_ptr](cuda::CudaContext& c, std::size_t b, const T* r, T* sg, T* la,
+                                                         T* g) {
+                 wf_ptr->eval_val_grad_batch(c, b, r, sg, la, g);
+               };
                d = s.sampler->step(*s.ctx, s.vram_batch, s.d_walkers.data(), s.state, lp, jf, seed,
-                                   step_idx, should_adapt, reuse_cached_psi);
+                                   step_idx, should_adapt, reuse_cached_psi, vgf);
                s.ctx->synchronize();
              }
              py::dict r;
@@ -655,8 +676,12 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                                                     T* lap, const T* chol) {
                  wf_ptr->eval_jet_batch(c, b, r, sg, la, g, lap, chol);
                };
+               cuda::GpuValGradBatchFn<T> vgf = [wf_ptr](cuda::CudaContext& c, std::size_t b, const T* r, T* sg, T* la,
+                                                         T* g) {
+                 wf_ptr->eval_val_grad_batch(c, b, r, sg, la, g);
+               };
                d = s.sampler->step(*s.ctx, B, s.d_walkers.data(), s.state, lp, jf, seed, step_idx,
-                                   true, false);
+                                   true, false, vgf);
                download_to_f64(*s.ctx, s.d_walkers, B * D, W.data());
              }
              py::dict r;
@@ -2198,8 +2223,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
   py::class_<cuda::CudaContext, std::shared_ptr<cuda::CudaContext>>(m, "CudaContext")
       .def(py::init([](int device_id, std::size_t arena_mb, const std::string& precision) {
              const auto p = cuda::parse_cuda_precision(precision);
-             const auto mp = (p == cuda::CudaPrecision::kTf32) ? cuda::MatmulPrecision::kTensorTf32
-                                                               : cuda::MatmulPrecision::kPedanticFp32;
+             const auto mp = (p == cuda::CudaPrecision::kTf32)          ? cuda::MatmulPrecision::kTensorTf32
+                             : (p == cuda::CudaPrecision::kPedanticFp32) ? cuda::MatmulPrecision::kPedanticFp32
+                                                                        : cuda::MatmulPrecision::kDefaultFp32;
              return std::make_shared<cuda::CudaContext>(device_id, arena_mb * 1024ULL * 1024ULL, mp);
            }),
            py::arg("device_id") = 0, py::arg("arena_mb") = 256, py::arg("precision") = "fp32")

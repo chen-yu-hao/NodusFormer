@@ -416,43 +416,47 @@ __device__ __forceinline__ double local_scale_and_log_grad_1e_dev(const double r
 
 /// Computes UNR damped drift (`is_barker == false`: `tau * v`) or UNR damped velocity
 /// (`is_barker == true`: `v`) with optional global whitened drift norm cap!
+/// Safe for in-place aliasing (`force_3ne == out_3ne`).
 __device__ __forceinline__ void compute_unr_drift_or_vel_dev(int ne,
                                                              const double* force_3ne,
-                                                             const double* tau_ne,
+                                                             const double* sig_ne,
                                                              double unr_a,
                                                              double max_global_drift_norm,
                                                              bool is_barker,
                                                              double* out_3ne) {
   for (int i = 0; i < ne; ++i) {
-    const double* f = force_3ne + 3 * i;
+    const double f0 = force_3ne[3 * i + 0];
+    const double f1 = force_3ne[3 * i + 1];
+    const double f2 = force_3ne[3 * i + 2];
     double* d = out_3ne + 3 * i;
-    const double tau = fmax(tau_ne[i], 0.0);
+    const double sig_i = sig_ne[i];
+    const double tau = fmax(0.5 * sig_i * sig_i, 0.0);
 
     if (unr_a <= 0.0) {
       const double mult = is_barker ? 1.0 : tau;
-      d[0] = mult * f[0];
-      d[1] = mult * f[1];
-      d[2] = mult * f[2];
+      d[0] = mult * f0;
+      d[1] = mult * f1;
+      d[2] = mult * f2;
       continue;
     }
 
-    const double f_max = fmax(fabs(f[0]), fmax(fabs(f[1]), fabs(f[2])));
+    const double f_max = fmax(fabs(f0), fmax(fabs(f1), fabs(f2)));
     if (!(f_max > 0.0)) {
       d[0] = d[1] = d[2] = 0.0;
       continue;
     }
-    const double sx = f[0] / f_max;
-    const double sy = f[1] / f_max;
-    const double sz = f[2] / f_max;
+    const double sx = f0 / f_max;
+    const double sy = f1 / f_max;
+    const double sz = f2 / f_max;
     const double scaled_norm = sqrt(sx * sx + sy * sy + sz * sz);
     const double f_norm = f_max * scaled_norm;
     const double r = sqrt(2.0 * unr_a * tau) * f_norm;
 
     if (r < 1.0e4) {
       const double scale = (is_barker ? 2.0 : (2.0 * tau)) / (hypot(1.0, r) + 1.0);
-      d[0] = scale * f[0];
-      d[1] = scale * f[1];
-      d[2] = scale * f[2];
+      d[0] = scale * f0;
+      d[1] = scale * f1;
+      d[2] = scale * f2;
     } else {
       const double inv_r = (isfinite(r) && r > 1.0) ? (1.0 / r) : 0.0;
       const double sat_ratio = 1.0 / (hypot(inv_r, 1.0) + inv_r);
@@ -470,10 +474,12 @@ __device__ __forceinline__ void compute_unr_drift_or_vel_dev(int ne,
     for (int i = 0; i < ne; ++i) {
       const double* d = out_3ne + 3 * i;
       const double sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+      const double sig_i = sig_ne[i];
+      const double two_tau = sig_i * sig_i;
       if (is_barker) {
-        u2 += fmax(0.5 * tau_ne[i], 0.0) * sq;
+        u2 += fmax(0.25 * two_tau, 0.0) * sq;
       } else {
-        u2 += sq / fmax(2.0 * tau_ne[i], 1.0e-30);
+        u2 += sq / fmax(two_tau, 1.0e-30);
       }
     }
     const double u_norm = sqrt(u2);
@@ -866,7 +872,6 @@ __global__ void init_mala_state_kernel(std::size_t B,
                                        double* ds1_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B) return;
-  assert(ne <= kMaxSamplerNelec);
 
   double lat[9] = {0.0}, inv[9] = {0.0};
   if (pbc_enabled) {
@@ -889,8 +894,6 @@ __global__ void init_mala_state_kernel(std::size_t B,
   lp_out[b] = (s_sign == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (2.0 * la);
 
   const bool use_fp = use_nuclear_scale && natoms > 0 && unr_metric_drift && (!is_barker);
-  double force1[3 * kMaxSamplerNelec];
-  double tau1[kMaxSamplerNelec];
   for (int i = 0; i < ne; ++i) {
     const double r_e[3] = {
         static_cast<double>(x1[3 * i + 0]),
@@ -904,15 +907,14 @@ __global__ void init_mala_state_kernel(std::size_t B,
         pbc_enabled, lat, inv, use_fp, g_log_s);
     s1_b[i] = s_i;
     sig1[i] = width * s_i;
-    tau1[i] = 0.5 * sig1[i] * sig1[i];
     for (int k = 0; k < 3; ++k) {
       const double fv = 2.0 * static_cast<double>(g1[3 * i + k]);
       const double f_safe = isfinite(fv) ? fv : 0.0;
-      force1[3 * i + k] = use_fp ? (f_safe + 2.0 * g_log_s[k]) : f_safe;
+      ds1[3 * i + k] = use_fp ? (f_safe + 2.0 * g_log_s[k]) : f_safe;
     }
   }
 
-  compute_unr_drift_or_vel_dev(ne, force1, tau1, unr_a, max_global_drift_norm, is_barker, ds1);
+  compute_unr_drift_or_vel_dev(ne, ds1, sig1, unr_a, max_global_drift_norm, is_barker, ds1);
 }
 
 template <typename T>
@@ -1059,6 +1061,10 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
                                                      const double* p_in_b_x_d,
                                                      const double* p_half_b_x_d,
                                                      const double* lq_fwd_in,
+                                                     double* s2_b_x_ne_scr,
+                                                     double* sig2_b_x_ne_scr,
+                                                     double* ds2_b_x_d_scr,
+                                                     double* p_out_b_x_d_scr,
                                                      std::uint64_t* accept_counter) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   std::uint64_t acc_flag = 0ULL;
@@ -1083,6 +1089,10 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
     double* mom = use_ghmc ? (mom_curr_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
     const double* pin_b = p_in_b_x_d + b * static_cast<std::size_t>(D);
     const double* phalf_b = p_half_b_x_d + b * static_cast<std::size_t>(D);
+    double* s2 = s2_b_x_ne_scr + b * static_cast<std::size_t>(ne);
+    double* sig2 = sig2_b_x_ne_scr + b * static_cast<std::size_t>(ne);
+    double* ds2 = ds2_b_x_d_scr + b * static_cast<std::size_t>(D);
+    double* p_out = use_ghmc ? (p_out_b_x_d_scr + b * static_cast<std::size_t>(D)) : nullptr;
 
     const double lp_1 = lp_curr[b];
     const double s2_sign = static_cast<double>(sign_prop[b]);
@@ -1091,12 +1101,6 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
 
     const bool use_fp = use_nuclear_scale && natoms > 0 && unr_metric_drift && (!is_barker);
     bool force2_finite = true;
-    double force2[3 * kMaxSamplerNelec];
-    double s2[kMaxSamplerNelec];
-    double sig2[kMaxSamplerNelec];
-    double tau2[kMaxSamplerNelec];
-    double ds2[3 * kMaxSamplerNelec];
-    double p_out[3 * kMaxSamplerNelec];
 
     for (int i = 0; i < ne; ++i) {
       const double r2[3] = {
@@ -1113,19 +1117,18 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
                              : 1.0;
       s2[i] = s_i;
       sig2[i] = width * s_i;
-      tau2[i] = 0.5 * sig2[i] * sig2[i];
       for (int k = 0; k < 3; ++k) {
         const double fv = 2.0 * static_cast<double>(g2[3 * i + k]);
         if (!isfinite(fv)) {
           force2_finite = false;
-          force2[3 * i + k] = 0.0;
+          ds2[3 * i + k] = 0.0;
         } else {
-          force2[3 * i + k] = use_fp ? (fv + 2.0 * g_log_s[k]) : fv;
+          ds2[3 * i + k] = use_fp ? (fv + 2.0 * g_log_s[k]) : fv;
         }
       }
     }
 
-    compute_unr_drift_or_vel_dev(ne, force2, tau2, unr_a, max_global_drift_norm, is_barker, ds2);
+    compute_unr_drift_or_vel_dev(ne, ds2, sig2, unr_a, max_global_drift_norm, is_barker, ds2);
 
     double lq_rev = 0.0;
     for (int i = 0; i < ne; ++i) {
@@ -1158,7 +1161,7 @@ __global__ void accept_mala_or_barker_substep_kernel(std::size_t B,
         for (int k = 0; k < 3; ++k) {
           const double u2 = ds2[3 * i + k] * inv_sig2;
           const double po = s_ratio * phalf_b[3 * i + k] + u2;
-          p_out[3 * i + k] = po;
+          if (p_out != nullptr) p_out[3 * i + k] = po;
           pout_sq += po * po;
         }
         if (active) {
@@ -1603,8 +1606,12 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     double* d_s1 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
     double* d_sig1 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
     double* d_ds1 = ctx.arena().alloc<double>(batch_size * D);
+    double* d_s2 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
+    double* d_sig2 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
+    double* d_ds2 = ctx.arena().alloc<double>(batch_size * D);
     double* d_p_in = ctx.arena().alloc<double>(batch_size * D);
     double* d_p_half = ctx.arena().alloc<double>(batch_size * D);
+    double* d_p_out = use_ghmc ? ctx.arena().alloc<double>(batch_size * D) : nullptr;
     double* d_lq_fwd = ctx.arena().alloc<double>(batch_size);
 
     const double gamma = use_ghmc ? eff_persistence_ : 0.0;
@@ -1654,6 +1661,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
           d_lp_curr, d_s1, d_sig1, d_ds1,
           use_ghmc ? state.d_momentum.data() : nullptr,
           d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, d_p_in, d_p_half, d_lq_fwd,
+          d_s2, d_sig2, d_ds2, d_p_out,
           d_counter_dst);
     }
     state.grad_cache_valid = true;

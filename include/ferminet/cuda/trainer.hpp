@@ -29,9 +29,10 @@
 namespace ferminet::cuda {
 
 enum class CudaPrecision {
-  kFp32 = 0,  ///< Strict IEEE-754 FP32 (`CUBLAS_PEDANTIC_MATH`) + FP64-promoted Slater/Gram/EMA
-  kFp64 = 1,  ///< Full IEEE-754 FP64 throughout
-  kTf32 = 2,  ///< TensorCore TF32 matmuls (`CUBLAS_TF32_TENSOR_OP_MATH`) + FP64-promoted Slater/Gram
+  kFp32 = 0,          ///< Standard IEEE-754 FP32 (`CUBLAS_DEFAULT_MATH`) + FP64-promoted Slater/Gram/EMA
+  kFp64 = 1,          ///< Full IEEE-754 FP64 throughout
+  kTf32 = 2,          ///< TensorCore TF32 matmuls (`CUBLAS_TF32_TENSOR_OP_MATH`) + FP64-promoted Slater/Gram
+  kPedanticFp32 = 3,  ///< Bit-strict unfused IEEE-754 FP32 (`CUBLAS_PEDANTIC_MATH`)
 };
 
 CudaPrecision parse_cuda_precision(const std::string& s);
@@ -196,6 +197,7 @@ class GpuTrainer {
   GpuSpinorWavefunction<T>* spinor_wf_ = nullptr;
   GpuLogPsiBatchFn<T> log_psi_fn_;
   GpuJetBatchFn<T> jet_fn_;
+  GpuValGradBatchFn<T> val_grad_fn_;
 
   std::unique_ptr<GpuSymmetryPenalty<T>> symm_penalty_;
   std::unique_ptr<GpuSymmetryObservable<T>> symm_obs_;

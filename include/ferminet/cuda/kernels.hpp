@@ -116,7 +116,9 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
                              DeviceMatrixView<T> spring_dO = {},
                              std::size_t spring_w_offset = 0,
                              bool spring_has_bias = false,
-                             std::size_t spring_b_offset = 0);
+                             std::size_t spring_b_offset = 0,
+                             T kfac_scale = T(1),
+                             const T* d_walker_weights = nullptr);
 
 // =============================================================================
 // 4. Register-Fused Elementwise Nonlinearity Jet & VJP Kernels (`float` & `double`)

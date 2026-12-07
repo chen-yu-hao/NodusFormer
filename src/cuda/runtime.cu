@@ -1,9 +1,19 @@
 #include "ferminet/cuda/runtime.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ferminet::cuda {
+
+namespace {
+template <typename T>
+__global__ void fill_constant_kernel(T* dst, std::size_t n, T val) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) dst[idx] = val;
+}
+}  // namespace
 
 namespace detail {
 
@@ -75,6 +85,7 @@ CudaContext::CudaContext(int device_id,
   FERMINET_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
   FERMINET_CUBLAS_CHECK(cublasCreate(&cublas_));
   FERMINET_CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
+  precision_ = static_cast<MatmulPrecision>(-1);
   set_matmul_precision(precision);
 
   FERMINET_CUSOLVER_CHECK(cusolverDnCreate(&cusolver_));
@@ -86,6 +97,8 @@ CudaContext::CudaContext(int device_id,
     arena_.reset();
   }
   staging_.resize(4096);
+  (void)ones_f32(524288);
+  (void)ones_f64(131072);
 }
 
 CudaContext::~CudaContext() {
@@ -101,6 +114,7 @@ CudaContext::~CudaContext() {
 }
 
 void CudaContext::set_matmul_precision(MatmulPrecision mode) {
+  if (precision_ == mode) return;
   precision_ = mode;
   cublasMath_t math_mode = CUBLAS_PEDANTIC_MATH;
   switch (mode) {
@@ -115,6 +129,28 @@ void CudaContext::set_matmul_precision(MatmulPrecision mode) {
       break;
   }
   FERMINET_CUBLAS_CHECK(cublasSetMathMode(cublas_, math_mode));
+}
+
+const float* CudaContext::ones_f32(std::size_t count) {
+  if (count > ones_f32_.size()) {
+    const std::size_t new_cap = std::max(count, std::max<std::size_t>(65536, ones_f32_.size() * 2));
+    ones_f32_.resize(new_cap, false);
+    fill_constant_kernel<float>
+        <<<static_cast<unsigned int>((new_cap + 255) / 256), 256, 0, stream_>>>(ones_f32_.data(),
+                                                                                new_cap, 1.0f);
+  }
+  return ones_f32_.data();
+}
+
+const double* CudaContext::ones_f64(std::size_t count) {
+  if (count > ones_f64_.size()) {
+    const std::size_t new_cap = std::max(count, std::max<std::size_t>(16384, ones_f64_.size() * 2));
+    ones_f64_.resize(new_cap, false);
+    fill_constant_kernel<double>
+        <<<static_cast<unsigned int>((new_cap + 255) / 256), 256, 0, stream_>>>(ones_f64_.data(),
+                                                                                new_cap, 1.0);
+  }
+  return ones_f64_.data();
 }
 
 void CudaContext::synchronize() const {

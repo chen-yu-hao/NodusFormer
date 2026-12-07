@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "ferminet/cuda/buffer.hpp"
@@ -75,6 +76,18 @@ class CudaContext {
   void set_matmul_precision(MatmulPrecision mode);
   MatmulPrecision matmul_precision() const noexcept { return precision_; }
 
+  const float* ones_f32(std::size_t count);
+  const double* ones_f64(std::size_t count);
+
+  template <typename T>
+  const T* ones_ptr(std::size_t count) {
+    if constexpr (std::is_same_v<T, float>) {
+      return ones_f32(count);
+    } else {
+      return ones_f64(count);
+    }
+  }
+
   void synchronize() const;
 
   std::pair<std::size_t, std::size_t> free_and_total_vram() const;
@@ -88,6 +101,49 @@ class CudaContext {
   MatmulPrecision precision_ = MatmulPrecision::kPedanticFp32;
   DeviceArena arena_;
   PinnedHostBuffer<std::uint8_t> staging_;
+  DeviceBuffer<float> ones_f32_;
+  DeviceBuffer<double> ones_f64_;
+};
+
+/// RAII guard that temporarily switches `ctx` to `mode` if different.
+class ScopedMatmulPrecision {
+ public:
+  ScopedMatmulPrecision(CudaContext& ctx, MatmulPrecision mode)
+      : ctx_(ctx), prev_(ctx.matmul_precision()) {
+    if (prev_ != mode) ctx_.set_matmul_precision(mode);
+  }
+  ~ScopedMatmulPrecision() {
+    if (ctx_.matmul_precision() != prev_) ctx_.set_matmul_precision(prev_);
+  }
+  ScopedMatmulPrecision(const ScopedMatmulPrecision&) = delete;
+  ScopedMatmulPrecision& operator=(const ScopedMatmulPrecision&) = delete;
+
+ private:
+  CudaContext& ctx_;
+  MatmulPrecision prev_;
+};
+
+/// RAII guard that upgrades `kTensorTf32` to IEEE FP32 (`kDefaultFp32`) for critical orbital/Slater
+/// GEMMs (matching JAX `lax.Precision.HIGHEST`), while remaining a zero-cost no-op in FP32/FP64 modes.
+class ScopedHighPrecisionMatmul {
+ public:
+  explicit ScopedHighPrecisionMatmul(CudaContext& ctx)
+      : ctx_(ctx), prev_(ctx.matmul_precision()) {
+    if (prev_ == MatmulPrecision::kTensorTf32) {
+      ctx_.set_matmul_precision(MatmulPrecision::kDefaultFp32);
+    }
+  }
+  ~ScopedHighPrecisionMatmul() {
+    if (prev_ == MatmulPrecision::kTensorTf32) {
+      ctx_.set_matmul_precision(prev_);
+    }
+  }
+  ScopedHighPrecisionMatmul(const ScopedHighPrecisionMatmul&) = delete;
+  ScopedHighPrecisionMatmul& operator=(const ScopedHighPrecisionMatmul&) = delete;
+
+ private:
+  CudaContext& ctx_;
+  MatmulPrecision prev_;
 };
 
 }  // namespace ferminet::cuda
