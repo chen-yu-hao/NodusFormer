@@ -1104,6 +1104,20 @@ void test_config_checkpoint_and_stats() {
                    cfg2.system.molecule.size() == 5,
                "FermiNetConfig JSON round-trip");
 
+  FermiNetConfig lapnet = presets::make_ch4();
+  lapnet.network.network_type = "LapNet";
+  lapnet.network.lapnet.num_heads = 3;
+  REQUIRE_TRUE(FermiNetConfig::from_json(lapnet.to_json()).network.lapnet.num_heads == 3,
+               "Preserve mixed-case LapNet settings in JSON");
+  lapnet.network.lapnet.num_heads = 0;
+  bool rejected = false;
+  try {
+    lapnet.validate(1);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  REQUIRE_TRUE(rejected, "Validate mixed-case LapNet dimensions");
+
   // 8c. `init_electrons` Hund's-rule spin assignment + PBC wrapping:
   {
     core::PCG64 rng(42);

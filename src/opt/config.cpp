@@ -8,6 +8,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace ferminet::opt {
 
@@ -16,6 +17,12 @@ namespace ferminet::opt {
 // =============================================================================
 
 namespace {
+
+bool is_lapnet(const std::string& type) {
+  constexpr std::string_view name = "lapnet";
+  return std::equal(type.begin(), type.end(), name.begin(), name.end(),
+                    [](unsigned char c, char expected) { return std::tolower(c) == expected; });
+}
 
 constexpr ElementInfo kElements[119] = {
     {"X", 0, 0, 0},
@@ -277,7 +284,7 @@ void FermiNetConfig::sync_subconfigs() noexcept {
 }
 
 void FermiNetConfig::validate(std::size_t num_ranks) const {
-  if (network.network_type == "lapnet") {
+  if (is_lapnet(network.network_type)) {
     const auto& l = network.lapnet;
     if (system.pbc_lattice.enabled || system.states || network.spinor || network.complex_output || system.relativistic.hamiltonian != "none" || !network.full_det ||
         (network.envelope != "isotropic" && network.envelope != "diagonal" && network.envelope != "null") ||
@@ -1264,7 +1271,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"determinants\": " << network.determinants
     << ", \"full_det\": " << (network.full_det ? "true" : "false")
     << ", \"bias_orbitals\": " << (network.bias_orbitals ? "true" : "false")
-    << ", \"rescale_inputs\": " << ((network.network_type == "lapnet" ? network.lapnet.rescale_inputs : network.rescale_inputs) ? "true" : "false")
+    << ", \"rescale_inputs\": " << ((is_lapnet(network.network_type) ? network.lapnet.rescale_inputs : network.rescale_inputs) ? "true" : "false")
     << ", \"zora_features\": " << (network.zora_features ? "true" : "false")
     << ", \"jastrow\": " << json_escape(network.jastrow)
     << ", \"envelope\": " << json_escape(network.envelope) << ",\n";
@@ -1274,7 +1281,7 @@ std::string FermiNetConfig::to_json() const {
       << network.ferminet.hidden_dims[i].second << "]";
   }
   o << "]},\n";
-  if (network.network_type == "lapnet") {
+  if (is_lapnet(network.network_type)) {
     o << "    \"lapnet\": {"
       << "\"num_layers\": " << network.lapnet.num_layers
       << ", \"num_heads\": " << network.lapnet.num_heads
