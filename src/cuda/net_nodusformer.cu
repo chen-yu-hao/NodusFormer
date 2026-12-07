@@ -6300,6 +6300,21 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
 
   DeviceArenaScope scope(ctx.arena());
   const std::size_t ne = sys_.num_electrons();
+  // Large orbital matrices amplify changes in cuBLAS's reduction order. Keep
+  // FP32 projection shapes fixed per walker; the other Jet kernels stay batched.
+  auto linear = [&](ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> w, const T* bias, DeviceJetView<T> y) {
+    if constexpr (std::is_same_v<T, float>) {
+      if (ne > 32 && ctx.matmul_precision() != MatmulPrecision::kTensorTf32 && x.batch_size() > 1) {
+        for (std::size_t i = 0; i < x.batch_size(); ++i) {
+          ConstDeviceJetView<T> input(x.walker_ptr(i), 1, x.coord_dim(), x.num_tokens(), x.channels());
+          DeviceJetView<T> output(y.walker_ptr(i), 1, y.coord_dim(), y.num_tokens(), y.channels());
+          cuda_linear_jet<T>(ctx, input, w, bias, output);
+        }
+        return;
+      }
+    }
+    cuda_linear_jet<T>(ctx, x, w, bias, y);
+  };
   const std::size_t na = sys_.num_atoms();
   const std::size_t D = 3 * ne;
   const std::size_t n_upairs = (ne * (ne - 1)) / 2;
@@ -6324,7 +6339,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
           d_spins_.data(), d_metric_c, feat_5p, ae_loc_5p, rae_loc_5p);
 
   DeviceJetView<T> g0_5p = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, d_g);
-  cuda_linear_jet<T>(ctx, feat_5p, ConstDeviceMatrixView<T>(P + lay_.embed.off_w, d_in, d_g),
+  linear(feat_5p, ConstDeviceMatrixView<T>(P + lay_.embed.off_w, d_in, d_g),
                      nullptr, g0_5p);
   DeviceJetView<T> g_5p = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, d_g);
   cuda_copy_jet<T>(ctx, g0_5p, g_5p);
@@ -6340,7 +6355,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             B_c, ne, n_upairs, d_R_c, d_spins_.data(), d_metric_c, pair_rbf_8p_u);
     T* pair_w_cat = build_packed_pair_weights<T>(ctx, ctx.arena(), lay_, H, P, h_tot);
     b_8p_u_all = make_device_arena_jet<T>(ctx.arena(), B_c, 6, n_upairs, h_tot);
-    cuda_linear_jet<T>(ctx, pair_rbf_8p_u, ConstDeviceMatrixView<T>(pair_w_cat, kPairFeatDim, h_tot),
+    linear(pair_rbf_8p_u, ConstDeviceMatrixView<T>(pair_w_cat, kPairFeatDim, h_tot),
                        nullptr, b_8p_u_all);
   }
 
@@ -6419,7 +6434,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       for (std::size_t p = 0; p < n_mlp; ++p) {
         const auto& mr = lay_.mlp[t][p];
         DeviceJetView<T> zn = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, mr.out_dim);
-        cuda_linear_jet<T>(ctx, z_5p, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim),
+        linear(z_5p, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim),
                            nullptr, zn);
         if (p + 1 < n_mlp) {
           launch_nf_tanh_jet<T>(ctx, zn, zn, P + mr.off_b);
@@ -6439,7 +6454,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
 
     if (t == 0) {
       DeviceJetView<T> qkv_l0(qkv_5p.data(), B_c, 3, ne, l0_cols);
-      cuda_linear_jet<T>(ctx, g_5p, ConstDeviceMatrixView<T>(w_l0_qkv, d_g, l0_cols), nullptr,
+      linear(g_5p, ConstDeviceMatrixView<T>(w_l0_qkv, d_g, l0_cols), nullptr,
                          qkv_l0);
       unpack_qkv_jet_5p_kernel<T>
           <<<static_cast<unsigned int>((rows_5p * l0_cols + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -6456,13 +6471,13 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
     } else if (d_idx < n_dense && lay_.dense_steps[d_idx] == t) {
       const auto& dm = lay_.dense_mlp[d_idx];
       DeviceJetView<T> qkv_dn(qkv_5p.data(), B_c, 3, ne, dn_cols);
-      cuda_linear_jet<T>(ctx, g_5p, ConstDeviceMatrixView<T>(w_dn_qkvga[d_idx], d_g, dn_cols),
+      linear(g_5p, ConstDeviceMatrixView<T>(w_dn_qkvga[d_idx], d_g, dn_cols),
                          nullptr, qkv_dn);
       unpack_qkv_jet_5p_kernel<T>
           <<<static_cast<unsigned int>((rows_5p * dn_cols + 255) / 256), 256, 0, ctx.stream()>>>(
               rows_5p, d_qk, d_qk, d_a, d_a, qkv_dn.data(), q_5p.data(), k_5p.data(), v_5p.data(),
               hg_5p.data());
-      cuda_linear_jet<T>(ctx, a_full, ConstDeviceMatrixView<T>(qwa_sc[d_idx], d_a, d_qk), nullptr,
+      linear(a_full, ConstDeviceMatrixView<T>(qwa_sc[d_idx], d_a, d_qk), nullptr,
                          q_full);
       sparse_dense_add_jet_kernel<T>
           <<<static_cast<unsigned int>((B_c * ne * d_qk + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -6472,7 +6487,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
               B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q_full, k_5p, v_5p, b_8p_u_all, h_tot,
               (1 + d_idx) * H, a_full, scr_stride);
 
-      cuda_linear_jet<T>(ctx, a_full, ConstDeviceMatrixView<T>(P + dm.w_aa.off_w, d_a, d_a),
+      linear(a_full, ConstDeviceMatrixView<T>(P + dm.w_aa.off_w, d_a, d_a),
                          nullptr, ha_full);
       fused_sparse_add_tanh_res_jet_kernel<T>
           <<<static_cast<unsigned int>((B_c * ne * d_a + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -6514,7 +6529,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
              ctx.stream()>>>(B_c, 5, ne, s0, ns, d_g, g_5p.data(), g_ch.data());
       const auto& o1 = lay_.orbital_1e[ch];
       DeviceJetView<T> o1_5p = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ns, m1);
-      cuda_linear_jet<T>(ctx, g_ch, ConstDeviceMatrixView<T>(P + o1.off_w, d_g, m1),
+      linear(g_ch, ConstDeviceMatrixView<T>(P + o1.off_w, d_g, m1),
                          o1.has_bias ? (P + o1.off_b) : nullptr, o1_5p);
 
       const bool is_null_1e = (lay_.env_1e_spec.cfg.kind == net::EnvelopeKind::kNull);
@@ -6531,7 +6546,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
              ctx.stream()>>>(B_c, D + 2, ne, s0, ns, d_a, a_full.data(), a_ch.data());
       const auto& olr = lay_.orbital_lr[ch];
       DeviceJetView<T> p_ch = make_device_arena_jet<T>(ctx.arena(), B_c, D, ns, mr);
-      cuda_linear_jet<T>(ctx, a_ch, ConstDeviceMatrixView<T>(P + olr.off_w, d_a, mr), nullptr,
+      linear(a_ch, ConstDeviceMatrixView<T>(P + olr.off_w, d_a, mr), nullptr,
                          p_ch);
 
       const bool lr_iso_or_null =
@@ -6620,7 +6635,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
     const T alpha = static_cast<T>(1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0));
 
     DeviceJetView<T> u_5p = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, d_u);
-    cuda_linear_jet<T>(ctx, g_5p, ConstDeviceMatrixView<T>(P + lay_.nj.w_u.off_w, d_g, d_u),
+    linear(g_5p, ConstDeviceMatrixView<T>(P + lay_.nj.w_u.off_w, d_g, d_u),
                        nullptr, u_5p);
 
     DeviceJetView<T> pctx_8p_u = make_device_arena_jet<T>(ctx.arena(), B_c, 6, n_upairs, pair_in);
@@ -6629,12 +6644,12 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
            ctx.stream()>>>(B_c, ne, n_upairs, d_u, pair_rbf_8p_u, u_5p, pctx_8p_u);
 
     DeviceJetView<T> h_8p_u = make_device_arena_jet<T>(ctx.arena(), B_c, 6, n_upairs, d_h);
-    cuda_linear_jet<T>(ctx, pctx_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w1.off_w, pair_in, d_h),
+    linear(pctx_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w1.off_w, pair_in, d_h),
                        nullptr, h_8p_u);
     launch_nf_tanh_jet<T>(ctx, h_8p_u, h_8p_u, P + lay_.nj.off_b1);
 
     DeviceJetView<T> z_8p_u = make_device_arena_jet<T>(ctx.arena(), B_c, 6, n_upairs, 1);
-    cuda_linear_jet<T>(ctx, h_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w2.off_w, d_h, 1), nullptr,
+    linear(h_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w2.off_w, d_h, 1), nullptr,
                        z_8p_u);
 
     nj_damped_tanh_jet_accum_upair_kernel<T>

@@ -229,7 +229,7 @@ template <typename T>
 void lapnet_linear_jet(CudaContext& ctx, ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> weights,
                        const T* bias, DeviceJetView<T> y) {
   if constexpr (std::is_same_v<T, float>) {
-    if (ctx.matmul_precision() == MatmulPrecision::kPedanticFp32 && !y.empty()) {
+    if (ctx.matmul_precision() != MatmulPrecision::kTensorTf32 && !y.empty()) {
       const auto rows = x.total_size() / x.channels();
       const auto cols = (y.channels() + kTile - 1) / kTile;
       const auto blocks = ((rows + kTile - 1) / kTile) * cols;
