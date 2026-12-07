@@ -1,0 +1,60 @@
+"""Check actual native dispatch and the flat checkpoint convention on one lithium system."""
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'python'))
+from nodusformer import make_nodusformer, make_nodusformer_local_energy
+
+
+def test_native_default_and_checkpoint():
+    import json
+
+    base = ROOT / 'tests/golden/data/nodusformer_li'
+    options = json.loads(base.with_suffix('.json').read_text())['config']['net_kwargs']
+    blob = np.fromfile(base.with_suffix('.bin'), dtype='<f8')
+    arrays = {}
+    for line in base.with_suffix('.idx').read_text().splitlines():
+        name, start, count, _, *shape = line.split()
+        arrays[name] = blob[int(start):int(start) + int(count)].reshape(tuple(map(int, shape)))
+
+    spins, charges = arrays['spins'], arrays['charges']
+    model = make_nodusformer((2, 1), charges, **options)
+    import ferminet_cpp as fc
+    expected = 'cuda' if fc.cuda_device_count() else 'cpu'
+    assert model.backend == expected
+    get_energy = make_nodusformer_local_energy(model.apply, charges, (2, 1))
+    data = SimpleNamespace(positions=arrays['R'], spins=spins, atoms=arrays['atoms'], charges=charges)
+    flat = arrays['flat_params']
+    e, aux = get_energy(flat, 0, data)
+    assert isinstance(model._wf, fc.GpuNodusFormerF32 if expected == 'cuda' else fc.NodusFormerWavefunction)
+    assert isinstance(model._ham, fc.GpuLocalEnergyF32 if expected == 'cuda' else fc.LocalEnergyEvaluator)
+    assert aux is None
+    tol = 5e-4 if expected == 'cuda' else 1e-11
+    np.testing.assert_allclose(e, arrays['e_local'], rtol=tol, atol=tol)
+    sign, logabs = model.apply({'b': flat[20:], 'a': flat[:20]}, data.positions, spins, data.atoms, charges)
+    np.testing.assert_array_equal(sign, arrays['sign'])
+    np.testing.assert_allclose(logabs, arrays['log_abs'], rtol=tol, atol=tol)
+
+
+def test_mutations_and_geometry():
+    model = make_nodusformer((1, 1), [2.], device='cpu', num_layers=1, embed_dim=8,
+                             mlp_hidden_dims=[8], num_heads=1, heads_dim=4, qk_dim=2,
+                             determinants=2, lowrank_rank=2)
+    pos = [0.4, 0.2, 0.1, -0.1, 0.6, -0.2]
+    atoms = np.zeros((1, 3))
+    initial = model.init(7)
+    ref = model.local_energy(initial, pos, atoms)
+    p = initial.copy()
+    p += np.random.default_rng(2).normal(scale=0.01, size=p.shape)
+    changed = model.local_energy(p, pos, atoms)
+    assert abs(ref - changed) > 1.e-8
+    p[:] = initial
+    assert model.local_energy(p, pos, atoms) == ref
+    atoms[0, 0] = 0.3
+    assert abs(model.local_energy(initial, pos, atoms) - ref) > 1.e-8
+    atoms[0, 0] = 0.0
+    assert model.local_energy(initial, pos, atoms) == ref

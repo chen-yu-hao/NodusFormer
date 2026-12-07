@@ -24,7 +24,7 @@ import numpy as np
 from ferminet import curvature_tags_and_blocks
 from ferminet import hamiltonian
 from ferminet import networks
-from nodusformer import NodusFormerOptions, make_nodusformer
+from nodusformer.jax_reference import NodusFormerOptions, make_nodusformer
 
 
 def test_antisymmetry_and_folx_parity():

@@ -72,6 +72,16 @@ ctest --test-dir build --output-on-failure
 
 ---
 
+## Run one walker with the native NodusFormer
+
+Build the `ferminet_cpp_py` target for your Python interpreter, then run this from the repository root.
+
+```bash
+python python/example_native.py
+```
+
+The public `nodusformer` factories use CUDA FP32 when the extension sees a GPU and C++ FP64 otherwise. The example prints the backend and the lithium walker's local energy. The JAX and folx reference factories are available in `nodusformer.jax_reference`. [Python API](docs/nodusformer.md#python-local-energy)
+
 ## CLI Usage (`ferminet_cli`)
 
 ```bash

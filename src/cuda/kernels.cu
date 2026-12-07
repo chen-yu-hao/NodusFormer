@@ -2616,7 +2616,7 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
   const bool need_laps = (d_laps_out != nullptr);
   const bool need_inv_out = (d_A_inv_T_out != nullptr);
 
-  if (!need_grads && !need_laps && !need_inv_out) {
+  if (N <= 32 && !need_grads && !need_laps && !need_inv_out) {
     if (N <= 8) {
       const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
       slater_lu_only_fp64_kernel<T, 8, 4>

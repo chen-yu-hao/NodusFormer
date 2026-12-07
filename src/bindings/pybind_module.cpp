@@ -479,6 +479,9 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("device_id") = 0);
 
   py::class_<PyGpuNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuNodusFormer<T>>>(m, nf_name.c_str())
+      .def("set_spins", [](PyGpuNodusFormer<T>& w, std::vector<double> spins) {
+             static_cast<cuda::GpuNodusFormer<T>&>(*w.wf).set_spins(*w.ctx, std::move(spins));
+           }, py::arg("spins"))
       .def(py::init([](const net::NodusFormerWavefunction& cpu_wf,
                        std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
              auto h = std::make_shared<PyGpuNodusFormer<T>>();
@@ -523,7 +526,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
            py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
-           py::arg("dense_steps") = std::vector<int>{1, 3}, py::arg("use_layer_norm") = true,
+           py::arg("dense_steps") = std::vector<int>{}, py::arg("use_layer_norm") = true,
            py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
            py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
            py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
@@ -1032,6 +1035,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
 
   // --------------------------------------------------------------------------- System
   py::class_<Atom>(m, "Atom")
+      .def_static("from_atomic_number", [](int z, std::array<double, 3> coords, double charge) {
+             return Atom(opt::element_by_z(z).symbol, z, coords, charge);
+           }, py::arg("atomic_number"), py::arg("coords"), py::arg("charge") = -1.0)
       .def(py::init([](const std::string& sym, int z, std::array<double, 3> xyz, double charge, int n_core) {
              return Atom(sym, z, xyz, charge, n_core);
            }),
@@ -1249,6 +1255,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
 
   py::class_<net::NodusFormerWavefunction, Wavefunction, std::shared_ptr<net::NodusFormerWavefunction>>(
       m, "NodusFormerWavefunction")
+      .def("set_spins", &net::NodusFormerWavefunction::set_spins, py::arg("spins"))
       .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
                        int qk_dim, std::vector<int> mlp_hidden_dims, std::vector<int> dense_steps,
                        bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
@@ -1283,7 +1290,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
            py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
-           py::arg("dense_steps") = std::vector<int>{1, 3}, py::arg("use_layer_norm") = true,
+           py::arg("dense_steps") = std::vector<int>{}, py::arg("use_layer_norm") = true,
            py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
            py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
            py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,

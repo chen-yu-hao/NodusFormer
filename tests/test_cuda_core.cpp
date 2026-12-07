@@ -879,7 +879,7 @@ double test_kernels_suite(CudaContext& ctx) {
 
   // 3.8 Warp-Fused FP64-Promoted Slater `slogdet` + `logdet_matmul` + `A_bar` VJP
   //     Across ALL required sizes `N = 1, 2, 4, 5, 7, 8, 16` (plus `20` for tier 32!)
-  for (std::size_t N_orb : {1UL, 2UL, 4UL, 5UL, 7UL, 8UL, 16UL, 20UL}) {
+  for (std::size_t N_orb : {1UL, 2UL, 4UL, 5UL, 7UL, 8UL, 16UL, 20UL, 33UL}) {
     for (std::size_t K_det : {1UL, 16UL}) {
       if (N_orb == 20 && K_det == 16) continue;  // N=20 K=1 already exercises <=32 SMEM kernel
       const std::size_t NN = N_orb * N_orb;
@@ -954,7 +954,12 @@ double test_kernels_suite(CudaContext& ctx) {
       const double eg = download_and_compare(ctx, d_grad, r_grad.data(), B_sl * D);
       const double elap = download_and_compare(ctx, d_lap, r_lap.data(), B_sl);
       const double eab = download_and_compare(ctx, d_abar, r_abar.data(), r_abar.size());
-      const double e_tot = std::max({es, el, eg, elap, eab});
+      ferminet::cuda::cuda_slater_slogdet_jet_vjp<T>(
+          ctx, A_jet.gpu_view(), N_orb, d_w.data(), nullptr, d_sign.data(), d_logabs.data(),
+          nullptr, nullptr, nullptr);
+      const double value_sign = download_and_compare(ctx, d_sign, r_sign.data(), B_sl);
+      const double value_log = download_and_compare(ctx, d_logabs, r_logabs.data(), B_sl);
+      const double e_tot = std::max({es, el, eg, elap, eab, value_sign, value_log});
       max_err = std::max(max_err, e_tot);
       char label[96];
       std::snprintf(label, sizeof(label), "cuda_slater_slogdet_jet_vjp(N=%zu, K=%zu)", N_orb,

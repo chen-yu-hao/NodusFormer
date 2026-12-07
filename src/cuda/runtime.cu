@@ -54,7 +54,10 @@ void check_cusolver_call(cusolverStatus_t st, const char* expr, const char* file
 int device_count() {
   int n = 0;
   cudaError_t err = cudaGetDeviceCount(&n);
-  if (err == cudaErrorNoDevice) return 0;
+  if (err == cudaErrorNoDevice || err == cudaErrorInsufficientDriver) {
+    (void)cudaGetLastError();
+    return 0;
+  }
   FERMINET_CUDA_CHECK(err);
   return n;
 }
