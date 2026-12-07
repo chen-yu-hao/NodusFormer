@@ -118,6 +118,65 @@ __global__ void attend_grad(const Score<T>* scores, DeviceJetView<T> v, DeviceJe
   out.grad_ptr(b, d)[t] = g;
 }
 
+constexpr int kGradTile = 32;
+constexpr int kGradWarps = 8;
+
+// One CTA owns a tile of query electrons and channels for one coordinate and head.
+// The warps share a key tile, while each output retains its serial key accumulation.
+template <class T>
+__global__ void attend_grad_tiled(const Score<T>* scores, DeviceJetView<T> v, DeviceJetView<T> out,
+                                  int dim, int n) {
+  __shared__ T values[kGradTile][kGradTile];
+  __shared__ T gradients[kGradTile][kGradTile];
+  const int lane = threadIdx.x, warp = threadIdx.y;
+  const int channel_tiles = (dim + kGradTile - 1) / kGradTile;
+  const int head = blockIdx.z / channel_tiles;
+  const int within_head = (blockIdx.z % channel_tiles) * kGradTile + lane;
+  const int c = head * dim + within_head, w = v.channels();
+  const int first_query = blockIdx.y * kGradTile;
+  const auto b = blockIdx.x / out.coord_dim();
+  const int d = blockIdx.x % out.coord_dim(), electron = d / 3, axis = d % 3;
+  const T* value = v.val_ptr(b);
+  const T* grad = v.grad_ptr(b, d);
+  const T* output = out.val_ptr(b);
+  const Score<T>* head_scores = scores + (b * (w / dim) + head) * n * n;
+  constexpr int slots = kGradTile / kGradWarps;
+  T sums[slots]{};
+  for (int first_key = 0; first_key < n; first_key += kGradTile) {
+    const int keys = min(kGradTile, n - first_key);
+    if (first_key) __syncthreads();
+    for (int k = warp; k < keys; k += kGradWarps) {
+      const auto index = std::size_t(first_key + k) * w + c;
+      values[k][lane] = within_head < dim ? value[index] : T(0);
+      gradients[k][lane] = within_head < dim ? grad[index] : T(0);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int slot = 0; slot < slots; ++slot) {
+      const int i = first_query + slot * kGradWarps + warp;
+      if (i >= n) continue;
+      T weight = 0, derivative = 0;
+      if (lane < keys) {
+        const int j = first_key + lane;
+        const auto& score = head_scores[std::size_t(i) * n + j];
+        weight = score.value;
+        derivative = (electron == i ? score.qi[axis] : T(0)) + (electron == j ? score.kj[axis] : T(0));
+      }
+      const T y = within_head < dim ? output[std::size_t(i) * w + c] : T(0);
+      for (int k = 0; k < keys; ++k) {
+        const T p = __shfl_sync(0xffffffff, weight, k);
+        const T ds = __shfl_sync(0xffffffff, derivative, k);
+        sums[slot] += p * (gradients[k][lane] + ds * (values[k][lane] - y));
+      }
+    }
+  }
+#pragma unroll
+  for (int slot = 0; slot < slots; ++slot) {
+    const int i = first_query + slot * kGradWarps + warp;
+    if (i < n && within_head < dim) out.grad_ptr(b, d)[std::size_t(i) * w + c] = sums[slot];
+  }
+}
+
 template <class T>
 __global__ void attend_lap(const Score<T>* scores, DeviceJetView<T> v, DeviceJetView<T> out, int dim, int n,
                            std::size_t batch) {
@@ -324,8 +383,14 @@ struct GpuLapNet<T>::Evaluation {
     normalize_scores<<<grid(count * n * h), 128, 0, ctx.stream()>>>(s, n, count * n * h);
     attend_value<<<grid(count * n * cpu.width_), 128, 0, ctx.stream()>>>(s, v.x, y.x, f, n, count);
     if (v.x.coord_dim()) {
-      attend_grad<<<grid(count * y.x.flat_dim() * y.x.coord_dim()), 128, 0, ctx.stream()>>>(
-          s, v.x, y.x, f, n, count, local_values);
+      if (!local_values && std::is_same_v<T, float> && f >= kGradTile && n >= kGradWarps) {
+        const dim3 blocks(count * y.x.coord_dim(), (n + kGradTile - 1) / kGradTile,
+                          h * ((f + kGradTile - 1) / kGradTile));
+        attend_grad_tiled<<<blocks, dim3(kGradTile, kGradWarps), 0, ctx.stream()>>>(s, v.x, y.x, f, n);
+      } else {
+        attend_grad<<<grid(count * y.x.flat_dim() * y.x.coord_dim()), 128, 0, ctx.stream()>>>(
+            s, v.x, y.x, f, n, count, local_values);
+      }
       attend_lap<<<grid(count * n * cpu.width_), 128, 0, ctx.stream()>>>(s, v.x, y.x, f, n, count);
     }
     if (record)
