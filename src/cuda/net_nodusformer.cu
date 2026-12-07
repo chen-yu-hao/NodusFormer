@@ -3862,183 +3862,201 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
   }
 }
 
+// One warp factors a row-major FP64 matrix. Keep the first maximum pivot, as on CPU.
+__device__ void slogdet_and_inv_warp(std::size_t n, double* lu, int* piv,
+                                     double* sign_out, double* log_out, double* inv) {
+  const int lane = threadIdx.x % 32;
+  for (std::size_t i = lane; i < n; i += 32) piv[i] = static_cast<int>(i);
+  int sign = 1;
+  double log_abs = 0.0;
+  for (std::size_t k = 0; k < n; ++k) {
+    int pivot = static_cast<int>(k);
+    if (lane == 0) {
+      for (std::size_t r = k + 1; r < n; ++r) {
+        if (fabs(lu[r * n + k]) > fabs(lu[pivot * n + k])) pivot = static_cast<int>(r);
+      }
+      if (lu[pivot * n + k] == 0.0) pivot = -1;
+    }
+    pivot = __shfl_sync(kFullMask, pivot, 0);
+    if (pivot < 0) {
+      sign = 0;
+      log_abs = -INFINITY;
+      break;
+    }
+    if (static_cast<std::size_t>(pivot) != k) {
+      sign = -sign;
+      if (lane == 0) {
+        const int tmp = piv[k];
+        piv[k] = piv[pivot];
+        piv[pivot] = tmp;
+      }
+      for (std::size_t c = lane; c < n; c += 32) {
+        const double tmp = lu[k * n + c];
+        lu[k * n + c] = lu[pivot * n + c];
+        lu[pivot * n + c] = tmp;
+      }
+      __syncwarp();
+    }
+    const double diag = lu[k * n + k];
+    if (diag < 0.0) sign = -sign;
+    log_abs += log(fabs(diag));
+    const double inv_diag = 1.0 / diag;
+    for (std::size_t r = k + 1 + lane; r < n; r += 32) lu[r * n + k] *= inv_diag;
+    __syncwarp();
+    for (std::size_t r = k + 1; r < n; ++r) {
+      for (std::size_t c = k + 1 + lane; c < n; c += 32) {
+        lu[r * n + c] = fma(-lu[r * n + k], lu[k * n + c], lu[r * n + c]);
+      }
+    }
+    __syncwarp();
+  }
+  if (lane == 0) {
+    *sign_out = sign;
+    *log_out = log_abs;
+  }
+  if (sign == 0) {
+    for (std::size_t i = lane; i < n * n; i += 32) inv[i] = 0.0;
+    return;
+  }
+  for (std::size_t col = lane; col < n; col += 32) {
+    for (std::size_t r = 0; r < n; ++r) {
+      double y = (piv[r] == static_cast<int>(col)) ? 1.0 : 0.0;
+      for (std::size_t k = 0; k < r; ++k) y = fma(-lu[r * n + k], inv[k * n + col], y);
+      inv[r * n + col] = y;
+    }
+    for (std::size_t r = n; r-- > 0;) {
+      double x = inv[r * n + col];
+      for (std::size_t k = r + 1; k < n; ++k) x = fma(-lu[r * n + k], inv[k * n + col], x);
+      inv[r * n + col] = x / lu[r * n + r];
+    }
+  }
+}
+
+// One block per determinant. Each warp differentiates one electron coordinate at a time.
 template <typename T>
-__global__ void lowrank_slogdet_jet_fallback_kernel(std::size_t B_c,
-                                                    std::size_t k_tot,
-                                                    std::size_t ne,
-                                                    std::size_t rank,
-                                                    const T* a1e_val,
-                                                    const T* a1e_grad,
-                                                    const T* a1e_lap,
-                                                    const T* plr_val,
-                                                    const T* plr_grad,
-                                                    const T* plr_lap,
-                                                    const T* v_mat,
-                                                    double* mat_scratch,
-                                                    int* piv_scratch,
-                                                    double* signs_out,
-                                                    double* logdets_out,
-                                                    double* dlog_out,
-                                                    double* llog_out) {
-  const std::size_t bk = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (bk >= B_c * k_tot) return;
+__global__ void lowrank_slogdet_jet_fallback_kernel(std::size_t k_tot,
+                                                std::size_t ne,
+                                                std::size_t rank,
+                                                const T* a1e_val,
+                                                const T* a1e_grad,
+                                                const T* a1e_lap,
+                                                const T* plr_val,
+                                                const T* plr_grad,
+                                                const T* plr_lap,
+                                                const T* v_mat,
+                                                double* mat_scratch,
+                                                int* piv_scratch,
+                                                double* signs_out,
+                                                double* logdets_out,
+                                                double* dlog_out,
+                                                double* llog_out) {
+  const std::size_t bk = blockIdx.x;
   const std::size_t b = bk / k_tot;
   const std::size_t k = bk % k_tot;
   const std::size_t D = 3 * ne;
   const std::size_t nn = ne * ne;
-
-  const std::size_t stride_s = 2 * nn + rank * ne + rank * rank + ne;
-  double* lu = mat_scratch + bk * stride_s;
+  const std::size_t nr = ne * rank;
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  double* lu = mat_scratch + bk * (2 * nn + nr);
   double* minv = lu + nn;
   double* bmat = minv + nn;
-  double* cmat = bmat + rank * ne;
-  double* h_vec = cmat + rank * rank;
-  int* piv = piv_scratch + bk * ne;
-
-  const T* a0 = a1e_val + bk * nn;
-  const T* l0 = a1e_lap + bk * nn;
-  const T* p0 = plr_val + bk * ne * rank;
-  const T* lp = plr_lap + bk * ne * rank;
-  const T* vk = v_mat + k * rank * ne;
-
-  for (std::size_t i = 0; i < ne; ++i) {
-    for (std::size_t j = 0; j < ne; ++j) {
-      double acc = static_cast<double>(a0[i * ne + j]);
-      for (std::size_t r = 0; r < rank; ++r) {
-        acc = fma(static_cast<double>(p0[i * rank + r]), static_cast<double>(vk[r * ne + j]), acc);
-      }
-      lu[i * ne + j] = acc;
+  const T* vk = v_mat + k * nr;
+  for (std::size_t ij = threadIdx.x; ij < nn; ij += blockDim.x) {
+    const std::size_t i = ij / ne, j = ij % ne;
+    double acc = double(a1e_val[bk * nn + ij]);
+    for (std::size_t r = 0; r < rank; ++r) {
+      acc = fma(double(plr_val[bk * nr + i * rank + r]), double(vk[r * ne + j]), acc);
     }
-    piv[i] = static_cast<int>(i);
+    lu[ij] = acc;
   }
-
-  int sign_i = 1;
-  bool singular = false;
-  for (std::size_t p = 0; p < ne; ++p) {
-    std::size_t p_row = p;
-    double max_a = fabs(lu[p * ne + p]);
-    for (std::size_t r = p + 1; r < ne; ++r) {
-      const double v = fabs(lu[r * ne + p]);
-      if (v > max_a) {
-        max_a = v;
-        p_row = r;
-      }
-    }
-    constexpr double kMinPivot = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
-    if (!(max_a >= kMinPivot)) {
-      singular = true;
-      break;
-    }
-    if (p_row != p) {
-      sign_i = -sign_i;
-      const int tp = piv[p];
-      piv[p] = piv[p_row];
-      piv[p_row] = tp;
-      for (std::size_t c = 0; c < ne; ++c) {
-        const double tmp = lu[p * ne + c];
-        lu[p * ne + c] = lu[p_row * ne + c];
-        lu[p_row * ne + c] = tmp;
-      }
-    }
-    const double diag = lu[p * ne + p];
-    if (diag < 0.0) sign_i = -sign_i;
-    const double inv_d = 1.0 / diag;
-    for (std::size_t r = p + 1; r < ne; ++r) {
-      const double f = lu[r * ne + p] * inv_d;
-      lu[r * ne + p] = f;
-      for (std::size_t c = p + 1; c < ne; ++c) {
-        lu[r * ne + c] = fma(-f, lu[p * ne + c], lu[r * ne + c]);
-      }
-    }
+  __syncthreads();
+  if (warp == 0) {
+    slogdet_and_inv_warp(ne, lu, piv_scratch + bk * ne, signs_out + bk, logdets_out + bk, minv);
   }
-
-  if (singular) {
-    signs_out[bk] = 0.0;
-    logdets_out[bk] = -INFINITY;
-    llog_out[bk] = 0.0;
-    for (std::size_t ec = 0; ec < D; ++ec) dlog_out[bk * D + ec] = 0.0;
+  __syncthreads();
+  if (signs_out[bk] == 0.0) {
+    for (std::size_t ec = threadIdx.x; ec < D; ec += blockDim.x) dlog_out[bk * D + ec] = 0.0;
+    if (threadIdx.x == 0) llog_out[bk] = 0.0;
     return;
   }
-
-  double ld = 0.0;
-  for (std::size_t p = 0; p < ne; ++p) ld += log(fabs(lu[p * ne + p]));
-  signs_out[bk] = static_cast<double>(sign_i);
-  logdets_out[bk] = ld;
-
-  for (std::size_t col = 0; col < ne; ++col) {
-    for (std::size_t r = 0; r < ne; ++r) {
-      double y = (piv[r] == static_cast<int>(col)) ? 1.0 : 0.0;
-      for (std::size_t p = 0; p < r; ++p) y = fma(-lu[r * ne + p], minv[p * ne + col], y);
-      minv[r * ne + col] = y;
-    }
-    for (std::size_t r = ne; r-- > 0;) {
-      double x = minv[r * ne + col];
-      for (std::size_t p = r + 1; p < ne; ++p) x = fma(-lu[r * ne + p], minv[p * ne + col], x);
-      minv[r * ne + col] = x / lu[r * ne + r];
-    }
+  // B = V M^{-1}.
+  for (std::size_t ri = threadIdx.x; ri < nr; ri += blockDim.x) {
+    const std::size_t r = ri / ne, i = ri % ne;
+    double acc = 0.0;
+    for (std::size_t j = 0; j < ne; ++j) acc = fma(double(vk[r * ne + j]), minv[j * ne + i], acc);
+    bmat[ri] = acc;
   }
-
-  for (std::size_t r = 0; r < rank; ++r) {
-    for (std::size_t i = 0; i < ne; ++i) {
-      double acc = 0.0;
-      for (std::size_t j = 0; j < ne; ++j) {
-        acc = fma(static_cast<double>(vk[r * ne + j]), minv[j * ne + i], acc);
+  __syncthreads();
+  double lap = 0.0;
+  for (std::size_t ij = threadIdx.x; ij < nn; ij += blockDim.x) {
+    lap = fma(minv[(ij % ne) * ne + ij / ne], double(a1e_lap[bk * nn + ij]), lap);
+  }
+  for (std::size_t ir = threadIdx.x; ir < nr; ir += blockDim.x) {
+    lap = fma(bmat[(ir % rank) * ne + ir / rank], double(plr_lap[bk * nr + ir]), lap);
+  }
+  for (std::size_t ec = warp; ec < D; ec += blockDim.x / 32) {
+    const std::size_t e = ec / 3;
+    const T* g = a1e_grad + (((b * 3 + ec % 3) * k_tot + k) * ne + e) * ne;
+    const T* dp = plr_grad + ((b * D + ec) * k_tot + k) * nr;
+    double trace = 0.0;
+    for (std::size_t i = lane; i < ne; i += 32) {
+      double h = 0.0, dp_b = 0.0;
+      for (std::size_t j = 0; j < ne; ++j) h = fma(double(g[j]), minv[j * ne + i], h);
+      for (std::size_t r = 0; r < rank; ++r) dp_b = fma(double(dp[i * rank + r]), bmat[r * ne + e], dp_b);
+      lap -= 2.0 * h * dp_b;
+      if (i == e) {
+        trace = h;
+        lap -= h * h;
       }
-      bmat[r * ne + i] = acc;
     }
-  }
-
-  double tr_lap = 0.0;
-  for (std::size_t i = 0; i < ne; ++i) {
-    for (std::size_t j = 0; j < ne; ++j) tr_lap = fma(minv[j * ne + i], static_cast<double>(l0[i * ne + j]), tr_lap);
-    for (std::size_t r = 0; r < rank; ++r) tr_lap = fma(bmat[r * ne + i], static_cast<double>(lp[i * rank + r]), tr_lap);
-  }
-
-  double q11 = 0.0, q22 = 0.0, q12 = 0.0;
-  for (std::size_t e = 0; e < ne; ++e) {
-    for (int c = 0; c < 3; ++c) {
-      const std::size_t ec = e * 3 + static_cast<std::size_t>(c);
-      const T* g_ec = a1e_grad + (((b * 3 + static_cast<std::size_t>(c)) * k_tot + k) * ne + e) * ne;
-      const T* dp_ec = plr_grad + ((b * D + ec) * k_tot + k) * ne * rank;
-
-      double t1 = 0.0;
-      for (std::size_t j = 0; j < ne; ++j) t1 = fma(minv[j * ne + e], static_cast<double>(g_ec[j]), t1);
-      q11 = fma(t1, t1, q11);
-
-      for (std::size_t r = 0; r < rank; ++r) {
-        for (std::size_t s = 0; s < rank; ++s) {
-          double acc = 0.0;
-          for (std::size_t i = 0; i < ne; ++i) {
-            acc = fma(bmat[r * ne + i], static_cast<double>(dp_ec[i * rank + s]), acc);
+    if (ne < rank) {
+      // Cyclicity gives tr(B dP) = tr(dP B) and tr((B dP)^2) = tr((dP B)^2).
+      for (std::size_t ij = lane; ij < nn; ij += 32) {
+        const std::size_t i = ij / ne, j = ij % ne;
+        if (j < i) continue;
+        double cij = 0.0;
+        for (std::size_t r = 0; r < rank; ++r) {
+          cij = fma(double(dp[i * rank + r]), bmat[r * ne + j], cij);
+        }
+        if (i == j) {
+          trace += cij;
+          lap -= cij * cij;
+        } else {
+          double cji = 0.0;
+          for (std::size_t r = 0; r < rank; ++r) {
+            cji = fma(double(dp[j * rank + r]), bmat[r * ne + i], cji);
           }
-          cmat[r * rank + s] = acc;
+          lap -= 2.0 * cij * cji;
         }
       }
-      double t2 = 0.0;
-      for (std::size_t r = 0; r < rank; ++r) {
-        t2 += cmat[r * rank + r];
-        for (std::size_t s = 0; s < rank; ++s) q22 = fma(cmat[r * rank + s], cmat[s * rank + r], q22);
+    } else {
+      // C = B dP. Each pair contributes C_rs C_sr twice off the diagonal to tr(C^2).
+      for (std::size_t rs = lane; rs < rank * rank; rs += 32) {
+        const std::size_t r = rs / rank, s = rs % rank;
+        if (s < r) continue;
+        double crs = 0.0;
+        for (std::size_t i = 0; i < ne; ++i) crs = fma(bmat[r * ne + i], double(dp[i * rank + s]), crs);
+        if (r == s) {
+          trace += crs;
+          lap -= crs * crs;
+        } else {
+          double csr = 0.0;
+          for (std::size_t i = 0; i < ne; ++i) csr = fma(bmat[s * ne + i], double(dp[i * rank + r]), csr);
+          lap -= 2.0 * crs * csr;
+        }
       }
-      dlog_out[bk * D + ec] = t1 + t2;
-
-      for (std::size_t i = 0; i < ne; ++i) {
-        double acc = 0.0;
-        for (std::size_t j = 0; j < ne; ++j) acc = fma(static_cast<double>(g_ec[j]), minv[j * ne + i], acc);
-        h_vec[i] = acc;
-      }
-      double cross = 0.0;
-      for (std::size_t r = 0; r < rank; ++r) {
-        double hp = 0.0;
-        for (std::size_t i = 0; i < ne; ++i) hp = fma(h_vec[i], static_cast<double>(dp_ec[i * rank + r]), hp);
-        cross = fma(hp, bmat[r * ne + e], cross);
-      }
-      q12 += 2.0 * cross;
     }
+    trace = warp_sum_nf(trace);
+    if (lane == 0) dlog_out[bk * D + ec] = trace;
   }
-  llog_out[bk] = tr_lap - (q11 + q22 + q12);
+  __shared__ double warp_laps[4];
+  lap = warp_sum_nf(lap);
+  if (lane == 0) warp_laps[warp] = lap;
+  __syncthreads();
+  if (threadIdx.x == 0) llog_out[bk] = warp_laps[0] + warp_laps[1] + warp_laps[2] + warp_laps[3];
 }
 
-// Unordered-pair 8-plane Neural Jastrow context (`0 <= i < j < ne`, 100% coalesced, > 2x faster!):
 template <typename T>
 __global__ void build_nj_pctx_8p_upair_kernel(std::size_t B_c,
                                               std::size_t ne,
@@ -6572,12 +6590,12 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
               B_c, k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
               P + lay_.off_lowrank_v, signs_k, logdets_k, dlog_k, llog_k);
     } else {
-      const std::size_t stride_s = 2 * ne * ne + rank * ne + rank * rank + ne;
+      const std::size_t stride_s = 2 * ne * ne + rank * ne;
       double* det_scr = ctx.arena().alloc<double>(M_mats * stride_s);
       int* piv_scr = ctx.arena().alloc<int>(M_mats * ne);
       lowrank_slogdet_jet_fallback_kernel<T>
-          <<<static_cast<unsigned int>((M_mats + 127) / 128), 128, 0, ctx.stream()>>>(
-              B_c, k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
+          <<<static_cast<unsigned int>(M_mats), 128, 0, ctx.stream()>>>(
+              k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
               P + lay_.off_lowrank_v, det_scr, piv_scr, signs_k, logdets_k, dlog_k, llog_k);
     }
   }
