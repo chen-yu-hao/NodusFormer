@@ -1068,6 +1068,23 @@ __global__ void pack_phi_jet_to_det_kernel(std::size_t B_c,
   A_jet_data[dst_idx] = phi_c[src_idx];
 }
 
+// Pack a consecutive tile of (walker, determinant) matrices directly into
+// the layout used by the FP64 Slater factorization.
+template <typename T>
+__global__ void pack_slater_matrix_tile(ConstDeviceJetView<T> phi, DeviceJetView<T> tile,
+                                        std::size_t first, std::size_t determinants,
+                                        std::size_t state, std::size_t row_offset, std::size_t n) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t rows = phi.num_tokens(), planes = tile.num_planes();
+  if (idx >= tile.batch_size() * planes * rows * n) return;
+  const std::size_t col = idx % n, row = idx / n % rows;
+  const std::size_t plane = idx / (n * rows) % planes, m = idx / (n * rows * planes);
+  const std::size_t bk = first + m;
+  const T* src = phi.walker_ptr(bk / determinants) + plane * phi.flat_dim() + row * phi.channels();
+  tile.walker_ptr(m)[plane * n * n + (row_offset + row) * n + col] =
+      src[(state * determinants + bk % determinants) * n + col];
+}
+
 /// Unpack `d_A_bar` (`[B_c, K_det, N_mat, N_mat]`) for state `s_idx` into `dPhi_post_c`
 /// (`[B_c, n_el, k_tot * N_mat]`), optionally multiplying by `d_walker_scale[b]`.
 template <typename T>
@@ -1918,7 +1935,33 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
   T* d_log_dst = (d_log_abs_out != nullptr) ? d_log_abs_out : ctx.arena().alloc<T>(B_c);
 
   const std::size_t s_use = (state_idx < orb_spec.num_states) ? state_idx : 0;
-  if (orb_spec.full_det) {
+  // The full path holds the orbital derivatives and two Slater layouts. Tile
+  // determinants if one walker alone needs over half the GPU for these copies.
+  constexpr std::size_t tile_bytes = 256ULL << 20;
+  const std::size_t matrix_bytes = planes * ne * ne * sizeof(T);
+  if (orb_spec.full_det && K_det > 1 && K_det * matrix_bytes > ctx.props().total_vram_bytes / 6) {
+    const auto matrices = B_c * K_det;
+    const auto capacity = std::max<std::size_t>(1, tile_bytes / matrix_bytes);
+    auto* tile = ctx.arena().alloc<T>(capacity * planes * ne * ne);
+    auto* signs = ctx.arena().alloc<double>(matrices);
+    auto* logs = ctx.arena().alloc<double>(matrices);
+    auto* grads = d_grad_r_out || d_lap_r_out ? ctx.arena().alloc<double>(matrices * D) : nullptr;
+    auto* laps = d_lap_r_out ? ctx.arena().alloc<double>(matrices) : nullptr;
+    for (std::size_t first = 0; first < matrices; first += capacity) {
+      const auto count = std::min(capacity, matrices - first);
+      DeviceJetView<T> packed(tile, count, D, 1, ne * ne);
+      for (std::size_t c = 0; c < nch; ++c) {
+        const auto& hm = orb_spec.heads[c];
+        const auto elements = count * planes * hm.n_elec_ch * ne;
+        pack_slater_matrix_tile<T><<<static_cast<unsigned int>((elements + 255) / 256), 256, 0, ctx.stream()>>>(
+            phi_jets[c], packed, first, K_det, s_use, hm.row_offset, ne);
+      }
+      cuda_slater_per_matrix_fp64<T>(ctx, packed, ne, signs + first, logs + first,
+                                     grads ? grads + first * D : nullptr, laps ? laps + first : nullptr, nullptr);
+    }
+    cuda_combine_slater_matrices<T>(ctx, B_c, K_det, D, signs, logs, grads, laps, d_sign_dst,
+                                    d_log_dst, d_grad_r_out, d_lap_r_out);
+  } else if (orb_spec.full_det) {
     DeviceJetView<T> A_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, K_det, ne * ne);
     for (std::size_t c = 0; c < nch; ++c) {
       const auto& hm = orb_spec.heads[c];
