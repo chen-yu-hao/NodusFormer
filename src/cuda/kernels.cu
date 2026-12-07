@@ -197,27 +197,6 @@ __global__ void add_transposed_grad_kernel(const T* tmp_bdnm,
   C.grad_ptr(bh, d)[m * N + n] += tmp_bdnm[((bh * D + d) * N + n) * M + m];
 }
 
-/// Permute `B` grads `[B_eff, D, K, N]` -> `[B_eff, K, D, N]`.
-template <typename T>
-__global__ void permute_bdkn_to_bkdn_kernel(ConstDeviceJetView<T> B,
-                                            T* out_bkdn,
-                                            std::size_t B_eff,
-                                            std::size_t D,
-                                            std::size_t K,
-                                            std::size_t N) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = B_eff * K * D * N;
-  if (idx >= total) return;
-  const std::size_t n = idx % N;
-  std::size_t rem = idx / N;
-  const std::size_t d = rem % D;
-  rem /= D;
-  const std::size_t k = rem % K;
-  const std::size_t bh = rem / K;
-
-  out_bkdn[idx] = B.grad_ptr(bh, d)[k * N + n];
-}
-
 /// Add `[B_eff, M, D, N]` (`Tmp`) into `C_grad` `[B_eff, D, M, N]`.
 template <typename T>
 __global__ void add_bmdn_to_cgrad_kernel(const T* tmp_bmdn,
@@ -237,27 +216,6 @@ __global__ void add_bmdn_to_cgrad_kernel(const T* tmp_bmdn,
   const std::size_t bh = rem / D;
 
   C.grad_ptr(bh, d)[m * N + n] += tmp_bmdn[((bh * M + m) * D + d) * N + n];
-}
-
-/// Pack `A` grads `[B_eff, D, M, K]` -> `[B_eff, M, D * K]`.
-template <typename T>
-__global__ void pack_bdmk_to_bmdk_kernel(ConstDeviceJetView<T> A,
-                                         T* out_bmdk,
-                                         std::size_t B_eff,
-                                         std::size_t D,
-                                         std::size_t M,
-                                         std::size_t K) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = B_eff * M * D * K;
-  if (idx >= total) return;
-  const std::size_t k = idx % K;
-  std::size_t rem = idx / K;
-  const std::size_t d = rem % D;
-  rem /= D;
-  const std::size_t m = rem % M;
-  const std::size_t bh = rem / M;
-
-  out_bmdk[idx] = A.grad_ptr(bh, d)[m * K + k];
 }
 
 // =============================================================================
@@ -934,38 +892,52 @@ __global__ void merge_jet_heads_kernel(const T* src,
 // 16-byte transactions and no per-element walker/plane division is needed.
 template <class Pack, bool Merge>
 __global__ void transpose_head_tiles(const Pack* src, Pack* dst, int heads, int width,
-                                      std::size_t rows, std::size_t tiles) {
+                                     std::size_t rows, std::size_t tiles, std::size_t combined_stride) {
   const std::size_t hbatch = blockIdx.x / tiles;
   const std::size_t elem = (blockIdx.x - hbatch * tiles) * blockDim.x + threadIdx.x;
   if (elem >= rows * width) return;
   const std::size_t row = elem / width;
   const std::size_t headmajor = hbatch * rows * width + elem;
-  const std::size_t interleaved = ((hbatch / heads * rows + row) * heads + hbatch % heads) * width
-                                  + elem % width;
+  const std::size_t interleaved = hbatch / heads * combined_stride
+                                + (row * heads + hbatch % heads) * width + elem % width;
   if constexpr (Merge) dst[interleaved] = src[headmajor];
   else dst[headmajor] = src[interleaved];
 }
 
 template <bool Merge, class T>
-void transpose_attention_heads(CudaContext& ctx, DeviceJetView<T> combined, DeviceJetView<T> split) {
-  const auto batch = combined.batch_size();
-  const auto heads = split.batch_size() / batch;
-  const auto width = split.channels();
-  const auto rows = combined.num_planes() * combined.num_tokens();
-  const T* src = Merge ? split.data() : combined.data();
-  T* dst = Merge ? combined.data() : split.data();
+void transpose_attention_planes(CudaContext& ctx, const T* src, T* dst, std::size_t batch,
+                                std::size_t heads, std::size_t width, std::size_t rows,
+                                std::size_t combined_stride) {
   const auto launch = [&](auto* packed_dst, const auto* packed_src) {
     using Pack = std::remove_pointer_t<decltype(packed_dst)>;
-    const auto packed_width = width / (sizeof(Pack) / sizeof(T));
+    constexpr auto elements_per_pack = sizeof(Pack) / sizeof(T);
+    const auto packed_width = width / elements_per_pack;
     const auto tiles = (rows * packed_width + 255) / 256;
     transpose_head_tiles<Pack, Merge><<<batch * heads * tiles, 256, 0, ctx.stream()>>>(
-        packed_src, packed_dst, heads, packed_width, rows, tiles);
+        packed_src, packed_dst, heads, packed_width, rows, tiles, combined_stride / elements_per_pack);
   };
-  if (width % (sizeof(uint4) / sizeof(T)) == 0) {
+  if (width % (sizeof(uint4) / sizeof(T)) == 0 &&
+      reinterpret_cast<std::uintptr_t>(src) % alignof(uint4) == 0 &&
+      reinterpret_cast<std::uintptr_t>(dst) % alignof(uint4) == 0) {
     launch(reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src));
   } else {
     launch(dst, src);
   }
+}
+
+template <bool Merge, class T>
+void transpose_attention_heads(CudaContext& ctx, DeviceJetView<T> combined, DeviceJetView<T> split) {
+  transpose_attention_planes<Merge>(
+      ctx, Merge ? split.data() : combined.data(), Merge ? combined.data() : split.data(),
+      combined.batch_size(), split.batch_size() / combined.batch_size(), split.channels(),
+      combined.num_planes() * combined.num_tokens(), combined.walker_stride());
+}
+
+// [walker, coordinate, token, channel] -> [walker, token, coordinate, channel]
+template <class T>
+void pack_jet_gradients(CudaContext& ctx, ConstDeviceJetView<T> jet, T* packed) {
+  transpose_attention_planes<false>(ctx, jet.grad_ptr(0, 0), packed, jet.batch_size(), jet.num_tokens(),
+                                    jet.channels(), jet.coord_dim(), jet.walker_stride());
 }
 
 template <typename T>
@@ -2043,12 +2015,9 @@ void cuda_matmul_jet_batched(CudaContext& ctx,
             d_tmp, B_eff, D, M, N, C);
   } else {
     // Permute B_grad [B_eff, D, K, N] -> [B_eff, K, D*N], multiply A_val[M, K] * B_perm[K, D*N]
-    const std::size_t total_bgrad = B_eff * K * D * N;
-    T* d_bperm = ctx.arena().alloc<T>(total_bgrad);
+    T* d_bperm = ctx.arena().alloc<T>(B_eff * K * D * N);
     T* d_tmp = ctx.arena().alloc<T>(total_cgrad);
-    permute_bdkn_to_bkdn_kernel<T>
-        <<<static_cast<unsigned int>((total_bgrad + 255) / 256), 256, 0, ctx.stream()>>>(
-            B, d_bperm, B_eff, D, K, N);
+    pack_jet_gradients(ctx, B, d_bperm);
     blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, M,
                                   D * N, K, alpha, A.data(), K, stride_A, d_bperm, D * N,
                                   static_cast<long long>(K * D * N), T(0), d_tmp, D * N,
@@ -2062,9 +2031,7 @@ void cuda_matmul_jet_batched(CudaContext& ctx,
   const std::size_t DK = D * K;
   const std::size_t total_apack = B_eff * M * DK;
   T* d_apack = ctx.arena().alloc<T>(total_apack);
-  pack_bdmk_to_bmdk_kernel<T>
-      <<<static_cast<unsigned int>((total_apack + 255) / 256), 256, 0, ctx.stream()>>>(
-          A, d_apack, B_eff, D, M, K);
+  pack_jet_gradients(ctx, A, d_apack);
 
   if (trans_b == blas::Transpose::kNoTrans) {
     blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, M, N,
@@ -2074,9 +2041,7 @@ void cuda_matmul_jet_batched(CudaContext& ctx,
   } else {
     const std::size_t total_bpack = B_eff * N * DK;
     T* d_bpack = ctx.arena().alloc<T>(total_bpack);
-    pack_bdmk_to_bmdk_kernel<T>
-        <<<static_cast<unsigned int>((total_bpack + 255) / 256), 256, 0, ctx.stream()>>>(
-            B, d_bpack, B_eff, D, N, K);
+    pack_jet_gradients(ctx, B, d_bpack);
     blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, M, N, DK,
                                   T(2) * alpha, d_apack, DK, static_cast<long long>(M * DK),
                                   d_bpack, DK, static_cast<long long>(N * DK), T(1), C_lap_base, N,
