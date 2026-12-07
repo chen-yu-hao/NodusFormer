@@ -1,6 +1,5 @@
 #include "ferminet/cuda/runtime.hpp"
 
-#include <array>
 #include <tuple>
 
 #include <algorithm>
@@ -85,7 +84,7 @@ CudaDeviceProps query_device_props(int device_id) {
 // from different walkers can overlap without competing for a handle's workspace.
 class CudaContext::ProjectionStreams {
  public:
-  ProjectionStreams() = default;
+  explicit ProjectionStreams(std::size_t helpers) : lanes_(helpers) {}
   ProjectionStreams(const ProjectionStreams&) = delete;
   ProjectionStreams& operator=(const ProjectionStreams&) = delete;
 
@@ -185,7 +184,7 @@ class CudaContext::ProjectionStreams {
     cudaGraphExec_t exec;
   };
   static constexpr std::size_t kMaxGraphs = 48;
-  std::array<Lane, 3> lanes_{};
+  std::vector<Lane> lanes_;
   std::vector<Graph> graphs_;
   std::uint64_t tick_ = 0;
   cudaEvent_t ready_{};
@@ -234,7 +233,9 @@ class CudaContext::ProjectionStreams {
 void CudaContext::project_walkers_fp32(ConstDeviceJetView<float> x, ConstDeviceMatrixView<float> w,
                                        DeviceJetView<float> y) {
   if (!projection_streams_) {
-    auto streams = std::make_unique<ProjectionStreams>();
+    // Wide A100s can overlap more of the small, independent per-walker SGEMMs.
+    const bool wide_sm80 = props_.major == 8 && props_.minor == 0 && props_.sm_count >= 108;
+    auto streams = std::make_unique<ProjectionStreams>(wide_sm80 ? 7 : 3);
     streams->initialize();
     projection_streams_ = std::move(streams);
   }
