@@ -2369,7 +2369,7 @@ void cuda_softmax_vjp(CudaContext& ctx,
 }
 
 template <typename T>
-void cuda_attention_jet(CudaContext& ctx,
+void cuda_attention_jet_impl(CudaContext& ctx,
                         ConstDeviceJetView<T> query,
                         ConstDeviceJetView<T> key,
                         ConstDeviceJetView<T> value,
@@ -2379,7 +2379,7 @@ void cuda_attention_jet(CudaContext& ctx,
                         ConstDeviceMatrixView<T> W_out,
                         std::size_t num_heads,
                         std::size_t head_dim,
-                        DeviceJetView<T> out) {
+                        DeviceJetView<T> out, bool accumulate) {
   const std::size_t B = query.batch_size();
   const std::size_t D = query.coord_dim();
   const std::size_t planes = D + 2;
@@ -2430,7 +2430,41 @@ void cuda_attention_jet(CudaContext& ctx,
       <<<static_cast<unsigned int>((tot_q + 255) / 256), 256, 0, ctx.stream()>>>(
           Ah.data(), attn_concat.data(), B, planes, T_q, num_heads, head_dim);
 
-  cuda_linear_jet<T>(ctx, attn_concat, W_out, nullptr, out);
+  if (accumulate) {
+    auto out_matrix = out.stacked_matrix();
+    blas::gemm<T>(ctx, attn_concat.stacked_matrix(), W_out, out_matrix, T(1), T(1));
+  } else {
+    cuda_linear_jet<T>(ctx, attn_concat, W_out, nullptr, out);
+  }
+}
+
+template <typename T>
+void cuda_attention_jet(CudaContext& ctx,
+                        ConstDeviceJetView<T> query,
+                        ConstDeviceJetView<T> key,
+                        ConstDeviceJetView<T> value,
+                        ConstDeviceMatrixView<T> W_q,
+                        ConstDeviceMatrixView<T> W_k,
+                        ConstDeviceMatrixView<T> W_v,
+                        ConstDeviceMatrixView<T> W_out,
+                        std::size_t num_heads,
+                        std::size_t head_dim,
+                        DeviceJetView<T> out) {
+  cuda_attention_jet_impl(ctx, query, key, value, W_q, W_k, W_v, W_out,
+                          num_heads, head_dim, out, false);
+}
+
+template <typename T>
+void cuda_self_attention_add_jet(CudaContext& ctx,
+                                 ConstDeviceJetView<T> input,
+                                 ConstDeviceMatrixView<T> W_q,
+                                 ConstDeviceMatrixView<T> W_k,
+                                 ConstDeviceMatrixView<T> W_v,
+                                 ConstDeviceMatrixView<T> W_out,
+                                 std::size_t num_heads, std::size_t head_dim, DeviceJetView<T> out) {
+  // The projection consumes input before the output GEMM can overwrite the residual.
+  cuda_attention_jet_impl(ctx, input, input, input, W_q, W_k, W_v, W_out,
+                          num_heads, head_dim, out, true);
 }
 
 template <typename T>
@@ -2898,6 +2932,9 @@ void cuda_sherman_morrison_row_update_batched(CudaContext& ctx,
       CudaContext&, ConstDeviceJetView<T>, ConstDeviceJetView<T>, ConstDeviceJetView<T>,           \
       ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>,                \
       ConstDeviceMatrixView<T>, std::size_t, std::size_t, DeviceJetView<T>);                       \
+  template void cuda_self_attention_add_jet<T>(                                                     \
+      CudaContext&, ConstDeviceJetView<T>, ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>,    \
+      ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>, std::size_t, std::size_t, DeviceJetView<T>); \
   template void cuda_attention_vjp<T>(                                                             \
       CudaContext&, ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>,  \
       std::size_t, std::size_t, std::size_t, ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>,   \

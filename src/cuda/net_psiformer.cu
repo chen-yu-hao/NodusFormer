@@ -30,6 +30,26 @@ __device__ __forceinline__ double warp_max_pf(double val) {
   return val;
 }
 
+// Only the coordinates of electron i contribute derivatives to its embedded feature row.
+template <typename T>
+__global__ void expand_embedded_jet_kernel(ConstDeviceJetView<T> local, DeviceJetView<T> full) {
+  const auto idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= full.total_size()) return;
+  const auto b = idx / full.walker_stride();
+  const auto plane = (idx / full.flat_dim()) % full.num_planes();
+  const auto offset = idx % full.flat_dim();
+  if (plane == 0) {
+    full.data()[idx] = local.val_ptr(b)[offset];
+  } else if (plane == full.num_planes() - 1) {
+    full.data()[idx] = local.lap_ptr(b)[offset];
+  } else {
+    const auto coord = plane - 1;
+    full.data()[idx] = coord / 3 == offset / full.channels()
+                           ? local.grad_ptr(b, coord % 3)[offset]
+                           : T(0);
+  }
+}
+
 template <typename T>
 __global__ void zero_mat_pf_kernel(DeviceMatrixView<T> mat) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -975,27 +995,31 @@ void GpuPsiformer<T>::eval_jet_chunk(CudaContext& ctx,
   const std::size_t d_feat = feat_spec_.d1_in + 1;
   const T* P = d_params_.data();
 
-  DeviceJetView<T> ae_feat_jet =
-      (feat_spec_.d1_in > 0) ? make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, feat_spec_.d1_in)
-                             : DeviceJetView<T>{};
+  DeviceJetView<T> x_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_attn_);
   DeviceJetView<T> ae_loc_5p =
       (na_atoms > 0) ? make_device_arena_jet<T>(ctx.arena(), B_c * ne, 3, na_atoms, 3)
                      : DeviceJetView<T>{};
   DeviceJetView<T> rae_loc_5p =
       (na_atoms > 0) ? make_device_arena_jet<T>(ctx.arena(), B_c * ne, 3, na_atoms, 1)
                      : DeviceJetView<T>{};
-  detail::cuda_build_one_electron_feature_jet_batch<T>(
-      ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_), d_R_c, d_atoms_.data(),
-      d_metric_c, ae_feat_jet, ae_loc_5p, rae_loc_5p);
+  {
+    DeviceArenaScope embed_scope(ctx.arena());
+    auto ae_features = feat_spec_.d1_in > 0
+                           ? make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, feat_spec_.d1_in)
+                           : DeviceJetView<T>{};
+    auto features = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, d_feat);
+    auto embedded = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, d_attn_);
+    detail::cuda_build_one_electron_feature_jet_batch<T>(
+        ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_), d_R_c, d_atoms_.data(),
+        d_metric_c, ae_features, ae_loc_5p, rae_loc_5p);
+    detail::cuda_append_spins_jet_batch<T>(ctx, ae_features, d_spins_.data(), features);
+    cuda_linear_jet<T>(ctx, features, ConstDeviceMatrixView<T>(P + embed_ref_.off_w, d_feat, d_attn_),
+                       nullptr, embedded);
+    expand_embedded_jet_kernel<T>
+        <<<static_cast<unsigned int>((x_jet.total_size() + 255) / 256), 256, 0, ctx.stream()>>>(
+            embedded, x_jet);
+  }
 
-  DeviceJetView<T> feat_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_feat);
-  detail::cuda_append_spins_jet_batch<T>(ctx, ae_feat_jet, d_spins_.data(), feat_jet);
-
-  DeviceJetView<T> x_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_attn_);
-  cuda_linear_jet<T>(ctx, feat_jet, ConstDeviceMatrixView<T>(P + embed_ref_.off_w, d_feat, d_attn_),
-                     nullptr, x_jet);
-
-  DeviceJetView<T> attn_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_attn_);
   DeviceJetView<T> ln_tmp =
       (norm_kind_ != 0) ? make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, d_attn_)
                         : DeviceJetView<T>{};
@@ -1017,19 +1041,18 @@ void GpuPsiformer<T>::eval_jet_chunk(CudaContext& ctx,
       attn_in = ln_tmp;
     }
     const auto& ar = attn_refs_[l];
-    cuda_attention_jet<T>(ctx, attn_in, attn_in, attn_in,
+    cuda_self_attention_add_jet<T>(ctx, attn_in,
                           ConstDeviceMatrixView<T>(P + ar.q_w.off_w, d_attn_, d_attn_),
                           ConstDeviceMatrixView<T>(P + ar.k_w.off_w, d_attn_, d_attn_),
                           ConstDeviceMatrixView<T>(P + ar.v_w.off_w, d_attn_, d_attn_),
                           ConstDeviceMatrixView<T>(P + ar.attn_output.off_w, d_attn_, d_attn_),
-                          cfg_.num_heads, cfg_.heads_dim, attn_jet);
-
-    cuda_axpy_jet<T>(ctx, T(1), attn_jet, x_jet);
+                          cfg_.num_heads, cfg_.heads_dim, x_jet);
     if (post_norm_) {
       launch_norm_jet(ln_refs_[l].first, x_jet, ln_tmp);
       std::swap(x_jet, ln_tmp);
     }
 
+    DeviceArenaScope mlp_scope(ctx.arena());
     DeviceJetView<T> z_jet = x_jet;
     if (pre_norm_) {
       launch_norm_jet(ln_refs_[l].second, x_jet, ln_tmp);

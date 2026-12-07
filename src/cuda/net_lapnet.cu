@@ -267,7 +267,14 @@ struct GpuLapNet<T>::Evaluation {
     const auto b = cpu.blocks_[id];
     Node y = alloc(b.out_dim, x.x.coord_dim());
     ConstDeviceMatrixView<T> w(params + b.offset, b.in_dim, b.out_dim);
-    cuda_linear_jet<T>(ctx, x.x, w, b.has_bias ? params + b.bias_offset : nullptr, y.x);
+    const T* bias = b.has_bias ? params + b.bias_offset : nullptr;
+    if (x.x.coord_dim() == 0) {
+      // The contiguous primal tape never consumes the placeholder Laplacian plane.
+      blas::gemm<T>(ctx, val(x), w, val(y));
+      if (bias) cuda_add_bias_jet<T>(ctx, bias, y.x);
+    } else {
+      cuda_linear_jet<T>(ctx, x.x, w, bias, y.x);
+    }
     if (record)
       tape.emplace_back([=] {
         detail::linear_vjp_chunked<T>(ctx, count, batch, n, val(x), w, y.adj, x.adj,
