@@ -2946,16 +2946,38 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
   }
   __syncwarp();
 
-  const std::size_t qkv = qk_dim * v_dim;
-  for (std::size_t md = static_cast<std::size_t>(lane); md < qkv; md += 32) {
-    const std::size_t m = md / v_dim;
-    const std::size_t d = md % v_dim;
-    T acc = T(0);
+  if constexpr (DefaultHeadShape && std::is_same_v<T, float>) {
+    // The four covariance rows owned by this lane use the same value channel.
+    const int d = lane & 15;
+    const int first_m = lane >> 4;
+    float sums[4]{};
     for (std::size_t j = 0; j < ne; ++j) {
-      const T sk = s_arr[j] * k_5p.val_ptr(b)[j * d_qk + qh0 + m];
-      acc = nf_fma(sk, v_5p.val_ptr(b)[j * d_v + vh0 + d], acc);
+      const float sj = s_arr[j];
+      const float vj = v_5p.val_ptr(b)[j * d_v + vh0 + d];
+      const float* kj = k_5p.val_ptr(b) + j * d_qk + qh0 + first_m;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const float sk = sj * kj[2 * t];
+        sums[t] = nf_fma(sk, vj, sums[t]);
+      }
     }
-    m_cov[md] = acc - k_bar[m] * o_row[d];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int m = first_m + 2 * t;
+      m_cov[m * 16 + d] = sums[t] - k_bar[m] * o_row[d];
+    }
+  } else {
+    const std::size_t qkv = qk_dim * v_dim;
+    for (std::size_t md = static_cast<std::size_t>(lane); md < qkv; md += 32) {
+      const std::size_t m = md / v_dim;
+      const std::size_t d = md % v_dim;
+      T acc = T(0);
+      for (std::size_t j = 0; j < ne; ++j) {
+        const T sk = s_arr[j] * k_5p.val_ptr(b)[j * d_qk + qh0 + m];
+        acc = nf_fma(sk, v_5p.val_ptr(b)[j * d_v + vh0 + d], acc);
+      }
+      m_cov[md] = acc - k_bar[m] * o_row[d];
+    }
   }
 
 #pragma unroll
