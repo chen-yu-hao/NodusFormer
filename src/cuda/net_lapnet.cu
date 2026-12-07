@@ -99,7 +99,7 @@ __global__ void attend_value(const Score<T>* scores, DeviceJetView<T> v, DeviceJ
 
 template <class T>
 __global__ void attend_grad(const Score<T>* scores, DeviceJetView<T> v, DeviceJetView<T> out, int dim,
-                            int n, std::size_t batch) {
+                            int n, std::size_t batch, bool local_values) {
   std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= batch * out.coord_dim() * out.flat_dim()) return;
   const std::size_t b = idx / (out.coord_dim() * out.flat_dim());
@@ -107,7 +107,11 @@ __global__ void attend_grad(const Score<T>* scores, DeviceJetView<T> v, DeviceJe
   int w = v.channels(), i = t / w, c = t % w;
   auto s = scores + ((b * (w / dim) + c / dim) * n + i) * n;
   T g = 0;
-  for (int j = 0; j < n; ++j) {
+  // In the first layer only the differentiated key contributes off the diagonal.
+  const bool single_key = local_values && d / 3 != i;
+  const int first = single_key ? d / 3 : 0;
+  const int last = single_key ? first + 1 : n;
+  for (int j = first; j < last; ++j) {
     T ds = (d / 3 == i ? s[j].qi[d % 3] : T(0)) + (d / 3 == j ? s[j].kj[d % 3] : T(0));
     g += s[j].value * (v.grad_ptr(b, d)[j * w + c] + ds * (v.val_ptr(b)[j * w + c] - out.val_ptr(b)[t]));
   }
@@ -311,7 +315,7 @@ struct GpuLapNet<T>::Evaluation {
       });
     return y;
   }
-  Node attention(Node qk, Node v) {
+  Node attention(Node qk, Node v, bool local_values) {
     int h = cpu.cfg_.num_heads, f = cpu.cfg_.heads_dim, m = h * n * n;
     const std::size_t scores = count * m;
     Node y = alloc(cpu.width_, v.x.coord_dim());
@@ -320,8 +324,8 @@ struct GpuLapNet<T>::Evaluation {
     normalize_scores<<<grid(count * n * h), 128, 0, ctx.stream()>>>(s, n, count * n * h);
     attend_value<<<grid(count * n * cpu.width_), 128, 0, ctx.stream()>>>(s, v.x, y.x, f, n, count);
     if (v.x.coord_dim()) {
-      attend_grad<<<grid(count * y.x.flat_dim() * y.x.coord_dim()), 128, 0, ctx.stream()>>>(s, v.x, y.x, f,
-                                                                                            n, count);
+      attend_grad<<<grid(count * y.x.flat_dim() * y.x.coord_dim()), 128, 0, ctx.stream()>>>(
+          s, v.x, y.x, f, n, count, local_values);
       attend_lap<<<grid(count * n * cpu.width_), 128, 0, ctx.stream()>>>(s, v.x, y.x, f, n, count);
     }
     if (record)
@@ -366,7 +370,8 @@ struct GpuLapNet<T>::Evaluation {
       // persistent storage in place. Only the parameter VJP keeps a tape.
       const auto layer_start = ctx.arena().save();
       // Keep the FP32 primal projection shape stable near determinant nodes.
-      const bool project_local = jet && std::is_same_v<T, double> && &l == &cpu.layers_.front();
+      const bool first = &l == &cpu.layers_.front();
+      const bool project_local = jet && std::is_same_v<T, double> && first;
       Node qk = linear(norm(local, l.qk_norm), l.qk);
       Node v = linear(norm(project_local ? local : dense, l.value_norm), l.value);
       if (project_local) {
@@ -374,7 +379,7 @@ struct GpuLapNet<T>::Evaluation {
         expand_local<<<grid(full.x.total_size()), 128, 0, ctx.stream()>>>(v.x, full.x);
         v = full;
       }
-      dense = residual(dense, linear(attention(qk, v), l.output), false);
+      dense = residual(dense, linear(attention(qk, v, first), l.output), false);
       dense = residual(dense, linear(norm(dense, l.post_norm), l.update), true);
       for (auto id : l.local) local = residual(local, linear(local, id), true);
       if (jet) ctx.arena().restore(layer_start);
