@@ -311,6 +311,25 @@ void Trainer::build_system_and_hamiltonian() {
   }
 }
 
+net::LapNetConfig make_lapnet_config(const opt::NetworkConfig& nc, net::EnvelopeConfig env) {
+  net::LapNetConfig c;
+  c.num_layers = nc.lapnet.num_layers;
+  c.num_heads = nc.lapnet.num_heads;
+  c.heads_dim = nc.lapnet.heads_dim;
+  c.num_local_updates = nc.lapnet.num_local_updates;
+  c.use_layer_norm = nc.lapnet.use_layer_norm;
+  c.use_input_bias = nc.lapnet.use_input_bias;
+  c.use_backbone_bias = nc.lapnet.use_backbone_bias;
+  c.envelope = env;
+  c.jastrow_alpha_init = nc.lapnet.jastrow_alpha_init;
+  c.abs_isotropic = nc.lapnet.abs_isotropic;
+  c.rescale_inputs = nc.lapnet.rescale_inputs;
+  c.bias_orbitals = nc.bias_orbitals;
+  c.determinants = nc.determinants;
+  c.jastrow = nc.jastrow == "none" ? net::JastrowKind::kNone : net::JastrowKind::kSimpleEE;
+  return c;
+}
+
 void Trainer::build_wavefunction() {
   const auto& nc = cfg_.network;
   const auto& rc = cfg_.system.relativistic;
@@ -425,7 +444,9 @@ void Trainer::build_wavefunction() {
 
   const std::size_t states = static_cast<std::size_t>(std::max(cfg_.system.states, 0));
   std::shared_ptr<Wavefunction> base;
-  if (nodusformer) {
+  if (ntype == "lapnet") {
+    base = std::make_shared<net::LapNetWavefunction>(sys_, make_lapnet_config(nc, env), opts_.seed);
+  } else if (nodusformer) {
     net::NodusFormerConfig nf;
     nf.determinants = static_cast<std::size_t>(nc.determinants);
     nf.states = states;

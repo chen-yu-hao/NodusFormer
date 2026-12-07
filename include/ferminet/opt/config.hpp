@@ -188,6 +188,14 @@ struct PsiformerArchConfig {
   int spin_in_backbone = -1;         ///< `-1` = auto, `0` = false, `1` = true
 };
 
+struct LapNetArchConfig {
+  int num_layers = 4, num_heads = 4, heads_dim = 64, num_local_updates = 2;
+  bool use_layer_norm = false, use_input_bias = true, use_backbone_bias = true;
+  bool rescale_inputs = true;
+  bool abs_isotropic = true;
+  double jastrow_alpha_init = 1.;
+};
+
 struct NodusFormerArchConfig {
   int num_layers = 4;
   int embed_dim = 256;
@@ -220,6 +228,7 @@ struct NetworkConfig {
   std::string make_envelope_fn;
   FermiNetArchConfig ferminet{};
   PsiformerArchConfig psiformer{};
+  LapNetArchConfig lapnet{};
   NodusFormerArchConfig nodusformer{};
   SymmetrySubConfig symmetry_projection{};
 };

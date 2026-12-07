@@ -69,3 +69,10 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   add_test(NAME test_cuda_relativistic COMMAND test_cuda_relativistic)
   set_tests_properties(test_cuda_relativistic PROPERTIES TIMEOUT 3600)
 endif()
+
+if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
+  add_test(NAME test_cuda_lapnet_jaqmc COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py" F32 F64)
+  set_tests_properties(test_cuda_lapnet_jaqmc PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+endif()

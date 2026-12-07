@@ -225,6 +225,9 @@ template <typename T>
 struct PyGpuFermiNet final : PyGpuWavefunction<T> {};
 
 template <typename T>
+struct PyGpuLapNet final : PyGpuWavefunction<T> {};
+
+template <typename T>
 struct PyGpuPsiformer final : PyGpuWavefunction<T> {};
 
 template <typename T>
@@ -429,6 +432,16 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("determinants") = 16, py::arg("full_det") = true, py::arg("envelope") = "isotropic",
            py::arg("jastrow") = "none", py::arg("rescale_inputs") = false, py::arg("seed") = 42,
            py::arg("ctx") = nullptr, py::arg("device_id") = 0);
+
+  py::class_<PyGpuLapNet<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuLapNet<T>>>(m, (std::string("GpuLapNet") + sfx).c_str())
+      .def(py::init([](const net::LapNetWavefunction& cpu_wf,
+                       std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuLapNet<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuLapNet<T>>(*h->ctx, cpu_wf);
+             return h;
+           }),
+           py::arg("cpu_wf"), py::arg("ctx") = nullptr, py::arg("device_id") = 0);
 
   py::class_<PyGpuPsiformer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuPsiformer<T>>>(m, ps_name.c_str())
       .def(py::init([](const net::PsiformerWavefunction& cpu_wf,
@@ -1182,6 +1195,36 @@ PYBIND11_MODULE(ferminet_cpp, m) {
         for (const auto& t : wf.eval_orbitals(as_matrix(R, 3), arena)) out.push_back(tensor_to_np(t));
         return out;
       });
+
+  py::class_<net::LapNetWavefunction, Wavefunction, std::shared_ptr<net::LapNetWavefunction>>(m, "LapNetWavefunction")
+      .def(py::init([](const SystemSpec& sys, int num_layers, int num_heads, int heads_dim,
+                       int determinants, bool use_layer_norm, int num_local_updates,
+                       bool use_input_bias, bool use_backbone_bias, bool bias_orbitals,
+                       bool rescale_inputs, bool abs_isotropic, const std::string& jastrow, std::uint64_t seed,
+                       const std::string& envelope, double jastrow_alpha_init) {
+        net::LapNetConfig c;
+        c.num_layers = num_layers;
+        c.num_heads = num_heads;
+        c.heads_dim = heads_dim;
+        c.determinants = determinants;
+        c.use_layer_norm = use_layer_norm;
+        c.num_local_updates = num_local_updates;
+        c.use_input_bias = use_input_bias;
+        c.use_backbone_bias = use_backbone_bias;
+        c.bias_orbitals = bias_orbitals;
+        c.rescale_inputs = rescale_inputs;
+        c.abs_isotropic = abs_isotropic;
+        c.envelope.kind = parse_envelope(envelope);
+        c.jastrow_alpha_init = jastrow_alpha_init;
+        c.jastrow = parse_jastrow(jastrow);
+        return std::make_shared<net::LapNetWavefunction>(sys, c, seed);
+      }), py::arg("system"), py::arg("num_layers") = 4, py::arg("num_heads") = 4,
+          py::arg("heads_dim") = 64, py::arg("determinants") = 16, py::arg("use_layer_norm") = false,
+          py::arg("num_local_updates") = 2, py::arg("use_input_bias") = true,
+          py::arg("use_backbone_bias") = true, py::arg("bias_orbitals") = false,
+          py::arg("rescale_inputs") = true, py::arg("abs_isotropic") = true,
+          py::arg("jastrow") = "simple_ee", py::arg("seed") = 42,
+          py::arg("envelope") = "isotropic", py::arg("jastrow_alpha_init") = 1.);
 
   py::class_<net::PsiformerWavefunction, Wavefunction, std::shared_ptr<net::PsiformerWavefunction>>(m, "PsiformerWavefunction")
       .def(py::init([make_net_cfg](const SystemSpec& sys, int num_layers, int num_heads, int heads_dim,

@@ -895,11 +895,12 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
 
   const std::size_t d1 = static_cast<std::size_t>(fp.d1_in);
   const std::size_t row_col = i * d1 + I * atom_feat_dim;
+  const std::size_t grad_offset = h1_jet.coord_dim() == 3 ? 0 : 3 * i;
   for (std::size_t c = 0; c < atom_feat_dim; ++c) {
     h1_jet.val_ptr(b)[row_col + c] = static_cast<T>(feat[0][c]);
-    h1_jet.grad_ptr(b, 3 * i + 0)[row_col + c] = static_cast<T>(feat[1][c]);
-    h1_jet.grad_ptr(b, 3 * i + 1)[row_col + c] = static_cast<T>(feat[2][c]);
-    h1_jet.grad_ptr(b, 3 * i + 2)[row_col + c] = static_cast<T>(feat[3][c]);
+    h1_jet.grad_ptr(b, grad_offset + 0)[row_col + c] = static_cast<T>(feat[1][c]);
+    h1_jet.grad_ptr(b, grad_offset + 1)[row_col + c] = static_cast<T>(feat[2][c]);
+    h1_jet.grad_ptr(b, grad_offset + 2)[row_col + c] = static_cast<T>(feat[3][c]);
     h1_jet.lap_ptr(b)[row_col + c] = static_cast<T>(feat[4][c]);
   }
 }

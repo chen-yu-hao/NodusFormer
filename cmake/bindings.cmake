@@ -95,6 +95,8 @@ if(FERMINET_BUILD_PYTHON AND FERMINET_PYTHON_EXECUTABLE AND EXISTS "${FERMINET_P
       OUTPUT_NAME "ferminet_cpp" PREFIX "" SUFFIX "${_py_suffix}"
       LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/python")
     if(FERMINET_BUILD_TESTS)
+      add_test(NAME test_lapnet_jaqmc COMMAND "${FERMINET_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py")
+      set_tests_properties(test_lapnet_jaqmc PROPERTIES ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
       add_test(NAME test_python_import
         COMMAND "${FERMINET_PYTHON_EXECUTABLE}" -c
                 "import ferminet_cpp as f; c=f.FermiNetConfig.preset('he'); print('ferminet_cpp OK', f.max_threads(), c.batch_size)")

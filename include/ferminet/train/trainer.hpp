@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ferminet/net/lapnet.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -27,6 +29,8 @@
 #include "ferminet/wavefunction.hpp"
 
 namespace ferminet::train {
+
+net::LapNetConfig make_lapnet_config(const opt::NetworkConfig& nc, net::EnvelopeConfig env);
 
 /// Runtime options that are not part of `opt::FermiNetConfig`.
 struct TrainerOptions {
