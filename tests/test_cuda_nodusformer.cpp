@@ -784,6 +784,9 @@ int main() {
     verify_spring_kfac_pretrain_metric<double>(ctx, ar2_40e, cfg, 4, 1e-9, "Ca2-40e-F64");
     verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32");
     verify_fp32_projection_replay(ctx, ar2_40e, cfg);
+
+    cfg.lowrank_rank = 16;
+    verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32-rank16");
   }
 
   if (g_failures > 0) {

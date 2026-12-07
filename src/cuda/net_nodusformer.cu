@@ -3698,11 +3698,11 @@ __global__ void scatter_plr_jet_kernel(std::size_t B_c,
   }
 }
 
-template <typename T>
+template <typename T, bool Rank16 = false>
 __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
                                                  std::size_t k_tot,
                                                  std::size_t ne,
-                                                 std::size_t rank,
+                                                 std::size_t runtime_rank,
                                                  const T* a1e_val,
                                                  const T* a1e_grad,
                                                  const T* a1e_lap,
@@ -3714,6 +3714,7 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
                                                  double* logdets_out,
                                                  double* dlog_out,
                                                  double* llog_out) {
+  const std::size_t rank = Rank16 ? 16 : runtime_rank;
   const std::size_t bk = static_cast<std::size_t>(blockIdx.x);
   if (bk >= B_c * k_tot) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -3817,7 +3818,8 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
   const std::size_t rr = rank * rank;
   const std::size_t half = static_cast<std::size_t>(lane >> 4);
   const std::size_t s_lane = static_cast<std::size_t>(lane & 15);
-  const std::size_t r_base = half * 8;
+  const std::size_t r_base = Rank16 ? half : half * 8;
+  constexpr int row_stride = Rank16 ? 2 : 1;
 
   for (std::size_t ec = static_cast<std::size_t>(warp_id); ec < D; ec += 8) {
     const std::size_t e = ec / 3;
@@ -3853,8 +3855,8 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
         const T* bi = bmat_T + i * rank + r_base;
 #pragma unroll
         for (int rr0 = 0; rr0 < 8; ++rr0) {
-          if (r_base + static_cast<std::size_t>(rr0) < rank) {
-            c_reg[rr0] = nf_fma(bi[rr0], dp_is, c_reg[rr0]);
+          if (r_base + static_cast<std::size_t>(row_stride * rr0) < rank) {
+            c_reg[rr0] = nf_fma(bi[row_stride * rr0], dp_is, c_reg[rr0]);
           }
         }
       }
@@ -3862,24 +3864,43 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
       if (s_lane < rank) {
 #pragma unroll
         for (int rr0 = 0; rr0 < 8; ++rr0) {
-          const std::size_t r = r_base + static_cast<std::size_t>(rr0);
+          const std::size_t r = r_base + static_cast<std::size_t>(row_stride * rr0);
           if (r < rank) {
-            c_w[r * rank + s_lane] = c_reg[rr0];
-            if (r == s_lane) t2_loc += c_reg[rr0];
+            if constexpr (Rank16) {
+              // Keep C[r,s] in the lane that consumes it. The XOR swizzle lets
+              // both the row write and the transposed C[s,r] read use all 32 banks.
+              c_w[16 * r + (r ^ s_lane)] = c_reg[rr0];
+            } else {
+              c_w[r * rank + s_lane] = c_reg[rr0];
+              if (r == s_lane) t2_loc += c_reg[rr0];
+            }
           }
         }
+      }
+      if constexpr (Rank16) {
+        __syncwarp();
+        // Preserve the original lane assignment in the diagonal reduction tree.
+        if (half == (s_lane >> 3)) t2_loc += c_w[16 * s_lane];
       }
       t2 = warp_sum_nf<T>(t2_loc);
       const T cross_loc =
           (half == 0 && s_lane < rank) ? (hp_reg * bmat_T[e * rank + s_lane]) : T(0);
       cross_ec = warp_sum_nf<T>(cross_loc);
-      __syncwarp();
+      if constexpr (!Rank16) __syncwarp();
 
       T q22_loc = T(0);
-      for (std::size_t rs = static_cast<std::size_t>(lane); rs < rr; rs += 32) {
-        const std::size_t r = rs / rank;
-        const std::size_t s = rs % rank;
-        q22_loc = nf_fma(c_w[rs], c_w[s * rank + r], q22_loc);
+      if constexpr (Rank16) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const std::size_t r = 2 * j + half;
+          q22_loc = nf_fma(c_reg[j], c_w[16 * s_lane + (s_lane ^ r)], q22_loc);
+        }
+      } else {
+        for (std::size_t rs = static_cast<std::size_t>(lane); rs < rr; rs += 32) {
+          const std::size_t r = rs / rank;
+          const std::size_t s = rs % rank;
+          q22_loc = nf_fma(c_w[rs], c_w[s * rank + r], q22_loc);
+        }
       }
       q22_ec = warp_sum_nf<T>(q22_loc);
     } else {
@@ -3924,6 +3945,14 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
     for (int w = 0; w < 8; ++w) q_tot += s_max[w];
     llog_out[bk] = tr_lap - q_tot;
   }
+}
+
+template <typename T>
+auto block_lowrank_jet_kernel(std::size_t rank) {
+  if constexpr (std::is_same_v<T, float>) {
+    if (rank == 16) return block_lowrank_slogdet_jet_kernel<T, true>;
+  }
+  return block_lowrank_slogdet_jet_kernel<T>;
 }
 
 // One block per determinant. Each warp differentiates one electron coordinate at a time.
@@ -5089,7 +5118,7 @@ GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefu
         640 + ne * ne * sizeof(T) + std::max(ne * ne * sizeof(T), work2_bytes);
     if (smem_jet > 48000 && smem_jet <= 98304) {
       FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          block_lowrank_slogdet_jet_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+          block_lowrank_jet_kernel<T>(rank), cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(smem_jet)));
     }
   }
@@ -6657,10 +6686,10 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
     if (ne <= 108 && smem_jet <= max_smem) {
       if (smem_jet > def_smem) {
         FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            block_lowrank_slogdet_jet_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            block_lowrank_jet_kernel<T>(rank), cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(smem_jet)));
       }
-      block_lowrank_slogdet_jet_kernel<T>
+      block_lowrank_jet_kernel<T>(rank)
           <<<static_cast<unsigned int>(M_mats), 256, smem_jet, ctx.stream()>>>(
               B_c, k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
               P + lay_.off_lowrank_v, signs_k, logdets_k, dlog_k, llog_k);
