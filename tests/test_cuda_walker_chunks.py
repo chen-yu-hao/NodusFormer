@@ -1,0 +1,85 @@
+"""CUDA scheduler, large Slater matrices and strided multi-walker LapNet parity."""
+import numpy as np
+import ferminet_cpp as fc
+
+
+def check(name, ne, args, precision):
+    sys = fc.SystemSpec([fc.Atom("Ar", 18, [0, 0, 0]), fc.Atom("Ar", 18, [0, 0, 2.4])],
+                        [(ne + 1) // 2, ne // 2])
+    cpu = getattr(fc, name + "Wavefunction")(sys, seed=42, **args)
+    gpu = getattr(fc, "Gpu" + name + precision)(cpu)
+    pos = np.random.default_rng(27).normal(size=(5, 3 * ne))
+    weights = np.array([.2, -.7, .5, .9, -.3])
+
+    def evaluate():
+        sign, log = gpu.log_psi(pos)
+        jsign, jlog, grad, lap = gpu.jet(pos)
+        total, scores = gpu.param_grad(pos, weights, True)
+        np.testing.assert_array_equal(sign, jsign)
+        return sign, log, jlog, grad, lap, total, scores
+
+    gpu.set_chunk_sizes(1, 1, 1)
+    ref = evaluate()
+    gpu.set_chunk_sizes(3, 3, 3)
+    result = evaluate()
+    assert tuple(gpu.last_chunk_sizes[:3]) == (3, 3, 3), gpu.last_chunk_sizes
+    tol = 3.e-3 if precision == 'F32' else 2.e-8
+    np.testing.assert_array_equal(ref[0], result[0])
+    for x, y in zip(ref[1:5], result[1:5]):
+        np.testing.assert_allclose(x, y, rtol=tol, atol=tol)
+    # A 33-electron determinant can amplify FP32 GEMM rounding. Check each
+    # score row against its own scale, including the signed weighted sum.
+    for x, y in zip(ref[5:], result[5:]):
+        scale = np.maximum(1., np.max(np.abs(x), axis=-1))
+        assert np.all(np.max(np.abs(x - y), axis=-1) / scale < tol)
+
+    np.testing.assert_allclose(result[-2], weights @ result[-1], rtol=tol, atol=tol)
+    if precision == 'F64':
+        s, val = cpu.log_psi(pos)
+        np.testing.assert_array_equal(s, result[0])
+        for got, expected in zip((result[1], *result[2:5], result[-1]), (val, *cpu.jet(pos), cpu.param_grad(pos))):
+            np.testing.assert_allclose(got, expected, rtol=tol, atol=tol)
+    gpu.set_workspace_budget(1)
+    gpu.log_psi(pos)
+    assert gpu.last_chunk_sizes[0] == 1
+    print(name, ne, precision, 'passed')
+
+
+def check_ekspring_benchmark():
+    cfg = fc.FermiNetConfig.preset('he')
+    options = {
+        'batch_size': 8, 'network.determinants': 2, 'network.nodusformer.num_layers': 1,
+        'network.nodusformer.embed_dim': 8, 'network.nodusformer.mlp_hidden_dims': [8],
+        'network.nodusformer.qk_dim': 2, 'network.nodusformer.num_heads': 1,
+        'network.nodusformer.heads_dim': 4, 'network.nodusformer.lowrank_rank': 2,
+        'pretrain.method': 'none', 'mcmc.burn_in': 0, 'mcmc.steps': 1,
+        'optim.optimizer': 'ekspring', 'optim.ekspring.subsample_size': 4,
+    }
+    for key, value in options.items():
+        cfg.set(key, value)
+    measured, control = [fc.GpuTrainer(cfg, precision='fp64', seed=91, verbose=False)
+                         for _ in range(2)]
+    measured.initialize()
+    control.initialize()
+    initial = control.params.copy()
+    for _ in range(3):
+        measured.step()
+        control.step()
+    assert np.max(np.abs(control.params - initial)) > 0
+    measured.benchmark(24)  # Cross the eigenbasis refresh at step 25.
+    for _ in range(6):
+        measured.step()
+        control.step()
+        np.testing.assert_allclose(measured.params, control.params, rtol=2e-9, atol=2e-9)
+    print('EK-SPRING continuation passed')
+
+
+if __name__ == '__main__':
+    check_ekspring_benchmark()
+    for precision in ('F32', 'F64'):
+        check('FermiNet', 33, dict(hidden_dims=[(48, 8)], determinants=2), precision)
+        check('Psiformer', 33, dict(num_layers=1, num_heads=2, heads_dim=24, mlp_hidden_dims=[48],
+                                     determinants=2), precision)
+        check('LapNet', 5, dict(num_layers=2, num_heads=2, heads_dim=4, determinants=2, use_layer_norm=True), precision)
+        check('NodusFormer', 5, dict(num_layers=2, num_heads=2, heads_dim=4, qk_dim=3, embed_dim=16,
+                                      mlp_hidden_dims=[16], lowrank_rank=3, determinants=2), precision)

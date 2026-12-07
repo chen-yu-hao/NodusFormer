@@ -45,6 +45,7 @@ struct GpuTrainerOptions {
   bool verbose = true;
   int print_every = 10;
   bool write_outputs = true;
+  std::size_t workspace_bytes = 0;  ///< Optional per-chunk scratch target, zero uses available VRAM.
   std::size_t arena_bytes = 256ULL * 1024ULL * 1024ULL;
   /// Threshold above which `B * P * sizeof(T)` switches from persistent dense `[B, P]` VRAM reuse
   /// (`step_from_centered_energy_inplace`) to streaming `step_column_sharded` (`12 GiB` default).

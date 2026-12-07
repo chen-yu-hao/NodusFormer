@@ -5622,17 +5622,17 @@ void GpuNodusFormer<T>::eval_log_psi_batch(CudaContext& ctx,
   if (B == 0) return;
   const std::size_t D = 3 * sys_.num_electrons();
   const std::size_t chunk = this->log_psi_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Forward, 0,
+                      [&](std::size_t b0, std::size_t B_c) {
     T* s_c = (d_sign != nullptr) ? (d_sign + b0) : nullptr;
     T* l_c = (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr;
-    if (b0 > 0 && B_c < chunk) {
+    if (!this->walker_bytes_[this->Forward][0] || B_c < std::min(B, chunk)) {
       DeviceArenaScope tail_scope(ctx.arena());
       eval_log_psi_chunk_impl(ctx, ctx.arena(), B_c, d_R + b0 * D, s_c, l_c);
     } else {
       eval_log_psi_chunk(ctx, B_c, d_R + b0 * D, s_c, l_c);
     }
-  }
+  });
 }
 
 // =============================================================================
@@ -6248,14 +6248,18 @@ void GpuNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t chunk = this->vjp_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Jet, 2 + (d_metric_chol_LT != nullptr),
+                      [&](std::size_t b0, std::size_t B_c) {
     T* s_c = (d_sign != nullptr) ? (d_sign + b0) : nullptr;
     T* l_c = (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr;
     T* g_c = (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr;
     const T* m_c = d_metric_chol_LT ? (d_metric_chol_LT + b0 * ne * 9) : nullptr;
-    eval_val_grad_chunk(ctx, B_c, d_R + b0 * D, s_c, l_c, g_c, m_c);
-  }
+    if (g_c && (!this->walker_bytes_[this->Jet][2 + (m_c != nullptr)] || B_c < std::min(B, chunk))) {
+      eval_val_grad_chunk_impl(ctx, ctx.arena(), B_c, d_R + b0 * D, s_c, l_c, g_c, m_c);
+    } else {
+      eval_val_grad_chunk(ctx, B_c, d_R + b0 * D, s_c, l_c, g_c, m_c);
+    }
+  });
 }
 
 // =============================================================================
@@ -6639,15 +6643,15 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t chunk = this->jet_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Jet, d_metric_chol_LT != nullptr,
+                      [&](std::size_t b0, std::size_t B_c) {
     T* s_c = (d_sign != nullptr) ? (d_sign + b0) : nullptr;
     T* l_c = (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr;
     T* g_c = (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr;
     T* lap_c = d_lap_r + b0;
     const T* m_c = d_metric_chol_LT ? (d_metric_chol_LT + b0 * ne * 9) : nullptr;
     eval_jet_chunk(ctx, B_c, d_R + b0 * D, s_c, l_c, g_c, lap_c, m_c);
-  }
+  });
 }
 
 // =============================================================================
@@ -7276,8 +7280,8 @@ void GpuNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
 
   const std::size_t D = 3 * sys_.num_electrons();
   const std::size_t chunk = this->vjp_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Vjp, this->vjp_mode(kfac_stats, d_spring_O_out, d_grad_params_out),
+                      [&](std::size_t b0, std::size_t B_c) {
     const T* w_c = d_walker_weights ? (d_walker_weights + b0) : nullptr;
     T* s_c = d_sign_out ? (d_sign_out + b0) : nullptr;
     T* l_c = d_log_abs_out ? (d_log_abs_out + b0) : nullptr;
@@ -7288,7 +7292,7 @@ void GpuNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
                                   d_spring_O_out.cols(), d_spring_O_out.ld());
     eval_param_grad_chunk(ctx, B_c, B, d_R + b0 * D, w_c, d_grad_params_out, b0 == 0, sp_c,
                           kfac_stats, s_c, l_c);
-  }
+  });
 }
 
 // =============================================================================
@@ -7733,14 +7737,14 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx,
   const std::size_t nb = sys_.n_beta();
   const std::size_t chunk = this->vjp_chunk_size_;
   double total_loss = 0.0;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Pretrain, d_grad_params_out != nullptr,
+                      [&](std::size_t b0, std::size_t B_c) {
     const T* ta_c =
         (d_target_alpha && na > 0) ? (d_target_alpha + b0 * K_state * na * na) : nullptr;
     const T* tb_c = (d_target_beta && nb > 0) ? (d_target_beta + b0 * K_state * nb * nb) : nullptr;
     total_loss +=
         eval_orbitals_mse_grad_chunk(ctx, B_c, B, d_R + b0 * D, ta_c, tb_c, d_grad_params_out);
-  }
+  });
   return total_loss;
 }
 

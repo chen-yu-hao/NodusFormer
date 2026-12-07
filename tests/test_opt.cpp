@@ -1083,6 +1083,14 @@ void test_config_checkpoint_and_stats() {
 
   // 8b. JSON round-trip + CLI dotted-key overrides:
   FermiNetConfig cfg = presets::make_ch4();
+  for (const std::string value : {"[]", "null", "[1]"}) {
+    cfg.apply_cli_override("network.nodusformer.dense_steps=" + value);
+    const auto roundtrip = FermiNetConfig::from_json(cfg.to_json());
+    REQUIRE_TRUE(roundtrip.network.nodusformer.dense_steps == cfg.network.nodusformer.dense_steps,
+                 "dense step schedule round-trip");
+    REQUIRE_TRUE(roundtrip.network.nodusformer.dense_steps.has_value() == (value != "null"),
+                 "automatic and explicit dense steps remain distinguishable");
+  }
   cfg.apply_cli_override("--config.optim.optimizer=spring");
   cfg.apply_cli_override("--config.optim.spring.rnc_order=3");
   cfg.apply_cli_override("--config.optim.ekspring.ekfac_mode=floor_kfac");

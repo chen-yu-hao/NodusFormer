@@ -598,8 +598,10 @@ void GpuTrainer<T>::build_wavefunction() {
       nf.qk_dim = static_cast<std::size_t>(nc.nodusformer.qk_dim);
       nf.mlp_hidden_dims.assign(nc.nodusformer.mlp_hidden_dims.begin(),
                                 nc.nodusformer.mlp_hidden_dims.end());
-      nf.dense_steps.assign(nc.nodusformer.dense_steps.begin(),
-                            nc.nodusformer.dense_steps.end());
+      if (nc.nodusformer.dense_steps) {
+        const auto& steps = *nc.nodusformer.dense_steps;
+        nf.dense_steps.emplace(steps.begin(), steps.end());
+      }
       nf.use_layer_norm = nc.nodusformer.use_layer_norm;
       nf.lowrank_rank = static_cast<std::size_t>(nc.nodusformer.lowrank_rank);
       nf.use_neural_pair_jastrow = nc.nodusformer.use_neural_pair_jastrow;
@@ -684,6 +686,7 @@ void GpuTrainer<T>::build_wavefunction() {
       ctx_.set_matmul_precision(MatmulPrecision::kPedanticFp32);
     }
     base_wf_->set_chunk_sizes(4096, jet_chunk, vjp_chunk);
+    base_wf_->set_workspace_budget(opts_.workspace_bytes);
 
     if (use_zora && rc.nuclear_singularity) {
       inner_gpu_wf_ = base_wf_;
@@ -2389,88 +2392,88 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
 
   const std::int64_t saved_t = t_;
   const auto saved_ew = ew_;
-  const double saved_width = sampler_state_.host.width;
+  const auto saved_sampler = sampler_state_.host;
+  const auto saved_pmoves = sampler_state_.legacy_pmoves;
   const double saved_leg_width = sampler_state_.legacy_width;
   const double saved_sp_width = spinor_sampler_ ? spinor_sampler_->move_width() : 0.02;
 
   ferminet::opt::AdamState saved_adam;
-  std::vector<double> saved_kfac_vel;
-  std::int64_t saved_kfac_step = 0;
+  auto* curvature = ekspring_ ? &ekspring_->curvature() : (kspring_ ? &kspring_->curvature() : kfac_.get());
+  std::optional<opt::GpuKfacOptimizer<T>> saved_curvature;
+  if (curvature) saved_curvature.emplace(curvature->clone(ctx_));
   ferminet::opt::SpringState saved_spring;
   ferminet::opt::KSpringState saved_kspring;
   ferminet::opt::EkSpringState saved_ekspring;
   if (adam_) saved_adam = adam_->download_state(ctx_);
   if (lamb_) saved_adam = lamb_->download_state(ctx_);
-  if (kfac_) {
-    saved_kfac_vel.resize(P, 0.0);
-    kfac_->download_velocities(ctx_, saved_kfac_vel.data());
-    saved_kfac_step = kfac_->step_count();
-  }
   if (spring_) saved_spring = spring_->download_state(ctx_);
   if (kspring_) saved_kspring = kspring_->download_state(ctx_);
   if (ekspring_) saved_ekspring = ekspring_->download_state(ctx_);
 
-  rep.mcmc_ms = time_gpu_ms([&] {
-    run_mcmc_step(0xBE7C4ULL, /*should_adapt=*/false, /*reuse_cached_psi=*/false);
-  });
-
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), saved_R.data(), B * D * sizeof(T),
-                                      cudaMemcpyDeviceToDevice, ctx_.stream()));
-  if (spinor_wf_) {
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_spins_f64_.data(), saved_spins.data(),
-                                        B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
-                                        ctx_.stream()));
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(spinor_wf_->d_spins(), saved_spins.data(),
-                                        B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
-                                        ctx_.stream()));
-  }
-  sampler_state_.invalidate_cache();
-  ctx_.synchronize();
-
   const bool prev_verbose = opts_.verbose;
   const bool prev_write = opts_.write_outputs;
-  opts_.verbose = false;
-  opts_.write_outputs = false;
+  auto restore = [&] {
+    opts_.verbose = prev_verbose;
+    opts_.write_outputs = prev_write;
+    // Restore exact pre-benchmark state:
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), saved_R.data(), B * D * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx_.stream()));
+    if (spinor_wf_) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_spins_f64_.data(), saved_spins.data(),
+                                          B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
+                                          ctx_.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(spinor_wf_->d_spins(), saved_spins.data(),
+                                          B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
+                                          ctx_.stream()));
+    }
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf_->d_params(), saved_params.data(), P * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx_.stream()));
+    t_ = saved_t;
+    ew_ = saved_ew;
+    sampler_state_.host = saved_sampler;
+    sampler_state_.legacy_pmoves = saved_pmoves;
+    sampler_state_.legacy_width = saved_leg_width;
+    if (spinor_sampler_) spinor_sampler_->set_move_width(saved_sp_width);
+    sampler_state_.invalidate_cache();
+    if (adam_) adam_->upload_state(ctx_, saved_adam);
+    if (lamb_) lamb_->upload_state(ctx_, saved_adam);
+    if (curvature) *curvature = std::move(*saved_curvature);
+    if (spring_) spring_->upload_state(ctx_, saved_spring);
+    if (kspring_) kspring_->upload_state(ctx_, saved_kspring);
+    if (ekspring_) ekspring_->upload_state(ctx_, saved_ekspring);
+    ctx_.synchronize();
+  };
+  try {
+    rep.mcmc_ms = time_gpu_ms([&] {
+      run_mcmc_step(0xBE7C4ULL, /*should_adapt=*/false, /*reuse_cached_psi=*/false);
+    });
 
-  // Warmup 1 step + measure `iters` full train steps via wall-clock (since `step()` synchronizes):
-  step();
-  const auto t0 = Clock::now();
-  for (int i = 0; i < iters; ++i) step();
-  rep.train_step_ms = ms_since(t0) / static_cast<double>(iters);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), saved_R.data(), B * D * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx_.stream()));
+    if (spinor_wf_) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_spins_f64_.data(), saved_spins.data(),
+                                          B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
+                                          ctx_.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(spinor_wf_->d_spins(), saved_spins.data(),
+                                          B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
+                                          ctx_.stream()));
+    }
+    sampler_state_.invalidate_cache();
+    ctx_.synchronize();
 
-  opts_.verbose = prev_verbose;
-  opts_.write_outputs = prev_write;
+    opts_.verbose = false;
+    opts_.write_outputs = false;
 
-  // Restore exact pre-benchmark state:
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), saved_R.data(), B * D * sizeof(T),
-                                      cudaMemcpyDeviceToDevice, ctx_.stream()));
-  if (spinor_wf_) {
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_spins_f64_.data(), saved_spins.data(),
-                                        B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
-                                        ctx_.stream()));
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(spinor_wf_->d_spins(), saved_spins.data(),
-                                        B * ne * sizeof(double), cudaMemcpyDeviceToDevice,
-                                        ctx_.stream()));
+    // Warmup 1 step + measure `iters` full train steps via wall-clock (since `step()` synchronizes):
+    step();
+    const auto t0 = Clock::now();
+    for (int i = 0; i < iters; ++i) step();
+    rep.train_step_ms = ms_since(t0) / static_cast<double>(iters);
+  } catch (...) {
+    restore();
+    throw;
   }
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf_->d_params(), saved_params.data(), P * sizeof(T),
-                                      cudaMemcpyDeviceToDevice, ctx_.stream()));
-  t_ = saved_t;
-  ew_ = saved_ew;
-  sampler_state_.host.width = saved_width;
-  sampler_state_.legacy_width = saved_leg_width;
-  if (spinor_sampler_) spinor_sampler_->set_move_width(saved_sp_width);
-  sampler_state_.invalidate_cache();
-  if (adam_) adam_->upload_state(ctx_, saved_adam);
-  if (lamb_) lamb_->upload_state(ctx_, saved_adam);
-  if (kfac_) {
-    kfac_->upload_velocities(ctx_, saved_kfac_vel.data());
-    kfac_->set_step_count(saved_kfac_step);
-  }
-  if (spring_) spring_->upload_state(ctx_, saved_spring);
-  if (kspring_) kspring_->upload_state(ctx_, saved_kspring);
-  if (ekspring_) ekspring_->upload_state(ctx_, saved_ekspring);
-  ctx_.synchronize();
-
+  restore();
   return rep;
 }
 

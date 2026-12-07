@@ -58,3 +58,25 @@ def test_mutations_and_geometry():
     assert abs(model.local_energy(initial, pos, atoms) - ref) > 1.e-8
     atoms[0, 0] = 0.0
     assert model.local_energy(initial, pos, atoms) == ref
+
+
+def test_explicit_empty_steps_and_walker_validation():
+    import pytest
+    options = dict(device='cpu', num_layers=2, embed_dim=8, mlp_hidden_dims=[8],
+                   num_heads=1, heads_dim=4, qk_dim=2, determinants=2, lowrank_rank=2)
+    auto = make_nodusformer((1, 1), [2.], **options).init(7)
+    one = make_nodusformer((1, 1), [2.], dense_steps=[1], **options).init(7)
+    model = make_nodusformer((1, 1), [2.], dense_steps=[], **options)
+    p = model.init(7)
+    assert p.size == 3886 and auto.size == one.size == 4046
+    atoms = np.zeros((1, 3))
+    walkers = np.random.default_rng(8).normal(size=(2, 6))
+    for fn in [lambda x, pos: model.local_energy(x, pos, atoms),
+               lambda x, pos: model.apply(x, pos, [1., -1.], atoms, [2.])]:
+        with pytest.raises(ValueError, match='positions'):
+            fn(p, walkers.ravel())
+        with pytest.raises(TypeError, match='params'):
+            fn(None, walkers)
+        fn(p.copy(), walkers)
+        with pytest.raises(TypeError, match='params'):
+            fn(None, walkers)

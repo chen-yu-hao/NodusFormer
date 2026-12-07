@@ -122,6 +122,13 @@ void add_constant_scalar_batch(CudaContext& ctx, T delta, T* d_vec, std::size_t 
 /// Wrapper around `cuda_linear_vjp_batched` that accurately weights KFAC `(A, G)` contributions by
 /// `B_c / B_total` across arbitrary walker chunk sizes.
 template <typename T>
+void layernorm_vjp_walkers(CudaContext& ctx, std::size_t B_c, std::size_t ne,
+                           ConstDeviceMatrixView<T> ln_in, ConstDeviceMatrixView<T> dY,
+                           DeviceMatrixView<T> dX_out, const T* P_params,
+                           std::size_t offset, std::size_t scale, double eps, T* d_grad_params_acc,
+                           DeviceMatrixView<T> spring_dO, bool accumulate);
+
+template <typename T>
 void linear_vjp_chunked(CudaContext& ctx,
                         std::size_t B_c,
                         std::size_t B_total,

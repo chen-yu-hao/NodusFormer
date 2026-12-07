@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -142,6 +144,9 @@ class GpuWavefunction {
   std::size_t log_psi_chunk_size() const noexcept { return log_psi_chunk_size_; }
   std::size_t jet_chunk_size() const noexcept { return jet_chunk_size_; }
   std::size_t vjp_chunk_size() const noexcept { return vjp_chunk_size_; }
+
+  void set_workspace_budget(std::size_t bytes) noexcept { workspace_budget_ = bytes; }
+  const std::array<std::size_t, 4>& last_chunk_sizes() const noexcept { return last_chunks_; }
 
   void set_chunk_sizes(std::size_t log_psi_chunk,
                        std::size_t jet_chunk,
@@ -323,6 +328,45 @@ class GpuWavefunction {
   }
 
  protected:
+  enum Phase : std::size_t { Forward, Jet, Vjp, Pretrain };
+  static unsigned vjp_mode(const DeviceKfacStats<T>* stats, DeviceMatrixView<T> scores, const T* gradient) {
+    return (stats ? 4u : 0u) | (scores.empty() ? 0u : 2u) | (gradient ? 1u : 0u);
+  }
+  // Learn from a real walker, with the exact model, precision and derivative outputs in use.
+  // The singleton contributes to the answer once. All later chunks retain global walker indices.
+  template <class F>
+  void walker_chunks(CudaContext& ctx, std::size_t batch, std::size_t cap, Phase phase,
+                     unsigned mode, F&& evaluate) const {
+    if (batch == 0) return;
+    auto& arena = ctx.arena();
+    auto& bytes = walker_bytes_[phase][mode];
+    cudaStreamCaptureStatus capture;
+    FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+      // A capturing stream must reuse a warmed shape without a runtime memory query.
+      const auto size = std::max<std::size_t>(1, std::min(cap, capture_chunks_[phase][mode]));
+      for (std::size_t i = 0; i < batch; i += size) evaluate(i, std::min(size, batch - i));
+      return;
+    }
+    const auto available = ctx.free_and_total_vram().first + arena.reusable_bytes();
+    const auto budget = workspace_budget_ ? std::min(workspace_budget_, available / 2) : available / 2;
+    auto& largest = last_chunks_[phase];
+    largest = 0;
+    for (std::size_t offset = 0; offset < batch;) {
+      const auto fit = bytes ? std::max<std::size_t>(1, budget / bytes) : 1;
+      const auto count = std::min({batch - offset, cap, fit});
+      DeviceArena::Peak peak(arena);
+      evaluate(offset, count);
+      bytes = std::max(bytes, (peak.bytes() + count - 1) / count);
+      largest = std::max(largest, count);
+      offset += count;
+    }
+    capture_chunks_[phase][mode] = largest;
+  }
+  std::size_t workspace_budget_ = 0;
+  mutable std::array<std::array<std::size_t, 8>, 4> walker_bytes_{};
+  mutable std::array<std::array<std::size_t, 8>, 4> capture_chunks_{};
+  mutable std::array<std::size_t, 4> last_chunks_{};
   std::size_t log_psi_chunk_size_ = 4096;
   std::size_t jet_chunk_size_ = 256;
   std::size_t vjp_chunk_size_ = 256;

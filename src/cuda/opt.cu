@@ -2488,6 +2488,40 @@ void GpuKfacOptimizer<T>::init(CudaContext& ctx,
 }
 
 template <typename T>
+GpuKfacOptimizer<T> GpuKfacOptimizer<T>::clone(CudaContext& ctx) const {
+  GpuKfacOptimizer result(cfg_, blocks_, num_params_, &ctx);
+  auto copy = [&](const auto& src, auto& dest) {
+    dest.resize(src.size());
+    if (src.size()) FERMINET_CUDA_CHECK(cudaMemcpyAsync(dest.data(), src.data(),
+        src.size() * sizeof(*src.data()), cudaMemcpyDeviceToDevice, ctx.stream()));
+  };
+  result.step_ = step_;
+  result.data_seen_ = data_seen_;
+  result.inverses_ready_ = inverses_ready_;
+  result.eigenbases_ready_ = eigenbases_ready_;
+  result.last_identity_weight_ = last_identity_weight_;
+  copy(d_velocities_, result.d_velocities_);
+  for (std::size_t i = 0; i < states_.size(); ++i) {
+    const auto& src = states_[i];
+    auto& dst = result.states_[i];
+    dst.weight_diag = src.weight_diag;
+    copy(src.d_ema_diag, dst.d_ema_diag);
+    copy(src.d_inv_diag, dst.d_inv_diag);
+    for (std::size_t j = 0; j < src.kron.size(); ++j) {
+      const auto& a = src.kron[j];
+      auto& b = dst.kron[j];
+      b.weight_a = a.weight_a;
+      b.weight_g = a.weight_g;
+      copy(a.d_ema_a, b.d_ema_a); copy(a.d_ema_g, b.d_ema_g);
+      copy(a.d_inv_a_scaled, b.d_inv_a_scaled); copy(a.d_inv_g_scaled, b.d_inv_g_scaled);
+      copy(a.d_eig_q_a, b.d_eig_q_a); copy(a.d_eig_q_g, b.d_eig_q_g);
+      copy(a.d_eig_s_a, b.d_eig_s_a); copy(a.d_eig_s_g, b.d_eig_s_g);
+    }
+  }
+  return result;
+}
+
+template <typename T>
 void GpuKfacOptimizer<T>::update_ema(CudaContext& ctx,
                                      const std::vector<GpuKfacBlockInput<T>>& block_inputs,
                                      double cov_ema_decay) {

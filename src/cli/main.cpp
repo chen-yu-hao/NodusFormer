@@ -5,6 +5,8 @@
 //   ferminet_cli --preset=ch4 --device=cuda --precision=fp32 --benchmark --bench_iters=5
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +33,7 @@ void print_usage() {
       "  --config.a.b=VALUE   dotted-key override (e.g. --config.optim.optimizer=spring)\n"
       "  --network=NAME       select the wavefunction architecture (e.g. lapnet)\n"
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
+      "  --gpu-workspace-mib=N  per-chunk scratch target (default: automatic from available VRAM)\n"
       "  --gpu=ID             CUDA device ordinal (default 0)\n"
       "  --precision=PREC     fp32|fp64|tf32 for CUDA execution (default fp32)\n"
       "  --seed=N             master RNG seed (default 42)\n"
@@ -89,6 +92,7 @@ int main(int argc, char** argv) {
   std::string precision;
   bool precision_set = false;
   int gpu_id = 0;
+  std::size_t workspace_mib = 0;
   std::vector<std::string> overrides;
   train::TrainerOptions topts;
   long long steps = -1;
@@ -103,6 +107,14 @@ int main(int argc, char** argv) {
     else if (starts_with(a, "--config.")) overrides.push_back(a.substr(9));
     else if (starts_with(a, "--network=")) overrides.push_back("network.network_type=" + a.substr(10));
     else if (starts_with(a, "--device=")) device = to_lower(a.substr(9));
+    else if (starts_with(a, "--gpu-workspace-mib=")) {
+      const char* end = a.data() + a.size();
+      auto parsed = std::from_chars(a.data() + std::strlen("--gpu-workspace-mib="), end, workspace_mib);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || workspace_mib > (std::numeric_limits<std::size_t>::max() >> 20)) {
+        std::fprintf(stderr, "Invalid --gpu-workspace-mib value\n");
+        return 2;
+      }
+    }
     else if (starts_with(a, "--gpu=")) gpu_id = std::atoi(a.c_str() + 6);
     else if (starts_with(a, "--precision=")) { precision = to_lower(a.substr(12)); precision_set = true; }
     else if (starts_with(a, "--seed=")) topts.seed = std::strtoull(a.c_str() + 7, nullptr, 10);
@@ -174,6 +186,7 @@ int main(int argc, char** argv) {
       cuda::GpuTrainerOptions gopts;
       gopts.seed = topts.seed;
       gopts.device_id = gpu_id;
+      gopts.workspace_bytes = workspace_mib << 20;
       gopts.precision = cuda::parse_cuda_precision(precision);
       gopts.verbose = topts.verbose;
       gopts.print_every = topts.print_every;
