@@ -1471,6 +1471,99 @@ __global__ void slater_per_matrix_large_fp64_kernel(ConstDeviceJetView<T> A_mats
   if (laps_out != nullptr && tid == 0) laps_out[mat_idx] = tr_ainv_lap - sum_tr_h2;
 }
 
+// Large Slater matrices have many dense coordinate derivatives. Multiply a tile
+// of derivative planes by the same inverse in one strided-batched FP64 GEMM.
+template <typename T>
+__global__ void pack_slater_derivatives(ConstDeviceJetView<T> matrices, std::size_t first,
+                                        std::size_t planes, double* packed) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride = planes * matrices.channels();
+  if (idx < matrices.batch_size() * stride)
+    packed[idx] = matrices.grad_ptr(idx / stride, first)[idx % stride];
+}
+
+__global__ void slater_derivative_traces(const double* products, const double* signs, std::size_t n,
+                                         std::size_t first, std::size_t planes, std::size_t dims,
+                                         double* gradients, double* squares) {
+  const std::size_t b = blockIdx.x / planes, d = first + blockIdx.x % planes;
+  const double* h = products + std::size_t(blockIdx.x) * n * n;
+  double trace = 0.0, square = 0.0;
+  for (std::size_t ij = threadIdx.x; ij < n * n; ij += blockDim.x) {
+    const std::size_t i = ij / n, j = ij % n;
+    if (i == j) trace += h[ij];
+    square = fma(h[ij], h[j * n + i], square);
+  }
+  __shared__ double tr[4], sq[4];
+  trace = warp_allreduce_sum(trace);
+  square = warp_allreduce_sum(square);
+  if (threadIdx.x % 32 == 0) {
+    tr[threadIdx.x / 32] = trace;
+    sq[threadIdx.x / 32] = square;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (gradients) gradients[b * dims + d] = signs[b] ? tr[0] + tr[1] + tr[2] + tr[3] : 0.0;
+    squares[b * dims + d] = signs[b] ? sq[0] + sq[1] + sq[2] + sq[3] : 0.0;
+  }
+}
+
+template <typename T>
+__global__ void slater_laplacian_trace(ConstDeviceJetView<T> matrices, const double* inverse_t,
+                                       const double* squares, const double* signs, double* lap) {
+  const std::size_t b = blockIdx.x, nn = matrices.channels(), dims = matrices.coord_dim();
+  const T* a_lap = matrices.lap_ptr(b);
+  double value = 0.0;
+  for (std::size_t ij = threadIdx.x; ij < nn; ij += 32)
+    value = fma(inverse_t[b * nn + ij], static_cast<double>(a_lap[ij]), value);
+  value = warp_allreduce_sum(value);
+  if (threadIdx.x == 0) {
+    double sum = 0.0;
+    for (std::size_t d = 0; d < dims; ++d) sum += squares[b * dims + d];
+    lap[b] = signs[b] ? value - sum : 0.0;
+  }
+}
+
+template <typename T>
+void large_slater_derivatives(CudaContext& ctx, ConstDeviceJetView<T> matrices, std::size_t n,
+                              const double* inverse_t, const double* signs, double* gradients,
+                              double* lap) {
+  const std::size_t dims = matrices.coord_dim(), nn = n * n;
+  const std::size_t capacity = std::max<std::size_t>(1, (32ULL << 20) / (nn * sizeof(double)));
+  const std::size_t batch = std::min(matrices.batch_size(), capacity);
+  const std::size_t tile = std::min(dims, capacity / batch);
+  const std::size_t elements = batch * tile * nn;
+  double* products = ctx.arena().alloc<double>(elements);
+  double* packed = nullptr;
+  if constexpr (std::is_same_v<T, float>) packed = ctx.arena().alloc<double>(elements);
+  double* squares = ctx.arena().alloc<double>(batch * dims);
+  for (std::size_t start = 0; start < matrices.batch_size(); start += batch) {
+    const std::size_t count = std::min(batch, matrices.batch_size() - start);
+    ConstDeviceJetView<T> slice(matrices.walker_ptr(start), count, dims, 1, nn);
+    for (std::size_t first = 0; first < dims; first += tile) {
+      const std::size_t planes = std::min(tile, dims - first), stride = planes * nn;
+      const double* grad;
+      std::size_t ld_batch;
+      if constexpr (std::is_same_v<T, float>) {
+        pack_slater_derivatives<<<static_cast<unsigned int>((count * stride + 255) / 256), 256, 0,
+                                  ctx.stream()>>>(slice, first, planes, packed);
+        grad = packed;
+        ld_batch = stride;
+      } else {
+        grad = slice.grad_ptr(0, first);
+        ld_batch = slice.walker_stride();
+      }
+      blas::gemm_strided_batched<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans,
+          planes * n, n, n, 1.0, grad, n, ld_batch, inverse_t + start * nn, n, nn,
+          0.0, products, n, stride, count);
+      slater_derivative_traces<<<static_cast<unsigned int>(count * planes), 128, 0, ctx.stream()>>>(
+          products, signs + start, n, first, planes, dims,
+          gradients ? gradients + start * dims : nullptr, squares);
+    }
+    slater_laplacian_trace<<<static_cast<unsigned int>(count), 32, 0, ctx.stream()>>>(
+        slice, inverse_t + start * nn, squares, signs + start, lap + start);
+  }
+}
+
 /// Combine spin-channel determinant tuples `(s_a, l_a, g_a, lap_a)` + `(s_b, l_b, g_b, lap_b)`.
 __global__ void combine_spin_dets_fp64_kernel(std::size_t M_mats,
                                               std::size_t D,
@@ -2711,6 +2804,13 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
     DeviceArenaScope scope(ctx.arena());
     const std::size_t stride_m = 3ULL * N * N + N;
     double* d_work = ctx.arena().alloc<double>(M_mats * stride_m);
+    if (need_laps && A_mats.coord_dim() > 0) {
+      double* inverse_t = need_inv_out ? d_A_inv_T_out : ctx.arena().alloc<double>(M_mats * N * N);
+      slater_per_matrix_large_fp64_kernel<T><<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
+          A_mats, n_int, d_work, d_signs_out, d_logabs_out, nullptr, nullptr, inverse_t);
+      large_slater_derivatives(ctx, A_mats, N, inverse_t, d_signs_out, d_grads_out, d_laps_out);
+      return;
+    }
     slater_per_matrix_large_fp64_kernel<T>
         <<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
             A_mats, n_int, d_work, d_signs_out, d_logabs_out, d_grads_out, d_laps_out,
