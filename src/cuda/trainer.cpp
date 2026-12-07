@@ -579,7 +579,11 @@ void GpuTrainer<T>::build_wavefunction() {
     env.kind = parse_envelope_kind(nc.envelope, pbc);
 
     const std::size_t states_cfg = static_cast<std::size_t>(std::max(cfg_.system.states, 0));
-    if (nodusformer) {
+    if (ntype == "lapnet") {
+      auto cpu = std::make_shared<net::LapNetWavefunction>(sys_, train::make_lapnet_config(nc, env), opts_.seed);
+      cpu_wf_init_ = cpu;
+      base_wf_ = std::make_shared<GpuLapNet<T>>(ctx_, *cpu);
+    } else if (nodusformer) {
       net::NodusFormerConfig nf;
       nf.determinants = static_cast<std::size_t>(nc.determinants);
       nf.states = states_cfg;

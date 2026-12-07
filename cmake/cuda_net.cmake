@@ -6,6 +6,7 @@ add_library(ferminet_cuda_net STATIC
   src/cuda/net_envelopes_orbitals.cu
   src/cuda/net_ferminet.cu
   src/cuda/net_nodusformer.cu
+  src/cuda/net_lapnet.cu
   src/cuda/net_psiformer.cu
   src/cuda/spinor.cu
   src/cuda/symmetry.cu

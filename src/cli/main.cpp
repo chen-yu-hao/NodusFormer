@@ -29,6 +29,7 @@ void print_usage() {
       "  --preset=NAME        he|li|be|c|n|o|ne|h2|lih|n2|ch4|h4|c_ccecp|atom|diatomic|...\n"
       "  --config=FILE        JSON config (partial overrides on top of defaults/preset)\n"
       "  --config.a.b=VALUE   dotted-key override (e.g. --config.optim.optimizer=spring)\n"
+      "  --network=NAME       select the wavefunction architecture (e.g. lapnet)\n"
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
       "  --gpu=ID             CUDA device ordinal (default 0)\n"
       "  --precision=PREC     fp32|fp64|tf32 for CUDA execution (default fp32)\n"
@@ -96,6 +97,7 @@ int main(int argc, char** argv) {
     else if (starts_with(a, "--preset=")) preset = a.substr(9);
     else if (starts_with(a, "--config=")) config_path = a.substr(9);
     else if (starts_with(a, "--config.")) overrides.push_back(a.substr(9));
+    else if (starts_with(a, "--network=")) overrides.push_back("network.network_type=" + a.substr(10));
     else if (starts_with(a, "--device=")) device = to_lower(a.substr(9));
     else if (starts_with(a, "--gpu=")) gpu_id = std::atoi(a.c_str() + 6);
     else if (starts_with(a, "--precision=")) { precision = to_lower(a.substr(12)); precision_set = true; }

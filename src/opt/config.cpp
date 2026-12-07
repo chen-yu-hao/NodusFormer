@@ -8,6 +8,7 @@
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace ferminet::opt {
 
@@ -16,6 +17,12 @@ namespace ferminet::opt {
 // =============================================================================
 
 namespace {
+
+bool is_lapnet(const std::string& type) {
+  constexpr std::string_view name = "lapnet";
+  return std::equal(type.begin(), type.end(), name.begin(), name.end(),
+                    [](unsigned char c, char expected) { return std::tolower(c) == expected; });
+}
 
 constexpr ElementInfo kElements[119] = {
     {"X", 0, 0, 0},
@@ -277,6 +284,16 @@ void FermiNetConfig::sync_subconfigs() noexcept {
 }
 
 void FermiNetConfig::validate(std::size_t num_ranks) const {
+  if (is_lapnet(network.network_type)) {
+    const auto& l = network.lapnet;
+    if (system.pbc_lattice.enabled || system.states || network.spinor || network.complex_output || system.relativistic.hamiltonian != "none" || !network.full_det ||
+        (network.envelope != "isotropic" && network.envelope != "diagonal" && network.envelope != "null") ||
+        (network.jastrow != "default" && network.jastrow != "simple_ee" && network.jastrow != "none"))
+      throw std::invalid_argument("LapNet requires molecular real ground-state full determinants and a supported molecular envelope and Jastrow");
+    if (l.num_layers < 1 || l.num_heads < 1 || l.heads_dim < 1 || network.determinants < 1 || l.num_local_updates < 0)
+      throw std::invalid_argument("Invalid LapNet dimensions");
+  }
+
   if (batch_size == 0 || (num_ranks > 0 && (batch_size % num_ranks) != 0)) {
     throw std::invalid_argument("batch_size must be positive and divisible by num_ranks");
   }
@@ -847,7 +864,10 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.determinants") cfg.network.determinants = as_int();
   else if (key == "network.full_det") cfg.network.full_det = as_bool();
   else if (key == "network.bias_orbitals") cfg.network.bias_orbitals = as_bool();
-  else if (key == "network.rescale_inputs") cfg.network.rescale_inputs = as_bool();
+  else if (key == "network.rescale_inputs") {
+    cfg.network.rescale_inputs = as_bool();
+    cfg.network.lapnet.rescale_inputs = as_bool();
+  }
   else if (key == "network.zora_features") cfg.network.zora_features = as_bool();
   else if (key == "network.make_feature_layer_fn") {
     cfg.network.make_feature_layer_fn = raw_val;
@@ -855,6 +875,15 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   }
   else if (key == "network.jastrow") cfg.network.jastrow = raw_val;
   else if (key == "network.envelope") cfg.network.envelope = raw_val;
+  else if (key == "network.lapnet.num_layers") cfg.network.lapnet.num_layers = as_int();
+  else if (key == "network.lapnet.num_heads") cfg.network.lapnet.num_heads = as_int();
+  else if (key == "network.lapnet.heads_dim") cfg.network.lapnet.heads_dim = as_int();
+  else if (key == "network.lapnet.num_local_updates") cfg.network.lapnet.num_local_updates = as_int();
+  else if (key == "network.lapnet.use_layer_norm") cfg.network.lapnet.use_layer_norm = as_bool();
+  else if (key == "network.lapnet.use_input_bias") cfg.network.lapnet.use_input_bias = as_bool();
+  else if (key == "network.lapnet.use_backbone_bias") cfg.network.lapnet.use_backbone_bias = as_bool();
+  else if (key == "network.lapnet.jastrow_alpha_init") cfg.network.lapnet.jastrow_alpha_init = as_dbl();
+  else if (key == "network.lapnet.abs_isotropic") cfg.network.lapnet.abs_isotropic = as_bool();
   else if (key == "network.psiformer.num_layers") cfg.network.psiformer.num_layers = as_int();
   else if (key == "network.psiformer.num_heads") cfg.network.psiformer.num_heads = as_int();
   else if (key == "network.psiformer.heads_dim") cfg.network.psiformer.heads_dim = as_int();
@@ -1242,7 +1271,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"determinants\": " << network.determinants
     << ", \"full_det\": " << (network.full_det ? "true" : "false")
     << ", \"bias_orbitals\": " << (network.bias_orbitals ? "true" : "false")
-    << ", \"rescale_inputs\": " << (network.rescale_inputs ? "true" : "false")
+    << ", \"rescale_inputs\": " << ((is_lapnet(network.network_type) ? network.lapnet.rescale_inputs : network.rescale_inputs) ? "true" : "false")
     << ", \"zora_features\": " << (network.zora_features ? "true" : "false")
     << ", \"jastrow\": " << json_escape(network.jastrow)
     << ", \"envelope\": " << json_escape(network.envelope) << ",\n";
@@ -1252,6 +1281,19 @@ std::string FermiNetConfig::to_json() const {
       << network.ferminet.hidden_dims[i].second << "]";
   }
   o << "]},\n";
+  if (is_lapnet(network.network_type)) {
+    o << "    \"lapnet\": {"
+      << "\"num_layers\": " << network.lapnet.num_layers
+      << ", \"num_heads\": " << network.lapnet.num_heads
+      << ", \"heads_dim\": " << network.lapnet.heads_dim
+      << ", \"num_local_updates\": " << network.lapnet.num_local_updates
+      << ", \"use_layer_norm\": " << (network.lapnet.use_layer_norm ? "true" : "false")
+      << ", \"use_input_bias\": " << (network.lapnet.use_input_bias ? "true" : "false")
+      << ", \"use_backbone_bias\": " << (network.lapnet.use_backbone_bias ? "true" : "false")
+      << ", \"jastrow_alpha_init\": " << network.lapnet.jastrow_alpha_init
+      << ", \"abs_isotropic\": " << (network.lapnet.abs_isotropic ? "true" : "false")
+      << "},\n";
+  }
   o << "    \"psiformer\": {\"num_layers\": " << network.psiformer.num_layers
     << ", \"num_heads\": " << network.psiformer.num_heads
     << ", \"heads_dim\": " << network.psiformer.heads_dim
