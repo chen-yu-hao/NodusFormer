@@ -6301,6 +6301,14 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
 
   DeviceArenaScope scope(ctx.arena());
   const std::size_t ne = sys_.num_electrons();
+  bool overlap_projections = false;
+  if constexpr (std::is_same_v<T, float>) {
+    if (ne > 32 && B_c > 1 && ctx.matmul_precision() != MatmulPrecision::kTensorTf32) {
+      cudaStreamCaptureStatus capture;
+      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+      overlap_projections = capture == cudaStreamCaptureStatusNone;
+    }
+  }
   // Large orbital matrices amplify changes in cuBLAS's reduction order. Keep
   // FP32 projection shapes fixed per walker; the other Jet kernels stay batched.
   auto linear = [&](ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> w, const T* bias, DeviceJetView<T> y) {
@@ -6320,6 +6328,11 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
           FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(packed, width_bytes, w.data(), w.ld() * sizeof(float),
                                                 width_bytes, w.rows(), cudaMemcpyDeviceToDevice, ctx.stream()));
           w = ConstDeviceMatrixView<float>(packed, w.rows(), w.cols());
+        }
+        if (overlap_projections && !x.empty() && !y.empty()) {
+          ctx.project_walkers_fp32(x, w, y);
+          if (bias) cuda_add_bias_jet<float>(ctx, bias, y);
+          return;
         }
         for (std::size_t i = 0; i < x.batch_size(); ++i) {
           ConstDeviceJetView<T> input(x.walker_ptr(i), 1, x.coord_dim(), x.num_tokens(), x.channels());
