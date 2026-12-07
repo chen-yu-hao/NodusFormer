@@ -41,7 +41,11 @@ void print_usage() {
       "  --no_output          do not write train_stats.csv / checkpoints\n"
       "  --dump_config        print the resolved JSON config and exit\n"
       "  --benchmark          time log_psi / E_L / MCMC / param-grad / train step and exit\n"
-      "  --bench_iters=N      repetitions per benchmark stage (default 5)\n");
+      "  --bench_iters=N      repetitions per benchmark stage (default 5)\n"
+      "\nPython local energy from the repository root\n"
+      "  python python/example_native.py\n"
+      "  Build ferminet_cpp_py for your Python. The example selects native CUDA when\n"
+      "  available and C++ CPU otherwise.\n");
 }
 
 bool starts_with(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }

@@ -65,10 +65,24 @@ trainer.burn_in(200)
 hist = trainer.run(1000)
 ```
 
-### Standalone JAX + `folx` Reference
+### Python local energy
+
+The public `nodusformer` factories run the native forward Laplacian. A CUDA build with a visible GPU selects `GpuNodusFormerF32` and `GpuLocalEnergyF32`. CPU execution selects the C++ `NodusFormerWavefunction` and `LocalEnergyEvaluator` in FP64. Run `python python/example_native.py` from the repository root after building `ferminet_cpp_py` for the same Python interpreter.
+
 ```python
-from nodusformer import make_nodusformer, make_nodusformer_local_energy
+from nodusformer import make_nodusformer
+
+net = make_nodusformer((2, 1), [3.0])
+params = net.init(42)
+energy = net.local_energy(params, [0.5, 0.1, 0.2, -0.4, 0.6, 0.1, 0.2, -0.7, 0.3],
+                          atoms=[[0.0, 0.0, 0.0]])
 ```
+
+The native interface accepts one flat walker or a batch shaped `(B, 3*N)` with shared nuclear coordinates in Bohr. `net.backend` and `net.precision` report the selected device and precision. Pass `device="cpu"`, `device="cuda"` or `precision="fp64"` to override a default. Native initialization returns a flat parameter array in the reference checkpoint order and uses the native RNG. For a numerical comparison, pass the same flat parameters or reference parameter tree to each implementation. The FermiNetData calling form is available through `make_nodusformer_local_energy(net.apply, charges, nspins)(params, key, data)` for real all-electron ground states.
+
+### JAX and folx reference
+
+For JAX transformations or folx reference calculations, import the factories from `nodusformer.jax_reference`. The local-energy factory there defaults to `laplacian_method="folx"`. In a JAX environment with a sibling FermiNet checkout, run `PYTHONPATH=../ferminet python python/example_jax_reference.py`. [Reference example](../python/example_jax_reference.py)
 
 ---
 

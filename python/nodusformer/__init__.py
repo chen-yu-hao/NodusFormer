@@ -1,15 +1,15 @@
-"""NodusFormer: Sub-quartic O(N^3) low-rank backflow neural wavefunction (JAX/folx reference)."""
+"""NodusFormer with native CUDA and C++ CPU execution."""
 
-from nodusformer.nodusformer import (
-    NodusFormerOptions,
-    make_fermi_net,
-    make_nodusformer,
-    make_nodusformer_layers,
-)
+from .native import make_nodusformer, make_nodusformer_local_energy
 
-__all__ = [
-    'NodusFormerOptions',
-    'make_fermi_net',
-    'make_nodusformer',
-    'make_nodusformer_layers',
-]
+make_fermi_net = make_nodusformer
+
+__all__ = ['make_fermi_net', 'make_nodusformer', 'make_nodusformer_local_energy']
+
+
+def __getattr__(name):
+    # Existing imports of JAX-specific types and layer builders remain available.
+    if name in ('NodusFormerOptions', 'make_nodusformer_layers'):
+        from . import jax_reference
+        return getattr(jax_reference, name)
+    raise AttributeError(name)

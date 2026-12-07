@@ -26,7 +26,7 @@ import numpy as np
 
 from ferminet import hamiltonian
 from ferminet import networks
-from nodusformer import make_nodusformer
+from nodusformer.jax_reference import make_nodusformer
 
 OUT_DIR = REPO_ROOT / "tests" / "golden" / "data"
 
