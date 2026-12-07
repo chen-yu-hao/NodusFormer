@@ -45,6 +45,20 @@ def check(name, ne, args, precision):
     print(name, ne, precision, 'passed')
 
 
+def check_lapnet_fp32_energy():
+    spec = fc.FermiNetConfig.preset('ch4').system_spec()
+    pos = np.random.default_rng(2348).normal(size=(128, 30))
+    gpu = fc.GpuLapNetF32(fc.LapNetWavefunction(spec, seed=42))
+    ham = fc.GpuLocalEnergyF32(spec, ctx=gpu.context)
+    gpu.set_chunk_sizes(1, 1, 1)
+    single = ham.local_energy(gpu, pos)
+    gpu.set_chunk_sizes(128, 128, 128)
+    batched = ham.local_energy(gpu, pos)
+    np.testing.assert_allclose(batched, single, rtol=2e-5, atol=2e-5)
+    assert gpu.last_chunk_sizes[1] == 128
+    print('LapNet FP32 chunk-stable CH4 energies passed')
+
+
 def check_ekspring_benchmark():
     cfg = fc.FermiNetConfig.preset('he')
     options = {
@@ -75,6 +89,7 @@ def check_ekspring_benchmark():
 
 
 if __name__ == '__main__':
+    check_lapnet_fp32_energy()
     check_ekspring_benchmark()
     for precision in ('F32', 'F64'):
         check('FermiNet', 33, dict(hidden_dims=[(48, 8)], determinants=2), precision)

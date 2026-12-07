@@ -1882,7 +1882,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
                                              T* d_log_abs_out,
                                              T* d_grad_r_out,
                                              T* d_lap_r_out,
-                                             std::size_t state_idx) {
+                                             std::size_t state_idx, bool plane_gemm) {
   if (B_c == 0) return;
   DeviceArenaScope scope(ctx.arena());
 
@@ -1915,9 +1915,13 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
     phi_jets[c] = make_device_arena_jet<T>(ctx.arena(), B_c, D, hm.n_elec_ch, hm.out_dim);
     {
       ScopedHighPrecisionMatmul hp_mm(ctx);
-      cuda_linear_jet<T>(ctx, h_ch_jet,
-                         ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
-                         hm.has_bias ? (d_params + hm.off_b) : nullptr, phi_jets[c]);
+      const ConstDeviceMatrixView<T> weights(d_params + hm.off_w, hm.in_dim, hm.out_dim);
+    const T* bias = hm.has_bias ? d_params + hm.off_b : nullptr;
+    if (plane_gemm) {
+      lapnet_linear_jet<T>(ctx, h_ch_jet, weights, bias, phi_jets[c]);
+    } else {
+      cuda_linear_jet<T>(ctx, h_ch_jet, weights, bias, phi_jets[c]);
+    }
     }
 
     if (env_spec.stage == net::EnvelopeApplyStage::kPreDeterminant &&
@@ -2507,7 +2511,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
       CudaContext&, std::size_t, const net::OrbitalDetSpec&, const net::EnvelopeSpec&,             \
       const net::JastrowSpec&, const T*, const T*, double, DeviceJetView<T>,                       \
       ConstDeviceJetView<T>, ConstDeviceJetView<T>, const T*, const T*, T*, T*, T*, T*,            \
-      std::size_t);                                                                                \
+      std::size_t, bool);                                                                                \
   template void cuda_eval_orbitals_and_slater_vjp_batch<T>(                                        \
       CudaContext&, std::size_t, std::size_t, const net::OrbitalDetSpec&,                          \
       const net::EnvelopeSpec&, const net::JastrowSpec&, const T*, const T*, double,               \

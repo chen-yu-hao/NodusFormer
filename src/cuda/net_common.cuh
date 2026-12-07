@@ -121,6 +121,11 @@ void add_constant_scalar_batch(CudaContext& ctx, T delta, T* d_vec, std::size_t 
 
 /// Wrapper around `cuda_linear_vjp_batched` that accurately weights KFAC `(A, G)` contributions by
 /// `B_c / B_total` across arbitrary walker chunk sizes.
+// Fixed reduction order for LapNet FP32 orbital and backbone projections across walker chunk sizes.
+template <typename T>
+void lapnet_linear_jet(CudaContext& ctx, ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> weights,
+                       const T* bias, DeviceJetView<T> y);
+
 template <typename T>
 void layernorm_vjp_walkers(CudaContext& ctx, std::size_t B_c, std::size_t ne,
                            ConstDeviceMatrixView<T> ln_in, ConstDeviceMatrixView<T> dY,
@@ -398,7 +403,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
                                              T* d_log_abs_out,
                                              T* d_grad_r_out,
                                              T* d_lap_r_out,
-                                             std::size_t state_idx = 0);
+                                             std::size_t state_idx = 0, bool plane_gemm = false);
 
 /// Evaluate orbital heads + Warp-Slater + Jastrow VJP for `state_idx` down to `dh_to_orb_out` (`[B_c * N_e, d_orb_in]`),
 /// accumulating `orbital`, `envelope`, and `jastrow` parameter gradients (`+=` into `d_grad_params_acc`),

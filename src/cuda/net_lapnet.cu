@@ -260,6 +260,56 @@ __global__ void accumulate_params(ConstDeviceMatrixView<T> rows, const T* weight
 }
 }  // namespace
 
+namespace detail {
+namespace {
+constexpr int kTile = 16;
+
+// Each output follows the same FP32 FMA sequence for every possible walker chunk.
+__global__ void lapnet_linear_tiles(ConstDeviceJetView<float> x, ConstDeviceMatrixView<float> weights,
+                                    const float* bias, DeviceJetView<float> y, std::size_t column_tiles) {
+  __shared__ float lhs[kTile][kTile], rhs[kTile][kTile];
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const std::size_t row = (blockIdx.x / column_tiles) * kTile + ty;
+  const std::size_t col = (blockIdx.x % column_tiles) * kTile + tx;
+  const std::size_t rows = x.total_size() / x.channels();
+  float sum = 0;
+  for (std::size_t k = 0; k < x.channels(); k += kTile) {
+    lhs[ty][tx] = row < rows && k + tx < x.channels() ? x.data()[row * x.channels() + k + tx] : 0;
+    rhs[ty][tx] = k + ty < weights.rows() && col < weights.cols() ? weights(k + ty, col) : 0;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kTile; ++j) sum = fmaf(lhs[ty][j], rhs[j][tx], sum);
+    __syncthreads();
+  }
+  if (row < rows && col < y.channels()) {
+    const bool value_plane = (row / x.num_tokens()) % x.num_planes() == 0;
+    y.data()[row * y.channels() + col] = bias && value_plane ? sum + bias[col] : sum;
+  }
+}
+}  // namespace
+
+template <typename T>
+void lapnet_linear_jet(CudaContext& ctx, ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> weights,
+                       const T* bias, DeviceJetView<T> y) {
+  if constexpr (std::is_same_v<T, float>) {
+    if (ctx.matmul_precision() != MatmulPrecision::kTensorTf32 && !y.empty()) {
+      const auto rows = x.total_size() / x.channels();
+      const auto cols = (y.channels() + kTile - 1) / kTile;
+      const auto blocks = ((rows + kTile - 1) / kTile) * cols;
+      lapnet_linear_tiles<<<static_cast<unsigned int>(blocks), dim3(kTile, kTile), 0, ctx.stream()>>>(
+          x, weights, bias, y, cols);
+      return;
+    }
+  }
+  cuda_linear_jet<T>(ctx, x, weights, bias, y);
+}
+template void lapnet_linear_jet<float>(CudaContext&, ConstDeviceJetView<float>,
+                                       ConstDeviceMatrixView<float>, const float*, DeviceJetView<float>);
+template void lapnet_linear_jet<double>(CudaContext&, ConstDeviceJetView<double>,
+                                        ConstDeviceMatrixView<double>, const double*,
+                                        DeviceJetView<double>);
+}  // namespace detail
+
 template <class T>
 GpuLapNet<T>::GpuLapNet(CudaContext& ctx, const net::LapNetWavefunction& cpu)
     : cpu_(cpu),
@@ -331,7 +381,9 @@ struct GpuLapNet<T>::Evaluation {
     Node y = alloc(b.out_dim, x.x.coord_dim());
     ConstDeviceMatrixView<T> w(params + b.offset, b.in_dim, b.out_dim);
     const T* bias = b.has_bias ? params + b.bias_offset : nullptr;
-    if (x.x.coord_dim() == 0) {
+    if constexpr (std::is_same_v<T, float>) {
+      detail::lapnet_linear_jet<T>(ctx, x.x, w, bias, y.x);
+    } else if (x.x.coord_dim() == 0) {
       // The contiguous primal tape never consumes the placeholder Laplacian plane.
       blas::gemm<T>(ctx, val(x), w, val(y));
       if (bias) cuda_add_bias_jet<T>(ctx, bias, y.x);
@@ -505,7 +557,7 @@ void GpuLapNet<T>::eval_jet_batch(CudaContext& ctx, std::size_t b, const T* r, T
         detail::cuda_eval_orbitals_and_slater_jet_batch<T>(
             ctx, count, cpu_.orbitals_, cpu_.envelope_, cpu_.jastrow_, params, nullptr, 0, y.x, e.ae_local,
             e.rae_local, pos, m, sign ? sign + i : nullptr, log ? log + i : nullptr,
-            grad ? grad + i * 3 * e.n : nullptr, lap ? lap + i : nullptr);
+            grad ? grad + i * 3 * e.n : nullptr, lap ? lap + i : nullptr, 0, std::is_same_v<T, float>);
       });
 }
 
