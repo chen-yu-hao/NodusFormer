@@ -288,6 +288,7 @@ class GpuKfacOptimizer {
   const ferminet::opt::KfacConfig& config() const noexcept { return cfg_; }
   const std::vector<ParamBlockMeta>& blocks() const noexcept { return blocks_; }
 
+  GpuKfacOptimizer clone(CudaContext& ctx) const;
   void download_velocities(CudaContext& ctx, double* host_vel_out) const;
   void upload_velocities(CudaContext& ctx, const double* host_vel_in);
 

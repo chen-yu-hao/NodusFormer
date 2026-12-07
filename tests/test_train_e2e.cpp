@@ -342,7 +342,7 @@ void test_nodusformer_e2e() {
   CHECK(c_rt.network.network_type == "nodusformer" &&
             c_rt.network.nodusformer.embed_dim == 32 &&
             c_rt.network.nodusformer.lowrank_rank == 4 &&
-            c_rt.network.nodusformer.dense_steps.size() == 1,
+            c_rt.network.nodusformer.dense_steps == std::vector<int>{1},
         "NodusFormer JSON round-trip mismatch");
 
   train::Trainer tr(c_rt, quiet_opts(81));

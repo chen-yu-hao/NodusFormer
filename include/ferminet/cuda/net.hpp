@@ -201,6 +201,7 @@ class GpuLapNet final : public GpuWavefunction<T> {
 
  private:
   struct Evaluation;
+  const T* evaluation_params(CudaContext& ctx) const;
   net::LapNetWavefunction cpu_;
   DeviceBuffer<T> d_params_, atoms_, spins_;
 };

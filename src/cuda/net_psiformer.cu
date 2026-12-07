@@ -294,7 +294,7 @@ __global__ void layernorm_vjp_tokens_warp_kernel(const T* X_in,
                                                  T* dX_out,
                                                  T* dy_xh_out,
                                                  std::size_t rows,
-                                                 std::size_t C) {
+                                                 std::size_t C, double eps, bool accumulate) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
   if (row >= rows || C == 0) return;
@@ -314,7 +314,7 @@ __global__ void layernorm_vjp_tokens_warp_kernel(const T* X_in,
     const double u = static_cast<double>(x_r[c]) - mean;
     sum_u2 = fma(u, u, sum_u2);
   }
-  const double s = rsqrt(warp_sum_pf(sum_u2) * inv_c + kLayerNormEps);
+  const double s = rsqrt(warp_sum_pf(sum_u2) * inv_c + eps);
 
   double sum_dxh = 0.0;
   double sum_dxh_xh = 0.0;
@@ -332,7 +332,7 @@ __global__ void layernorm_vjp_tokens_warp_kernel(const T* X_in,
   for (std::size_t c = lane; c < C; c += 32) {
     const double xh = (static_cast<double>(x_r[c]) - mean) * s;
     const double dxh = static_cast<double>(dy_r[c]) * static_cast<double>(scale[c]);
-    dx_r[c] = static_cast<T>(s * (dxh - mean_dxh - xh * mean_dxh_xh));
+    dx_r[c] = (accumulate ? dx_r[c] : T(0)) + static_cast<T>(s * (dxh - mean_dxh - xh * mean_dxh_xh));
   }
 }
 
@@ -586,7 +586,7 @@ void eval_norm_vjp_spring(CudaContext& ctx,
   if (norm_kind == 1) {
     layernorm_vjp_tokens_warp_kernel<T>
         <<<static_cast<unsigned int>((rows * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
-            ln_in.data(), P_params + lnr.off_scale, dY.data(), dX_out.data(), dy_xh, rows, C);
+            ln_in.data(), P_params + lnr.off_scale, dY.data(), dX_out.data(), dy_xh, rows, C, kLayerNormEps, false);
 
     DeviceMatrixView<T> doff_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
     DeviceMatrixView<T> dsc_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
@@ -616,6 +616,40 @@ void eval_norm_vjp_spring(CudaContext& ctx,
 }
 
 }  // namespace
+
+namespace detail {
+template <typename T>
+void layernorm_vjp_walkers(CudaContext& ctx, std::size_t B_c, std::size_t ne,
+                           ConstDeviceMatrixView<T> ln_in, ConstDeviceMatrixView<T> dY,
+                           DeviceMatrixView<T> dX_out, const T* P_params,
+                           std::size_t offset, std::size_t scale, double eps, T* d_grad_params_acc,
+                           DeviceMatrixView<T> spring_dO, bool accumulate) {
+  const std::size_t C = ln_in.cols();
+  DeviceArenaScope scope(ctx.arena());
+  const std::size_t rows = B_c * ne;
+  T* dy_xh = ctx.arena().alloc<T>(rows * C);
+  layernorm_vjp_tokens_warp_kernel<T>
+      <<<static_cast<unsigned int>((rows * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
+          ln_in.data(), P_params + scale, dY.data(), dX_out.data(), dy_xh, rows, C, eps, accumulate);
+
+  DeviceMatrixView<T> doff_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
+  DeviceMatrixView<T> dsc_b = make_device_arena_matrix<T>(ctx.arena(), B_c, C);
+  reduce_ln_params_per_walker_kernel<T>
+      <<<static_cast<unsigned int>((B_c * C + 255) / 256), 256, 0, ctx.stream()>>>(
+          B_c, ne, C, dY.data(), dy_xh, doff_b.data(), dsc_b.data(), spring_dO, offset,
+          scale);
+
+  if (d_grad_params_acc) {
+    detail::commit_per_walker_param_block<T>(ctx, B_c, B_c, doff_b.data(), offset, C, nullptr, d_grad_params_acc, {}, nullptr, 0);
+    detail::commit_per_walker_param_block<T>(ctx, B_c, B_c, dsc_b.data(), scale, C, nullptr, d_grad_params_acc, {}, nullptr, 0);
+  }
+}
+
+template void layernorm_vjp_walkers<float>(CudaContext&, std::size_t, std::size_t, ConstDeviceMatrixView<float>,
+    ConstDeviceMatrixView<float>, DeviceMatrixView<float>, const float*, std::size_t, std::size_t, double, float*, DeviceMatrixView<float>, bool);
+template void layernorm_vjp_walkers<double>(CudaContext&, std::size_t, std::size_t, ConstDeviceMatrixView<double>,
+    ConstDeviceMatrixView<double>, DeviceMatrixView<double>, const double*, std::size_t, std::size_t, double, double*, DeviceMatrixView<double>, bool);
+}  // namespace detail
 
 // =============================================================================
 // GpuPsiformer<T> Construction & Parameter Synchronization
@@ -913,12 +947,12 @@ void GpuPsiformer<T>::eval_log_psi_batch(CudaContext& ctx,
                                          T* d_log_abs) const {
   const std::size_t D = 3 * sys_.num_electrons();
   const std::size_t chunk = this->log_psi_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Forward, 0,
+                      [&](std::size_t b0, std::size_t B_c) {
     eval_log_psi_chunk(ctx, B_c, d_R + b0 * D,
                        (d_sign != nullptr) ? (d_sign + b0) : nullptr,
                        (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr);
-  }
+  });
 }
 
 // =============================================================================
@@ -1043,15 +1077,15 @@ void GpuPsiformer<T>::eval_jet_batch(CudaContext& ctx,
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t chunk = this->jet_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Jet, d_metric_chol_LT != nullptr,
+                      [&](std::size_t b0, std::size_t B_c) {
     eval_jet_chunk(ctx, B_c, d_R + b0 * D,
                    (d_sign != nullptr) ? (d_sign + b0) : nullptr,
                    (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr,
                    (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr,
                    (d_lap_r != nullptr) ? (d_lap_r + b0) : nullptr,
                    (d_metric_chol_LT != nullptr) ? (d_metric_chol_LT + b0 * ne * 9) : nullptr);
-  }
+  });
 }
 
 // =============================================================================
@@ -1371,8 +1405,8 @@ void GpuPsiformer<T>::eval_param_grad_batch_view(CudaContext& ctx,
   const std::size_t chunk = this->vjp_chunk_size_;
 
   const std::size_t D = 3 * sys_.num_electrons();
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Vjp, this->vjp_mode(kfac_stats, d_spring_O_out, d_grad_params_out),
+                      [&](std::size_t b0, std::size_t B_c) {
     DeviceMatrixView<T> O_sub =
         !d_spring_O_out.empty() ? d_spring_O_out.submatrix(b0, 0, B_c, num_params_)
                                 : DeviceMatrixView<T>{};
@@ -1381,7 +1415,7 @@ void GpuPsiformer<T>::eval_param_grad_batch_view(CudaContext& ctx,
                           d_grad_params_out, b0 == 0, O_sub, kfac_stats,
                           (d_sign_out != nullptr) ? (d_sign_out + b0) : nullptr,
                           (d_log_abs_out != nullptr) ? (d_log_abs_out + b0) : nullptr);
-  }
+  });
 }
 
 template <typename T>
@@ -1634,15 +1668,15 @@ double GpuPsiformer<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx,
   const std::size_t chunk = this->vjp_chunk_size_;
 
   double total_loss = 0.0;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Pretrain, d_grad_params_out != nullptr,
+                      [&](std::size_t b0, std::size_t B_c) {
     const T* ta_c =
         (d_target_alpha != nullptr && na > 0) ? (d_target_alpha + b0 * K_state * na * na) : nullptr;
     const T* tb_c =
         (d_target_beta != nullptr && nb > 0) ? (d_target_beta + b0 * K_state * nb * nb) : nullptr;
     total_loss += eval_orbitals_mse_grad_chunk(ctx, B_c, B, d_R + b0 * D, ta_c, tb_c,
                                                d_grad_params_out);
-  }
+  });
   return total_loss;
 }
 

@@ -75,4 +75,9 @@ if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py" F32 F64)
   set_tests_properties(test_cuda_lapnet_jaqmc PROPERTIES
     ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=1;MKL_NUM_THREADS=1")
+
+  add_test(NAME test_cuda_walker_chunks COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_walker_chunks.py")
+  set_tests_properties(test_cuda_walker_chunks PROPERTIES
+    ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
 endif()

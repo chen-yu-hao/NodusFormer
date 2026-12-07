@@ -400,28 +400,51 @@ class DeviceArena {
   DeviceArena& operator=(const DeviceArena&) = delete;
 
   DeviceArena(DeviceArena&& other) noexcept
-      : slabs_(std::move(other.slabs_)), slab_idx_(other.slab_idx_), offset_(other.offset_) {
+      : slabs_(std::move(other.slabs_)), slab_idx_(other.slab_idx_), offset_(other.offset_),
+        live_(other.live_), peak_(other.peak_) {
     other.slab_idx_ = 0;
-    other.offset_ = 0;
+    other.offset_ = other.live_ = other.peak_ = 0;
   }
 
   struct Checkpoint {
     std::size_t slab_idx;
     std::size_t offset;
+    std::size_t live;
   };
 
-  Checkpoint save() const noexcept { return Checkpoint{slab_idx_, offset_}; }
+  Checkpoint save() const noexcept { return Checkpoint{slab_idx_, offset_, live_}; }
 
   void restore(Checkpoint cp) noexcept {
     assert(cp.slab_idx <= slabs_.size());
     slab_idx_ = cp.slab_idx;
     offset_ = cp.offset;
+    live_ = cp.live;
   }
 
   void reset() noexcept {
+    live_ = 0;
     slab_idx_ = 0;
     offset_ = 0;
   }
+
+  std::size_t reusable_bytes() const noexcept {
+    std::size_t available = 0;
+    for (std::size_t i = slab_idx_; i < slabs_.size(); ++i) available += slabs_[i].capacity;
+    return available - offset_;
+  }
+
+  // Nested arena scopes may release their allocations before the walker chunk returns.
+  class Peak {
+   public:
+    explicit Peak(DeviceArena& arena) : arena_(arena), previous_(arena.peak_), start_(arena.live_) {
+      arena_.peak_ = start_;
+    }
+    ~Peak() { arena_.peak_ = std::max(previous_, arena_.peak_); }
+    std::size_t bytes() const { return arena_.peak_ - start_; }
+   private:
+    DeviceArena& arena_;
+    std::size_t previous_, start_;
+  };
 
   void* allocate_bytes(std::size_t bytes, std::size_t align = kCudaAlign) {
     if (bytes == 0) bytes = align;
@@ -433,6 +456,8 @@ class DeviceArena {
       const std::size_t off = align_up_cuda(offset_, align);
       if (off + bytes <= cur.capacity) {
         void* p = cur.ptr + off;
+        live_ += off + bytes - offset_;
+        peak_ = std::max(peak_, live_);
         offset_ = off + bytes;
         return p;
       }
@@ -440,7 +465,7 @@ class DeviceArena {
         ++slab_idx_;
         offset_ = 0;
       } else {
-        const std::size_t next_cap = std::max(cur.capacity * 2, align_up_cuda(bytes, align));
+        const std::size_t next_cap = std::max(std::min<std::size_t>(cur.capacity * 2, 256ULL << 20), align_up_cuda(bytes, align));
         add_slab(next_cap);
         ++slab_idx_;
         offset_ = 0;
@@ -488,6 +513,7 @@ class DeviceArena {
   std::vector<Slab> slabs_;
   std::size_t slab_idx_ = 0;
   std::size_t offset_ = 0;
+  std::size_t live_ = 0, peak_ = 0;
 };
 
 class DeviceArenaScope {

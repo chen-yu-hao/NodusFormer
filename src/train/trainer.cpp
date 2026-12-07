@@ -461,8 +461,10 @@ void Trainer::build_wavefunction() {
     nf.qk_dim = static_cast<std::size_t>(nc.nodusformer.qk_dim);
     nf.mlp_hidden_dims.assign(nc.nodusformer.mlp_hidden_dims.begin(),
                               nc.nodusformer.mlp_hidden_dims.end());
-    nf.dense_steps.assign(nc.nodusformer.dense_steps.begin(),
-                          nc.nodusformer.dense_steps.end());
+    if (nc.nodusformer.dense_steps) {
+      const auto& steps = *nc.nodusformer.dense_steps;
+      nf.dense_steps.emplace(steps.begin(), steps.end());
+    }
     nf.use_layer_norm = nc.nodusformer.use_layer_norm;
     nf.lowrank_rank = static_cast<std::size_t>(nc.nodusformer.lowrank_rank);
     nf.use_neural_pair_jastrow = nc.nodusformer.use_neural_pair_jastrow;

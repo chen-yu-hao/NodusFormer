@@ -6,6 +6,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <optional>
 
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
@@ -203,7 +204,7 @@ struct NodusFormerArchConfig {
   int heads_dim = 16;
   int qk_dim = 8;
   std::vector<int> mlp_hidden_dims{256};
-  std::vector<int> dense_steps{1, 3};
+  std::optional<std::vector<int>> dense_steps;  ///< Unset derives the schedule from the depth.
   bool use_layer_norm = true;
   int lowrank_rank = 16;
   bool use_neural_pair_jastrow = true;

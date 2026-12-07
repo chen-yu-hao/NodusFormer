@@ -923,10 +923,11 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.nodusformer.pair_jastrow_scale") cfg.network.nodusformer.pair_jastrow_scale = as_dbl();
   else if (key == "network.nodusformer.pair_jastrow_r0") cfg.network.nodusformer.pair_jastrow_r0 = as_dbl();
   else if (key == "network.nodusformer.dense_steps" || key == "network.nodusformer.mlp_hidden_dims") {
-    std::vector<int>& dst = (key == "network.nodusformer.dense_steps")
-                                ? cfg.network.nodusformer.dense_steps
-                                : cfg.network.nodusformer.mlp_hidden_dims;
-    dst.clear();
+    if (key == "network.nodusformer.dense_steps" && raw_val == "null") {
+      cfg.network.nodusformer.dense_steps.reset();
+      return;
+    }
+    std::vector<int> dst;
     std::string cur;
     for (char ch : raw_val) {
       if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ') continue;
@@ -940,6 +941,8 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
       }
     }
     if (!cur.empty()) dst.push_back(std::stoi(cur));
+    if (key == "network.nodusformer.dense_steps") cfg.network.nodusformer.dense_steps = std::move(dst);
+    else cfg.network.nodusformer.mlp_hidden_dims = std::move(dst);
   }
   else if (key.rfind("network.symmetry_projection.", 0) == 0) {
     apply_symmetry_subconfig_path(cfg.network.symmetry_projection, key.substr(28), raw_val);
@@ -1117,9 +1120,12 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     for (const auto& x : v.arr) cfg.network.nodusformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
     return;
   }
-  if (prefix == "network.nodusformer.dense_steps" && v.type == JsonVal::kArr) {
-    cfg.network.nodusformer.dense_steps.clear();
-    for (const auto& x : v.arr) cfg.network.nodusformer.dense_steps.push_back(static_cast<int>(x.num));
+  if (prefix == "network.nodusformer.dense_steps") {
+    if (v.type == JsonVal::kNull) cfg.network.nodusformer.dense_steps.reset();
+    else if (v.type == JsonVal::kArr) {
+      auto& steps = cfg.network.nodusformer.dense_steps.emplace();
+      for (const auto& x : v.arr) steps.push_back(static_cast<int>(x.num));
+    } else throw std::invalid_argument("dense_steps expects an array or null");
     return;
   }
   if (v.type == JsonVal::kArr && v.arr.size() == 3) {
@@ -1327,11 +1333,14 @@ std::string FermiNetConfig::to_json() const {
   for (std::size_t i = 0; i < network.nodusformer.mlp_hidden_dims.size(); ++i) {
     o << (i ? ", " : "") << network.nodusformer.mlp_hidden_dims[i];
   }
-  o << "], \"dense_steps\": [";
-  for (std::size_t i = 0; i < network.nodusformer.dense_steps.size(); ++i) {
-    o << (i ? ", " : "") << network.nodusformer.dense_steps[i];
-  }
-  o << "]},\n";
+  o << "], \"dense_steps\": ";
+  if (network.nodusformer.dense_steps) {
+    o << "[";
+    const auto& steps = *network.nodusformer.dense_steps;
+    for (std::size_t i = 0; i < steps.size(); ++i) o << (i ? ", " : "") << steps[i];
+    o << "]";
+  } else o << "null";
+  o << "},\n";
   o << "    \"symmetry_projection\": ";
   write_symmetry_subconfig_json(o, network.symmetry_projection);
   o << "\n  },\n";

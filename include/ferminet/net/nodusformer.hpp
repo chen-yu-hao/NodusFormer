@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
+#include <optional>
 
 #include "ferminet/net/envelopes.hpp"
 #include "ferminet/net/features.hpp"
@@ -30,7 +31,7 @@ struct NodusFormerConfig {
   std::size_t heads_dim = 16;   ///< Value dim per head (`many_body_dim = num_heads * heads_dim`)
   std::size_t qk_dim = 8;       ///< Query/key dim per head
   std::vector<std::size_t> mlp_hidden_dims{256};
-  std::vector<std::size_t> dense_steps{1, 3};  ///< Empty -> auto-derive `(max(1, L/2-1), L-1)`
+  std::optional<std::vector<std::size_t>> dense_steps;  ///< Unset derives the schedule from the depth.
   bool use_layer_norm = true;   ///< Analytic RMSNorm on 1e and many-body streams
 
   std::size_t lowrank_rank = 16;

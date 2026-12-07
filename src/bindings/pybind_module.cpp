@@ -298,6 +298,12 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
       .def_property_readonly("determinants", [](const PyGpuWavefunction<T>& w) { return w.wf->determinants(); })
       .def_property_readonly("system", [](const PyGpuWavefunction<T>& w) { return w.wf->system(); })
       .def_property_readonly("context", [](const PyGpuWavefunction<T>& w) { return w.ctx; })
+      .def_property_readonly("last_chunk_sizes", [](const PyGpuWavefunction<T>& w) {
+             return w.wf->last_chunk_sizes();
+           }, "Largest chunk used by forward, Jet, VJP and pretraining in the last call to each.")
+      .def("set_workspace_budget", [](PyGpuWavefunction<T>& w, std::size_t bytes) {
+             w.wf->set_workspace_budget(bytes);
+           }, py::arg("bytes"))
       .def("set_chunk_sizes", [](PyGpuWavefunction<T>& w, std::size_t lp, std::size_t jt, std::size_t vj) {
              w.wf->set_chunk_sizes(lp, jt, vj);
            }, py::arg("log_psi_chunk") = 4096, py::arg("jet_chunk") = 256, py::arg("vjp_chunk") = 256)
@@ -491,7 +497,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            }),
            py::arg("cpu_wf"), py::arg("ctx") = nullptr, py::arg("device_id") = 0)
       .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
-                       int qk_dim, std::vector<int> mlp_hidden_dims, std::vector<int> dense_steps,
+                       int qk_dim, std::vector<int> mlp_hidden_dims, std::optional<std::vector<std::size_t>> dense_steps,
                        bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
                        int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
                        double pair_jastrow_r0, int determinants, bool bias_orbitals,
@@ -504,7 +510,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              c.heads_dim = static_cast<std::size_t>(heads_dim);
              c.qk_dim = static_cast<std::size_t>(qk_dim);
              c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
-             c.dense_steps.assign(dense_steps.begin(), dense_steps.end());
+             c.dense_steps = std::move(dense_steps);
              c.use_layer_norm = use_layer_norm;
              c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
              c.use_neural_pair_jastrow = use_neural_pair_jastrow;
@@ -526,7 +532,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
            py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
-           py::arg("dense_steps") = std::vector<int>{}, py::arg("use_layer_norm") = true,
+           py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
            py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
            py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
            py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
@@ -1257,7 +1263,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       m, "NodusFormerWavefunction")
       .def("set_spins", &net::NodusFormerWavefunction::set_spins, py::arg("spins"))
       .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
-                       int qk_dim, std::vector<int> mlp_hidden_dims, std::vector<int> dense_steps,
+                       int qk_dim, std::vector<int> mlp_hidden_dims, std::optional<std::vector<std::size_t>> dense_steps,
                        bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
                        int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
                        double pair_jastrow_r0, int determinants, bool bias_orbitals,
@@ -1270,7 +1276,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.heads_dim = static_cast<std::size_t>(heads_dim);
              c.qk_dim = static_cast<std::size_t>(qk_dim);
              c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
-             c.dense_steps.assign(dense_steps.begin(), dense_steps.end());
+             c.dense_steps = std::move(dense_steps);
              c.use_layer_norm = use_layer_norm;
              c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
              c.use_neural_pair_jastrow = use_neural_pair_jastrow;
@@ -1290,7 +1296,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
            py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
-           py::arg("dense_steps") = std::vector<int>{}, py::arg("use_layer_norm") = true,
+           py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
            py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
            py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
            py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
@@ -2368,7 +2374,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
 
   py::class_<cuda::CudaTrainerRunner>(m, "GpuTrainer")
       .def(py::init([](const opt::FermiNetConfig& cfg, const std::string& precision, int device_id,
-                       std::uint64_t seed, bool verbose, bool write_outputs, int print_every) {
+                       std::uint64_t seed, bool verbose, bool write_outputs, int print_every, std::size_t workspace_mib) {
              cuda::GpuTrainerOptions o;
              o.seed = seed;
              o.device_id = device_id;
@@ -2376,11 +2382,14 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              o.verbose = verbose;
              o.write_outputs = write_outputs;
              o.print_every = print_every;
+             if (workspace_mib > (std::numeric_limits<std::size_t>::max() >> 20))
+               throw std::invalid_argument("workspace_mib is too large");
+             o.workspace_bytes = workspace_mib << 20;
              return std::make_unique<cuda::CudaTrainerRunner>(cfg, o);
            }),
            py::arg("config"), py::arg("precision") = "fp32", py::arg("device_id") = 0,
            py::arg("seed") = 42, py::arg("verbose") = true, py::arg("write_outputs") = false,
-           py::arg("print_every") = 10)
+           py::arg("print_every") = 10, py::arg("workspace_mib") = 0)
       .def("set_scf", [](cuda::CudaTrainerRunner& t, std::shared_ptr<ham::ScfWavefunction> scf) {
              t.set_scf_spec(scf->spec());
            }, py::arg("scf_wavefunction"))

@@ -65,6 +65,14 @@ trainer.burn_in(200)
 hist = trainer.run(1000)
 ```
 
+### CUDA walker scheduling
+
+Older native configuration dumps used `[]` for an automatic dense-step schedule. To restore a checkpoint created with that convention, remove `network.nodusformer.dense_steps` or set it to `null`. New configurations use `[]` for zero dense-query layers.
+
+The external batch size sets the number of walkers. Forward, Jet, parameter-gradient and pretraining evaluations choose their internal chunks separately. The first walker of a new evaluation mode contributes to the result and measures peak device-arena use. Later chunks use that measurement and the available GPU memory. KFAC statistics and weighted gradients retain the full-batch normalization.
+
+Use `--gpu-workspace-mib=1024` or Python `workspace_mib=1024` to target 1 GiB of chunk scratch. The scheduler also reserves headroom for the CUDA runtime and other allocations. A single walker is the minimum allocation unit. On a bound GPU wavefunction, `last_chunk_sizes` reports the largest forward, Jet, VJP and pretraining chunk actually used in the most recent call to each phase.
+
 ### Python local energy
 
 The public `nodusformer` factories run the native forward Laplacian. A CUDA build with a visible GPU selects `GpuNodusFormerF32` and `GpuLocalEnergyF32`. CPU execution selects the C++ `NodusFormerWavefunction` and `LocalEnergyEvaluator` in FP64. Run `python python/example_native.py` from the repository root after building `ferminet_cpp_py` for the same Python interpreter.

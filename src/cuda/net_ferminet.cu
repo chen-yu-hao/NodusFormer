@@ -1041,12 +1041,12 @@ void GpuFermiNet<T>::eval_log_psi_batch(CudaContext& ctx,
                                         T* d_log_abs) const {
   const std::size_t D = 3 * sys_.num_electrons();
   const std::size_t chunk = this->log_psi_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Forward, 0,
+                      [&](std::size_t b0, std::size_t B_c) {
     eval_log_psi_chunk(ctx, B_c, d_R + b0 * D,
                        (d_sign != nullptr) ? (d_sign + b0) : nullptr,
                        (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr);
-  }
+  });
 }
 
 // =============================================================================
@@ -1307,15 +1307,15 @@ void GpuFermiNet<T>::eval_jet_batch(CudaContext& ctx,
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t chunk = this->jet_chunk_size_;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Jet, d_metric_chol_LT != nullptr,
+                      [&](std::size_t b0, std::size_t B_c) {
     eval_jet_chunk(ctx, B_c, d_R + b0 * D,
                    (d_sign != nullptr) ? (d_sign + b0) : nullptr,
                    (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr,
                    (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr,
                    (d_lap_r != nullptr) ? (d_lap_r + b0) : nullptr,
                    (d_metric_chol_LT != nullptr) ? (d_metric_chol_LT + b0 * ne * 9) : nullptr);
-  }
+  });
 }
 
 // =============================================================================
@@ -1873,8 +1873,8 @@ void GpuFermiNet<T>::eval_param_grad_batch_view(CudaContext& ctx,
   }
 
   const std::size_t D = 3 * sys_.num_electrons();
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Vjp, this->vjp_mode(kfac_stats, d_spring_O_out, d_grad_params_out),
+                      [&](std::size_t b0, std::size_t B_c) {
     DeviceMatrixView<T> O_sub =
         !d_spring_O_out.empty() ? d_spring_O_out.submatrix(b0, 0, B_c, num_params_)
                                 : DeviceMatrixView<T>{};
@@ -1883,7 +1883,7 @@ void GpuFermiNet<T>::eval_param_grad_batch_view(CudaContext& ctx,
                           d_grad_params_out, b0 == 0, O_sub, kfac_stats,
                           (d_sign_out != nullptr) ? (d_sign_out + b0) : nullptr,
                           (d_log_abs_out != nullptr) ? (d_log_abs_out + b0) : nullptr);
-  }
+  });
 }
 
 template <typename T>
@@ -2363,15 +2363,15 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx,
   const std::size_t chunk = this->vjp_chunk_size_;
 
   double total_loss = 0.0;
-  for (std::size_t b0 = 0; b0 < B; b0 += chunk) {
-    const std::size_t B_c = std::min(chunk, B - b0);
+  this->walker_chunks(ctx, B, chunk, this->Pretrain, d_grad_params_out != nullptr,
+                      [&](std::size_t b0, std::size_t B_c) {
     const T* ta_c =
         (d_target_alpha != nullptr && na > 0) ? (d_target_alpha + b0 * K_state * na * na) : nullptr;
     const T* tb_c =
         (d_target_beta != nullptr && nb > 0) ? (d_target_beta + b0 * K_state * nb * nb) : nullptr;
     total_loss += eval_orbitals_mse_grad_chunk(ctx, B_c, B, d_R + b0 * D, ta_c, tb_c,
                                                d_grad_params_out);
-  }
+  });
   return total_loss;
 }
 

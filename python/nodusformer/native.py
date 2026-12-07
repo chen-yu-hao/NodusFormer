@@ -51,7 +51,7 @@ def _parameter_leaves(tree):
 
 
 class _NativeNodusFormer:
-    def __init__(self, nspins, charges, device, precision, device_id, options):
+    def __init__(self, nspins, charges, device, precision, device_id, workspace_mib, options):
         self._fc = fc = _bindings()
         if device not in ('auto', 'cuda', 'cpu'):
             raise ValueError("device must be 'auto', 'cuda' or 'cpu'")
@@ -69,6 +69,9 @@ class _NativeNodusFormer:
         self._nspins = tuple(nspins)
         self._charges = np.array(charges, dtype=np.float64, copy=True)
         self._canonical_spins = np.repeat([1., -1.], self._nspins)
+        self._workspace_bytes = workspace_mib << 20
+        if self._workspace_bytes < 0:
+            raise ValueError("workspace_mib must be nonnegative")
         self._options = options
         self._atoms = self._spins = self._wf = self._ham = None
         self._initial_params = self._uploaded = None
@@ -92,6 +95,8 @@ class _NativeNodusFormer:
         return params
 
     def _prepare(self, params, atoms, spins, charges):
+        if params is None:
+            raise TypeError("params must be initialized network parameters")
         if charges is not None and not np.array_equal(charges, self._charges):
             raise ValueError('walker charges must match the network charges')
         atoms = np.asarray(atoms, dtype=np.float64)
@@ -108,6 +113,7 @@ class _NativeNodusFormer:
                 else:
                     wf = fc.GpuNodusFormerF32(wf, ctx=self._ctx)
                     ham = fc.GpuLocalEnergyF32(system, ctx=self._ctx)
+                wf.set_workspace_budget(self._workspace_bytes)
             self._wf, self._ham = wf, ham
             self._atoms = atoms.copy()
             self._spins = self._canonical_spins.copy()
@@ -124,21 +130,32 @@ class _NativeNodusFormer:
             # Only the bytes-backed array from init() is safe to cache by identity.
             self._uploaded = params if params is self._initial_params else None
 
+    def _walkers(self, positions):
+        positions = np.asarray(positions)
+        width = 3 * sum(self._nspins)
+        if positions.ndim == 1 and positions.shape == (width,):
+            return positions.reshape(1, width), True
+        if positions.ndim == 2 and positions.shape[1] == width:
+            return positions, False
+        raise ValueError(f'positions must have shape ({width},) or (batch, {width})')
+
     def apply(self, params, positions, spins, atoms, charges):
+        positions, single = self._walkers(positions)
         with self._lock:
             self._prepare(params, atoms, spins, charges)
             sign, logabs = self._wf.log_psi(positions)
-        return (sign[0], logabs[0]) if np.ndim(positions) == 1 else (sign, logabs)
+        return (sign[0], logabs[0]) if single else (sign, logabs)
 
     def local_energy(self, params, positions, atoms, spins=None, charges=None):
         """Evaluate one flat walker or a batch of walkers for the same molecule."""
+        positions, single = self._walkers(positions)
         with self._lock:
             self._prepare(params, atoms, spins, charges)
             values = self._ham.local_energy(self._wf, positions)
-        return values[0] if np.ndim(positions) == 1 else values
+        return values[0] if single else values
 
 
-def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0, **options):
+def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0, workspace_mib=0, **options):
     """Select native CUDA when available, with native FP64 CPU execution otherwise."""
     if options.pop('ndim', 3) != 3 or options.pop('lattice', None) is not None:
         raise ValueError('Native NodusFormer requires an open-boundary 3D system')
@@ -152,7 +169,7 @@ def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device
         options.pop('dense_steps', None)
     if options.get('envelope') is None:
         options.pop('envelope', None)
-    return _NativeNodusFormer(nspins, charges, device, precision, device_id, options)
+    return _NativeNodusFormer(nspins, charges, device, precision, device_id, workspace_mib, options)
 
 
 def make_nodusformer_local_energy(f, charges, nspins):
