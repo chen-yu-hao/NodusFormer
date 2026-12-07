@@ -929,6 +929,45 @@ __global__ void merge_jet_heads_kernel(const T* src,
   dst[idx] = src[src_idx];
 }
 
+// Assign one CTA tile to a (walker, head). The dense and interleaved
+// layouts both have contiguous head channels, so aligned heads move in
+// 16-byte transactions and no per-element walker/plane division is needed.
+template <class Pack, bool Merge>
+__global__ void transpose_head_tiles(const Pack* src, Pack* dst, int heads, int width,
+                                      std::size_t rows, std::size_t tiles) {
+  const std::size_t hbatch = blockIdx.x / tiles;
+  const std::size_t elem = (blockIdx.x - hbatch * tiles) * blockDim.x + threadIdx.x;
+  if (elem >= rows * width) return;
+  const std::size_t row = elem / width;
+  const std::size_t headmajor = hbatch * rows * width + elem;
+  const std::size_t interleaved = ((hbatch / heads * rows + row) * heads + hbatch % heads) * width
+                                  + elem % width;
+  if constexpr (Merge) dst[interleaved] = src[headmajor];
+  else dst[headmajor] = src[interleaved];
+}
+
+template <bool Merge, class T>
+void transpose_attention_heads(CudaContext& ctx, DeviceJetView<T> combined, DeviceJetView<T> split) {
+  const auto batch = combined.batch_size();
+  const auto heads = split.batch_size() / batch;
+  const auto width = split.channels();
+  const auto rows = combined.num_planes() * combined.num_tokens();
+  const T* src = Merge ? split.data() : combined.data();
+  T* dst = Merge ? combined.data() : split.data();
+  const auto launch = [&](auto* packed_dst, const auto* packed_src) {
+    using Pack = std::remove_pointer_t<decltype(packed_dst)>;
+    const auto packed_width = width / (sizeof(Pack) / sizeof(T));
+    const auto tiles = (rows * packed_width + 255) / 256;
+    transpose_head_tiles<Pack, Merge><<<batch * heads * tiles, 256, 0, ctx.stream()>>>(
+        packed_src, packed_dst, heads, packed_width, rows, tiles);
+  };
+  if (width % (sizeof(uint4) / sizeof(T)) == 0) {
+    launch(reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src));
+  } else {
+    launch(dst, src);
+  }
+}
+
 template <typename T>
 __global__ void copy_or_accum_2d_kernel(const T* __restrict__ src,
                                         std::size_t src_ld,
@@ -2382,7 +2421,6 @@ void cuda_attention_jet_impl(CudaContext& ctx,
                         DeviceJetView<T> out, bool accumulate) {
   const std::size_t B = query.batch_size();
   const std::size_t D = query.coord_dim();
-  const std::size_t planes = D + 2;
   const std::size_t T_q = query.num_tokens();
   const std::size_t T_kv = key.num_tokens();
   const std::size_t qkv_dim = num_heads * head_dim;
@@ -2404,17 +2442,9 @@ void cuda_attention_jet_impl(CudaContext& ctx,
   DeviceJetView<T> Kh = make_device_arena_jet<T>(ctx.arena(), B_eff, D, T_kv, head_dim);
   DeviceJetView<T> Vh = make_device_arena_jet<T>(ctx.arena(), B_eff, D, T_kv, head_dim);
 
-  const std::size_t tot_q = B * planes * T_q * qkv_dim;
-  const std::size_t tot_kv = B * planes * T_kv * qkv_dim;
-  split_jet_heads_kernel<T>
-      <<<static_cast<unsigned int>((tot_q + 255) / 256), 256, 0, ctx.stream()>>>(
-          Q.data(), Qh.data(), B, planes, T_q, num_heads, head_dim);
-  split_jet_heads_kernel<T>
-      <<<static_cast<unsigned int>((tot_kv + 255) / 256), 256, 0, ctx.stream()>>>(
-          K.data(), Kh.data(), B, planes, T_kv, num_heads, head_dim);
-  split_jet_heads_kernel<T>
-      <<<static_cast<unsigned int>((tot_kv + 255) / 256), 256, 0, ctx.stream()>>>(
-          V.data(), Vh.data(), B, planes, T_kv, num_heads, head_dim);
+  transpose_attention_heads<false>(ctx, Q, Qh);
+  transpose_attention_heads<false>(ctx, K, Kh);
+  transpose_attention_heads<false>(ctx, V, Vh);
 
   DeviceJetView<T> S = make_device_arena_jet<T>(ctx.arena(), B_eff, D, T_q, T_kv);
   DeviceJetView<T> P = make_device_arena_jet<T>(ctx.arena(), B_eff, D, T_q, T_kv);
@@ -2426,9 +2456,7 @@ void cuda_attention_jet_impl(CudaContext& ctx,
   cuda_matmul_jet_batched<T>(ctx, P, Vh, blas::Transpose::kNoTrans, T(1), Ah);
 
   DeviceJetView<T> attn_concat = make_device_arena_jet<T>(ctx.arena(), B, D, T_q, qkv_dim);
-  merge_jet_heads_kernel<T>
-      <<<static_cast<unsigned int>((tot_q + 255) / 256), 256, 0, ctx.stream()>>>(
-          Ah.data(), attn_concat.data(), B, planes, T_q, num_heads, head_dim);
+  transpose_attention_heads<true>(ctx, attn_concat, Ah);
 
   if (accumulate) {
     auto out_matrix = out.stacked_matrix();
