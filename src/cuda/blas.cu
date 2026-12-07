@@ -67,6 +67,19 @@ __global__ void transpose_square_kernel(const T* src, T* dst, std::size_t N, std
   dst[r * ld_dst + c] = src[c * N + r];
 }
 
+constexpr std::size_t kSplitGemmWidth = 256;
+
+// Sum independent K slices in double, applying alpha and beta only once.
+__global__ void finish_split_gemm(const float* partials, std::size_t count,
+                                  float alpha, float beta, float* output, std::size_t ld) {
+  constexpr std::size_t width = kSplitGemmWidth;
+  const std::size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  double product = 0.0;
+  for (std::size_t b = 0; b < count; ++b) product += partials[b * width * width + i];
+  float& value = output[(i / width) * ld + i % width];
+  value = static_cast<float>(alpha * product + (beta == 0.0f ? 0.0 : double(beta) * value));
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -178,6 +191,29 @@ void gemm<float>(CudaContext& ctx,
     const std::size_t blocks = (M * N + 255) / 256;
     scale_2d_kernel<float><<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(
         d_C, M, N, ldc, beta);
+    return;
+  }
+  // A100 wide linear-layer gradients and 256-channel KFAC covariance blocks.
+  if (ctx.props().major == 8 && ctx.props().minor == 0 &&
+      ctx.matmul_precision() != MatmulPrecision::kTensorTf32 && alpha != 0.0f &&
+      trans_a == Transpose::kTrans && trans_b == Transpose::kNoTrans &&
+      M == kSplitGemmWidth && N == kSplitGemmWidth && K >= 8192 && K <= 16384) {
+    constexpr std::size_t slice = 256;
+    const std::size_t batches = K / slice;
+    const std::size_t tail = K % slice;
+    const std::size_t count = batches + (tail != 0);
+    DeviceArenaScope scope(ctx.arena());
+    float* parts = ctx.arena().alloc<float>(count * M * N);
+    const float one = 1.0f, zero = 0.0f;
+    FERMINET_CUBLAS_CHECK(cublasSgemmStridedBatched(
+        ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, N, M, slice, &one, d_B, ldb, slice * ldb,
+        d_A, lda, slice * lda, &zero, parts, N, M * N, batches));
+    if (tail != 0) {
+      const std::size_t first = batches * slice;
+      gemm<float>(ctx, trans_a, trans_b, M, N, tail, 1.0f,
+                  d_A + first * lda, lda, d_B + first * ldb, ldb, 0.0f, parts + batches * M * N, N);
+    }
+    finish_split_gemm<<<M * N / 256, 256, 0, ctx.stream()>>>(parts, count, alpha, beta, d_C, ldc);
     return;
   }
   // Row-major C = opA(A) * opB(B)  <=>  Col-major C^T = opB(B)^T * opA(A)^T:
