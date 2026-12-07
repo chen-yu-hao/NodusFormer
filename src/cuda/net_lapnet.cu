@@ -258,7 +258,7 @@ struct GpuLapNet<T>::Evaluation {
   Node alloc(int width, int d) {
     // The primal tape uses contiguous [B*N,C] matrices; derivative Jets are [B,D+2,N,C].
     return {
-        make_device_arena_jet<T>(ctx.arena(), d ? count : 1, d, d ? n : count * n, width, true,
+        make_device_arena_jet<T>(ctx.arena(), d ? count : 1, d, d ? n : count * n, width, d == 0,
                                  ctx.stream()),
         record ? make_device_arena_matrix<T>(ctx.arena(), count * n, width, true, ctx.stream()) : Mat{}};
   }
@@ -297,7 +297,7 @@ struct GpuLapNet<T>::Evaluation {
     return y;
   }
   Node residual(Node x, Node update, bool tanh) {
-    Node y = alloc(cpu.width_, x.x.coord_dim());
+    Node y = x.x.coord_dim() ? x : alloc(cpu.width_, x.x.coord_dim());
     if (tanh) cuda_tanh_jet<T>(ctx, update.x, update.x);
     cuda_add_jet<T>(ctx, x.x, update.x, y.x);
     if (record)
@@ -362,11 +362,22 @@ struct GpuLapNet<T>::Evaluation {
       expand_local<<<grid(dense.x.total_size()), 128, 0, ctx.stream()>>>(local.x, dense.x);
     }
     for (const auto& l : cpu.layers_) {
+      // During coordinate differentiation both residual streams update their
+      // persistent storage in place. Only the parameter VJP keeps a tape.
+      const auto layer_start = ctx.arena().save();
+      // Keep the FP32 primal projection shape stable near determinant nodes.
+      const bool project_local = jet && std::is_same_v<T, double> && &l == &cpu.layers_.front();
       Node qk = linear(norm(local, l.qk_norm), l.qk);
-      Node v = linear(norm(dense, l.value_norm), l.value);
+      Node v = linear(norm(project_local ? local : dense, l.value_norm), l.value);
+      if (project_local) {
+        Node full = alloc(cpu.width_, 3 * n);
+        expand_local<<<grid(full.x.total_size()), 128, 0, ctx.stream()>>>(v.x, full.x);
+        v = full;
+      }
       dense = residual(dense, linear(attention(qk, v), l.output), false);
       dense = residual(dense, linear(norm(dense, l.post_norm), l.update), true);
       for (auto id : l.local) local = residual(local, linear(local, id), true);
+      if (jet) ctx.arena().restore(layer_start);
     }
     return dense;
   }
