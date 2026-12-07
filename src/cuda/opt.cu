@@ -3763,7 +3763,6 @@ void GpuKfacOptimizer<T>::project_batch_to_eigenbasis(CudaContext& ctx,
       DeviceArenaScope scope(ctx.arena());
       T* d_V = ctx.arena().alloc<T>(M * tot);
       T* d_tmp = ctx.arena().alloc<T>(M * tot);
-      T* d_U = ctx.arena().alloc<T>(M * tot);
       const unsigned int x_blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
       const dim3 grid(x_blk, static_cast<unsigned int>(M));
       pack_dense_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
@@ -3774,10 +3773,10 @@ void GpuKfacOptimizer<T>::project_batch_to_eigenbasis(CudaContext& ctx,
       // 2. Left-multiply each `[d_a, d_g]` by `Q_A^T` in ONE strided-batched GEMM:
       blas::gemm_strided_batched<T>(
           ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g, sk.d_a, T(1),
-          sk.d_eig_q_a.data(), sk.d_a, 0LL, d_tmp, sk.d_g, static_cast<long long>(tot), T(0), d_U,
+          sk.d_eig_q_a.data(), sk.d_a, 0LL, d_tmp, sk.d_g, static_cast<long long>(tot), T(0), d_V,
           sk.d_g, static_cast<long long>(tot), M);
       unpack_dense_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-          d_U, M, m.offset, m.bias_offset, m.has_bias, m.in_dim, m.out_dim, d_U_out);
+          d_V, M, m.offset, m.bias_offset, m.has_bias, m.in_dim, m.out_dim, d_U_out);
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
       const std::size_t n_atoms = st.kron.size();
       const std::size_t n_orb = m.out_dim / 3;
@@ -3788,7 +3787,6 @@ void GpuKfacOptimizer<T>::project_batch_to_eigenbasis(CudaContext& ctx,
         DeviceArenaScope scope(ctx.arena());
         T* d_V = ctx.arena().alloc<T>(M * tot);
         T* d_tmp = ctx.arena().alloc<T>(M * tot);
-        T* d_U = ctx.arena().alloc<T>(M * tot);
         const unsigned int x_blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
         const dim3 grid(x_blk, static_cast<unsigned int>(M));
         pack_qmc_atom_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
@@ -3797,10 +3795,10 @@ void GpuKfacOptimizer<T>::project_batch_to_eigenbasis(CudaContext& ctx,
                       sk.d_g, T(1), d_V, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0), d_tmp, sk.d_g);
         blas::gemm_strided_batched<T>(
             ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g, sk.d_a, T(1),
-            sk.d_eig_q_a.data(), sk.d_a, 0LL, d_tmp, sk.d_g, static_cast<long long>(tot), T(0), d_U,
+            sk.d_eig_q_a.data(), sk.d_a, 0LL, d_tmp, sk.d_g, static_cast<long long>(tot), T(0), d_V,
             sk.d_g, static_cast<long long>(tot), M);
         unpack_qmc_atom_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-            d_U, M, m.offset, n_atoms, j, n_orb, d_U_out);
+            d_V, M, m.offset, n_atoms, j, n_orb, d_U_out);
       }
     }
   }
@@ -6002,14 +6000,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const unsigned int p_blk = static_cast<unsigned int>((P + kBlockThreads - 1) / kBlockThreads);
   const unsigned int r_blk = static_cast<unsigned int>((r + kBlockThreads - 1) / kBlockThreads);
 
-  // Center subsample Jacobian `O_bar_r` (`[r, P]`) -> project `U_proj = O_bar_r * P_k`:
+  // Each Kronecker block packs its parameters before writing its projected columns.
+  // Reuse the centered score matrix for projection and subsequent row whitening.
   T* d_mu = ctx.arena().alloc<T>(P);
-  T* d_O_bar = ctx.arena().alloc<T>(r * P);
-  T* d_U_proj = ctx.arena().alloc<T>(r * P);
   T* d_A_r = ctx.arena().alloc<T>(r * P);
   T* d_G_w = ctx.arena().alloc<T>(r * r);
-  DeviceMatrixView<T> O_bar_v(d_O_bar, r, P, P);
-  DeviceMatrixView<T> U_proj_v(d_U_proj, r, P, P);
   DeviceMatrixView<T> A_r_v(d_A_r, r, P, P);
 
   subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
@@ -6017,10 +6012,10 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
     const dim3 grid(p_blk, static_cast<unsigned int>(r));
     subsample_center_scale_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-        d_O_sub_r_x_p, d_mu, inv_sqrt_r, O_bar_v);
+        d_O_sub_r_x_p, d_mu, inv_sqrt_r, A_r_v);
   }
 
-  curv_.project_batch_to_eigenbasis(ctx, O_bar_v, U_proj_v);
+  curv_.project_batch_to_eigenbasis(ctx, A_r_v, A_r_v);
 
   // Zero-extra-GEMM EKFAC diagonal second-moment EMA + TraceMatched calibration + 1D pi-damping:
   double* d_ekfac_hat = ctx.arena().alloc<double>(P);
@@ -6035,7 +6030,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
           ? std::max(1.0 - std::pow(beta_ek, static_cast<double>(ekfac_step_ + 1)), 1.0e-12)
           : 1.0;
   ekfac_sbatch_and_ema_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-      U_proj_v, d_ekfac_diag_ema_.data(), d_ekfac_hat, beta_ek, 1.0 / bias_ek);
+      A_r_v, d_ekfac_diag_ema_.data(), d_ekfac_hat, beta_ek, 1.0 / bias_ek);
   ++ekfac_step_;
 
   if (cfg_.use_ekfac) {
@@ -6055,7 +6050,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   {
     const dim3 grid(p_blk, static_cast<unsigned int>(r));
     ekspring_scale_rows_by_vec_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-        U_proj_v, d_m_inv_sqrt, A_r_v);
+        A_r_v, d_m_inv_sqrt, A_r_v);
   }
   blas::syrk<T>(ctx, blas::Transpose::kNoTrans, r, P, T(1), d_A_r, P, T(0), d_G_w, r);
 

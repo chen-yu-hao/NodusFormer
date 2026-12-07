@@ -524,6 +524,8 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   const double e_ml = max_rel_or_abs_diff(gpu_lapm.data(), cpu_lapm.data(), B);
 
   // Test 1st-order reverse-mode `eval_val_grad_batch` (both Euclidean & `metric_chol_LT`) vs CPU Jet:
+  // Exercise graph replay after the direct pointer slots have filled.
+  gpu_wf.set_chunk_sizes(0, 0, 2);
   DeviceBuffer<T> d_svg(B), d_lvg(B), d_gvg(B * D), d_svg_m(B), d_lvg_m(B), d_gvg_m(B * D);
   gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_svg.data(), d_lvg.data(), d_gvg.data());
   gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_svg_m.data(), d_lvg_m.data(), d_gvg_m.data(),
@@ -531,6 +533,8 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   const auto gpu_lvg = download_as_double(ctx, d_lvg);
   const auto gpu_gvg = download_as_double(ctx, d_gvg);
   const auto gpu_gvg_m = download_as_double(ctx, d_gvg_m);
+  gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), nullptr, nullptr, d_gvg.data());
+  const auto gpu_grad_only = download_as_double(ctx, d_gvg);
 
   std::vector<double> cpu_lvg(B), cpu_gvg(B * D);
   for (std::size_t b = 0; b < B; ++b) {
@@ -554,6 +558,8 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   CHECK_COND(e_ml < tol, label + " metric lap");
   CHECK_COND(e_vg_l < tol, label + " val_grad log_psi");
   CHECK_COND(e_vg_g < tol, label + " val_grad Euclidean grad_r");
+  CHECK_COND(max_rel_or_abs_diff(gpu_grad_only.data(), cpu_gvg.data(), B * D) < tol,
+             label + " val_grad optional outputs");
   CHECK_COND(e_vg_m < tol, label + " val_grad metric grad_r");
 }
 
