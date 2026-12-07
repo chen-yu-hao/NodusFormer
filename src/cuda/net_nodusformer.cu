@@ -3002,7 +3002,14 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
                        : T(0);
     }
     T u_loc = T(0);
-    T g_loc[4] = {T(0), T(0), T(0), T(0)};
+    constexpr bool symmetric_covariance = DefaultHeadShape && std::is_same_v<T, float>;
+    T g_loc[symmetric_covariance ? 3 : 4]{};
+    // On the 8-channel head, rows wrap around a ring. Distances 1, 2 and 3
+    // cover 24 pairs, distance 4 covers four, and distance 0 is the diagonal.
+    const int cov_row = lane & 7;
+    const int cov_offset = (lane >> 3) & 1;
+    const int cov_cols[3] = {(cov_row + cov_offset) & 7, (cov_row + cov_offset + 2) & 7,
+                             cov_row ^ 4};
 
     // Single fused pass over ALL `ec = 0..D-1`: loads `q_full.grad` ONCE into registers via warp shuffle
     // and computes `out.grad`, `u_bar`, AND `g_cov` simultaneously!
@@ -3013,7 +3020,17 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
       const std::size_t e = active_ec ? (ec / 3) : 0;
       const std::size_t c = active_ec ? (ec % 3) : 0;
       const T* qg_ptr = active_ec ? (q_full.grad_ptr(b, ec) + i * d_qk + qh0) : nullptr;
-      const T my_qg = (active_ec && sub_lane < qk_dim) ? qg_ptr[sub_lane] : T(0);
+      const std::size_t qg_lane = symmetric_covariance ? static_cast<std::size_t>(cov_row) : sub_lane;
+      const T my_qg = (active_ec && qg_lane < qk_dim) ? qg_ptr[qg_lane] : T(0);
+      if constexpr (symmetric_covariance) {
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+          const T other = __shfl_sync(kFullMask, my_qg, cov_cols[k], 16);
+          if (active_ec && (k < 2 || sub_lane < 4)) {
+            g_loc[k] = nf_fma(my_qg, other, g_loc[k]);
+          }
+        }
+      }
       T qg_r[8];
 #pragma unroll
       for (int m = 0; m < 8; ++m) {
@@ -3041,13 +3058,15 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
         if (sub_lane < qk_dim) {
           u_loc = nf_fma(s_sm, my_qg, u_loc);
         }
+        if constexpr (!symmetric_covariance) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
-          if (mn < qk2) {
-            const std::size_t gm = mn / qk_dim;
-            const std::size_t gn = mn % qk_dim;
-            g_loc[k] = nf_fma(qg_r[gm], qg_r[gn], g_loc[k]);
+          for (int k = 0; k < 4; ++k) {
+            const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
+            if (mn < qk2) {
+              const std::size_t gm = mn / qk_dim;
+              const std::size_t gn = mn % qk_dim;
+              g_loc[k] = nf_fma(qg_r[gm], qg_r[gn], g_loc[k]);
+            }
           }
         }
       }
@@ -3056,12 +3075,24 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
     if (sub_id == 0 && sub_lane < qk_dim) {
       u_bar[sub_lane] = u_loc;
     }
+    if constexpr (symmetric_covariance) {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const T g_sum = g_loc[k] + __shfl_xor_sync(kFullMask, g_loc[k], 16);
-      const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
-      if (sub_id == 0 && mn < qk2) {
-        g_cov[mn] = g_sum;
+      for (int k = 0; k < 3; ++k) {
+        const T sum = g_loc[k] + __shfl_xor_sync(kFullMask, g_loc[k], 16);
+        if (sub_id == 0 && (k < 2 || sub_lane < 4)) {
+          const int col = cov_cols[k];
+          g_cov[8 * cov_row + col] = sum;
+          if (col != cov_row) g_cov[8 * col + cov_row] = sum;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const T g_sum = g_loc[k] + __shfl_xor_sync(kFullMask, g_loc[k], 16);
+        const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
+        if (sub_id == 0 && mn < qk2) {
+          g_cov[mn] = g_sum;
+        }
       }
     }
   } else {
