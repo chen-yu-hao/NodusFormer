@@ -2819,6 +2819,17 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
 }
 
 template <typename T>
+void cuda_combine_slater_matrices(CudaContext& ctx, std::size_t walkers, std::size_t determinants,
+                                  std::size_t dims, const double* signs, const double* logs,
+                                  const double* grads, const double* laps, T* sign, T* log,
+                                  T* grad, T* lap) {
+  const auto blocks = static_cast<unsigned int>((walkers + 3) / 4);
+  logdet_matmul_walker_warp_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(
+      walkers, determinants, dims, signs, logs, grads, laps, nullptr, nullptr, sign, log, grad,
+      lap, nullptr);
+}
+
+template <typename T>
 void cuda_slater_slogdet_jet_vjp(CudaContext& ctx,
                                  ConstDeviceJetView<T> A_jet,
                                  std::size_t N,
@@ -3072,6 +3083,8 @@ void cuda_sherman_morrison_row_update_batched(CudaContext& ctx,
       bool);                                                                                       \
   template void cuda_slater_per_matrix_fp64<T>(CudaContext&, ConstDeviceJetView<T>, std::size_t,   \
                                                double*, double*, double*, double*, double*);       \
+  template void cuda_combine_slater_matrices<T>(CudaContext&, std::size_t, std::size_t, std::size_t, \
+      const double*, const double*, const double*, const double*, T*, T*, T*, T*);                  \
   template void cuda_slater_slogdet_jet_vjp<T>(CudaContext&, ConstDeviceJetView<T>, std::size_t,   \
                                                const T*, const T*, T*, T*, T*, T*, T*);            \
   template void cuda_slater_spin_block_slogdet_jet_vjp<T>(                                         \

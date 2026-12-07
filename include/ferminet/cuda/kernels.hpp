@@ -281,6 +281,13 @@ void cuda_attention_vjp(CudaContext& ctx,
 //    & Batched Sherman-Morrison Single-Electron Rank-1 Kernels
 // =============================================================================
 
+/// Combine independently evaluated determinant jets in walker-major order.
+template <typename T>
+void cuda_combine_slater_matrices(CudaContext& ctx, std::size_t walkers, std::size_t determinants,
+                                  std::size_t dims, const double* signs, const double* logs,
+                                  const double* grads, const double* laps, T* sign, T* log,
+                                  T* grad, T* lap);
+
 /// Per-matrix FP64-promoted warp-fused Gauss-Jordan LU + inverse + Forward-Laplacian kernel
 /// across `M_mats` orbital matrices (`A_mats` has `batch_size = M_mats`, `num_tokens = 1`,
 /// `channels = N * N`, `1 <= N <= 32`):
