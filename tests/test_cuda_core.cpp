@@ -879,7 +879,7 @@ double test_kernels_suite(CudaContext& ctx) {
 
   // 3.8 Warp-Fused FP64-Promoted Slater `slogdet` + `logdet_matmul` + `A_bar` VJP
   //     Across ALL required sizes `N = 1, 2, 4, 5, 7, 8, 16` (plus `20` for tier 32!)
-  for (std::size_t N_orb : {1UL, 2UL, 4UL, 5UL, 7UL, 8UL, 16UL, 20UL, 33}) {
+  for (std::size_t N_orb : {1UL, 2UL, 4UL, 5UL, 7UL, 8UL, 16UL, 20UL, 33UL}) {
     for (std::size_t K_det : {1UL, 16UL}) {
       if (N_orb == 20 && K_det == 16) continue;  // N=20 K=1 already exercises <=32 SMEM kernel
       const std::size_t NN = N_orb * N_orb;
