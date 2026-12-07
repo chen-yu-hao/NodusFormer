@@ -239,6 +239,16 @@ void cuda_attention_jet(CudaContext& ctx,
                         std::size_t head_dim,
                         DeviceJetView<T> out);
 
+/// Add the projected self-attention output to the residual, which may alias input.
+template <typename T>
+void cuda_self_attention_add_jet(CudaContext& ctx,
+                                 ConstDeviceJetView<T> input,
+                                 ConstDeviceMatrixView<T> W_q,
+                                 ConstDeviceMatrixView<T> W_k,
+                                 ConstDeviceMatrixView<T> W_v,
+                                 ConstDeviceMatrixView<T> W_out,
+                                 std::size_t num_heads, std::size_t head_dim, DeviceJetView<T> out);
+
 /// Walker-batched Multi-Head Attention Reverse-Mode VJP (`[B * T, C]`), safely supporting
 /// aliased self-attention `d_query == d_key == d_value == dX`!
 template <typename T>
@@ -270,6 +280,13 @@ void cuda_attention_vjp(CudaContext& ctx,
 // 6. Warp-Fused FP64-Promoted Slater `slogdet` + `logdet_matmul` Jet & VJP (`N = 1..32`)
 //    & Batched Sherman-Morrison Single-Electron Rank-1 Kernels
 // =============================================================================
+
+/// Combine independently evaluated determinant jets in walker-major order.
+template <typename T>
+void cuda_combine_slater_matrices(CudaContext& ctx, std::size_t walkers, std::size_t determinants,
+                                  std::size_t dims, const double* signs, const double* logs,
+                                  const double* grads, const double* laps, T* sign, T* log,
+                                  T* grad, T* lap);
 
 /// Per-matrix FP64-promoted warp-fused Gauss-Jordan LU + inverse + Forward-Laplacian kernel
 /// across `M_mats` orbital matrices (`A_mats` has `batch_size = M_mats`, `num_tokens = 1`,
