@@ -42,11 +42,13 @@ MatmulPrecision to_matmul_precision(CudaPrecision p) noexcept {
   switch (p) {
     case CudaPrecision::kFp32:
     case CudaPrecision::kFp64:
-      return MatmulPrecision::kPedanticFp32;
+      return MatmulPrecision::kDefaultFp32;
     case CudaPrecision::kTf32:
       return MatmulPrecision::kTensorTf32;
+    case CudaPrecision::kPedanticFp32:
+      return MatmulPrecision::kPedanticFp32;
   }
-  return MatmulPrecision::kPedanticFp32;
+  return MatmulPrecision::kDefaultFp32;
 }
 
 net::EnvelopeKind parse_envelope_kind(const std::string& name, bool pbc) {
@@ -113,6 +115,7 @@ std::vector<opt::GpuKfacBlockInput<T>> make_kfac_inputs(const DeviceKfacStats<T>
 CudaPrecision parse_cuda_precision(const std::string& s) {
   const std::string n = lower(s);
   if (n == "fp32" || n == "float32" || n == "f32" || n == "single") return CudaPrecision::kFp32;
+  if (n == "pedantic_fp32" || n == "strict_fp32") return CudaPrecision::kPedanticFp32;
   if (n == "fp64" || n == "float64" || n == "f64" || n == "double") return CudaPrecision::kFp64;
   if (n == "tf32" || n == "tensor32") return CudaPrecision::kTf32;
   throw std::invalid_argument("Unknown CUDA precision '" + s + "' (expected fp32, fp64, or tf32)");
@@ -123,6 +126,7 @@ const char* cuda_precision_name(CudaPrecision p) noexcept {
     case CudaPrecision::kFp32: return "fp32";
     case CudaPrecision::kFp64: return "fp64";
     case CudaPrecision::kTf32: return "tf32";
+    case CudaPrecision::kPedanticFp32: return "pedantic_fp32";
   }
   return "fp32";
 }
@@ -666,8 +670,15 @@ void GpuTrainer<T>::build_wavefunction() {
 
     // Scale internal auto-chunking conservatively with electron count so peak arena usage stays < 4 GiB:
     const std::size_t ne = sys_.num_electrons();
-    const std::size_t jet_chunk = (ne >= 14) ? 128 : 256;
-    const std::size_t vjp_chunk = (ne >= 14) ? 128 : 256;
+    std::size_t jet_chunk = (ne >= 14) ? 128 : 256;
+    std::size_t vjp_chunk = (ne >= 14) ? 128 : 256;
+    if (nodusformer) {
+      jet_chunk = (ne >= 48) ? 128 : ((ne >= 24) ? 256 : ((ne >= 14) ? 512 : 1024));
+      vjp_chunk = (ne >= 48) ? 256 : ((ne >= 24) ? 512 : 1024);
+    } else if (opts_.precision == CudaPrecision::kFp32 && !psiformer &&
+               base_wf_->num_params() < 100000) {
+      ctx_.set_matmul_precision(MatmulPrecision::kPedanticFp32);
+    }
     base_wf_->set_chunk_sizes(4096, jet_chunk, vjp_chunk);
 
     if (use_zora && rc.nuclear_singularity) {
@@ -711,6 +722,9 @@ void GpuTrainer<T>::build_wavefunction() {
   jet_fn_ = [wf_ptr](CudaContext& c, std::size_t b, const T* d_r, T* d_s, T* d_la, T* d_g, T* d_lap,
                      const T* d_chol) {
     wf_ptr->eval_jet_batch(c, b, d_r, d_s, d_la, d_g, d_lap, d_chol);
+  };
+  val_grad_fn_ = [wf_ptr](CudaContext& c, std::size_t b, const T* d_r, T* d_s, T* d_la, T* d_g) {
+    wf_ptr->eval_val_grad_batch(c, b, d_r, d_s, d_la, d_g);
   };
 }
 
@@ -1474,7 +1488,7 @@ double GpuTrainer<T>::run_mcmc_step(std::uint64_t step_idx,
   }
   const vmc::SamplerDiagnostics d =
       sampler_->step(ctx_, cfg_.batch_size, d_R_.data(), sampler_state_, log_psi_fn_, jet_fn_,
-                     opts_.seed, step_idx, should_adapt, reuse_cached_psi);
+                     opts_.seed, step_idx, should_adapt, reuse_cached_psi, val_grad_fn_);
   return d.pmove;
 }
 
@@ -2300,6 +2314,7 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   rep.num_threads = 1;  // Single GPU stream
 
   auto time_gpu_ms = [&](const std::function<void()>& fn) {
+    fn();
     fn();
     ctx_.synchronize();
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;

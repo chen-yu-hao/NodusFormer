@@ -16,6 +16,21 @@ namespace ferminet::cuda {
 
 template <typename T>
 void DeviceKfacStats<T>::init(const std::vector<ParamBlockMeta>& blocks) {
+  if (blocks_.size() == blocks.size()) {
+    bool same = true;
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+      const ParamBlockMeta& a = blocks_[bi].meta;
+      const ParamBlockMeta& b = blocks[bi];
+      if (a.offset != b.offset || a.size != b.size || a.kfac_type != b.kfac_type ||
+          a.in_dim != b.in_dim || a.out_dim != b.out_dim || a.has_bias != b.has_bias ||
+          a.repeat_count != b.repeat_count || a.shape != b.shape) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return;
+  }
+
   blocks_.clear();
   blocks_.resize(blocks.size());
   for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
@@ -80,29 +95,136 @@ __global__ void add_const_scalar_kernel(T delta, T* vec, std::size_t n) {
 }
 
 template <typename T>
-__global__ void accum_kfac_diag_from_O_kernel(ConstDeviceMatrixView<T> O_c,
-                                              std::size_t param_offset,
-                                              std::size_t param_size,
-                                              double inv_b_total,
-                                              T* diag_sq_acc,
-                                              T* diag_sum_acc) {
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+__global__ void copy_submat_to_O_kernel(const T* src,
+                                        std::size_t B_c,
+                                        std::size_t cols,
+                                        DeviceMatrixView<T> spring_dO,
+                                        std::size_t col_off) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= B_c * cols) return;
+  const std::size_t b = idx / cols;
+  const std::size_t c = idx % cols;
+  spring_dO(b, col_off + c) = src[idx];
+}
+
+template <typename T>
+__global__ void accum_kfac_diag_from_O_small_kernel(ConstDeviceMatrixView<T> O_c,
+                                                    std::size_t param_offset,
+                                                    std::size_t param_size,
+                                                    double inv_b_total,
+                                                    T* diag_sq_acc,
+                                                    T* diag_sum_acc) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x);
   if (i >= param_size) return;
 
+  const int tid = static_cast<int>(threadIdx.x);
   const std::size_t B_c = O_c.rows();
   const std::size_t col = param_offset + i;
-  double sum_sq = 0.0;
-  double sum_val = 0.0;
-  for (std::size_t b = 0; b < B_c; ++b) {
-    const double g = static_cast<double>(O_c(b, col));
-    sum_sq = fma(g, g, sum_sq);
+
+  T sum_sq = T(0);
+  T sum_val = T(0);
+  for (std::size_t b = static_cast<std::size_t>(tid); b < B_c; b += 256) {
+    const T g = O_c(b, col);
+    if constexpr (std::is_same_v<T, float>) {
+      sum_sq = fmaf(g, g, sum_sq);
+    } else {
+      sum_sq = fma(g, g, sum_sq);
+    }
     sum_val += g;
   }
-  diag_sq_acc[i] =
-      static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * sum_sq);
-  if (diag_sum_acc != nullptr) {
-    diag_sum_acc[i] =
-        static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * sum_val);
+  for (int off = 16; off > 0; off >>= 1) {
+    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    sum_val += __shfl_xor_sync(0xffffffffu, sum_val, off);
+  }
+  __shared__ T s_sq[8];
+  __shared__ T s_val[8];
+  if ((tid & 31) == 0) {
+    s_sq[tid >> 5] = sum_sq;
+    s_val[tid >> 5] = sum_val;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double tot_sq = 0.0;
+    double tot_val = 0.0;
+    for (int w = 0; w < 8; ++w) {
+      tot_sq += static_cast<double>(s_sq[w]);
+      tot_val += static_cast<double>(s_val[w]);
+    }
+    diag_sq_acc[i] =
+        static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * tot_sq);
+    if (diag_sum_acc != nullptr) {
+      diag_sum_acc[i] =
+          static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * tot_val);
+    }
+  }
+}
+
+template <typename T>
+__global__ void accum_kfac_diag_from_O_tiled_kernel(ConstDeviceMatrixView<T> O_c,
+                                                    std::size_t param_offset,
+                                                    std::size_t param_size,
+                                                    double inv_b_total,
+                                                    T* diag_sq_acc,
+                                                    T* diag_sum_acc) {
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * 32 + static_cast<std::size_t>(tx);
+
+  __shared__ T s_sq[8][33];
+  __shared__ T s_val[8][33];
+
+  T sum_sq = T(0);
+  T sum_val = T(0);
+  if (i < param_size) {
+    const std::size_t B_c = O_c.rows();
+    const std::size_t col = param_offset + i;
+    for (std::size_t b = static_cast<std::size_t>(ty); b < B_c; b += 8) {
+      const T g = O_c(b, col);
+      if constexpr (std::is_same_v<T, float>) {
+        sum_sq = fmaf(g, g, sum_sq);
+      } else {
+        sum_sq = fma(g, g, sum_sq);
+      }
+      sum_val += g;
+    }
+  }
+  s_sq[ty][tx] = sum_sq;
+  s_val[ty][tx] = sum_val;
+  __syncthreads();
+
+  if (ty == 0 && i < param_size) {
+    double tot_sq = 0.0;
+    double tot_val = 0.0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      tot_sq += static_cast<double>(s_sq[w][tx]);
+      tot_val += static_cast<double>(s_val[w][tx]);
+    }
+    diag_sq_acc[i] =
+        static_cast<T>(static_cast<double>(diag_sq_acc[i]) + (2.0 * inv_b_total) * tot_sq);
+    if (diag_sum_acc != nullptr) {
+      diag_sum_acc[i] =
+          static_cast<T>(static_cast<double>(diag_sum_acc[i]) + inv_b_total * tot_val);
+    }
+  }
+}
+
+template <typename T>
+inline void launch_accum_kfac_diag_from_O(cudaStream_t stream,
+                                          ConstDeviceMatrixView<T> O_c,
+                                          std::size_t param_offset,
+                                          std::size_t param_size,
+                                          double inv_b_total,
+                                          T* diag_sq_acc,
+                                          T* diag_sum_acc) {
+  if (param_size == 0 || O_c.rows() == 0) return;
+  if (param_size < 32) {
+    accum_kfac_diag_from_O_small_kernel<T><<<static_cast<unsigned int>(param_size), 256, 0, stream>>>(
+        O_c, param_offset, param_size, inv_b_total, diag_sq_acc, diag_sum_acc);
+  } else {
+    const unsigned int n_tiles = static_cast<unsigned int>((param_size + 31) / 32);
+    accum_kfac_diag_from_O_tiled_kernel<T><<<n_tiles, dim3(32, 8), 0, stream>>>(
+        O_c, param_offset, param_size, inv_b_total, diag_sq_acc, diag_sum_acc);
   }
 }
 
@@ -430,14 +552,23 @@ __global__ void build_raw_ae_kernel(std::size_t B_c,
 
   const T* ri = R + (b * nelec + i) * 3;
   const T* aI = atoms + I * 3;
-  const double dx = static_cast<double>(ri[0]) - static_cast<double>(aI[0]);
-  const double dy = static_cast<double>(ri[1]) - static_cast<double>(aI[1]);
-  const double dz = static_cast<double>(ri[2]) - static_cast<double>(aI[2]);
-
-  ae_out[idx * 3 + 0] = static_cast<T>(dx);
-  ae_out[idx * 3 + 1] = static_cast<T>(dy);
-  ae_out[idx * 3 + 2] = static_cast<T>(dz);
-  r_ae_out[idx] = static_cast<T>(sqrt(dx * dx + dy * dy + dz * dz));
+  if constexpr (std::is_same_v<T, float>) {
+    const float dx = ri[0] - aI[0];
+    const float dy = ri[1] - aI[1];
+    const float dz = ri[2] - aI[2];
+    ae_out[idx * 3 + 0] = dx;
+    ae_out[idx * 3 + 1] = dy;
+    ae_out[idx * 3 + 2] = dz;
+    r_ae_out[idx] = sqrtf(dx * dx + dy * dy + dz * dz);
+  } else {
+    const double dx = ri[0] - aI[0];
+    const double dy = ri[1] - aI[1];
+    const double dz = ri[2] - aI[2];
+    ae_out[idx * 3 + 0] = dx;
+    ae_out[idx * 3 + 1] = dy;
+    ae_out[idx * 3 + 2] = dz;
+    r_ae_out[idx] = sqrt(dx * dx + dy * dy + dz * dz);
+  }
 }
 
 template <typename T>
@@ -467,14 +598,23 @@ __global__ void build_raw_ee_kernel(std::size_t B_c,
   // JAX convention: `ee(i, j) = R(j) - R(i)`!
   const T* ri = R + (b * nelec + i) * 3;
   const T* rj = R + (b * nelec + j) * 3;
-  const double vx = static_cast<double>(rj[0]) - static_cast<double>(ri[0]);
-  const double vy = static_cast<double>(rj[1]) - static_cast<double>(ri[1]);
-  const double vz = static_cast<double>(rj[2]) - static_cast<double>(ri[2]);
-
-  ee_out[idx * 3 + 0] = static_cast<T>(vx);
-  ee_out[idx * 3 + 1] = static_cast<T>(vy);
-  ee_out[idx * 3 + 2] = static_cast<T>(vz);
-  r_ee_out[idx] = static_cast<T>(sqrt(vx * vx + vy * vy + vz * vz));
+  if constexpr (std::is_same_v<T, float>) {
+    const float vx = rj[0] - ri[0];
+    const float vy = rj[1] - ri[1];
+    const float vz = rj[2] - ri[2];
+    ee_out[idx * 3 + 0] = vx;
+    ee_out[idx * 3 + 1] = vy;
+    ee_out[idx * 3 + 2] = vz;
+    r_ee_out[idx] = sqrtf(vx * vx + vy * vy + vz * vz);
+  } else {
+    const double vx = rj[0] - ri[0];
+    const double vy = rj[1] - ri[1];
+    const double vz = rj[2] - ri[2];
+    ee_out[idx * 3 + 0] = vx;
+    ee_out[idx * 3 + 1] = vy;
+    ee_out[idx * 3 + 2] = vz;
+    r_ee_out[idx] = sqrt(vx * vx + vy * vy + vz * vz);
+  }
 }
 
 template <typename T>
@@ -978,6 +1118,35 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
     return;
   }
 
+  if constexpr (std::is_same_v<T, float>) {
+    if (!jp.pbc_enabled && jp.enabled == 1) {
+      const float a_anti_f = fabsf(params[jp.off_ee_anti]);
+      const float a_par_f = fabsf(params[jp.off_ee_par]);
+      const float num_par_f = -0.25f * a_par_f * a_par_f;
+      const float num_anti_f = -0.50f * a_anti_f * a_anti_f;
+      const int ne = jp.nelec;
+      const int na = jp.n_alpha;
+      const std::size_t npairs = static_cast<std::size_t>(ne * ne);
+      float j_loc_f = 0.0f;
+      for (std::size_t p = static_cast<std::size_t>(tid); p < npairs; p += 128) {
+        const int i = static_cast<int>(p / static_cast<std::size_t>(ne));
+        const int j = static_cast<int>(p % static_cast<std::size_t>(ne));
+        if (j <= i) continue;
+        const float r = r_ee[b * npairs + p];
+        j_loc_f += ((j < na) == (i < na)) ? (num_par_f / (a_par_f + r))
+                                          : (num_anti_f / (a_anti_f + r));
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        j_loc_f += __shfl_xor_sync(0xffffffffu, j_loc_f, off);
+      }
+      __shared__ float s_wf[4];
+      if ((tid & 31) == 0) s_wf[tid >> 5] = j_loc_f;
+      __syncthreads();
+      if (tid == 0) j_val_out[b] = s_wf[0] + s_wf[1] + s_wf[2] + s_wf[3];
+      return;
+    }
+  }
+
   const bool is_spatial = (jp.enabled == 2);
   const double a_iso = is_spatial ? fabs(static_cast<double>(params[jp.off_ee_iso])) : 0.0;
   const double a_anti = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_anti]));
@@ -1041,17 +1210,124 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
   if (b >= B_c || !jp.enabled) return;
   const int tid = static_cast<int>(threadIdx.x);
 
-  const bool is_spatial = (jp.enabled == 2);
-  const double a_iso = is_spatial ? fabs(static_cast<double>(params[jp.off_ee_iso])) : 0.0;
-  const double a_anti = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_anti]));
-  const double a_par = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_par]));
   const int ne = jp.nelec;
   const int na = jp.n_alpha;
   const std::size_t D = static_cast<std::size_t>(3 * ne);
   const std::size_t npairs = static_cast<std::size_t>(ne * ne);
-
   constexpr int kMaxJastrowNelec = 128;
-  const bool use_buf = (ne <= kMaxJastrowNelec);
+
+  if constexpr (std::is_same_v<T, float>) {
+    if (!jp.pbc_enabled && metric_chol_LT == nullptr && jp.enabled == 1) {
+      const float a_anti_f = fabsf(params[jp.off_ee_anti]);
+      const float a_par_f = fabsf(params[jp.off_ee_par]);
+      const float ca2_par = 0.25f * a_par_f * a_par_f;
+      const float ca2_anti = 0.50f * a_anti_f * a_anti_f;
+      const bool need_grad = (grad_r_inout != nullptr);
+      const bool need_lap = (lap_r_inout != nullptr);
+      const bool use_buf_f = need_grad && (ne <= kMaxJastrowNelec);
+      __shared__ float grad_acc_f[3 * kMaxJastrowNelec];
+      __shared__ float s_val_f[4];
+      __shared__ float s_lap_f[4];
+      if (use_buf_f) {
+        for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) grad_acc_f[d] = 0.0f;
+      }
+      __syncthreads();
+
+      float j_val_f = 0.0f;
+      float j_lap_f = 0.0f;
+      float* gr_out_f = need_grad ? (grad_r_inout + b * D) : nullptr;
+      const std::size_t n_upairs = static_cast<std::size_t>((ne * (ne - 1)) / 2);
+      for (std::size_t up = static_cast<std::size_t>(tid); up < n_upairs; up += 128) {
+        const double nf = static_cast<double>(ne);
+        const double b_q = 2.0 * nf - 1.0;
+        int i = static_cast<int>(floor(
+            0.5 * (b_q - sqrt(fmax(b_q * b_q - 8.0 * static_cast<double>(up), 0.0)))));
+        while ((static_cast<std::size_t>(i + 1) *
+                (2 * static_cast<std::size_t>(ne) - static_cast<std::size_t>(i) - 2)) /
+                   2 <=
+               up) {
+          ++i;
+        }
+        while (i > 0 &&
+               (static_cast<std::size_t>(i) *
+                (2 * static_cast<std::size_t>(ne) - static_cast<std::size_t>(i) - 1)) /
+                       2 >
+                   up) {
+          --i;
+        }
+        const std::size_t row_s =
+            (static_cast<std::size_t>(i) *
+             (2 * static_cast<std::size_t>(ne) - static_cast<std::size_t>(i) - 1)) /
+            2;
+        const int j = i + 1 + static_cast<int>(up - row_s);
+
+        const float* ri = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i)) * 3;
+        const float* rj = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 3;
+        const float ux = rj[0] - ri[0];
+        const float uy = rj[1] - ri[1];
+        const float uz = rj[2] - ri[2];
+        const float r = sqrtf(ux * ux + uy * uy + uz * uz);
+        const bool same_spin = ((j < na) == (i < na));
+        const float alpha = same_spin ? a_par_f : a_anti_f;
+        const float ca2 = same_spin ? ca2_par : ca2_anti;
+        const float inv_apr = 1.0f / (alpha + r);
+        j_val_f -= ca2 * inv_apr;
+        if (need_grad || need_lap) {
+          const float inv_r = (r > 1.0e-20f) ? (1.0f / r) : 0.0f;
+          const float inv_apr2 = inv_apr * inv_apr;
+          const float df = ca2 * inv_apr2;
+          if (need_lap) {
+            const float d2f = -2.0f * ca2 * inv_apr2 * inv_apr;
+            j_lap_f += (r > 1.0e-20f) ? (2.0f * (df * 2.0f * inv_r + d2f)) : 0.0f;
+          }
+          if (need_grad && r > 1.0e-20f) {
+            const float s = df * inv_r;
+            const float gz0 = s * ux, gz1 = s * uy, gz2 = s * uz;
+            if (use_buf_f) {
+              atomicAdd(&grad_acc_f[3 * j + 0], gz0);
+              atomicAdd(&grad_acc_f[3 * j + 1], gz1);
+              atomicAdd(&grad_acc_f[3 * j + 2], gz2);
+              atomicAdd(&grad_acc_f[3 * i + 0], -gz0);
+              atomicAdd(&grad_acc_f[3 * i + 1], -gz1);
+              atomicAdd(&grad_acc_f[3 * i + 2], -gz2);
+            } else {
+              atomicAdd(&gr_out_f[3 * j + 0], gz0);
+              atomicAdd(&gr_out_f[3 * j + 1], gz1);
+              atomicAdd(&gr_out_f[3 * j + 2], gz2);
+              atomicAdd(&gr_out_f[3 * i + 0], -gz0);
+              atomicAdd(&gr_out_f[3 * i + 1], -gz1);
+              atomicAdd(&gr_out_f[3 * i + 2], -gz2);
+            }
+          }
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        j_val_f += __shfl_xor_sync(0xffffffffu, j_val_f, off);
+        j_lap_f += __shfl_xor_sync(0xffffffffu, j_lap_f, off);
+      }
+      if ((tid & 31) == 0) {
+        s_val_f[tid >> 5] = j_val_f;
+        s_lap_f[tid >> 5] = j_lap_f;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        if (log_abs_inout != nullptr) {
+          log_abs_inout[b] += s_val_f[0] + s_val_f[1] + s_val_f[2] + s_val_f[3];
+        }
+        if (lap_r_inout != nullptr) {
+          lap_r_inout[b] += s_lap_f[0] + s_lap_f[1] + s_lap_f[2] + s_lap_f[3];
+        }
+      }
+      if (use_buf_f) {
+        for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
+          gr_out_f[d] += grad_acc_f[d];
+        }
+      }
+      return;
+    }
+  }
+
+  const bool use_buf = (grad_r_inout != nullptr) && (ne <= kMaxJastrowNelec);
   __shared__ double grad_acc[3 * kMaxJastrowNelec];
   __shared__ double s_val[4];
   __shared__ double s_lap[4];
@@ -1059,6 +1335,11 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
     for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) grad_acc[d] = 0.0;
   }
   __syncthreads();
+
+  const bool is_spatial = (jp.enabled == 2);
+  const double a_iso = is_spatial ? fabs(static_cast<double>(params[jp.off_ee_iso])) : 0.0;
+  const double a_anti = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_anti]));
+  const double a_par = is_spatial ? a_iso : fabs(static_cast<double>(params[jp.off_ee_par]));
 
   double j_val = 0.0;
   double j_lap = 0.0;
@@ -1217,11 +1498,48 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
                                                    const T* params,
                                                    const T* ee,
                                                    const T* r_ee,
-                                                   double* dj_anti_b,
-                                                   double* dj_par_b,
+                                                   T* dj_anti_b,
+                                                   T* dj_par_b,
                                                    DeviceMatrixView<T> spring_dO) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B_c) return;
+
+  if constexpr (std::is_same_v<T, float>) {
+    if (!jp.pbc_enabled && jp.enabled == 1) {
+      auto sgn_abs_f = [](float x) -> float { return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); };
+      const float raw_anti_f = params[jp.off_ee_anti];
+      const float raw_par_f = params[jp.off_ee_par];
+      const float a_anti_f = fabsf(raw_anti_f);
+      const float a_par_f = fabsf(raw_par_f);
+      const float s_anti_f = sgn_abs_f(raw_anti_f);
+      const float s_par_f = sgn_abs_f(raw_par_f);
+      const int ne = jp.nelec;
+      const int na = jp.n_alpha;
+      const std::size_t npairs = static_cast<std::size_t>(ne * ne);
+      float dj_anti_f = 0.0f;
+      float dj_par_f = 0.0f;
+      for (int i = 0; i < ne; ++i) {
+        const bool i_up = (i < na);
+        for (int j = i + 1; j < ne; ++j) {
+          const float r = r_ee[b * npairs + static_cast<std::size_t>(i * ne + j)];
+          if ((j < na) == i_up) {
+            const float inv = 1.0f / (a_par_f + r);
+            dj_par_f += -0.25f * s_par_f * a_par_f * (a_par_f + 2.0f * r) * inv * inv;
+          } else {
+            const float inv = 1.0f / (a_anti_f + r);
+            dj_anti_f += -0.50f * s_anti_f * a_anti_f * (a_anti_f + 2.0f * r) * inv * inv;
+          }
+        }
+      }
+      dj_anti_b[b] = dj_anti_f;
+      dj_par_b[b] = dj_par_f;
+      if (!spring_dO.empty()) {
+        spring_dO(b, jp.off_ee_anti) = dj_anti_f;
+        spring_dO(b, jp.off_ee_par) = dj_par_f;
+      }
+      return;
+    }
+  }
 
   auto sgn_abs_d = [](double x) -> double { return (x > 0.0) ? 1.0 : ((x < 0.0) ? -1.0 : 0.0); };
   const bool is_spatial = (jp.enabled == 2);
@@ -1272,8 +1590,8 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
     }
   }
 
-  dj_anti_b[b] = dj_anti;
-  dj_par_b[b] = dj_par;
+  dj_anti_b[b] = static_cast<T>(dj_anti);
+  dj_par_b[b] = static_cast<T>(dj_par);
   if (!spring_dO.empty()) {
     if (is_spatial) {
       spring_dO(b, jp.off_ee_iso) = static_cast<T>(dj_anti);
@@ -1284,34 +1602,6 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
   }
 }
 
-template <typename T>
-__global__ void reduce_jastrow_vjp_kernel(std::size_t B_c,
-                                          int mode,
-                                          std::size_t off_ee_anti,
-                                          std::size_t off_ee_par,
-                                          std::size_t off_ee_iso,
-                                          const double* dj_anti_b,
-                                          const double* dj_par_b,
-                                          const T* upstream_dlog,
-                                          T* grad_params_acc) {
-  if (threadIdx.x > 0 || blockIdx.x > 0) return;
-  double sum_anti = 0.0;
-  double sum_par = 0.0;
-  for (std::size_t b = 0; b < B_c; ++b) {
-    const double w = (upstream_dlog != nullptr) ? static_cast<double>(upstream_dlog[b]) : 1.0;
-    sum_anti = fma(w, dj_anti_b[b], sum_anti);
-    sum_par = fma(w, dj_par_b[b], sum_par);
-  }
-  if (mode == 2) {
-    grad_params_acc[off_ee_iso] =
-        static_cast<T>(static_cast<double>(grad_params_acc[off_ee_iso]) + sum_anti);
-  } else {
-    grad_params_acc[off_ee_anti] =
-        static_cast<T>(static_cast<double>(grad_params_acc[off_ee_anti]) + sum_anti);
-    grad_params_acc[off_ee_par] =
-        static_cast<T>(static_cast<double>(grad_params_acc[off_ee_par]) + sum_par);
-  }
-}
 
 }  // namespace
 
@@ -1375,37 +1665,25 @@ void linear_vjp_chunked(CudaContext& ctx,
                         bool has_bias,
                         DeviceMatrixView<T> spring_dO,
                         std::size_t off_w,
-                        std::size_t off_b) {
+                        std::size_t off_b,
+                        const T* d_walker_weights) {
   if (B_c == 0 || num_tokens == 0) return;
 
   if (kfac_stats == nullptr || blk_idx >= kfac_stats->num_blocks() ||
       !(*kfac_stats)[blk_idx].has_kronecker()) {
     cuda_linear_vjp_batched<T>(ctx, X, B_c, num_tokens, W, dY, dX, dW, d_db, accumulate_params,
-                               accumulate_dx, {}, {}, false, spring_dO, off_w, has_bias, off_b);
+                               accumulate_dx, {}, {}, false, spring_dO, off_w, has_bias, off_b,
+                               T(1), d_walker_weights);
     return;
   }
 
   auto& kp = (*kfac_stats)[blk_idx].kron[0];
-  if (B_c == B_total) {
-    cuda_linear_vjp_batched<T>(ctx, X, B_c, num_tokens, W, dY, dX, dW, d_db, accumulate_params,
-                               accumulate_dx, kp.A_view(), kp.G_view(), has_bias, spring_dO, off_w,
-                               has_bias, off_b);
-    return;
-  }
-
-  DeviceArenaScope scope(ctx.arena());
-  DeviceMatrixView<T> tmp_A = make_device_arena_matrix<T>(ctx.arena(), kp.d_a, kp.d_a);
-  DeviceMatrixView<T> tmp_G = make_device_arena_matrix<T>(ctx.arena(), kp.d_g, kp.d_g);
-  FERMINET_CUDA_CHECK(cudaMemsetAsync(tmp_A.data(), 0, tmp_A.size() * sizeof(T), ctx.stream()));
-  FERMINET_CUDA_CHECK(cudaMemsetAsync(tmp_G.data(), 0, tmp_G.size() * sizeof(T), ctx.stream()));
-
+  const T kfac_scale =
+      (B_total > 0) ? static_cast<T>(static_cast<double>(B_c) / static_cast<double>(B_total))
+                    : T(1);
   cuda_linear_vjp_batched<T>(ctx, X, B_c, num_tokens, W, dY, dX, dW, d_db, accumulate_params,
-                             accumulate_dx, tmp_A, tmp_G, has_bias, spring_dO, off_w, has_bias,
-                             off_b);
-
-  const T w_chunk = static_cast<T>(static_cast<double>(B_c) / static_cast<double>(B_total));
-  blas::axpy<T>(ctx, tmp_A.size(), w_chunk, tmp_A.data(), kp.d_A.data());
-  blas::axpy<T>(ctx, tmp_G.size(), w_chunk, tmp_G.data(), kp.d_G.data());
+                             accumulate_dx, kp.A_view(), kp.G_view(), has_bias, spring_dO, off_w,
+                             has_bias, off_b, kfac_scale, d_walker_weights);
 }
 
 template <typename T>
@@ -1419,9 +1697,41 @@ void accumulate_kfac_diagonals_from_spring_O(CudaContext& ctx,
   for (auto& st : kfac_stats.blocks()) {
     if (!st.has_diagonal() || st.meta.size == 0) continue;
     const std::size_t sz = st.meta.size;
-    accum_kfac_diag_from_O_kernel<T>
-        <<<static_cast<unsigned int>((sz + 255) / 256), 256, 0, ctx.stream()>>>(
-            spring_O_c, st.meta.offset, sz, inv_b, st.d_diag.data(), st.d_diag_sum.data());
+    launch_accum_kfac_diag_from_O<T>(
+        ctx.stream(), spring_O_c, st.meta.offset, sz, inv_b, st.d_diag.data(), st.d_diag_sum.data());
+  }
+}
+
+template <typename T>
+void commit_per_walker_param_block(CudaContext& ctx,
+                                   std::size_t B_c,
+                                   std::size_t B_total,
+                                   const T* d_per_w,
+                                   std::size_t param_offset,
+                                   std::size_t param_size,
+                                   const T* d_walker_weights,
+                                   T* d_grad_params_acc,
+                                   DeviceMatrixView<T> spring_dO,
+                                   DeviceKfacStats<T>* kfac_stats,
+                                   std::size_t blk_idx) {
+  if (B_c == 0 || param_size == 0 || d_per_w == nullptr) return;
+  if (!spring_dO.empty()) {
+    copy_submat_to_O_kernel<T>
+        <<<static_cast<unsigned int>((B_c * param_size + 255) / 256), 256, 0, ctx.stream()>>>(
+            d_per_w, B_c, param_size, spring_dO, param_offset);
+  }
+  if (spring_dO.empty() && kfac_stats != nullptr && blk_idx < kfac_stats->num_blocks() &&
+      (*kfac_stats)[blk_idx].has_diagonal() && B_total > 0) {
+    auto& st = (*kfac_stats)[blk_idx];
+    const double inv_b = 1.0 / static_cast<double>(B_total);
+    ConstDeviceMatrixView<T> pw_view(d_per_w, B_c, param_size, param_size);
+    launch_accum_kfac_diag_from_O<T>(
+        ctx.stream(), pw_view, 0, param_size, inv_b, st.d_diag.data(), st.d_diag_sum.data());
+  }
+  if (d_grad_params_acc != nullptr) {
+    const T* w_ptr = (d_walker_weights != nullptr) ? d_walker_weights : ctx.ones_ptr<T>(B_c);
+    blas::gemv<T>(ctx, blas::Transpose::kTrans, B_c, param_size, T(1), d_per_w, param_size, w_ptr,
+                  T(1), d_grad_params_acc + param_offset);
   }
 }
 
@@ -1611,18 +1921,30 @@ void cuda_eval_jastrow_vjp_batch(CudaContext& ctx,
                                  const T* d_r_ee,
                                  const T* d_upstream_dlog,
                                  T* d_grad_params_acc,
-                                 DeviceMatrixView<T> spring_dO) {
+                                 DeviceMatrixView<T> spring_dO,
+                                 std::size_t B_total,
+                                 DeviceKfacStats<T>* kfac_stats) {
   if (B_c == 0 || !jp.enabled) return;
   DeviceArenaScope scope(ctx.arena());
-  double* d_dj_anti = ctx.arena().alloc<double>(B_c);
-  double* d_dj_par = ctx.arena().alloc<double>(B_c);
+  T* d_dj_anti = ctx.arena().alloc<T>(B_c);
+  T* d_dj_par = ctx.arena().alloc<T>(B_c);
   eval_jastrow_per_walker_vjp_kernel<T>
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, jp, d_params, d_ee, d_r_ee, d_dj_anti, d_dj_par, spring_dO);
-  if (d_grad_params_acc != nullptr) {
-    reduce_jastrow_vjp_kernel<T><<<1, 1, 0, ctx.stream()>>>(
-        B_c, jp.enabled, jp.off_ee_anti, jp.off_ee_par, jp.off_ee_iso, d_dj_anti, d_dj_par,
-        d_upstream_dlog, d_grad_params_acc);
+  const std::size_t b_tot = (B_total > 0) ? B_total : B_c;
+  if (jp.enabled == 2) {
+    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_iso, 1, d_upstream_dlog,
+                                     d_grad_params_acc, {}, kfac_stats,
+                                     static_cast<std::size_t>(-1));
+  } else {
+    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_anti, 1,
+                                     d_upstream_dlog, d_grad_params_acc, {}, kfac_stats,
+                                     spring_dO.empty() ? jp.blk_ee_anti
+                                                       : static_cast<std::size_t>(-1));
+    commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_par, jp.off_ee_par, 1, d_upstream_dlog,
+                                     d_grad_params_acc, {}, kfac_stats,
+                                     spring_dO.empty() ? jp.blk_ee_par
+                                                       : static_cast<std::size_t>(-1));
   }
 }
 
@@ -1634,9 +1956,12 @@ void cuda_eval_jastrow_vjp_batch(CudaContext& ctx,
       CudaContext&, std::size_t, std::size_t, std::size_t, ConstDeviceMatrixView<T>,               \
       ConstDeviceMatrixView<T>, ConstDeviceMatrixView<T>, DeviceMatrixView<T>,                     \
       DeviceMatrixView<T>, T*, bool, bool, DeviceKfacStats<T>*, std::size_t, bool,                 \
-      DeviceMatrixView<T>, std::size_t, std::size_t);                                              \
+      DeviceMatrixView<T>, std::size_t, std::size_t, const T*);                                    \
   template void accumulate_kfac_diagonals_from_spring_O<T>(                                        \
       CudaContext&, std::size_t, std::size_t, ConstDeviceMatrixView<T>, DeviceKfacStats<T>&);      \
+  template void commit_per_walker_param_block<T>(                                                  \
+      CudaContext&, std::size_t, std::size_t, const T*, std::size_t, std::size_t, const T*, T*,    \
+      DeviceMatrixView<T>, DeviceKfacStats<T>*, std::size_t);                                      \
   template void cuda_build_raw_coords_batch<T>(CudaContext&, std::size_t, std::size_t,             \
                                                std::size_t, const T*, const T*, T*, T*, T*, T*);   \
   template void cuda_eval_input_features_primal_batch<T>(                                          \
@@ -1661,7 +1986,7 @@ void cuda_eval_jastrow_vjp_batch(CudaContext& ctx,
       T*);                                                                                         \
   template void cuda_eval_jastrow_vjp_batch<T>(                                                    \
       CudaContext&, std::size_t, const GpuJastrowParams&, const T*, const T*, const T*, const T*,  \
-      T*, DeviceMatrixView<T>);
+      T*, DeviceMatrixView<T>, std::size_t, DeviceKfacStats<T>*);
 
 FERMINET_INSTANTIATE_NET_FEAT_JAS(float)
 FERMINET_INSTANTIATE_NET_FEAT_JAS(double)

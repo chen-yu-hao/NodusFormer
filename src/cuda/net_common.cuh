@@ -70,6 +70,8 @@ struct GpuJastrowParams {
   std::size_t off_ee_anti = 0;
   std::size_t off_ee_par = 0;
   std::size_t off_ee_iso = 0;
+  std::size_t blk_ee_anti = 0;
+  std::size_t blk_ee_par = 0;
   double inv_lattice[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
   double metric[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
 
@@ -86,6 +88,8 @@ struct GpuJastrowParams {
     p.off_ee_anti = s.off_ee_anti;
     p.off_ee_par = s.off_ee_par;
     p.off_ee_iso = s.off_ee_iso;
+    p.blk_ee_anti = s.block_idx_ee_anti;
+    p.blk_ee_par = s.block_idx_ee_par;
     for (int i = 0; i < 9; ++i) {
       p.inv_lattice[i] = s.inv_lattice[static_cast<std::size_t>(i)];
       p.metric[i] = s.metric[static_cast<std::size_t>(i)];
@@ -135,7 +139,8 @@ void linear_vjp_chunked(CudaContext& ctx,
                         bool has_bias,
                         DeviceMatrixView<T> spring_dO,
                         std::size_t off_w,
-                        std::size_t off_b);
+                        std::size_t off_b,
+                        const T* d_walker_weights = nullptr);
 
 /// Accumulate exact per-walker diagonal Fisher (`(2 / B_total) * sum_b O_{b, i}^2`) and mean gradient
 /// (`(1 / B_total) * sum_b O_{b, i}`) for all `Diagonal` / `ScaleShiftDiagonal` blocks in `kfac_stats`
@@ -146,6 +151,21 @@ void accumulate_kfac_diagonals_from_spring_O(CudaContext& ctx,
                                              std::size_t B_total,
                                              ConstDeviceMatrixView<T> spring_O_c,
                                              DeviceKfacStats<T>& kfac_stats);
+
+/// Accumulate a single `[B_c, param_size]` unit-seed (or weighted when `d_walker_weights == nullptr`)
+/// per-walker block sensitivity matrix into `spring_dO`, diagonal `kfac_stats[blk_idx]`, and `d_grad_params_acc`.
+template <typename T>
+void commit_per_walker_param_block(CudaContext& ctx,
+                                   std::size_t B_c,
+                                   std::size_t B_total,
+                                   const T* d_per_w,
+                                   std::size_t param_offset,
+                                   std::size_t param_size,
+                                   const T* d_walker_weights,
+                                   T* d_grad_params_acc,
+                                   DeviceMatrixView<T> spring_dO,
+                                   DeviceKfacStats<T>* kfac_stats,
+                                   std::size_t blk_idx);
 
 // =============================================================================
 // 2. GPU Raw Coordinate & Input Feature Kernels (OBC & PBC, Primal & 5-Plane Jet)
@@ -256,7 +276,9 @@ void cuda_eval_jastrow_vjp_batch(CudaContext& ctx,
                                  const T* d_r_ee,
                                  const T* d_upstream_dlog,
                                  T* d_grad_params_acc,
-                                 DeviceMatrixView<T> spring_dO);
+                                 DeviceMatrixView<T> spring_dO,
+                                 std::size_t B_total = 0,
+                                 DeviceKfacStats<T>* kfac_stats = nullptr);
 
 // =============================================================================
 // 4. GPU Envelope Kernels (Primal, Sparse 5-Plane Jet Fusion, Batched VJP + KFAC)
@@ -291,6 +313,22 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
                                          ConstDeviceJetView<T> rae_loc_5p_all,
                                          DeviceJetView<T> target_jet);
 
+/// Accumulate 1st-order coordinate VJP (`d_grad_r_acc[b, 3 * (row_offset + i_loc) + 0..2] += sum_m dEnv * d(env)/dr`)
+/// for envelope channel `ch_idx` using local 5-plane `ae_loc_5p_all` / `rae_loc_5p_all`.
+template <typename T>
+void cuda_accum_envelope_coord_vjp_batch(CudaContext& ctx,
+                                         std::size_t B_c,
+                                         std::size_t nelec_tot,
+                                         std::size_t row_offset,
+                                         const net::EnvelopeSpec& spec,
+                                         std::size_t ch_idx,
+                                         const T* d_params,
+                                         const T* d_kpoints,
+                                         ConstDeviceJetView<T> ae_loc_5p_all,
+                                         ConstDeviceJetView<T> rae_loc_5p_all,
+                                         ConstDeviceMatrixView<T> dEnv,
+                                         T* d_grad_r_acc);
+
 /// Batched reverse-mode VJP of `Y = X * env` across `B_c` walkers, accumulating `d_grad_params_acc` (`+=` if
 /// `accum_params`), optional `spring_dO` (`[B_c, P]`), and optional `kfac_stats` (`QmcBlockedDense` / `RepeatedDense`).
 template <typename T>
@@ -310,7 +348,8 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
                                           DeviceMatrixView<T> dX_out,
                                           T* d_grad_params_acc,
                                           DeviceMatrixView<T> spring_dO,
-                                          DeviceKfacStats<T>* kfac_stats);
+                                          DeviceKfacStats<T>* kfac_stats,
+                                          const T* d_walker_weights = nullptr);
 
 // =============================================================================
 // 5. Shared GPU Orbital Head + Warp-Slater + Orbital-MSE Pretraining Pipelines
@@ -379,7 +418,8 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
                                              DeviceKfacStats<T>* kfac_stats,
                                              T* d_sign_out,
                                              T* d_log_abs_out,
-                                             std::size_t state_idx = 0);
+                                             std::size_t state_idx = 0,
+                                             const T* d_walker_weights = nullptr);
 
 /// Evaluate batched HF orbital-MSE loss + VJP down to `dh_to_orb_out` (`[B_c * N_e, d_orb_in]`),
 /// accumulating `orbital`, `envelope`, and `jastrow` parameter gradients (`+=` into `d_grad_params_acc`),

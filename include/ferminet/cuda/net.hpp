@@ -299,6 +299,8 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                  net::NodusFormerConfig cfg = {},
                  std::uint64_t init_seed = 42ULL);
 
+  ~GpuNodusFormer() override;
+
   const SystemSpec& system() const noexcept override { return sys_; }
   std::size_t num_states() const noexcept override { return lay_.num_states; }
   bool is_complex() const noexcept override { return false; }
@@ -324,6 +326,14 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                           const T* d_R,
                           T* d_sign,
                           T* d_log_abs) const override;
+
+  void eval_val_grad_batch(CudaContext& ctx,
+                           std::size_t B,
+                           const T* d_R,
+                           T* d_sign,
+                           T* d_log_abs,
+                           T* d_grad_r,
+                           const T* d_metric_chol_LT = nullptr) const override;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t B,
@@ -352,11 +362,37 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                       T* d_grad_params_out) const override;
 
  private:
+  void invalidate_log_psi_graphs() const noexcept;
+
+  void eval_log_psi_chunk_impl(CudaContext& ctx,
+                               DeviceArena& arena,
+                               std::size_t B_c,
+                               const T* d_R_c,
+                               T* d_sign_c,
+                               T* d_log_abs_c) const;
+
   void eval_log_psi_chunk(CudaContext& ctx,
                           std::size_t B_c,
                           const T* d_R_c,
                           T* d_sign_c,
                           T* d_log_abs_c) const;
+
+  void eval_val_grad_chunk_impl(CudaContext& ctx,
+                                DeviceArena& arena,
+                                std::size_t B_c,
+                                const T* d_R_c,
+                                T* d_sign_c,
+                                T* d_log_abs_c,
+                                T* d_grad_c,
+                                const T* d_metric_c) const;
+
+  void eval_val_grad_chunk(CudaContext& ctx,
+                           std::size_t B_c,
+                           const T* d_R_c,
+                           T* d_sign_c,
+                           T* d_log_abs_c,
+                           T* d_grad_c,
+                           const T* d_metric_c) const;
 
   void eval_jet_chunk(CudaContext& ctx,
                       std::size_t B_c,
@@ -399,6 +435,48 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   DeviceBuffer<T> d_atoms_;
   DeviceBuffer<T> d_spins_;
   DeviceBuffer<T> d_kpoints_;
+
+  // Persistent multi-bucket zero-copy CUDA Graph cache for `eval_log_psi_chunk` (MCMC + ECP quad):
+  static constexpr int kNumLogPsiBuckets = 4;
+  static constexpr int kNumDirectSlots = 4;
+  struct DirectLogPsiSlot {
+    cudaGraphExec_t exec = nullptr;
+    const T* r_ptr = nullptr;
+    T* s_ptr = nullptr;
+    T* l_ptr = nullptr;
+  };
+  struct LogPsiGraphBucket {
+    DirectLogPsiSlot direct_slots[kNumDirectSlots]{};
+    cudaGraphExec_t staging_exec = nullptr;
+    cudaStream_t stream = nullptr;
+    MatmulPrecision prec = MatmulPrecision::kPedanticFp32;
+    std::size_t bc = 0;
+    std::size_t state = 0;
+    double scale = 0.0;
+    std::uint64_t last_use = 0;
+    DeviceArena arena{64ULL << 20};
+    DeviceBuffer<T> staging_R;
+    DeviceBuffer<T> staging_sign;
+    DeviceBuffer<T> staging_log;
+  };
+  mutable LogPsiGraphBucket log_psi_buckets_[kNumLogPsiBuckets];
+  mutable std::uint64_t log_psi_lru_tick_ = 0;
+
+  // Persistent zero-copy CUDA Graph cache for fixed-shape `eval_val_grad_chunk` (UNR-MALA / GHMC):
+  struct DirectValGradSlot {
+    cudaGraphExec_t exec = nullptr;
+    const T* r_ptr = nullptr;
+    T* s_ptr = nullptr;
+    T* l_ptr = nullptr;
+    T* g_ptr = nullptr;
+  };
+  mutable DirectValGradSlot val_grad_direct_slots_[kNumDirectSlots]{};
+  mutable cudaStream_t val_grad_graph_stream_ = nullptr;
+  mutable MatmulPrecision val_grad_graph_prec_ = MatmulPrecision::kPedanticFp32;
+  mutable std::size_t val_grad_graph_bc_ = 0;
+  mutable std::size_t val_grad_graph_state_ = 0;
+  mutable double val_grad_graph_scale_ = 0.0;
+  mutable DeviceArena val_grad_graph_arena_;
 };
 
 }  // namespace ferminet::cuda

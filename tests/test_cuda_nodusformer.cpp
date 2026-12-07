@@ -523,8 +523,28 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   const double e_mg = max_rel_or_abs_diff(gpu_gm.data(), cpu_gm.data(), B * D);
   const double e_ml = max_rel_or_abs_diff(gpu_lapm.data(), cpu_lapm.data(), B);
 
-  std::printf("[GPU-FULL %-18s] O=%.2e g=%.2e kfac=%.2e mse=%.2e pre=%.2e mg=%.2e ml=%.2e\n",
-              label.c_str(), e_o, e_g, e_kfac, e_mse, e_pre, e_mg, e_ml);
+  // Test 1st-order reverse-mode `eval_val_grad_batch` (both Euclidean & `metric_chol_LT`) vs CPU Jet:
+  DeviceBuffer<T> d_svg(B), d_lvg(B), d_gvg(B * D), d_svg_m(B), d_lvg_m(B), d_gvg_m(B * D);
+  gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_svg.data(), d_lvg.data(), d_gvg.data());
+  gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_svg_m.data(), d_lvg_m.data(), d_gvg_m.data(),
+                             d_M.data());
+  const auto gpu_lvg = download_as_double(ctx, d_lvg);
+  const auto gpu_gvg = download_as_double(ctx, d_gvg);
+  const auto gpu_gvg_m = download_as_double(ctx, d_gvg_m);
+
+  std::vector<double> cpu_lvg(B), cpu_gvg(B * D);
+  for (std::size_t b = 0; b < B; ++b) {
+    core::ConstMatrixView Rb(h_R.data() + b * D, N, 3);
+    const JetEvalResult jr = cpu_wf.eval_jet(Rb, cpu_gvg.data() + b * D, nullptr, arena);
+    cpu_lvg[b] = jr.psi.log_abs;
+  }
+  const double e_vg_l = max_rel_or_abs_diff(gpu_lvg.data(), cpu_lvg.data(), B);
+  const double e_vg_g = max_rel_or_abs_diff(gpu_gvg.data(), cpu_gvg.data(), B * D);
+  const double e_vg_m = max_rel_or_abs_diff(gpu_gvg_m.data(), cpu_gm.data(), B * D);
+
+  std::printf(
+      "[GPU-FULL %-18s] O=%.2e g=%.2e kfac=%.2e mse=%.2e pre=%.2e mg=%.2e ml=%.2e vg=%.2e vgm=%.2e\n",
+      label.c_str(), e_o, e_g, e_kfac, e_mse, e_pre, e_mg, e_ml, e_vg_g, e_vg_m);
   CHECK_COND(e_o < tol, label + " spring_O");
   CHECK_COND(e_g < tol, label + " weighted grad");
   CHECK_COND(e_kfac < tol, label + " KFAC stats");
@@ -532,6 +552,9 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   CHECK_COND(e_pre < tol, label + " pretrain grad");
   CHECK_COND(e_mg < tol, label + " metric grad");
   CHECK_COND(e_ml < tol, label + " metric lap");
+  CHECK_COND(e_vg_l < tol, label + " val_grad log_psi");
+  CHECK_COND(e_vg_g < tol, label + " val_grad Euclidean grad_r");
+  CHECK_COND(e_vg_m < tol, label + " val_grad metric grad_r");
 }
 
 }  // namespace
@@ -673,6 +696,37 @@ int main() {
 
     verify_spring_kfac_pretrain_metric<double>(ctx, ch4, cfg, 24, 1e-10, "CH4-F64");
     verify_spring_kfac_pretrain_metric<float>(ctx, ch4, cfg, 24, 3e-3, "CH4-F32");
+  }
+
+  // 3) Large-electron (ne = 40 > 32) block-LU + Jet + val_grad + KFAC parity check
+  {
+    SystemSpec ar2_40e;
+    ar2_40e.ndim = 3;
+    ar2_40e.atoms = {
+        Atom("Ca", 20, {0.0, 0.0, -1.8}),
+        Atom("Ca", 20, {0.0, 0.0, +1.8}),
+    };
+    ar2_40e.nspins = {20, 20};
+
+    NodusFormerConfig cfg;
+    cfg.determinants = 2;
+    cfg.num_layers = 2;
+    cfg.embed_dim = 32;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 8;
+    cfg.qk_dim = 4;
+    cfg.mlp_hidden_dims = {32};
+    cfg.dense_steps = {1};
+    cfg.use_layer_norm = true;
+    cfg.lowrank_rank = 4;
+    cfg.use_neural_pair_jastrow = true;
+    cfg.pair_jastrow_ctx_dim = 8;
+    cfg.pair_jastrow_hidden_dim = 16;
+    cfg.jastrow = JastrowKind::kSimpleEE;
+    cfg.feature_layer.rescale_inputs = true;
+
+    verify_spring_kfac_pretrain_metric<double>(ctx, ar2_40e, cfg, 4, 1e-9, "Ca2-40e-F64");
+    verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32");
   }
 
   if (g_failures > 0) {

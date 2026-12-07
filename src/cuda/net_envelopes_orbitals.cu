@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cmath>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace ferminet::cuda::detail {
@@ -11,6 +12,54 @@ namespace ferminet::cuda::detail {
 namespace {
 
 constexpr std::size_t kStoPolyOrder = net::kStoMaxPolyOrder;  // 5
+constexpr unsigned int kEnvWarpMask = 0xffffffffu;
+
+template <typename T>
+__device__ __forceinline__ T warp_sum_t_env(T val) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(kEnvWarpMask, val, offset);
+  }
+  return val;
+}
+
+template <typename T>
+__global__ void accum_env_coord_vjp_warp_kernel(std::size_t B_c,
+                                                std::size_t ne_tot,
+                                                std::size_t row_off,
+                                                std::size_t n_el,
+                                                std::size_t D_out,
+                                                ConstDeviceJetView<T> env_5p,
+                                                const T* dEnv,
+                                                T* grad_r_acc) {
+  const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x & 31;
+  if (row >= B_c * n_el) return;
+
+  const std::size_t b = row / n_el;
+  const std::size_t i_loc = row % n_el;
+  const T* eg0 = env_5p.grad_ptr(row, 0);
+  const T* eg1 = env_5p.grad_ptr(row, 1);
+  const T* eg2 = env_5p.grad_ptr(row, 2);
+  const T* de = dEnv + row * D_out;
+
+  T g0 = T(0), g1 = T(0), g2 = T(0);
+  for (std::size_t m = lane; m < D_out; m += 32) {
+    const T d = de[m];
+    g0 += d * eg0[m];
+    g1 += d * eg1[m];
+    g2 += d * eg2[m];
+  }
+  const T s0 = warp_sum_t_env<T>(g0);
+  const T s1 = warp_sum_t_env<T>(g1);
+  const T s2 = warp_sum_t_env<T>(g2);
+  if (lane == 0) {
+    T* dst = grad_r_acc + (b * ne_tot + row_off + i_loc) * 3;
+    dst[0] += s0;
+    dst[1] += s1;
+    dst[2] += s2;
+  }
+}
 
 template <typename T>
 __global__ void fill_const_kernel(T* dst, std::size_t n, T val) {
@@ -1377,6 +1426,99 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
 }
 
 template <typename T>
+void cuda_accum_envelope_coord_vjp_batch(CudaContext& ctx,
+                                         std::size_t B_c,
+                                         std::size_t nelec_tot,
+                                         std::size_t row_offset,
+                                         const net::EnvelopeSpec& spec,
+                                         std::size_t ch_idx,
+                                         const T* d_params,
+                                         const T* d_kpoints,
+                                         ConstDeviceJetView<T> ae_loc_5p_all,
+                                         ConstDeviceJetView<T> rae_loc_5p_all,
+                                         ConstDeviceMatrixView<T> dEnv,
+                                         T* d_grad_r_acc) {
+  if (spec.cfg.kind == net::EnvelopeKind::kNull || B_c == 0 || d_grad_r_acc == nullptr ||
+      dEnv.empty()) {
+    return;
+  }
+
+  const auto& cm = spec.channels[ch_idx];
+  const std::size_t n_el = cm.n_elec_ch;
+  const std::size_t D_out = cm.out_dim;
+  const std::size_t na = spec.natoms;
+  const std::size_t rows = B_c * n_el;
+  const std::size_t tot = rows * D_out;
+  if (tot == 0) return;
+
+  DeviceArenaScope scope(ctx.arena());
+  DeviceJetView<T> env_5p = make_device_arena_jet<T>(ctx.arena(), rows, 3, 1, D_out);
+
+  switch (spec.cfg.kind) {
+    case net::EnvelopeKind::kNull:
+      return;
+    case net::EnvelopeKind::kIsotropic:
+      env_isotropic_5p_jet_kernel<T>
+          <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+              B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
+              d_params + cm.off_sigma, rae_loc_5p_all, env_5p);
+      break;
+    case net::EnvelopeKind::kBottleneck: {
+      const std::size_t nenv = spec.cfg.bottleneck_nenv;
+      DeviceJetView<T> bn_5p = make_device_arena_jet<T>(ctx.arena(), rows, 3, 1, nenv);
+      env_isotropic_5p_jet_kernel<T>
+          <<<static_cast<unsigned int>((rows * nenv + 255) / 256), 256, 0, ctx.stream()>>>(
+              B_c, nelec_tot, row_offset, n_el, na, nenv, d_params + cm.off_pi,
+              d_params + cm.off_sigma, rae_loc_5p_all, bn_5p);
+      cuda_linear_jet<T>(ctx, bn_5p, ConstDeviceMatrixView<T>(d_params + cm.off_w, nenv, D_out),
+                         nullptr, env_5p);
+      break;
+    }
+    case net::EnvelopeKind::kDiagonal:
+      env_diagonal_5p_jet_kernel<T>
+          <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+              B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
+              d_params + cm.off_sigma, ae_loc_5p_all, env_5p);
+      break;
+    case net::EnvelopeKind::kFull:
+      env_aniso_5p_jet_kernel<T, 0>
+          <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+              B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
+              d_params + cm.off_sigma, nullptr, ae_loc_5p_all, env_5p);
+      break;
+    case net::EnvelopeKind::kSto:
+      env_aniso_5p_jet_kernel<T, 1>
+          <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+              B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
+              d_params + cm.off_sigma, d_params + cm.off_n, ae_loc_5p_all, env_5p);
+      break;
+    case net::EnvelopeKind::kStoPoly:
+      env_aniso_5p_jet_kernel<T, 2>
+          <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
+              B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
+              d_params + cm.off_sigma, nullptr, ae_loc_5p_all, env_5p);
+      break;
+    case net::EnvelopeKind::kPbcMultiwave: {
+      const std::size_t nk = spec.kpoints.dim(0);
+      DeviceJetView<T> waves_5p = make_device_arena_jet<T>(ctx.arena(), rows, 3, 1, 2 * nk);
+      DeviceMatrixView<T> sig_sq = make_device_arena_matrix<T>(ctx.arena(), 2 * nk, D_out);
+      env_multiwave_5p_waves_jet_kernel<T>
+          <<<static_cast<unsigned int>((rows * nk + 255) / 256), 256, 0, ctx.stream()>>>(
+              B_c, nelec_tot, row_offset, n_el, na, nk, d_kpoints, ae_loc_5p_all, waves_5p);
+      square_params_kernel<T>
+          <<<static_cast<unsigned int>((2 * nk * D_out + 255) / 256), 256, 0, ctx.stream()>>>(
+              d_params + cm.off_sigma, sig_sq.data(), 2 * nk * D_out);
+      cuda_linear_jet<T>(ctx, waves_5p, sig_sq, nullptr, env_5p);
+      break;
+    }
+  }
+
+  const unsigned int w_blocks = static_cast<unsigned int>((rows * 32 + 127) / 128);
+  accum_env_coord_vjp_warp_kernel<T><<<w_blocks, 128, 0, ctx.stream()>>>(
+      B_c, nelec_tot, row_offset, n_el, D_out, env_5p, dEnv.data(), d_grad_r_acc);
+}
+
+template <typename T>
 void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
                                           std::size_t B_c,
                                           std::size_t B_total,
@@ -1393,7 +1535,8 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
                                           DeviceMatrixView<T> dX_out,
                                           T* d_grad_params_acc,
                                           DeviceMatrixView<T> spring_dO,
-                                          DeviceKfacStats<T>* kfac_stats) {
+                                          DeviceKfacStats<T>* kfac_stats,
+                                          const T* d_walker_weights) {
   const auto& cm = spec.channels[ch_idx];
   const std::size_t n_el = cm.n_elec_ch;
   const std::size_t D_out = cm.out_dim;
@@ -1419,18 +1562,9 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
   cuda_mul_vjp<T>(ctx, X_pre_env.data(), env_mat.data(), dY.data(),
                   dX_out.empty() ? nullptr : dX_out.data(), dEnv.data(), tot, false);
 
-  auto commit_per_walker_block = [&](const T* d_per_w, std::size_t off, std::size_t sz) {
-    if (sz == 0) return;
-    if (!spring_dO.empty()) {
-      copy_submat_to_spring_O_kernel<T>
-          <<<static_cast<unsigned int>((B_c * sz + 255) / 256), 256, 0, ctx.stream()>>>(
-              d_per_w, B_c, sz, spring_dO, off);
-    }
-    if (d_grad_params_acc != nullptr) {
-      reduce_rows_sum_accum_kernel<T>
-          <<<static_cast<unsigned int>((sz + 255) / 256), 256, 0, ctx.stream()>>>(
-              d_per_w, B_c, sz, sz, d_grad_params_acc + off);
-    }
+  auto commit_block = [&](const T* d_per_w, std::size_t off, std::size_t sz, std::size_t blk_idx) {
+    commit_per_walker_param_block<T>(ctx, B_c, B_total, d_per_w, off, sz, d_walker_weights,
+                                     d_grad_params_acc, spring_dO, kfac_stats, blk_idx);
   };
 
   switch (spec.cfg.kind) {
@@ -1445,8 +1579,8 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * sz + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_r_ae_all, dEnv.data(), dpi_b, dsig_b);
-      commit_per_walker_block(dpi_b, cm.off_pi, sz);
-      commit_per_walker_block(dsig_b, cm.off_sigma, sz);
+      commit_block(dpi_b, cm.off_pi, sz, cm.blk_pi);
+      commit_block(dsig_b, cm.off_sigma, sz, cm.blk_sigma);
       return;
     }
 
@@ -1466,7 +1600,7 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
       linear_vjp_chunked<T>(ctx, B_c, B_total, n_el, bn_mat,
                             ConstDeviceMatrixView<T>(d_params + cm.off_w, nenv, D_out), dEnv, dBn,
                             dW, nullptr, true, false, kfac_stats, cm.blk_w, false, spring_dO,
-                            cm.off_w, 0);
+                            cm.off_w, 0, d_walker_weights);
 
       const std::size_t sz = na * nenv;
       T* dpi_b = ctx.arena().alloc<T>(B_c * sz);
@@ -1475,8 +1609,8 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * sz + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nenv, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_r_ae_all, dBn.data(), dpi_b, dsig_b);
-      commit_per_walker_block(dpi_b, cm.off_pi, sz);
-      commit_per_walker_block(dsig_b, cm.off_sigma, sz);
+      commit_block(dpi_b, cm.off_pi, sz, cm.blk_pi);
+      commit_block(dsig_b, cm.off_sigma, sz, cm.blk_sigma);
       return;
     }
 
@@ -1489,8 +1623,8 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * sz_pi + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_ae_all, dEnv.data(), dpi_b, dsig_b);
-      commit_per_walker_block(dpi_b, cm.off_pi, sz_pi);
-      commit_per_walker_block(dsig_b, cm.off_sigma, sz_sig);
+      commit_block(dpi_b, cm.off_pi, sz_pi, cm.blk_pi);
+      commit_block(dsig_b, cm.off_sigma, sz_sig, cm.blk_sigma);
       return;
     }
 
@@ -1532,9 +1666,9 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
             dU_atoms);
       }
 
-      if (sz_n > 0) commit_per_walker_block(dn_b, cm.off_n, sz_n);
-      commit_per_walker_block(dpi_b, cm.off_pi, sz_pi);
-      commit_per_walker_block(dsig_b, cm.off_sigma, sz_sig);
+      if (sz_n > 0) commit_block(dn_b, cm.off_n, sz_n, cm.blk_n);
+      commit_block(dpi_b, cm.off_pi, sz_pi, cm.blk_pi);
+      commit_block(dsig_b, cm.off_sigma, sz_sig, cm.blk_sigma);
 
       if (need_qmc_kfac) {
         auto& st_sig = (*kfac_stats)[cm.blk_sigma];
@@ -1567,7 +1701,7 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
       env_multiwave_vjp_per_walker_kernel<T>
           <<<static_cast<unsigned int>((B_c * sz + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, n_el, nk2, D_out, d_params + cm.off_sigma, waves.data(), dEnv.data(), dsig_b);
-      commit_per_walker_block(dsig_b, cm.off_sigma, sz);
+      commit_block(dsig_b, cm.off_sigma, sz, cm.blk_sigma);
       return;
     }
   }
@@ -1632,8 +1766,11 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
     }
 
     phi_ch[c] = make_device_arena_matrix<T>(ctx.arena(), B_c * hm.n_elec_ch, hm.out_dim);
-    blas::gemm<T>(ctx, h_ch, ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
-                  phi_ch[c]);
+    {
+      ScopedHighPrecisionMatmul hp_mm(ctx);
+      blas::gemm<T>(ctx, h_ch, ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
+                    phi_ch[c]);
+    }
     if (hm.has_bias) {
       add_row_bias_kernel<T>
           <<<static_cast<unsigned int>((phi_ch[c].size() + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -1759,9 +1896,12 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
     }
 
     phi_jets[c] = make_device_arena_jet<T>(ctx.arena(), B_c, D, hm.n_elec_ch, hm.out_dim);
-    cuda_linear_jet<T>(ctx, h_ch_jet,
-                       ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
-                       hm.has_bias ? (d_params + hm.off_b) : nullptr, phi_jets[c]);
+    {
+      ScopedHighPrecisionMatmul hp_mm(ctx);
+      cuda_linear_jet<T>(ctx, h_ch_jet,
+                         ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
+                         hm.has_bias ? (d_params + hm.off_b) : nullptr, phi_jets[c]);
+    }
 
     if (env_spec.stage == net::EnvelopeApplyStage::kPreDeterminant &&
         env_spec.cfg.kind != net::EnvelopeKind::kNull) {
@@ -1846,7 +1986,8 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
                                              DeviceKfacStats<T>* kfac_stats,
                                              T* d_sign_out,
                                              T* d_log_abs_out,
-                                             std::size_t state_idx) {
+                                             std::size_t state_idx,
+                                             const T* d_walker_weights) {
   if (B_c == 0) return;
   DeviceArenaScope scope(ctx.arena());
 
@@ -1887,9 +2028,12 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
     }
 
     phi_pre_env[c] = make_device_arena_matrix<T>(ctx.arena(), B_c * hm.n_elec_ch, hm.out_dim);
-    blas::gemm<T>(ctx, h_ch_in[c],
-                  ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
-                  phi_pre_env[c]);
+    {
+      ScopedHighPrecisionMatmul hp_mm(ctx);
+      blas::gemm<T>(ctx, h_ch_in[c],
+                    ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
+                    phi_pre_env[c]);
+    }
     if (hm.has_bias) {
       add_row_bias_kernel<T>
           <<<static_cast<unsigned int>((phi_pre_env[c].size() + 255) / 256), 256, 0,
@@ -2006,8 +2150,9 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
               d_j_val, d_log_abs_out, B_c);
     }
-    cuda_eval_jastrow_vjp_batch<T>(ctx, B_c, jp, d_params, d_ee, d_r_ee, d_upstream_dlog,
-                                   d_grad_params_acc, spring_dO);
+    const T* jas_weights = (d_walker_weights != nullptr) ? d_walker_weights : d_upstream_dlog;
+    cuda_eval_jastrow_vjp_batch<T>(ctx, B_c, jp, d_params, d_ee, d_r_ee, jas_weights,
+                                   d_grad_params_acc, spring_dO, B_total, kfac_stats);
   }
   if (state0_scale != 0.0 && d_log_abs_out != nullptr) {
     add_constant_scalar_batch<T>(ctx, static_cast<T>(state0_scale), d_log_abs_out, B_c);
@@ -2029,7 +2174,8 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       dPhi_pre = make_device_arena_matrix<T>(ctx.arena(), B_c * hm.n_elec_ch, hm.out_dim);
       cuda_eval_envelope_channel_vjp_batch<T>(
           ctx, B_c, B_total, ne, hm.row_offset, env_spec, c, d_params, d_kpoints, d_ae, d_r_ae,
-          phi_pre_env[c], dPhi_post[c], dPhi_pre, d_grad_params_acc, spring_dO, kfac_stats);
+          phi_pre_env[c], dPhi_post[c], dPhi_pre, d_grad_params_acc, spring_dO, kfac_stats,
+          d_walker_weights);
     }
 
     DeviceMatrixView<T> dh_ch =
@@ -2044,7 +2190,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
     linear_vjp_chunked<T>(ctx, B_c, B_total, hm.n_elec_ch, h_ch_in[c],
                           ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
                           dPhi_pre, dh_ch, dW, db, true, false, kfac_stats, hm.blk_idx, hm.has_bias,
-                          spring_dO, hm.off_w, hm.off_b);
+                          spring_dO, hm.off_w, hm.off_b, d_walker_weights);
     if (nch > 1) {
       scatter_add_spin_rows_kernel<T>
           <<<static_cast<unsigned int>((dh_ch.size() + 255) / 256), 256, 0, ctx.stream()>>>(
@@ -2055,7 +2201,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
   if (env_spec.stage == net::EnvelopeApplyStage::kPreOrbital) {
     cuda_eval_envelope_channel_vjp_batch<T>(
         ctx, B_c, B_total, ne, 0, env_spec, 0, d_params, d_kpoints, d_ae, d_r_ae, h_to_orb_bt,
-        dh_post_pre, dh_to_orb_out, d_grad_params_acc, spring_dO, kfac_stats);
+        dh_post_pre, dh_to_orb_out, d_grad_params_acc, spring_dO, kfac_stats, d_walker_weights);
   }
 }
 
@@ -2122,9 +2268,12 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
     }
 
     phi_pre_env[c] = make_device_arena_matrix<T>(ctx.arena(), B_c * hm.n_elec_ch, hm.out_dim);
-    blas::gemm<T>(ctx, h_ch_in[c],
-                  ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
-                  phi_pre_env[c]);
+    {
+      ScopedHighPrecisionMatmul hp_mm(ctx);
+      blas::gemm<T>(ctx, h_ch_in[c],
+                    ConstDeviceMatrixView<T>(d_params + hm.off_w, hm.in_dim, hm.out_dim),
+                    phi_pre_env[c]);
+    }
     if (hm.has_bias) {
       add_row_bias_kernel<T>
           <<<static_cast<unsigned int>((phi_pre_env[c].size() + 255) / 256), 256, 0,
@@ -2298,11 +2447,15 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
   template void cuda_fuse_envelope_jet_sparse_batch<T>(                                            \
       CudaContext&, std::size_t, std::size_t, std::size_t, const net::EnvelopeSpec&, std::size_t,  \
       const T*, const T*, ConstDeviceJetView<T>, ConstDeviceJetView<T>, DeviceJetView<T>);         \
+  template void cuda_accum_envelope_coord_vjp_batch<T>(                                            \
+      CudaContext&, std::size_t, std::size_t, std::size_t, const net::EnvelopeSpec&, std::size_t,  \
+      const T*, const T*, ConstDeviceJetView<T>, ConstDeviceJetView<T>, ConstDeviceMatrixView<T>,  \
+      T*);                                                                                         \
   template void cuda_eval_envelope_channel_vjp_batch<T>(                                           \
       CudaContext&, std::size_t, std::size_t, std::size_t, std::size_t, const net::EnvelopeSpec&,  \
       std::size_t, const T*, const T*, const T*, const T*, ConstDeviceMatrixView<T>,               \
       ConstDeviceMatrixView<T>, DeviceMatrixView<T>, T*, DeviceMatrixView<T>,                      \
-      DeviceKfacStats<T>*);                                                                        \
+      DeviceKfacStats<T>*, const T*);                                                              \
   template void cuda_eval_orbitals_and_slater_primal_batch<T>(                                     \
       CudaContext&, std::size_t, const net::OrbitalDetSpec&, const net::EnvelopeSpec&,             \
       const net::JastrowSpec&, const T*, const T*, double, ConstDeviceMatrixView<T>, const T*,     \
@@ -2316,7 +2469,8 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
       CudaContext&, std::size_t, std::size_t, const net::OrbitalDetSpec&,                          \
       const net::EnvelopeSpec&, const net::JastrowSpec&, const T*, const T*, double,               \
       ConstDeviceMatrixView<T>, const T*, const T*, const T*, const T*, const T*,                  \
-      DeviceMatrixView<T>, T*, DeviceMatrixView<T>, DeviceKfacStats<T>*, T*, T*, std::size_t);     \
+      DeviceMatrixView<T>, T*, DeviceMatrixView<T>, DeviceKfacStats<T>*, T*, T*, std::size_t,      \
+      const T*);                                                                                   \
   template double cuda_eval_orbitals_mse_vjp_batch<T>(                                             \
       CudaContext&, std::size_t, std::size_t, const net::OrbitalDetSpec&,                          \
       const net::EnvelopeSpec&, const net::JastrowSpec&, const T*, const T*,                       \

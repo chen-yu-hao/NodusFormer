@@ -164,7 +164,20 @@ class GpuWavefunction {
 
   // ---------------------------------------------------------------------------
   // 2. Batched Analytical Forward-Laplacian Jet (`Euclidean` & `metric_chol_LT`)
+  //    & Fast 1st-Order Value+Gradient (`eval_val_grad_batch`) for MALA/GHMC
   // ---------------------------------------------------------------------------
+  /// Evaluate `(sign, ln|Psi|, nabla_R ln|Psi|)` (1st-order coordinate value + gradient without
+  /// Laplacian) for `B` walkers at `d_R` (`[B, 3 * N_e]`). Supports optional `d_metric_chol_LT`
+  /// (`[B, N_e, 9]` -> `L_i^T nabla_{r_i} ln|Psi|`). Defaults to `eval_jet_batch(..., nullptr)`.
+  virtual void eval_val_grad_batch(CudaContext& ctx,
+                                   std::size_t B,
+                                   const T* d_R,
+                                   T* d_sign,
+                                   T* d_log_abs,
+                                   T* d_grad_r,
+                                   const T* d_metric_chol_LT = nullptr) const {
+    eval_jet_batch(ctx, B, d_R, d_sign, d_log_abs, d_grad_r, /*d_lap_r=*/nullptr, d_metric_chol_LT);
+  }
   /// Evaluate `(sign, ln|Psi|, nabla_R ln|Psi|, Delta_R ln|Psi|)` for `B` walkers at `d_R` (`[B, 3 * N_e]`):
   ///   - `d_sign`: `[B]` (may be `nullptr`)
   ///   - `d_log_abs`: `[B]`

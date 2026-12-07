@@ -351,8 +351,8 @@ __global__ void tanh_vjp_from_output_kernel(const T* y,
                                             bool accum) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  const double yi = static_cast<double>(y[i]);
-  const T res = static_cast<T>(static_cast<double>(dy[i]) * (1.0 - yi * yi));
+  const T yi = y[i];
+  const T res = dy[i] * (T(1) - yi * yi);
   dx[i] = accum ? (dx[i] + res) : res;
 }
 
@@ -409,52 +409,35 @@ __global__ void mul_vjp_kernel(const T* a,
 // =============================================================================
 
 template <typename T>
-__global__ void reduce_col_sum_kernel(ConstDeviceMatrixView<T> mat, T* out, bool accum) {
-  const std::size_t c = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (c >= mat.cols()) return;
-  double acc = 0.0;
-  for (std::size_t r = 0; r < mat.rows(); ++r) {
-    acc += static_cast<double>(mat(r, c));
-  }
-  out[c] = accum ? static_cast<T>(static_cast<double>(out[c]) + acc) : static_cast<T>(acc);
-}
-
-template <typename T>
-__global__ void kfac_bias_border_kernel(ConstDeviceMatrixView<T> X,
-                                        DeviceMatrixView<T> A_acc,
-                                        double scale_a) {
+__global__ void kfac_bias_border_scatter_kernel(const T* col_mean,
+                                                std::size_t cin,
+                                                DeviceMatrixView<T> A_acc,
+                                                T scale_a) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t rows = X.rows();
-  const std::size_t cin = X.cols();
-  if (i > cin || rows == 0) return;
-
+  if (i > cin) return;
   if (i == cin) {
-    if (blockIdx.y == 0) {
-      A_acc(cin, cin) += static_cast<T>(scale_a);
-    }
+    A_acc(cin, cin) += scale_a;
     return;
   }
-  const std::size_t stripe = static_cast<std::size_t>(gridDim.y);
-  T sum = T(0);
-  for (std::size_t r = static_cast<std::size_t>(blockIdx.y); r < rows; r += stripe) {
-    sum += X(r, i);
-  }
-  const T v = (static_cast<T>(scale_a) / static_cast<T>(rows)) * sum;
-  atomicAdd(&A_acc(i, cin), v);
-  atomicAdd(&A_acc(cin, i), v);
+  const T v = col_mean[i];
+  A_acc(i, cin) += v;
+  A_acc(cin, i) += v;
 }
 
 template <typename T>
-__global__ void scatter_spring_w_kernel(const T* dw_batch,
-                                        std::size_t B,
-                                        std::size_t w_elems,
-                                        DeviceMatrixView<T> dO,
-                                        std::size_t w_offset) {
+__global__ void scale_walker_rows_kernel(ConstDeviceMatrixView<T> src,
+                                         const T* walker_weights,
+                                         std::size_t B,
+                                         std::size_t T_tok,
+                                         T* dst) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B * w_elems) return;
-  const std::size_t b = idx / w_elems;
-  const std::size_t k = idx % w_elems;
-  dO(b, w_offset + k) = dw_batch[idx];
+  const std::size_t Cout = src.cols();
+  const std::size_t total = B * T_tok * Cout;
+  if (idx >= total) return;
+  const std::size_t c = idx % Cout;
+  const std::size_t bt = idx / Cout;
+  const std::size_t b = bt / T_tok;
+  dst[idx] = walker_weights[b] * src(bt, c);
 }
 
 template <typename T>
@@ -468,11 +451,11 @@ __global__ void scatter_spring_b_kernel(ConstDeviceMatrixView<T> dY,
   if (idx >= B * cout) return;
   const std::size_t b = idx / cout;
   const std::size_t c = idx % cout;
-  double sum = 0.0;
+  T sum = T(0);
   for (std::size_t t = 0; t < T_tok; ++t) {
-    sum += static_cast<double>(dY(b * T_tok + t, c));
+    sum += dY(b * T_tok + t, c);
   }
-  dO(b, b_offset + c) = static_cast<T>(sum);
+  dO(b, b_offset + c) = sum;
 }
 
 // =============================================================================
@@ -946,9 +929,123 @@ __global__ void merge_jet_heads_kernel(const T* src,
   dst[idx] = src[src_idx];
 }
 
+template <typename T>
+__global__ void copy_or_accum_2d_kernel(const T* __restrict__ src,
+                                        std::size_t src_ld,
+                                        T* __restrict__ dst,
+                                        std::size_t dst_ld,
+                                        std::size_t rows,
+                                        std::size_t cols,
+                                        bool accum) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= rows * cols) return;
+  const std::size_t r = idx / cols;
+  const std::size_t c = idx % cols;
+  const T v = src[r * src_ld + c];
+  if (accum) {
+    dst[r * dst_ld + c] += v;
+  } else {
+    dst[r * dst_ld + c] = v;
+  }
+}
+
+template <typename T>
+inline bool is_cublas_align4(const T* ptr, std::size_t ld) noexcept {
+  if constexpr (!std::is_same_v<T, float>) {
+    return true;
+  } else {
+    return (reinterpret_cast<std::uintptr_t>(ptr) % 16u == 0u) && (ld % 4u == 0u);
+  }
+}
+
 // =============================================================================
 // 7. Warp-Fused FP64-Promoted Slater `slogdet` + Inverse + `logdet_matmul` Kernels
 // =============================================================================
+
+template <typename T, int kMaxN, int kWarpsPerBlock>
+__global__ void slater_lu_only_fp64_kernel(ConstDeviceJetView<T> A_mats,
+                                           int N,
+                                           double* signs_out,
+                                           double* logabs_out) {
+  __shared__ double smem_A[kWarpsPerBlock][kMaxN * kMaxN];
+  __shared__ double smem_fac[kWarpsPerBlock][32];
+
+  const int warp_in_block = threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  const std::size_t mat_idx =
+      static_cast<std::size_t>(blockIdx.x) * kWarpsPerBlock + warp_in_block;
+  if (mat_idx >= A_mats.batch_size()) return;
+
+  const int NN = N * N;
+  double* s_A = smem_A[warp_in_block];
+  double* s_fac = smem_fac[warp_in_block];
+
+  const T* A_val = A_mats.val_ptr(mat_idx);
+  for (int idx = lane; idx < NN; idx += 32) {
+    s_A[idx] = static_cast<double>(A_val[idx]);
+  }
+  __syncwarp();
+
+  double sign = 1.0;
+  double logabs = 0.0;
+
+  for (int p = 0; p < N; ++p) {
+    double my_abs = (lane >= p && lane < N) ? std::abs(s_A[lane * N + p]) : -1.0;
+    int my_row = lane;
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const double other_abs = __shfl_xor_sync(kFullWarpMask, my_abs, offset);
+      const int other_row = __shfl_xor_sync(kFullWarpMask, my_row, offset);
+      if (other_abs > my_abs || (other_abs == my_abs && other_row < my_row)) {
+        my_abs = other_abs;
+        my_row = other_row;
+      }
+    }
+
+    if (!(my_abs > 0.0)) {
+      sign = 0.0;
+      logabs = -INFINITY;
+      break;
+    }
+
+    const int piv_row = my_row;
+    if (piv_row != p) {
+      sign = -sign;
+      if (lane >= p && lane < N) {
+        const double ta = s_A[p * N + lane];
+        s_A[p * N + lane] = s_A[piv_row * N + lane];
+        s_A[piv_row * N + lane] = ta;
+      }
+      __syncwarp();
+    }
+
+    const double piv = s_A[p * N + p];
+    if (piv < 0.0) sign = -sign;
+    logabs += std::log(std::abs(piv));
+    if (p + 1 < N) {
+      const double inv_piv = 1.0 / piv;
+      if (lane > p && lane < N) {
+        s_fac[lane] = s_A[lane * N + p] * inv_piv;
+      }
+      __syncwarp();
+
+      for (int idx = lane; idx < NN; idx += 32) {
+        const int r = idx / N;
+        const int c = idx % N;
+        if (r > p && c > p) {
+          s_A[idx] = fma(-s_fac[r], s_A[p * N + c], s_A[idx]);
+        }
+      }
+      __syncwarp();
+    }
+  }
+
+  if (lane == 0) {
+    signs_out[mat_idx] = sign;
+    logabs_out[mat_idx] = logabs;
+  }
+}
 
 template <typename T, int kMaxN, int kWarpsPerBlock>
 __global__ void slater_per_matrix_fp64_kernel(ConstDeviceJetView<T> A_mats,
@@ -989,11 +1086,11 @@ __global__ void slater_per_matrix_fp64_kernel(ConstDeviceJetView<T> A_mats,
   double logabs = 0.0;
   bool singular = false;
 
-  // Exact FP64 Gauss-Jordan elimination with partial row pivoting:
   for (int p = 0; p < N; ++p) {
     double my_abs = (lane >= p && lane < N) ? std::abs(s_A[lane * N + p]) : -1.0;
     int my_row = lane;
 
+#pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
       const double other_abs = __shfl_xor_sync(kFullWarpMask, my_abs, offset);
       const int other_row = __shfl_xor_sync(kFullWarpMask, my_row, offset);
@@ -1082,7 +1179,6 @@ __global__ void slater_per_matrix_fp64_kernel(ConstDeviceJetView<T> A_mats,
 
   if (grads_out == nullptr && laps_out == nullptr) return;
 
-  // `tr(A^{-1} * lap_A) = sum_{i, j} (A^{-1})_{j, i} * lap_A(i, j)`
   const T* A_lap = A_mats.lap_ptr(mat_idx);
   double local_tr_lap = 0.0;
   for (int idx = lane; idx < NN; idx += 32) {
@@ -1100,7 +1196,6 @@ __global__ void slater_per_matrix_fp64_kernel(ConstDeviceJetView<T> A_mats,
     }
     __syncwarp();
 
-    // H = dA * A^{-1} in shared memory:
     double local_tr_h = 0.0;
     for (int idx = lane; idx < NN; idx += 32) {
       const int i = idx / N;
@@ -1721,7 +1816,29 @@ void cuda_linear_jet(CudaContext& ctx,
   assert(in.data() != out.data());
   if (out.empty()) return;
 
-  blas::gemm<T>(ctx, in.stacked_matrix(), W, out.stacked_matrix(), T(1), T(0));
+  const auto in_mat = in.stacked_matrix();
+  auto out_mat = out.stacked_matrix();
+  if constexpr (std::is_same_v<T, float>) {
+    if (in_mat.rows() >= 64 && W.rows() * W.cols() >= 128 &&
+        is_cublas_align4(in_mat.data(), in_mat.ld()) &&
+        is_cublas_align4(out_mat.data(), out_mat.ld()) && !is_cublas_align4(W.data(), W.ld())) {
+      DeviceArenaScope scope(ctx.arena());
+      const std::size_t w_ld = (W.cols() + 3u) & ~std::size_t(3u);
+      float* w_tmp_ptr = ctx.arena().alloc<float>(W.rows() * w_ld);
+      const std::size_t tot_w = W.rows() * W.cols();
+      copy_or_accum_2d_kernel<float>
+          <<<static_cast<unsigned int>((tot_w + 255) / 256), 256, 0, ctx.stream()>>>(
+              W.data(), W.ld(), w_tmp_ptr, w_ld, W.rows(), W.cols(), false);
+      blas::gemm<float>(ctx, in_mat, ConstDeviceMatrixView<float>(w_tmp_ptr, W.rows(), W.cols(), w_ld),
+                        out_mat, 1.0f, 0.0f);
+      if (d_bias != nullptr) {
+        cuda_add_bias_jet<T>(ctx, d_bias, out);
+      }
+      return;
+    }
+  }
+
+  blas::gemm<T>(ctx, in_mat, W, out_mat, T(1), T(0));
   if (d_bias != nullptr) {
     cuda_add_bias_jet<T>(ctx, d_bias, out);
   }
@@ -1853,7 +1970,9 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
                              DeviceMatrixView<T> spring_dO,
                              std::size_t spring_w_offset,
                              bool spring_has_bias,
-                             std::size_t spring_b_offset) {
+                             std::size_t spring_b_offset,
+                             T kfac_scale,
+                             const T* d_walker_weights) {
   const std::size_t BT = batch_walkers * num_tokens;
   const std::size_t Cin = W.rows();
   const std::size_t Cout = W.cols();
@@ -1861,40 +1980,76 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
   assert(dY_bt_x_cout.rows() == BT && dY_bt_x_cout.cols() == Cout);
   if (BT == 0) return;
 
-  // 1. Optional KFAC `(A, G)` accumulation (factor 1 on A, factor 2 on G):
+  DeviceArenaScope scope(ctx.arena());
+
+  // 1. Optional KFAC `(A, G)` accumulation (factor 1 on A, factor 2 on G, scaled by `kfac_scale`):
   if (!kfac_A.empty()) {
-    const T inv_bt = static_cast<T>(1.0 / static_cast<double>(BT));
+    const T inv_bt = kfac_scale / static_cast<T>(BT);
     DeviceMatrixView<T> A_ww = kfac_A.submatrix(0, 0, Cin, Cin);
-    blas::gemm<T>(ctx, X_bt_x_cin, X_bt_x_cin, A_ww, inv_bt, T(1), blas::Transpose::kTrans,
-                  blas::Transpose::kNoTrans);
+    if constexpr (std::is_same_v<T, float>) {
+      if (BT >= 64 && Cin >= 16 && is_cublas_align4(X_bt_x_cin.data(), X_bt_x_cin.ld()) &&
+          !is_cublas_align4(A_ww.data(), A_ww.ld())) {
+        const std::size_t a_ld = (Cin + 3u) & ~std::size_t(3u);
+        float* a_tmp = ctx.arena().alloc<float>(Cin * a_ld);
+        blas::gemm<float>(ctx, X_bt_x_cin, X_bt_x_cin,
+                          DeviceMatrixView<float>(a_tmp, Cin, Cin, a_ld), inv_bt, 0.0f,
+                          blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+        copy_or_accum_2d_kernel<float>
+            <<<static_cast<unsigned int>((Cin * Cin + 255) / 256), 256, 0, ctx.stream()>>>(
+                a_tmp, a_ld, A_ww.data(), A_ww.ld(), Cin, Cin, true);
+      } else {
+        blas::gemm<T>(ctx, X_bt_x_cin, X_bt_x_cin, A_ww, inv_bt, T(1), blas::Transpose::kTrans,
+                      blas::Transpose::kNoTrans);
+      }
+    } else {
+      blas::gemm<T>(ctx, X_bt_x_cin, X_bt_x_cin, A_ww, inv_bt, T(1), blas::Transpose::kTrans,
+                    blas::Transpose::kNoTrans);
+    }
     if (kfac_has_bias) {
-      const unsigned int gx = static_cast<unsigned int>((Cin + 1 + 31) / 32);
-      const unsigned int gy = static_cast<unsigned int>(std::min<std::size_t>(128, std::max<std::size_t>(1, (BT + 255) / 256)));
-      kfac_bias_border_kernel<T><<<dim3(gx, gy, 1), 32, 0, ctx.stream()>>>(X_bt_x_cin, kfac_A, 1.0);
+      T* d_col_mean = ctx.arena().alloc<T>(Cin);
+      blas::gemv<T>(ctx, blas::Transpose::kTrans, BT, Cin, inv_bt, X_bt_x_cin.data(),
+                    X_bt_x_cin.ld(), ctx.ones_ptr<T>(BT), T(0), d_col_mean);
+      kfac_bias_border_scatter_kernel<T>
+          <<<static_cast<unsigned int>((Cin + 256) / 256), 256, 0, ctx.stream()>>>(
+              d_col_mean, Cin, kfac_A, kfac_scale);
     }
   }
   if (!kfac_G.empty()) {
-    const T two_inv_bt = static_cast<T>(2.0 / static_cast<double>(BT));
-    blas::gemm<T>(ctx, dY_bt_x_cout, dY_bt_x_cout, kfac_G, two_inv_bt, T(1),
-                  blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+    const T two_inv_bt = (T(2) * kfac_scale) / static_cast<T>(BT);
+    if constexpr (std::is_same_v<T, float>) {
+      if (BT >= 64 && Cout >= 16 && is_cublas_align4(dY_bt_x_cout.data(), dY_bt_x_cout.ld()) &&
+          !is_cublas_align4(kfac_G.data(), kfac_G.ld())) {
+        const std::size_t g_ld = (Cout + 3u) & ~std::size_t(3u);
+        float* g_tmp = ctx.arena().alloc<float>(Cout * g_ld);
+        blas::gemm<float>(ctx, dY_bt_x_cout, dY_bt_x_cout,
+                          DeviceMatrixView<float>(g_tmp, Cout, Cout, g_ld), two_inv_bt, 0.0f,
+                          blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+        copy_or_accum_2d_kernel<float>
+            <<<static_cast<unsigned int>((Cout * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
+                g_tmp, g_ld, kfac_G.data(), kfac_G.ld(), Cout, Cout, true);
+      } else {
+        blas::gemm<T>(ctx, dY_bt_x_cout, dY_bt_x_cout, kfac_G, two_inv_bt, T(1),
+                      blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+      }
+    } else {
+      blas::gemm<T>(ctx, dY_bt_x_cout, dY_bt_x_cout, kfac_G, two_inv_bt, T(1),
+                    blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+    }
   }
 
   // 2. Optional VRAM-resident GPU P-SPRING per-walker Jacobian `spring_dO` (`[B, P]`):
+  // Write directly into `spring_dO.data() + spring_w_offset` via `ldc = Cout, strideC = spring_dO.ld()`!
   if (!spring_dO.empty()) {
     assert(spring_dO.rows() == batch_walkers);
-    DeviceArenaScope scope(ctx.arena());
-    const std::size_t w_elems = Cin * Cout;
-    T* d_dw_batch = ctx.arena().alloc<T>(batch_walkers * w_elems);
-    blas::gemm_strided_batched<T>(
-        ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, Cin, Cout, num_tokens, T(1),
-        X_bt_x_cin.data(), X_bt_x_cin.ld(), static_cast<long long>(num_tokens * X_bt_x_cin.ld()),
-        dY_bt_x_cout.data(), dY_bt_x_cout.ld(),
-        static_cast<long long>(num_tokens * dY_bt_x_cout.ld()), T(0), d_dw_batch, Cout,
-        static_cast<long long>(w_elems), batch_walkers);
-    const std::size_t tot_w = batch_walkers * w_elems;
-    scatter_spring_w_kernel<T>
-        <<<static_cast<unsigned int>((tot_w + 255) / 256), 256, 0, ctx.stream()>>>(
-            d_dw_batch, batch_walkers, w_elems, spring_dO, spring_w_offset);
+    if (Cin > 0 && Cout > 0) {
+      blas::gemm_strided_batched<T>(
+          ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, Cin, Cout, num_tokens, T(1),
+          X_bt_x_cin.data(), X_bt_x_cin.ld(), static_cast<long long>(num_tokens * X_bt_x_cin.ld()),
+          dY_bt_x_cout.data(), dY_bt_x_cout.ld(),
+          static_cast<long long>(num_tokens * dY_bt_x_cout.ld()), T(0),
+          spring_dO.data() + spring_w_offset, Cout, static_cast<long long>(spring_dO.ld()),
+          batch_walkers);
+    }
     if (spring_has_bias) {
       const std::size_t tot_b = batch_walkers * Cout;
       scatter_spring_b_kernel<T>
@@ -1903,21 +2058,67 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
     }
   }
 
-  // 3. Batch-summed parameter gradients `dW` & `db`:
-  if (!dW.empty()) {
-    blas::gemm<T>(ctx, X_bt_x_cin, dY_bt_x_cout, dW, T(1), accumulate_params ? T(1) : T(0),
-                  blas::Transpose::kTrans, blas::Transpose::kNoTrans);
-  }
-  if (d_db != nullptr) {
-    reduce_col_sum_kernel<T>
-        <<<static_cast<unsigned int>((Cout + 255) / 256), 256, 0, ctx.stream()>>>(
-            dY_bt_x_cout, d_db, accumulate_params);
+  // 3. Batch-summed parameter gradients `dW` & `db` (walker-weighted when `d_walker_weights != nullptr`):
+  if (!dW.empty() || d_db != nullptr) {
+    ConstDeviceMatrixView<T> dY_param = dY_bt_x_cout;
+    if (d_walker_weights != nullptr) {
+      T* d_dy_w = ctx.arena().alloc<T>(BT * Cout);
+      const std::size_t total = BT * Cout;
+      scale_walker_rows_kernel<T>
+          <<<static_cast<unsigned int>((total + 255) / 256), 256, 0, ctx.stream()>>>(
+              dY_bt_x_cout, d_walker_weights, batch_walkers, num_tokens, d_dy_w);
+      dY_param = ConstDeviceMatrixView<T>(d_dy_w, BT, Cout, Cout);
+    }
+    if (!dW.empty()) {
+      if constexpr (std::is_same_v<T, float>) {
+        if (BT >= 64 && Cin * Cout >= 128 && is_cublas_align4(X_bt_x_cin.data(), X_bt_x_cin.ld()) &&
+            is_cublas_align4(dY_param.data(), dY_param.ld()) &&
+            !is_cublas_align4(dW.data(), dW.ld())) {
+          const std::size_t dw_ld = (Cout + 3u) & ~std::size_t(3u);
+          float* dw_tmp = ctx.arena().alloc<float>(Cin * dw_ld);
+          blas::gemm<float>(ctx, X_bt_x_cin, dY_param,
+                            DeviceMatrixView<float>(dw_tmp, Cin, Cout, dw_ld), 1.0f, 0.0f,
+                            blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+          copy_or_accum_2d_kernel<float>
+              <<<static_cast<unsigned int>((Cin * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
+                  dw_tmp, dw_ld, dW.data(), dW.ld(), Cin, Cout, accumulate_params);
+        } else {
+          blas::gemm<T>(ctx, X_bt_x_cin, dY_param, dW, T(1), accumulate_params ? T(1) : T(0),
+                        blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+        }
+      } else {
+        blas::gemm<T>(ctx, X_bt_x_cin, dY_param, dW, T(1), accumulate_params ? T(1) : T(0),
+                      blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+      }
+    }
+    if (d_db != nullptr) {
+      blas::gemv<T>(ctx, blas::Transpose::kTrans, BT, Cout, T(1), dY_param.data(), dY_param.ld(),
+                    ctx.ones_ptr<T>(BT), accumulate_params ? T(1) : T(0), d_db);
+    }
   }
 
   // 4. Downstream input sensitivity `dX = dY * W^T`:
   if (!dX_bt_x_cin.empty()) {
-    blas::gemm<T>(ctx, dY_bt_x_cout, W, dX_bt_x_cin, T(1), accumulate_dx ? T(1) : T(0),
-                  blas::Transpose::kNoTrans, blas::Transpose::kTrans);
+    if constexpr (std::is_same_v<T, float>) {
+      if (BT >= 64 && Cin * Cout >= 128 && is_cublas_align4(dY_bt_x_cout.data(), dY_bt_x_cout.ld()) &&
+          is_cublas_align4(dX_bt_x_cin.data(), dX_bt_x_cin.ld()) &&
+          !is_cublas_align4(W.data(), W.ld())) {
+        const std::size_t w_ld = (Cout + 3u) & ~std::size_t(3u);
+        float* w_tmp = ctx.arena().alloc<float>(Cin * w_ld);
+        copy_or_accum_2d_kernel<float>
+            <<<static_cast<unsigned int>((Cin * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
+                W.data(), W.ld(), w_tmp, w_ld, Cin, Cout, false);
+        blas::gemm<float>(ctx, dY_bt_x_cout, ConstDeviceMatrixView<float>(w_tmp, Cin, Cout, w_ld),
+                          dX_bt_x_cin, 1.0f, accumulate_dx ? 1.0f : 0.0f, blas::Transpose::kNoTrans,
+                          blas::Transpose::kTrans);
+      } else {
+        blas::gemm<T>(ctx, dY_bt_x_cout, W, dX_bt_x_cin, T(1), accumulate_dx ? T(1) : T(0),
+                      blas::Transpose::kNoTrans, blas::Transpose::kTrans);
+      }
+    } else {
+      blas::gemm<T>(ctx, dY_bt_x_cout, W, dX_bt_x_cin, T(1), accumulate_dx ? T(1) : T(0),
+                    blas::Transpose::kNoTrans, blas::Transpose::kTrans);
+    }
   }
 }
 
@@ -2077,15 +2278,13 @@ void cuda_layernorm_vjp(CudaContext& ctx,
       X_rows_x_c, d_gamma, eps, dY_rows_x_c, dX_rows_x_c, d_dy_xh, accumulate_dx);
 
   if (d_dgamma != nullptr) {
-    ConstDeviceMatrixView<T> dy_xh_mat(d_dy_xh, rows, C, C);
-    reduce_col_sum_kernel<T>
-        <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
-            dy_xh_mat, d_dgamma, accumulate_params);
+    blas::gemv<T>(ctx, blas::Transpose::kTrans, rows, C, T(1), d_dy_xh, C, ctx.ones_ptr<T>(rows),
+                  accumulate_params ? T(1) : T(0), d_dgamma);
   }
   if (d_dbeta != nullptr) {
-    reduce_col_sum_kernel<T>
-        <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
-            dY_rows_x_c, d_dbeta, accumulate_params);
+    blas::gemv<T>(ctx, blas::Transpose::kTrans, rows, C, T(1), dY_rows_x_c.data(),
+                  dY_rows_x_c.ld(), ctx.ones_ptr<T>(rows), accumulate_params ? T(1) : T(0),
+                  d_dbeta);
   }
 }
 
@@ -2130,10 +2329,8 @@ void cuda_rmsnorm_vjp(CudaContext& ctx,
       X_rows_x_c, d_gamma, eps, dY_rows_x_c, dX_rows_x_c, d_dy_xh, accumulate_dx);
 
   if (d_dgamma != nullptr) {
-    ConstDeviceMatrixView<T> dy_xh_mat(d_dy_xh, rows, C, C);
-    reduce_col_sum_kernel<T>
-        <<<static_cast<unsigned int>((C + 255) / 256), 256, 0, ctx.stream()>>>(
-            dy_xh_mat, d_dgamma, accumulate_params);
+    blas::gemv<T>(ctx, blas::Transpose::kTrans, rows, C, T(1), d_dy_xh, C, ctx.ones_ptr<T>(rows),
+                  accumulate_params ? T(1) : T(0), d_dgamma);
   }
 }
 
@@ -2415,6 +2612,27 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
   }
 
   const int n_int = static_cast<int>(N);
+  const bool need_grads = (d_grads_out != nullptr);
+  const bool need_laps = (d_laps_out != nullptr);
+  const bool need_inv_out = (d_A_inv_T_out != nullptr);
+
+  if (!need_grads && !need_laps && !need_inv_out) {
+    if (N <= 8) {
+      const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
+      slater_lu_only_fp64_kernel<T, 8, 4>
+          <<<blocks, 128, 0, ctx.stream()>>>(A_mats, n_int, d_signs_out, d_logabs_out);
+    } else if (N <= 16) {
+      const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
+      slater_lu_only_fp64_kernel<T, 16, 4>
+          <<<blocks, 128, 0, ctx.stream()>>>(A_mats, n_int, d_signs_out, d_logabs_out);
+    } else {
+      const unsigned int blocks = static_cast<unsigned int>((M_mats + 1) / 2);
+      slater_lu_only_fp64_kernel<T, 32, 2>
+          <<<blocks, 64, 0, ctx.stream()>>>(A_mats, n_int, d_signs_out, d_logabs_out);
+    }
+    return;
+  }
+
   if (N <= 8) {
     const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
     slater_per_matrix_fp64_kernel<T, 8, 4><<<blocks, 128, 0, ctx.stream()>>>(
@@ -2647,7 +2865,7 @@ void cuda_sherman_morrison_row_update_batched(CudaContext& ctx,
       CudaContext&, ConstDeviceMatrixView<T>, std::size_t, std::size_t, ConstDeviceMatrixView<T>,  \
       ConstDeviceMatrixView<T>, DeviceMatrixView<T>, DeviceMatrixView<T>, T*, bool, bool,          \
       DeviceMatrixView<T>, DeviceMatrixView<T>, bool, DeviceMatrixView<T>, std::size_t, bool,      \
-      std::size_t);                                                                                \
+      std::size_t, T, const T*);                                                                   \
   template void cuda_tanh_jet<T>(CudaContext&, ConstDeviceJetView<T>, DeviceJetView<T>);           \
   template void cuda_tanh_vjp<T>(CudaContext&, const T*, const T*, T*, std::size_t, bool);         \
   template void cuda_tanh_vjp_from_output<T>(CudaContext&, const T*, const T*, T*, std::size_t,    \
