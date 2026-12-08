@@ -323,6 +323,15 @@ void GpuTrainer<T>::set_fde_spec(const ham::FDEPotentialSpec& spec) {
 }
 
 template <typename T>
+void GpuTrainer<T>::set_core_hole_spec(ham::CoreOrbitalSpec spec) {
+  if (initialized_) {
+    throw std::logic_error("GpuTrainer::set_core_hole_spec must be called before initialize()");
+  }
+  spec.validate(false);
+  core_hole_spec_ = std::move(spec);
+}
+
+template <typename T>
 void GpuTrainer<T>::set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
                                           std::shared_ptr<const Wavefunction> pretrain_target_ref) {
   anchor_refs_ = std::move(refs);
@@ -786,6 +795,45 @@ void GpuTrainer<T>::build_symmetry_and_observables() {
   if (cfg_.optim.spin_energy != 0.0 || cfg_.observables.s2) {
     s2_eval_ = std::make_unique<GpuS2Evaluator<T>>(sys_);
   }
+
+  core_hole_eval_.reset();
+  if (cfg_.optim.core_hole.enabled) {
+    const auto& ch = cfg_.optim.core_hole;
+    const bool is_eval = (lower(cfg_.optim.optimizer) == "none");
+    ham::CoreOrbitalSpec orb;
+    if (core_hole_spec_.has_value()) {
+      orb = *core_hole_spec_;
+    } else {
+      const std::string b = lower(ch.basis);
+      if (b == "sto-3g" || b == "sto3g") {
+        orb = ham::build_sto3g_core_orbital(sys_, static_cast<std::size_t>(ch.atom), ch.spin);
+      } else {
+        throw std::invalid_argument(
+            "GpuTrainer: optim.core_hole.enabled=true with basis '" + ch.basis +
+            "' requires supplying a CoreOrbitalSpec via set_core_hole_spec() "
+            "(or use basis='sto-3g' for standalone C++ construction)");
+      }
+    }
+    ham::CoreHoleOptions copts;
+    copts.hole_spin = ch.spin;
+    copts.num_electrons = ch.num_electrons;
+    copts.estimator = ham::parse_core_hole_estimator(ch.estimator);
+    copts.num_samples = ch.num_samples;
+    copts.antithetic = ch.antithetic;
+    copts.num_radial = ch.num_radial;
+    copts.num_angular = ch.num_angular;
+    copts.quadrature_scale = ch.quadrature_scale;
+    copts.sample_electrons = (is_eval && ch.eval_deterministic_electrons) ? 0 : ch.sample_electrons;
+    copts.ht_eps = ch.ht_eps;
+    copts.proposal_power = ch.proposal_power;
+    copts.proposal_components = ch.proposal_components;
+    copts.proposal_broad_weight = ch.proposal_broad_weight;
+    copts.log_ratio_clip = ch.log_ratio_clip;
+
+    const int eff_ramp = is_eval ? 0 : ch.ramp_steps;
+    core_hole_schedule_ = ham::LambdaSchedule(ch.lam, eff_ramp, ch.lam_init);
+    core_hole_eval_ = std::make_unique<GpuCoreHoleProjector<T>>(sys_, std::move(orb), copts);
+  }
 }
 
 template <typename T>
@@ -965,6 +1013,10 @@ void GpuTrainer<T>::build_optimizer() {
       (has_local_penalties() || symm_obs_ != nullptr || s2_eval_ != nullptr)) {
     d_sign_.resize(B, true, ctx_.stream());
     d_log_abs_.resize(B, true, ctx_.stream());
+  }
+  if ((cfg_.system.states < 2) && core_hole_eval_ != nullptr) {
+    d_ch_n_f64_.resize(B, true, ctx_.stream());
+    d_ch_excl_f64_.resize(B, true, ctx_.stream());
   }
   d_grad_weights_.resize(B, true, ctx_.stream());
   d_spring_eps_bar_.resize(B, true, ctx_.stream());
@@ -1203,6 +1255,7 @@ void GpuTrainer<T>::initialize() {
     schema.has_spin_orbit = cfg_.observables.spin_orbit;
     schema.has_bp_so_2e = cfg_.observables.bp_so_2e;
     schema.has_breit_pauli = cfg_.observables.breit_pauli;
+    schema.has_core_hole = (core_hole_eval_ != nullptr);
     if (symm_obs_ && symm_obs_->num_static_ops() > 0) {
       schema.has_symmetry = true;
       for (const auto& op : symm_obs_->static_ops()) {
@@ -1879,7 +1932,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
     const bool single_state = (cfg_.system.states < 2);
     const bool need_psi_cache =
         single_state && ((symm_penalty_ != nullptr) || (cfg_.optim.spin_energy != 0.0) ||
-                         (symm_obs_ != nullptr) || (s2_eval_ != nullptr));
+                         (core_hole_eval_ != nullptr) || (symm_obs_ != nullptr) ||
+                         (s2_eval_ != nullptr));
     const bool cache_g = single_state && cfg_.observables.zora_scaled && cpu_ham_->zora().active();
     if (cache_g) d_grad_r_scalar_.resize(B * D, false, ctx_.stream());
     if (!single_state) {
@@ -1898,6 +1952,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
     double symm_pen_mean = 0.0;
     double s2_mean = 0.0;
     bool s2_computed = false;
+    ham::CoreHoleBatchSummary ch_summary{};
+    bool ch_computed = false;
     if (single_state && has_local_penalties()) {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_E_eff_.data(), d_E_L_.data(), B * sizeof(T),
                                           cudaMemcpyDeviceToDevice, ctx_.stream()));
@@ -1911,6 +1967,16 @@ train::TrainStepStats GpuTrainer<T>::step() {
                                        d_log_abs_.data(), nullptr, cfg_.optim.spin_energy,
                                        d_E_eff_.data());
         s2_computed = true;
+      }
+      if (core_hole_eval_) {
+        const double lam_t = core_hole_schedule_.value(t_);
+        core_hole_eval_->eval_batch(
+            ctx_, B, d_R_.data(), d_sign_.data(), d_log_abs_.data(), log_psi_fn_,
+            opts_.seed ^ 0x0C0EULL, step_idx, lam_t,
+            d_ch_n_f64_.data(), nullptr, d_ch_excl_f64_.data(), d_E_eff_.data());
+        ch_summary = GpuCoreHoleProjector<T>::summarize_batch_device(
+            ctx_, B, d_E_L_.data(), d_ch_n_f64_.data(), d_ch_excl_f64_.data(), lam_t);
+        ch_computed = true;
       }
       d_opt_energy = d_E_eff_.data();
     }
@@ -1932,9 +1998,16 @@ train::TrainStepStats GpuTrainer<T>::step() {
     const GpuLossStats lstats = clipper_->clip_and_weight(
         ctx_, B, d_opt_energy, need_grad_w ? d_grad_weights_.data() : nullptr,
         need_spring_eps ? d_spring_eps_bar_.data() : nullptr);
-    const GpuLossStats bare_stats =
-        (single_state && has_local_penalties()) ? clipper_->clip_and_weight(ctx_, B, d_E_L_.data())
-                                                : lstats;
+    GpuLossStats bare_stats = lstats;
+    if (single_state && has_local_penalties()) {
+      if (ch_computed) {
+        bare_stats.energy_mean = ch_summary.e_h;
+        bare_stats.energy_var = ch_summary.var_e_h;
+        bare_stats.energy_std = std::sqrt(std::max(0.0, ch_summary.var_e_h));
+      } else {
+        bare_stats = clipper_->clip_and_weight(ctx_, B, d_E_L_.data());
+      }
+    }
     const double energy_ms = ms_since(t_e0);
 
     // 3B. Scalar VRAM Parameter VJP + Optimizer Update:
@@ -2163,10 +2236,20 @@ train::TrainStepStats GpuTrainer<T>::step() {
       sampler_state_.invalidate_cache();
     }
     ctx_.synchronize();
-    st.energy = bare_stats.energy_mean;
-    st.variance = bare_stats.energy_var;
+    st.energy = ch_computed ? lstats.energy_mean : bare_stats.energy_mean;
+    st.variance = ch_computed ? lstats.energy_var : bare_stats.energy_var;
     st.symm_penalty = symm_pen_mean;
     st.penalty = symm_pen_mean + cfg_.optim.spin_energy * s2_mean;
+    if (ch_computed) {
+      st.has_core_hole = true;
+      st.core_hole_e_h = ch_summary.e_h;
+      st.core_hole_n_chi = ch_summary.n_chi;
+      st.core_hole_var_e_h = ch_summary.var_e_h;
+      st.core_hole_var_lam_n = ch_summary.var_lam_n;
+      st.core_hole_max_chi_excl = ch_summary.max_chi_excl;
+      st.core_hole_lam = ch_summary.lam;
+      st.penalty += ch_summary.lam * ch_summary.n_chi;
+    }
     if (s2_computed) st.s2 = s2_mean;
     if (symm_obs_) {
       st.symm_err = symm_rep.max_err;
@@ -2260,6 +2343,26 @@ std::pair<double, double> GpuTrainer<T>::evaluate_energy() {
   }
   const GpuLossStats ls = clipper_->clip_and_weight(ctx_, B, d_E_L_.data());
   return {ls.energy_mean, ls.energy_var};
+}
+
+template <typename T>
+ham::CoreHoleBatchSummary GpuTrainer<T>::evaluate_core_hole() {
+  initialize();
+  if (!core_hole_eval_) {
+    throw std::logic_error("GpuTrainer::evaluate_core_hole called when optim.core_hole.enabled == false");
+  }
+  const std::size_t B = cfg_.batch_size;
+  const std::uint64_t step_idx = static_cast<std::uint64_t>(t_);
+  ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_,
+                   opts_.seed ^ 0xEEEEULL, step_idx, d_E_L_.data(),
+                   d_sign_.data(), d_log_abs_.data());
+  const double lam_t = core_hole_schedule_.value(t_);
+  core_hole_eval_->eval_batch(
+      ctx_, B, d_R_.data(), d_sign_.data(), d_log_abs_.data(), log_psi_fn_,
+      opts_.seed ^ 0x0C0EULL, step_idx, lam_t,
+      d_ch_n_f64_.data(), nullptr, d_ch_excl_f64_.data(), nullptr);
+  return GpuCoreHoleProjector<T>::summarize_batch_device(
+      ctx_, B, d_E_L_.data(), d_ch_n_f64_.data(), d_ch_excl_f64_.data(), lam_t);
 }
 
 template <typename T>
@@ -2384,7 +2487,16 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
           static_cast<std::uint64_t>(t_), d_E_L_.data());
     } else {
       ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_, opts_.seed ^ 0xE1E1ULL,
-                       static_cast<std::uint64_t>(t_), d_E_L_.data());
+                       static_cast<std::uint64_t>(t_), d_E_L_.data(),
+                       core_hole_eval_ ? d_sign_.data() : nullptr,
+                       core_hole_eval_ ? d_log_abs_.data() : nullptr);
+      if (core_hole_eval_) {
+        const double lam_t = core_hole_schedule_.value(t_);
+        core_hole_eval_->eval_batch(
+            ctx_, B, d_R_.data(), d_sign_.data(), d_log_abs_.data(), log_psi_fn_,
+            opts_.seed ^ 0x0C0EULL, static_cast<std::uint64_t>(t_), lam_t,
+            d_ch_n_f64_.data(), nullptr, d_ch_excl_f64_.data(), d_E_eff_.data());
+      }
     }
   });
 
@@ -2539,6 +2651,12 @@ void GpuTrainer<T>::log_step(const train::TrainStepStats& st) {
     row.bp_ssc = st.bp_ssc;
     row.bp_oo = st.bp_oo;
     row.bp_total = st.bp_total;
+    row.core_hole_e_h = st.core_hole_e_h;
+    row.core_hole_n_chi = st.core_hole_n_chi;
+    row.core_hole_var_e_h = st.core_hole_var_e_h;
+    row.core_hole_var_lam_n = st.core_hole_var_lam_n;
+    row.core_hole_max_chi_excl = st.core_hole_max_chi_excl;
+    row.core_hole_lam = st.core_hole_lam;
     csv_->write_row(row, false);
   }
   if (opts_.verbose && opts_.print_every > 0 && st.step % opts_.print_every == 0) {
@@ -2550,6 +2668,10 @@ void GpuTrainer<T>::log_step(const train::TrainStepStats& st) {
     if (symm_penalty_) std::printf(" | spen = %.3e", st.symm_penalty);
     if (symm_obs_) std::printf(" | serr = %.3e | svar = %.3e", st.symm_err, st.symm_var);
     if (cfg_.observables.s2 || cfg_.optim.spin_energy != 0.0) std::printf(" | S2 = %.4f", st.s2);
+    if (st.has_core_hole) {
+      std::printf(" | n_chi = %+.4e | lam = %.1f | excl = %.2e",
+                  st.core_hole_n_chi, st.core_hole_lam, st.core_hole_max_chi_excl);
+    }
     std::printf(" | %7.2f ms (mcmc %.2f, E_L %.2f, opt %.2f)\n", st.step_time_ms, st.mcmc_time_ms,
                 st.energy_time_ms, st.update_time_ms);
     std::fflush(stdout);
@@ -2839,6 +2961,11 @@ void CudaTrainerRunner::set_fde_spec(const ham::FDEPotentialSpec& spec) {
   else f32_->set_fde_spec(spec);
 }
 
+void CudaTrainerRunner::set_core_hole_spec(ham::CoreOrbitalSpec spec) {
+  if (f64_) f64_->set_core_hole_spec(std::move(spec));
+  else f32_->set_core_hole_spec(std::move(spec));
+}
+
 void CudaTrainerRunner::set_anchor_references(
     std::vector<std::shared_ptr<const Wavefunction>> refs,
     std::shared_ptr<const Wavefunction> pretrain_target_ref) {
@@ -2898,6 +3025,10 @@ std::pair<double, double> CudaTrainerRunner::evaluate_energy() {
   return f64_ ? f64_->evaluate_energy() : f32_->evaluate_energy();
 }
 
+ham::CoreHoleBatchSummary CudaTrainerRunner::evaluate_core_hole() {
+  return f64_ ? f64_->evaluate_core_hole() : f32_->evaluate_core_hole();
+}
+
 GpuPostConvergenceReport CudaTrainerRunner::evaluate_excited_diagnostics(
     std::size_t n_energy_samples,
     std::size_t n_guide_samples,
@@ -2944,6 +3075,10 @@ std::string CudaTrainerRunner::device_name() const {
 
 bool CudaTrainerRunner::is_spinor() const noexcept {
   return f64_ ? f64_->is_spinor() : f32_->is_spinor();
+}
+
+bool CudaTrainerRunner::has_core_hole() const noexcept {
+  return f64_ ? f64_->has_core_hole() : f32_->has_core_hole();
 }
 
 core::Tensor<double> CudaTrainerRunner::download_walkers() {

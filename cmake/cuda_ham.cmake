@@ -11,6 +11,7 @@ set_source_files_properties(src/cuda/ham_bridge.cu PROPERTIES
 add_library(ferminet_cuda_ham STATIC
   src/cuda/ham_bridge.cu
   src/cuda/ham.cu
+  src/cuda/core_hole.cu
   src/cuda/sampler.cu
   src/cuda/relativistic_ham.cu
 )

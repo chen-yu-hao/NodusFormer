@@ -86,6 +86,9 @@ struct TrainStatsSchema {
   bool has_spin_orbit = false;
   bool has_bp_so_2e = false;
   bool has_breit_pauli = false;
+
+  // Core-hole projector telemetry:
+  bool has_core_hole = false;
 };
 
 struct TrainStatsRow {
@@ -137,6 +140,14 @@ struct TrainStatsRow {
   double bp_ssc = 0.0;
   double bp_oo = 0.0;
   double bp_total = 0.0;
+
+  // Core-hole projector telemetry:
+  double core_hole_e_h = 0.0;
+  double core_hole_n_chi = 0.0;
+  double core_hole_var_e_h = 0.0;
+  double core_hole_var_lam_n = 0.0;
+  double core_hole_max_chi_excl = 0.0;
+  double core_hole_lam = 0.0;
 };
 
 class CsvStatsWriter {

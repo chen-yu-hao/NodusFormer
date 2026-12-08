@@ -166,6 +166,51 @@ core::Tensor<double> init_electrons(const SystemSpec& sys,
     if (n_atoms == 1) {
       atom_spins.push_back({sys.nspins[0], sys.nspins[1]});
       matched = true;
+    } else {
+      // Charged multi-atom molecule (e.g. core-ionized cations H2O+, CH4+, CO+, N2+):
+      // start from neutral atom Hund's-rule valence counts and remove/add electrons
+      // round-robin in descending nuclear-charge order (`ferminet/train.py`).
+      atom_spins.reserve(n_atoms);
+      for (const auto& atom : sys.atoms) {
+        const ElementInfo& el = atom.atomic_number > 0
+                                    ? element_by_z(atom.atomic_number)
+                                    : element_by_symbol(atom.symbol);
+        const int core_half = atom.core_electrons / 2;
+        atom_spins.push_back({std::max(0, el.nalpha() - core_half),
+                              std::max(0, el.nbeta() - core_half)});
+      }
+      std::vector<std::size_t> order(n_atoms);
+      for (std::size_t i = 0; i < n_atoms; ++i) order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return sys.atoms[a].charge > sys.atoms[b].charge;
+      });
+      auto adjust_channel = [&](int target, bool is_beta) {
+        auto cur_sum = [&]() {
+          int s = 0;
+          for (const auto& p : atom_spins) s += is_beta ? p.second : p.first;
+          return s;
+        };
+        std::size_t idx = 0;
+        std::size_t guard = 0;
+        while (cur_sum() > target && guard < 10000) {
+          auto& cnt = is_beta ? atom_spins[order[idx % n_atoms]].second
+                              : atom_spins[order[idx % n_atoms]].first;
+          if (cnt > 0) --cnt;
+          ++idx;
+          ++guard;
+        }
+        idx = 0;
+        while (cur_sum() < target && guard < 20000) {
+          auto& cnt = is_beta ? atom_spins[order[idx % n_atoms]].second
+                              : atom_spins[order[idx % n_atoms]].first;
+          ++cnt;
+          ++idx;
+          ++guard;
+        }
+      };
+      adjust_channel(sys.nspins[0], false);
+      adjust_channel(sys.nspins[1], true);
+      matched = true;
     }
   } else {
     atom_spins.reserve(n_atoms);
@@ -458,6 +503,70 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (optim.ema_decay < 0.0 || optim.ema_decay >= 1.0) {
     throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
+  }
+
+  // Core-hole projector validation (`optim.core_hole`):
+  if (optim.core_hole.enabled) {
+    const auto& ch = optim.core_hole;
+    if (system.states > 0) {
+      throw std::invalid_argument("optim.core_hole requires single-state mode (system.states == 0)");
+    }
+    if (optim.objective != "vmc") {
+      throw std::invalid_argument("optim.core_hole only supports optim.objective == 'vmc'");
+    }
+    if (system.pbc_lattice.enabled || system.ndim != 3) {
+      throw std::invalid_argument("optim.core_hole requires 3D open-boundary molecules");
+    }
+    if (!system.ecp.empty() || system.gen_ecp.enabled || system.pseudo_hamiltonian.enabled) {
+      throw std::invalid_argument("optim.core_hole requires all-electron atoms (no pseudopotentials)");
+    }
+    if (ch.spin != 0 && ch.spin != 1) {
+      throw std::invalid_argument("optim.core_hole.spin must be 0 or 1");
+    }
+    if (ch.num_electrons < 1) {
+      throw std::invalid_argument("optim.core_hole.num_electrons must be >= 1");
+    }
+    if (ch.sample_electrons != 0 && ch.sample_electrons != 1) {
+      throw std::invalid_argument("optim.core_hole.sample_electrons must be 0 or 1");
+    }
+    if (!std::isfinite(ch.ht_eps) || ch.ht_eps < 0.0 || ch.ht_eps > 1.0) {
+      throw std::invalid_argument("optim.core_hole.ht_eps must be in [0, 1]");
+    }
+    if (!std::isfinite(ch.lam) || ch.lam < 0.0 || ch.ramp_steps < 0) {
+      throw std::invalid_argument("optim.core_hole.lam and ramp_steps must be non-negative");
+    }
+    if (ch.estimator != "quadrature" && ch.estimator != "importance" && ch.estimator != "stratified") {
+      throw std::invalid_argument("Unknown optim.core_hole.estimator: " + ch.estimator);
+    }
+    if (ch.estimator == "importance") {
+      if (ch.num_samples < 1) {
+        throw std::invalid_argument("optim.core_hole.num_samples must be >= 1");
+      }
+      if (ch.antithetic && (ch.num_samples % 2 != 0)) {
+        throw std::invalid_argument("optim.core_hole antithetic importance sampling requires even num_samples");
+      }
+    } else {
+      if (ch.num_radial < 1) {
+        throw std::invalid_argument("optim.core_hole.num_radial must be >= 1");
+      }
+      if (ch.num_angular != 6 && ch.num_angular != 12) {
+        throw std::invalid_argument("optim.core_hole.num_angular must be 6 or 12");
+      }
+      if (ch.estimator == "quadrature" && (!std::isfinite(ch.quadrature_scale) || ch.quadrature_scale <= 0.0)) {
+        throw std::invalid_argument("optim.core_hole.quadrature_scale must be > 0");
+      }
+    }
+    if (ch.chi_source != "delta_scf" && ch.chi_source != "neutral_hf" && ch.chi_source != "file") {
+      throw std::invalid_argument("Unknown optim.core_hole.chi_source: " + ch.chi_source);
+    }
+    if (!system.molecule.empty() &&
+        (ch.atom < 0 || static_cast<std::size_t>(ch.atom) >= system.molecule.size())) {
+      throw std::invalid_argument("optim.core_hole.atom index out of range for system.molecule");
+    }
+    if ((system.electrons[0] + system.electrons[1] > 0) &&
+        system.electrons[static_cast<std::size_t>(ch.spin)] < 1) {
+      throw std::invalid_argument("optim.core_hole: no electrons in the hole spin channel");
+    }
   }
 }
 
@@ -1040,6 +1149,30 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.maxmin_anchor.penalty_weight") cfg.optim.maxmin_anchor.penalty_weight = as_dbl();
   else if (key == "optim.maxmin_anchor.m_clip") cfg.optim.maxmin_anchor.m_clip = as_dbl();
   else if (key == "optim.maxmin_anchor.anchor_batch_size") cfg.optim.maxmin_anchor.anchor_batch_size = as_int();
+  else if (key == "optim.core_hole.enabled") cfg.optim.core_hole.enabled = as_bool();
+  else if (key == "optim.core_hole.atom") cfg.optim.core_hole.atom = as_int();
+  else if (key == "optim.core_hole.spin") cfg.optim.core_hole.spin = as_int();
+  else if (key == "optim.core_hole.lam") cfg.optim.core_hole.lam = as_dbl();
+  else if (key == "optim.core_hole.lam_init") cfg.optim.core_hole.lam_init = as_dbl();
+  else if (key == "optim.core_hole.ramp_steps") cfg.optim.core_hole.ramp_steps = as_int();
+  else if (key == "optim.core_hole.num_electrons") cfg.optim.core_hole.num_electrons = as_int();
+  else if (key == "optim.core_hole.estimator") cfg.optim.core_hole.estimator = raw_val;
+  else if (key == "optim.core_hole.num_samples") cfg.optim.core_hole.num_samples = as_int();
+  else if (key == "optim.core_hole.antithetic") cfg.optim.core_hole.antithetic = as_bool();
+  else if (key == "optim.core_hole.num_radial") cfg.optim.core_hole.num_radial = as_int();
+  else if (key == "optim.core_hole.num_angular") cfg.optim.core_hole.num_angular = as_int();
+  else if (key == "optim.core_hole.quadrature_scale") cfg.optim.core_hole.quadrature_scale = as_dbl();
+  else if (key == "optim.core_hole.sample_electrons") cfg.optim.core_hole.sample_electrons = as_int();
+  else if (key == "optim.core_hole.ht_eps") cfg.optim.core_hole.ht_eps = as_dbl();
+  else if (key == "optim.core_hole.eval_deterministic_electrons") cfg.optim.core_hole.eval_deterministic_electrons = as_bool();
+  else if (key == "optim.core_hole.proposal_power") cfg.optim.core_hole.proposal_power = as_dbl();
+  else if (key == "optim.core_hole.proposal_components") cfg.optim.core_hole.proposal_components = as_int();
+  else if (key == "optim.core_hole.proposal_broad_weight") cfg.optim.core_hole.proposal_broad_weight = as_dbl();
+  else if (key == "optim.core_hole.log_ratio_clip") cfg.optim.core_hole.log_ratio_clip = as_dbl();
+  else if (key == "optim.core_hole.chi_source") cfg.optim.core_hole.chi_source = raw_val;
+  else if (key == "optim.core_hole.chi_file") cfg.optim.core_hole.chi_file = raw_val;
+  else if (key == "optim.core_hole.basis") cfg.optim.core_hole.basis = raw_val;
+  else if (key == "optim.core_hole.pretrain_delta_scf") cfg.optim.core_hole.pretrain_delta_scf = as_bool();
   else if (key == "optim.vmc_overlap.overlap_penalty") cfg.optim.vmc_overlap.overlap_penalty = as_dbl();
   else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = as_dbl_vec();
   else if (key.rfind("optim.symmetry.", 0) == 0) {
@@ -1418,6 +1551,33 @@ std::string FermiNetConfig::to_json() const {
     << ", \"subspace_dim\": " << optim.maxmin_anchor.subspace_dim
     << ", \"num_targets\": " << optim.maxmin_anchor.num_targets
     << ", \"penalty_weight\": " << optim.maxmin_anchor.penalty_weight << "},\n";
+  {
+    const auto& ch = optim.core_hole;
+    o << "    \"core_hole\": {\"enabled\": " << (ch.enabled ? "true" : "false")
+      << ", \"atom\": " << ch.atom
+      << ", \"spin\": " << ch.spin
+      << ", \"lam\": " << ch.lam
+      << ", \"lam_init\": " << ch.lam_init
+      << ", \"ramp_steps\": " << ch.ramp_steps
+      << ", \"num_electrons\": " << ch.num_electrons
+      << ", \"estimator\": " << json_escape(ch.estimator)
+      << ", \"num_samples\": " << ch.num_samples
+      << ", \"antithetic\": " << (ch.antithetic ? "true" : "false")
+      << ", \"num_radial\": " << ch.num_radial
+      << ", \"num_angular\": " << ch.num_angular
+      << ", \"quadrature_scale\": " << ch.quadrature_scale
+      << ", \"sample_electrons\": " << ch.sample_electrons
+      << ", \"ht_eps\": " << ch.ht_eps
+      << ", \"eval_deterministic_electrons\": " << (ch.eval_deterministic_electrons ? "true" : "false")
+      << ", \"proposal_power\": " << ch.proposal_power
+      << ", \"proposal_components\": " << ch.proposal_components
+      << ", \"proposal_broad_weight\": " << ch.proposal_broad_weight
+      << ", \"log_ratio_clip\": " << ch.log_ratio_clip
+      << ", \"chi_source\": " << json_escape(ch.chi_source)
+      << ", \"chi_file\": " << json_escape(ch.chi_file)
+      << ", \"basis\": " << json_escape(ch.basis)
+      << ", \"pretrain_delta_scf\": " << (ch.pretrain_delta_scf ? "true" : "false") << "},\n";
+  }
   o << "    \"symmetry\": ";
   write_symmetry_subconfig_json(o, optim.symmetry);
   o << "\n  },\n";
