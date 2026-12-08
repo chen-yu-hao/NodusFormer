@@ -203,6 +203,46 @@ void test_rng(CudaContext& ctx) {
 // 2. Templated `cuda::blas` Parity Tests (`float` & `double`)
 // =============================================================================
 
+void test_long_linear_gradient(CudaContext& ctx) {
+  using ferminet::cuda::blas::Transpose;
+  constexpr std::size_t width = 256, k = 8193, lda = 259, ldb = 261, ldc = 263;
+  RNG rng(444);
+  const auto a = make_random_host<float>(rng, k * lda);
+  const auto b = make_random_host<float>(rng, k * ldb);
+  const auto initial = make_random_host<float>(rng, width * ldc);
+  DeviceBuffer<float> da, db, dc;
+  da.upload(a.data(), a.size(), ctx.stream());
+  db.upload(b.data(), b.size(), ctx.stream());
+  for (float beta : {0.0f, -0.5f}) {
+    auto result = initial;
+    if (beta == 0.0f) {
+      for (std::size_t i = 0; i < width; ++i)
+        std::fill_n(result.data() + i * ldc, width, std::numeric_limits<float>::quiet_NaN());
+    }
+    dc.upload(result.data(), result.size(), ctx.stream());
+    ferminet::cuda::blas::gemm<float>(ctx, Transpose::kTrans, Transpose::kNoTrans,
+        width, width, k, 0.75f, da.data(), lda, db.data(), ldb, beta, dc.data(), ldc);
+    dc.download(result.data(), result.size(), ctx.stream());
+    ctx.synchronize();
+    double diff_sq = 0.0, reference_sq = 0.0;
+    bool padding_ok = true;
+    for (std::size_t i = 0; i < width; ++i) {
+      const std::size_t j = (i * 17 + 7) % width;
+      double dot = 0.0;
+      for (std::size_t x = 0; x < k; ++x) dot += double(a[x * lda + i]) * b[x * ldb + j];
+      const auto index = i * ldc + j;
+      const double expected = 0.75 * dot + beta * initial[index];
+      const double diff = result[index] - expected;
+      diff_sq += diff * diff;
+      reference_sq += expected * expected;
+      for (std::size_t col = width; col < ldc; ++col)
+        padding_ok &= result[i * ldc + col] == initial[i * ldc + col];
+    }
+    const double error = std::sqrt(diff_sq / reference_sq);
+    check_cond(padding_ok && error < 3e-6, "long FP32 gradient GEMM with padded strides", error, 3e-6);
+  }
+}
+
 template <typename T>
 double test_blas_suite(CudaContext& ctx) {
   const double tol = default_tol<T>();
@@ -1278,6 +1318,7 @@ int main() {
 
     const double blas_f64 = test_blas_suite<double>(ctx);
     const double blas_f32 = test_blas_suite<float>(ctx);
+    test_long_linear_gradient(ctx);
     std::printf("[Parity] cuda::blas    max rel/abs err: fp64 = %.3e (< 1e-11), fp32 = %.3e (< 5e-5)\n",
                 blas_f64, blas_f32);
 

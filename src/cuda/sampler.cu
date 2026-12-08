@@ -16,8 +16,6 @@ namespace ferminet::cuda {
 namespace {
 
 constexpr unsigned int kFullWarpMask = 0xffffffffu;
-constexpr int kMaxSamplerNelec = 128;
-
 __device__ __forceinline__ double warp_sum_f64_smp(double val) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -1390,11 +1388,6 @@ void GpuSampler<T>::upload_geometry() {
     throw std::invalid_argument("GpuSampler requires 3D spatial coordinates (ndim == 3)");
   }
   impl_->ne = static_cast<int>(sys_.num_electrons());
-  if (impl_->ne > kMaxSamplerNelec &&
-      (opts_.sampler.kernel == vmc::SamplerKernel::kUnrMala ||
-       opts_.sampler.kernel == vmc::SamplerKernel::kHybrid)) {
-    throw std::invalid_argument("GpuSampler: num_electrons exceeds kMaxSamplerNelec (128)");
-  }
   impl_->natoms = static_cast<int>(sys_.num_atoms());
   impl_->pbc_enabled = sys_.pbc.enabled;
 

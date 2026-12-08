@@ -5,6 +5,7 @@
 #include <cusolverDn.h>
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -73,6 +74,10 @@ class CudaContext {
     return reinterpret_cast<T*>(staging_.data());
   }
 
+  // Caller supplies nonempty, equally shaped batches outside an external stream capture.
+  void project_walkers_fp32(ConstDeviceJetView<float> x, ConstDeviceMatrixView<float> w,
+                            DeviceJetView<float> y);
+
   void set_matmul_precision(MatmulPrecision mode);
   MatmulPrecision matmul_precision() const noexcept { return precision_; }
 
@@ -93,6 +98,8 @@ class CudaContext {
   std::pair<std::size_t, std::size_t> free_and_total_vram() const;
 
  private:
+  class ProjectionStreams;
+  std::unique_ptr<ProjectionStreams> projection_streams_;
   int device_id_ = 0;
   CudaDeviceProps props_{};
   cudaStream_t stream_ = nullptr;

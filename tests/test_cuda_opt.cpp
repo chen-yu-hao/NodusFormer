@@ -829,6 +829,56 @@ void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
   REQUIRE_TRUE(ek_err32 < 1.0e-4, "GPU FP32 EK-SPRING v2 error >= 1e-4");
 }
 
+// A few walkers with many parameters exercise the long dot products in the EK Gram matrix.
+template <typename T>
+std::vector<double> wide_score_update(CudaContext& ctx) {
+  constexpr std::size_t P = 262146;
+  constexpr std::size_t r = 16;
+  constexpr std::size_t r_oos = 4;
+  core::PCG64 rng(42);
+  auto upload_samples = [&](std::size_t count, double low, double high) {
+    std::vector<T> host(count);
+    for (auto& value : host) value = static_cast<float>(rng.uniform(low, high));
+    DeviceBuffer<T> result;
+    result.upload(host.data(), count, ctx.stream());
+    ctx.synchronize();
+    return result;
+  };
+
+  auto scores = upload_samples((r + r_oos) * P, -1.0, 1.0);
+  auto grad = upload_samples(P, -0.02, 0.02);
+  auto diagonal = upload_samples(P, 0.1, 1.1);
+  DeviceBuffer<T> params(P, true, ctx.stream());
+  std::vector<ParamBlockMeta> blocks(1);
+  blocks.front().size = P;
+  blocks.front().kfac_type = ParamBlockType::Diagonal;
+  std::vector<GpuKfacBlockInput<T>> stats(1);
+  stats.front().d_diag = diagonal.data();
+
+  EkSpringConfig cfg;
+  cfg.subsample_size = r;
+  GpuEkSpringOptimizer<T> optimizer(cfg, blocks, P, &ctx, params.data());
+  const auto all_scores = scores.matrix_view(r + r_oos, P);
+  optimizer.step_from_subsample(ctx, params.data(), grad.data(), all_scores.row_slice(0, r),
+                                stats, 4096, -2.0, 0.5, false, all_scores.row_slice(r, r_oos));
+  return download_as_f64(ctx, params);
+}
+
+void test_wide_ekspring_update(CudaContext& ctx) {
+  const auto reference = wide_score_update<double>(ctx);
+  const auto actual = wide_score_update<float>(ctx);
+  double diff_sq = 0.0, ref_sq = 0.0;
+  for (std::size_t j = 0; j < actual.size(); ++j) {
+    const double diff = actual[j] - reference[j];
+    diff_sq += diff * diff;
+    ref_sq += reference[j] * reference[j];
+  }
+  const double relative_error = std::sqrt(diff_sq / ref_sq);
+  std::printf("  [Wide EK-SPRING score matrix] FP32 parameter update relative L2 = %.3e\n",
+              relative_error);
+  REQUIRE_TRUE(relative_error < 2e-7, "wide FP32 EK-SPRING update accuracy");
+}
+
 // =============================================================================
 // Benchmark Suite on RTX 4090 (`B = 256, 1024, 4096` x `P = 664k, 1.70M`)
 // =============================================================================
@@ -1056,6 +1106,7 @@ int main() {
   std::printf("[PASS] 4. Multi-step GPU Adam & LAMB exact Optax parity (FP64 & FP32)\n");
 
   test_kspring_and_ekspring_v2_gpu(ctx);
+  test_wide_ekspring_update(ctx);
   std::printf("[PASS] 5. Multi-step GPU K-SPRING & EK-SPRING v2 (EK_tm+pi+OOS+sign-flip, FP64 & FP32)\n");
 
   benchmark_rtx4090_optimizers(ctx);

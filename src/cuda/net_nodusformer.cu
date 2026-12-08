@@ -2864,13 +2864,13 @@ __global__ void sparse_qk_bias_attention_jet_upair_kernel(std::size_t B_c,
 }
 
 // 1-warp-per-(b, h, i) dynamic-smem Factored Dense-Q Attention Jet reading unordered-pair `b_8p_u_all`:
-template <typename T>
+template <typename T, bool DefaultHeadShape = false>
 __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
     std::size_t B_c,
     std::size_t ne,
     std::size_t H,
-    std::size_t qk_dim,
-    std::size_t v_dim,
+    std::size_t runtime_qk_dim,
+    std::size_t runtime_v_dim,
     ConstDeviceJetView<T> q_full,
     ConstDeviceJetView<T> k_5p,
     ConstDeviceJetView<T> v_5p,
@@ -2879,6 +2879,8 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
     std::size_t bias_col0,
     DeviceJetView<T> out,
     std::size_t scratch_stride) {
+  const std::size_t qk_dim = DefaultHeadShape ? 8 : runtime_qk_dim;
+  const std::size_t v_dim = DefaultHeadShape ? 16 : runtime_v_dim;
   const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t idx =
@@ -2957,16 +2959,38 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
   }
   __syncwarp();
 
-  const std::size_t qkv = qk_dim * v_dim;
-  for (std::size_t md = static_cast<std::size_t>(lane); md < qkv; md += 32) {
-    const std::size_t m = md / v_dim;
-    const std::size_t d = md % v_dim;
-    T acc = T(0);
+  if constexpr (DefaultHeadShape && std::is_same_v<T, float>) {
+    // The four covariance rows owned by this lane use the same value channel.
+    const int d = lane & 15;
+    const int first_m = lane >> 4;
+    float sums[4]{};
     for (std::size_t j = 0; j < ne; ++j) {
-      const T sk = s_arr[j] * k_5p.val_ptr(b)[j * d_qk + qh0 + m];
-      acc = nf_fma(sk, v_5p.val_ptr(b)[j * d_v + vh0 + d], acc);
+      const float sj = s_arr[j];
+      const float vj = v_5p.val_ptr(b)[j * d_v + vh0 + d];
+      const float* kj = k_5p.val_ptr(b) + j * d_qk + qh0 + first_m;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const float sk = sj * kj[2 * t];
+        sums[t] = nf_fma(sk, vj, sums[t]);
+      }
     }
-    m_cov[md] = acc - k_bar[m] * o_row[d];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int m = first_m + 2 * t;
+      m_cov[m * 16 + d] = sums[t] - k_bar[m] * o_row[d];
+    }
+  } else {
+    const std::size_t qkv = qk_dim * v_dim;
+    for (std::size_t md = static_cast<std::size_t>(lane); md < qkv; md += 32) {
+      const std::size_t m = md / v_dim;
+      const std::size_t d = md % v_dim;
+      T acc = T(0);
+      for (std::size_t j = 0; j < ne; ++j) {
+        const T sk = s_arr[j] * k_5p.val_ptr(b)[j * d_qk + qh0 + m];
+        acc = nf_fma(sk, v_5p.val_ptr(b)[j * d_v + vh0 + d], acc);
+      }
+      m_cov[md] = acc - k_bar[m] * o_row[d];
+    }
   }
 
 #pragma unroll
@@ -3013,7 +3037,14 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
                        : T(0);
     }
     T u_loc = T(0);
-    T g_loc[4] = {T(0), T(0), T(0), T(0)};
+    constexpr bool symmetric_covariance = DefaultHeadShape && std::is_same_v<T, float>;
+    T g_loc[symmetric_covariance ? 3 : 4]{};
+    // On the 8-channel head, rows wrap around a ring. Distances 1, 2 and 3
+    // cover 24 pairs, distance 4 covers four, and distance 0 is the diagonal.
+    const int cov_row = lane & 7;
+    const int cov_offset = (lane >> 3) & 1;
+    const int cov_cols[3] = {(cov_row + cov_offset) & 7, (cov_row + cov_offset + 2) & 7,
+                             cov_row ^ 4};
 
     // Single fused pass over ALL `ec = 0..D-1`: loads `q_full.grad` ONCE into registers via warp shuffle
     // and computes `out.grad`, `u_bar`, AND `g_cov` simultaneously!
@@ -3024,7 +3055,17 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
       const std::size_t e = active_ec ? (ec / 3) : 0;
       const std::size_t c = active_ec ? (ec % 3) : 0;
       const T* qg_ptr = active_ec ? (q_full.grad_ptr(b, ec) + i * d_qk + qh0) : nullptr;
-      const T my_qg = (active_ec && sub_lane < qk_dim) ? qg_ptr[sub_lane] : T(0);
+      const std::size_t qg_lane = symmetric_covariance ? static_cast<std::size_t>(cov_row) : sub_lane;
+      const T my_qg = (active_ec && qg_lane < qk_dim) ? qg_ptr[qg_lane] : T(0);
+      if constexpr (symmetric_covariance) {
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+          const T other = __shfl_sync(kFullMask, my_qg, cov_cols[k], 16);
+          if (active_ec && (k < 2 || sub_lane < 4)) {
+            g_loc[k] = nf_fma(my_qg, other, g_loc[k]);
+          }
+        }
+      }
       T qg_r[8];
 #pragma unroll
       for (int m = 0; m < 8; ++m) {
@@ -3052,13 +3093,15 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
         if (sub_lane < qk_dim) {
           u_loc = nf_fma(s_sm, my_qg, u_loc);
         }
+        if constexpr (!symmetric_covariance) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-          const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
-          if (mn < qk2) {
-            const std::size_t gm = mn / qk_dim;
-            const std::size_t gn = mn % qk_dim;
-            g_loc[k] = nf_fma(qg_r[gm], qg_r[gn], g_loc[k]);
+          for (int k = 0; k < 4; ++k) {
+            const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
+            if (mn < qk2) {
+              const std::size_t gm = mn / qk_dim;
+              const std::size_t gn = mn % qk_dim;
+              g_loc[k] = nf_fma(qg_r[gm], qg_r[gn], g_loc[k]);
+            }
           }
         }
       }
@@ -3067,12 +3110,24 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
     if (sub_id == 0 && sub_lane < qk_dim) {
       u_bar[sub_lane] = u_loc;
     }
+    if constexpr (symmetric_covariance) {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const T g_sum = g_loc[k] + __shfl_xor_sync(kFullMask, g_loc[k], 16);
-      const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
-      if (sub_id == 0 && mn < qk2) {
-        g_cov[mn] = g_sum;
+      for (int k = 0; k < 3; ++k) {
+        const T sum = g_loc[k] + __shfl_xor_sync(kFullMask, g_loc[k], 16);
+        if (sub_id == 0 && (k < 2 || sub_lane < 4)) {
+          const int col = cov_cols[k];
+          g_cov[8 * cov_row + col] = sum;
+          if (col != cov_row) g_cov[8 * col + cov_row] = sum;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const T g_sum = g_loc[k] + __shfl_xor_sync(kFullMask, g_loc[k], 16);
+        const std::size_t mn = sub_lane + static_cast<std::size_t>(k) * 16;
+        if (sub_id == 0 && mn < qk2) {
+          g_cov[mn] = g_sum;
+        }
       }
     }
   } else {
@@ -3233,6 +3288,15 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
     }
   }
 }
+// Specialize the common head shape so the inner products use constant indexing and loop bounds.
+template <typename T>
+auto dense_jet_attention_kernel(std::size_t qk_dim, std::size_t v_dim) {
+  if constexpr (std::is_same_v<T, float>) {
+    if (qk_dim == 8 && v_dim == 16) return factored_dense_q_bias_attention_jet_accum_upair_kernel<T, true>;
+  }
+  return factored_dense_q_bias_attention_jet_accum_upair_kernel<T>;
+}
+
 
 template <typename T>
 __global__ void slice_jet_tokens_kernel(std::size_t B_c,
@@ -3669,11 +3733,11 @@ __global__ void scatter_plr_jet_kernel(std::size_t B_c,
   }
 }
 
-template <typename T>
+template <typename T, bool Rank16 = false>
 __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
                                                  std::size_t k_tot,
                                                  std::size_t ne,
-                                                 std::size_t rank,
+                                                 std::size_t runtime_rank,
                                                  const T* a1e_val,
                                                  const T* a1e_grad,
                                                  const T* a1e_lap,
@@ -3685,6 +3749,7 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
                                                  double* logdets_out,
                                                  double* dlog_out,
                                                  double* llog_out) {
+  const std::size_t rank = Rank16 ? 16 : runtime_rank;
   const std::size_t bk = static_cast<std::size_t>(blockIdx.x);
   if (bk >= B_c * k_tot) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -3784,7 +3849,8 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
   const std::size_t rr = rank * rank;
   const std::size_t half = static_cast<std::size_t>(lane >> 4);
   const std::size_t s_lane = static_cast<std::size_t>(lane & 15);
-  const std::size_t r_base = half * 8;
+  const std::size_t r_base = Rank16 ? half : half * 8;
+  constexpr int row_stride = Rank16 ? 2 : 1;
 
   for (std::size_t ec = static_cast<std::size_t>(warp_id); ec < D; ec += 8) {
     const std::size_t e = ec / 3;
@@ -3820,8 +3886,8 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
         const T* bi = bmat_T + i * rank + r_base;
 #pragma unroll
         for (int rr0 = 0; rr0 < 8; ++rr0) {
-          if (r_base + static_cast<std::size_t>(rr0) < rank) {
-            c_reg[rr0] = nf_fma(bi[rr0], dp_is, c_reg[rr0]);
+          if (r_base + static_cast<std::size_t>(row_stride * rr0) < rank) {
+            c_reg[rr0] = nf_fma(bi[row_stride * rr0], dp_is, c_reg[rr0]);
           }
         }
       }
@@ -3829,24 +3895,43 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
       if (s_lane < rank) {
 #pragma unroll
         for (int rr0 = 0; rr0 < 8; ++rr0) {
-          const std::size_t r = r_base + static_cast<std::size_t>(rr0);
+          const std::size_t r = r_base + static_cast<std::size_t>(row_stride * rr0);
           if (r < rank) {
-            c_w[r * rank + s_lane] = c_reg[rr0];
-            if (r == s_lane) t2_loc += c_reg[rr0];
+            if constexpr (Rank16) {
+              // Keep C[r,s] in the lane that consumes it. The XOR swizzle lets
+              // both the row write and the transposed C[s,r] read use all 32 banks.
+              c_w[16 * r + (r ^ s_lane)] = c_reg[rr0];
+            } else {
+              c_w[r * rank + s_lane] = c_reg[rr0];
+              if (r == s_lane) t2_loc += c_reg[rr0];
+            }
           }
         }
+      }
+      if constexpr (Rank16) {
+        __syncwarp();
+        // Preserve the original lane assignment in the diagonal reduction tree.
+        if (half == (s_lane >> 3)) t2_loc += c_w[16 * s_lane];
       }
       t2 = warp_sum_nf<T>(t2_loc);
       const T cross_loc =
           (half == 0 && s_lane < rank) ? (hp_reg * bmat_T[e * rank + s_lane]) : T(0);
       cross_ec = warp_sum_nf<T>(cross_loc);
-      __syncwarp();
+      if constexpr (!Rank16) __syncwarp();
 
       T q22_loc = T(0);
-      for (std::size_t rs = static_cast<std::size_t>(lane); rs < rr; rs += 32) {
-        const std::size_t r = rs / rank;
-        const std::size_t s = rs % rank;
-        q22_loc = nf_fma(c_w[rs], c_w[s * rank + r], q22_loc);
+      if constexpr (Rank16) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const std::size_t r = 2 * j + half;
+          q22_loc = nf_fma(c_reg[j], c_w[16 * s_lane + (s_lane ^ r)], q22_loc);
+        }
+      } else {
+        for (std::size_t rs = static_cast<std::size_t>(lane); rs < rr; rs += 32) {
+          const std::size_t r = rs / rank;
+          const std::size_t s = rs % rank;
+          q22_loc = nf_fma(c_w[rs], c_w[s * rank + r], q22_loc);
+        }
       }
       q22_ec = warp_sum_nf<T>(q22_loc);
     } else {
@@ -3891,6 +3976,14 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
     for (int w = 0; w < 8; ++w) q_tot += s_max[w];
     llog_out[bk] = tr_lap - q_tot;
   }
+}
+
+template <typename T>
+auto block_lowrank_jet_kernel(std::size_t rank) {
+  if constexpr (std::is_same_v<T, float>) {
+    if (rank == 16) return block_lowrank_slogdet_jet_kernel<T, true>;
+  }
+  return block_lowrank_slogdet_jet_kernel<T>;
 }
 
 // One block per determinant. Each warp differentiates one electron coordinate at a time.
@@ -4376,6 +4469,26 @@ __global__ void g0_scale_vjp_kernel(std::size_t B_c,
   dg0_acc[idx] = nf_fma(d, g0_scale[c], dg0_acc[idx]);
 }
 
+template <typename T>
+__device__ T attention_value_dot(const T* d_out, const T* value, std::size_t channels) {
+  T dot = T(0);
+  if constexpr (std::is_same_v<T, float>) {
+    if (channels == 16) {
+#pragma unroll
+      for (int d = 0; d < 16; d += 4) {
+        const float4 v = *reinterpret_cast<const float4*>(value + d);
+        dot = nf_fma(d_out[d], v.x, dot);
+        dot = nf_fma(d_out[d + 1], v.y, dot);
+        dot = nf_fma(d_out[d + 2], v.z, dot);
+        dot = nf_fma(d_out[d + 3], v.w, dot);
+      }
+      return dot;
+    }
+  }
+  for (std::size_t d = 0; d < channels; ++d) dot = nf_fma(d_out[d], value[d], dot);
+  return dot;
+}
+
 // Dynamic-smem warp-collaborative attention VJP (`1` warp per `(b, h, i)`, works for ALL `ne` including 60e/70e!):
 template <typename T>
 __global__ void biased_attn_vjp_dbias_dq_kernel(std::size_t B_c,
@@ -4418,8 +4531,7 @@ __global__ void biased_attn_vjp_dbias_dq_kernel(std::size_t B_c,
   T dot_p_loc = T(0);
   for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
     const T* vj = V + (b * ne + j) * d_v + h * v_dim;
-    T dp = T(0);
-    for (std::size_t d = 0; d < v_dim; ++d) dp = nf_fma(doi_s[d], vj[d], dp);
+    const T dp = attention_value_dot(doi_s, vj, v_dim);
     dp_s[j] = dp;
     dot_p_loc = nf_fma(p_row[j], dp, dot_p_loc);
   }
@@ -5026,7 +5138,7 @@ GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefu
         640 + ne * ne * sizeof(T) + std::max(ne * ne * sizeof(T), work2_bytes);
     if (smem_jet > 48000 && smem_jet <= 98304) {
       FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          block_lowrank_slogdet_jet_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+          block_lowrank_jet_kernel<T>(rank), cudaFuncAttributeMaxDynamicSharedMemorySize,
           static_cast<int>(smem_jet)));
     }
   }
@@ -5040,7 +5152,7 @@ GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefu
           sparse_qk_bias_attention_jet_upair_kernel<T>,
           cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_attn)));
       FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          factored_dense_q_bias_attention_jet_accum_upair_kernel<T>,
+          dense_jet_attention_kernel<T>(cfg_.qk_dim, cfg_.heads_dim),
           cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_attn)));
     }
   }
@@ -5513,6 +5625,15 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
       }
     }
     auto& bk = log_psi_buckets_[victim];
+    // The walker scheduler includes reusable slabs from the main arena. A new
+    // graph needs its own storage, which may not fit during an optimizer step.
+    const auto bytes_per_walker = this->walker_bytes_[this->Forward][0];
+    const auto graph_budget = bk.arena.reusable_bytes() + ctx.free_and_total_vram().first / 2;
+    if (bytes_per_walker && B_c > graph_budget / bytes_per_walker) {
+      DeviceArenaScope scope(ctx.arena());
+      eval_log_psi_chunk_impl(ctx, ctx.arena(), B_c, d_R_c, d_sign_c, d_log_abs_c);
+      return;
+    }
     for (int i = 0; i < kNumDirectSlots; ++i) {
       if (bk.direct_slots[i].exec != nullptr) {
         (void)cudaGraphExecDestroy(bk.direct_slots[i].exec);
@@ -6291,11 +6412,39 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
 
   DeviceArenaScope scope(ctx.arena());
   const std::size_t ne = sys_.num_electrons();
+  bool overlap_projections = false;
+  if constexpr (std::is_same_v<T, float>) {
+    if (ne > 32 && B_c > 1 && ctx.matmul_precision() != MatmulPrecision::kTensorTf32) {
+      cudaStreamCaptureStatus capture;
+      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+      overlap_projections = capture == cudaStreamCaptureStatusNone;
+    }
+  }
   // Large orbital matrices amplify changes in cuBLAS's reduction order. Keep
   // FP32 projection shapes fixed per walker; the other Jet kernels stay batched.
   auto linear = [&](ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> w, const T* bias, DeviceJetView<T> y) {
     if constexpr (std::is_same_v<T, float>) {
       if (ne > 32 && ctx.matmul_precision() != MatmulPrecision::kTensorTf32 && x.batch_size() > 1) {
+        DeviceArenaScope aligned(ctx.arena());
+        // The same weights feed every walker. Repack a misaligned weight matrix once
+        // while preserving the single-walker GEMM shape and its reduction order.
+        const auto aligned4 = [](const float* p, std::size_t stride) {
+          return reinterpret_cast<std::uintptr_t>(p) % 16 == 0 && stride % 4 == 0;
+        };
+        if (x.num_planes() * x.num_tokens() >= 64 && w.size() >= 128 &&
+            aligned4(x.data(), x.channels()) && aligned4(y.data(), y.channels()) &&
+            !aligned4(w.data(), w.ld())) {
+          const std::size_t width_bytes = w.cols() * sizeof(float);
+          float* packed = ctx.arena().alloc<float>(w.rows() * w.cols());
+          FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(packed, width_bytes, w.data(), w.ld() * sizeof(float),
+                                                width_bytes, w.rows(), cudaMemcpyDeviceToDevice, ctx.stream()));
+          w = ConstDeviceMatrixView<float>(packed, w.rows(), w.cols());
+        }
+        if (overlap_projections && !x.empty() && !y.empty()) {
+          ctx.project_walkers_fp32(x, w, y);
+          if (bias) cuda_add_bias_jet<float>(ctx, bias, y);
+          return;
+        }
         for (std::size_t i = 0; i < x.batch_size(); ++i) {
           ConstDeviceJetView<T> input(x.walker_ptr(i), 1, x.coord_dim(), x.num_tokens(), x.channels());
           DeviceJetView<T> output(y.walker_ptr(i), 1, y.coord_dim(), y.num_tokens(), y.channels());
@@ -6406,7 +6555,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
         sparse_qk_bias_attention_jet_upair_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(smem_attn)));
     FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        factored_dense_q_bias_attention_jet_accum_upair_kernel<T>,
+        dense_jet_attention_kernel<T>(cfg_.qk_dim, cfg_.heads_dim),
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_attn)));
   }
   const unsigned int attn_warp_blks = static_cast<unsigned int>((B_c * H * ne + 3) / 4);
@@ -6473,7 +6622,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       sparse_dense_add_jet_kernel<T>
           <<<static_cast<unsigned int>((B_c * ne * d_qk + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, d_qk, q_5p, q_full);
-      factored_dense_q_bias_attention_jet_accum_upair_kernel<T>
+      dense_jet_attention_kernel<T>(cfg_.qk_dim, cfg_.heads_dim)
           <<<attn_warp_blks, 128, smem_attn, ctx.stream()>>>(
               B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q_full, k_5p, v_5p, b_8p_u_all, h_tot,
               (1 + d_idx) * H, a_full, scr_stride);
@@ -6588,10 +6737,10 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
     if (ne <= 108 && smem_jet <= max_smem) {
       if (smem_jet > def_smem) {
         FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            block_lowrank_slogdet_jet_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            block_lowrank_jet_kernel<T>(rank), cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(smem_jet)));
       }
-      block_lowrank_slogdet_jet_kernel<T>
+      block_lowrank_jet_kernel<T>(rank)
           <<<static_cast<unsigned int>(M_mats), 256, smem_jet, ctx.stream()>>>(
               B_c, k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
               P + lay_.off_lowrank_v, signs_k, logdets_k, dlog_k, llog_k);
@@ -6626,7 +6775,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
     const T alpha = static_cast<T>(1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0));
 
     DeviceJetView<T> u_5p = make_device_arena_jet<T>(ctx.arena(), B_c, 3, ne, d_u);
-    linear(g_5p, ConstDeviceMatrixView<T>(P + lay_.nj.w_u.off_w, d_g, d_u),
+    cuda_linear_jet<T>(ctx, g_5p, ConstDeviceMatrixView<T>(P + lay_.nj.w_u.off_w, d_g, d_u),
                        nullptr, u_5p);
 
     DeviceJetView<T> pctx_8p_u = make_device_arena_jet<T>(ctx.arena(), B_c, 6, n_upairs, pair_in);
@@ -6635,12 +6784,12 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
            ctx.stream()>>>(B_c, ne, n_upairs, d_u, pair_rbf_8p_u, u_5p, pctx_8p_u);
 
     DeviceJetView<T> h_8p_u = make_device_arena_jet<T>(ctx.arena(), B_c, 6, n_upairs, d_h);
-    linear(pctx_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w1.off_w, pair_in, d_h),
+    cuda_linear_jet<T>(ctx, pctx_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w1.off_w, pair_in, d_h),
                        nullptr, h_8p_u);
     launch_nf_tanh_jet<T>(ctx, h_8p_u, h_8p_u, P + lay_.nj.off_b1);
 
     DeviceJetView<T> z_8p_u = make_device_arena_jet<T>(ctx.arena(), B_c, 6, n_upairs, 1);
-    linear(h_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w2.off_w, d_h, 1), nullptr,
+    cuda_linear_jet<T>(ctx, h_8p_u, ConstDeviceMatrixView<T>(P + lay_.nj.w2.off_w, d_h, 1), nullptr,
                        z_8p_u);
 
     nj_damped_tanh_jet_accum_upair_kernel<T>

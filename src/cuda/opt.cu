@@ -6052,7 +6052,13 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     ekspring_scale_rows_by_vec_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
         A_r_v, d_m_inv_sqrt, A_r_v);
   }
-  blas::syrk<T>(ctx, blas::Transpose::kNoTrans, r, P, T(1), d_A_r, P, T(0), d_G_w, r);
+  // Full GEMM can split the long parameter reduction across SMs for FP32 score matrices.
+  if (std::is_same_v<T, float> && ctx.matmul_precision() != MatmulPrecision::kTensorTf32 && P > r) {
+    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, r, r, P,
+                  T(1), d_A_r, P, d_A_r, P, T(0), d_G_w, r);
+  } else {
+    blas::syrk<T>(ctx, blas::Transpose::kNoTrans, r, P, T(1), d_A_r, P, T(0), d_G_w, r);
+  }
 
   GpuSpdFactorF64 gw_factor;
   gw_factor.factor(ctx, d_G_w, r, rho_t, cfg_.solver, d_info_);

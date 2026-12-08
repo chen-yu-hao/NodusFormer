@@ -533,6 +533,7 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   const auto gpu_lvg = download_as_double(ctx, d_lvg);
   const auto gpu_gvg = download_as_double(ctx, d_gvg);
   const auto gpu_gvg_m = download_as_double(ctx, d_gvg_m);
+  d_gvg.zero(ctx.stream());
   gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), nullptr, nullptr, d_gvg.data());
   const auto gpu_grad_only = download_as_double(ctx, d_gvg);
 
@@ -561,6 +562,62 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   CHECK_COND(max_rel_or_abs_diff(gpu_grad_only.data(), cpu_gvg.data(), B * D) < tol,
              label + " val_grad optional outputs");
   CHECK_COND(e_vg_m < tol, label + " val_grad metric grad_r");
+}
+
+void verify_fp32_projection_replay(CudaContext& ctx, const SystemSpec& sys, NodusFormerConfig cfg) {
+  // Isolate projection arithmetic from the FP32 atomic gradient sums in both Jastrows.
+  cfg.use_neural_pair_jastrow = false;
+  cfg.jastrow = JastrowKind::kNone;
+  NodusFormerWavefunction cpu_wf(sys, cfg, 42);
+  GpuNodusFormer<float> wf(ctx, cpu_wf);
+  constexpr std::size_t batch = 7;
+  constexpr std::size_t cap = 3;
+  wf.set_chunk_sizes(0, cap, 0);
+  const auto dim = sys.coord_dim();
+  const auto walkers = cast_vec<float>(make_walkers(sys, batch, 2026));
+  DeviceBuffer<float> positions(walkers.size()), result(batch * (dim + 3));
+  positions.upload(walkers.data(), walkers.size(), ctx.stream());
+  auto evaluate = [&] {
+    float* out = result.data();
+    wf.eval_jet_batch(ctx, batch, positions.data(), out, out + batch, out + 2 * batch,
+                      out + (dim + 2) * batch);
+  };
+  auto read = [&] {
+    std::vector<float> values(result.size());
+    result.download(values.data(), values.size(), ctx.stream());
+    ctx.synchronize();
+    CHECK_COND(std::all_of(values.begin(), values.end(), [](float x) { return std::isfinite(x); }),
+               "40e FP32 projected Jet must be finite");
+    return values;
+  };
+  evaluate();  // Calibrate the workspace before capturing the 3 + 3 + 1 layout.
+  ctx.synchronize();
+  CHECK_COND(wf.last_chunk_sizes()[1] == cap, "40e FP32 Jet chunk cap");
+
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  FERMINET_CUDA_CHECK(cudaStreamBeginCapture(ctx.stream(), cudaStreamCaptureModeThreadLocal));
+  evaluate();  // Stream capture selects the original singleton contractions.
+  FERMINET_CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &graph));
+  FERMINET_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  FERMINET_CUDA_CHECK(cudaGraphDestroy(graph));
+  auto compare = [&] {
+    evaluate();
+    auto eager = read();
+    result.zero(ctx.stream());
+    FERMINET_CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream()));
+    auto captured = read();
+    CHECK_COND(std::memcmp(eager.data(), captured.data(), result.size() * sizeof(float)) == 0,
+               "40e FP32 batched and captured singleton Jets must agree bitwise");
+    return eager;
+  };
+  const auto before = compare();
+  std::vector<double> params(cpu_wf.params_data(), cpu_wf.params_data() + cpu_wf.num_params());
+  params[cpu_wf.layout().embed.off_w] += 0.125;
+  wf.upload_params(ctx, params.data());
+  const auto after = compare();
+  CHECK_COND(before != after, "40e FP32 projection replay must use the updated weights");
+  FERMINET_CUDA_CHECK(cudaGraphExecDestroy(exec));
 }
 
 }  // namespace
@@ -733,6 +790,10 @@ int main() {
 
     verify_spring_kfac_pretrain_metric<double>(ctx, ar2_40e, cfg, 4, 1e-9, "Ca2-40e-F64");
     verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32");
+    verify_fp32_projection_replay(ctx, ar2_40e, cfg);
+
+    cfg.lowrank_rank = 16;
+    verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32-rank16");
   }
 
   if (g_failures > 0) {
