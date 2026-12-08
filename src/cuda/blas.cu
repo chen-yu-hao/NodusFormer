@@ -25,6 +25,28 @@ __global__ void scale_2d_kernel(T* C, std::size_t rows, std::size_t cols, std::s
   }
 }
 
+template <typename T>
+__global__ void scale_2d_strided_kernel(T* C,
+                                        std::size_t rows,
+                                        std::size_t cols,
+                                        std::size_t ldc,
+                                        long long stride_c,
+                                        std::size_t batch_count,
+                                        T beta) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.y);
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = rows * cols;
+  if (b >= batch_count || idx >= total) return;
+  const std::size_t r = idx / cols;
+  const std::size_t c = idx % cols;
+  T* Cb = C + static_cast<std::ptrdiff_t>(b) * stride_c;
+  if (beta == T(0)) {
+    Cb[r * ldc + c] = T(0);
+  } else {
+    Cb[r * ldc + c] *= beta;
+  }
+}
+
 /// Mirror upper triangle (col-major, i.e. lower triangle `r >= c` in row-major!) into `r < c`.
 template <typename T>
 __global__ void mirror_lower_to_upper_rowmajor_kernel(T* C, std::size_t N, std::size_t ldc) {
@@ -35,6 +57,38 @@ __global__ void mirror_lower_to_upper_rowmajor_kernel(T* C, std::size_t N, std::
   const std::size_t c = idx % N;
   if (r < c) {
     C[r * ldc + c] = C[c * ldc + r];
+  }
+}
+
+/// Coalesced 32x32 shared-memory tiled lower->upper mirror (`r >= c` -> `r < c`) for large `N`.
+template <typename T>
+__global__ void mirror_lower_to_upper_tiled_kernel(T* C, std::size_t N, std::size_t ldc) {
+  const std::size_t bx = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t by = static_cast<std::size_t>(blockIdx.y);
+  if (bx < by) return;
+  const std::size_t c0 = bx * 32u;
+  const std::size_t r0 = by * 32u;
+  if (r0 >= N || c0 >= N) return;
+
+  __shared__ T s_tile[32][33];
+  const unsigned int tx = threadIdx.x;
+  const unsigned int ty = threadIdx.y;
+
+  // Load lower-triangle tile `(c0..c0+31, r0..r0+31)` coalesced along row index `r0 + tx`:
+  for (unsigned int y = ty; y < 32u; y += 8u) {
+    const std::size_t rl = c0 + y;
+    const std::size_t cl = r0 + tx;
+    s_tile[y][tx] = (rl < N && cl < N) ? C[rl * ldc + cl] : T(0);
+  }
+  __syncthreads();
+
+  // Write transposed upper-triangle tile `(r0..r0+31, c0..c0+31)` coalesced along `c0 + tx`:
+  for (unsigned int y = ty; y < 32u; y += 8u) {
+    const std::size_t ru = r0 + y;
+    const std::size_t cu = c0 + tx;
+    if (ru < N && cu < N && ru < cu) {
+      C[ru * ldc + cu] = s_tile[tx][y];
+    }
   }
 }
 
@@ -271,6 +325,16 @@ void gemm_strided_batched<float>(CudaContext& ctx,
                                  long long stride_c,
                                  std::size_t batch_count) {
   if (M == 0 || N == 0 || batch_count == 0) return;
+  if (K == 0) {
+    const unsigned int blocks = static_cast<unsigned int>((M * N + 255) / 256);
+    for (std::size_t b0 = 0; b0 < batch_count; b0 += 65535) {
+      const std::size_t bc = std::min<std::size_t>(65535, batch_count - b0);
+      scale_2d_strided_kernel<float>
+          <<<dim3(blocks, static_cast<unsigned int>(bc)), 256, 0, ctx.stream()>>>(
+              d_C + static_cast<std::ptrdiff_t>(b0) * stride_c, M, N, ldc, stride_c, bc, beta);
+    }
+    return;
+  }
   FERMINET_CUBLAS_CHECK(cublasSgemmStridedBatched(
       ctx.cublas(), to_cublas_op(trans_b), to_cublas_op(trans_a), static_cast<int>(N),
       static_cast<int>(M), static_cast<int>(K), &alpha, d_B, static_cast<int>(ldb), stride_b, d_A,
@@ -298,6 +362,16 @@ void gemm_strided_batched<double>(CudaContext& ctx,
                                   long long stride_c,
                                   std::size_t batch_count) {
   if (M == 0 || N == 0 || batch_count == 0) return;
+  if (K == 0) {
+    const unsigned int blocks = static_cast<unsigned int>((M * N + 255) / 256);
+    for (std::size_t b0 = 0; b0 < batch_count; b0 += 65535) {
+      const std::size_t bc = std::min<std::size_t>(65535, batch_count - b0);
+      scale_2d_strided_kernel<double>
+          <<<dim3(blocks, static_cast<unsigned int>(bc)), 256, 0, ctx.stream()>>>(
+              d_C + static_cast<std::ptrdiff_t>(b0) * stride_c, M, N, ldc, stride_c, bc, beta);
+    }
+    return;
+  }
   FERMINET_CUBLAS_CHECK(cublasDgemmStridedBatched(
       ctx.cublas(), to_cublas_op(trans_b), to_cublas_op(trans_a), static_cast<int>(N),
       static_cast<int>(M), static_cast<int>(K), &alpha, d_B, static_cast<int>(ldb), stride_b, d_A,
@@ -325,9 +399,15 @@ void syrk<float>(CudaContext& ctx,
   FERMINET_CUBLAS_CHECK(cublasSsyrk(ctx.cublas(), CUBLAS_FILL_MODE_UPPER, op, static_cast<int>(N),
                                     static_cast<int>(K), &alpha, d_A, static_cast<int>(lda), &beta,
                                     d_C, static_cast<int>(ldc)));
-  const std::size_t blocks = (N * N + 255) / 256;
-  mirror_lower_to_upper_rowmajor_kernel<float>
-      <<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(d_C, N, ldc);
+  if (N > 128) {
+    const unsigned int ntiles = static_cast<unsigned int>((N + 31) / 32);
+    mirror_lower_to_upper_tiled_kernel<float>
+        <<<dim3(ntiles, ntiles), dim3(32, 8), 0, ctx.stream()>>>(d_C, N, ldc);
+  } else {
+    const std::size_t blocks = (N * N + 255) / 256;
+    mirror_lower_to_upper_rowmajor_kernel<float>
+        <<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(d_C, N, ldc);
+  }
 }
 
 template <>
@@ -346,9 +426,15 @@ void syrk<double>(CudaContext& ctx,
   FERMINET_CUBLAS_CHECK(cublasDsyrk(ctx.cublas(), CUBLAS_FILL_MODE_UPPER, op, static_cast<int>(N),
                                     static_cast<int>(K), &alpha, d_A, static_cast<int>(lda), &beta,
                                     d_C, static_cast<int>(ldc)));
-  const std::size_t blocks = (N * N + 255) / 256;
-  mirror_lower_to_upper_rowmajor_kernel<double>
-      <<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(d_C, N, ldc);
+  if (N > 128) {
+    const unsigned int ntiles = static_cast<unsigned int>((N + 31) / 32);
+    mirror_lower_to_upper_tiled_kernel<double>
+        <<<dim3(ntiles, ntiles), dim3(32, 8), 0, ctx.stream()>>>(d_C, N, ldc);
+  } else {
+    const std::size_t blocks = (N * N + 255) / 256;
+    mirror_lower_to_upper_rowmajor_kernel<double>
+        <<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(d_C, N, ldc);
+  }
 }
 
 // -----------------------------------------------------------------------------

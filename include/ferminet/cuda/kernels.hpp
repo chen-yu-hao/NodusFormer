@@ -84,6 +84,17 @@ void cuda_linear_jet(CudaContext& ctx,
                      const T* d_bias,
                      DeviceJetView<T> out);
 
+/// Zero-copy walker-strided Forward-Laplacian of `Y[b] = X[b] * W + bias`:
+/// Executes all `B = in.batch_size()` walkers in ONE `cublas<S|D>gemmStridedBatched` launch with
+/// `strideW = 0` (`[planes * T_tok, C_in] x [C_in, C_out]` per walker), keeping per-walker `(M, N, K)`
+/// reduction shapes fixed regardless of chunk size `B` and 100% compatible with CUDA Stream Capture.
+template <typename T>
+void cuda_linear_jet_strided_walkers(CudaContext& ctx,
+                                     ConstDeviceJetView<T> in,
+                                     ConstDeviceMatrixView<T> W,
+                                     const T* d_bias,
+                                     DeviceJetView<T> out);
+
 /// Exact O(1)-launch strided-batched Forward-Laplacian of `C[b] = alpha * A[b] * op(B[b])`
 /// across `B_eff = A.batch_size()` independent matrix-jet pairs (`A`: `[B_eff, D+2, M, K]`,
 /// `B`: `[B_eff, D+2, K, N]` or `[B_eff, D+2, N, K]` when `trans_b == kTrans`,
