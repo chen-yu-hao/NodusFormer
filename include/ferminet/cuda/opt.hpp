@@ -633,6 +633,24 @@ class GpuEkSpringOptimizer {
       const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn = {},
       const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn = {});
 
+  /// Passing the same packed, writable subsample view allows centering and whitening in place.
+  /// An explicit OOS score matrix or strided inputs retain the out-of-place path.
+  ferminet::opt::OptimizerStepStats step_from_subsample(
+      CudaContext& ctx,
+      T* d_params_inout,
+      const T* d_grad_all,
+      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+      std::size_t full_batch_walkers,
+      double loss_re,
+      double clipped_variance,
+      bool skip_eigen_refresh,
+      ConstDeviceMatrixView<T> d_O_oos_r_x_p,
+      std::size_t oos_eval_walkers,
+      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
+      const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
+      DeviceMatrixView<T> reusable_subsample_scores);
+
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
   std::size_t num_params() const noexcept { return num_params_; }

@@ -144,16 +144,22 @@ class GpuWavefunction {
   std::size_t log_psi_chunk_size() const noexcept { return log_psi_chunk_size_; }
   std::size_t jet_chunk_size() const noexcept { return jet_chunk_size_; }
   std::size_t vjp_chunk_size() const noexcept { return vjp_chunk_size_; }
+  std::size_t coordinate_chunk_size() const noexcept { return coordinate_chunk_size_; }
 
   void set_workspace_budget(std::size_t bytes) noexcept { workspace_budget_ = bytes; }
   const std::array<std::size_t, 4>& last_chunk_sizes() const noexcept { return last_chunks_; }
 
   void set_chunk_sizes(std::size_t log_psi_chunk,
                        std::size_t jet_chunk,
-                       std::size_t vjp_chunk) noexcept {
+                       std::size_t vjp_chunk,
+                       std::size_t coordinate_chunk = 0) noexcept {
     if (log_psi_chunk > 0) log_psi_chunk_size_ = log_psi_chunk;
     if (jet_chunk > 0) jet_chunk_size_ = jet_chunk;
-    if (vjp_chunk > 0) vjp_chunk_size_ = vjp_chunk;
+    if (vjp_chunk > 0) {
+      vjp_chunk_size_ = vjp_chunk;
+      coordinate_chunk_size_ = vjp_chunk;
+    }
+    if (coordinate_chunk > 0) coordinate_chunk_size_ = coordinate_chunk;
   }
 
   // ---------------------------------------------------------------------------
@@ -370,6 +376,7 @@ class GpuWavefunction {
   std::size_t log_psi_chunk_size_ = 4096;
   std::size_t jet_chunk_size_ = 256;
   std::size_t vjp_chunk_size_ = 256;
+  std::size_t coordinate_chunk_size_ = 256;
   mutable std::size_t active_state_idx_ = 0;
 };
 

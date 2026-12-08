@@ -793,6 +793,48 @@ void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
                                       d_Osub64.matrix_view(r, P), v64, B, -2.9, 0.08, false,
                                       d_Ooos64.matrix_view(r, P));
 
+    if (step == 0) {
+      // Exercise the same workspace opt-in used by the large FP64 trainer.
+      auto check_workspace = [&](std::size_t ld, bool alias_oos) {
+        std::vector<double> scores(r * ld, 42.0);
+        for (std::size_t i = 0; i < r; ++i) {
+          std::copy_n(O_sub.matrix_view().row_ptr(i), P, scores.data() + i * ld);
+        }
+        DeviceBuffer<double> params, storage;
+        std::vector<double> reference;
+        for (bool reuse : {false, true}) {
+          params.upload(init_p.data(), P, ctx.stream());
+          storage.upload(scores.data(), scores.size(), ctx.stream());
+          GpuEkSpringOptimizer<double> optimizer(ekcfg, blocks, P, &ctx, params.data());
+          DeviceMatrixView<double> input(storage.data(), r, P, ld);
+          ConstDeviceMatrixView<double> oos;
+          if (alias_oos) oos = input.row_slice(1, r - 1);
+          if (reuse) {
+            optimizer.step_from_subsample(ctx, params.data(), d_g64.data(), input, v64, B, -2.9,
+                                          0.08, false, oos, 0, {}, {}, input);
+          } else {
+            optimizer.step_from_subsample(ctx, params.data(), d_g64.data(), input, v64, B, -2.9,
+                                          0.08, false, oos);
+          }
+          if (reuse && ld == P && !alias_oos) {
+            REQUIRE_TRUE(download_as_f64(ctx, storage) != scores, "Packed scratch was not reused");
+          } else {
+            REQUIRE_TRUE(download_as_f64(ctx, storage) == scores, "Immutable scores changed");
+          }
+          const auto updated = download_as_f64(ctx, params);
+          if (reuse) {
+            REQUIRE_TRUE(max_abs_diff(updated.data(), reference.data(), P) < 1e-13,
+                         "EK-SPRING workspace changed the FP64 update");
+          } else {
+            reference = updated;
+          }
+        }
+      };
+      check_workspace(P, false);
+      check_workspace(P + 1, false);
+      check_workspace(P, true);
+    }
+
     const auto g32 = to_vec_T<float>(grad_step);
     const auto Osub32 = to_vec_T<float>(std::vector<double>(O_sub.data(), O_sub.data() + r * P));
     const auto Ooos32 = to_vec_T<float>(std::vector<double>(O_oos.data(), O_oos.data() + r * P));
