@@ -64,12 +64,16 @@ def check_large_nodusformer_slater():
     centers = np.zeros((11, 3))
     centers[:, 0] = 2.5 * np.arange(len(centers))
     system = fc.SystemSpec([fc.Atom("Ne", 10, xyz.tolist()) for xyz in centers], [55, 55])
-    cpu = fc.NodusFormerWavefunction(system, seed=43, num_layers=1, embed_dim=32,
+    # Each spin channel needs to span 55 electron rows at initialization.
+    cpu = fc.NodusFormerWavefunction(system, seed=43, num_layers=1, embed_dim=64,
                                      num_heads=2, heads_dim=8, qk_dim=4, mlp_hidden_dims=[32],
                                      dense_steps=[], determinants=3, lowrank_rank=4)
     gpu = fc.GpuNodusFormerF64(cpu)
     sites = np.tile(np.repeat(centers, 5, axis=0), (2, 1))
     walkers = (sites + np.random.default_rng(43).normal(0, .55, (2, 110, 3))).reshape(2, -1)
+    for walker in walkers:
+        matrices = cpu.orbitals(walker.reshape(-1, 3))[0]
+        assert np.all(np.linalg.matrix_rank(matrices) == matrices.shape[-1])
     reference_sign, reference_log = cpu.log_psi(walkers)
     _, reference_grad, _ = cpu.jet(walkers)
     sign, log = gpu.log_psi(walkers)
