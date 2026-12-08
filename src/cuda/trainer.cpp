@@ -676,23 +676,25 @@ void GpuTrainer<T>::build_wavefunction() {
 
     // Scale internal auto-chunking conservatively with electron count so peak arena usage stays < 4 GiB:
     const std::size_t ne = sys_.num_electrons();
+    std::size_t log_psi_chunk = 4096;
     std::size_t jet_chunk = (ne >= 14) ? 128 : 256;
     std::size_t vjp_chunk = (ne >= 14) ? 128 : 256;
     if (nodusformer) {
-      jet_chunk = (ne >= 48) ? 128 : ((ne >= 24) ? 256 : ((ne >= 14) ? 512 : 1024));
-      vjp_chunk = (ne >= 48) ? 256 : ((ne >= 24) ? 512 : 1024);
+      log_psi_chunk = (ne >= 150) ? 512 : ((ne >= 80) ? 1024 : 4096);
+      jet_chunk = (ne >= 150) ? 64 : ((ne >= 48) ? 128 : ((ne >= 24) ? 256 : ((ne >= 14) ? 512 : 1024)));
+      vjp_chunk = (ne >= 150) ? 128 : ((ne >= 48) ? 256 : ((ne >= 24) ? 512 : 1024));
     } else if (opts_.precision == CudaPrecision::kFp32 && !psiformer &&
                base_wf_->num_params() < 100000) {
       ctx_.set_matmul_precision(MatmulPrecision::kPedanticFp32);
     }
-    base_wf_->set_chunk_sizes(4096, jet_chunk, vjp_chunk);
+    base_wf_->set_chunk_sizes(log_psi_chunk, jet_chunk, vjp_chunk);
     base_wf_->set_workspace_budget(opts_.workspace_bytes);
 
     if (use_zora && rc.nuclear_singularity) {
       inner_gpu_wf_ = base_wf_;
       base_wf_ = std::make_shared<GpuNuclearSingularityWavefunction<T>>(
           ctx_, inner_gpu_wf_, sys_, rc.singularity_radius, 0, rc.speed_of_light);
-      base_wf_->set_chunk_sizes(4096, jet_chunk, vjp_chunk);
+      base_wf_->set_chunk_sizes(log_psi_chunk, jet_chunk, vjp_chunk);
     }
 
     if (nc.symmetry_projection.enabled) {

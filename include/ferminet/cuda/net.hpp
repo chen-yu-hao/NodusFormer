@@ -499,7 +499,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
 
   // Persistent multi-bucket zero-copy CUDA Graph cache for `eval_log_psi_chunk` (MCMC + ECP quad):
   static constexpr int kNumLogPsiBuckets = 4;
-  static constexpr int kNumDirectSlots = 4;
+  static constexpr int kNumDirectSlots = 17;
   struct DirectLogPsiSlot {
     cudaGraphExec_t exec = nullptr;
     const T* r_ptr = nullptr;

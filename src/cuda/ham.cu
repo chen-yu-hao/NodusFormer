@@ -598,6 +598,194 @@ __global__ void obc_local_potentials_kernel(std::size_t B,
   }
 }
 
+/// High-occupancy 1-CTA-per-walker (`256` threads = 8 warps) shared-memory coordinate-cached
+/// OBC local potential kernel for `ne >= 64`:
+///   - Caches `R_b[0..3*ne-1]` and nuclear `atom_coords_3a` / `atom_charges` in shared memory
+///     (zero global coordinate re-reads across `O(ne^2 + ne*na)` interactions).
+///   - Maps `0 <= i < j < ne` via an exact folded-rectangle bijection (zero FP64 `sqrt` pair-index unpacking).
+template <typename T>
+__global__ void obc_local_potentials_cta_smem_kernel(std::size_t B,
+                                                     int ne,
+                                                     int na,
+                                                     const T* __restrict__ R_b_x_d,
+                                                     const double* __restrict__ atom_coords_3a,
+                                                     const double* __restrict__ atom_charges,
+                                                     const int* __restrict__ atom_replaces_coulomb,
+                                                     const int* __restrict__ atom_to_local_ecp,
+                                                     const DevLocalECPAtom* __restrict__ loc_ecp_atoms,
+                                                     const DevExpGroup* __restrict__ loc_ecp_groups,
+                                                     const DevHigherPower* __restrict__ loc_ecp_higher,
+                                                     int n_ph_atoms,
+                                                     const DevPHAtom* __restrict__ ph_atoms,
+                                                     const double* __restrict__ ph_v_loc_padded,
+                                                     int ph_pad_cols,
+                                                     int ph_n_grid,
+                                                     double ph_inv_dr,
+                                                     int n_gen_erf_atoms,
+                                                     const DevGenErfAtom* __restrict__ gen_erf_atoms,
+                                                     const DevGenErfTerm* __restrict__ gen_erf_terms,
+                                                     double v_ii_obc,
+                                                     double* __restrict__ v_tot_f64_out,
+                                                     T* __restrict__ v_tot_t_out,
+                                                     T* __restrict__ v_ee_t_out,
+                                                     T* __restrict__ v_ei_t_out) {
+  __shared__ double s_warp_ee[8];
+  __shared__ double s_warp_ei[8];
+  extern __shared__ __align__(8) unsigned char smem_raw[];
+
+  double* s_atom_xyz = reinterpret_cast<double*>(smem_raw);
+  double* s_atom_z = s_atom_xyz + 3 * static_cast<std::size_t>(na);
+  T* s_R = reinterpret_cast<T*>(s_atom_z + static_cast<std::size_t>(na));
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+
+  if (na > 0) {
+    if (atom_coords_3a != nullptr) {
+      for (int idx = tid; idx < 3 * na; idx += 256) {
+        s_atom_xyz[idx] = atom_coords_3a[idx];
+      }
+    }
+    for (int ia = tid; ia < na; ia += 256) {
+      s_atom_z[ia] = (atom_charges != nullptr) ? atom_charges[ia] : 0.0;
+    }
+  }
+
+  for (std::size_t walker_id = static_cast<std::size_t>(blockIdx.x);
+       walker_id < B;
+       walker_id += static_cast<std::size_t>(gridDim.x)) {
+    const T* Rw = R_b_x_d + walker_id * static_cast<std::size_t>(3 * ne);
+    for (int idx = tid; idx < 3 * ne; idx += 256) {
+      s_R[idx] = Rw[idx];
+    }
+    __syncthreads();
+
+    // 1. Electron-electron upper triangle `0 <= i < j < ne` via exact folded-rectangle bijection:
+    double v_ee_thr = 0.0;
+    if (ne >= 2) {
+      const int half_n = ne >> 1;
+      if ((ne & 1) == 0) {
+        const int cols = ne - 1;
+        const int total_ee = half_n * cols;
+        for (int p = tid; p < total_ee; p += 256) {
+          const int r = p / cols;
+          const int c = p - r * cols;
+          const int i = (c >= r) ? r : (ne - 1 - r);
+          const int j = (c >= r) ? (c + 1) : (ne - 1 - c);
+          const double dx = static_cast<double>(s_R[3 * i + 0]) - static_cast<double>(s_R[3 * j + 0]);
+          const double dy = static_cast<double>(s_R[3 * i + 1]) - static_cast<double>(s_R[3 * j + 1]);
+          const double dz = static_cast<double>(s_R[3 * i + 2]) - static_cast<double>(s_R[3 * j + 2]);
+          const double r2 = dx * dx + dy * dy + dz * dz;
+          v_ee_thr += (r2 > 1.0e-24) ? rsqrt(r2) : 1.0e12;
+        }
+      } else {
+        const int cols = ne;
+        const int total_ee = half_n * cols;
+        for (int p = tid; p < total_ee; p += 256) {
+          const int r = p / cols;
+          const int c = p - r * cols;
+          int i, j;
+          if (c > r) {
+            i = r;
+            j = c;
+          } else if (c == r) {
+            i = half_n;
+            j = half_n + 1 + r;
+          } else {
+            i = ne - 1 - r;
+            j = ne - 1 - c;
+          }
+          const double dx = static_cast<double>(s_R[3 * i + 0]) - static_cast<double>(s_R[3 * j + 0]);
+          const double dy = static_cast<double>(s_R[3 * i + 1]) - static_cast<double>(s_R[3 * j + 1]);
+          const double dz = static_cast<double>(s_R[3 * i + 2]) - static_cast<double>(s_R[3 * j + 2]);
+          const double r2 = dx * dx + dy * dy + dz * dz;
+          v_ee_thr += (r2 > 1.0e-24) ? rsqrt(r2) : 1.0e12;
+        }
+      }
+    }
+
+    // 2. Electron-nuclear + LocalECP + PH_loc + GenErf from shared memory:
+    double v_ei_thr = 0.0;
+    const int total_ea = ne * na;
+    for (int ea = tid; ea < total_ea; ea += 256) {
+      const int ia = ea / ne;
+      const int ie = ea - ia * ne;
+      if (atom_replaces_coulomb != nullptr && atom_replaces_coulomb[ia] != 0) {
+        continue;
+      }
+      const double dx = static_cast<double>(s_R[3 * ie + 0]) - s_atom_xyz[3 * ia + 0];
+      const double dy = static_cast<double>(s_R[3 * ie + 1]) - s_atom_xyz[3 * ia + 1];
+      const double dz = static_cast<double>(s_R[3 * ie + 2]) - s_atom_xyz[3 * ia + 2];
+      const double r2 = dx * dx + dy * dy + dz * dz;
+      const int le_idx = (atom_to_local_ecp != nullptr) ? atom_to_local_ecp[ia] : -1;
+      if (le_idx >= 0) {
+        const double r = sqrt(r2);
+        v_ei_thr += eval_local_ecp_coulomb_plus_loc_dev(
+            loc_ecp_atoms[le_idx], loc_ecp_groups, loc_ecp_higher, r, r2);
+      } else {
+        const double z_i = s_atom_z[ia];
+        if (z_i != 0.0) {
+          v_ei_thr -= z_i * ((r2 > 1.0e-24) ? rsqrt(r2) : 1.0e12);
+        }
+      }
+    }
+
+    for (int idx = tid; idx < ne * n_ph_atoms; idx += 256) {
+      const int ph_i = idx / ne;
+      const int ie = idx - ph_i * ne;
+      const DevPHAtom& pa = ph_atoms[ph_i];
+      const int ia = pa.atom_idx;
+      const double dx = static_cast<double>(s_R[3 * ie + 0]) - s_atom_xyz[3 * ia + 0];
+      const double dy = static_cast<double>(s_R[3 * ie + 1]) - s_atom_xyz[3 * ia + 1];
+      const double dz = static_cast<double>(s_R[3 * ie + 2]) - s_atom_xyz[3 * ia + 2];
+      const double r = sqrt(dx * dx + dy * dy + dz * dz);
+      v_ei_thr += eval_ph_v_loc_dev(pa, ph_v_loc_padded, ph_pad_cols, ph_n_grid, ph_inv_dr, r);
+    }
+
+    for (int idx = tid; idx < ne * n_gen_erf_atoms; idx += 256) {
+      const int ge_i = idx / ne;
+      const int ie = idx - ge_i * ne;
+      const DevGenErfAtom& ge = gen_erf_atoms[ge_i];
+      const int ia = ge.atom_idx;
+      const double dx = static_cast<double>(s_R[3 * ie + 0]) - s_atom_xyz[3 * ia + 0];
+      const double dy = static_cast<double>(s_R[3 * ie + 1]) - s_atom_xyz[3 * ia + 1];
+      const double dz = static_cast<double>(s_R[3 * ie + 2]) - s_atom_xyz[3 * ia + 2];
+      const double r2 = dx * dx + dy * dy + dz * dz;
+      const double r = sqrt(r2);
+      v_ei_thr += eval_gen_erf_obc_dev(ge, gen_erf_terms, r, r2);
+    }
+
+    const double w_ee = warp_sum_f64(v_ee_thr);
+    const double w_ei = warp_sum_f64(v_ei_thr);
+    if (lane == 0) {
+      s_warp_ee[wid] = w_ee;
+      s_warp_ei[wid] = w_ei;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+      double v_ee = (lane < 8) ? s_warp_ee[lane] : 0.0;
+      double v_ei = (lane < 8) ? s_warp_ei[lane] : 0.0;
+#pragma unroll
+      for (int offset = 4; offset > 0; offset >>= 1) {
+        v_ee += __shfl_down_sync(kFullWarpMask, v_ee, offset);
+        v_ei += __shfl_down_sync(kFullWarpMask, v_ei, offset);
+      }
+      if (lane == 0) {
+        const double v_tot = v_ee + v_ei + v_ii_obc;
+        if (v_tot_f64_out != nullptr) v_tot_f64_out[walker_id] = v_tot;
+        if (v_tot_t_out != nullptr) v_tot_t_out[walker_id] = static_cast<T>(v_tot);
+        if (v_ee_t_out != nullptr) v_ee_t_out[walker_id] = static_cast<T>(v_ee);
+        if (v_ei_t_out != nullptr) v_ei_t_out[walker_id] = static_cast<T>(v_ei);
+      }
+    }
+    if (walker_id + static_cast<std::size_t>(gridDim.x) < B) {
+      __syncthreads();
+    }
+  }
+}
+
 template <typename T>
 __global__ void fde_local_potential_kernel(std::size_t B,
                                            int ne,
@@ -2831,15 +3019,41 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
     DeviceArenaScope scope(ctx.arena());
     double* d_v_tot_f64 =
         (impl_->fde_enabled && d_v_local_total_out != nullptr) ? ctx.arena().alloc<double>(batch_size) : nullptr;
-    obc_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
-        batch_size, impl_->ne, impl_->na, d_R_b_x_d,
-        impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
-        impl_->d_atom_replaces_coulomb.data(), impl_->d_atom_to_local_ecp.data(),
-        impl_->d_loc_ecp_atoms.data(), impl_->d_loc_ecp_groups.data(), impl_->d_loc_ecp_higher.data(),
-        impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
-        impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
-        impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
-        impl_->v_ii_obc, d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+    const std::size_t smem_need =
+        4 * static_cast<std::size_t>(std::max(impl_->na, 0)) * sizeof(double) +
+        3 * static_cast<std::size_t>(std::max(impl_->ne, 0)) * sizeof(T);
+    constexpr std::size_t kStaticSmemReserve = 256;
+    const std::size_t max_optin_smem =
+        std::max(ctx.props().shared_mem_per_block, ctx.props().shared_mem_per_block_optin);
+    if (impl_->ne >= 64 && smem_need + kStaticSmemReserve <= max_optin_smem) {
+      if (smem_need + kStaticSmemReserve > ctx.props().shared_mem_per_block) {
+        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+            obc_local_potentials_cta_smem_kernel<T>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(smem_need)));
+      }
+      const unsigned int cta_blocks =
+          static_cast<unsigned int>(std::min<std::size_t>(batch_size, 1048576ULL));
+      obc_local_potentials_cta_smem_kernel<T><<<cta_blocks, threads, smem_need, ctx.stream()>>>(
+          batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+          impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+          impl_->d_atom_replaces_coulomb.data(), impl_->d_atom_to_local_ecp.data(),
+          impl_->d_loc_ecp_atoms.data(), impl_->d_loc_ecp_groups.data(), impl_->d_loc_ecp_higher.data(),
+          impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
+          impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
+          impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+          impl_->v_ii_obc, d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+    } else {
+      obc_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
+          batch_size, impl_->ne, impl_->na, d_R_b_x_d,
+          impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+          impl_->d_atom_replaces_coulomb.data(), impl_->d_atom_to_local_ecp.data(),
+          impl_->d_loc_ecp_atoms.data(), impl_->d_loc_ecp_groups.data(), impl_->d_loc_ecp_higher.data(),
+          impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
+          impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
+          impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+          impl_->v_ii_obc, d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+    }
     if (impl_->fde_enabled) {
       fde_local_potential_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
           batch_size, impl_->ne, d_R_b_x_d,

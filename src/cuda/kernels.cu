@@ -1960,6 +1960,54 @@ void cuda_linear_jet(CudaContext& ctx,
   }
 }
 
+template <typename T>
+void cuda_linear_jet_strided_walkers(CudaContext& ctx,
+                                     ConstDeviceJetView<T> in,
+                                     ConstDeviceMatrixView<T> W,
+                                     const T* d_bias,
+                                     DeviceJetView<T> out) {
+  assert(in.batch_size() == out.batch_size() && in.coord_dim() == out.coord_dim());
+  assert(in.num_tokens() == out.num_tokens());
+  assert(in.channels() == W.rows() && out.channels() == W.cols());
+  assert(in.data() != out.data());
+  if (out.empty()) return;
+
+  const std::size_t rows_per_walker = in.num_planes() * in.num_tokens();
+  const std::size_t cin = W.rows();
+  const std::size_t cout = W.cols();
+  const long long stride_in = static_cast<long long>(in.walker_stride());
+  const long long stride_out = static_cast<long long>(out.walker_stride());
+
+  if constexpr (std::is_same_v<T, float>) {
+    if (rows_per_walker >= 64 && cin * cout >= 128 && is_cublas_align4(in.data(), cin) &&
+        is_cublas_align4(out.data(), cout) && !is_cublas_align4(W.data(), W.ld())) {
+      DeviceArenaScope scope(ctx.arena());
+      const std::size_t w_ld = (cout + 3u) & ~std::size_t(3u);
+      float* w_tmp_ptr = ctx.arena().alloc<float>(cin * w_ld);
+      const std::size_t tot_w = cin * cout;
+      copy_or_accum_2d_kernel<float>
+          <<<static_cast<unsigned int>((tot_w + 255) / 256), 256, 0, ctx.stream()>>>(
+              W.data(), W.ld(), w_tmp_ptr, w_ld, cin, cout, false);
+      blas::gemm_strided_batched<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                        rows_per_walker, cout, cin, 1.0f, in.data(), cin, stride_in,
+                                        w_tmp_ptr, w_ld, 0LL, 0.0f, out.data(), cout, stride_out,
+                                        in.batch_size());
+      if (d_bias != nullptr) {
+        cuda_add_bias_jet<T>(ctx, d_bias, out);
+      }
+      return;
+    }
+  }
+
+  blas::gemm_strided_batched<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                rows_per_walker, cout, cin, T(1), in.data(), cin, stride_in,
+                                W.data(), W.ld(), 0LL, T(0), out.data(), cout, stride_out,
+                                in.batch_size());
+  if (d_bias != nullptr) {
+    cuda_add_bias_jet<T>(ctx, d_bias, out);
+  }
+}
+
 namespace {
 template <class T>
 struct JetGemmInput {
@@ -2162,16 +2210,27 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
           !is_cublas_align4(kfac_G.data(), kfac_G.ld())) {
         const std::size_t g_ld = (Cout + 3u) & ~std::size_t(3u);
         float* g_tmp = ctx.arena().alloc<float>(Cout * g_ld);
-        blas::gemm<float>(ctx, dY_bt_x_cout, dY_bt_x_cout,
-                          DeviceMatrixView<float>(g_tmp, Cout, Cout, g_ld), two_inv_bt, 0.0f,
-                          blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+        if (Cout >= 1024) {
+          blas::syrk<float>(ctx, blas::Transpose::kTrans, Cout, BT, two_inv_bt,
+                            dY_bt_x_cout.data(), dY_bt_x_cout.ld(), 0.0f, g_tmp, g_ld);
+        } else {
+          blas::gemm<float>(ctx, dY_bt_x_cout, dY_bt_x_cout,
+                            DeviceMatrixView<float>(g_tmp, Cout, Cout, g_ld), two_inv_bt, 0.0f,
+                            blas::Transpose::kTrans, blas::Transpose::kNoTrans);
+        }
         copy_or_accum_2d_kernel<float>
             <<<static_cast<unsigned int>((Cout * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
                 g_tmp, g_ld, kfac_G.data(), kfac_G.ld(), Cout, Cout, true);
+      } else if (Cout >= 1024 && kfac_G.rows() == Cout && kfac_G.cols() == Cout) {
+        blas::syrk<T>(ctx, blas::Transpose::kTrans, Cout, BT, two_inv_bt, dY_bt_x_cout.data(),
+                      dY_bt_x_cout.ld(), T(1), kfac_G.data(), kfac_G.ld());
       } else {
         blas::gemm<T>(ctx, dY_bt_x_cout, dY_bt_x_cout, kfac_G, two_inv_bt, T(1),
                       blas::Transpose::kTrans, blas::Transpose::kNoTrans);
       }
+    } else if (Cout >= 1024 && kfac_G.rows() == Cout && kfac_G.cols() == Cout) {
+      blas::syrk<T>(ctx, blas::Transpose::kTrans, Cout, BT, two_inv_bt, dY_bt_x_cout.data(),
+                    dY_bt_x_cout.ld(), T(1), kfac_G.data(), kfac_G.ld());
     } else {
       blas::gemm<T>(ctx, dY_bt_x_cout, dY_bt_x_cout, kfac_G, two_inv_bt, T(1),
                     blas::Transpose::kTrans, blas::Transpose::kNoTrans);
@@ -3045,6 +3104,9 @@ void cuda_sherman_morrison_row_update_batched(CudaContext& ctx,
   template void cuda_add_bias_jet<T>(CudaContext&, const T*, DeviceJetView<T>);                    \
   template void cuda_linear_jet<T>(CudaContext&, ConstDeviceJetView<T>, ConstDeviceMatrixView<T>,  \
                                    const T*, DeviceJetView<T>);                                    \
+  template void cuda_linear_jet_strided_walkers<T>(CudaContext&, ConstDeviceJetView<T>,            \
+                                                   ConstDeviceMatrixView<T>, const T*,             \
+                                                   DeviceJetView<T>);                              \
   template void cuda_matmul_jet_batched<T>(CudaContext&, ConstDeviceJetView<T>,                    \
                                            ConstDeviceJetView<T>, blas::Transpose, T,              \
                                            DeviceJetView<T>);                                      \
