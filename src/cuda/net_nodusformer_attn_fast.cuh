@@ -14,7 +14,7 @@ namespace detail_attn {
 constexpr unsigned int kFullMask = 0xffffffffu;
 constexpr int kAttnWarpsPerCta = 4;
 constexpr int kAttnThreads = kAttnWarpsPerCta * 32;  // 128
-constexpr int kCoopJTile = 32;
+constexpr int kCoopJTile = 16;
 constexpr int kMaxFastQk = 8;
 constexpr int kMaxFastV = 16;
 
@@ -36,6 +36,15 @@ __device__ __forceinline__ T af_neg_inf() {
 }
 
 template <typename T>
+__device__ __forceinline__ T af_ldg(const T* ptr) {
+#if defined(__CUDA_ARCH__)
+  return __ldg(ptr);
+#else
+  return *ptr;
+#endif
+}
+
+template <typename T>
 __device__ __forceinline__ T warp_sum_af(T val) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -52,6 +61,35 @@ __device__ __forceinline__ T warp_max_af(T val) {
     if (other > val) val = other;
   }
   return val;
+}
+
+template <int KernelTag, typename T, typename KernelFn>
+inline void configure_attn_kernel_smem(int device_id,
+                                       KernelFn kernel,
+                                       std::size_t smem_bytes,
+                                       std::size_t default_smem,
+                                       cudaStream_t stream) {
+  static thread_local int last_dev = -1;
+  static thread_local std::size_t max_dyn_set = 0;
+  if (last_dev == device_id && (smem_bytes <= default_smem || smem_bytes <= max_dyn_set)) {
+    return;
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess ||
+      cap != cudaStreamCaptureStatusNone) {
+    return;
+  }
+  if (last_dev != device_id) {
+    (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    last_dev = device_id;
+    max_dyn_set = 0;
+  }
+  if (smem_bytes > default_smem && smem_bytes > max_dyn_set) {
+    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+    max_dyn_set = smem_bytes;
+  }
 }
 
 }  // namespace detail_attn
@@ -109,13 +147,14 @@ __device__ __forceinline__ void unpack_ut_tile_dev(std::size_t ut,
 // Coalesced 16x16 SMEM-transposing symmetrization of unordered 8-plane `b_8p_u_all` (`[B_c, 8, n_upairs, h_tot]`)
 // into head-major `[B_c, h_tot, 8, ne, ne]`, swapping `d_i` (`1..3`) <-> `d_j` (`4..6`) for `row > col`!
 template <typename T>
-__global__ void symmetrize_bias_8p_head_major_kernel(std::size_t bh_offset,
-                                                     std::size_t bh_count,
-                                                     std::size_t ne,
-                                                     std::size_t n_tiles,
-                                                     std::size_t h_tot,
-                                                     ConstDeviceJetView<T> b_8p_u_all,
-                                                     T* __restrict__ b_hm_out) {
+__global__ __launch_bounds__(256, 4) void symmetrize_bias_8p_head_major_kernel(
+    std::size_t bh_offset,
+    std::size_t bh_count,
+    std::size_t ne,
+    std::size_t n_tiles,
+    std::size_t h_tot,
+    ConstDeviceJetView<T> b_8p_u_all,
+    T* __restrict__ b_hm_out) {
   const std::size_t bh_loc = static_cast<std::size_t>(blockIdx.y);
   if (bh_loc >= bh_count) return;
   const std::size_t bh = bh_offset + bh_loc;
@@ -184,17 +223,18 @@ __global__ void symmetrize_bias_8p_head_major_kernel(std::size_t bh_offset,
 }
 
 // =============================================================================
-// Layer-0 Sparse-QK Attention Jet (`2*ne` per-warp SMEM + Coalesced `b_hm` + Cooperative K/V Tile)
+// Layer-0 Sparse-QK Attention Jet (`2*ne + 48` per-warp SMEM, <=128 regs, 4+ CTAs/SM)
 // =============================================================================
 
-template <typename T>
-__global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
+template <typename T, bool ExactQk8V16 = false>
+__global__ __launch_bounds__(kAttnThreads, std::is_same_v<T, float> ? 4 : 2)
+void sparse_qk_bias_attention_jet_fast_coop_kernel(
     std::size_t b_offset,
     std::size_t B_sub,
-    std::size_t ne,
-    std::size_t H,
-    std::size_t qk_dim,
-    std::size_t v_dim,
+    std::size_t ne_sz,
+    std::size_t H_sz,
+    std::size_t runtime_qk_dim,
+    std::size_t runtime_v_dim,
     ConstDeviceJetView<T> q_5p,
     ConstDeviceJetView<T> k_5p,
     ConstDeviceJetView<T> v_5p,
@@ -203,6 +243,11 @@ __global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
     std::size_t bias_col0,
     DeviceJetView<T> out,
     std::size_t warp_stride) {
+  const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
+  const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
+  const int ne = static_cast<int>(ne_sz);
+  const int H = static_cast<int>(H_sz);
+
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -210,96 +255,112 @@ __global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
   const int sub_lane = lane & 15;   // 0..15
 
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
-  if (bh_sub >= B_sub * H) return;
-  const std::size_t b = b_offset + (bh_sub / H);
-  const std::size_t h = bh_sub % H;
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kAttnWarpsPerCta +
-                        static_cast<std::size_t>(wid);
+  if (bh_sub >= B_sub * H_sz) return;
+  const std::size_t b = b_offset + (bh_sub / H_sz);
+  const int h = static_cast<int>(bh_sub % H_sz);
+  const int i = static_cast<int>(blockIdx.x) * kAttnWarpsPerCta + wid;
   const bool active_i = (i < ne);
 
-  const std::size_t d_qk = H * qk_dim;
-  const std::size_t d_v = H * v_dim;
-  const std::size_t qh0 = h * qk_dim;
-  const std::size_t vh0 = h * v_dim;
-  const std::size_t h_col = bias_col0 + h;
-  const std::size_t nn = ne * ne;
+  const int d_qk = H * qk_dim;
+  const int d_v = H * v_dim;
+  const int qh0 = h * qk_dim;
+  const int vh0 = h * v_dim;
+  const std::size_t h_col = bias_col0 + static_cast<std::size_t>(h);
+  const std::size_t nn = ne_sz * ne_sz;
+  const std::size_t q_flat = ne_sz * static_cast<std::size_t>(d_qk);
+  const std::size_t v_flat = ne_sz * static_cast<std::size_t>(d_v);
 
   extern __shared__ unsigned char smem_raw[];
   T* smem_base = reinterpret_cast<T*>(smem_raw);
+  // Per-warp SMEM (`2*ne + 48` scalars): `s_arr[ne] + inn_arr[ne] + qix_s[8] + qil_s[8] + qig_s[24] + k_bar[8]`
   T* scr = smem_base + static_cast<std::size_t>(wid) * warp_stride;
-  T* s_arr = scr;          // [ne]
-  T* inn_arr = s_arr + ne; // [ne]
+  T* s_arr = scr;                         // [ne]
+  T* inn_arr = s_arr + ne;                // [ne]
+  T* qix_s = inn_arr + ne;                // [kMaxFastQk]
+  T* qil_s = qix_s + kMaxFastQk;          // [kMaxFastQk]
+  T* qig_s = qil_s + kMaxFastQk;          // [3 * kMaxFastQk]
+  T* k_bar = qig_s + 3 * kMaxFastQk;      // [kMaxFastQk]
 
-  // Cooperative K/V tile (`[32][8]` x 2 + `[32][16]` x 2 = `1536` scalars total across 4 warps):
   T* tile_base = smem_base + static_cast<std::size_t>(kAttnWarpsPerCta) * warp_stride;
-  T* sh_k0 = tile_base;                                  // [32 * kMaxFastQk]
-  T* sh_k1 = sh_k0 + kCoopJTile * kMaxFastQk;            // [32 * kMaxFastQk]
-  T* sh_v0 = sh_k1 + kCoopJTile * kMaxFastQk;            // [32 * kMaxFastV]
-  T* sh_v1 = sh_v0 + kCoopJTile * kMaxFastV;             // [32 * kMaxFastV]
+  T* sh_k0 = tile_base;                                  // [kCoopJTile * kMaxFastQk]
+  T* sh_k1 = sh_k0 + kCoopJTile * kMaxFastQk;            // [kCoopJTile * kMaxFastQk]
+  T* sh_v0 = sh_k1 + kCoopJTile * kMaxFastQk;            // [kCoopJTile * kMaxFastV]
+  T* sh_v1 = sh_v0 + kCoopJTile * kMaxFastV;             // [kCoopJTile * kMaxFastV]
 
   const T* b_hm =
       (b_hm_all != nullptr) ? (b_hm_all + (b * h_tot + h_col) * (8 * nn)) : nullptr;
-  const T* b_val_row = (active_i && b_hm != nullptr) ? (b_hm + 0 * nn + i * ne) : nullptr;
-  const T* b_lap_row = (active_i && b_hm != nullptr) ? (b_hm + 7 * nn + i * ne) : nullptr;
+  const T* b_val_row =
+      (active_i && b_hm != nullptr) ? (b_hm + 0 * nn + static_cast<std::size_t>(i) * ne_sz) : nullptr;
+  const T* b_lap_row =
+      (active_i && b_hm != nullptr) ? (b_hm + 7 * nn + static_cast<std::size_t>(i) * ne_sz) : nullptr;
 
-  T qix_r[kMaxFastQk]{};
-  T qil_r[kMaxFastQk]{};
-  T qig_r[3][kMaxFastQk]{};
-  if (active_i) {
-    const T* qix = q_5p.val_ptr(b) + i * d_qk + qh0;
-    const T* qil = q_5p.lap_ptr(b) + i * d_qk + qh0;
-#pragma unroll
-    for (int m = 0; m < kMaxFastQk; ++m) {
-      if (static_cast<std::size_t>(m) < qk_dim) {
-        qix_r[m] = qix[m];
-        qil_r[m] = qil[m];
-      }
-    }
-#pragma unroll
-    for (int c = 0; c < 3; ++c) {
-      const T* qig = q_5p.grad_ptr(b, static_cast<std::size_t>(c)) + i * d_qk + qh0;
-#pragma unroll
-      for (int m = 0; m < kMaxFastQk; ++m) {
-        if (static_cast<std::size_t>(m) < qk_dim) qig_r[c][m] = qig[m];
-      }
-    }
+  const T* k_val_b = k_5p.val_ptr(b) + qh0;
+  const T* k_grad0_b = k_5p.grad_ptr(b, 0) + qh0;
+  const T* k_lap_b = k_5p.lap_ptr(b) + qh0;
+  const T* v_val_b = v_5p.val_ptr(b) + vh0;
+  const T* v_grad0_b = v_5p.grad_ptr(b, 0) + vh0;
+  const T* v_lap_b = v_5p.lap_ptr(b) + vh0;
+
+  if (active_i && lane < qk_dim) {
+    const std::size_t qi_off = static_cast<std::size_t>(i * d_qk + qh0 + lane);
+    qix_s[lane] = q_5p.val_ptr(b)[qi_off];
+    qil_s[lane] = q_5p.lap_ptr(b)[qi_off];
+    const T* qg0 = q_5p.grad_ptr(b, 0) + qi_off;
+    qig_s[0 * kMaxFastQk + lane] = qg0[0 * q_flat];
+    qig_s[1 * kMaxFastQk + lane] = qg0[1 * q_flat];
+    qig_s[2 * kMaxFastQk + lane] = qg0[2 * q_flat];
   }
+  __syncwarp();
 
-  // 1. Softmax logits + `lz[j]` initialization via cooperative `k_val` & `k_lap` tiling:
+  // 1. Softmax logits + `lz[j]` initialization via cooperative `k_val` & `k_lap` 16-token tiling:
   T max_z = af_neg_inf<T>();
-  for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-    const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    for (int idx = tid; idx < static_cast<int>(tile_n * qk_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(qk_dim);
-      const int m = idx % static_cast<int>(qk_dim);
-      const std::size_t jg = j0 + static_cast<std::size_t>(tl);
-      sh_k0[tl * kMaxFastQk + m] = k_5p.val_ptr(b)[jg * d_qk + qh0 + static_cast<std::size_t>(m)];
-      sh_k1[tl * kMaxFastQk + m] = k_5p.lap_ptr(b)[jg * d_qk + qh0 + static_cast<std::size_t>(m)];
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
+    const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
+    if constexpr (ExactQk8V16) {
+      const int tl = tid >> 3;
+      const int m = tid & 7;
+      if (tl < tile_n) {
+        const std::size_t ko = static_cast<std::size_t>((j0 + tl) * d_qk + m);
+        sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+        sh_k1[tl * kMaxFastQk + m] = af_ldg(k_lap_b + ko);
+      }
+    } else {
+      for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+        const int tl = idx / qk_dim;
+        const int m = idx % qk_dim;
+        const std::size_t ko = static_cast<std::size_t>((j0 + tl) * d_qk + m);
+        sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+        sh_k1[tl * kMaxFastQk + m] = af_ldg(k_lap_b + ko);
+      }
     }
     __syncthreads();
 
-    if (active_i && static_cast<std::size_t>(lane) < tile_n) {
-      const std::size_t j = j0 + static_cast<std::size_t>(lane);
+    if (active_i && lane < tile_n) {
+      const int j = j0 + lane;
       const T* kjx = sh_k0 + lane * kMaxFastQk;
       const T* kjl = sh_k1 + lane * kMaxFastQk;
-      T z = (b_val_row != nullptr) ? b_val_row[j] : T(0);
-      T lzj = (b_lap_row != nullptr) ? b_lap_row[j] : T(0);
+      T z = (b_val_row != nullptr) ? af_ldg(b_val_row + j) : T(0);
+      T lzj = (b_lap_row != nullptr) ? af_ldg(b_lap_row + j) : T(0);
 #pragma unroll
       for (int m = 0; m < kMaxFastQk; ++m) {
-        if (static_cast<std::size_t>(m) < qk_dim) {
-          z = af_fma(qix_r[m], kjx[m], z);
-          lzj = af_fma(qil_r[m], kjx[m], lzj);
-          lzj = af_fma(qix_r[m], kjl[m], lzj);
+        if (ExactQk8V16 || m < qk_dim) {
+          const T qxm = qix_s[m];
+          z = af_fma(qxm, kjx[m], z);
+          lzj = af_fma(qil_s[m], kjx[m], lzj);
+          lzj = af_fma(qxm, kjl[m], lzj);
         }
       }
       if (j == i) {
+        const T* kig0 = k_grad0_b + static_cast<std::size_t>(i * d_qk);
 #pragma unroll
         for (int c = 0; c < 3; ++c) {
-          const T* kig = k_5p.grad_ptr(b, static_cast<std::size_t>(c)) + i * d_qk + qh0;
+          const T* kig = kig0 + static_cast<std::size_t>(c) * q_flat;
+          const T* qig = qig_s + c * kMaxFastQk;
 #pragma unroll
           for (int m = 0; m < kMaxFastQk; ++m) {
-            if (static_cast<std::size_t>(m) < qk_dim) {
-              lzj = af_fma(T(2) * qig_r[c][m], kig[m], lzj);
+            if (ExactQk8V16 || m < qk_dim) {
+              lzj = af_fma(T(2) * qig[m], af_ldg(kig + m), lzj);
             }
           }
         }
@@ -314,147 +375,202 @@ __global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
   if (active_i) {
     max_z = warp_max_af<T>(max_z);
     T sum_e = T(0);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    for (int j = lane; j < ne; j += 32) {
       const T e = af_exp(s_arr[j] - max_z);
       s_arr[j] = e;
       sum_e += e;
     }
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    for (int j = lane; j < ne; j += 32) {
       s_arr[j] *= inv_s;
     }
   }
   __syncwarp();
 
-  // 2. Primal output `o_row_r` (`v_dim <= 16` held in register per half-warp lane!):
+  // 2. Primal output `o_row_r` AND `k_bar[0..7]` in ONE cooperative `(k_val, v_val)` pass!
   T o_row_r = T(0);
-  for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-    const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    for (int idx = tid; idx < static_cast<int>(tile_n * v_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(v_dim);
-      const int d = idx % static_cast<int>(v_dim);
-      sh_v0[tl * kMaxFastV + d] =
-          v_5p.val_ptr(b)[(j0 + static_cast<std::size_t>(tl)) * d_v + vh0 + static_cast<std::size_t>(d)];
+  T k_bar_loc = T(0);
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
+    const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
+    if constexpr (ExactQk8V16) {
+      {
+        const int tl = tid >> 3;
+        const int m = tid & 7;
+        if (tl < tile_n) {
+          sh_k0[tl * kMaxFastQk + m] =
+              af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int idx = tid + u * kAttnThreads;
+        const int tl = idx >> 4;
+        const int d = idx & 15;
+        if (tl < tile_n) {
+          sh_v0[tl * kMaxFastV + d] =
+              af_ldg(v_val_b + static_cast<std::size_t>((j0 + tl) * d_v + d));
+        }
+      }
+    } else {
+      for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+        const int tl = idx / qk_dim;
+        const int m = idx % qk_dim;
+        sh_k0[tl * kMaxFastQk + m] =
+            af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
+      }
+      for (int idx = tid; idx < tile_n * v_dim; idx += kAttnThreads) {
+        const int tl = idx / v_dim;
+        const int d = idx % v_dim;
+        sh_v0[tl * kMaxFastV + d] =
+            af_ldg(v_val_b + static_cast<std::size_t>((j0 + tl) * d_v + d));
+      }
     }
     __syncthreads();
 
-    if (active_i && static_cast<std::size_t>(sub_lane) < v_dim) {
-      for (std::size_t el = static_cast<std::size_t>(sub_id); el < tile_n; el += 2) {
-        o_row_r = af_fma(s_arr[j0 + el], sh_v0[el * kMaxFastV + sub_lane], o_row_r);
+    if (active_i) {
+      if (ExactQk8V16 || sub_lane < v_dim) {
+        for (int el = sub_id; el < tile_n; el += 2) {
+          o_row_r = af_fma(s_arr[j0 + el], sh_v0[el * kMaxFastV + sub_lane], o_row_r);
+        }
+      }
+      if (sub_lane < qk_dim) {
+        for (int el = sub_id; el < tile_n; el += 2) {
+          k_bar_loc = af_fma(s_arr[j0 + el], sh_k0[el * kMaxFastQk + sub_lane], k_bar_loc);
+        }
       }
     }
     __syncthreads();
   }
+
+  const std::size_t oi_off = static_cast<std::size_t>(i * d_v + vh0);
+  T* o_grad0_i = active_i ? (out.grad_ptr(b, 0) + oi_off) : nullptr;
   if (active_i) {
     o_row_r += __shfl_xor_sync(kFullMask, o_row_r, 16);
-    if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < v_dim) {
-      out.val_ptr(b)[i * d_v + vh0 + static_cast<std::size_t>(sub_lane)] = o_row_r;
+    k_bar_loc += __shfl_xor_sync(kFullMask, k_bar_loc, 16);
+    if (sub_id == 0 && (ExactQk8V16 || sub_lane < v_dim)) {
+      out.val_ptr(b)[oi_off + static_cast<std::size_t>(sub_lane)] = o_row_r;
+    }
+    if (sub_id == 0 && sub_lane < qk_dim) {
+      k_bar[sub_lane] = k_bar_loc;
     }
   }
+  __syncwarp();
 
-  // 3. Outer loop over spatial axis `c = 0, 1, 2` (`e = 0..ne-1` inner with cooperative K/V tile!):
+  // 3. Outer loop over spatial axis `c = 0, 1, 2` (`#pragma unroll 1` prevents 3x register explosion!):
   const T s_ii = active_i ? s_arr[i] : T(0);
+  const std::size_t v_step_stride = 6 * v_flat;
   T sum_s2_qdk2 = T(0);
   T lap_vgrad_r = T(0);
 
+#pragma unroll 1
   for (int c = 0; c < 3; ++c) {
     const T* b_di_row =
-        (active_i && b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(1 + c) * nn + i * ne) : nullptr;
+        (active_i && b_hm != nullptr)
+            ? (b_hm + static_cast<std::size_t>(1 + c) * nn + static_cast<std::size_t>(i) * ne_sz)
+            : nullptr;
     const T* b_dj_row =
-        (active_i && b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(4 + c) * nn + i * ne) : nullptr;
+        (active_i && b_hm != nullptr)
+            ? (b_hm + static_cast<std::size_t>(4 + c) * nn + static_cast<std::size_t>(i) * ne_sz)
+            : nullptr;
+    const T* k_gradc_b = k_grad0_b + static_cast<std::size_t>(c) * q_flat;
+    const T* v_gradc_b = v_grad0_b + static_cast<std::size_t>(c) * v_flat;
+    const T* qig_c = qig_s + c * kMaxFastQk;
 
-    // Compute `mean_dq = sum_j P_{ij} * (b_di[j] + dot(qig[c], kjx))` and `qdk_i`:
-    // Note `sum_j P_{ij} * dot(qig[c], kjx)` needs `k_bar`! Wait: let's compute `mean_dq` via cooperative `k_val`
-    // or precompute `k_bar[0..7]`! Even simpler: `dot(qig[c], k_bar)` + `sum_j P_{ij} * b_di_row[j]`!!
-    // Check that algebraic identity:
-    //   `sum_j s_arr[j] * (b_di[j] + sum_m qig[c][m] * kjx[m]) == (sum_j s_arr[j] * b_di[j]) + sum_m qig[c][m] * k_bar[m]`!
-    // Wait: to keep FP32 summation order as close as possible while using zero extra passes, let's check:
-    // Doing `k_bar` vs tile pass: `b_di` + `dot(qig[c], k_bar)` differs only by `<1e-7` associative order and needs ZERO `k_val` reloads!
-    // Even better, let's check `qdk_i`: at `j == i`, `b_dj_row[i] == 0`, so `qdk_i = dot(qix, k_grad[c, i])`!
     T qdk_i = T(0);
+    T mean_dq = T(0);
     if (active_i) {
-      const T* kig = k_5p.grad_ptr(b, static_cast<std::size_t>(c)) + i * d_qk + qh0;
+      if (b_di_row != nullptr) {
+        for (int j = lane; j < ne; j += 32) {
+          mean_dq = af_fma(s_arr[j], af_ldg(b_di_row + j), mean_dq);
+        }
+        mean_dq = warp_sum_af<T>(mean_dq);
+      }
+      const T* kig = k_gradc_b + static_cast<std::size_t>(i * d_qk);
 #pragma unroll
       for (int m = 0; m < kMaxFastQk; ++m) {
-        if (static_cast<std::size_t>(m) < qk_dim) qdk_i = af_fma(qix_r[m], kig[m], qdk_i);
-      }
-    }
-
-    // First fast cooperative pass over `k_val` to get exact `mean_dq`:
-    T mean_dq = T(0);
-    for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-      const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-      for (int idx = tid; idx < static_cast<int>(tile_n * qk_dim); idx += kAttnThreads) {
-        const int tl = idx / static_cast<int>(qk_dim);
-        const int m = idx % static_cast<int>(qk_dim);
-        sh_k0[tl * kMaxFastQk + m] =
-            k_5p.val_ptr(b)[(j0 + static_cast<std::size_t>(tl)) * d_qk + qh0 + static_cast<std::size_t>(m)];
-      }
-      __syncthreads();
-      if (active_i && static_cast<std::size_t>(lane) < tile_n) {
-        const std::size_t j = j0 + static_cast<std::size_t>(lane);
-        T d_q = (b_di_row != nullptr) ? b_di_row[j] : T(0);
-        const T* kjx = sh_k0 + lane * kMaxFastQk;
-#pragma unroll
-        for (int m = 0; m < kMaxFastQk; ++m) {
-          if (static_cast<std::size_t>(m) < qk_dim) d_q = af_fma(qig_r[c][m], kjx[m], d_q);
+        if (ExactQk8V16 || m < qk_dim) {
+          qdk_i = af_fma(qix_s[m], af_ldg(kig + m), qdk_i);
+          mean_dq = af_fma(qig_c[m], k_bar[m], mean_dq);
         }
-        mean_dq = af_fma(s_arr[j], d_q, mean_dq);
       }
-      __syncthreads();
     }
-    if (active_i) mean_dq = warp_sum_af<T>(mean_dq);
 
-    // Main cooperative `e0` sweep loading `(k_val, k_grad[c], v_val, v_grad[c])` ONCE per 32 tokens:
     T dqc_v_r = T(0);
     T s2_q2_loc = T(0);
-    for (std::size_t e0 = 0; e0 < ne; e0 += kCoopJTile) {
-      const std::size_t tile_n = (e0 + kCoopJTile <= ne) ? kCoopJTile : (ne - e0);
-      for (int idx = tid; idx < static_cast<int>(tile_n * qk_dim); idx += kAttnThreads) {
-        const int tl = idx / static_cast<int>(qk_dim);
-        const int m = idx % static_cast<int>(qk_dim);
-        const std::size_t eg = e0 + static_cast<std::size_t>(tl);
-        sh_k0[tl * kMaxFastQk + m] = k_5p.val_ptr(b)[eg * d_qk + qh0 + static_cast<std::size_t>(m)];
-        sh_k1[tl * kMaxFastQk + m] =
-            k_5p.grad_ptr(b, static_cast<std::size_t>(c))[eg * d_qk + qh0 + static_cast<std::size_t>(m)];
-      }
-      for (int idx = tid; idx < static_cast<int>(tile_n * v_dim); idx += kAttnThreads) {
-        const int tl = idx / static_cast<int>(v_dim);
-        const int d = idx % static_cast<int>(v_dim);
-        const std::size_t eg = e0 + static_cast<std::size_t>(tl);
-        sh_v0[tl * kMaxFastV + d] = v_5p.val_ptr(b)[eg * d_v + vh0 + static_cast<std::size_t>(d)];
-        sh_v1[tl * kMaxFastV + d] =
-            v_5p.grad_ptr(b, static_cast<std::size_t>(c))[eg * d_v + vh0 + static_cast<std::size_t>(d)];
+    T* og_ptr = active_i
+                    ? (o_grad0_i + static_cast<std::size_t>(c + 3 * sub_id) * v_flat +
+                       static_cast<std::size_t>(sub_lane))
+                    : nullptr;
+
+#pragma unroll 1
+    for (int e0 = 0; e0 < ne; e0 += kCoopJTile) {
+      const int tile_n = (e0 + kCoopJTile <= ne) ? kCoopJTile : (ne - e0);
+      if constexpr (ExactQk8V16) {
+        {
+          const int tl = tid >> 3;
+          const int m = tid & 7;
+          if (tl < tile_n) {
+            const std::size_t ko = static_cast<std::size_t>((e0 + tl) * d_qk + m);
+            sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+            sh_k1[tl * kMaxFastQk + m] = af_ldg(k_gradc_b + ko);
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          const int idx = tid + u * kAttnThreads;
+          const int tl = idx >> 4;
+          const int d = idx & 15;
+          if (tl < tile_n) {
+            const std::size_t vo = static_cast<std::size_t>((e0 + tl) * d_v + d);
+            sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+            sh_v1[tl * kMaxFastV + d] = af_ldg(v_gradc_b + vo);
+          }
+        }
+      } else {
+        for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+          const int tl = idx / qk_dim;
+          const int m = idx % qk_dim;
+          const std::size_t ko = static_cast<std::size_t>((e0 + tl) * d_qk + m);
+          sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+          sh_k1[tl * kMaxFastQk + m] = af_ldg(k_gradc_b + ko);
+        }
+        for (int idx = tid; idx < tile_n * v_dim; idx += kAttnThreads) {
+          const int tl = idx / v_dim;
+          const int d = idx % v_dim;
+          const std::size_t vo = static_cast<std::size_t>((e0 + tl) * d_v + d);
+          sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+          sh_v1[tl * kMaxFastV + d] = af_ldg(v_gradc_b + vo);
+        }
       }
       __syncthreads();
 
       if (active_i) {
-        const std::size_t n_steps = (tile_n + 1) >> 1;
-        for (std::size_t step = 0; step < n_steps; ++step) {
-          const std::size_t el = step * 2 + static_cast<std::size_t>(sub_id);
+        const int n_steps = (tile_n + 1) >> 1;
+#pragma unroll 2
+        for (int step = 0; step < n_steps; ++step) {
+          const int el = (step << 1) + sub_id;
           if (el < tile_n) {
-            const std::size_t e = e0 + el;
+            const int e = e0 + el;
+            T d_q = (b_di_row != nullptr) ? af_ldg(b_di_row + e) : T(0);
+            T d_k = (b_dj_row != nullptr) ? af_ldg(b_dj_row + e) : T(0);
             const T sie = s_arr[e];
             const T* kex = sh_k0 + el * kMaxFastQk;
             const T* keg = sh_k1 + el * kMaxFastQk;
-            T d_q = (b_di_row != nullptr) ? b_di_row[e] : T(0);
-            T d_k = (b_dj_row != nullptr) ? b_dj_row[e] : T(0);
 #pragma unroll
             for (int m = 0; m < kMaxFastQk; ++m) {
-              if (static_cast<std::size_t>(m) < qk_dim) {
-                d_q = af_fma(qig_r[c][m], kex[m], d_q);
-                d_k = af_fma(qix_r[m], keg[m], d_k);
+              if (ExactQk8V16 || m < qk_dim) {
+                d_q = af_fma(qig_c[m], kex[m], d_q);
+                d_k = af_fma(qix_s[m], keg[m], d_k);
               }
             }
             const T dqc = d_q - mean_dq;
             const T s_q = sie * d_k;
-            const std::size_t ec = 3 * e + static_cast<std::size_t>(c);
 
-            if (static_cast<std::size_t>(sub_lane) < v_dim) {
+            if (ExactQk8V16 || sub_lane < v_dim) {
               const T vex = sh_v0[el * kMaxFastV + sub_lane];
               const T veg = sh_v1[el * kMaxFastV + sub_lane];
-              out.grad_ptr(b, ec)[i * d_v + vh0 + static_cast<std::size_t>(sub_lane)] =
-                  af_fma(s_q, vex - o_row_r, sie * veg);
+              *og_ptr = af_fma(s_q, vex - o_row_r, sie * veg);
               dqc_v_r = af_fma(sie * dqc, vex, dqc_v_r);
               T cd = (T(1) - sie) * d_k;
               if (e == i) cd += dqc;
@@ -467,6 +583,7 @@ __global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
               inn_arr[e] += (T(1) - T(2) * sie) * (d_k * d_k) + dqc * dqc + T(2) * cross;
             }
           }
+          og_ptr += v_step_stride;
         }
       }
       __syncthreads();
@@ -474,11 +591,10 @@ __global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
 
     if (active_i) {
       dqc_v_r += __shfl_xor_sync(kFullMask, dqc_v_r, 16);
-      if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < v_dim) {
-        const std::size_t ec_i = 3 * i + static_cast<std::size_t>(c);
-        out.grad_ptr(b, ec_i)[i * d_v + vh0 + static_cast<std::size_t>(sub_lane)] += dqc_v_r;
+      if (sub_id == 0 && (ExactQk8V16 || sub_lane < v_dim)) {
+        o_grad0_i[static_cast<std::size_t>(3 * i + c) * v_flat +
+                  static_cast<std::size_t>(sub_lane)] += dqc_v_r;
       }
-      // `s2_q2_loc` was accumulated on `sub_lane == 0` (`lane == 0` and `lane == 16`):
       s2_q2_loc += __shfl_xor_sync(kFullMask, s2_q2_loc, 16);
       sum_s2_qdk2 += __shfl_sync(kFullMask, s2_q2_loc, 0);
     }
@@ -487,33 +603,48 @@ __global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
   // 4. Finalize `ls[j]` in `inn_arr[j]` and accumulate `out.lap` via cooperative `(v_val, v_lap)` tiles:
   if (active_i) {
     T mean_in = T(0);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    for (int j = lane; j < ne; j += 32) {
       const T inn = inn_arr[j] + sum_s2_qdk2;
       inn_arr[j] = inn;
       mean_in = af_fma(s_arr[j], inn, mean_in);
     }
     mean_in = warp_sum_af<T>(mean_in);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    for (int j = lane; j < ne; j += 32) {
       inn_arr[j] = s_arr[j] * (inn_arr[j] - mean_in);
     }
   }
   __syncwarp();
 
   T lap_acc = lap_vgrad_r;
-  for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-    const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    for (int idx = tid; idx < static_cast<int>(tile_n * v_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(v_dim);
-      const int d = idx % static_cast<int>(v_dim);
-      const std::size_t jg = j0 + static_cast<std::size_t>(tl);
-      sh_v0[tl * kMaxFastV + d] = v_5p.val_ptr(b)[jg * d_v + vh0 + static_cast<std::size_t>(d)];
-      sh_v1[tl * kMaxFastV + d] = v_5p.lap_ptr(b)[jg * d_v + vh0 + static_cast<std::size_t>(d)];
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
+    const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
+    if constexpr (ExactQk8V16) {
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int idx = tid + u * kAttnThreads;
+        const int tl = idx >> 4;
+        const int d = idx & 15;
+        if (tl < tile_n) {
+          const std::size_t vo = static_cast<std::size_t>((j0 + tl) * d_v + d);
+          sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+          sh_v1[tl * kMaxFastV + d] = af_ldg(v_lap_b + vo);
+        }
+      }
+    } else {
+      for (int idx = tid; idx < tile_n * v_dim; idx += kAttnThreads) {
+        const int tl = idx / v_dim;
+        const int d = idx % v_dim;
+        const std::size_t vo = static_cast<std::size_t>((j0 + tl) * d_v + d);
+        sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+        sh_v1[tl * kMaxFastV + d] = af_ldg(v_lap_b + vo);
+      }
     }
     __syncthreads();
 
-    if (active_i && static_cast<std::size_t>(sub_lane) < v_dim) {
-      for (std::size_t el = static_cast<std::size_t>(sub_id); el < tile_n; el += 2) {
-        const std::size_t j = j0 + el;
+    if (active_i && (ExactQk8V16 || sub_lane < v_dim)) {
+      for (int el = sub_id; el < tile_n; el += 2) {
+        const int j = j0 + el;
         lap_acc = af_fma(inn_arr[j], sh_v0[el * kMaxFastV + sub_lane], lap_acc);
         lap_acc = af_fma(s_arr[j], sh_v1[el * kMaxFastV + sub_lane], lap_acc);
       }
@@ -523,8 +654,8 @@ __global__ void sparse_qk_bias_attention_jet_fast_coop_kernel(
 
   if (active_i) {
     lap_acc += __shfl_xor_sync(kFullMask, lap_acc, 16);
-    if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < v_dim) {
-      out.lap_ptr(b)[i * d_v + vh0 + static_cast<std::size_t>(sub_lane)] = lap_acc;
+    if (sub_id == 0 && (ExactQk8V16 || sub_lane < v_dim)) {
+      out.lap_ptr(b)[oi_off + static_cast<std::size_t>(sub_lane)] = lap_acc;
     }
   }
 }
@@ -623,6 +754,7 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
 
   const T s_ii = s_arr[i];
   T sum_s2_qdk2 = T(0);
+#pragma unroll 1
   for (int c = 0; c < 3; ++c) {
     const T* qig = q_5p.grad_ptr(b, static_cast<std::size_t>(c)) + i * d_qk + qh0;
     const T* b_di = (b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(1 + c) * nn + i * ne) : nullptr;
@@ -711,15 +843,16 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
 }
 
 // =============================================================================
-// Factored Dense-Q Attention Jet (`2*ne` per-warp SMEM + Coalesced `b_hm` + Cooperative K/V Tile)
+// Factored Dense-Q Attention Jet (`2*ne + 104` per-warp SMEM, <=128 regs, 4+ CTAs/SM, Overlapped DRAM Loads)
 // =============================================================================
 
 template <typename T, bool ExactQk8V16 = false>
-__global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
+__global__ __launch_bounds__(kAttnThreads, std::is_same_v<T, float> ? 4 : 2)
+void factored_dense_q_bias_attention_jet_fast_coop_kernel(
     std::size_t b_offset,
     std::size_t B_sub,
-    std::size_t ne,
-    std::size_t H,
+    std::size_t ne_sz,
+    std::size_t H_sz,
     std::size_t runtime_qk_dim,
     std::size_t runtime_v_dim,
     ConstDeviceJetView<T> q_full,
@@ -730,8 +863,11 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
     std::size_t bias_col0,
     DeviceJetView<T> out,
     std::size_t warp_stride) {
-  const std::size_t qk_dim = ExactQk8V16 ? 8 : runtime_qk_dim;
-  const std::size_t v_dim = ExactQk8V16 ? 16 : runtime_v_dim;
+  const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
+  const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
+  const int ne = static_cast<int>(ne_sz);
+  const int H = static_cast<int>(H_sz);
+
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -739,32 +875,34 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
   const int sub_lane = lane & 15;   // 0..15
 
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
-  if (bh_sub >= B_sub * H) return;
-  const std::size_t b = b_offset + (bh_sub / H);
-  const std::size_t h = bh_sub % H;
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kAttnWarpsPerCta +
-                        static_cast<std::size_t>(wid);
+  if (bh_sub >= B_sub * H_sz) return;
+  const std::size_t b = b_offset + (bh_sub / H_sz);
+  const int h = static_cast<int>(bh_sub % H_sz);
+  const int i = static_cast<int>(blockIdx.x) * kAttnWarpsPerCta + wid;
   const bool active_i = (i < ne);
 
-  const std::size_t d_qk = H * qk_dim;
-  const std::size_t d_v = H * v_dim;
-  const std::size_t qh0 = h * qk_dim;
-  const std::size_t vh0 = h * v_dim;
-  const std::size_t h_col = bias_col0 + h;
-  const std::size_t nn = ne * ne;
+  const int d_qk = H * qk_dim;
+  const int d_v = H * v_dim;
+  const int qh0 = h * qk_dim;
+  const int vh0 = h * v_dim;
+  const std::size_t h_col = bias_col0 + static_cast<std::size_t>(h);
+  const std::size_t nn = ne_sz * ne_sz;
+  const std::size_t q_flat = ne_sz * static_cast<std::size_t>(d_qk);
+  const std::size_t v_flat = ne_sz * static_cast<std::size_t>(d_v);
 
   extern __shared__ unsigned char smem_raw[];
   T* smem_base = reinterpret_cast<T*>(smem_raw);
-  // Per-warp layout: `s_arr[ne] + ir_arr[ne] + o_row[16] + k_bar[8] + g_cov[64] + u_bar[8] + c_coeff[8]`
-  // = `2*ne + 104` scalars/warp (`~17 KB` total CTA SMEM at `ne=300` in FP32 -> 56% warp occupancy on A100!).
+  // Per-warp SMEM (`2*ne + 104` scalars -> `14.0 KB` total CTA SMEM at `ne=300` FP32 -> 4 CTAs/SM on SM75 & SM80!):
+  // `s_arr[ne] + ir_arr[ne] + qix_s[8] + k_bar[8] + qgi_s[8] + u_bar[8] + c_coeff[8] + g_cov[64]`
   T* scr = smem_base + static_cast<std::size_t>(wid) * warp_stride;
-  T* s_arr = scr;                     // [ne]
-  T* ir_arr = s_arr + ne;             // [ne]
-  T* o_row = ir_arr + ne;             // [kMaxFastV]
-  T* k_bar = o_row + kMaxFastV;       // [kMaxFastQk]
-  T* g_cov = k_bar + kMaxFastQk;      // [kMaxFastQk * kMaxFastQk]
-  T* u_bar = g_cov + kMaxFastQk * kMaxFastQk;  // [kMaxFastQk]
-  T* c_coeff = u_bar + kMaxFastQk;    // [kMaxFastQk]
+  T* s_arr = scr;                                    // [ne]
+  T* ir_arr = s_arr + ne;                            // [ne]
+  T* qix_s = ir_arr + ne;                            // [kMaxFastQk]
+  T* k_bar = qix_s + kMaxFastQk;                     // [kMaxFastQk]
+  T* qgi_s = k_bar + kMaxFastQk;                     // [kMaxFastQk]
+  T* u_bar = qgi_s + kMaxFastQk;                     // [kMaxFastQk]
+  T* c_coeff = u_bar + kMaxFastQk;                   // [kMaxFastQk]
+  T* g_cov = c_coeff + kMaxFastQk;                   // [kMaxFastQk * kMaxFastQk]
 
   T* tile_base = smem_base + static_cast<std::size_t>(kAttnWarpsPerCta) * warp_stride;
   T* sh_k0 = tile_base;
@@ -774,44 +912,61 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
 
   const T* b_hm =
       (b_hm_all != nullptr) ? (b_hm_all + (b * h_tot + h_col) * (8 * nn)) : nullptr;
-  const T* b_val_row = (active_i && b_hm != nullptr) ? (b_hm + 0 * nn + i * ne) : nullptr;
-  const T* b_lap_row = (active_i && b_hm != nullptr) ? (b_hm + 7 * nn + i * ne) : nullptr;
+  const T* b_val_row =
+      (active_i && b_hm != nullptr) ? (b_hm + 0 * nn + static_cast<std::size_t>(i) * ne_sz) : nullptr;
+  const T* b_lap_row =
+      (active_i && b_hm != nullptr) ? (b_hm + 7 * nn + static_cast<std::size_t>(i) * ne_sz) : nullptr;
 
-  T qix_r[kMaxFastQk]{};
-  if (active_i) {
-    const T* qix = q_full.val_ptr(b) + i * d_qk + qh0;
-#pragma unroll
-    for (int m = 0; m < kMaxFastQk; ++m) {
-      if (static_cast<std::size_t>(m) < qk_dim) {
-        qix_r[m] = qix[m];
-      }
-    }
+  const T* k_val_b = k_5p.val_ptr(b) + qh0;
+  const T* k_grad0_b = k_5p.grad_ptr(b, 0) + qh0;
+  const T* k_lap_b = k_5p.lap_ptr(b) + qh0;
+  const T* v_val_b = v_5p.val_ptr(b) + vh0;
+  const T* v_grad0_b = v_5p.grad_ptr(b, 0) + vh0;
+  const T* v_lap_b = v_5p.lap_ptr(b) + vh0;
+
+  const std::size_t qi_off = static_cast<std::size_t>(i * d_qk + qh0);
+  const T* q_grad0_i = active_i ? (q_full.grad_ptr(b, 0) + qi_off) : nullptr;
+  if (active_i && lane < qk_dim) {
+    qix_s[lane] = q_full.val_ptr(b)[qi_off + static_cast<std::size_t>(lane)];
   }
+  __syncwarp();
 
-  // 1. Softmax logits + `q_kl + b_lap` init in `ir_arr[j]` via cooperative `(k_val, k_lap)` tiling:
+  // 1. Softmax logits + `q_kl + b_lap` init in `ir_arr[j]` via cooperative `(k_val, k_lap)` 16-token tiling:
   T max_z = af_neg_inf<T>();
-  for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-    const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    for (int idx = tid; idx < static_cast<int>(tile_n * qk_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(qk_dim);
-      const int m = idx % static_cast<int>(qk_dim);
-      const std::size_t jg = j0 + static_cast<std::size_t>(tl);
-      sh_k0[tl * kMaxFastQk + m] = k_5p.val_ptr(b)[jg * d_qk + qh0 + static_cast<std::size_t>(m)];
-      sh_k1[tl * kMaxFastQk + m] = k_5p.lap_ptr(b)[jg * d_qk + qh0 + static_cast<std::size_t>(m)];
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
+    const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
+    if constexpr (ExactQk8V16) {
+      const int tl = tid >> 3;
+      const int m = tid & 7;
+      if (tl < tile_n) {
+        const std::size_t ko = static_cast<std::size_t>((j0 + tl) * d_qk + m);
+        sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+        sh_k1[tl * kMaxFastQk + m] = af_ldg(k_lap_b + ko);
+      }
+    } else {
+      for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+        const int tl = idx / qk_dim;
+        const int m = idx % qk_dim;
+        const std::size_t ko = static_cast<std::size_t>((j0 + tl) * d_qk + m);
+        sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+        sh_k1[tl * kMaxFastQk + m] = af_ldg(k_lap_b + ko);
+      }
     }
     __syncthreads();
 
-    if (active_i && static_cast<std::size_t>(lane) < tile_n) {
-      const std::size_t j = j0 + static_cast<std::size_t>(lane);
+    if (active_i && lane < tile_n) {
+      const int j = j0 + lane;
       const T* kjx = sh_k0 + lane * kMaxFastQk;
       const T* kjl = sh_k1 + lane * kMaxFastQk;
-      T z = (b_val_row != nullptr) ? b_val_row[j] : T(0);
-      T ir0 = (b_lap_row != nullptr) ? b_lap_row[j] : T(0);
+      T z = (b_val_row != nullptr) ? af_ldg(b_val_row + j) : T(0);
+      T ir0 = (b_lap_row != nullptr) ? af_ldg(b_lap_row + j) : T(0);
 #pragma unroll
       for (int m = 0; m < kMaxFastQk; ++m) {
-        if (static_cast<std::size_t>(m) < qk_dim) {
-          z = af_fma(qix_r[m], kjx[m], z);
-          ir0 = af_fma(qix_r[m], kjl[m], ir0);
+        if (ExactQk8V16 || m < qk_dim) {
+          const T qxm = qix_s[m];
+          z = af_fma(qxm, kjx[m], z);
+          ir0 = af_fma(qxm, kjl[m], ir0);
         }
       }
       s_arr[j] = z;
@@ -824,54 +979,76 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
   if (active_i) {
     max_z = warp_max_af<T>(max_z);
     T sum_e = T(0);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    for (int j = lane; j < ne; j += 32) {
       const T e = af_exp(s_arr[j] - max_z);
       s_arr[j] = e;
       sum_e += e;
     }
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+    for (int j = lane; j < ne; j += 32) s_arr[j] *= inv_s;
   }
   __syncwarp();
 
-  // 2. Cooperative `(k_val, v_val)` tile pass for `o_row`, `k_bar`, AND `m_cov_r[0..7]` in registers!
+  // 2. Cooperative `(k_val, v_val)` tile pass for `o_row_r`, `k_bar`, AND `m_cov_r[0..7]` in registers:
   T o_row_r = T(0);
   T k_bar_loc = T(0);
   T m_cov_r[kMaxFastQk]{};
 
-  for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-    const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    for (int idx = tid; idx < static_cast<int>(tile_n * qk_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(qk_dim);
-      const int m = idx % static_cast<int>(qk_dim);
-      sh_k0[tl * kMaxFastQk + m] =
-          k_5p.val_ptr(b)[(j0 + static_cast<std::size_t>(tl)) * d_qk + qh0 + static_cast<std::size_t>(m)];
-    }
-    for (int idx = tid; idx < static_cast<int>(tile_n * v_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(v_dim);
-      const int d = idx % static_cast<int>(v_dim);
-      sh_v0[tl * kMaxFastV + d] =
-          v_5p.val_ptr(b)[(j0 + static_cast<std::size_t>(tl)) * d_v + vh0 + static_cast<std::size_t>(d)];
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
+    const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
+    if constexpr (ExactQk8V16) {
+      {
+        const int tl = tid >> 3;
+        const int m = tid & 7;
+        if (tl < tile_n) {
+          sh_k0[tl * kMaxFastQk + m] =
+              af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int idx = tid + u * kAttnThreads;
+        const int tl = idx >> 4;
+        const int d = idx & 15;
+        if (tl < tile_n) {
+          sh_v0[tl * kMaxFastV + d] =
+              af_ldg(v_val_b + static_cast<std::size_t>((j0 + tl) * d_v + d));
+        }
+      }
+    } else {
+      for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+        const int tl = idx / qk_dim;
+        const int m = idx % qk_dim;
+        sh_k0[tl * kMaxFastQk + m] =
+            af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
+      }
+      for (int idx = tid; idx < tile_n * v_dim; idx += kAttnThreads) {
+        const int tl = idx / v_dim;
+        const int d = idx % v_dim;
+        sh_v0[tl * kMaxFastV + d] =
+            af_ldg(v_val_b + static_cast<std::size_t>((j0 + tl) * d_v + d));
+      }
     }
     __syncthreads();
 
     if (active_i) {
-      if (static_cast<std::size_t>(sub_lane) < v_dim) {
-        for (std::size_t el = static_cast<std::size_t>(sub_id); el < tile_n; el += 2) {
+      if (ExactQk8V16 || sub_lane < v_dim) {
+        for (int el = sub_id; el < tile_n; el += 2) {
           const T sj = s_arr[j0 + el];
           const T vj = sh_v0[el * kMaxFastV + sub_lane];
           o_row_r = af_fma(sj, vj, o_row_r);
           const T* kj = sh_k0 + el * kMaxFastQk;
 #pragma unroll
           for (int m = 0; m < kMaxFastQk; ++m) {
-            if (static_cast<std::size_t>(m) < qk_dim) {
+            if (ExactQk8V16 || m < qk_dim) {
               m_cov_r[m] = af_fma(sj * kj[m], vj, m_cov_r[m]);
             }
           }
         }
       }
-      if (static_cast<std::size_t>(sub_lane) < qk_dim) {
-        for (std::size_t el = static_cast<std::size_t>(sub_id); el < tile_n; el += 2) {
+      if (sub_lane < qk_dim) {
+        for (int el = sub_id; el < tile_n; el += 2) {
           k_bar_loc = af_fma(s_arr[j0 + el], sh_k0[el * kMaxFastQk + sub_lane], k_bar_loc);
         }
       }
@@ -879,7 +1056,8 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
     __syncthreads();
   }
 
-  T k_bar_r[kMaxFastQk]{};
+  const std::size_t oi_off = static_cast<std::size_t>(i * d_v + vh0);
+  T* o_grad0_i = active_i ? (out.grad_ptr(b, 0) + oi_off) : nullptr;
   if (active_i) {
     o_row_r += __shfl_xor_sync(kFullMask, o_row_r, 16);
     k_bar_loc += __shfl_xor_sync(kFullMask, k_bar_loc, 16);
@@ -887,105 +1065,172 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
     for (int m = 0; m < kMaxFastQk; ++m) {
       m_cov_r[m] += __shfl_xor_sync(kFullMask, m_cov_r[m], 16);
     }
-    if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < v_dim) {
-      o_row[sub_lane] = o_row_r;
-      out.val_ptr(b)[i * d_v + vh0 + static_cast<std::size_t>(sub_lane)] += o_row_r;
+    if (sub_id == 0 && (ExactQk8V16 || sub_lane < v_dim)) {
+      out.val_ptr(b)[oi_off + static_cast<std::size_t>(sub_lane)] += o_row_r;
     }
-    if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < qk_dim) {
+    if (sub_id == 0 && sub_lane < qk_dim) {
       k_bar[sub_lane] = k_bar_loc;
     }
   }
   __syncwarp();
-  if (active_i) {
+  if (active_i && (ExactQk8V16 || sub_lane < v_dim)) {
 #pragma unroll
     for (int m = 0; m < kMaxFastQk; ++m) {
-      if (static_cast<std::size_t>(m) < qk_dim) {
-        k_bar_r[m] = k_bar[m];
-        if (static_cast<std::size_t>(sub_lane) < v_dim) {
-          m_cov_r[m] -= k_bar_r[m] * o_row_r;
-        }
+      if (ExactQk8V16 || m < qk_dim) {
+        m_cov_r[m] -= k_bar[m] * o_row_r;
       }
     }
   }
 
-  // 3. Single fused pass per axis `c = 0, 1, 2`: reads `q_full.grad` ONCE (2x less DRAM traffic!),
-  //    accumulates `out.grad`, `u_loc`, `g_loc`, `ir_arr`, AND `lap_vgrad_r` simultaneously!
+  // 3. Single fused pass per axis `c = 0, 1, 2` (`#pragma unroll 1` prevents 3x register unrolling!):
+  //    Issues all 4 independent global memory loads (`my_qg`, `dst_old`, `bi`, `bj0`) upfront per step
+  //    with `#pragma unroll 2` to overlap DRAM latency across 4+ resident CTAs/SM!
   const T s_ii = active_i ? s_arr[i] : T(0);
+  const std::size_t q_step_stride = 6 * q_flat;
+  const std::size_t v_step_stride = 6 * v_flat;
   T u_loc = T(0);
   T g_loc[4]{};
   T lap_vgrad_r = T(0);
 
+#pragma unroll 1
   for (int c = 0; c < 3; ++c) {
     const T* b_di_row =
-        (active_i && b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(1 + c) * nn + i * ne) : nullptr;
+        (active_i && b_hm != nullptr)
+            ? (b_hm + static_cast<std::size_t>(1 + c) * nn + static_cast<std::size_t>(i) * ne_sz)
+            : nullptr;
     const T* b_dj_row =
-        (active_i && b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(4 + c) * nn + i * ne) : nullptr;
+        (active_i && b_hm != nullptr)
+            ? (b_hm + static_cast<std::size_t>(4 + c) * nn + static_cast<std::size_t>(i) * ne_sz)
+            : nullptr;
+    const T* k_gradc_b = k_grad0_b + static_cast<std::size_t>(c) * q_flat;
+    const T* v_gradc_b = v_grad0_b + static_cast<std::size_t>(c) * v_flat;
 
     T mean_bi = T(0);
     T bii = T(0);
-    T qgi_r[kMaxFastQk]{};
     T qgi_kbar = T(0);
     if (active_i) {
       if (b_di_row != nullptr) {
-        for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
-          mean_bi = af_fma(s_arr[j], b_di_row[j], mean_bi);
+        for (int j = lane; j < ne; j += 32) {
+          mean_bi = af_fma(s_arr[j], af_ldg(b_di_row + j), mean_bi);
         }
         mean_bi = warp_sum_af<T>(mean_bi);
       }
-      const T* kig = k_5p.grad_ptr(b, static_cast<std::size_t>(c)) + i * d_qk + qh0;
-      const T* qgi = q_full.grad_ptr(b, 3 * i + static_cast<std::size_t>(c)) + i * d_qk + qh0;
+      if (lane < qk_dim) {
+        qgi_s[lane] = af_ldg(q_grad0_i + static_cast<std::size_t>(3 * i + c) * q_flat +
+                             static_cast<std::size_t>(lane));
+      }
+    }
+    __syncwarp();
+    if (active_i) {
+      const T* kig = k_gradc_b + static_cast<std::size_t>(i * d_qk);
 #pragma unroll
       for (int m = 0; m < kMaxFastQk; ++m) {
-        if (static_cast<std::size_t>(m) < qk_dim) {
-          bii = af_fma(qix_r[m], kig[m], bii);
-          qgi_r[m] = qgi[m];
-          qgi_kbar = af_fma(qgi_r[m], k_bar_r[m], qgi_kbar);
+        if (ExactQk8V16 || m < qk_dim) {
+          bii = af_fma(qix_s[m], af_ldg(kig + m), bii);
+          qgi_kbar = af_fma(qgi_s[m], k_bar[m], qgi_kbar);
         }
       }
     }
 
     T ac_v_r = T(0);
-    for (std::size_t e0 = 0; e0 < ne; e0 += kCoopJTile) {
-      const std::size_t tile_n = (e0 + kCoopJTile <= ne) ? kCoopJTile : (ne - e0);
-      for (int idx = tid; idx < static_cast<int>(tile_n * qk_dim); idx += kAttnThreads) {
-        const int tl = idx / static_cast<int>(qk_dim);
-        const int m = idx % static_cast<int>(qk_dim);
-        const std::size_t eg = e0 + static_cast<std::size_t>(tl);
-        sh_k0[tl * kMaxFastQk + m] = k_5p.val_ptr(b)[eg * d_qk + qh0 + static_cast<std::size_t>(m)];
-        sh_k1[tl * kMaxFastQk + m] =
-            k_5p.grad_ptr(b, static_cast<std::size_t>(c))[eg * d_qk + qh0 + static_cast<std::size_t>(m)];
-      }
-      for (int idx = tid; idx < static_cast<int>(tile_n * v_dim); idx += kAttnThreads) {
-        const int tl = idx / static_cast<int>(v_dim);
-        const int d = idx % static_cast<int>(v_dim);
-        const std::size_t eg = e0 + static_cast<std::size_t>(tl);
-        sh_v0[tl * kMaxFastV + d] = v_5p.val_ptr(b)[eg * d_v + vh0 + static_cast<std::size_t>(d)];
-        sh_v1[tl * kMaxFastV + d] =
-            v_5p.grad_ptr(b, static_cast<std::size_t>(c))[eg * d_v + vh0 + static_cast<std::size_t>(d)];
+    const T* qg_ptr = active_i
+                          ? (q_grad0_i + static_cast<std::size_t>(c + 3 * sub_id) * q_flat +
+                             static_cast<std::size_t>(sub_lane))
+                          : nullptr;
+    T* og_ptr = active_i
+                    ? (o_grad0_i + static_cast<std::size_t>(c + 3 * sub_id) * v_flat +
+                       static_cast<std::size_t>(sub_lane))
+                    : nullptr;
+
+#pragma unroll 1
+    for (int e0 = 0; e0 < ne; e0 += kCoopJTile) {
+      const int tile_n = (e0 + kCoopJTile <= ne) ? kCoopJTile : (ne - e0);
+      if constexpr (ExactQk8V16) {
+        {
+          const int tl = tid >> 3;
+          const int m = tid & 7;
+          if (tl < tile_n) {
+            const std::size_t ko = static_cast<std::size_t>((e0 + tl) * d_qk + m);
+            sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+            sh_k1[tl * kMaxFastQk + m] = af_ldg(k_gradc_b + ko);
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+          const int idx = tid + u * kAttnThreads;
+          const int tl = idx >> 4;
+          const int d = idx & 15;
+          if (tl < tile_n) {
+            const std::size_t vo = static_cast<std::size_t>((e0 + tl) * d_v + d);
+            sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+            sh_v1[tl * kMaxFastV + d] = af_ldg(v_gradc_b + vo);
+          }
+        }
+      } else {
+        for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+          const int tl = idx / qk_dim;
+          const int m = idx % qk_dim;
+          const std::size_t ko = static_cast<std::size_t>((e0 + tl) * d_qk + m);
+          sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
+          sh_k1[tl * kMaxFastQk + m] = af_ldg(k_gradc_b + ko);
+        }
+        for (int idx = tid; idx < tile_n * v_dim; idx += kAttnThreads) {
+          const int tl = idx / v_dim;
+          const int d = idx % v_dim;
+          const std::size_t vo = static_cast<std::size_t>((e0 + tl) * d_v + d);
+          sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+          sh_v1[tl * kMaxFastV + d] = af_ldg(v_gradc_b + vo);
+        }
       }
       __syncthreads();
 
       if (active_i) {
-        const std::size_t n_steps = (tile_n + 1) >> 1;
-        for (std::size_t step = 0; step < n_steps; ++step) {
-          const std::size_t el = step * 2 + static_cast<std::size_t>(sub_id);
+        const int n_steps = (tile_n + 1) >> 1;
+#pragma unroll 2
+        for (int step = 0; step < n_steps; ++step) {
+          const int el = (step << 1) + sub_id;
           const bool active_e = (el < tile_n);
-          const std::size_t e = active_e ? (e0 + el) : 0;
-          const std::size_t ec = 3 * e + static_cast<std::size_t>(c);
-          const T* qg_ptr = active_e ? (q_full.grad_ptr(b, ec) + i * d_qk + qh0) : nullptr;
-          const T my_qg =
-              (active_e && static_cast<std::size_t>(sub_lane) < qk_dim) ? qg_ptr[sub_lane] : T(0);
+          const int e = e0 + el;
+
+          // Issue all 4 independent DRAM loads before `__shfl_sync` so MSHRs overlap their latencies!
+          const T my_qg = (active_e && sub_lane < qk_dim) ? af_ldg(qg_ptr) : T(0);
+          const T dst_old = (active_e && (ExactQk8V16 || sub_lane < v_dim)) ? *og_ptr : T(0);
+          const T bi = (active_e && b_di_row != nullptr) ? af_ldg(b_di_row + e) : T(0);
+          T bj = (active_e && b_dj_row != nullptr) ? af_ldg(b_dj_row + e) : T(0);
+
           T qge_r[kMaxFastQk];
 #pragma unroll
           for (int m = 0; m < kMaxFastQk; ++m) {
             qge_r[m] = __shfl_sync(kFullMask, my_qg, (sub_id << 4) | m);
           }
 
+          if constexpr (ExactQk8V16) {
+            const T qg_gn = __shfl_sync(kFullMask, my_qg, (sub_id << 4) | (sub_lane & 7));
+            if (active_e) {
+              const bool hi_gm = (sub_lane >= 8);
+              g_loc[0] = af_fma(hi_gm ? qge_r[1] : qge_r[0], qg_gn, g_loc[0]);
+              g_loc[1] = af_fma(hi_gm ? qge_r[3] : qge_r[2], qg_gn, g_loc[1]);
+              g_loc[2] = af_fma(hi_gm ? qge_r[5] : qge_r[4], qg_gn, g_loc[2]);
+              g_loc[3] = af_fma(hi_gm ? qge_r[7] : qge_r[6], qg_gn, g_loc[3]);
+            }
+          } else {
+            const int qk2 = qk_dim * qk_dim;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const int mn = sub_lane + k * 16;
+              const int gm = (mn < qk2) ? (mn / qk_dim) : 0;
+              const int gn = (mn < qk2) ? (mn % qk_dim) : 0;
+              const T qg_gm = __shfl_sync(kFullMask, my_qg, (sub_id << 4) | gm);
+              const T qg_gn = __shfl_sync(kFullMask, my_qg, (sub_id << 4) | gn);
+              if (active_e && mn < qk2) {
+                g_loc[k] = af_fma(qg_gm, qg_gn, g_loc[k]);
+              }
+            }
+          }
+
           if (active_e) {
             const T sie = s_arr[e];
-            const T bi = (b_di_row != nullptr) ? b_di_row[e] : T(0);
             const T ac = bi - mean_bi;
-            T bj = (b_dj_row != nullptr) ? b_dj_row[e] : T(0);
             const T* kex = sh_k0 + el * kMaxFastQk;
             const T* keg = sh_k1 + el * kMaxFastQk;
             T qg_ke = T(0);
@@ -993,48 +1238,35 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
             T cqi = -qgi_kbar;
 #pragma unroll
             for (int m = 0; m < kMaxFastQk; ++m) {
-              if (static_cast<std::size_t>(m) < qk_dim) {
+              if (ExactQk8V16 || m < qk_dim) {
                 const T kexm = kex[m];
                 const T kegm = keg[m];
                 const T qgem = qge_r[m];
-                bj = af_fma(qix_r[m], kegm, bj);
+                bj = af_fma(qix_s[m], kegm, bj);
                 qg_ke = af_fma(qgem, kegm, qg_ke);
-                cqd = af_fma(qgem, kexm - k_bar_r[m], cqd);
-                cqi = af_fma(qgi_r[m], kexm, cqi);
+                cqd = af_fma(qgem, kexm - k_bar[m], cqd);
+                cqi = af_fma(qgi_s[m], kexm, cqi);
               }
             }
             const T s_sm = sie * bj;
 
-            if (static_cast<std::size_t>(sub_lane) < v_dim) {
+            if (ExactQk8V16 || sub_lane < v_dim) {
               const T vex = sh_v0[el * kMaxFastV + sub_lane];
               const T veg = sh_v1[el * kMaxFastV + sub_lane];
-              T* dst = out.grad_ptr(b, ec) + i * d_v + vh0;
-              T acc = dst[sub_lane] + af_fma(s_sm, vex - o_row_r, sie * veg);
+              T acc = dst_old + af_fma(s_sm, vex - o_row_r, sie * veg);
 #pragma unroll
               for (int m = 0; m < kMaxFastQk; ++m) {
-                if (static_cast<std::size_t>(m) < qk_dim) acc = af_fma(qge_r[m], m_cov_r[m], acc);
+                if (ExactQk8V16 || m < qk_dim) acc = af_fma(qge_r[m], m_cov_r[m], acc);
               }
-              dst[sub_lane] = acc;
+              *og_ptr = acc;
               ac_v_r = af_fma(sie * ac, vex, ac_v_r);
               T cd = cqd + (T(1) - sie) * bj;
               if (e == i) cd += ac;
               lap_vgrad_r = af_fma(T(2) * sie * cd, veg, lap_vgrad_r);
             }
 
-            if (static_cast<std::size_t>(sub_lane) < qk_dim) {
+            if (sub_lane < qk_dim) {
               u_loc = af_fma(s_sm, my_qg, u_loc);
-            }
-
-            const std::size_t qk2 = qk_dim * qk_dim;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-              const std::size_t mn =
-                  static_cast<std::size_t>(sub_lane) + static_cast<std::size_t>(k) * 16;
-              if (mn < qk2) {
-                const std::size_t gm = mn / qk_dim;
-                const std::size_t gn = mn % qk_dim;
-                g_loc[k] = af_fma(qge_r[gm], qge_r[gn], g_loc[k]);
-              }
             }
 
             if (sub_lane == 0) {
@@ -1044,6 +1276,9 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
                            ac * ac + T(2) * ac * cqi + T(2) * ac_bii;
             }
           }
+
+          qg_ptr += q_step_stride;
+          og_ptr += v_step_stride;
         }
       }
       __syncthreads();
@@ -1051,10 +1286,9 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
 
     if (active_i) {
       ac_v_r += __shfl_xor_sync(kFullMask, ac_v_r, 16);
-      if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < v_dim) {
-        out.grad_ptr(b, 3 * i + static_cast<std::size_t>(c))[i * d_v + vh0 +
-                                                             static_cast<std::size_t>(sub_lane)] +=
-            ac_v_r;
+      if (sub_id == 0 && (ExactQk8V16 || sub_lane < v_dim)) {
+        o_grad0_i[static_cast<std::size_t>(3 * i + c) * v_flat +
+                  static_cast<std::size_t>(sub_lane)] += ac_v_r;
       }
     }
   }
@@ -1062,14 +1296,14 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
   // 4. Reduce `u_bar` & `g_cov`, compute `c_coeff`, and add `g_k2` to `ir_arr[j]`:
   if (active_i) {
     u_loc += __shfl_xor_sync(kFullMask, u_loc, 16);
-    if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < qk_dim) {
+    if (sub_id == 0 && sub_lane < qk_dim) {
       u_bar[sub_lane] = u_loc;
     }
-    const std::size_t qk2 = qk_dim * qk_dim;
+    const int qk2 = qk_dim * qk_dim;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const T g_sum = g_loc[k] + __shfl_xor_sync(kFullMask, g_loc[k], 16);
-      const std::size_t mn = static_cast<std::size_t>(sub_lane) + static_cast<std::size_t>(k) * 16;
+      const int mn = sub_lane + k * 16;
       if (sub_id == 0 && mn < qk2) {
         g_cov[mn] = g_sum;
       }
@@ -1077,40 +1311,49 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
   }
   __syncwarp();
 
-  if (active_i && static_cast<std::size_t>(lane) < qk_dim) {
-    const T qil_m = (q_full.lap_ptr(b) + i * d_qk + qh0)[lane];
+  if (active_i && lane < qk_dim) {
+    const T qil_m = af_ldg(q_full.lap_ptr(b) + qi_off + static_cast<std::size_t>(lane));
     T gk = T(0);
-    for (std::size_t n = 0; n < qk_dim; ++n) {
-      gk = af_fma(g_cov[static_cast<std::size_t>(lane) * qk_dim + n], k_bar_r[n], gk);
+    for (int n = 0; n < qk_dim; ++n) {
+      gk = af_fma(g_cov[lane * qk_dim + n], k_bar[n], gk);
     }
     c_coeff[lane] = qil_m - T(2) * gk - T(2) * u_bar[lane];
   }
   __syncwarp();
 
   // Add `g_k2(j) = kjx^T @ g_cov @ kjx` via cooperative `k_val` tile:
-  for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-    const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    for (int idx = tid; idx < static_cast<int>(tile_n * qk_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(qk_dim);
-      const int m = idx % static_cast<int>(qk_dim);
-      sh_k0[tl * kMaxFastQk + m] =
-          k_5p.val_ptr(b)[(j0 + static_cast<std::size_t>(tl)) * d_qk + qh0 + static_cast<std::size_t>(m)];
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
+    const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
+    if constexpr (ExactQk8V16) {
+      const int tl = tid >> 3;
+      const int m = tid & 7;
+      if (tl < tile_n) {
+        sh_k0[tl * kMaxFastQk + m] =
+            af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
+      }
+    } else {
+      for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+        const int tl = idx / qk_dim;
+        const int m = idx % qk_dim;
+        sh_k0[tl * kMaxFastQk + m] =
+            af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
+      }
     }
     __syncthreads();
 
-    if (active_i && static_cast<std::size_t>(lane) < tile_n) {
-      const std::size_t j = j0 + static_cast<std::size_t>(lane);
+    if (active_i && lane < tile_n) {
+      const int j = j0 + lane;
       const T* kjx = sh_k0 + lane * kMaxFastQk;
       T g_k2 = T(0);
 #pragma unroll
       for (int m = 0; m < kMaxFastQk; ++m) {
-        if (static_cast<std::size_t>(m) < qk_dim) {
+        if (ExactQk8V16 || m < qk_dim) {
           T gk = T(0);
 #pragma unroll
           for (int n = 0; n < kMaxFastQk; ++n) {
-            if (static_cast<std::size_t>(n) < qk_dim) {
-              gk = af_fma(g_cov[static_cast<std::size_t>(m) * qk_dim + static_cast<std::size_t>(n)],
-                          kjx[n], gk);
+            if (ExactQk8V16 || n < qk_dim) {
+              gk = af_fma(g_cov[m * qk_dim + n], kjx[n], gk);
             }
           }
           g_k2 = af_fma(kjx[m], gk, g_k2);
@@ -1123,11 +1366,11 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
 
   if (active_i) {
     T mean_ir = T(0);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    for (int j = lane; j < ne; j += 32) {
       mean_ir = af_fma(s_arr[j], ir_arr[j], mean_ir);
     }
     mean_ir = warp_sum_af<T>(mean_ir);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    for (int j = lane; j < ne; j += 32) {
       ir_arr[j] = s_arr[j] * (ir_arr[j] - mean_ir);
     }
   }
@@ -1135,20 +1378,35 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
 
   // 5. Final `out.lap` accumulation via cooperative `(v_val, v_lap)` tile:
   T lap_acc = lap_vgrad_r;
-  for (std::size_t j0 = 0; j0 < ne; j0 += kCoopJTile) {
-    const std::size_t tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    for (int idx = tid; idx < static_cast<int>(tile_n * v_dim); idx += kAttnThreads) {
-      const int tl = idx / static_cast<int>(v_dim);
-      const int d = idx % static_cast<int>(v_dim);
-      const std::size_t jg = j0 + static_cast<std::size_t>(tl);
-      sh_v0[tl * kMaxFastV + d] = v_5p.val_ptr(b)[jg * d_v + vh0 + static_cast<std::size_t>(d)];
-      sh_v1[tl * kMaxFastV + d] = v_5p.lap_ptr(b)[jg * d_v + vh0 + static_cast<std::size_t>(d)];
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
+    const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
+    if constexpr (ExactQk8V16) {
+#pragma unroll
+      for (int u = 0; u < 2; ++u) {
+        const int idx = tid + u * kAttnThreads;
+        const int tl = idx >> 4;
+        const int d = idx & 15;
+        if (tl < tile_n) {
+          const std::size_t vo = static_cast<std::size_t>((j0 + tl) * d_v + d);
+          sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+          sh_v1[tl * kMaxFastV + d] = af_ldg(v_lap_b + vo);
+        }
+      }
+    } else {
+      for (int idx = tid; idx < tile_n * v_dim; idx += kAttnThreads) {
+        const int tl = idx / v_dim;
+        const int d = idx % v_dim;
+        const std::size_t vo = static_cast<std::size_t>((j0 + tl) * d_v + d);
+        sh_v0[tl * kMaxFastV + d] = af_ldg(v_val_b + vo);
+        sh_v1[tl * kMaxFastV + d] = af_ldg(v_lap_b + vo);
+      }
     }
     __syncthreads();
 
-    if (active_i && static_cast<std::size_t>(sub_lane) < v_dim) {
-      for (std::size_t el = static_cast<std::size_t>(sub_id); el < tile_n; el += 2) {
-        const std::size_t j = j0 + el;
+    if (active_i && (ExactQk8V16 || sub_lane < v_dim)) {
+      for (int el = sub_id; el < tile_n; el += 2) {
+        const int j = j0 + el;
         lap_acc = af_fma(ir_arr[j], sh_v0[el * kMaxFastV + sub_lane], lap_acc);
         lap_acc = af_fma(s_arr[j], sh_v1[el * kMaxFastV + sub_lane], lap_acc);
       }
@@ -1158,15 +1416,15 @@ __global__ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
 
   if (active_i) {
     lap_acc += __shfl_xor_sync(kFullMask, lap_acc, 16);
-    if (sub_id == 0 && static_cast<std::size_t>(sub_lane) < v_dim) {
-      T tot = out.lap_ptr(b)[i * d_v + vh0 + static_cast<std::size_t>(sub_lane)] + lap_acc;
+    if (sub_id == 0 && (ExactQk8V16 || sub_lane < v_dim)) {
+      T tot = out.lap_ptr(b)[oi_off + static_cast<std::size_t>(sub_lane)] + lap_acc;
 #pragma unroll
       for (int m = 0; m < kMaxFastQk; ++m) {
-        if (static_cast<std::size_t>(m) < qk_dim) {
+        if (ExactQk8V16 || m < qk_dim) {
           tot = af_fma(c_coeff[m], m_cov_r[m], tot);
         }
       }
-      out.lap_ptr(b)[i * d_v + vh0 + static_cast<std::size_t>(sub_lane)] = tot;
+      out.lap_ptr(b)[oi_off + static_cast<std::size_t>(sub_lane)] = tot;
     }
   }
 }
@@ -1284,6 +1542,7 @@ __global__ void factored_dense_q_bias_attention_jet_fast_general_kernel(
   const T s_ii = s_arr[i];
   T* l_dst = out.lap_ptr(b) + i * d_v + vh0;
 
+#pragma unroll 1
   for (int c = 0; c < 3; ++c) {
     const T* b_di = (b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(1 + c) * nn + i * ne) : nullptr;
     const T* b_dj = (b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(4 + c) * nn + i * ne) : nullptr;
@@ -1447,32 +1706,43 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
       (ctx.props().shared_mem_per_block > 0) ? ctx.props().shared_mem_per_block : (48 * 1024);
 
   if (qk_dim <= detail_attn::kMaxFastQk && v_dim <= detail_attn::kMaxFastV) {
-    const std::size_t warp_stride = 2 * ne;
+    const std::size_t warp_stride = 2 * ne + 6 * detail_attn::kMaxFastQk;
     const std::size_t tile_elems =
         2 * detail_attn::kCoopJTile * (detail_attn::kMaxFastQk + detail_attn::kMaxFastV);
     const std::size_t smem_bytes =
         (detail_attn::kAttnWarpsPerCta * warp_stride + tile_elems) * sizeof(T);
-    if (smem_bytes > default_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    }
-    for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-      const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-      const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
-      detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T>
-          <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
-              b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-              warp_stride);
+    const bool exact_8_16 = (qk_dim == 8 && v_dim == 16);
+    if (exact_8_16) {
+      detail_attn::configure_attn_kernel_smem<0, T>(
+          ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, true>,
+          smem_bytes, default_smem, ctx.stream());
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
+        detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, true>
+            <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
+                warp_stride);
+      }
+    } else {
+      detail_attn::configure_attn_kernel_smem<1, T>(
+          ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, false>,
+          smem_bytes, default_smem, ctx.stream());
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
+        detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, false>
+            <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
+                warp_stride);
+      }
     }
   } else {
     const std::size_t warp_stride = 3 * ne + v_dim;
     const std::size_t smem_bytes = detail_attn::kAttnWarpsPerCta * warp_stride * sizeof(T);
-    if (smem_bytes > default_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    }
+    detail_attn::configure_attn_kernel_smem<2, T>(
+        ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>,
+        smem_bytes, default_smem, ctx.stream());
     for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
       const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
       const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -1508,7 +1778,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
 
   if (qk_dim <= detail_attn::kMaxFastQk && v_dim <= detail_attn::kMaxFastV) {
     const std::size_t warp_stride =
-        2 * ne + detail_attn::kMaxFastV + 3 * detail_attn::kMaxFastQk +
+        2 * ne + 5 * detail_attn::kMaxFastQk +
         detail_attn::kMaxFastQk * detail_attn::kMaxFastQk;
     const std::size_t tile_elems =
         2 * detail_attn::kCoopJTile * (detail_attn::kMaxFastQk + detail_attn::kMaxFastV);
@@ -1516,11 +1786,9 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
         (detail_attn::kAttnWarpsPerCta * warp_stride + tile_elems) * sizeof(T);
     const bool exact_8_16 = (qk_dim == 8 && v_dim == 16);
     if (exact_8_16) {
-      if (smem_bytes > default_smem) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, true>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-      }
+      detail_attn::configure_attn_kernel_smem<3, T>(
+          ctx.device_id(), detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, true>,
+          smem_bytes, default_smem, ctx.stream());
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -1530,11 +1798,9 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
                 out, warp_stride);
       }
     } else {
-      if (smem_bytes > default_smem) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, false>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-      }
+      detail_attn::configure_attn_kernel_smem<4, T>(
+          ctx.device_id(), detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, false>,
+          smem_bytes, default_smem, ctx.stream());
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -1548,11 +1814,9 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
     const std::size_t warp_stride =
         3 * ne + v_dim + 3 * qk_dim + qk_dim * v_dim + qk_dim * qk_dim;
     const std::size_t smem_bytes = detail_attn::kAttnWarpsPerCta * warp_stride * sizeof(T);
-    if (smem_bytes > default_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    }
+    detail_attn::configure_attn_kernel_smem<5, T>(
+        ctx.device_id(), detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>,
+        smem_bytes, default_smem, ctx.stream());
     for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
       const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
       const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
