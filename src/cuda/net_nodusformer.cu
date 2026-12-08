@@ -3134,6 +3134,14 @@ __global__ void sparse_qk_bias_attention_jet_upair_kernel(std::size_t B_c,
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void nf_attention_mma884(double a, double b, double& c0, double& c1) {
+  asm("mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 "
+      "{%0, %1}, {%2}, {%3}, {%0, %1};"
+      : "+d"(c0), "+d"(c1) : "d"(a), "d"(b));
+}
+#endif
+
 // 1-warp-per-(b, h, i) dynamic-smem Factored Dense-Q Attention Jet reading unordered-pair `b_8p_u_all`:
 template <typename T, bool DefaultHeadShape = false, bool Cooperative = false>
 __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
@@ -3305,6 +3313,84 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
   T* partial_u = Cooperative ? moments + warp_in_blk * 72 : u_bar;
   T* partial_g = Cooperative ? partial_u + 8 : g_cov;
   const std::size_t qk2 = qk_dim * qk_dim;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (Cooperative && std::is_same_v<T, double>) {
+    // Each warp owns eight coordinates and all 16 output value channels.
+    // dQ M_cov and dQ^T dQ use the Ampere FP64 8x8x4 matrix instruction.
+    const int group = lane >> 2, quarter = lane & 3, col = 2 * quarter;
+    const double w00 = m_cov[quarter * 16 + group];
+    const double w01 = m_cov[quarter * 16 + 8 + group];
+    const double w10 = m_cov[(4 + quarter) * 16 + group];
+    const double w11 = m_cov[(4 + quarter) * 16 + 8 + group];
+    double u0 = 0.0, u1 = 0.0, gram0 = 0.0, gram1 = 0.0;
+
+    for (std::size_t tile = 8 * warp_in_blk; tile < D; tile += 32) {
+      const std::size_t ec = tile + group;
+      const bool valid = ec < D;
+      const std::size_t e = valid ? ec / 3 : 0, c = valid ? ec % 3 : 0;
+      const double* qg = valid ? q_full.grad_ptr(b, ec) + i * d_qk + qh0 : nullptr;
+      const double qa0 = valid ? qg[quarter] : 0.0;
+      const double qa1 = valid ? qg[4 + quarter] : 0.0;
+      const double ss = valid ? s_arr[e] : 0.0;
+      const double sb = ss * b_j[c * ne + e];
+      u0 = fma(sb, qa0, u0);
+      u1 = fma(sb, qa1, u1);
+
+      const int source = 4 * quarter + (group & 3);
+      const double lo0 = __shfl_sync(kFullMask, qa0, source);
+      const double hi0 = __shfl_sync(kFullMask, qa1, source);
+      const double lo1 = __shfl_sync(kFullMask, qa0, 16 + source);
+      const double hi1 = __shfl_sync(kFullMask, qa1, 16 + source);
+      const double g0 = group < 4 ? lo0 : hi0;
+      const double g1 = group < 4 ? lo1 : hi1;
+      nf_attention_mma884(g0, g0, gram0, gram1);
+      nf_attention_mma884(g1, g1, gram0, gram1);
+
+      double acc[4]{};
+      double* dst = valid ? out.grad_ptr(b, ec) + i * d_v + vh0 : nullptr;
+      if (valid) {
+        const double* vv = v_5p.val_ptr(b) + e * d_v + vh0;
+        const double* vg = v_5p.grad_ptr(b, c) + e * d_v + vh0;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          const int d = col + ((t & 2) ? 8 : 0) + (t & 1);
+          acc[t] = dst[d] + fma(sb, vv[d] - o_row[d], ss * vg[d]);
+        }
+      }
+      nf_attention_mma884(qa0, w00, acc[0], acc[1]);
+      nf_attention_mma884(qa1, w10, acc[0], acc[1]);
+      nf_attention_mma884(qa0, w01, acc[2], acc[3]);
+      nf_attention_mma884(qa1, w11, acc[2], acc[3]);
+      if (valid) {
+        if (e == i) {
+          for (std::size_t j = 0; j < ne; ++j) {
+            const double w = s_arr[j] * a_c[c * ne + j];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+              const int d = col + ((t & 2) ? 8 : 0) + (t & 1);
+              acc[t] = fma(w, v_5p.val_ptr(b)[j * d_v + vh0 + d], acc[t]);
+            }
+          }
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          dst[col + ((t & 2) ? 8 : 0) + (t & 1)] = acc[t];
+        }
+      }
+    }
+    partial_g[group * 8 + col] = gram0;
+    partial_g[group * 8 + col + 1] = gram1;
+#pragma unroll
+    for (int off = 16; off >= 4; off >>= 1) {
+      u0 += __shfl_xor_sync(kFullMask, u0, off);
+      u1 += __shfl_xor_sync(kFullMask, u1, off);
+    }
+    if (group == 0) {
+      partial_u[quarter] = u0;
+      partial_u[4 + quarter] = u1;
+    }
+  } else
+#endif
   if (qk_dim <= 8 && v_dim <= 16) {
     T m_cov_r[8];
     const T o_row_r = (sub_lane < v_dim) ? o_row[sub_lane] : T(0);
