@@ -71,6 +71,18 @@ Older native configuration dumps used `[]` for an automatic dense-step schedule.
 
 The external batch size sets the number of walkers. Forward, Jet, parameter-gradient and pretraining evaluations choose their internal chunks separately. The first walker of a new evaluation mode contributes to the result and measures peak device-arena use. Later chunks use that measurement and the available GPU memory. KFAC statistics and weighted gradients retain the full-batch normalization.
 
+For FP64 NodusFormer training on an A100, build the native CUDA targets with
+`-DFERMINET_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80`. The CLI and the
+Python `ferminet_cpp.GpuTrainer` use the same coordinate-gradient and optimizer
+kernels. The following command uses adaptive chunks and five UNR-GHMC proposals
+per training step, with the geometry from your system configuration.
+
+```bash
+./build_cuda/ferminet_cli --config=system.json --network=nodusformer --precision=fp64 \
+  --config.batch_size=4096 --config.optim.optimizer=ekspring \
+  --config.mcmc.kernel=unr_ghmc --config.mcmc.steps=5
+```
+
 Use `--gpu-workspace-mib=1024` or Python `workspace_mib=1024` to target 1 GiB of chunk scratch. The scheduler also reserves headroom for the CUDA runtime and other allocations. A single walker is the minimum allocation unit. On a bound GPU wavefunction, `last_chunk_sizes` reports the largest forward, Jet, VJP and pretraining chunk actually used in the most recent call to each phase.
 
 ### Python local energy

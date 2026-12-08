@@ -59,6 +59,28 @@ def check_lapnet_fp32_energy():
     print('LapNet FP32 chunk-stable CH4 energies passed')
 
 
+def check_large_nodusformer_slater():
+    # 110 electrons selects the global-memory Slater path even on an A100.
+    centers = np.zeros((11, 3))
+    centers[:, 0] = 2.5 * np.arange(len(centers))
+    system = fc.SystemSpec([fc.Atom("Ne", 10, xyz.tolist()) for xyz in centers], [55, 55])
+    cpu = fc.NodusFormerWavefunction(system, seed=43, num_layers=1, embed_dim=32,
+                                     num_heads=2, heads_dim=8, qk_dim=4, mlp_hidden_dims=[32],
+                                     dense_steps=[], determinants=3, lowrank_rank=4)
+    gpu = fc.GpuNodusFormerF64(cpu)
+    sites = np.tile(np.repeat(centers, 5, axis=0), (2, 1))
+    walkers = (sites + np.random.default_rng(43).normal(0, .55, (2, 110, 3))).reshape(2, -1)
+    reference_sign, reference_log = cpu.log_psi(walkers)
+    _, reference_grad, _ = cpu.jet(walkers)
+    sign, log = gpu.log_psi(walkers)
+    grad_sign, grad_log, grad = gpu.val_grad(walkers)
+    assert np.all(reference_sign != 0) and np.isfinite(reference_grad).all()
+    for gpu_sign, gpu_log in ((sign, log), (grad_sign, grad_log)):
+        np.testing.assert_array_equal(gpu_sign, reference_sign)
+        np.testing.assert_allclose(gpu_log, reference_log, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(grad, reference_grad, rtol=2e-8, atol=2e-8)
+
+
 def check_ekspring_benchmark():
     cfg = fc.FermiNetConfig.preset('he')
     options = {
@@ -89,6 +111,7 @@ def check_ekspring_benchmark():
 
 
 if __name__ == '__main__':
+    check_large_nodusformer_slater()
     check_lapnet_fp32_energy()
     check_ekspring_benchmark()
     for precision in ('F32', 'F64'):

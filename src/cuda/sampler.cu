@@ -1392,7 +1392,6 @@ void GpuSampler<T>::upload_geometry() {
   impl_->ne = static_cast<int>(sys_.num_electrons());
   if (impl_->ne > kMaxSamplerNelec &&
       (opts_.sampler.kernel == vmc::SamplerKernel::kUnrMala ||
-       opts_.sampler.kernel == vmc::SamplerKernel::kUnrGhmc ||
        opts_.sampler.kernel == vmc::SamplerKernel::kHybrid)) {
     throw std::invalid_argument("GpuSampler: num_electrons exceeds kMaxSamplerNelec (128)");
   }

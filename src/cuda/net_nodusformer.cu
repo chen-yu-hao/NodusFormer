@@ -1694,6 +1694,81 @@ __global__ void block_slogdet_and_inv_kernel(std::size_t M_mats,
   }
 }
 
+// One warp factors a row-major FP64 matrix. Keep the first maximum pivot, as on CPU.
+template <typename T>
+__device__ void slogdet_and_inv_warp(std::size_t n, double* lu, int* piv,
+                                     double* sign_out, double* log_out, T* inv,
+                                     double min_pivot = 0.0) {
+  const int lane = threadIdx.x % 32;
+  for (std::size_t i = lane; i < n; i += 32) piv[i] = static_cast<int>(i);
+  __syncwarp();
+  int sign = 1;
+  double log_abs = 0.0;
+  for (std::size_t k = 0; k < n; ++k) {
+    int pivot = static_cast<int>(k);
+    if (lane == 0) {
+      for (std::size_t r = k + 1; r < n; ++r) {
+        if (fabs(lu[r * n + k]) > fabs(lu[pivot * n + k])) pivot = static_cast<int>(r);
+      }
+      const double abs_pivot = fabs(lu[pivot * n + k]);
+      if (abs_pivot == 0.0 || (min_pivot > 0.0 && !(abs_pivot >= min_pivot))) pivot = -1;
+    }
+    pivot = __shfl_sync(kFullMask, pivot, 0);
+    if (pivot < 0) {
+      sign = 0;
+      log_abs = -INFINITY;
+      break;
+    }
+    if (static_cast<std::size_t>(pivot) != k) {
+      sign = -sign;
+      if (lane == 0) {
+        const int tmp = piv[k];
+        piv[k] = piv[pivot];
+        piv[pivot] = tmp;
+      }
+      for (std::size_t c = lane; c < n; c += 32) {
+        const double tmp = lu[k * n + c];
+        lu[k * n + c] = lu[pivot * n + c];
+        lu[pivot * n + c] = tmp;
+      }
+      __syncwarp();
+    }
+    const double diag = lu[k * n + k];
+    if (diag < 0.0) sign = -sign;
+    log_abs += log(fabs(diag));
+    const double inv_diag = 1.0 / diag;
+    for (std::size_t r = k + 1 + lane; r < n; r += 32) lu[r * n + k] *= inv_diag;
+    __syncwarp();
+    for (std::size_t r = k + 1; r < n; ++r) {
+      for (std::size_t c = k + 1 + lane; c < n; c += 32) {
+        lu[r * n + c] = fma(-lu[r * n + k], lu[k * n + c], lu[r * n + c]);
+      }
+    }
+    __syncwarp();
+  }
+  if (lane == 0) {
+    *sign_out = sign;
+    *log_out = log_abs;
+  }
+  if (!inv) return;
+  if (sign == 0) {
+    for (std::size_t i = lane; i < n * n; i += 32) inv[i] = T(0);
+    return;
+  }
+  for (std::size_t col = lane; col < n; col += 32) {
+    for (std::size_t r = 0; r < n; ++r) {
+      double y = (piv[r] == static_cast<int>(col)) ? 1.0 : 0.0;
+      for (std::size_t k = 0; k < r; ++k) y = fma(-lu[r * n + k], static_cast<double>(inv[k * n + col]), y);
+      inv[r * n + col] = static_cast<T>(y);
+    }
+    for (std::size_t r = n; r-- > 0;) {
+      double x = inv[r * n + col];
+      for (std::size_t k = r + 1; k < n; ++k) x = fma(-lu[r * n + k], static_cast<double>(inv[k * n + col]), x);
+      inv[r * n + col] = static_cast<T>(x / lu[r * n + r]);
+    }
+  }
+}
+
 template <typename T>
 __global__ void fp64_slogdet_and_inv_fallback_kernel(std::size_t M_mats,
                                                      std::size_t N,
@@ -1703,90 +1778,17 @@ __global__ void fp64_slogdet_and_inv_fallback_kernel(std::size_t M_mats,
                                                      double* signs_out,
                                                      double* logdets_out,
                                                      T* ainv_out) {
-  const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int lane = threadIdx.x & 31;
+  const std::size_t m = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   if (m >= M_mats) return;
 
   const std::size_t nn = N * N;
   double* lu = lu_scratch + m * nn;
-  int* piv = piv_scratch + m * N;
-  const T* src = A_mats + m * nn;
-  for (std::size_t i = 0; i < nn; ++i) lu[i] = static_cast<double>(src[i]);
-  for (std::size_t i = 0; i < N; ++i) piv[i] = static_cast<int>(i);
+  for (std::size_t i = lane; i < nn; i += 32) lu[i] = static_cast<double>(A_mats[m * nn + i]);
 
-  int sign_i = 1;
-  bool singular = false;
-  for (std::size_t k = 0; k < N; ++k) {
-    std::size_t p_row = k;
-    double max_a = fabs(lu[k * N + k]);
-    for (std::size_t r = k + 1; r < N; ++r) {
-      const double v = fabs(lu[r * N + k]);
-      if (v > max_a) {
-        max_a = v;
-        p_row = r;
-      }
-    }
-    constexpr double kMinPivot = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
-    if (!(max_a >= kMinPivot)) {
-      singular = true;
-      break;
-    }
-    if (p_row != k) {
-      sign_i = -sign_i;
-      const int tp = piv[k];
-      piv[k] = piv[p_row];
-      piv[p_row] = tp;
-      for (std::size_t c = 0; c < N; ++c) {
-        const double tmp = lu[k * N + c];
-        lu[k * N + c] = lu[p_row * N + c];
-        lu[p_row * N + c] = tmp;
-      }
-    }
-    const double diag = lu[k * N + k];
-    if (diag < 0.0) sign_i = -sign_i;
-    const double inv_d = 1.0 / diag;
-    for (std::size_t r = k + 1; r < N; ++r) {
-      const double f = lu[r * N + k] * inv_d;
-      lu[r * N + k] = f;
-      for (std::size_t c = k + 1; c < N; ++c) {
-        lu[r * N + c] = fma(-f, lu[k * N + c], lu[r * N + c]);
-      }
-    }
-  }
-
-  if (singular) {
-    signs_out[m] = 0.0;
-    logdets_out[m] = -INFINITY;
-    if (ainv_out) {
-      T* inv = ainv_out + m * nn;
-      for (std::size_t i = 0; i < nn; ++i) inv[i] = T(0);
-    }
-    return;
-  }
-
-  double ld = 0.0;
-  for (std::size_t k = 0; k < N; ++k) ld += log(fabs(lu[k * N + k]));
-  signs_out[m] = static_cast<double>(sign_i);
-  logdets_out[m] = ld;
-
-  if (ainv_out) {
-    T* inv = ainv_out + m * nn;
-    for (std::size_t col = 0; col < N; ++col) {
-      for (std::size_t r = 0; r < N; ++r) {
-        double y = (piv[r] == static_cast<int>(col)) ? 1.0 : 0.0;
-        for (std::size_t k = 0; k < r; ++k) {
-          y = fma(-lu[r * N + k], static_cast<double>(inv[k * N + col]), y);
-        }
-        inv[r * N + col] = static_cast<T>(y);
-      }
-      for (std::size_t r = N; r-- > 0;) {
-        double x = static_cast<double>(inv[r * N + col]);
-        for (std::size_t k = r + 1; k < N; ++k) {
-          x = fma(-lu[r * N + k], static_cast<double>(inv[k * N + col]), x);
-        }
-        inv[r * N + col] = static_cast<T>(x / lu[r * N + r]);
-      }
-    }
-  }
+  constexpr double min_pivot = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
+  slogdet_and_inv_warp(N, lu, piv_scratch + m * N, signs_out + m, logdets_out + m,
+                       ainv_out ? ainv_out + m * nn : nullptr, min_pivot);
 }
 
 template <typename T>
@@ -1857,7 +1859,7 @@ void launch_nf_slogdet_and_inv(CudaContext& ctx,
   double* lu_scr = arena.alloc<double>(M_mats * ne * ne);
   int* piv_scr = arena.alloc<int>(M_mats * ne);
   fp64_slogdet_and_inv_fallback_kernel<T>
-      <<<static_cast<unsigned int>((M_mats + 127) / 128), 128, 0, ctx.stream()>>>(
+      <<<static_cast<unsigned int>((M_mats + 3) / 4), 128, 0, ctx.stream()>>>(
           M_mats, ne, full_A, lu_scr, piv_scr, signs_k, logdets_k, ainv_typed_out);
 }
 
@@ -3888,76 +3890,6 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
     double q_tot = 0.0;
     for (int w = 0; w < 8; ++w) q_tot += s_max[w];
     llog_out[bk] = tr_lap - q_tot;
-  }
-}
-
-// One warp factors a row-major FP64 matrix. Keep the first maximum pivot, as on CPU.
-__device__ void slogdet_and_inv_warp(std::size_t n, double* lu, int* piv,
-                                     double* sign_out, double* log_out, double* inv) {
-  const int lane = threadIdx.x % 32;
-  for (std::size_t i = lane; i < n; i += 32) piv[i] = static_cast<int>(i);
-  int sign = 1;
-  double log_abs = 0.0;
-  for (std::size_t k = 0; k < n; ++k) {
-    int pivot = static_cast<int>(k);
-    if (lane == 0) {
-      for (std::size_t r = k + 1; r < n; ++r) {
-        if (fabs(lu[r * n + k]) > fabs(lu[pivot * n + k])) pivot = static_cast<int>(r);
-      }
-      if (lu[pivot * n + k] == 0.0) pivot = -1;
-    }
-    pivot = __shfl_sync(kFullMask, pivot, 0);
-    if (pivot < 0) {
-      sign = 0;
-      log_abs = -INFINITY;
-      break;
-    }
-    if (static_cast<std::size_t>(pivot) != k) {
-      sign = -sign;
-      if (lane == 0) {
-        const int tmp = piv[k];
-        piv[k] = piv[pivot];
-        piv[pivot] = tmp;
-      }
-      for (std::size_t c = lane; c < n; c += 32) {
-        const double tmp = lu[k * n + c];
-        lu[k * n + c] = lu[pivot * n + c];
-        lu[pivot * n + c] = tmp;
-      }
-      __syncwarp();
-    }
-    const double diag = lu[k * n + k];
-    if (diag < 0.0) sign = -sign;
-    log_abs += log(fabs(diag));
-    const double inv_diag = 1.0 / diag;
-    for (std::size_t r = k + 1 + lane; r < n; r += 32) lu[r * n + k] *= inv_diag;
-    __syncwarp();
-    for (std::size_t r = k + 1; r < n; ++r) {
-      for (std::size_t c = k + 1 + lane; c < n; c += 32) {
-        lu[r * n + c] = fma(-lu[r * n + k], lu[k * n + c], lu[r * n + c]);
-      }
-    }
-    __syncwarp();
-  }
-  if (lane == 0) {
-    *sign_out = sign;
-    *log_out = log_abs;
-  }
-  if (sign == 0) {
-    for (std::size_t i = lane; i < n * n; i += 32) inv[i] = 0.0;
-    return;
-  }
-  for (std::size_t col = lane; col < n; col += 32) {
-    for (std::size_t r = 0; r < n; ++r) {
-      double y = (piv[r] == static_cast<int>(col)) ? 1.0 : 0.0;
-      for (std::size_t k = 0; k < r; ++k) y = fma(-lu[r * n + k], inv[k * n + col], y);
-      inv[r * n + col] = y;
-    }
-    for (std::size_t r = n; r-- > 0;) {
-      double x = inv[r * n + col];
-      for (std::size_t k = r + 1; k < n; ++k) x = fma(-lu[r * n + k], inv[k * n + col], x);
-      inv[r * n + col] = x / lu[r * n + r];
-    }
   }
 }
 

@@ -1054,6 +1054,36 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
                 kc.name, tag, last_diag.pmove, last_diag.width, max_m_err, max_v_err, last_diag.msjd);
   }
 
+  // UNR-GHMC scratch is walker-sized, including electrons beyond the first 128.
+  {
+    SystemSpec large_sys;
+    large_sys.nspins = {65, 64};
+    constexpr std::size_t walkers = 3;
+    const auto dims = large_sys.coord_dim();
+    SamplerConfig config;
+    config.kernel = SamplerKernel::kUnrGhmc;
+    config.steps = 5;
+    GpuSampler<T> sampler(large_sys, config);
+    GpuSamplerState<T> state;
+    state.init(walkers, dims, 0.1);
+    DeviceBuffer<T> positions(walkers * dims, true, ctx.stream());
+    // Flat log density has unit Hastings acceptance with constant width and zero drift.
+    GpuValGradBatchFn<T> flat = [dims](CudaContext& c, std::size_t b, const T*,
+                                       T* sign, T* log_abs, T* grad) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(sign, c.ones_ptr<T>(b), b * sizeof(T),
+                                          cudaMemcpyDeviceToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(log_abs, 0, b * sizeof(T), c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(grad, 0, b * dims * sizeof(T), c.stream()));
+    };
+    const auto diag = sampler.step(ctx, walkers, positions.data(), state, {}, {},
+                                   42, 0, false, false, flat);
+    CHECK_CLOSE(diag.pmove, 1.0, 1.0e-12, "large UNR-GHMC acceptance");
+    const auto result = download_as_f64(ctx, positions, walkers * dims);
+    for (std::size_t i = dims - 1; i < result.size(); i += dims) {
+      CHECK_TRUE(std::isfinite(result[i]) && result[i] != 0.0);
+    }
+  }
+
   // Verify PBC cell wrapping (`s in [0, 1)^3`) under triclinic lattice + `UNR-MALA`!
   {
     SystemSpec pbc_sys;
