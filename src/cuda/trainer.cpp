@@ -2148,10 +2148,16 @@ train::TrainStepStats GpuTrainer<T>::step() {
         };
       }
 
+      auto scores = d_sub_O_.matrix_view(r, P);
+      DeviceMatrixView<T> reusable_scores;
+      if (base_wf_ == wf_ && dynamic_cast<GpuNodusFormer<double>*>(wf_.get()) != nullptr &&
+          sys_.num_electrons() > 108) {
+        reusable_scores = scores;
+      }
       st.opt = ekspring_->step_from_subsample(
-          ctx_, wf_->d_params(), d_grad_.data(), d_sub_O_.matrix_view(r, P), kfac_inputs, B,
+          ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
           lstats.energy_mean, lstats.energy_var, /*skip_eigen_refresh=*/false,
-          /*d_O_oos_r_x_p=*/{}, r_oos, oos_log_psi_fn, sub_log_psi_fn);
+          /*d_O_oos_r_x_p=*/{}, r_oos, oos_log_psi_fn, sub_log_psi_fn, reusable_scores);
       sampler_state_.invalidate_cache();
     }
     ctx_.synchronize();
