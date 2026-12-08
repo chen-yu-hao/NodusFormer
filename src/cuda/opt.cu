@@ -6000,21 +6000,22 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const unsigned int p_blk = static_cast<unsigned int>((P + kBlockThreads - 1) / kBlockThreads);
   const unsigned int r_blk = static_cast<unsigned int>((r + kBlockThreads - 1) / kBlockThreads);
 
+  // Each Kronecker block packs its parameters before writing its projected columns.
+  // Reuse the centered score matrix for projection and subsequent row whitening.
+  T* d_mu = ctx.arena().alloc<T>(P);
   T* d_A_r = ctx.arena().alloc<T>(r * P);
   T* d_G_w = ctx.arena().alloc<T>(r * r);
   DeviceMatrixView<T> A_r_v(d_A_r, r, P, P);
+
+  subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
   {
-    // Project the centered scores before reusing their workspace for the update.
-    DeviceArenaScope projection_scope(ctx.arena());
-    T* d_mu = ctx.arena().alloc<T>(P);
-    DeviceMatrixView<T> O_bar_v(ctx.arena().alloc<T>(r * P), r, P, P);
-    subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
     const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
     const dim3 grid(p_blk, static_cast<unsigned int>(r));
     subsample_center_scale_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-        d_O_sub_r_x_p, d_mu, inv_sqrt_r, O_bar_v);
-    curv_.project_batch_to_eigenbasis(ctx, O_bar_v, A_r_v);
+        d_O_sub_r_x_p, d_mu, inv_sqrt_r, A_r_v);
   }
+
+  curv_.project_batch_to_eigenbasis(ctx, A_r_v, A_r_v);
 
   // Zero-extra-GEMM EKFAC diagonal second-moment EMA + TraceMatched calibration + 1D pi-damping:
   double* d_ekfac_hat = ctx.arena().alloc<double>(P);
