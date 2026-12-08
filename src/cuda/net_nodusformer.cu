@@ -1791,6 +1791,105 @@ __global__ void fp64_slogdet_and_inv_fallback_kernel(std::size_t M_mats,
                        ainv_out ? ainv_out + m * nn : nullptr, min_pivot);
 }
 
+// cuBLAS uses column-major matrices. Transpose explicitly so partial pivoting
+// searches the same columns as the native row-major factorization.
+__global__ void transpose_slater_matrices(std::size_t n, const double* src, double* dst,
+                                          const double* signs = nullptr) {
+  __shared__ double tile[32][33];
+  const std::size_t m = blockIdx.z;
+  const std::size_t offset = m * n * n;
+  const std::size_t x = blockIdx.x * 32 + threadIdx.x;
+  const std::size_t y = blockIdx.y * 32 + threadIdx.y;
+  const bool singular = signs && signs[m] == 0.0;
+  for (int j = 0; j < 32; j += 8) {
+    if (x < n && y + j < n)
+      tile[threadIdx.y + j][threadIdx.x] = singular ? 0.0 : src[offset + (y + j) * n + x];
+  }
+  __syncthreads();
+  const std::size_t out_x = blockIdx.y * 32 + threadIdx.x;
+  const std::size_t out_y = blockIdx.x * 32 + threadIdx.y;
+  for (int j = 0; j < 32; j += 8) {
+    if (out_x < n && out_y + j < n)
+      dst[offset + (out_y + j) * n + out_x] = tile[threadIdx.x][threadIdx.y + j];
+  }
+}
+
+__global__ void make_slater_matrix_pointers(std::size_t count, std::size_t stride,
+                                            double* lu, double** lu_ptrs,
+                                            double* inv, double** inv_ptrs) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= count) return;
+  lu_ptrs[m] = lu + m * stride;
+  if (inv_ptrs) inv_ptrs[m] = inv + m * stride;
+}
+
+__global__ void slater_slogdet_from_lu(std::size_t count, int n, const double* lu,
+                                       const int* pivots, const int* info, double min_pivot,
+                                       double* signs, double* logs) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= count) return;
+  const double* a = lu + m * n * n;
+  const int* pivot = pivots + m * n;
+  double sign = info[m] == 0 ? 1.0 : 0.0;
+  double log_abs = 0.0;
+  for (int i = 0; i < n && sign != 0.0; ++i) {
+    const double diag = a[static_cast<std::size_t>(i) * n + i];
+    const double mag = fabs(diag);
+    if (mag == 0.0 || (min_pivot > 0.0 && !(mag >= min_pivot))) {
+      sign = 0.0;
+      break;
+    }
+    // cuBLAS returns LAPACK's one-based pivot rows.
+    if ((pivot[i] != i + 1) != (diag < 0.0)) sign = -sign;
+    log_abs += log(mag);
+  }
+  signs[m] = sign;
+  logs[m] = sign == 0.0 ? -INFINITY : log_abs;
+}
+
+void large_fp64_slogdet_inverse(CudaContext& ctx, DeviceArena& arena,
+                                std::size_t matrices, std::size_t n,
+                                const double* row_major_matrices, double* signs, double* logs,
+                                double* row_major_inverses, double min_pivot) {
+  if (matrices == 0) return;
+  DeviceArenaScope scratch(arena);
+  const std::size_t elements = matrices * n * n;
+  double* lu = arena.alloc<double>(elements);
+  double** lu_ptrs = arena.alloc<double*>(matrices);
+  double** inv_ptrs = row_major_inverses ? arena.alloc<double*>(matrices) : nullptr;
+  int* pivots = arena.alloc<int>(matrices * n);
+  int* info = arena.alloc<int>(matrices);
+  const int dim = static_cast<int>(n);
+
+  // Limit grid.z to the portable CUDA maximum. All pointer-array entries name
+  // the original packed batch irrespective of the transpose launch subdivision.
+  const dim3 block(32, 8);
+  const unsigned int tiles = static_cast<unsigned int>((n + 31) / 32);
+  auto transpose = [&](const double* src, double* dst, const double* mask) {
+    for (std::size_t offset = 0; offset < matrices; offset += 65535) {
+      const auto count = static_cast<unsigned int>(std::min<std::size_t>(matrices - offset, 65535));
+      transpose_slater_matrices<<<dim3(tiles, tiles, count), block, 0, ctx.stream()>>>(
+          n, src + offset * n * n, dst + offset * n * n, mask ? mask + offset : nullptr);
+    }
+  };
+  transpose(row_major_matrices, lu, nullptr);
+  const auto blocks = static_cast<unsigned int>((matrices + 127) / 128);
+  make_slater_matrix_pointers<<<blocks, 128, 0, ctx.stream()>>>(
+      matrices, n * n, lu, lu_ptrs, row_major_inverses, inv_ptrs);
+  FERMINET_CUBLAS_CHECK(cublasDgetrfBatched(ctx.cublas(), dim, lu_ptrs, dim, pivots, info,
+                                           static_cast<int>(matrices)));
+  slater_slogdet_from_lu<<<blocks, 128, 0, ctx.stream()>>>(
+      matrices, dim, lu, pivots, info, min_pivot, signs, logs);
+  if (row_major_inverses) {
+    FERMINET_CUBLAS_CHECK(cublasDgetriBatched(ctx.cublas(), dim, lu_ptrs, dim, pivots, inv_ptrs, dim,
+                                             info, static_cast<int>(matrices)));
+    // Reuse the completed factorization buffer for the row-major transpose.
+    transpose(row_major_inverses, lu, signs);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(row_major_inverses, lu, elements * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+  }
+}
+
 template <typename T>
 void launch_nf_slogdet_and_inv(CudaContext& ctx,
                                DeviceArena& arena,
@@ -1853,6 +1952,12 @@ void launch_nf_slogdet_and_inv(CudaContext& ctx,
     block_slogdet_and_inv_kernel<T>
         <<<static_cast<unsigned int>(M_mats), 256, smem_need, ctx.stream()>>>(
             M_mats, ne, full_A, signs_k, logdets_k, ainv_typed_out);
+    return;
+  }
+
+  if constexpr (std::is_same_v<T, double>) {
+    large_fp64_slogdet_inverse(ctx, arena, M_mats, ne, full_A, signs_k, logdets_k,
+                              ainv_typed_out, 1.0e-300);
     return;
   }
 
@@ -4109,6 +4214,141 @@ __global__ void lowrank_slogdet_jet_fallback_kernel(std::size_t k_tot,
   if (lane == 0) warp_laps[warp] = lap;
   __syncthreads();
   if (threadIdx.x == 0) llog_out[bk] = warp_laps[0] + warp_laps[1] + warp_laps[2] + warp_laps[3];
+}
+
+// For M = A + PV, the coordinate derivative of A has only row e nonzero.
+// With B = V M^{-1}, H = (dA)_e M^{-1} and C = B dP, the quadratic
+// part of the log-determinant Laplacian is H_e^2 + 2 H dP B_:e + tr(C C).
+__global__ void rank16_logdet_coord_kernel(std::size_t ne, std::size_t k_tot,
+                                           int component, const double* h_rows,
+                                           const double* bmat, const double* dp_all,
+                                           const double* signs, double* dlog,
+                                           double* quadratic) {
+  constexpr int rank = 16;
+  const std::size_t e = blockIdx.x;
+  const std::size_t k = blockIdx.y;
+  const std::size_t ec = 3 * e + component;
+  const std::size_t idx = k * 3 * ne + ec;
+  if (signs[k] == 0.0) {
+    if (threadIdx.x == 0) dlog[idx] = quadratic[idx] = 0.0;
+    return;
+  }
+  const int tid = threadIdx.x, r = tid / rank, s = tid % rank;
+  const double* dp = dp_all + (ec * k_tot + k) * ne * rank;
+  const double* b = bmat + k * rank * ne;
+  const double* h = h_rows + (k * ne + e) * ne;
+  __shared__ double tile_b[rank][rank + 1], tile_dp[rank][rank];
+  __shared__ double c[rank][rank + 1], warp_terms[8];
+  double crs = 0.0;
+  for (std::size_t start = 0; start < ne; start += rank) {
+    tile_b[r][s] = start + s < ne ? b[r * ne + start + s] : 0.0;
+    tile_dp[r][s] = start + r < ne ? dp[(start + r) * rank + s] : 0.0;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < rank; ++i) crs = fma(tile_b[r][i], tile_dp[i][s], crs);
+    __syncthreads();
+  }
+  c[r][s] = crs;
+  __syncthreads();
+  double q = crs * c[s][r];
+  for (std::size_t i = tid; i < ne; i += blockDim.x) {
+    double dp_be = 0.0;
+#pragma unroll
+    for (int t = 0; t < rank; ++t) dp_be = fma(dp[i * rank + t], b[t * ne + e], dp_be);
+    q += 2.0 * h[i] * dp_be;
+  }
+  q = warp_sum_nf(q);
+  if (tid % 32 == 0) warp_terms[tid / 32] = q;
+  __syncthreads();
+  if (tid == 0) {
+    double trace = h[e], total = h[e] * h[e];
+#pragma unroll
+    for (int t = 0; t < rank; ++t) trace += c[t][t];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) total += warp_terms[t];
+    dlog[idx] = trace;
+    quadratic[idx] = total;
+  }
+}
+
+__global__ void rank16_logdet_laplacian_kernel(std::size_t ne,
+                                               const double* inverses, const double* bmat,
+                                               const double* lap_a, const double* lap_p,
+                                               const double* signs, const double* quadratic,
+                                               double* llog) {
+  constexpr int rank = 16;
+  const std::size_t bk = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (signs[bk] == 0.0) {
+    if (tid == 0) llog[bk] = 0.0;
+    return;
+  }
+  const std::size_t nn = ne * ne, nr = ne * rank;
+  const double* inv = inverses + bk * nn;
+  const double* b = bmat + bk * nr;
+  double lap = 0.0;
+  for (std::size_t ij = tid; ij < nn; ij += blockDim.x)
+    lap = fma(inv[(ij % ne) * ne + ij / ne], lap_a[bk * nn + ij], lap);
+  for (std::size_t ir = tid; ir < nr; ir += blockDim.x)
+    lap = fma(b[(ir % rank) * ne + ir / rank], lap_p[bk * nr + ir], lap);
+  for (std::size_t ec = tid; ec < 3 * ne; ec += blockDim.x)
+    lap -= quadratic[bk * 3 * ne + ec];
+  __shared__ double warp_laps[8];
+  lap = warp_sum_nf(lap);
+  if (tid % 32 == 0) warp_laps[tid / 32] = lap;
+  __syncthreads();
+  if (tid == 0) {
+    double sum = 0.0;
+    for (int i = 0; i < 8; ++i) sum += warp_laps[i];
+    llog[bk] = sum;
+  }
+}
+
+template <typename T>
+void launch_large_lowrank_jet(CudaContext& ctx, std::size_t batch, std::size_t k_tot,
+                              std::size_t ne, std::size_t rank, T* a1e_val,
+                              const T* a1e_grad, const T* a1e_lap, const T* plr_val,
+                              const T* plr_grad, const T* plr_lap, const T* v,
+                              double* signs, double* logs, double* dlog, double* llog) {
+  DeviceArenaScope scope(ctx.arena());
+  const std::size_t matrices = batch * k_tot;
+  const std::size_t nn = ne * ne, nr = ne * rank;
+  if constexpr (std::is_same_v<T, double>) {
+    if (ne > 108 && rank == 16) {
+      assemble_lowrank_A_kernel<T><<<static_cast<unsigned int>((matrices * nn + 255) / 256),
+                                     256, 0, ctx.stream()>>>(
+          batch, k_tot, ne, rank, nullptr, plr_val, v, a1e_val);
+      double* inv = ctx.arena().alloc<double>(matrices * nn);
+      large_fp64_slogdet_inverse(ctx, ctx.arena(), matrices, ne, a1e_val, signs, logs, inv, 0.0);
+      double* bmat = ctx.arena().alloc<double>(matrices * nr);
+      double* quadratic = ctx.arena().alloc<double>(matrices * 3 * ne);
+      double* h = ctx.arena().alloc<double>(k_tot * nn);
+      for (std::size_t walker = 0; walker < batch; ++walker) {
+        const std::size_t bk = walker * k_tot;
+        blas::gemm_strided_batched<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+            rank, ne, ne, 1.0, v, ne, nr, inv + bk * nn, ne, nn, 0.0, bmat + bk * nr,
+            ne, nr, k_tot);
+        // Stack all electrons' one-electron derivative rows for each Cartesian component.
+        for (int component = 0; component < 3; ++component) {
+          const double* g = a1e_grad + (walker * 3 + component) * k_tot * nn;
+          blas::gemm_strided_batched<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+              ne, ne, ne, 1.0, g, ne, nn, inv + bk * nn, ne, nn, 0.0, h, ne, nn, k_tot);
+          rank16_logdet_coord_kernel<<<dim3(ne, k_tot), 256, 0, ctx.stream()>>>(
+              ne, k_tot, component, h, bmat + bk * nr, plr_grad + bk * 3 * ne * nr,
+              signs + bk, dlog + bk * 3 * ne, quadratic + bk * 3 * ne);
+        }
+      }
+      rank16_logdet_laplacian_kernel<<<static_cast<unsigned int>(matrices), 256, 0, ctx.stream()>>>(
+          ne, inv, bmat, a1e_lap, plr_lap, signs, quadratic, llog);
+      return;
+    }
+  }
+  const std::size_t stride = 2 * nn + nr;
+  double* scratch = ctx.arena().alloc<double>(matrices * stride);
+  int* piv = ctx.arena().alloc<int>(matrices * ne);
+  lowrank_slogdet_jet_fallback_kernel<T><<<static_cast<unsigned int>(matrices), 128, 0, ctx.stream()>>>(
+      k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap, v, scratch,
+      piv, signs, logs, dlog, llog);
 }
 
 template <typename T>
@@ -6377,7 +6617,7 @@ void GpuNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
   if (B == 0) return;
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
-  const std::size_t chunk = this->vjp_chunk_size_;
+  const std::size_t chunk = this->coordinate_chunk_size();
   this->walker_chunks(ctx, B, chunk, this->Jet, 2 + (d_metric_chol_LT != nullptr),
                       [&](std::size_t b0, std::size_t B_c) {
     T* s_c = (d_sign != nullptr) ? (d_sign + b0) : nullptr;
@@ -6745,13 +6985,9 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
               B_c, k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
               P + lay_.off_lowrank_v, signs_k, logdets_k, dlog_k, llog_k);
     } else {
-      const std::size_t stride_s = 2 * ne * ne + rank * ne;
-      double* det_scr = ctx.arena().alloc<double>(M_mats * stride_s);
-      int* piv_scr = ctx.arena().alloc<int>(M_mats * ne);
-      lowrank_slogdet_jet_fallback_kernel<T>
-          <<<static_cast<unsigned int>(M_mats), 128, 0, ctx.stream()>>>(
-              k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
-              P + lay_.off_lowrank_v, det_scr, piv_scr, signs_k, logdets_k, dlog_k, llog_k);
+      launch_large_lowrank_jet(ctx, B_c, k_tot, ne, rank, a1e_val, a1e_grad, a1e_lap,
+                               plr_val, plr_grad, plr_lap, P + lay_.off_lowrank_v, signs_k,
+                               logdets_k, dlog_k, llog_k);
     }
   }
 

@@ -620,10 +620,45 @@ void verify_fp32_projection_replay(CudaContext& ctx, const SystemSpec& sys, Nodu
   FERMINET_CUDA_CHECK(cudaGraphExecDestroy(exec));
 }
 
+// The batched solver must mask undefined inverse entries for a singular matrix.
+void check_large_singular_slater(CudaContext& ctx) {
+  SystemSpec sys;
+  sys.ndim = 3;
+  sys.nspins = {55, 55};
+  for (int i = 0; i < 11; ++i) sys.atoms.emplace_back("Ne", 10, std::array<double, 3>{2.5 * i, 0., 0.});
+  NodusFormerConfig cfg;
+  cfg.determinants = 1;
+  cfg.jastrow = JastrowKind::kNone;
+  cfg.use_neural_pair_jastrow = false;
+  NodusFormerWavefunction cpu(sys, cfg, 43);
+  std::vector<double> zero_params(cpu.num_params(), 0.0);
+  cpu.set_params(zero_params.data());
+  GpuNodusFormer<double> gpu(ctx, cpu);
+  const std::size_t d = sys.coord_dim();
+  std::vector<double> coords(d);
+  for (std::size_t i = 0; i < d; ++i) coords[i] = 0.037 * (i + 1);
+  DeviceBuffer<double> pos(d), sign(1), log_abs(1), grad(d), lap(1);
+  pos.upload(coords.data(), d, ctx.stream());
+  auto check_sign_log = [&] {
+    CHECK_COND(download_as_double(ctx, sign)[0] == 0.0, "singular Slater sign");
+    CHECK_COND(download_as_double(ctx, log_abs)[0] == -INFINITY, "singular Slater log-abs");
+  };
+  gpu.eval_log_psi_batch(ctx, 1, pos.data(), sign.data(), log_abs.data());
+  check_sign_log();
+  gpu.eval_val_grad_batch(ctx, 1, pos.data(), sign.data(), log_abs.data(), grad.data());
+  check_sign_log();
+  CHECK_COND(download_as_double(ctx, grad) == std::vector<double>(d, 0.), "singular Slater gradient");
+  gpu.eval_jet_batch(ctx, 1, pos.data(), sign.data(), log_abs.data(), grad.data(), lap.data());
+  check_sign_log();
+  CHECK_COND(download_as_double(ctx, grad) == std::vector<double>(d, 0.), "singular Slater Jet gradient");
+  CHECK_COND(download_as_double(ctx, lap)[0] == 0.0, "singular Slater Laplacian");
+}
+
 }  // namespace
 
 int main() {
   CudaContext ctx;
+  check_large_singular_slater(ctx);
 
   // 1) Exact JAX FP64 golden verification (FP64 + FP32)
   {

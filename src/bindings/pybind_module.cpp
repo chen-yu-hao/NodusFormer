@@ -304,9 +304,11 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
       .def("set_workspace_budget", [](PyGpuWavefunction<T>& w, std::size_t bytes) {
              w.wf->set_workspace_budget(bytes);
            }, py::arg("bytes"))
-      .def("set_chunk_sizes", [](PyGpuWavefunction<T>& w, std::size_t lp, std::size_t jt, std::size_t vj) {
-             w.wf->set_chunk_sizes(lp, jt, vj);
-           }, py::arg("log_psi_chunk") = 4096, py::arg("jet_chunk") = 256, py::arg("vjp_chunk") = 256)
+      .def("set_chunk_sizes", [](PyGpuWavefunction<T>& w, std::size_t lp, std::size_t jt,
+                                 std::size_t vj, std::size_t coord) {
+             w.wf->set_chunk_sizes(lp, jt, vj, coord);
+           }, py::arg("log_psi_chunk") = 4096, py::arg("jet_chunk") = 256,
+              py::arg("vjp_chunk") = 256, py::arg("coordinate_chunk") = 0)
       .def("get_params", [](const PyGpuWavefunction<T>& w) {
              F64Array out(static_cast<py::ssize_t>(w.wf->num_params()));
              { py::gil_scoped_release nogil; w.wf->download_params(*w.ctx, out.mutable_data()); }
