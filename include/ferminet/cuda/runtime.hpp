@@ -74,7 +74,8 @@ class CudaContext {
     return reinterpret_cast<T*>(staging_.data());
   }
 
-  // Caller supplies nonempty, equally shaped batches outside an external stream capture.
+  // Execute per-walker projections `[planes * tokens, in_dim] x [in_dim, out_dim]` in a single
+  // zero-copy `cublasSgemmStridedBatched` launch (`strideW = 0`), safe inside or outside stream capture.
   void project_walkers_fp32(ConstDeviceJetView<float> x, ConstDeviceMatrixView<float> w,
                             DeviceJetView<float> y);
 
@@ -98,8 +99,6 @@ class CudaContext {
   std::pair<std::size_t, std::size_t> free_and_total_vram() const;
 
  private:
-  class ProjectionStreams;
-  std::unique_ptr<ProjectionStreams> projection_streams_;
   int device_id_ = 0;
   CudaDeviceProps props_{};
   cudaStream_t stream_ = nullptr;
