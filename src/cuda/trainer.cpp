@@ -1049,6 +1049,22 @@ void GpuTrainer<T>::build_optimizer() {
       d_oos_R_.resize(r_oos * D, false, ctx_.stream());
       d_oos_idx_.resize(r_oos, false, ctx_.stream());
     }
+    if (base_wf_ == wf_ && dynamic_cast<GpuNodusFormer<double>*>(wf_.get()) != nullptr &&
+        sys_.num_electrons() > 108) {
+      // The drift graph, forward graph and training arena have independent lifetimes.
+      // Reserve the optimizer's whitened score matrix before sizing their walker batches.
+      const std::size_t free_bytes = ctx_.free_and_total_vram().first;
+      const std::size_t score_bytes = r * P * sizeof(T);
+      const auto budget = free_bytes > score_bytes ? (free_bytes - score_bytes) / 4 : free_bytes / 4;
+      if (opts_.workspace_bytes == 0) wf_->set_workspace_budget(std::max<std::size_t>(1, budget));
+      const auto coord_cap = wf_->vjp_chunk_size();
+      // Parameter VJP keeps multiple square Slater arrays plus ordered-pair intermediates.
+      // Its calibrated chunk can shrink independently of the MCMC coordinate VJP.
+      const auto ne = sys_.num_electrons();
+      const auto matrix_bytes = wf_->determinants() * ne * ne * sizeof(T);
+      const auto param_cap = std::max<std::size_t>(1, budget / (8 * matrix_bytes));
+      wf_->set_chunk_sizes(0, 0, std::min(coord_cap, param_cap), coord_cap);
+    }
   } else if (opt_type_ != "none") {
     throw std::invalid_argument(
         "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam, lamb, none}; got: " +
@@ -2134,10 +2150,16 @@ train::TrainStepStats GpuTrainer<T>::step() {
         };
       }
 
+      auto scores = d_sub_O_.matrix_view(r, P);
+      DeviceMatrixView<T> reusable_scores;
+      if (base_wf_ == wf_ && dynamic_cast<GpuNodusFormer<double>*>(wf_.get()) != nullptr &&
+          sys_.num_electrons() > 108) {
+        reusable_scores = scores;
+      }
       st.opt = ekspring_->step_from_subsample(
-          ctx_, wf_->d_params(), d_grad_.data(), d_sub_O_.matrix_view(r, P), kfac_inputs, B,
+          ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
           lstats.energy_mean, lstats.energy_var, /*skip_eigen_refresh=*/false,
-          /*d_O_oos_r_x_p=*/{}, r_oos, oos_log_psi_fn, sub_log_psi_fn);
+          /*d_O_oos_r_x_p=*/{}, r_oos, oos_log_psi_fn, sub_log_psi_fn, reusable_scores);
       sampler_state_.invalidate_cache();
     }
     ctx_.synchronize();

@@ -6551,6 +6551,27 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     std::size_t oos_eval_walkers,
     const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
     const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn) {
+  return step_from_subsample(ctx, d_params_inout, d_grad_all, d_O_sub_r_x_p, kfac_inputs,
+                             full_batch_walkers, loss_re, clipped_variance, skip_eigen_refresh,
+                             d_O_oos_r_x_p, oos_eval_walkers, oos_log_psi_fn, sub_log_psi_fn, {});
+}
+
+template <typename T>
+ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
+    CudaContext& ctx,
+    T* d_params_inout,
+    const T* d_grad_all,
+    ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+    const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+    std::size_t full_batch_walkers,
+    double loss_re,
+    double clipped_variance,
+    bool skip_eigen_refresh,
+    ConstDeviceMatrixView<T> d_O_oos_r_x_p,
+    std::size_t oos_eval_walkers,
+    const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
+    const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
+    DeviceMatrixView<T> reusable_subsample_scores) {
   const std::size_t P = d_O_sub_r_x_p.cols();
   const std::size_t r = d_O_sub_r_x_p.rows();
   if (!initialized_ || d_velocity_.size() != P) {
@@ -6593,7 +6614,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   // Each Kronecker block packs its parameters before writing its projected columns.
   // Reuse the centered score matrix for projection and subsequent row whitening.
   T* d_mu = ctx.arena().alloc<T>(P);
-  T* d_A_r = ctx.arena().alloc<T>(r * P);
+  const bool reuse_scores = !reusable_subsample_scores.empty() && d_O_oos_r_x_p.empty() &&
+      reusable_subsample_scores.data() == d_O_sub_r_x_p.data() &&
+      reusable_subsample_scores.rows() == r && reusable_subsample_scores.cols() == P &&
+      reusable_subsample_scores.ld() == P && d_O_sub_r_x_p.ld() == P;
+  T* d_A_r = reuse_scores ? reusable_subsample_scores.data() : ctx.arena().alloc<T>(r * P);
   T* d_G_w = ctx.arena().alloc<T>(r * r);
   DeviceMatrixView<T> A_r_v(d_A_r, r, P, P);
 
