@@ -1702,6 +1702,24 @@ int compute_adaptive_steps(double ess_ratio,
 
 namespace {
 
+constexpr double kMaxSafeAbsLp = 1.0e30;
+constexpr double kMaxSafeAbsForce = 1.0e15;
+
+inline double safe_lp_from_psi(const PsiVal& pv) noexcept {
+  if ((!pv.is_complex && pv.sign_or_phase == 0.0) || !std::isfinite(pv.log_abs)) {
+    return -std::numeric_limits<double>::infinity();
+  }
+  return 2.0 * pv.log_abs;
+}
+
+inline bool lp_is_safe(double lp) noexcept {
+  return std::isfinite(lp) && (std::abs(lp) < kMaxSafeAbsLp);
+}
+
+inline bool force_elem_is_safe(double f) noexcept {
+  return std::isfinite(f) && (std::abs(f) < kMaxSafeAbsForce);
+}
+
 double run_rwmh_chain_impl(const Wavefunction& wf,
                            core::MatrixView<double> walkers_b_x_d,
                            double* lp_in_out,
@@ -1742,6 +1760,7 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
         double* sig1 = arena.alloc<double>(ne);
         double* sig2 = arena.alloc<double>(ne);
         double lp_1 = lp_in_out[b];
+        bool state_1_ok = lp_is_safe(lp_1);
         std::size_t local_acc = 0;
 
         for (int sub = 0; sub < total_substeps; ++sub) {
@@ -1770,10 +1789,12 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
           }
 
           core::ConstMatrixView x2_mat(x2, ne, static_cast<std::size_t>(ndim));
-          const double lp_2 = 2.0 * wf.eval_log_psi(x2_mat, arena).log_abs;
+          const double lp_2 = safe_lp_from_psi(wf.eval_log_psi(x2_mat, arena));
+          const bool state_2_ok = lp_is_safe(lp_2);
 
           double log_ratio = 0.0;
           bool q_valid = true;
+          bool q_rev_finite = true;
           if (asymmetric) {
             compute_local_scale(x2_mat, sys, scale_cfg, s2);
             for (std::size_t i = 0; i < ne; ++i) sig2[i] = width * s2[i];
@@ -1781,15 +1802,20 @@ double run_rwmh_chain_impl(const Wavefunction& wf,
             const double lq_rev = log_prob_gaussian_masked(x1_mat, x2_mat, sig2, active_mask, sys.pbc);
             log_ratio = lp_2 + lq_rev - lp_1 - lq_fwd;
             q_valid = std::isfinite(lq_fwd) && !std::isnan(lq_rev);
+            q_rev_finite = std::isfinite(lq_rev);
           } else {
             log_ratio = lp_2 - lp_1;
           }
 
           const double log_u = std::log(rng.uniform_open_closed());
-          const bool cond = std::isfinite(lp_2) && q_valid && !std::isnan(log_ratio) && (log_ratio > log_u);
+          const bool valid_2 = state_2_ok && q_valid;
+          const bool cond = state_1_ok
+                                ? (valid_2 && !std::isnan(log_ratio) && (log_ratio > log_u))
+                                : (valid_2 && q_rev_finite);
           if (cond) {
             std::memcpy(x1, x2, D * sizeof(double));
             lp_1 = lp_2;
+            state_1_ok = state_2_ok;
             ++local_acc;
           }
         }
@@ -1824,18 +1850,30 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
                                std::uint64_t step_tag,
                                core::ThreadArenaPool& pool) {
   const std::size_t B = walkers_b_x_d.rows();
-  if (B == 0 || num_steps <= 0) return 0.0;
-
   const SystemSpec& sys = wf.system();
   const std::size_t ne = sys.num_electrons();
   const int ndim = sys.ndim;
   const std::size_t D = sys.coord_dim();
+  const bool use_ghmc = (momentum_persistence > 0.0) && (!unr_use_barker) && (momentum_b_x_d != nullptr);
+  if (B == 0) return 0.0;
+  if (num_steps <= 0) {
+    if (use_ghmc && !momentum_initialized) {
+      core::parallel_for_walkers(
+          B, base_seed, step_tag,
+          [&](std::size_t b, core::Arena&, core::PCG64& rng) {
+            double* m = momentum_b_x_d + b * D;
+            for (std::size_t d = 0; d < D; ++d) m[d] = rng.normal();
+          },
+          pool);
+    }
+    return 0.0;
+  }
+
   const auto block_masks = make_block_masks(ne, blocks);
   const std::size_t eff_blocks = block_masks.size();
   const int total_substeps = num_steps * static_cast<int>(eff_blocks);
   const bool asymmetric = scale_cfg.use_nuclear_scale && sys.num_atoms() > 0;
   const bool use_fp_drift = asymmetric && unr_metric_drift && (!unr_use_barker);
-  const bool use_ghmc = (momentum_persistence > 0.0) && (!unr_use_barker) && (momentum_b_x_d != nullptr);
   const double gamma = use_ghmc ? std::clamp(momentum_persistence, 0.0, 0.999) : 0.0;
   const double noise_scale = std::sqrt(std::max(1.0 - gamma * gamma, 0.0));
 
@@ -1851,9 +1889,15 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
       [&](std::size_t b, core::Arena& arena, core::PCG64& rng) {
         double* x1 = walkers_b_x_d.row_ptr(b);
         double* force1 = force_b_x_d.row_ptr(b);
+        double lp_1 = lp_in_out[b];
+        bool f1_ok = true;
         for (std::size_t d = 0; d < D; ++d) {
-          if (!std::isfinite(force1[d])) force1[d] = 0.0;
+          if (!force_elem_is_safe(force1[d])) {
+            f1_ok = false;
+            force1[d] = 0.0;
+          }
         }
+        bool state_1_ok = lp_is_safe(lp_1) && f1_ok;
         double* mom = use_ghmc ? (momentum_b_x_d + b * D) : nullptr;
         if (use_ghmc && !momentum_initialized) {
           for (std::size_t d = 0; d < D; ++d) mom[d] = rng.normal();
@@ -1900,7 +1944,6 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
               core::MatrixView<double>(ds1, ne, static_cast<std::size_t>(ndim)));
         }
 
-        double lp_1 = lp_in_out[b];
         std::size_t local_acc = 0;
 
         for (int sub = 0; sub < total_substeps; ++sub) {
@@ -1948,18 +1991,20 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
           } else {
             psi2 = wf.eval_jet(x2_mat, grad2_raw, nullptr, arena).psi;
           }
-          const double lp_2 = 2.0 * psi2.log_abs;
+          const double lp_2 = safe_lp_from_psi(psi2);
+          const bool lp_2_ok = lp_is_safe(lp_2);
 
           bool force2_finite = true;
           for (std::size_t d = 0; d < D; ++d) {
             const double fval = 2.0 * grad2_raw[d];
-            if (!std::isfinite(fval)) {
+            if (!force_elem_is_safe(fval)) {
               force2_finite = false;
               force2[d] = 0.0;
             } else {
               force2[d] = fval;
             }
           }
+          const bool state_2_ok = lp_2_ok && force2_finite;
 
           if (asymmetric) {
             compute_local_scale_and_log_grad(
@@ -2017,9 +2062,19 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
 
           const double log_ratio = lp_2 + lq_rev - lp_1 - lq_fwd;
           const double log_u = std::log(rng.uniform_open_closed());
-          const bool valid = std::isfinite(lp_2) && force2_finite && std::isfinite(lq_fwd) &&
-                             !std::isnan(lq_rev) && !std::isnan(log_ratio);
-          const bool accepted = valid && (log_ratio > log_u);
+          const bool valid_2 = state_2_ok && std::isfinite(lq_fwd) && !std::isnan(lq_rev);
+          const bool accepted = state_1_ok
+                                    ? (valid_2 && !std::isnan(log_ratio) && (log_ratio > log_u))
+                                    : (valid_2 && std::isfinite(lq_rev));
+          if (use_ghmc) {
+            for (std::size_t i = 0; i < ne; ++i) {
+              if (active_mask != nullptr && !active_mask[i]) continue;
+              for (int k = 0; k < ndim; ++k) {
+                const std::size_t idx = i * static_cast<std::size_t>(ndim) + static_cast<std::size_t>(k);
+                mom[idx] = accepted ? (state_1_ok ? p_out[idx] : p_in[idx]) : (-p_in[idx]);
+              }
+            }
+          }
           if (accepted) {
             std::memcpy(x1, x2, D * sizeof(double));
             std::memcpy(force1, force2, D * sizeof(double));
@@ -2028,16 +2083,8 @@ double run_unr_mala_chain_impl(const Wavefunction& wf,
             std::memcpy(tau1, tau2, ne * sizeof(double));
             std::memcpy(ds1, ds2, D * sizeof(double));
             lp_1 = lp_2;
+            state_1_ok = state_2_ok;
             ++local_acc;
-          }
-          if (use_ghmc) {
-            for (std::size_t i = 0; i < ne; ++i) {
-              if (active_mask != nullptr && !active_mask[i]) continue;
-              for (int k = 0; k < ndim; ++k) {
-                const std::size_t idx = i * static_cast<std::size_t>(ndim) + static_cast<std::size_t>(k);
-                mom[idx] = accepted ? p_out[idx] : (-p_in[idx]);
-              }
-            }
           }
         }
         lp_in_out[b] = lp_1;
@@ -2301,15 +2348,18 @@ QmcSampler::QmcSampler(SamplerConfig cfg, SpatialValueAndGradFn custom_vg_fn)
   } else if (cfg_.unr_momentum_persistence > 0.0) {
     eff_persistence_ = std::min(cfg_.unr_momentum_persistence, 0.999);
   } else if (cfg_.kernel == SamplerKernel::kUnrGhmc) {
-    eff_persistence_ = 0.65;
+    eff_persistence_ = 0.70;
   } else {
     eff_persistence_ = 0.0;
   }
+  eff_metric_drift_ = cfg_.unr_metric_drift.has_value()
+                          ? *cfg_.unr_metric_drift
+                          : (cfg_.kernel == SamplerKernel::kUnrGhmc);
 
   if (cfg_.target_pmove > 0.0) {
     eff_target_pmove_ = cfg_.target_pmove;
   } else if (eff_persistence_ > 0.0) {
-    eff_target_pmove_ = 0.65;
+    eff_target_pmove_ = 0.68;
   } else if (cfg_.kernel == SamplerKernel::kUnrMala || cfg_.kernel == SamplerKernel::kHybrid) {
     eff_target_pmove_ = 0.574;
   } else if (cfg_.kernel == SamplerKernel::kMultiscaleRwmh) {
@@ -2366,14 +2416,53 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
           } else {
             pv = wf.eval_jet(r_mat, grad_buf, nullptr, arena).psi;
           }
-          log_psi_curr[b] = pv.log_abs;
+          log_psi_curr[b] = ((!pv.is_complex && pv.sign_or_phase == 0.0) || !std::isfinite(pv.log_abs))
+                                ? -std::numeric_limits<double>::infinity()
+                                : pv.log_abs;
           double* fb = force_curr.matrix_view().row_ptr(b);
           for (std::size_t d = 0; d < D; ++d) fb[d] = 2.0 * grad_buf[d];
         } else {
-          log_psi_curr[b] = wf.eval_log_psi(r_mat, arena).log_abs;
+          const PsiVal pv = wf.eval_log_psi(r_mat, arena);
+          log_psi_curr[b] = ((!pv.is_complex && pv.sign_or_phase == 0.0) || !std::isfinite(pv.log_abs))
+                                ? -std::numeric_limits<double>::infinity()
+                                : pv.log_abs;
         }
       },
       pool);
+
+  // 1.5. Moving-node cross-step GHMC momentum shock absorber:
+  //      Exact N(0, I)-preserving OU refresh `c_w = exp(-0.5 * ((dlp - mean)/0.25)^2)`.
+  //      Bit-identical (`c_w == 1`) on fixed parameters.
+  if (use_ghmc && sampler_state.has_momentum && B > 0) {
+    std::vector<double> safe_dlp(B, 0.0);
+    std::vector<std::uint8_t> fin_dlp(B, 0);
+    double sum_dlp = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      const double raw = log_psi_curr[b] - sampler_state.log_psi_prev[b];
+      if (std::isfinite(raw)) {
+        fin_dlp[b] = 1;
+        safe_dlp[b] = raw;
+        sum_dlp += raw;
+      }
+    }
+    const double mean_dlp = sum_dlp / static_cast<double>(B);
+    core::parallel_for_walkers(
+        B, base_seed ^ 0x51C0FFEEULL, step_idx * 4ULL + 0ULL,
+        [&](std::size_t b, core::Arena&, core::PCG64& rng) {
+          double c_w = 0.0;
+          if (sampler_state.has_prev_log_psi && fin_dlp[b] != 0) {
+            const double z = (safe_dlp[b] - mean_dlp) * 4.0;
+            c_w = std::exp(-0.5 * z * z);
+          }
+          if (c_w == 1.0) return;
+          const double noise = std::sqrt(std::max(1.0 - c_w * c_w, 0.0));
+          double* m = sampler_state.momentum.data() + b * D;
+          for (std::size_t d = 0; d < D; ++d) {
+            m[d] = c_w * m[d] + noise * rng.normal();
+          }
+        },
+        pool);
+  }
 
   // 2. Optional SMC importance reweighting & ESS-triggered systematic resampling.
   std::vector<double> weights_mean1(B, 1.0);
@@ -2401,9 +2490,6 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
       std::vector<double> old_lp = log_psi_curr;
       core::Tensor<double> old_force;
       if (uses_grad) old_force = force_curr;
-      std::vector<double> old_mom;
-      if (use_ghmc && sampler_state.has_momentum) old_mom = sampler_state.momentum;
-
       for (std::size_t b = 0; b < B; ++b) {
         const std::size_t src = anc_idx[b];
         std::memcpy(walkers_b_x_d.row_ptr(b), old_walkers.matrix_view().row_ptr(src), D * sizeof(double));
@@ -2412,9 +2498,17 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
           std::memcpy(force_curr.matrix_view().row_ptr(b),
                       old_force.matrix_view().row_ptr(src), D * sizeof(double));
         }
-        if (use_ghmc && sampler_state.has_momentum) {
-          std::memcpy(sampler_state.momentum.data() + b * D, old_mom.data() + src * D, D * sizeof(double));
-        }
+      }
+      if (use_ghmc) {
+        // Give cloned walkers fresh independent N(0, I) velocities upon SMC resampling.
+        core::parallel_for_walkers(
+            B, base_seed ^ 0x5AC12345ULL, step_idx * 4ULL + 1ULL,
+            [&](std::size_t b, core::Arena&, core::PCG64& rng) {
+              double* m = sampler_state.momentum.data() + b * D;
+              for (std::size_t d = 0; d < D; ++d) m[d] = rng.normal();
+            },
+            pool);
+        sampler_state.has_momentum = true;
       }
     }
   } else if (cfg_.smc_adaptive_steps) {
@@ -2463,11 +2557,11 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
         wf, custom_vg_fn_, walkers_b_x_d, lp_chain.data(), force_curr.matrix_view(),
         n_steps, sampler_state.width, cfg_.blocks, eff_scale_,
         cfg_.unr_a, cfg_.unr_use_barker, cfg_.unr_max_global_drift_norm,
-        cfg_.unr_metric_drift, eff_persistence_,
+        eff_metric_drift_, eff_persistence_,
         use_ghmc ? sampler_state.momentum.data() : nullptr,
         sampler_state.has_momentum,
         base_seed, step_idx * 4ULL + 2ULL, pool);
-    if (use_ghmc && n_steps > 0) sampler_state.has_momentum = true;
+    if (use_ghmc) sampler_state.has_momentum = true;
     steps_taken = n_steps;
     pmove_report = pmove_primary;
     primary_ran = (n_steps > 0);
@@ -2500,11 +2594,11 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
         wf, custom_vg_fn_, walkers_b_x_d, lp_chain.data(), force_curr.matrix_view(),
         n_mala, sampler_state.width, cfg_.blocks, eff_scale_,
         cfg_.unr_a, cfg_.unr_use_barker, cfg_.unr_max_global_drift_norm,
-        cfg_.unr_metric_drift, eff_persistence_,
+        eff_metric_drift_, eff_persistence_,
         use_ghmc ? sampler_state.momentum.data() : nullptr,
         sampler_state.has_momentum,
         base_seed, step_idx * 4ULL + 2ULL, pool);
-    if (use_ghmc && n_mala > 0) sampler_state.has_momentum = true;
+    if (use_ghmc) sampler_state.has_momentum = true;
 
     if (cfg_.hybrid_secondary_kernel == SamplerKernel::kSingleElectron) {
       pmove_sec = run_single_electron_mtm_chain_impl(

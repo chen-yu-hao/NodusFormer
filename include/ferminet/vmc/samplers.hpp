@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "ferminet/core/arena.hpp"
@@ -384,9 +385,9 @@ struct SamplerConfig {
   // UNR-MALA / UNR-GHMC / Barker parameters
   double unr_a = 1.0;
   bool unr_use_barker = false;
-  double unr_max_global_drift_norm = 2.5;
-  double unr_momentum_persistence = 0.0;  ///< `> 0` enables GHMC momentum; auto `0.65` for `kUnrGhmc`
-  bool unr_metric_drift = false;          ///< Optional Fokker-Planck metric drift `+2 grad log s`
+  double unr_max_global_drift_norm = 1.5;
+  double unr_momentum_persistence = 0.0;  ///< `> 0` enables GHMC momentum; auto `0.70` for `kUnrGhmc`
+  std::optional<bool> unr_metric_drift;   ///< `nullopt` -> auto (`true` for `kUnrGhmc`, `false` otherwise)
 
   // Hybrid kernel parameters
   int hybrid_mala_steps = 2;
@@ -426,6 +427,7 @@ class QmcSampler {
   const SamplerConfig& config() const noexcept { return cfg_; }
   double effective_target_pmove() const noexcept { return eff_target_pmove_; }
   double effective_momentum_persistence() const noexcept { return eff_persistence_; }
+  bool effective_metric_drift() const noexcept { return eff_metric_drift_; }
 
   /// Execute one full sampler step on `walkers_b_x_d` (`[B, D]` in-place), updating `sampler_state`.
   /// If `cfg.smc_pass_weights_to_optimizer && weights_out != nullptr`, writes `B` mean-1 weights
@@ -443,6 +445,7 @@ class QmcSampler {
   LocalScaleConfig eff_scale_;
   double eff_target_pmove_ = 0.50;
   double eff_persistence_ = 0.0;
+  bool eff_metric_drift_ = false;
   SpatialValueAndGradFn custom_vg_fn_;
 };
 

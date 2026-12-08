@@ -908,9 +908,17 @@ void test_gpu_loss_clipper_typed(CudaContext& ctx, double tol, const char* tag) 
               el_quant.data(), B, cpu_mean, cfg.clip_local_energy, med, true,
               cpu_diff.data(), use_w ? w_norm.data() : nullptr, p95, cpu_clip.data());
 
+          double cpu_clip_var = 0.0;
+          for (std::size_t i = 0; i < B; ++i) {
+            const double p = use_w ? w_norm[i] : (1.0 / static_cast<double>(B));
+            const double dc = cpu_clip[i] - cpu_center;
+            cpu_clip_var += p * dc * dc;
+          }
+
           CHECK_CLOSE(gs.energy_mean, cpu_mean, tol, "GpuLossClipper energy_mean");
           CHECK_CLOSE(gs.energy_var, cpu_var, tol, "GpuLossClipper energy_var");
           CHECK_CLOSE(gs.clipped_energy_mean, cpu_center, tol, "GpuLossClipper clipped_mean");
+          CHECK_CLOSE(gs.clipped_energy_var, cpu_clip_var, tol, "GpuLossClipper clipped_var");
 
           for (std::size_t i = 0; i < B; ++i) {
             const double p = use_w ? w_norm[i] : (1.0 / static_cast<double>(B));
@@ -1082,6 +1090,75 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
     for (std::size_t i = dims - 1; i < result.size(); i += dims) {
       CHECK_TRUE(std::isfinite(result[i]) && result[i] != 0.0);
     }
+  }
+
+  // GPU UNR-GHMC co-designed defaults, moving-node shock absorber & `|force| >= 1e15` guard/escape
+  {
+    SystemSpec s1;
+    s1.nspins = {1, 0};
+    s1.atoms = {make_atom("H", 0.0, 0.0, 0.0)};
+    SamplerConfig gcfg;
+    gcfg.kernel = SamplerKernel::kUnrGhmc;
+    gcfg.steps = 1;
+    gcfg.adapt_mode = AdaptMode::kNone;
+    GpuSampler<T> gs(s1, gcfg);
+    CHECK_CLOSE(gs.effective_momentum_persistence(), 0.70, 1.0e-12, "GPU UNR-GHMC default persistence");
+    CHECK_CLOSE(gs.effective_target_pmove(), 0.68, 1.0e-12, "GPU UNR-GHMC default target_pmove");
+    CHECK_TRUE(gs.effective_metric_drift());
+
+    constexpr std::size_t B_g = 32;
+    GpuSamplerState<T> gst;
+    gst.init(B_g, 3, 1.5, 1.5, gs.effective_target_pmove());
+    std::vector<T> h_R(B_g * 3, T(0));
+    for (std::size_t b = 0; b < B_g; ++b) h_R[3 * b + 0] = T(-1.0);
+    DeviceBuffer<T> d_Rg(B_g * 3);
+    d_Rg.upload(h_R.data(), h_R.size(), ctx.stream());
+
+    GpuValGradBatchFn<T> toxic_gpu_vg = [](CudaContext& c, std::size_t Bb, const T* d_R,
+                                           T* d_s, T* d_la, T* d_g) {
+      std::vector<T> hr(Bb * 3);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hr.data(), d_R, Bb * 3 * sizeof(T),
+                                          cudaMemcpyDeviceToHost, c.stream()));
+      c.synchronize();
+      std::vector<T> hs(Bb, T(1)), hla(Bb, T(0)), hg(Bb * 3, T(0));
+      for (std::size_t b = 0; b < Bb; ++b) {
+        const double x = static_cast<double>(hr[3 * b + 0]);
+        const double y = static_cast<double>(hr[3 * b + 1]);
+        const double z = static_cast<double>(hr[3 * b + 2]);
+        const double r = std::sqrt(x * x + y * y + z * z + 1.0e-12);
+        hla[b] = static_cast<T>(-r);
+        if (x > 0.0) {
+          hg[3 * b + 0] = static_cast<T>(1.0e20);
+        } else {
+          hg[3 * b + 0] = static_cast<T>(-x / r);
+          hg[3 * b + 1] = static_cast<T>(-y / r);
+          hg[3 * b + 2] = static_cast<T>(-z / r);
+        }
+      }
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_s, hs.data(), Bb * sizeof(T), cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_la, hla.data(), Bb * sizeof(T), cudaMemcpyHostToDevice, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_g, hg.data(), Bb * 3 * sizeof(T), cudaMemcpyHostToDevice, c.stream()));
+    };
+
+    // Healthy walkers must reject proposals into x > 0 (`|force| = 2e20`)
+    for (int t = 0; t < 8; ++t) {
+      gs.step(ctx, B_g, d_Rg.data(), gst, {}, {}, 555ULL, static_cast<std::uint64_t>(t),
+              false, false, toxic_gpu_vg);
+      const auto cur = download_as_f64(ctx, d_Rg, B_g * 3);
+      for (std::size_t b = 0; b < B_g; ++b) CHECK_TRUE(cur[3 * b + 0] <= 0.0);
+    }
+
+    // Corrupted walkers starting in x > 0 must escape to x <= 0
+    for (std::size_t b = 0; b < B_g; ++b) h_R[3 * b + 0] = T(0.05);
+    d_Rg.upload(h_R.data(), h_R.size(), ctx.stream());
+    gst.invalidate_cache();
+    for (int t = 0; t < 10; ++t) {
+      gs.step(ctx, B_g, d_Rg.data(), gst, {}, {}, 777ULL, static_cast<std::uint64_t>(t),
+              false, false, toxic_gpu_vg);
+    }
+    const auto esc = download_as_f64(ctx, d_Rg, B_g * 3);
+    for (std::size_t b = 0; b < B_g; ++b) CHECK_TRUE(esc[3 * b + 0] <= 0.0);
+    std::printf("  [GpuSampler UNR-GHMC shock+singularity %s] PASSED\n", tag);
   }
 
   // Verify PBC cell wrapping (`s in [0, 1)^3`) under triclinic lattice + `UNR-MALA`!

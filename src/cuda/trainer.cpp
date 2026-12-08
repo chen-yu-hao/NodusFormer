@@ -2158,7 +2158,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
       }
       st.opt = ekspring_->step_from_subsample(
           ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
-          lstats.energy_mean, lstats.energy_var, /*skip_eigen_refresh=*/false,
+          lstats.energy_mean, lstats.clipped_energy_var, /*skip_eigen_refresh=*/false,
           /*d_O_oos_r_x_p=*/{}, r_oos, oos_log_psi_fn, sub_log_psi_fn, reusable_scores);
       sampler_state_.invalidate_cache();
     }
