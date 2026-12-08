@@ -1199,6 +1199,41 @@ __global__ void eval_jastrow_primal_kernel(std::size_t B_c,
 }
 
 template <typename T>
+__device__ __forceinline__ void jas_atomic_add(T* addr, T val) {
+  if constexpr (std::is_same_v<T, float>) {
+    atomicAdd(addr, val);
+  } else {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 600)
+    atomicAdd(addr, val);
+#else
+    unsigned long long int* address_as_ull = reinterpret_cast<unsigned long long int*>(addr);
+    unsigned long long int old = *address_as_ull, assumed;
+    do {
+      assumed = old;
+      old = atomicCAS(address_as_ull, assumed,
+                      __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+#endif
+  }
+}
+
+__device__ __forceinline__ void unpack_upair_jas_fast_dev(std::size_t p,
+                                                          std::size_t ne,
+                                                          std::size_t& i_out,
+                                                          std::size_t& j_out) {
+  const std::size_t n_up = (ne * (ne - 1)) >> 1;
+  const std::size_t q = n_up - 1 - p;
+  const float s = sqrtf(static_cast<float>((q << 3) + 1));
+  std::size_t k = static_cast<std::size_t>(fmaxf((s - 1.0f) * 0.5f, 0.0f));
+  while (((k + 1) * (k + 2)) >> 1 <= q) ++k;
+  while ((k * (k + 1)) >> 1 > q) --k;
+  const std::size_t i = ne - 2 - k;
+  const std::size_t row_start = (i * (2 * ne - 1 - i)) >> 1;
+  i_out = i;
+  j_out = p - row_start + i + 1;
+}
+
+template <typename T>
 __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
                                               GpuJastrowParams jp,
                                               const T* params,
@@ -1206,16 +1241,35 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
                                               const T* metric_chol_LT,
                                               T* log_abs_inout,
                                               T* grad_r_inout,
-                                              T* lap_r_inout) {
-  const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B_c || !jp.enabled) return;
-  const int tid = static_cast<int>(threadIdx.x);
-
+                                              T* lap_r_inout,
+                                              bool use_smem) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.y);
   const int ne = jp.nelec;
+  if (b >= B_c || !jp.enabled || ne < 2) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t ne_sz = static_cast<std::size_t>(ne);
   const int na = jp.n_alpha;
-  const std::size_t D = static_cast<std::size_t>(3 * ne);
-  const std::size_t npairs = static_cast<std::size_t>(ne * ne);
-  constexpr int kMaxJastrowNelec = 128;
+  const std::size_t D = 3 * ne_sz;
+  const std::size_t n_upairs = (ne_sz * (ne_sz - 1)) >> 1;
+  const std::size_t pb = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t n_pb = static_cast<std::size_t>(gridDim.x);
+  const std::size_t pair_start = pb * 128 + static_cast<std::size_t>(tid);
+  const std::size_t pair_stride = n_pb * 128;
+
+  extern __shared__ unsigned char jas_smem_raw[];
+  T* grad_smem = reinterpret_cast<T*>(jas_smem_raw);
+  __shared__ double s_val[4];
+  __shared__ double s_lap[4];
+
+  const bool need_grad = (grad_r_inout != nullptr);
+  const bool need_lap = (lap_r_inout != nullptr);
+  const bool use_buf = need_grad && use_smem;
+  if (use_buf) {
+    for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
+      grad_smem[d] = T(0);
+    }
+  }
+  __syncthreads();
 
   if constexpr (std::is_same_v<T, float>) {
     if (!jp.pbc_enabled && metric_chol_LT == nullptr && jp.enabled == 1) {
@@ -1223,47 +1277,18 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
       const float a_par_f = fabsf(params[jp.off_ee_par]);
       const float ca2_par = 0.25f * a_par_f * a_par_f;
       const float ca2_anti = 0.50f * a_anti_f * a_anti_f;
-      const bool need_grad = (grad_r_inout != nullptr);
-      const bool need_lap = (lap_r_inout != nullptr);
-      const bool use_buf_f = need_grad && (ne <= kMaxJastrowNelec);
-      __shared__ float grad_acc_f[3 * kMaxJastrowNelec];
-      __shared__ float s_val_f[4];
-      __shared__ float s_lap_f[4];
-      if (use_buf_f) {
-        for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) grad_acc_f[d] = 0.0f;
-      }
-      __syncthreads();
 
-      float j_val_f = 0.0f;
-      float j_lap_f = 0.0f;
+      double j_val_d = 0.0;
+      double j_lap_d = 0.0;
       float* gr_out_f = need_grad ? (grad_r_inout + b * D) : nullptr;
-      const std::size_t n_upairs = static_cast<std::size_t>((ne * (ne - 1)) / 2);
-      for (std::size_t up = static_cast<std::size_t>(tid); up < n_upairs; up += 128) {
-        const double nf = static_cast<double>(ne);
-        const double b_q = 2.0 * nf - 1.0;
-        int i = static_cast<int>(floor(
-            0.5 * (b_q - sqrt(fmax(b_q * b_q - 8.0 * static_cast<double>(up), 0.0)))));
-        while ((static_cast<std::size_t>(i + 1) *
-                (2 * static_cast<std::size_t>(ne) - static_cast<std::size_t>(i) - 2)) /
-                   2 <=
-               up) {
-          ++i;
-        }
-        while (i > 0 &&
-               (static_cast<std::size_t>(i) *
-                (2 * static_cast<std::size_t>(ne) - static_cast<std::size_t>(i) - 1)) /
-                       2 >
-                   up) {
-          --i;
-        }
-        const std::size_t row_s =
-            (static_cast<std::size_t>(i) *
-             (2 * static_cast<std::size_t>(ne) - static_cast<std::size_t>(i) - 1)) /
-            2;
-        const int j = i + 1 + static_cast<int>(up - row_s);
+      for (std::size_t up = pair_start; up < n_upairs; up += pair_stride) {
+        std::size_t iu = 0, ju = 0;
+        unpack_upair_jas_fast_dev(up, ne_sz, iu, ju);
+        const int i = static_cast<int>(iu);
+        const int j = static_cast<int>(ju);
 
-        const float* ri = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i)) * 3;
-        const float* rj = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 3;
+        const float* ri = R + (b * ne_sz + iu) * 3;
+        const float* rj = R + (b * ne_sz + ju) * 3;
         const float ux = rj[0] - ri[0];
         const float uy = rj[1] - ri[1];
         const float uz = rj[2] - ri[2];
@@ -1272,70 +1297,71 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
         const float alpha = same_spin ? a_par_f : a_anti_f;
         const float ca2 = same_spin ? ca2_par : ca2_anti;
         const float inv_apr = 1.0f / (alpha + r);
-        j_val_f -= ca2 * inv_apr;
+        j_val_d -= static_cast<double>(ca2 * inv_apr);
         if (need_grad || need_lap) {
           const float inv_r = (r > 1.0e-20f) ? (1.0f / r) : 0.0f;
           const float inv_apr2 = inv_apr * inv_apr;
           const float df = ca2 * inv_apr2;
-          if (need_lap) {
+          if (need_lap && r > 1.0e-20f) {
             const float d2f = -2.0f * ca2 * inv_apr2 * inv_apr;
-            j_lap_f += (r > 1.0e-20f) ? (2.0f * (df * 2.0f * inv_r + d2f)) : 0.0f;
+            j_lap_d += static_cast<double>(2.0f * (df * 2.0f * inv_r + d2f));
           }
           if (need_grad && r > 1.0e-20f) {
             const float s = df * inv_r;
             const float gz0 = s * ux, gz1 = s * uy, gz2 = s * uz;
-            if (use_buf_f) {
-              atomicAdd(&grad_acc_f[3 * j + 0], gz0);
-              atomicAdd(&grad_acc_f[3 * j + 1], gz1);
-              atomicAdd(&grad_acc_f[3 * j + 2], gz2);
-              atomicAdd(&grad_acc_f[3 * i + 0], -gz0);
-              atomicAdd(&grad_acc_f[3 * i + 1], -gz1);
-              atomicAdd(&grad_acc_f[3 * i + 2], -gz2);
+            if (use_buf) {
+              atomicAdd(&grad_smem[3 * ju + 0], gz0);
+              atomicAdd(&grad_smem[3 * ju + 1], gz1);
+              atomicAdd(&grad_smem[3 * ju + 2], gz2);
+              atomicAdd(&grad_smem[3 * iu + 0], -gz0);
+              atomicAdd(&grad_smem[3 * iu + 1], -gz1);
+              atomicAdd(&grad_smem[3 * iu + 2], -gz2);
             } else {
-              atomicAdd(&gr_out_f[3 * j + 0], gz0);
-              atomicAdd(&gr_out_f[3 * j + 1], gz1);
-              atomicAdd(&gr_out_f[3 * j + 2], gz2);
-              atomicAdd(&gr_out_f[3 * i + 0], -gz0);
-              atomicAdd(&gr_out_f[3 * i + 1], -gz1);
-              atomicAdd(&gr_out_f[3 * i + 2], -gz2);
+              atomicAdd(&gr_out_f[3 * ju + 0], gz0);
+              atomicAdd(&gr_out_f[3 * ju + 1], gz1);
+              atomicAdd(&gr_out_f[3 * ju + 2], gz2);
+              atomicAdd(&gr_out_f[3 * iu + 0], -gz0);
+              atomicAdd(&gr_out_f[3 * iu + 1], -gz1);
+              atomicAdd(&gr_out_f[3 * iu + 2], -gz2);
             }
           }
         }
       }
       for (int off = 16; off > 0; off >>= 1) {
-        j_val_f += __shfl_xor_sync(0xffffffffu, j_val_f, off);
-        j_lap_f += __shfl_xor_sync(0xffffffffu, j_lap_f, off);
+        j_val_d += __shfl_xor_sync(0xffffffffu, j_val_d, off);
+        j_lap_d += __shfl_xor_sync(0xffffffffu, j_lap_d, off);
       }
       if ((tid & 31) == 0) {
-        s_val_f[tid >> 5] = j_val_f;
-        s_lap_f[tid >> 5] = j_lap_f;
+        s_val[tid >> 5] = j_val_d;
+        s_lap[tid >> 5] = j_lap_d;
       }
       __syncthreads();
       if (tid == 0) {
-        if (log_abs_inout != nullptr) {
-          log_abs_inout[b] += s_val_f[0] + s_val_f[1] + s_val_f[2] + s_val_f[3];
-        }
-        if (lap_r_inout != nullptr) {
-          lap_r_inout[b] += s_lap_f[0] + s_lap_f[1] + s_lap_f[2] + s_lap_f[3];
+        const float tot_val = static_cast<float>(s_val[0] + s_val[1] + s_val[2] + s_val[3]);
+        const float tot_lap = static_cast<float>(s_lap[0] + s_lap[1] + s_lap[2] + s_lap[3]);
+        if (n_pb == 1) {
+          if (log_abs_inout != nullptr) log_abs_inout[b] += tot_val;
+          if (lap_r_inout != nullptr) lap_r_inout[b] += tot_lap;
+        } else {
+          if (log_abs_inout != nullptr && tot_val != 0.0f) atomicAdd(&log_abs_inout[b], tot_val);
+          if (lap_r_inout != nullptr && tot_lap != 0.0f) atomicAdd(&lap_r_inout[b], tot_lap);
         }
       }
-      if (use_buf_f) {
-        for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
-          gr_out_f[d] += grad_acc_f[d];
+      if (use_buf) {
+        if (n_pb == 1) {
+          for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
+            gr_out_f[d] += grad_smem[d];
+          }
+        } else {
+          for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
+            const float gv = grad_smem[d];
+            if (gv != 0.0f) atomicAdd(&gr_out_f[d], gv);
+          }
         }
       }
       return;
     }
   }
-
-  const bool use_buf = (grad_r_inout != nullptr) && (ne <= kMaxJastrowNelec);
-  __shared__ double grad_acc[3 * kMaxJastrowNelec];
-  __shared__ double s_val[4];
-  __shared__ double s_lap[4];
-  if (use_buf) {
-    for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) grad_acc[d] = 0.0;
-  }
-  __syncthreads();
 
   const bool is_spatial = (jp.enabled == 2);
   const double a_iso = is_spatial ? fabs(static_cast<double>(params[jp.off_ee_iso])) : 0.0;
@@ -1344,15 +1370,16 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
 
   double j_val = 0.0;
   double j_lap = 0.0;
-  T* gr_out = (grad_r_inout != nullptr) ? (grad_r_inout + b * D) : nullptr;
+  T* gr_out = need_grad ? (grad_r_inout + b * D) : nullptr;
 
-  for (std::size_t p = static_cast<std::size_t>(tid); p < npairs; p += 128) {
-    const int i = static_cast<int>(p / static_cast<std::size_t>(ne));
-    const int j = static_cast<int>(p % static_cast<std::size_t>(ne));
-    if (j <= i) continue;
+  for (std::size_t up = pair_start; up < n_upairs; up += pair_stride) {
+    std::size_t iu = 0, ju = 0;
+    unpack_upair_jas_fast_dev(up, ne_sz, iu, ju);
+    const int i = static_cast<int>(iu);
+    const int j = static_cast<int>(ju);
     const bool i_up = (i < na);
-    const T* ri = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i)) * 3;
-    const T* rj = R + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 3;
+    const T* ri = R + (b * ne_sz + iu) * 3;
+    const T* rj = R + (b * ne_sz + ju) * 3;
     const double u_val[3] = {static_cast<double>(rj[0]) - static_cast<double>(ri[0]),
                              static_cast<double>(rj[1]) - static_cast<double>(ri[1]),
                              static_cast<double>(rj[2]) - static_cast<double>(ri[2])};
@@ -1367,10 +1394,8 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
       u_grad[2][2] = 1.0;
     } else {
       custom_metric = true;
-      const T* Li =
-          metric_chol_LT + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(i)) * 9;
-      const T* Lj =
-          metric_chol_LT + (b * static_cast<std::size_t>(ne) + static_cast<std::size_t>(j)) * 9;
+      const T* Li = metric_chol_LT + (b * ne_sz + iu) * 9;
+      const T* Lj = metric_chol_LT + (b * ne_sz + ju) * 9;
 #pragma unroll
       for (int a = 0; a < 3; ++a) {
 #pragma unroll
@@ -1436,31 +1461,36 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
     const double lap_z = df * lap_r + d2f * gr_norm2;
 
     auto add_grad = [&](std::size_t idx, double delta) {
+      const T d_t = static_cast<T>(delta);
       if (use_buf) {
-        atomicAdd(&grad_acc[idx], delta);
+        jas_atomic_add(&grad_smem[idx], d_t);
       } else if (gr_out != nullptr) {
-        atomicAdd(&gr_out[idx], static_cast<T>(delta));
+        jas_atomic_add(&gr_out[idx], d_t);
       }
     };
 
     if (!custom_metric) {
-      add_grad(static_cast<std::size_t>(3 * j + 0), gz0);
-      add_grad(static_cast<std::size_t>(3 * j + 1), gz1);
-      add_grad(static_cast<std::size_t>(3 * j + 2), gz2);
-      add_grad(static_cast<std::size_t>(3 * i + 0), -gz0);
-      add_grad(static_cast<std::size_t>(3 * i + 1), -gz1);
-      add_grad(static_cast<std::size_t>(3 * i + 2), -gz2);
+      if (need_grad) {
+        add_grad(3 * ju + 0, gz0);
+        add_grad(3 * ju + 1, gz1);
+        add_grad(3 * ju + 2, gz2);
+        add_grad(3 * iu + 0, -gz0);
+        add_grad(3 * iu + 1, -gz1);
+        add_grad(3 * iu + 2, -gz2);
+      }
       j_lap += 2.0 * lap_z;
     } else if (!pm.fallback_zero) {
-      const double gd0 = pm.C_inv_T[0] * gz0 + pm.C_inv_T[1] * gz1 + pm.C_inv_T[2] * gz2;
-      const double gd1 = pm.C_inv_T[4] * gz1 + pm.C_inv_T[5] * gz2;
-      const double gd2 = pm.C_inv_T[8] * gz2;
+      if (need_grad) {
+        const double gd0 = pm.C_inv_T[0] * gz0 + pm.C_inv_T[1] * gz1 + pm.C_inv_T[2] * gz2;
+        const double gd1 = pm.C_inv_T[4] * gz1 + pm.C_inv_T[5] * gz2;
+        const double gd2 = pm.C_inv_T[8] * gz2;
 #pragma unroll
-      for (int a = 0; a < 3; ++a) {
-        add_grad(static_cast<std::size_t>(3 * j + a),
-                 pm.Lj_T[3 * a + 0] * gd0 + pm.Lj_T[3 * a + 1] * gd1 + pm.Lj_T[3 * a + 2] * gd2);
-        add_grad(static_cast<std::size_t>(3 * i + a),
-                 -(pm.Li_T[3 * a + 0] * gd0 + pm.Li_T[3 * a + 1] * gd1 + pm.Li_T[3 * a + 2] * gd2));
+        for (int a = 0; a < 3; ++a) {
+          add_grad(3 * ju + static_cast<std::size_t>(a),
+                   pm.Lj_T[3 * a + 0] * gd0 + pm.Lj_T[3 * a + 1] * gd1 + pm.Lj_T[3 * a + 2] * gd2);
+          add_grad(3 * iu + static_cast<std::size_t>(a),
+                   -(pm.Li_T[3 * a + 0] * gd0 + pm.Li_T[3 * a + 1] * gd1 + pm.Li_T[3 * a + 2] * gd2));
+        }
       }
       j_lap += lap_z;
     }
@@ -1479,16 +1509,32 @@ __global__ void eval_jastrow_jet_accum_kernel(std::size_t B_c,
   if (tid == 0) {
     const double tot_val = s_val[0] + s_val[1] + s_val[2] + s_val[3];
     const double tot_lap = s_lap[0] + s_lap[1] + s_lap[2] + s_lap[3];
-    if (log_abs_inout != nullptr) {
-      log_abs_inout[b] = static_cast<T>(static_cast<double>(log_abs_inout[b]) + tot_val);
-    }
-    if (lap_r_inout != nullptr) {
-      lap_r_inout[b] = static_cast<T>(static_cast<double>(lap_r_inout[b]) + tot_lap);
+    if (n_pb == 1) {
+      if (log_abs_inout != nullptr) {
+        log_abs_inout[b] = static_cast<T>(static_cast<double>(log_abs_inout[b]) + tot_val);
+      }
+      if (lap_r_inout != nullptr) {
+        lap_r_inout[b] = static_cast<T>(static_cast<double>(lap_r_inout[b]) + tot_lap);
+      }
+    } else {
+      if (log_abs_inout != nullptr && tot_val != 0.0) {
+        jas_atomic_add(&log_abs_inout[b], static_cast<T>(tot_val));
+      }
+      if (lap_r_inout != nullptr && tot_lap != 0.0) {
+        jas_atomic_add(&lap_r_inout[b], static_cast<T>(tot_lap));
+      }
     }
   }
   if (use_buf && gr_out != nullptr) {
-    for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
-      gr_out[d] = static_cast<T>(static_cast<double>(gr_out[d]) + grad_acc[d]);
+    if (n_pb == 1) {
+      for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
+        gr_out[d] = static_cast<T>(static_cast<double>(gr_out[d]) + static_cast<double>(grad_smem[d]));
+      }
+    } else {
+      for (std::size_t d = static_cast<std::size_t>(tid); d < D; d += 128) {
+        const T gv = grad_smem[d];
+        if (gv != T(0)) jas_atomic_add(&gr_out[d], gv);
+      }
     }
   }
 }
@@ -1906,11 +1952,46 @@ void cuda_eval_jastrow_jet_accum_batch(CudaContext& ctx,
                                        T* d_log_abs_inout,
                                        T* d_grad_r_inout,
                                        T* d_lap_r_inout) {
-  if (B_c == 0 || !jp.enabled) return;
-  eval_jastrow_jet_accum_kernel<T>
-      <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
-          B_c, jp, d_params, d_R_b_x_3ne, d_metric_chol_LT, d_log_abs_inout, d_grad_r_inout,
-          d_lap_r_inout);
+  if (B_c == 0 || !jp.enabled || jp.nelec < 2) return;
+  const std::size_t ne_sz = static_cast<std::size_t>(jp.nelec);
+  const std::size_t D = 3 * ne_sz;
+  const std::size_t n_upairs = (ne_sz * (ne_sz - 1)) >> 1;
+
+  const std::size_t max_pb = std::max<std::size_t>(1, (n_upairs + 7) / 8);
+  const std::size_t target_pb = (432 + B_c - 1) / B_c;
+  const std::size_t work_pb = (n_upairs + 1023) / 1024;
+  const std::size_t pair_blocks =
+      std::min(max_pb, std::max(std::size_t{1}, std::max(target_pb, work_pb)));
+
+  const std::size_t want_smem = (d_grad_r_inout != nullptr) ? (D * sizeof(T)) : 0;
+  const std::size_t max_optin_smem =
+      (ctx.props().shared_mem_per_block_optin > 64)
+          ? (ctx.props().shared_mem_per_block_optin - 64)
+          : (48 * 1024 - 64);
+  const std::size_t default_smem =
+      (ctx.props().shared_mem_per_block > 64)
+          ? (ctx.props().shared_mem_per_block - 64)
+          : (48 * 1024 - 64);
+  const bool use_smem = (d_grad_r_inout != nullptr) && (want_smem <= max_optin_smem);
+  const std::size_t smem_bytes = use_smem ? want_smem : 0;
+  if (use_smem && smem_bytes > default_smem) {
+    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+        eval_jastrow_jet_accum_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem_bytes)));
+  }
+
+  constexpr std::size_t kMaxGridY = 32768;
+  for (std::size_t b0 = 0; b0 < B_c; b0 += kMaxGridY) {
+    const std::size_t b_sub = std::min<std::size_t>(kMaxGridY, B_c - b0);
+    const dim3 grid(static_cast<unsigned int>(pair_blocks), static_cast<unsigned int>(b_sub));
+    eval_jastrow_jet_accum_kernel<T><<<grid, 128, smem_bytes, ctx.stream()>>>(
+        b_sub, jp, d_params, d_R_b_x_3ne + b0 * D,
+        (d_metric_chol_LT != nullptr) ? (d_metric_chol_LT + b0 * ne_sz * 9) : nullptr,
+        (d_log_abs_inout != nullptr) ? (d_log_abs_inout + b0) : nullptr,
+        (d_grad_r_inout != nullptr) ? (d_grad_r_inout + b0 * D) : nullptr,
+        (d_lap_r_inout != nullptr) ? (d_lap_r_inout + b0) : nullptr,
+        use_smem);
+  }
 }
 
 template <typename T>
