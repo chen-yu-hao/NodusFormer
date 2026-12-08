@@ -2323,6 +2323,99 @@ void test_point_group_symmetry_constraints() {
   }
 }
 
+void test_unr_ghmc_shock_absorber_and_singularity_guard() {
+  std::cout << "[test] 6. UNR-GHMC defaults, moving-node shock absorber & fp32 singularity guard...\n";
+  Hydrogen1sWavefunction h1s(1.0);
+
+  // 6A. Co-designed 1-step Metropolized UNR-GHMC defaults & fixed-param bit-identical shock absorber
+  {
+    SamplerConfig cfg;
+    cfg.kernel = SamplerKernel::kUnrGhmc;
+    cfg.steps = 0;
+    cfg.adapt_mode = AdaptMode::kNone;
+    QmcSampler sampler(cfg);
+    CHECK_NEAR(sampler.effective_momentum_persistence(), 0.70, 1.0e-12, "UNR-GHMC default persistence");
+    CHECK_NEAR(sampler.effective_target_pmove(), 0.68, 1.0e-12, "UNR-GHMC default target_pmove");
+    CHECK_TRUE(sampler.effective_metric_drift(), "UNR-GHMC default metric_drift");
+    CHECK_NEAR(cfg.unr_max_global_drift_norm, 1.5, 1.0e-12, "Tightened default max_global_drift_norm");
+
+    constexpr std::size_t B = 16;
+    core::Tensor<double> walkers({B, 3}, false);
+    core::PCG64 rng(777ULL, 1ULL);
+    rng.fill_normal(walkers.data(), walkers.size(), 0.0, 0.8);
+    SamplerState st = init_sampler_state(B, 0.5, 0.5, sampler.effective_target_pmove(), 3, true);
+    sampler.step(h1s, walkers.matrix_view(), st, 10ULL, 0ULL);
+    CHECK_TRUE(st.has_momentum && st.has_prev_log_psi, "GHMC initialized momentum & log_psi_prev");
+    const std::vector<double> mom_before = st.momentum;
+
+    // Same params -> centered_dlp == 0 -> c_w == 1.0 bit-for-bit!
+    sampler.step(h1s, walkers.matrix_view(), st, 10ULL, 1ULL);
+    for (std::size_t i = 0; i < mom_before.size(); ++i) {
+      CHECK_TRUE(st.momentum[i] == mom_before[i], "Fixed-param GHMC shock absorber is bit-identical");
+    }
+
+    // Perturb walker 0's previous log_psi by 3.0 (moving node) -> walker 0 momentum thermalized.
+    st.log_psi_prev[0] -= 3.0;
+    sampler.step(h1s, walkers.matrix_view(), st, 10ULL, 2ULL);
+    double diff0 = 0.0;
+    for (int k = 0; k < 3; ++k) diff0 += std::abs(st.momentum[k] - mom_before[k]);
+    CHECK_TRUE(diff0 > 1.0e-3, "Moving-node shock absorber refreshes impacted walker momentum");
+  }
+
+  // 6B. `|force| >= 1e15` fp32 overflow guard & `~state_1_ok` 1-substep singularity escape
+  {
+    SpatialValueAndGradFn toxic_vg = [](core::ConstMatrixView R, double* grad_out, core::Arena&) -> PsiVal {
+      const double x = R(0, 0), y = R(0, 1), z = R(0, 2);
+      const double r = std::sqrt(x * x + y * y + z * z + 1.0e-12);
+      if (x > 0.0) {
+        grad_out[0] = 1.0e20;
+        grad_out[1] = 0.0;
+        grad_out[2] = 0.0;
+      } else {
+        grad_out[0] = -x / r;
+        grad_out[1] = -y / r;
+        grad_out[2] = -z / r;
+      }
+      return PsiVal{1.0, -r, false};
+    };
+
+    SamplerConfig cfg;
+    cfg.kernel = SamplerKernel::kUnrGhmc;
+    cfg.steps = 1;
+    cfg.adapt_mode = AdaptMode::kNone;
+    QmcSampler sampler(cfg, toxic_vg);
+
+    constexpr std::size_t B = 64;
+    core::Tensor<double> walkers({B, 3}, false);
+    for (std::size_t b = 0; b < B; ++b) {
+      walkers(b, 0) = -1.0;
+      walkers(b, 1) = 0.0;
+      walkers(b, 2) = 0.0;
+    }
+    SamplerState st = init_sampler_state(B, 1.5, 1.5, 0.68, 3, true);
+    for (int t = 0; t < 10; ++t) {
+      sampler.step(h1s, walkers.matrix_view(), st, 999ULL, static_cast<std::uint64_t>(t));
+      for (std::size_t b = 0; b < B; ++b) {
+        CHECK_TRUE(walkers(b, 0) <= 0.0, "Sampler must reject proposals with |force| >= 1e15");
+      }
+    }
+
+    for (std::size_t b = 0; b < B; ++b) {
+      walkers(b, 0) = 0.05;
+      walkers(b, 1) = 0.0;
+      walkers(b, 2) = 0.0;
+    }
+    for (int t = 0; t < 10; ++t) {
+      sampler.step(h1s, walkers.matrix_view(), st, 1234ULL, static_cast<std::uint64_t>(t));
+    }
+    int escaped = 0;
+    for (std::size_t b = 0; b < B; ++b) {
+      if (walkers(b, 0) <= 0.0) ++escaped;
+    }
+    CHECK_TRUE(escaped == static_cast<int>(B), "All corrupted walkers must escape |force| >= 1e15 singularity");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2332,6 +2425,7 @@ int main() {
     test_pretrainer();
     test_anchors_dpp_guiding_and_stiefel_maxmin();
     test_point_group_symmetry_constraints();
+    test_unr_ghmc_shock_absorber_and_singularity_guard();
   } catch (const std::exception& e) {
     std::cerr << "[FATAL EXCEPTION] " << e.what() << "\n";
     return 1;

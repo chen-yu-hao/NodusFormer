@@ -118,13 +118,13 @@ struct McmcConfig {
   bool scale_by_nuclear_distance = false;
   std::string kernel = "legacy";           ///< `"legacy"|"rwmh"|"multiscale_rwmh"|"unr_mala"|"unr_ghmc"|"single_electron"|"hybrid"`
   std::string adapt_mode = "dual_averaging";///< `"dual_averaging"|"robbins_monro"|"legacy"|"none"`
-  double target_acceptance = 0.0;          ///< `<= 0` -> auto (`0.65` GHMC, `0.574` MALA/hybrid, `0.42` MS-RWMH, `0.50` RWMH/SE)
+  double target_acceptance = 0.0;          ///< `<= 0` -> auto (`0.68` GHMC, `0.574` MALA/hybrid, `0.42` MS-RWMH, `0.50` RWMH/SE)
   std::string scale_mode = "softmin";      ///< `"none"|"softmin"|"min"|"harmonic"`
   double core_scale = 0.5;
   std::string drift_damping = "unr";       ///< `"unr"|"barker"|"tamed"|"clipped"`
-  double max_drift_norm = 2.5;
-  double momentum_persistence = 0.0;       ///< `> 0` -> GHMC persistence; auto `0.65` for `"unr_ghmc"`
-  bool metric_drift = false;               ///< Optional Fokker-Planck `+2 grad log s` drift term
+  double max_drift_norm = 1.5;
+  double momentum_persistence = 0.0;       ///< `> 0` -> GHMC persistence; auto `0.70` for `"unr_ghmc"`
+  std::optional<bool> metric_drift;        ///< `nullopt` -> auto (`true` for `"unr_ghmc"`, `false` otherwise)
   int single_electron_steps = 0;
   int mtm_trials = 4;
   bool spin_sampling = false;

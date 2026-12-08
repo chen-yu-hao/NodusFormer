@@ -6415,6 +6415,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     blas::axpy<T>(ctx, P, T(1), d_delta_theta, d_params_inout);
     scale_copy_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
         d_v_raw, s_buf, d_velocity_.data(), P);
+    ++step_;
   } else {
     if (P > 0) {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(),
@@ -6425,7 +6426,6 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     st.nan_rolled_back = true;
   }
 
-  ++step_;
   return st;
 }
 

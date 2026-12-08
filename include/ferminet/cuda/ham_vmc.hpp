@@ -213,10 +213,12 @@ struct GpuSamplerState {
   DeviceBuffer<T> d_sign;
   DeviceBuffer<T> d_log_abs;
   DeviceBuffer<T> d_grad_r;
-  DeviceBuffer<double> d_momentum;  ///< `[B * D]` persistent GHMC momentum
+  DeviceBuffer<double> d_momentum;      ///< `[B * D]` persistent GHMC momentum
+  DeviceBuffer<double> d_log_psi_prev;  ///< `[B]` previous-step `log|Psi|` for cross-step shock absorber
   bool cache_valid = false;
   bool grad_cache_valid = false;
   bool momentum_valid = false;
+  bool has_prev_log_psi = false;
 
   void init(std::size_t batch_size,
             std::size_t coord_dim,
@@ -230,9 +232,11 @@ struct GpuSamplerState {
     d_log_abs.resize(batch_size);
     d_grad_r.resize(batch_size * coord_dim);
     d_momentum.resize(batch_size * coord_dim, true);
+    d_log_psi_prev.resize(batch_size, true);
     cache_valid = false;
     grad_cache_valid = false;
     momentum_valid = false;
+    has_prev_log_psi = false;
   }
 
   void invalidate_cache() noexcept {
@@ -266,6 +270,7 @@ class GpuSampler {
   const GpuSamplerOptions& options() const noexcept { return opts_; }
   double effective_target_pmove() const noexcept { return eff_target_pmove_; }
   double effective_momentum_persistence() const noexcept { return eff_persistence_; }
+  bool effective_metric_drift() const noexcept { return eff_metric_drift_; }
 
   void wrap_to_cell_batch(CudaContext& ctx, std::size_t batch_size, T* d_walkers_b_x_d) const;
 
@@ -288,6 +293,7 @@ class GpuSampler {
   vmc::LocalScaleConfig eff_scale_;
   double eff_target_pmove_ = 0.50;
   double eff_persistence_ = 0.0;
+  bool eff_metric_drift_ = false;
   std::unique_ptr<Impl> impl_;
 
   void upload_geometry();
@@ -302,6 +308,7 @@ struct GpuLossStats {
   double energy_var = 0.0;
   double energy_std = 0.0;
   double clipped_energy_mean = 0.0;
+  double clipped_energy_var = 0.0;
   double diff_center = 0.0;
 };
 

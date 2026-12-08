@@ -847,9 +847,12 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "mcmc.scale_mode") cfg.mcmc.scale_mode = raw_val;
   else if (key == "mcmc.core_scale") cfg.mcmc.core_scale = as_dbl();
   else if (key == "mcmc.drift_damping") cfg.mcmc.drift_damping = raw_val;
-  else if (key == "mcmc.max_drift_norm") cfg.mcmc.max_drift_norm = as_dbl();
-  else if (key == "mcmc.momentum_persistence") cfg.mcmc.momentum_persistence = as_dbl();
-  else if (key == "mcmc.metric_drift") cfg.mcmc.metric_drift = as_bool();
+  else if (key == "mcmc.max_drift_norm" || key == "mcmc.unr_max_global_drift_norm") cfg.mcmc.max_drift_norm = as_dbl();
+  else if (key == "mcmc.momentum_persistence" || key == "mcmc.unr_momentum_persistence") cfg.mcmc.momentum_persistence = as_dbl();
+  else if (key == "mcmc.metric_drift" || key == "mcmc.unr_metric_drift") {
+    if (raw_val == "null" || raw_val == "None" || raw_val == "auto") cfg.mcmc.metric_drift.reset();
+    else cfg.mcmc.metric_drift = as_bool();
+  }
   else if (key == "mcmc.single_electron_steps") cfg.mcmc.single_electron_steps = as_int();
   else if (key == "mcmc.mtm_trials") cfg.mcmc.mtm_trials = as_int();
   else if (key == "smc.enabled") cfg.smc.enabled = as_bool();
@@ -1169,6 +1172,10 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     return;
   }
 
+  if (v.type == JsonVal::kNull && (prefix == "mcmc.metric_drift" || prefix == "mcmc.unr_metric_drift")) {
+    cfg.mcmc.metric_drift.reset();
+    return;
+  }
   if (v.type == JsonVal::kObj) {
     for (const auto& kv : v.obj) {
       const std::string sub = prefix.empty() ? kv.first : (prefix + "." + kv.first);
@@ -1257,7 +1264,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"drift_damping\": " << json_escape(mcmc.drift_damping)
     << ", \"max_drift_norm\": " << mcmc.max_drift_norm
     << ", \"momentum_persistence\": " << mcmc.momentum_persistence
-    << ", \"metric_drift\": " << (mcmc.metric_drift ? "true" : "false")
+    << ", \"metric_drift\": "
+    << (mcmc.metric_drift.has_value() ? (*mcmc.metric_drift ? "true" : "false") : "null")
     << ", \"single_electron_steps\": " << mcmc.single_electron_steps
     << ", \"mtm_trials\": " << mcmc.mtm_trials
     << ", \"scale_by_nuclear_distance\": " << (mcmc.scale_by_nuclear_distance ? "true" : "false")
