@@ -1456,8 +1456,11 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
   const std::size_t nn = ne * ne;
   const std::size_t nr = ne * rank;
 
-  // Keep peak sub-batch arena scratch bounded (~45-95 MB) regardless of `B_c`.
-  const std::size_t max_w_tile = (ne >= 240) ? 2 : ((ne >= 140) ? 4 : 8);
+  // Keep peak sub-batch arena scratch bounded (~70-160 MB) while saturating GPU SMs
+  // even when caller tiles `k_tot` (e.g. `k_len = 4`).
+  const std::size_t target_mats = (ne >= 240) ? 64 : ((ne >= 140) ? 96 : 128);
+  const std::size_t max_w_tile =
+      std::max<std::size_t>(1, (target_mats + k_tot - 1) / std::max<std::size_t>(1, k_tot));
   const std::size_t ec_tile_cap = (ne >= 240) ? 64 : ((ne >= 140) ? 128 : 256);
 
   for (std::size_t w0 = 0; w0 < B_c; w0 += max_w_tile) {
