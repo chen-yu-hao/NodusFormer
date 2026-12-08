@@ -36,15 +36,6 @@ __device__ __forceinline__ int warp_sum_i32(int v) {
 }
 
 template <typename T>
-__device__ __forceinline__ T sl_fabs(T x) {
-  if constexpr (std::is_same_v<T, float>) {
-    return fabsf(x);
-  } else {
-    return fabs(x);
-  }
-}
-
-template <typename T>
 __device__ __forceinline__ T sl_fma(T a, T b, T c) {
   if constexpr (std::is_same_v<T, float>) {
     return fmaf(a, b, c);
@@ -192,9 +183,9 @@ inline void cublas_gemm_strided_batched_nn(CudaContext& ctx,
                                            float* d_c,
                                            int ldc,
                                            long long stride_c,
-                                           int batch_size) {
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
+                                           int batch_size,
+                                           float alpha = 1.0f,
+                                           float beta = 0.0f) {
   FERMINET_CUBLAS_CHECK(cublasSgemmStridedBatched(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, m, n, k,
                                                   &alpha, d_a, lda, stride_a, d_b, ldb, stride_b,
                                                   &beta, d_c, ldc, stride_c, batch_size));
@@ -213,9 +204,9 @@ inline void cublas_gemm_strided_batched_nn(CudaContext& ctx,
                                            double* d_c,
                                            int ldc,
                                            long long stride_c,
-                                           int batch_size) {
-  const double alpha = 1.0;
-  const double beta = 0.0;
+                                           int batch_size,
+                                           double alpha = 1.0,
+                                           double beta = 0.0) {
   FERMINET_CUBLAS_CHECK(cublasDgemmStridedBatched(ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, m, n, k,
                                                   &alpha, d_a, lda, stride_a, d_b, ldb, stride_b,
                                                   &beta, d_c, ldc, stride_c, batch_size));
@@ -233,6 +224,9 @@ __global__ __launch_bounds__(256) void equilibrate_and_prepare_lu_kernel(std::si
                                                                          T** __restrict__ lu_ptrs,
                                                                          T* __restrict__ inv_out,
                                                                          T** __restrict__ inv_ptrs,
+                                                                         int* __restrict__ pivots_init,
+                                                                         int* __restrict__ flips_init,
+                                                                         int* __restrict__ sing_init,
                                                                          int* __restrict__ e_row_out,
                                                                          int* __restrict__ e_col_out,
                                                                          int* __restrict__ log2_sum_out,
@@ -253,9 +247,15 @@ __global__ __launch_bounds__(256) void equilibrate_and_prepare_lu_kernel(std::si
   T* lu = lu_out + m * nn;
   const T* src = full_A + m * nn;
   if (tid == 0) {
-    lu_ptrs[m] = lu;
-    if (inv_ptrs != nullptr) {
-      inv_ptrs[m] = inv_out + m * nn;
+    if (lu_ptrs != nullptr) lu_ptrs[m] = lu;
+    if (inv_ptrs != nullptr) inv_ptrs[m] = inv_out + m * nn;
+    if (flips_init != nullptr) flips_init[m] = 0;
+    if (sing_init != nullptr) sing_init[m] = 0;
+  }
+  if (pivots_init != nullptr) {
+    int* piv_m = pivots_init + m * N;
+    for (std::size_t i = static_cast<std::size_t>(tid); i < N; i += 256) {
+      piv_m[i] = static_cast<int>(i);
     }
   }
 
@@ -377,6 +377,395 @@ __global__ __launch_bounds__(256) void equilibrate_and_prepare_lu_kernel(std::si
   }
 }
 
+// =============================================================================
+// High-Throughput Panel-Blocked (`NB=32` FP32, `NB=16` FP64) Row-Major Batched LU
+// + Blocked `SGEMM`/`DGEMM` Triangular Solve (`L U X = P`)
+// =============================================================================
+// Factors the tall-skinny `[N - k0, nb]` panel in bank-conflict-free shared memory with exact
+// row partial pivoting on `A`, applies the `nb` row interchanges to all off-panel columns coalesced,
+// and solves `L_11 U_12 = A_12` in registers so the trailing `A_22 -= L_21 * U_12` runs as ONE
+// full-throughput `cublas<S|D>gemmStridedBatched` call per panel!
+
+template <typename T, int NB>
+__global__ __launch_bounds__(256) void panel_lu_and_u12_smem_kernel(std::size_t M_mats,
+                                                                    std::size_t N,
+                                                                    std::size_t k0,
+                                                                    std::size_t nb,
+                                                                    T* __restrict__ lu_all,
+                                                                    int* __restrict__ pivots_all,
+                                                                    int* __restrict__ flips_inout,
+                                                                    int* __restrict__ sing_inout,
+                                                                    const int* __restrict__ state_in) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x);
+  if (m >= M_mats) return;
+  if (state_in[m] == 2) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const std::size_t nn = N * N;
+  const std::size_t rem_rows = N - k0;
+
+  T* lu = lu_all + m * nn;
+  int* piv = pivots_all + m * N;
+
+  extern __shared__ unsigned char smem_raw[];
+  T* s_panel = reinterpret_cast<T*>(smem_raw);  // `[rem_rows, NB + 1]`
+
+  __shared__ double s_max[8];
+  __shared__ int s_idx[8];
+  __shared__ int s_rel_piv[NB];
+  __shared__ int s_sing;
+  __shared__ int s_flips;
+
+  if (tid == 0) {
+    s_sing = sing_inout[m];
+    s_flips = 0;
+  }
+  __syncthreads();
+
+  // If an earlier panel hit an exact singular pivot, sanitize this panel + row block to identity.
+  if (s_sing != 0) {
+    for (std::size_t r = static_cast<std::size_t>(warp_id); r < rem_rows; r += 8) {
+      for (std::size_t c = static_cast<std::size_t>(lane); c < nb; c += 32) {
+        lu[(k0 + r) * N + (k0 + c)] = (r == c) ? T(1) : T(0);
+      }
+    }
+    for (std::size_t col = k0 + nb + static_cast<std::size_t>(tid); col < N; col += 256) {
+      for (std::size_t i = 0; i < nb; ++i) {
+        lu[(k0 + i) * N + col] = T(0);
+      }
+    }
+    return;
+  }
+
+  // 1. Coalesced load of `[rem_rows, nb]` panel into bank-conflict-free `s_panel[rem_rows][NB + 1]`.
+  const std::size_t panel_elems = rem_rows * nb;
+  for (std::size_t idx = static_cast<std::size_t>(tid); idx < panel_elems; idx += 256) {
+    const std::size_t r = idx / nb;
+    const std::size_t c = idx % nb;
+    s_panel[r * (NB + 1) + c] = lu[(k0 + r) * N + (k0 + c)];
+  }
+  __syncthreads();
+
+  constexpr double kAbsThresh = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
+
+  // 2. In-SMEM panel LU factorization with exact row partial pivoting (`j = 0..nb-1`).
+  for (std::size_t j = 0; j < nb; ++j) {
+    double best_v = -1.0;
+    int best_r = static_cast<int>(j);
+    for (std::size_t r = j + static_cast<std::size_t>(tid); r < rem_rows; r += 256) {
+      const double v = fabs(static_cast<double>(s_panel[r * (NB + 1) + j]));
+      if (v > best_v || (v == best_v && static_cast<int>(r) < best_r)) {
+        best_v = v;
+        best_r = static_cast<int>(r);
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const double ov = __shfl_xor_sync(kFullWarpMask, best_v, off);
+      const int orow = __shfl_xor_sync(kFullWarpMask, best_r, off);
+      if (ov > best_v || (ov == best_v && orow < best_r)) {
+        best_v = ov;
+        best_r = orow;
+      }
+    }
+    if (lane == 0) {
+      s_max[warp_id] = best_v;
+      s_idx[warp_id] = best_r;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      double gmax = s_max[0];
+      int grow = s_idx[0];
+      for (int w = 1; w < 8; ++w) {
+        if (s_max[w] > gmax || (s_max[w] == gmax && s_idx[w] < grow)) {
+          gmax = s_max[w];
+          grow = s_idx[w];
+        }
+      }
+      if (!(gmax >= kAbsThresh)) {
+        s_sing = 1;
+        sing_inout[m] = 1;
+        s_rel_piv[j] = static_cast<int>(j);
+      } else {
+        s_rel_piv[j] = grow;
+        if (grow != static_cast<int>(j)) {
+          s_flips ^= 1;
+          const int tp = piv[k0 + j];
+          piv[k0 + j] = piv[k0 + static_cast<std::size_t>(grow)];
+          piv[k0 + static_cast<std::size_t>(grow)] = tp;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (s_sing != 0) {
+      for (std::size_t idx = static_cast<std::size_t>(tid); idx < panel_elems; idx += 256) {
+        const std::size_t r = idx / nb;
+        const std::size_t c = idx % nb;
+        if (c >= j) {
+          s_panel[r * (NB + 1) + c] = (r == c) ? T(1) : T(0);
+        }
+      }
+      for (std::size_t jj = j + static_cast<std::size_t>(tid); jj < nb; jj += 256) {
+        s_rel_piv[jj] = static_cast<int>(jj);
+      }
+      __syncthreads();
+      break;
+    }
+
+    const std::size_t p_rel = static_cast<std::size_t>(s_rel_piv[j]);
+    if (p_rel != j) {
+      if (static_cast<std::size_t>(tid) < nb) {
+        const T tmp = s_panel[j * (NB + 1) + tid];
+        s_panel[j * (NB + 1) + tid] = s_panel[p_rel * (NB + 1) + tid];
+        s_panel[p_rel * (NB + 1) + tid] = tmp;
+      }
+      __syncthreads();
+    }
+
+    const T diag = s_panel[j * (NB + 1) + j];
+    if (tid == 0 && diag < T(0)) s_flips ^= 1;
+    for (std::size_t r = j + 1 + static_cast<std::size_t>(tid); r < rem_rows; r += 256) {
+      s_panel[r * (NB + 1) + j] /= diag;
+    }
+    __syncthreads();
+
+    if (j + 1 < nb) {
+      const std::size_t c = j + 1 + static_cast<std::size_t>(lane);
+      if (c < nb) {
+        const T u_jc = s_panel[j * (NB + 1) + c];
+        for (std::size_t r = j + 1 + static_cast<std::size_t>(warp_id); r < rem_rows; r += 8) {
+          s_panel[r * (NB + 1) + c] =
+              sl_fma(-s_panel[r * (NB + 1) + j], u_jc, s_panel[r * (NB + 1) + c]);
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  // 3. Write factored panel back to global memory & update sign parity.
+  for (std::size_t idx = static_cast<std::size_t>(tid); idx < panel_elems; idx += 256) {
+    const std::size_t r = idx / nb;
+    const std::size_t c = idx % nb;
+    lu[(k0 + r) * N + (k0 + c)] = s_panel[r * (NB + 1) + c];
+  }
+  if (tid == 0 && s_flips != 0) {
+    flips_inout[m] ^= 1;
+  }
+
+  // 4. Coalesced off-panel row interchanges (`0..k0-1` and `k0+nb..N-1`) + register solve `L_11 U_12 = A_12`!
+  for (std::size_t col = static_cast<std::size_t>(tid); col < N; col += 256) {
+    if (col >= k0 && col < k0 + nb) continue;
+
+    for (std::size_t j = 0; j < nb; ++j) {
+      const std::size_t r1 = k0 + j;
+      const std::size_t r2 = k0 + static_cast<std::size_t>(s_rel_piv[j]);
+      if (r2 != r1) {
+        const T tmp = lu[r1 * N + col];
+        lu[r1 * N + col] = lu[r2 * N + col];
+        lu[r2 * N + col] = tmp;
+      }
+    }
+
+    if (col >= k0 + nb) {
+      if (s_sing != 0) {
+        for (std::size_t i = 0; i < nb; ++i) {
+          lu[(k0 + i) * N + col] = T(0);
+        }
+      } else {
+        T u_reg[NB];
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+          if (static_cast<std::size_t>(i) < nb) {
+            T sum = lu[(k0 + static_cast<std::size_t>(i)) * N + col];
+#pragma unroll
+            for (int k = 0; k < i; ++k) {
+              sum = sl_fma(-s_panel[i * (NB + 1) + k], u_reg[k], sum);
+            }
+            u_reg[i] = sum;
+            lu[(k0 + static_cast<std::size_t>(i)) * N + col] = sum;
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void extract_blocked_slogdet_and_flag_kernel(
+    std::size_t M_mats,
+    std::size_t N,
+    const T* __restrict__ lu_all,
+    const int* __restrict__ flips_in,
+    const int* __restrict__ sing_in,
+    const int* __restrict__ log2_sum,
+    int* __restrict__ state_inout,
+    int* __restrict__ fp64_count,
+    int* __restrict__ fp64_list,
+    double* __restrict__ signs_out,
+    double* __restrict__ logdets_out) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x);
+  if (m >= M_mats) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const std::size_t nn = N * N;
+
+  if (state_inout[m] == 2) {
+    if (tid == 0) {
+      signs_out[m] = 0.0;
+      logdets_out[m] = -INFINITY;
+    }
+    return;
+  }
+
+  const T* lu = lu_all + m * nn;
+  double ld_loc = 0.0;
+  double u_max = 0.0;
+  double u_min = INFINITY;
+
+  for (std::size_t k = static_cast<std::size_t>(tid); k < N; k += 256) {
+    const double abs_u = fabs(static_cast<double>(lu[k * N + k]));
+    u_max = fmax(u_max, abs_u);
+    u_min = fmin(u_min, abs_u);
+    ld_loc += log(abs_u);
+  }
+
+  ld_loc = warp_sum_f64(ld_loc);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    u_max = fmax(u_max, __shfl_down_sync(kFullWarpMask, u_max, off));
+    u_min = fmin(u_min, __shfl_down_sync(kFullWarpMask, u_min, off));
+  }
+
+  __shared__ double s_ld[8];
+  __shared__ double s_umax[8];
+  __shared__ double s_umin[8];
+
+  if (lane == 0) {
+    s_ld[warp_id] = ld_loc;
+    s_umax[warp_id] = u_max;
+    s_umin[warp_id] = u_min;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    double ld_tot = 0.0;
+    double g_max = 0.0;
+    double g_min = INFINITY;
+    for (int w = 0; w < 8; ++w) {
+      ld_tot += s_ld[w];
+      g_max = fmax(g_max, s_umax[w]);
+      g_min = fmin(g_min, s_umin[w]);
+    }
+    if constexpr (std::is_same_v<T, float>) {
+      ld_tot += static_cast<double>(log2_sum[m]) * kLn2;
+    }
+    // After exact 0-ULP two-sided `ldexpf` row+col equilibration, localized multi-atom chains
+    // (e.g. 30xNe 72.5-Bohr chains) naturally reach `g_min / g_max ~ 1e-6` with clean mantissa bits;
+    // trigger FP64 rescue only on true near-nodal mantissa exhaustion (`< 5e-7` in FP32, `< 1e-13` in FP64).
+    constexpr double kRelThresh = std::is_same_v<T, float> ? 5.0e-7 : 1.0e-13;
+    constexpr double kAbsThresh = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
+    const bool need_fp64 = (sing_in[m] != 0) || !isfinite(ld_tot) ||
+                           !(g_min >= kRelThresh * g_max) || !(g_min >= kAbsThresh);
+    if (need_fp64) {
+      state_inout[m] = 1;
+      const int slot = atomicAdd(fp64_count, 1);
+      fp64_list[slot] = static_cast<int>(m);
+    } else {
+      signs_out[m] = (flips_in[m] & 1) ? -1.0 : 1.0;
+      logdets_out[m] = ld_tot;
+    }
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void init_perm_rhs_kernel(std::size_t M_mats,
+                                                            std::size_t N,
+                                                            const int* __restrict__ pivots_all,
+                                                            const int* __restrict__ state_in,
+                                                            T* __restrict__ inv_all) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x);
+  if (m >= M_mats) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t nn = N * N;
+  T* inv = inv_all + m * nn;
+
+  if (state_in[m] != 0) {
+    for (std::size_t idx = static_cast<std::size_t>(tid); idx < nn; idx += 256) {
+      inv[idx] = T(0);
+    }
+    return;
+  }
+
+  for (std::size_t idx = static_cast<std::size_t>(tid); idx < nn; idx += 256) {
+    inv[idx] = T(0);
+  }
+  __syncthreads();
+
+  const int* piv = pivots_all + m * N;
+  for (std::size_t r = static_cast<std::size_t>(tid); r < N; r += 256) {
+    inv[r * N + static_cast<std::size_t>(piv[r])] = T(1);
+  }
+}
+
+template <typename T, int NB, bool IsUnitLower>
+__global__ __launch_bounds__(128, 2) void trsm_diag_block_smem_kernel(std::size_t M_mats,
+                                                                      std::size_t N,
+                                                                      std::size_t k0,
+                                                                      std::size_t nb,
+                                                                      const T* __restrict__ lu_all,
+                                                                      const int* __restrict__ state_in,
+                                                                      T* __restrict__ inv_all) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x);
+  if (m >= M_mats) return;
+  if (state_in[m] != 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t nn = N * N;
+  const T* lu = lu_all + m * nn;
+  T* inv = inv_all + m * nn;
+
+  __shared__ T s_tri[NB][NB + 1];
+  __shared__ T s_x[NB][128];
+
+  const std::size_t blk_elems = nb * nb;
+  for (std::size_t idx = static_cast<std::size_t>(tid); idx < blk_elems; idx += 128) {
+    const std::size_t r = idx / nb;
+    const std::size_t c = idx % nb;
+    s_tri[r][c] = lu[(k0 + r) * N + (k0 + c)];
+  }
+  __syncthreads();
+
+  for (std::size_t col = static_cast<std::size_t>(tid); col < N; col += 128) {
+    if constexpr (IsUnitLower) {
+      for (std::size_t i = 0; i < nb; ++i) {
+        T sum = inv[(k0 + i) * N + col];
+        for (std::size_t k = 0; k < i; ++k) {
+          sum = sl_fma(-s_tri[i][k], s_x[k][tid], sum);
+        }
+        s_x[i][tid] = sum;
+        inv[(k0 + i) * N + col] = sum;
+      }
+    } else {
+      for (std::size_t ii = nb; ii-- > 0;) {
+        T sum = inv[(k0 + ii) * N + col];
+        for (std::size_t k = ii + 1; k < nb; ++k) {
+          sum = sl_fma(-s_tri[ii][k], s_x[k][tid], sum);
+        }
+        sum /= s_tri[ii][ii];
+        s_x[ii][tid] = sum;
+        inv[(k0 + ii) * N + col] = sum;
+      }
+    }
+  }
+}
+
 template <typename T>
 __global__ __launch_bounds__(256) void extract_slogdet_and_flag_kernel(std::size_t M_mats,
                                                                        std::size_t N,
@@ -463,7 +852,7 @@ __global__ __launch_bounds__(256) void extract_slogdet_and_flag_kernel(std::size
     if constexpr (std::is_same_v<T, float>) {
       ld_tot += static_cast<double>(log2_sum[m]) * kLn2;
     }
-    constexpr double kRelThresh = std::is_same_v<T, float> ? 1.0e-5 : 1.0e-13;
+    constexpr double kRelThresh = std::is_same_v<T, float> ? 5.0e-7 : 1.0e-13;
     constexpr double kAbsThresh = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
     const bool need_fp64 =
         (info != 0) || !isfinite(ld_tot) || !(g_min >= kRelThresh * g_max) || !(g_min >= kAbsThresh);
@@ -479,7 +868,6 @@ __global__ __launch_bounds__(256) void extract_slogdet_and_flag_kernel(std::size
   }
   __syncthreads();
 
-  // Prevent division by zero inside a subsequent `getriBatched` call on flagged/singular matrices.
   if (sanitize_for_getri && s_need_rescue != 0) {
     for (std::size_t idx = static_cast<std::size_t>(tid); idx < nn; idx += 256) {
       lu[idx] = ((idx / N) == (idx % N)) ? T(1) : T(0);
@@ -514,14 +902,13 @@ __global__ __launch_bounds__(256) void finalize_inv_and_flag_kernel(std::size_t 
     return;
   }
   if (st == 1) {
-    // Already queued for FP64 cooperative rescue.
     return;
   }
 
   if constexpr (std::is_same_v<T, float>) {
     const int* er_m = e_row + m * N;
     const int* ec_m = e_col + m * N;
-    bool nonfinite_loc = (inv_infos[m] != 0);
+    bool nonfinite_loc = (inv_infos != nullptr && inv_infos[m] != 0);
     for (std::size_t idx = static_cast<std::size_t>(tid); idx < nn; idx += 256) {
       const std::size_t i = idx / N;
       const std::size_t j = idx % N;
@@ -539,7 +926,7 @@ __global__ __launch_bounds__(256) void finalize_inv_and_flag_kernel(std::size_t 
   } else {
     (void)signs_out;
     (void)logdets_out;
-    bool nonfinite_loc = (inv_infos[m] != 0);
+    bool nonfinite_loc = (inv_infos != nullptr && inv_infos[m] != 0);
     for (std::size_t idx = static_cast<std::size_t>(tid); idx < nn; idx += 256) {
       if (!isfinite(inv[idx])) nonfinite_loc = true;
     }
@@ -554,7 +941,7 @@ __global__ __launch_bounds__(256) void finalize_inv_and_flag_kernel(std::size_t 
 }
 
 // High-occupancy 256-thread (8-warp) cooperative FP64 LU (+ optional FP64 triangular inverse)
-// executed ONLY on near-node / ill-conditioned FP32 matrices queued in `fp64_list[0..*fp64_count-1]`.
+// executed ONLY on near-node / ill-conditioned matrices queued in `fp64_list[0..*fp64_count-1]`.
 template <typename T>
 __global__ __launch_bounds__(256) void cooperative_fp64_rescue_kernel(std::size_t N,
                                                                       const T* __restrict__ full_A,
@@ -746,11 +1133,125 @@ __global__ __launch_bounds__(256) void cooperative_fp64_rescue_kernel(std::size_
   }
 }
 
+template <typename T>
+bool can_use_panel_blocked_lu(CudaContext& ctx, std::size_t ne) {
+  constexpr int kNB = std::is_same_v<T, float> ? 32 : 16;
+  const std::size_t smem_need = ne * static_cast<std::size_t>(kNB + 1) * sizeof(T);
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  if (smem_need <= def_smem) return true;
+  if (smem_need > max_smem) return false;
+
+  static int s_configured_max = 0;
+  if (static_cast<int>(smem_need) <= s_configured_max) return true;
+
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
+  if (cap_st != cudaStreamCaptureStatusNone) {
+    return false;
+  }
+  FERMINET_CUDA_CHECK(cudaFuncSetAttribute(panel_lu_and_u12_smem_kernel<T, kNB>,
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           static_cast<int>(smem_need)));
+  s_configured_max = static_cast<int>(smem_need);
+  return true;
+}
+
+template <typename T>
+void run_panel_blocked_lu(CudaContext& ctx,
+                          std::size_t cur_m,
+                          std::size_t ne,
+                          T* d_lu,
+                          int* d_pivots,
+                          int* d_flips,
+                          int* d_sing,
+                          const int* d_state) {
+  constexpr int kNB = std::is_same_v<T, float> ? 32 : 16;
+  const std::size_t nn = ne * ne;
+
+  for (std::size_t k0 = 0; k0 < ne; k0 += static_cast<std::size_t>(kNB)) {
+    const std::size_t nb = std::min<std::size_t>(static_cast<std::size_t>(kNB), ne - k0);
+    const std::size_t rem_rows = ne - k0;
+    const std::size_t n_rem = ne - (k0 + nb);
+    const std::size_t smem_panel = rem_rows * static_cast<std::size_t>(kNB + 1) * sizeof(T);
+
+    panel_lu_and_u12_smem_kernel<T, kNB>
+        <<<static_cast<unsigned int>(cur_m), 256, smem_panel, ctx.stream()>>>(
+            cur_m, ne, k0, nb, d_lu, d_pivots, d_flips, d_sing, d_state);
+
+    if (n_rem > 0) {
+      // Row-major `A_22 -= L_21 * U_12` (`[n_rem, n_rem] -= [n_rem, nb] * [nb, n_rem]`).
+      cublas_gemm_strided_batched_nn(
+          ctx, static_cast<int>(n_rem), static_cast<int>(n_rem), static_cast<int>(nb),
+          d_lu + k0 * ne + (k0 + nb), static_cast<int>(ne), static_cast<long long>(nn),
+          d_lu + (k0 + nb) * ne + k0, static_cast<int>(ne), static_cast<long long>(nn),
+          d_lu + (k0 + nb) * ne + (k0 + nb), static_cast<int>(ne), static_cast<long long>(nn),
+          static_cast<int>(cur_m), T(-1), T(1));
+    }
+  }
+}
+
+template <typename T>
+void run_panel_blocked_lu_invert(CudaContext& ctx,
+                                 std::size_t cur_m,
+                                 std::size_t ne,
+                                 const T* d_lu,
+                                 const int* d_pivots,
+                                 const int* d_state,
+                                 T* d_inv) {
+  constexpr int kNB = std::is_same_v<T, float> ? 32 : 16;
+  const std::size_t nn = ne * ne;
+
+  init_perm_rhs_kernel<T>
+      <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+          cur_m, ne, d_pivots, d_state, d_inv);
+
+  // 1. Blocked forward substitution `L Y = P` (`IsUnitLower = true`).
+  for (std::size_t k0 = 0; k0 < ne; k0 += static_cast<std::size_t>(kNB)) {
+    const std::size_t nb = std::min<std::size_t>(static_cast<std::size_t>(kNB), ne - k0);
+    const std::size_t n_rem = ne - (k0 + nb);
+
+    trsm_diag_block_smem_kernel<T, kNB, true>
+        <<<static_cast<unsigned int>(cur_m), 128, 0, ctx.stream()>>>(
+            cur_m, ne, k0, nb, d_lu, d_state, d_inv);
+
+    if (n_rem > 0) {
+      // Row-major `Y_2[n_rem, ne] -= L_21[n_rem, nb] * Y_1[nb, ne]`.
+      cublas_gemm_strided_batched_nn(
+          ctx, static_cast<int>(ne), static_cast<int>(n_rem), static_cast<int>(nb),
+          d_inv + k0 * ne, static_cast<int>(ne), static_cast<long long>(nn),
+          d_lu + (k0 + nb) * ne + k0, static_cast<int>(ne), static_cast<long long>(nn),
+          d_inv + (k0 + nb) * ne, static_cast<int>(ne), static_cast<long long>(nn),
+          static_cast<int>(cur_m), T(-1), T(1));
+    }
+  }
+
+  // 2. Blocked backward substitution `U X = Y` (`IsUnitLower = false`).
+  const std::size_t num_panels = (ne + static_cast<std::size_t>(kNB) - 1) / static_cast<std::size_t>(kNB);
+  for (std::size_t p = num_panels; p-- > 0;) {
+    const std::size_t k0 = p * static_cast<std::size_t>(kNB);
+    const std::size_t nb = std::min<std::size_t>(static_cast<std::size_t>(kNB), ne - k0);
+
+    trsm_diag_block_smem_kernel<T, kNB, false>
+        <<<static_cast<unsigned int>(cur_m), 128, 0, ctx.stream()>>>(
+            cur_m, ne, k0, nb, d_lu, d_state, d_inv);
+
+    if (k0 > 0) {
+      // Row-major `Y_0[k0, ne] -= U_01[k0, nb] * X_1[nb, ne]`.
+      cublas_gemm_strided_batched_nn(
+          ctx, static_cast<int>(ne), static_cast<int>(k0), static_cast<int>(nb),
+          d_inv + k0 * ne, static_cast<int>(ne), static_cast<long long>(nn),
+          d_lu + k0, static_cast<int>(ne), static_cast<long long>(nn),
+          d_inv, static_cast<int>(ne), static_cast<long long>(nn),
+          static_cast<int>(cur_m), T(-1), T(1));
+    }
+  }
+}
+
 // =============================================================================
 // Fused Low-Rank Jet Helper Kernels (`A = A_1e + P V`, Pack `G` & `dP`, Traces)
 // =============================================================================
 
-// 2D SMEM-tiled `full_A[m] = a1e_val[bk0 + m] + plr_val[bk0 + m] @ v_mat[k]` (`BM=32, BN=32, BK=16`).
 template <typename T>
 __global__ __launch_bounds__(256) void assemble_lowrank_a_tiled_kernel(std::size_t bk0,
                                                                        std::size_t M_wtile,
@@ -785,8 +1286,8 @@ __global__ __launch_bounds__(256) void assemble_lowrank_a_tiled_kernel(std::size
   if (i0 >= ne || j0 >= ne) return;
 
   const int tid = static_cast<int>(threadIdx.x);
-  const int ty = tid >> 5;   // 0..7
-  const int tx = tid & 31;   // 0..31
+  const int ty = tid >> 5;
+  const int tx = tid & 31;
 
   __shared__ T s_p[32][17];
   __shared__ T s_v[16][33];
@@ -796,7 +1297,6 @@ __global__ __launch_bounds__(256) void assemble_lowrank_a_tiled_kernel(std::size
   const T* v_k = v_mat + k * nr;
 
   for (std::size_t r0 = 0; r0 < rank; r0 += 16) {
-    // Load `s_p[32][16]` (256 threads -> 512 elements, 2 loads/thread).
 #pragma unroll
     for (int step = 0; step < 2; ++step) {
       const int flat = tid + step * 256;
@@ -807,7 +1307,6 @@ __global__ __launch_bounds__(256) void assemble_lowrank_a_tiled_kernel(std::size
               ? p_bk[(i0 + static_cast<std::size_t>(pr)) * rank + (r0 + static_cast<std::size_t>(pc))]
               : T(0);
     }
-    // Load `s_v[16][32]` (256 threads -> 512 elements, 2 loads/thread, coalesced across `tx`).
 #pragma unroll
     for (int step = 0; step < 2; ++step) {
       const int vr = ty + step * 8;
@@ -843,7 +1342,6 @@ __global__ __launch_bounds__(256) void assemble_lowrank_a_tiled_kernel(std::size
   }
 }
 
-// Coalesced row pack of `a1e_grad` (`[B_c, 3, k_tot, ne, ne]`) -> `G_wtile` (`[M_wtile, D, ne]`).
 template <typename T>
 __global__ __launch_bounds__(256) void pack_a1e_grad_wtile_kernel(std::size_t w0,
                                                                   std::size_t W_tile,
@@ -873,7 +1371,6 @@ __global__ __launch_bounds__(256) void pack_a1e_grad_wtile_kernel(std::size_t w0
   }
 }
 
-// Coalesced pack of `plr_grad` (`[B_c, D, k_tot, ne, rank]`) -> `dP_tile` (`[M_wtile, ne, cur_ec * rank]`).
 template <typename T>
 __global__ __launch_bounds__(256) void pack_plr_grad_ectile_kernel(std::size_t w0,
                                                                    std::size_t W_tile,
@@ -893,8 +1390,6 @@ __global__ __launch_bounds__(256) void pack_plr_grad_ectile_kernel(std::size_t w
   const std::size_t b = w0 + (m_loc / k_tot);
   const std::size_t k = m_loc % k_tot;
 
-  // Each thread copies one `(i, ec_loc, r)` element; `ec_loc * rank + r` is contiguous on write,
-  // and `i * rank + r` is contiguous on read!
   const std::size_t i = static_cast<std::size_t>(blockIdx.y);
   if (i >= ne) return;
 
@@ -909,7 +1404,6 @@ __global__ __launch_bounds__(256) void pack_plr_grad_ectile_kernel(std::size_t w
   dp_tile_out[(m_loc * ne + i) * M_c + col] = src[i * rank + r];
 }
 
-// Compute base Laplacian trace `tr_lap = Tr(A^{-1} lap(A_1e)) + Tr(B lap(P))`, zeroing outputs if singular.
 template <typename T>
 __global__ __launch_bounds__(256) void init_lowrank_lap_trace_kernel(std::size_t bk0,
                                                                      std::size_t M_wtile,
@@ -944,7 +1438,6 @@ __global__ __launch_bounds__(256) void init_lowrank_lap_trace_kernel(std::size_t
   const T* minv = ainv_wtile + m_loc * nn;
   const T* l0 = a1e_lap + bk * nn;
 
-  // Tile `minv[j * ne + i]` via a 32x33 SMEM transpose tile so both `minv` and `l0` loads are 100% coalesced!
   __shared__ T s_minv_t[32][33];
   __shared__ double s_wsum[8];
 
@@ -993,8 +1486,6 @@ __global__ __launch_bounds__(256) void init_lowrank_lap_trace_kernel(std::size_t
   }
 }
 
-// Zero-pack fused SMEM `B_T` (`[ne, 16]`) + register-tiled `C_ec = B @ dP_ec` & `hp_ec = H_ec @ dP_ec`
-// kernel for `rank == 16`! Reads `plr_grad` ONCE in-place with zero `dP_tile` or `C_tile` buffers!
 template <typename T>
 __global__ __launch_bounds__(256) void fused_bt_smem_lowrank_traces_r16_kernel(
     std::size_t w0,
@@ -1115,10 +1606,6 @@ __global__ __launch_bounds__(256) void fused_bt_smem_lowrank_traces_r16_kernel(
   }
 }
 
-// 1 warp per `(m_loc, ec_loc)` (`4` warps = 128 threads per CTA) general-`rank` trace fallback:
-//   `dlog[bk, ec] = H(ec, e) + Tr(C_ec)`
-//   `q_partial = H(ec, e)^2 + Tr(C_ec^2) + 2 * (H(ec, :) @ dP_ec) @ B(:, e)`
-// and writes deterministic partial sums per CTA into `q_partials[m_loc * num_ec_blocks + blockIdx.x]`.
 template <typename T>
 __global__ __launch_bounds__(128) void lowrank_jet_ectile_traces_kernel(std::size_t w0,
                                                                         std::size_t bk0,
@@ -1139,7 +1626,7 @@ __global__ __launch_bounds__(128) void lowrank_jet_ectile_traces_kernel(std::siz
   if (m_loc >= M_wtile) return;
 
   const std::size_t bk = bk0 + m_loc;
-  const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;  // 0..3
+  const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t num_ec_blks = static_cast<std::size_t>(gridDim.x);
 
@@ -1257,7 +1744,6 @@ __global__ __launch_bounds__(128) void lowrank_jet_ectile_traces_kernel(std::siz
   }
 }
 
-// Deterministic 1-warp-per-matrix reduction of `q_partials` into `llog_all[bk0 + m_loc] -= sum`.
 __global__ __launch_bounds__(128) void subtract_q_partials_kernel(std::size_t bk0,
                                                                   std::size_t M_wtile,
                                                                   std::size_t num_ec_blks,
@@ -1299,17 +1785,19 @@ void launch_slogdet_only_large(CudaContext& ctx,
   static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
   if (M_mats == 0 || ne == 0) return;
 
-  const std::size_t nn = ne * ne;
-  constexpr std::size_t kMaxBatch = 32768;
+  ScopedHighPrecisionMatmul high_prec(ctx);
 
-  for (std::size_t m0 = 0; m0 < M_mats; m0 += kMaxBatch) {
-    const std::size_t cur_m = std::min(kMaxBatch, M_mats - m0);
+  const std::size_t nn = ne * ne;
+  const std::size_t max_batch =
+      (ne >= 240) ? 64 : ((ne >= 140) ? 96 : ((ne >= 96) ? 128 : 32768));
+  const bool use_blocked = (ne > 48) && detail::can_use_panel_blocked_lu<T>(ctx, ne);
+
+  for (std::size_t m0 = 0; m0 < M_mats; m0 += max_batch) {
+    const std::size_t cur_m = std::min(max_batch, M_mats - m0);
     DeviceArenaScope scope(arena);
 
     T* d_lu = arena.alloc<T>(cur_m * nn);
-    T** d_lu_ptrs = arena.alloc<T*>(cur_m);
     int* d_pivots = arena.alloc<int>(cur_m * ne);
-    int* d_infos = arena.alloc<int>(cur_m);
     int* d_state = arena.alloc<int>(cur_m);
     int* d_fp64_count = arena.alloc<int>(1);
     int* d_fp64_list = arena.alloc<int>(cur_m);
@@ -1323,18 +1811,38 @@ void launch_slogdet_only_large(CudaContext& ctx,
       d_log2_sum = arena.alloc<int>(cur_m);
     }
 
-    detail::equilibrate_and_prepare_lu_kernel<T>
-        <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
-            cur_m, ne, full_A + m0 * nn, d_lu, d_lu_ptrs, nullptr, nullptr, d_e_row, d_e_col,
-            d_log2_sum, d_state, d_fp64_count);
+    if (use_blocked) {
+      int* d_flips = arena.alloc<int>(cur_m);
+      int* d_sing = arena.alloc<int>(cur_m);
 
-    detail::cublas_getrf_batched(ctx, static_cast<int>(ne), d_lu_ptrs, static_cast<int>(ne),
-                                 d_pivots, d_infos, static_cast<int>(cur_m));
+      detail::equilibrate_and_prepare_lu_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, full_A + m0 * nn, d_lu, nullptr, nullptr, nullptr, d_pivots, d_flips,
+              d_sing, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
 
-    detail::extract_slogdet_and_flag_kernel<T>
-        <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
-            cur_m, ne, d_lu, d_pivots, d_infos, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
-            signs_k + m0, logdets_k + m0, /*sanitize_for_getri=*/false);
+      detail::run_panel_blocked_lu<T>(ctx, cur_m, ne, d_lu, d_pivots, d_flips, d_sing, d_state);
+
+      detail::extract_blocked_slogdet_and_flag_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, d_lu, d_flips, d_sing, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
+              signs_k + m0, logdets_k + m0);
+    } else {
+      T** d_lu_ptrs = arena.alloc<T*>(cur_m);
+      int* d_infos = arena.alloc<int>(cur_m);
+
+      detail::equilibrate_and_prepare_lu_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, full_A + m0 * nn, d_lu, d_lu_ptrs, nullptr, nullptr, nullptr, nullptr,
+              nullptr, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
+
+      detail::cublas_getrf_batched(ctx, static_cast<int>(ne), d_lu_ptrs, static_cast<int>(ne),
+                                   d_pivots, d_infos, static_cast<int>(cur_m));
+
+      detail::extract_slogdet_and_flag_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, d_lu, d_pivots, d_infos, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
+              signs_k + m0, logdets_k + m0, /*sanitize_for_getri=*/false);
+    }
 
     const std::size_t k_rescue = std::min<std::size_t>(cur_m, std::max<std::size_t>(4, cur_m / 4));
     const std::size_t rescue_blocks = std::min<std::size_t>(k_rescue, 32);
@@ -1363,19 +1871,19 @@ void launch_slogdet_and_inv_large(CudaContext& ctx,
     return;
   }
 
-  const std::size_t nn = ne * ne;
-  constexpr std::size_t kMaxBatch = 32768;
+  ScopedHighPrecisionMatmul high_prec(ctx);
 
-  for (std::size_t m0 = 0; m0 < M_mats; m0 += kMaxBatch) {
-    const std::size_t cur_m = std::min(kMaxBatch, M_mats - m0);
+  const std::size_t nn = ne * ne;
+  const std::size_t max_batch =
+      (ne >= 240) ? 64 : ((ne >= 140) ? 96 : ((ne >= 96) ? 128 : 32768));
+  const bool use_blocked = (ne > 48) && detail::can_use_panel_blocked_lu<T>(ctx, ne);
+
+  for (std::size_t m0 = 0; m0 < M_mats; m0 += max_batch) {
+    const std::size_t cur_m = std::min(max_batch, M_mats - m0);
     DeviceArenaScope scope(arena);
 
     T* d_lu = arena.alloc<T>(cur_m * nn);
-    T** d_lu_ptrs = arena.alloc<T*>(cur_m);
-    T** d_inv_ptrs = arena.alloc<T*>(cur_m);
     int* d_pivots = arena.alloc<int>(cur_m * ne);
-    int* d_infos = arena.alloc<int>(cur_m);
-    int* d_inv_infos = arena.alloc<int>(cur_m);
     int* d_state = arena.alloc<int>(cur_m);
     int* d_fp64_count = arena.alloc<int>(1);
     int* d_fp64_list = arena.alloc<int>(cur_m);
@@ -1389,28 +1897,58 @@ void launch_slogdet_and_inv_large(CudaContext& ctx,
       d_log2_sum = arena.alloc<int>(cur_m);
     }
 
-    detail::equilibrate_and_prepare_lu_kernel<T>
-        <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
-            cur_m, ne, full_A + m0 * nn, d_lu, d_lu_ptrs, ainv_typed_out + m0 * nn, d_inv_ptrs,
-            d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
+    if (use_blocked) {
+      int* d_flips = arena.alloc<int>(cur_m);
+      int* d_sing = arena.alloc<int>(cur_m);
 
-    detail::cublas_getrf_batched(ctx, static_cast<int>(ne), d_lu_ptrs, static_cast<int>(ne),
-                                 d_pivots, d_infos, static_cast<int>(cur_m));
+      detail::equilibrate_and_prepare_lu_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, full_A + m0 * nn, d_lu, nullptr, nullptr, nullptr, d_pivots, d_flips,
+              d_sing, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
 
-    detail::extract_slogdet_and_flag_kernel<T>
-        <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
-            cur_m, ne, d_lu, d_pivots, d_infos, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
-            signs_k + m0, logdets_k + m0, /*sanitize_for_getri=*/true);
+      detail::run_panel_blocked_lu<T>(ctx, cur_m, ne, d_lu, d_pivots, d_flips, d_sing, d_state);
 
-    detail::cublas_getri_batched(ctx, static_cast<int>(ne),
-                                 const_cast<const T* const*>(d_lu_ptrs), static_cast<int>(ne),
-                                 d_pivots, d_inv_ptrs, static_cast<int>(ne), d_inv_infos,
-                                 static_cast<int>(cur_m));
+      detail::extract_blocked_slogdet_and_flag_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, d_lu, d_flips, d_sing, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
+              signs_k + m0, logdets_k + m0);
 
-    detail::finalize_inv_and_flag_kernel<T>
-        <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
-            cur_m, ne, ainv_typed_out + m0 * nn, d_inv_infos, d_e_row, d_e_col, d_state,
-            d_fp64_count, d_fp64_list, signs_k + m0, logdets_k + m0);
+      detail::run_panel_blocked_lu_invert<T>(ctx, cur_m, ne, d_lu, d_pivots, d_state,
+                                             ainv_typed_out + m0 * nn);
+
+      detail::finalize_inv_and_flag_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, ainv_typed_out + m0 * nn, nullptr, d_e_row, d_e_col, d_state,
+              d_fp64_count, d_fp64_list, signs_k + m0, logdets_k + m0);
+    } else {
+      T** d_lu_ptrs = arena.alloc<T*>(cur_m);
+      T** d_inv_ptrs = arena.alloc<T*>(cur_m);
+      int* d_infos = arena.alloc<int>(cur_m);
+      int* d_inv_infos = arena.alloc<int>(cur_m);
+
+      detail::equilibrate_and_prepare_lu_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, full_A + m0 * nn, d_lu, d_lu_ptrs, ainv_typed_out + m0 * nn, d_inv_ptrs,
+              nullptr, nullptr, nullptr, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
+
+      detail::cublas_getrf_batched(ctx, static_cast<int>(ne), d_lu_ptrs, static_cast<int>(ne),
+                                   d_pivots, d_infos, static_cast<int>(cur_m));
+
+      detail::extract_slogdet_and_flag_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, d_lu, d_pivots, d_infos, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
+              signs_k + m0, logdets_k + m0, /*sanitize_for_getri=*/true);
+
+      detail::cublas_getri_batched(ctx, static_cast<int>(ne),
+                                   const_cast<const T* const*>(d_lu_ptrs), static_cast<int>(ne),
+                                   d_pivots, d_inv_ptrs, static_cast<int>(ne), d_inv_infos,
+                                   static_cast<int>(cur_m));
+
+      detail::finalize_inv_and_flag_kernel<T>
+          <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
+              cur_m, ne, ainv_typed_out + m0 * nn, d_inv_infos, d_e_row, d_e_col, d_state,
+              d_fp64_count, d_fp64_list, signs_k + m0, logdets_k + m0);
+    }
 
     const std::size_t k_rescue = std::min<std::size_t>(cur_m, std::max<std::size_t>(4, cur_m / 4));
     const std::size_t rescue_blocks = std::min<std::size_t>(k_rescue, 32);
@@ -1456,8 +1994,11 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
   const std::size_t nn = ne * ne;
   const std::size_t nr = ne * rank;
 
-  // Keep peak sub-batch arena scratch bounded (~45-95 MB) regardless of `B_c`.
-  const std::size_t max_w_tile = (ne >= 240) ? 2 : ((ne >= 140) ? 4 : 8);
+  // Keep peak sub-batch arena scratch bounded (~70-160 MB) while saturating GPU SMs
+  // even when caller tiles `k_tot` (e.g. `k_len = 4`).
+  const std::size_t target_mats = (ne >= 240) ? 64 : ((ne >= 140) ? 96 : 128);
+  const std::size_t max_w_tile =
+      std::max<std::size_t>(1, (target_mats + k_tot - 1) / std::max<std::size_t>(1, k_tot));
   const std::size_t ec_tile_cap = (ne >= 240) ? 64 : ((ne >= 140) ? 128 : 256);
 
   for (std::size_t w0 = 0; w0 < B_c; w0 += max_w_tile) {
@@ -1524,12 +2065,21 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
     const std::size_t def_smem = ctx.props().shared_mem_per_block;
     const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
     const std::size_t smem_r16 = (ne * 16 + 2048) * sizeof(T);
-    if (rank == 16 && smem_r16 <= max_smem) {
-      if (smem_r16 > def_smem) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail::fused_bt_smem_lowrank_traces_r16_kernel<T>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16)));
-      }
+    auto can_use_r16_smem = [&]() -> bool {
+      if (rank != 16 || smem_r16 > max_smem) return false;
+      if (smem_r16 <= def_smem) return true;
+      static int s_cfg_r16 = 0;
+      if (static_cast<int>(smem_r16) <= s_cfg_r16) return true;
+      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
+      if (cap_st != cudaStreamCaptureStatusNone) return false;
+      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+          detail::fused_bt_smem_lowrank_traces_r16_kernel<T>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16)));
+      s_cfg_r16 = static_cast<int>(smem_r16);
+      return true;
+    };
+    if (can_use_r16_smem()) {
       const std::size_t num_ec_blks = (D + 31) / 32;
       double* d_q_partials = arena.alloc<double>(M_wtile * num_ec_blks);
       const dim3 grid_r16(static_cast<unsigned int>(num_ec_blks),
