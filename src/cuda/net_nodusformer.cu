@@ -10187,8 +10187,7 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
   const std::size_t D = 3 * ne;
   const std::size_t chunk = this->jet_chunk_size_;
   const bool record = prepare_tape(ctx, B, d_R);
-  const unsigned jet_mode =
-      (d_metric_chol_LT != nullptr ? 1u : 0u) | (record ? 4u : 0u);
+  const unsigned jet_mode = (d_metric_chol_LT != nullptr) ? 1u : 0u;
   this->walker_chunks(ctx, B, chunk, this->Jet, jet_mode,
                       [&](std::size_t b0, std::size_t B_c) {
     T* s_c = (d_sign != nullptr) ? (d_sign + b0) : nullptr;
@@ -10947,6 +10946,7 @@ void GpuNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
                                                    DeviceKfacStats<T>* kfac_stats,
                                                    T* d_sign_out,
                                                    T* d_log_abs_out) const {
+  const bool reuse = (B > 0) ? matches_tape(ctx, B, d_R) : false;
   if (d_grad_params_out != nullptr && num_params_ > 0) {
     FERMINET_CUDA_CHECK(
         cudaMemsetAsync(d_grad_params_out, 0, num_params_ * sizeof(T), ctx.stream()));
@@ -10959,7 +10959,6 @@ void GpuNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
 
   const std::size_t D = 3 * sys_.num_electrons();
   const std::size_t chunk = this->vjp_chunk_size_;
-  const bool reuse = matches_tape(ctx, B, d_R);
   this->walker_chunks(ctx, B, chunk, this->Vjp,
                       this->vjp_mode(kfac_stats, d_spring_O_out, d_grad_params_out, reuse),
                       [&](std::size_t b0, std::size_t B_c) {
