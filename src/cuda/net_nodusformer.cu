@@ -2,6 +2,7 @@
 #include "src/cuda/net_common.cuh"
 #include "src/cuda/net_nodusformer_attn_fast.cuh"
 #include "src/cuda/net_nodusformer_jastrow_fast.cuh"
+#include "src/cuda/net_nodusformer_se.cuh"
 #include "src/cuda/net_nodusformer_slater.cuh"
 
 #include <algorithm>
@@ -8848,6 +8849,35 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx,
         eval_orbitals_mse_grad_chunk(ctx, B_c, B, d_R + b0 * D, ta_c, tb_c, d_grad_params_out);
   });
   return total_loss;
+}
+
+template <typename T>
+bool GpuNodusFormer<T>::supports_single_electron_batch() const noexcept {
+  return nf_se::supports_single_electron_batch(sys_, cfg_, lay_);
+}
+
+template <typename T>
+void GpuNodusFormer<T>::eval_single_electron_batch(CudaContext& ctx,
+                                                   std::size_t B,
+                                                   const T* d_R_base,
+                                                   std::size_t num_groups,
+                                                   std::size_t total_moves,
+                                                   const int* d_group_walker,
+                                                   const int* d_group_elec,
+                                                   const int* d_group_q_offsets,
+                                                   const int* d_move_group,
+                                                   const T* d_move_pos_3,
+                                                   T* d_sign_out,
+                                                   T* d_log_abs_out) const {
+  auto fallback_fn = [this](CudaContext& c, std::size_t b, const T* r, T* s, T* la) {
+    this->eval_log_psi_batch(c, b, r, s, la);
+  };
+  nf_se::eval_single_electron_batch_impl<T>(
+      ctx, sys_, cfg_, lay_, d_params_.data(), d_atoms_.data(), d_spins_.data(),
+      this->active_state(), this->workspace_budget_, fallback_fn,
+      B, d_R_base, num_groups, total_moves,
+      d_group_walker, d_group_elec, d_group_q_offsets, d_move_group, d_move_pos_3,
+      d_sign_out, d_log_abs_out);
 }
 
 template class GpuNodusFormer<float>;

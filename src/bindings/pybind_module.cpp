@@ -593,7 +593,16 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                                                     T* lap, const T* chol) {
                  wf_ptr->eval_jet_batch(c, b, r, s, la, g, lap, chol);
                };
-               h.ham->eval_batch(*h.ctx, B, d_R.data(), jf, lp, seed, step, d_el.data());
+               cuda::GpuSingleElectronBatchFn<T> se_fn;
+               if (wf_ptr->supports_single_electron_batch()) {
+                 se_fn = [wf_ptr](cuda::CudaContext& c, std::size_t b, const T* r, std::size_t ng,
+                                  std::size_t qtot, const int* gw, const int* ge, const int* gq,
+                                  const int* mg, const T* mp, T* s, T* la) {
+                   wf_ptr->eval_single_electron_batch(c, b, r, ng, qtot, gw, ge, gq, mg, mp, s, la);
+                 };
+               }
+               h.ham->eval_batch(*h.ctx, B, d_R.data(), jf, lp, seed, step, d_el.data(),
+                                 nullptr, nullptr, nullptr, nullptr, se_fn);
                download_to_f64(*h.ctx, d_el, B, el.mutable_data());
              }
              return el;

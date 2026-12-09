@@ -67,6 +67,20 @@ using GpuValGradBatchFn = std::function<void(CudaContext& ctx,
                                              T* d_log_abs_out,
                                              T* d_grad_r_out)>;
 
+template <typename T>
+using GpuSingleElectronBatchFn = std::function<void(CudaContext& ctx,
+                                                    std::size_t B,
+                                                    const T* d_R_base,
+                                                    std::size_t num_groups,
+                                                    std::size_t total_moves,
+                                                    const int* d_group_walker,
+                                                    const int* d_group_elec,
+                                                    const int* d_group_q_offsets,
+                                                    const int* d_move_group,
+                                                    const T* d_move_pos_3,
+                                                    T* d_sign_out,
+                                                    T* d_log_abs_out)>;
+
 // =============================================================================
 // 2. `GpuLocalEnergy<T>`: OBC / PBC Ewald / Local & Batched Nonlocal ECP / PH & GenECP
 // =============================================================================
@@ -165,7 +179,8 @@ class GpuLocalEnergy {
                                std::uint64_t base_seed,
                                std::uint64_t step,
                                T* d_v_nl_out,
-                               const double* d_fixed_so3_rotations_f64 = nullptr) const;
+                               const double* d_fixed_so3_rotations_f64 = nullptr,
+                               const GpuSingleElectronBatchFn<T>& se_fn = {}) const;
 
   void eval_batch(CudaContext& ctx,
                   std::size_t batch_size,
@@ -178,7 +193,8 @@ class GpuLocalEnergy {
                   T* d_sign_out = nullptr,
                   T* d_log_abs_out = nullptr,
                   T* d_grad_r_out = nullptr,
-                  const double* d_fixed_so3_rotations_f64 = nullptr) const;
+                  const double* d_fixed_so3_rotations_f64 = nullptr,
+                  const GpuSingleElectronBatchFn<T>& se_fn = {}) const;
 
  private:
   struct Impl;

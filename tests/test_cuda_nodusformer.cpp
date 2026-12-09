@@ -654,6 +654,122 @@ void check_large_singular_slater(CudaContext& ctx) {
   CHECK_COND(download_as_double(ctx, lap)[0] == 0.0, "singular Slater Laplacian");
 }
 
+template <typename T>
+void verify_single_electron_batch(CudaContext& ctx,
+                                  const SystemSpec& sys,
+                                  const NodusFormerConfig& cfg,
+                                  std::size_t B,
+                                  std::size_t max_groups_per_walker,
+                                  std::size_t moves_per_group,
+                                  double tol,
+                                  const std::string& label,
+                                  bool force_singular_base = false,
+                                  std::size_t active_state = 0) {
+  NodusFormerWavefunction cpu_wf(sys, cfg, 77);
+  GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+  if (active_state > 0) gpu_wf.set_active_state(active_state);
+  CHECK_COND(gpu_wf.supports_single_electron_batch(), label + " supports_single_electron_batch");
+
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t D = 3 * ne;
+  std::vector<double> h_R = make_walkers(sys, B, 2027);
+  if (force_singular_base && B > 0 && ne >= 2) {
+    // Make two same-spin electrons coincident on walker 0 so base M is strictly singular (det = 0),
+    // exercising per-determinant fallback -> se_direct_flagged_slater_kernel when moved apart!
+    for (std::size_t c = 0; c < 3; ++c) h_R[3 * 1 + c] = h_R[3 * 0 + c];
+  }
+  if constexpr (std::is_same_v<T, float>) quantize_to_fp32(h_R);
+  const auto h_R_T = cast_vec<T>(h_R);
+
+  // Build grouped single-electron moves (including sparse walkers and varying group sizes).
+  core::PCG64 rng(9001 + B * 37 + ne);
+  std::vector<int> h_gw, h_ge, h_gq, h_mg;
+  std::vector<T> h_move_pos3;
+  std::vector<T> h_R_full;
+  h_gq.push_back(0);
+
+  for (std::size_t w = 0; w < B; ++w) {
+    // Skip one interior walker when B >= 4 to verify sparse active-walker indexing.
+    if (!force_singular_base && B >= 4 && w == B / 2) continue;
+    // When walker 0 has coincident electrons (r_0 == r_1), only moving e=0 or e=1 breaks the
+    // exact det(M') == 0 singularity; other walkers (w > 0) exercise the Rank-(R+1) lemma path
+    // in the same batch!
+    const std::size_t n_e_grp =
+        (force_singular_base && w == 0) ? 2 : std::min(ne, max_groups_per_walker);
+    for (std::size_t gi = 0; gi < n_e_grp; ++gi) {
+      const std::size_t e = (force_singular_base && w == 0)
+                                ? gi
+                                : ((gi * (ne / std::max<std::size_t>(1, n_e_grp)) + w) % ne);
+      const std::size_t n_q = (gi == 0) ? moves_per_group : std::max<std::size_t>(1, moves_per_group - (gi % 3));
+      const int g_id = static_cast<int>(h_gw.size());
+      h_gw.push_back(static_cast<int>(w));
+      h_ge.push_back(static_cast<int>(e));
+      for (std::size_t m = 0; m < n_q; ++m) {
+        double off[3];
+        rng.fill_normal(off, 3, 0.0, 0.55);
+        T pos3[3];
+        for (int c = 0; c < 3; ++c) {
+          pos3[c] = static_cast<T>(h_R[w * D + 3 * e + c] + off[c] + (force_singular_base ? 0.35 : 0.0));
+          h_move_pos3.push_back(pos3[c]);
+        }
+        h_mg.push_back(g_id);
+        const std::size_t row0 = h_R_full.size();
+        h_R_full.insert(h_R_full.end(), h_R_T.begin() + static_cast<std::ptrdiff_t>(w * D),
+                        h_R_T.begin() + static_cast<std::ptrdiff_t>((w + 1) * D));
+        for (int c = 0; c < 3; ++c) h_R_full[row0 + 3 * e + c] = pos3[c];
+      }
+      h_gq.push_back(static_cast<int>(h_mg.size()));
+    }
+  }
+
+  const std::size_t G = h_gw.size();
+  const std::size_t Q = h_mg.size();
+  CHECK_COND(G > 0 && Q > 0, label + " non-empty moves");
+
+  DeviceBuffer<T> d_R_base(B * D), d_move_pos3(Q * 3), d_R_full(Q * D);
+  DeviceBuffer<int> d_gw(G), d_ge(G), d_gq(G + 1), d_mg(Q);
+  DeviceBuffer<T> d_s_se(Q), d_la_se(Q), d_s_ref(Q), d_la_ref(Q);
+  d_R_base.upload(h_R_T.data(), B * D, ctx.stream());
+  d_move_pos3.upload(h_move_pos3.data(), Q * 3, ctx.stream());
+  d_R_full.upload(h_R_full.data(), Q * D, ctx.stream());
+  d_gw.upload(h_gw.data(), G, ctx.stream());
+  d_ge.upload(h_ge.data(), G, ctx.stream());
+  d_gq.upload(h_gq.data(), G + 1, ctx.stream());
+  d_mg.upload(h_mg.data(), Q, ctx.stream());
+
+  gpu_wf.eval_single_electron_batch(ctx, B, d_R_base.data(), G, Q,
+                                    d_gw.data(), d_ge.data(), d_gq.data(), d_mg.data(),
+                                    d_move_pos3.data(), d_s_se.data(), d_la_se.data());
+  gpu_wf.eval_log_psi_batch(ctx, Q, d_R_full.data(), d_s_ref.data(), d_la_ref.data());
+
+  const auto s_se = download_as_double(ctx, d_s_se);
+  const auto la_se = download_as_double(ctx, d_la_se);
+  const auto s_ref = download_as_double(ctx, d_s_ref);
+  const auto la_ref = download_as_double(ctx, d_la_ref);
+
+  std::size_t sign_err = 0;
+  double max_la_err = 0.0;
+  for (std::size_t q = 0; q < Q; ++q) {
+    if (s_se[q] != s_ref[q]) ++sign_err;
+    if (std::isfinite(la_ref[q])) {
+      if (!std::isfinite(la_se[q])) {
+        max_la_err = 1.0e300;
+      } else {
+        const double ae = std::abs(la_se[q] - la_ref[q]);
+        const double denom = std::max(1.0, std::abs(la_ref[q]));
+        max_la_err = std::max(max_la_err, ae / denom);
+      }
+    } else {
+      if (std::isfinite(la_se[q])) max_la_err = 1.0e300;
+    }
+  }
+
+  std::printf("[GPU-SE %-26s] B=%2zu ne=%2zu G=%3zu Q=%4zu | sign_err=%zu log_err=%.2e\n",
+              label.c_str(), B, ne, G, Q, sign_err, max_la_err);
+  CHECK_COND(sign_err == 0, label + " SE sign mismatch");
+  CHECK_COND(max_la_err < tol, label + " SE log_abs mismatch");
+}
+
 }  // namespace
 
 int main() {
@@ -829,6 +945,101 @@ int main() {
 
     cfg.lowrank_rank = 16;
     verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32-rank16");
+  }
+
+  // 4) Single-electron batched ratio parity (tiny4, small_slater, lemma, Ne=60, singular recovery, edge configs)
+  {
+    // 4a. Carbon ccECP valence (ne=4, open-shell 3,1, rank=16 -> tiny4 Slater path)
+    SystemSpec c_ccecp;
+    c_ccecp.ndim = 3;
+    c_ccecp.atoms = {Atom("C", 4, {0.0, 0.0, 0.0})};
+    c_ccecp.nspins = {3, 1};
+    NodusFormerConfig cfg_4;
+    cfg_4.determinants = 8;
+    cfg_4.num_layers = 4;
+    cfg_4.embed_dim = 64;
+    cfg_4.num_heads = 4;
+    cfg_4.heads_dim = 16;
+    cfg_4.qk_dim = 8;
+    cfg_4.mlp_hidden_dims = {64};
+    cfg_4.dense_steps = {1, 3};
+    cfg_4.lowrank_rank = 16;
+    cfg_4.use_layer_norm = true;
+    cfg_4.use_neural_pair_jastrow = true;
+    cfg_4.pair_jastrow_ctx_dim = 16;
+    cfg_4.pair_jastrow_hidden_dim = 32;
+    cfg_4.jastrow = JastrowKind::kSimpleEE;
+    cfg_4.feature_layer.rescale_inputs = true;
+    verify_single_electron_batch<double>(ctx, c_ccecp, cfg_4, 16, 4, 12, 1e-11, "c_ccecp-4e-F64");
+    verify_single_electron_batch<float>(ctx, c_ccecp, cfg_4, 16, 4, 12, 1e-4, "c_ccecp-4e-F32");
+
+    // 4b. Open-shell multi-atom (ne=7, 4+3, rank=8 -> small_slater path 4 < ne <= rank+1)
+    SystemSpec ch3_open;
+    ch3_open.ndim = 3;
+    ch3_open.atoms = {
+        Atom("C", 4, {0.0, 0.0, 0.0}),
+        Atom("H", 1, {2.0, 0.0, 0.0}),
+        Atom("H", 1, {-1.0, 1.73, 0.0}),
+        Atom("H", 1, {-1.0, -1.73, 0.0}),
+    };
+    ch3_open.nspins = {4, 3};
+    NodusFormerConfig cfg_7 = cfg_4;
+    cfg_7.determinants = 4;
+    cfg_7.lowrank_rank = 8;
+    verify_single_electron_batch<double>(ctx, ch3_open, cfg_7, 10, 5, 10, 1e-11, "open7e-small-F64");
+    verify_single_electron_batch<float>(ctx, ch3_open, cfg_7, 10, 5, 10, 1e-4, "open7e-small-F32");
+
+    // 4c. Medium use_lemma (ne=20, 10+10, rank=4 -> general rank lemma + walker-tiled dense_attn)
+    SystemSpec m20;
+    m20.ndim = 3;
+    for (int a = 0; a < 5; ++a) {
+      const double ang = 2.0 * 3.141592653589793 * a / 5.0;
+      m20.atoms.emplace_back("C", 4, std::array<double, 3>{2.8 * std::cos(ang), 2.8 * std::sin(ang), 0.0});
+    }
+    m20.nspins = {10, 10};
+    NodusFormerConfig cfg_20 = cfg_4;
+    cfg_20.determinants = 4;
+    cfg_20.lowrank_rank = 4;
+    verify_single_electron_batch<double>(ctx, m20, cfg_20, 8, 6, 8, 1e-11, "med20e-lemma-F64");
+    verify_single_electron_batch<float>(ctx, m20, cfg_20, 8, 6, 8, 1e-4, "med20e-lemma-F32");
+
+    // 4d. Edge configs: noLN + noNJ + kNone + bias_orbitals + 0 dense_steps, and excited state (k_base > 0)
+    NodusFormerConfig cfg_edge = cfg_20;
+    cfg_edge.use_layer_norm = false;
+    cfg_edge.use_neural_pair_jastrow = false;
+    cfg_edge.jastrow = JastrowKind::kNone;
+    cfg_edge.bias_orbitals = true;
+    cfg_edge.dense_steps = {};
+    verify_single_electron_batch<double>(ctx, m20, cfg_edge, 6, 4, 6, 1e-11, "edge-noLN-noDense-F64");
+    verify_single_electron_batch<float>(ctx, m20, cfg_edge, 6, 4, 6, 1e-4, "edge-noLN-noDense-F32");
+
+    NodusFormerConfig cfg_exc = cfg_20;
+    cfg_exc.states = 2;
+    cfg_exc.state_scale = {0.25, -0.75};
+    cfg_exc.determinants = 4;
+    cfg_exc.qk_dim = 4;
+    cfg_exc.heads_dim = 8;
+    cfg_exc.pair_jastrow_ctx_dim = 8;
+    cfg_exc.pair_jastrow_hidden_dim = 16;
+    verify_single_electron_batch<double>(ctx, m20, cfg_exc, 6, 4, 6, 1e-11, "exc-state1-grouped-F64", false, 1);
+    verify_single_electron_batch<float>(ctx, m20, cfg_exc, 6, 4, 6, 1e-4, "exc-state1-grouped-F32", false, 1);
+
+    // 4e. Large Ne=60 multi-atom (rank=16, qk=8, v=16) + exact singular base Slater recovery!
+    SystemSpec c12h12_60;
+    c12h12_60.ndim = 3;
+    for (int a = 0; a < 12; ++a) {
+      const double ang = 2.0 * 3.141592653589793 * a / 12.0;
+      c12h12_60.atoms.emplace_back("C", 4, std::array<double, 3>{5.2 * std::cos(ang), 5.2 * std::sin(ang), 0.0});
+      c12h12_60.atoms.emplace_back("H", 1, std::array<double, 3>{7.2 * std::cos(ang), 7.2 * std::sin(ang), 0.0});
+    }
+    c12h12_60.nspins = {30, 30};
+    NodusFormerConfig cfg_60 = cfg_4;
+    cfg_60.determinants = 4;
+    cfg_60.lowrank_rank = 16;
+    verify_single_electron_batch<double>(ctx, c12h12_60, cfg_60, 4, 6, 12, 1e-11, "c12h12-60e-r16-F64");
+    verify_single_electron_batch<float>(ctx, c12h12_60, cfg_60, 4, 6, 12, 1e-4, "c12h12-60e-r16-F32");
+    verify_single_electron_batch<double>(ctx, c12h12_60, cfg_60, 3, 4, 8, 1e-11, "c12h12-60e-sing-F64", true);
+    verify_single_electron_batch<float>(ctx, c12h12_60, cfg_60, 3, 4, 8, 1e-4, "c12h12-60e-sing-F32", true);
   }
 
   if (g_failures > 0) {

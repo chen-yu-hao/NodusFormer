@@ -1932,6 +1932,103 @@ __global__ void build_nonlocal_quad_positions_kernel(std::size_t m_begin,
   }
 }
 
+__global__ void mark_se_group_starts_kernel(std::size_t m_active,
+                                            const DevActiveNlPair* active_pairs,
+                                            int* is_new_group_out) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= m_active) return;
+  if (m == 0) {
+    is_new_group_out[0] = 1;
+    return;
+  }
+  const DevActiveNlPair& cur = active_pairs[m];
+  const DevActiveNlPair& prev = active_pairs[m - 1];
+  is_new_group_out[m] = (cur.walker_idx != prev.walker_idx || cur.elec_idx != prev.elec_idx) ? 1 : 0;
+}
+
+template <typename T>
+__global__ void build_se_groups_and_moves_kernel(std::size_t m_active,
+                                                 std::size_t num_groups,
+                                                 int ne,
+                                                 std::size_t pairs_per_w,
+                                                 const T* R_b_x_d,
+                                                 const DevActiveNlPair* active_pairs,
+                                                 const std::size_t* quad_offsets,
+                                                 const int* is_new_group,
+                                                 const std::size_t* group_prefix,
+                                                 const DevQuadRule* rules,
+                                                 const double* quad_pts_xyz,
+                                                 const double* fixed_so3_rots_f64,
+                                                 std::uint64_t seed,
+                                                 std::uint64_t step,
+                                                 int* group_walker_out,
+                                                 int* group_elec_out,
+                                                 int* group_q_offsets_out,
+                                                 int* move_group_out,
+                                                 T* move_pos_3_out,
+                                                 double* cos_theta_out) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= m_active) return;
+
+  const DevActiveNlPair ap = active_pairs[m];
+  const std::size_t b = static_cast<std::size_t>(ap.walker_idx);
+  const int D = 3 * ne;
+  const std::size_t pair_uid = b * pairs_per_w + static_cast<std::size_t>(ap.orig_pair_id);
+  const std::size_t q0 = quad_offsets[m];
+  const std::size_t g = group_prefix[m] + static_cast<std::size_t>(is_new_group[m]) - 1ULL;
+
+  if (is_new_group[m] != 0) {
+    group_walker_out[g] = ap.walker_idx;
+    group_elec_out[g] = ap.elec_idx;
+    group_q_offsets_out[g] = static_cast<int>(q0);
+  }
+  if (m + 1 == m_active) {
+    group_q_offsets_out[num_groups] = static_cast<int>(quad_offsets[m_active]);
+  }
+
+  double rot[9];
+  if (fixed_so3_rots_f64 != nullptr) {
+    const double* src = fixed_so3_rots_f64 + pair_uid * 9;
+#pragma unroll
+    for (int k = 0; k < 9; ++k) rot[k] = src[k];
+  } else {
+    sample_so3_philox_dev(seed, step, pair_uid, rot);
+  }
+
+  double r_hat[3] = {0.0, 0.0, 1.0};
+  if (ap.r > 1e-12) {
+    const double inv_r = 1.0 / ap.r;
+    r_hat[0] = ap.dx * inv_r;
+    r_hat[1] = ap.dy * inv_r;
+    r_hat[2] = ap.dz * inv_r;
+  }
+
+  const DevQuadRule& rl = rules[ap.rule_idx];
+  const double* u_pts = quad_pts_xyz + rl.pts_offset;
+  const T* R_orig = R_b_x_d + b * static_cast<std::size_t>(D);
+  const double orig_x = static_cast<double>(R_orig[3 * ap.elec_idx + 0]);
+  const double orig_y = static_cast<double>(R_orig[3 * ap.elec_idx + 1]);
+  const double orig_z = static_cast<double>(R_orig[3 * ap.elec_idx + 2]);
+
+  for (int q = 0; q < ap.nq; ++q) {
+    const double ux = u_pts[3 * q + 0];
+    const double uy = u_pts[3 * q + 1];
+    const double uz = u_pts[3 * q + 2];
+
+    const double dir_x = rot[0] * ux + rot[1] * uy + rot[2] * uz;
+    const double dir_y = rot[3] * ux + rot[4] * uy + rot[5] * uz;
+    const double dir_z = rot[6] * ux + rot[7] * uy + rot[8] * uz;
+
+    const double cth = fmin(fmax(r_hat[0] * dir_x + r_hat[1] * dir_y + r_hat[2] * dir_z, -1.0), 1.0);
+    const std::size_t qi = q0 + static_cast<std::size_t>(q);
+    cos_theta_out[qi] = cth;
+    move_group_out[qi] = static_cast<int>(g);
+    move_pos_3_out[3 * qi + 0] = static_cast<T>(orig_x + (ap.r * dir_x - ap.dx));
+    move_pos_3_out[3 * qi + 1] = static_cast<T>(orig_y + (ap.r * dir_y - ap.dy));
+    move_pos_3_out[3 * qi + 2] = static_cast<T>(orig_z + (ap.r * dir_z - ap.dz));
+  }
+}
+
 template <typename T>
 __global__ void reduce_nonlocal_pairs_kernel(std::size_t m_begin,
                                              std::size_t m_end,
@@ -3249,7 +3346,8 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
                                 std::uint64_t step,
                                 const double* d_fixed_so3_rotations_f64,
                                 double* d_v_nl_f64_out,
-                                T* d_v_nl_t_out) {
+                                T* d_v_nl_t_out,
+                                const GpuSingleElectronBatchFn<T>& se_fn = {}) {
   if (batch_size == 0) return;
   if (n_nl_atoms <= 0 || ne <= 0) {
     if (d_v_nl_f64_out != nullptr) {
@@ -3308,6 +3406,59 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
       total_cand, d_active_flags, d_active_prefix, d_cand_pairs, d_active_pairs, d_active_nq);
   exclusive_scan_int_to_size_t(ctx, d_active_nq, d_quad_offsets, m_active);
 
+  if (se_fn) {
+    DeviceArenaScope se_scope(ctx.arena());
+    int* d_is_new_group = ctx.arena().alloc<int>(m_active);
+    std::size_t* d_group_prefix = ctx.arena().alloc<std::size_t>(m_active + 1);
+    const unsigned int m_blocks = static_cast<unsigned int>((m_active + kThreads - 1) / kThreads);
+    mark_se_group_starts_kernel<<<m_blocks, kThreads, 0, ctx.stream()>>>(
+        m_active, d_active_pairs, d_is_new_group);
+    exclusive_scan_int_to_size_t(ctx, d_is_new_group, d_group_prefix, m_active);
+
+    std::size_t* h_meta = ctx.staging_ptr<std::size_t>(2);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+        h_meta + 0, d_quad_offsets + m_active, sizeof(std::size_t),
+        cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+        h_meta + 1, d_group_prefix + m_active, sizeof(std::size_t),
+        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    const std::size_t total_nq = h_meta[0];
+    const std::size_t num_groups = h_meta[1];
+
+    if (total_nq > 0 && num_groups > 0 && total_nq <= (1ULL << 30)) {
+      int* d_group_walker = ctx.arena().alloc<int>(num_groups);
+      int* d_group_elec = ctx.arena().alloc<int>(num_groups);
+      int* d_group_q_offsets = ctx.arena().alloc<int>(num_groups + 1);
+      int* d_move_group = ctx.arena().alloc<int>(total_nq);
+      T* d_move_pos_3 = ctx.arena().alloc<T>(total_nq * 3);
+      double* d_cos_theta = ctx.arena().alloc<double>(total_nq);
+      T* d_quad_sign = ctx.arena().alloc<T>(total_nq);
+      T* d_quad_log_abs = ctx.arena().alloc<T>(total_nq);
+
+      build_se_groups_and_moves_kernel<T><<<m_blocks, kThreads, 0, ctx.stream()>>>(
+          m_active, num_groups, ne, pairs_per_w, d_R_b_x_d, d_active_pairs,
+          d_quad_offsets, d_is_new_group, d_group_prefix,
+          d_quad_rules, d_quad_pts, d_fixed_so3_rotations_f64, base_seed, step,
+          d_group_walker, d_group_elec, d_group_q_offsets,
+          d_move_group, d_move_pos_3, d_cos_theta);
+
+      se_fn(ctx, batch_size, d_R_b_x_d, num_groups, total_nq,
+            d_group_walker, d_group_elec, d_group_q_offsets,
+            d_move_group, d_move_pos_3, d_quad_sign, d_quad_log_abs);
+
+      reduce_nonlocal_pairs_kernel<T><<<m_blocks, kThreads, 0, ctx.stream()>>>(
+          0, m_active, 0, d_active_pairs, d_quad_offsets, d_nl_atoms, d_quad_rules,
+          d_quad_weights, d_denom_sign, d_denom_log_abs, d_quad_sign, d_quad_log_abs,
+          d_cos_theta, pp_opts.use_expm1_centering, pp_opts.log_ratio_clip, d_pair_vnl);
+
+      const unsigned int w_blocks = static_cast<unsigned int>((batch_size + kThreads - 1) / kThreads);
+      sum_walker_nonlocal_ecp_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+          batch_size, pairs_per_w, d_active_prefix, d_pair_vnl, d_v_nl_f64_out, d_v_nl_t_out);
+      return;
+    }
+  }
+
   const std::size_t max_pairs_per_chunk =
       std::max<std::size_t>(1, max_ecp_quad_batch / static_cast<std::size_t>(std::max(1, max_rule_nq)));
 
@@ -3361,7 +3512,8 @@ void GpuLocalEnergy<T>::eval_nonlocal_ecp_batch(CudaContext& ctx,
                                                 std::uint64_t base_seed,
                                                 std::uint64_t step,
                                                 T* d_v_nl_out,
-                                                const double* d_fixed_so3_rotations_f64) const {
+                                                const double* d_fixed_so3_rotations_f64,
+                                                const GpuSingleElectronBatchFn<T>& se_fn) const {
   eval_nonlocal_ecp_internal<T>(
       ctx, batch_size, impl_->ne, impl_->n_nl_atoms, impl_->n_nl_img,
       impl_->outer_rule_idx, impl_->max_rule_nq, max_ecp_quad_batch_,
@@ -3369,7 +3521,7 @@ void GpuLocalEnergy<T>::eval_nonlocal_ecp_batch(CudaContext& ctx,
       impl_->d_atom_coords.data(), impl_->pbc_enabled, impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
       impl_->d_nl_shifts.data(), impl_->d_nl_atoms.data(), impl_->d_nl_terms.data(),
       impl_->d_quad_rules.data(), impl_->d_quad_pts.data(), impl_->d_quad_weights.data(),
-      log_psi_fn, base_seed, step, d_fixed_so3_rotations_f64, nullptr, d_v_nl_out);
+      log_psi_fn, base_seed, step, d_fixed_so3_rotations_f64, nullptr, d_v_nl_out, se_fn);
 }
 
 template <typename T>
@@ -3384,7 +3536,8 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
                                    T* d_sign_out,
                                    T* d_log_abs_out,
                                    T* d_grad_r_out,
-                                   const double* d_fixed_so3_rotations_f64) const {
+                                   const double* d_fixed_so3_rotations_f64,
+                                   const GpuSingleElectronBatchFn<T>& se_fn) const {
   if (batch_size == 0) return;
   const std::size_t D = coord_dim();
   const bool use_metric = has_metric_mass();
@@ -3465,7 +3618,7 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
   // 3. Batched Nonlocal ECP in IEEE `double` (if active)
   double* d_v_nl_f64 = nullptr;
   if (use_nl) {
-    if (!log_psi_fn) {
+    if (!log_psi_fn && !se_fn) {
       throw std::invalid_argument("GpuLocalEnergy::eval_batch: nonlocal ECP active but log_psi_fn is empty");
     }
     d_v_nl_f64 = ctx.arena().alloc<double>(batch_size);
@@ -3476,7 +3629,7 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
         impl_->d_atom_coords.data(), impl_->pbc_enabled, impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
         impl_->d_nl_shifts.data(), impl_->d_nl_atoms.data(), impl_->d_nl_terms.data(),
         impl_->d_quad_rules.data(), impl_->d_quad_pts.data(), impl_->d_quad_weights.data(),
-        log_psi_fn, base_seed, step, d_fixed_so3_rotations_f64, d_v_nl_f64, nullptr);
+        log_psi_fn, base_seed, step, d_fixed_so3_rotations_f64, d_v_nl_f64, nullptr, se_fn);
   }
 
   // 4. Assemble total `E_L = T_kin + V_loc + V_nl` in IEEE `double`!

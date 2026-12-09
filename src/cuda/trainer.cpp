@@ -290,6 +290,16 @@ GpuAnchorSpec<U> convert_cpu_ref_to_gpu_anchor(
   return sp;
 }
 
+template <typename T>
+GpuSingleElectronBatchFn<T> make_gpu_se_fn(const GpuWavefunction<T>* wf_ptr) {
+  if (wf_ptr == nullptr || !wf_ptr->supports_single_electron_batch()) return {};
+  return [wf_ptr](CudaContext& c, std::size_t b, const T* d_r, std::size_t ng, std::size_t qtot,
+                  const int* d_gw, const int* d_ge, const int* d_gq, const int* d_mg,
+                  const T* d_mp, T* d_s, T* d_la) {
+    wf_ptr->eval_single_electron_batch(c, b, d_r, ng, qtot, d_gw, d_ge, d_gq, d_mg, d_mp, d_s, d_la);
+  };
+}
+
 }  // namespace
 
 // =============================================================================
@@ -1890,7 +1900,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
       ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_, opts_.seed ^ 0xE1E1ULL, step_idx,
                        d_E_L_.data(), need_psi_cache ? d_sign_.data() : nullptr,
                        need_psi_cache ? d_log_abs_.data() : nullptr,
-                       cache_g ? d_grad_r_scalar_.data() : nullptr);
+                       cache_g ? d_grad_r_scalar_.data() : nullptr,
+                       nullptr, make_gpu_se_fn(wf_.get()));
       grad_cached = cache_g;
     }
 
@@ -2256,7 +2267,8 @@ std::pair<double, double> GpuTrainer<T>::evaluate_energy() {
         static_cast<std::uint64_t>(t_), d_E_L_.data());
   } else {
     ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_,
-                     opts_.seed ^ 0xEEEEULL, static_cast<std::uint64_t>(t_), d_E_L_.data());
+                     opts_.seed ^ 0xEEEEULL, static_cast<std::uint64_t>(t_), d_E_L_.data(),
+                     nullptr, nullptr, nullptr, nullptr, make_gpu_se_fn(wf_.get()));
   }
   const GpuLossStats ls = clipper_->clip_and_weight(ctx_, B, d_E_L_.data());
   return {ls.energy_mean, ls.energy_var};
@@ -2384,7 +2396,8 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
           static_cast<std::uint64_t>(t_), d_E_L_.data());
     } else {
       ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_, opts_.seed ^ 0xE1E1ULL,
-                       static_cast<std::uint64_t>(t_), d_E_L_.data());
+                       static_cast<std::uint64_t>(t_), d_E_L_.data(),
+                       nullptr, nullptr, nullptr, nullptr, make_gpu_se_fn(wf_.get()));
     }
   });
 

@@ -388,6 +388,21 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                           T* d_sign,
                           T* d_log_abs) const override;
 
+  bool supports_single_electron_batch() const noexcept override;
+
+  void eval_single_electron_batch(CudaContext& ctx,
+                                  std::size_t B,
+                                  const T* d_R_base,
+                                  std::size_t num_groups,
+                                  std::size_t total_moves,
+                                  const int* d_group_walker,
+                                  const int* d_group_elec,
+                                  const int* d_group_q_offsets,
+                                  const int* d_move_group,
+                                  const T* d_move_pos_3,
+                                  T* d_sign_out,
+                                  T* d_log_abs_out) const override;
+
   void eval_val_grad_batch(CudaContext& ctx,
                            std::size_t B,
                            const T* d_R,
