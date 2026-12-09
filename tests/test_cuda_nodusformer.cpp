@@ -1596,7 +1596,9 @@ int main() {
     tc.cfg = NodusFormerConfig{};
     tc.cfg.determinants = 8;
     tc.cfg.embed_dim = 64;
+    tc.cfg.heads_dim = 16;
     tc.cfg.mlp_hidden_dims = {64};
+    tc.cfg.dense_steps = {1, 3};
     tc.cfg.lowrank_rank = 8;
     tc.tol_f64 = 1e-10;
     tc.tol_f32 = 2e-3;

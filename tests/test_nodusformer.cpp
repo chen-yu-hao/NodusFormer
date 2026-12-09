@@ -462,7 +462,7 @@ int main() {
     check_golden_case("nodusformer_ch4", sys, cfg);
   }
 
-  // 4. H2O (10e, full attention/Jastrow defaults, compact embed=64, K=8, R=8)
+  // 4. H2O (10e, compact hd=16 / dense_steps={1,3} golden, embed=64, K=8, R=8)
   {
     SystemSpec sys;
     sys.atoms = {
@@ -474,7 +474,9 @@ int main() {
     NodusFormerConfig cfg;
     cfg.determinants = 8;
     cfg.embed_dim = 64;
+    cfg.heads_dim = 16;
     cfg.mlp_hidden_dims = {64};
+    cfg.dense_steps = {1, 3};
     cfg.lowrank_rank = 8;
     check_golden_case("nodusformer_h2o_prod", sys, cfg);
   }
@@ -543,6 +545,20 @@ int main() {
     std::copy_n(moved2, 3, coords_moved + 3);
     const PsiVal new_num2 = wf.eval_log_psi(core::ConstMatrixView(coords_moved, 3, 3), arena);
     check_signed_value(wf.ratio_single_electron(*st, 1, moved2, arena), PsiVal::ratio(new_num2, new_num));
+  }
+
+  // 7. Default NodusFormer architecture check: heads_dim=64, dense_steps={1, 2, 3}
+  {
+    SystemSpec he;
+    he.atoms = {Atom{"He", 2, {0., 0., 0.}}};
+    he.nspins = {1, 1};
+    NodusFormerWavefunction wf(he, NodusFormerConfig{}, 42);
+    const std::vector<std::size_t> expected_dense{1, 2, 3};
+    if (wf.config().heads_dim != 64 || wf.layout().many_body_dim != 256 ||
+        wf.layout().dense_steps != expected_dense) {
+      std::cerr << "[FAIL] default NodusFormer config mismatch\n";
+      return 1;
+    }
   }
 
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");

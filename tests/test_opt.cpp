@@ -1161,6 +1161,9 @@ void test_config_checkpoint_and_stats() {
 
   // 8b. JSON round-trip + CLI dotted-key overrides:
   FermiNetConfig cfg = presets::make_ch4();
+  REQUIRE_TRUE(cfg.network.nodusformer.heads_dim == 64 &&
+                   !cfg.network.nodusformer.dense_steps.has_value(),
+               "NodusFormer default heads_dim=64 and auto dense_steps");
   for (const std::string value : {"[]", "null", "[1]"}) {
     cfg.apply_cli_override("network.nodusformer.dense_steps=" + value);
     const auto roundtrip = FermiNetConfig::from_json(cfg.to_json());

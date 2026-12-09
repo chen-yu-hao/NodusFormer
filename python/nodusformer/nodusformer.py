@@ -35,8 +35,8 @@ Architecture
    Runs ``num_layers`` (default 4) cheap one-electron sparse MLP layers with
    initial-embedding ``g0`` input injection and analytic RMSNorm, 1 sparse-qk
    pairwise-biased attention layer at step 0, and ``len(dense_steps)``
-   (default 2, at steps 1 and 3) dense-query pairwise-biased attention +
-   narrow ``d_a = 64`` (4 heads x 16, ``qk_dim = 8``) fused nonlinear MLP
+   (default 3, at steps 1, 2, and 3) dense-query pairwise-biased attention +
+   ``d_a = 256`` (4 heads x 64, ``qk_dim = 8``) fused nonlinear MLP
    updates.
 
 3. **Short-range-damped, bounded O(N^2) neural pair Jastrow**:
@@ -1544,12 +1544,12 @@ class NodusFormerOptions(networks.BaseNetworkOptions):
     embed_dim: Width of the one-electron (sparse-Jacobian) stream.
     num_heads: Number of attention heads.
     heads_dim: Value dimension per head; many-body stream width is
-      ``num_heads * heads_dim`` (default 4 * 16 = 64).
+      ``num_heads * heads_dim`` (default 4 * 64 = 256).
     qk_dim: Query/key dimension per head (default 8).
     mlp_hidden_dims: Hidden dimensions of each 1e-sparse MLP step.
     dense_steps: Tuple of layer indices (in ``1 .. num_layers - 1``) at which
       dense-query pair-biased attention + fused nonlinear MLP run. Defaults to
-      ``(1, 3)`` for ``num_layers = 4``.
+      ``(1, 2, 3)`` for ``num_layers = 4``.
     use_layer_norm: If true, apply analytic RMSNorm on the 1e and many-body
       streams.
     lowrank_rank: Rank R of the many-body backflow factor ``P^(k) @ V^(k)``.
@@ -1566,10 +1566,10 @@ class NodusFormerOptions(networks.BaseNetworkOptions):
   num_layers: int = 4
   embed_dim: int = 256
   num_heads: int = 4
-  heads_dim: int = 16
+  heads_dim: int = 64
   qk_dim: int = 8
   mlp_hidden_dims: Tuple[int, ...] = (256,)
-  dense_steps: Tuple[int, ...] = (1, 3)
+  dense_steps: Tuple[int, ...] = (1, 2, 3)
   use_layer_norm: bool = True
   lowrank_rank: int = 16
   use_neural_pair_jastrow: bool = True
@@ -1856,7 +1856,7 @@ def make_fermi_net(
     num_layers: int = 4,
     embed_dim: int = 256,
     num_heads: int = 4,
-    heads_dim: int = 16,
+    heads_dim: int = 64,
     qk_dim: int = 8,
     mlp_hidden_dims: Tuple[int, ...] = (256,),
     dense_steps: Optional[Tuple[int, ...]] = None,
@@ -1891,13 +1891,13 @@ def make_fermi_net(
     embed_dim: Width of the 1e-sparse stream (default 256).
     num_heads: Number of attention heads (default 4).
     heads_dim: Per-head value dimension; many-body width is
-      ``num_heads * heads_dim`` (default 16 -> d_a=64).
+      ``num_heads * heads_dim`` (default 64 -> d_a=256).
     qk_dim: Per-head query/key dimension (default 8).
     mlp_hidden_dims: Hidden layer widths of each 1e MLP step.
     dense_steps: Indices in ``1 .. num_layers - 1`` where dense-query attention
       and fused MLP updates occur. If None, defaults to
-      ``(max(1, num_layers // 2 - 1), num_layers - 1)`` deduplicated (``(1, 3)``
-      for ``num_layers = 4``). Out-of-range explicit indices raise ValueError.
+      ``tuple(range(1, num_layers))`` (``(1, 2, 3)`` for ``num_layers = 4``).
+      Out-of-range explicit indices raise ValueError.
     use_layer_norm: Apply analytic RMSNorm to 1e and many-body streams.
     lowrank_rank: Rank R of the dense backflow orbital factor ``P @ V``.
     use_neural_pair_jastrow: Include the short-range-damped, bounded O(N^2)
@@ -1946,13 +1946,7 @@ def make_fermi_net(
       jastrow = jastrows.JastrowType[jastrow.upper()]
 
   if dense_steps is None:
-    resolved_dense = tuple(
-        dict.fromkeys(
-            s
-            for s in (max(1, num_layers // 2 - 1), num_layers - 1)
-            if 0 < s < num_layers
-        )
-    )
+    resolved_dense = tuple(range(1, num_layers))
   else:
     dense_steps_tuple = tuple(dense_steps)
     invalid_steps = [s for s in dense_steps_tuple if not (0 < s < num_layers)]

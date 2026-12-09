@@ -131,3 +131,12 @@ def test_sampler_inplace_shape_and_negative_seed():
         adam.step(p_ro, np.ones(4, dtype=np.float64))
     with pytest.raises(ValueError, match='C-contiguous'):
         adam.step(np.ones(8, dtype=np.float64)[::2], np.ones(4, dtype=np.float64))
+
+
+def test_default_architecture_heads_dim_and_dense_steps():
+    default_net = make_nodusformer((1, 1), [2.], device='cpu')
+    explicit_net = make_nodusformer((1, 1), [2.], device='cpu', heads_dim=64, dense_steps=(1, 2, 3))
+    p_def = default_net.init(7)
+    p_exp = explicit_net.init(7)
+    assert p_def.size == p_exp.size
+    np.testing.assert_array_equal(p_def, p_exp)

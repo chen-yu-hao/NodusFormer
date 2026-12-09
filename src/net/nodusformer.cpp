@@ -909,9 +909,9 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   // Resolve dense_steps (deduplicated, preserving order)
   auto raw_dense = cfg_.dense_steps.value_or(std::vector<std::size_t>{});
   if (!cfg_.dense_steps && cfg_.num_layers > 1) {
-    std::size_t mid = (cfg_.num_layers / 2 > 1) ? (cfg_.num_layers / 2 - 1) : 1;
-    raw_dense.push_back(mid);
-    raw_dense.push_back(cfg_.num_layers - 1);
+    for (std::size_t s = 1; s < cfg_.num_layers; ++s) {
+      raw_dense.push_back(s);
+    }
   }
   std::unordered_set<std::size_t> seen_ds;
   for (std::size_t s : raw_dense) {
