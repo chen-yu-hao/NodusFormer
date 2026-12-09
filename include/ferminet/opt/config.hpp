@@ -108,6 +108,7 @@ struct SystemConfig {
 
 struct McmcConfig {
   int burn_in = 100;
+  int restore_burn_in = -1;  ///< `< 0` auto (30 sweeps on cross-sampler/external restore); `0` off; `> 0` explicit
   int steps = 10;
   double init_width = 0.8;
   double move_width = 0.02;
@@ -214,8 +215,39 @@ struct NodusFormerArchConfig {
   double pair_jastrow_r0 = 3.5;
 };
 
+struct FirNodusFormerArchConfig {
+  int num_layers = 4;
+  int embed_dim = 256;
+  int num_heads = 4;
+  int heads_dim = 16;
+  int qk_dim = 8;
+  std::vector<int> mlp_hidden_dims{256};
+  std::optional<std::vector<int>> dense_steps;  ///< Unset (`nullopt`) derives schedule; `{}` -> 0 dense steps.
+  bool use_layer_norm = true;
+  int lowrank_rank = 16;
+  bool use_neural_pair_jastrow = true;
+  int pair_jastrow_ctx_dim = 16;
+  int pair_jastrow_hidden_dim = 48;
+  double pair_jastrow_scale = 0.2;
+  double pair_jastrow_r0 = 3.5;
+
+  // Finite-range smooth p=4 C^2 cutoffs & GPU graph neighbor-cap hints:
+  double ee_cutoff = 5.0;
+  double en_cutoff = 20.0;
+  double envelope_cutoff = 0.0;
+  double jastrow_cutoff = 0.0;
+  int max_ee_neighbors = 64;
+  int max_en_neighbors = 64;
+
+  // FiRE O(N) spin-separated global register cross-attention Jastrow:
+  bool use_register_jastrow = true;
+  int num_registers = 16;
+  int register_dim = 16;
+  int register_mlp_dim = 128;
+};
+
 struct NetworkConfig {
-  std::string network_type = "ferminet";  ///< `"ferminet"`, `"psiformer"`, or `"nodusformer"`
+  std::string network_type = "ferminet";  ///< `"ferminet"`, `"psiformer"`, `"lapnet"`, `"nodusformer"`, or `"fir_nodusformer"`
   bool complex_output = false;
   bool spinor = false;
   int determinants = 16;
@@ -231,6 +263,7 @@ struct NetworkConfig {
   PsiformerArchConfig psiformer{};
   LapNetArchConfig lapnet{};
   NodusFormerArchConfig nodusformer{};
+  FirNodusFormerArchConfig fir_nodusformer{};
   SymmetrySubConfig symmetry_projection{};
 };
 
@@ -272,6 +305,33 @@ struct MaxMinAnchorConfig {
   int anchor_batch_size = 4096;
 };
 
+struct CoreHoleConfig {
+  bool enabled = false;
+  int atom = 0;                          ///< Target atom index `A` in `system.molecule`
+  int spin = 1;                          ///< Hole spin channel (`0 = alpha`, `1 = beta`)
+  double lam = 100.0;                    ///< Penalty strength `\lambda` (Ha)
+  double lam_init = 50.0;                ///< Initial `\lambda_0 = min(lam_init, lam)` for linear ramp
+  int ramp_steps = 2000;                 ///< Ramp steps (`0` = constant; forced `0` when `optimizer == "none"`)
+  int num_electrons = 3;                 ///< Top-`k` hole-channel electrons closest to atom `A`
+  std::string estimator = "quadrature";  ///< `"quadrature"|"importance"|"stratified"`
+  int num_samples = 16;                  ///< `M` r' samples per evaluated electron (`importance`)
+  bool antithetic = true;                ///< Symmetric pairs `(A + u, A - u)` (`importance`, even `M`)
+  int num_radial = 4;                    ///< Radial nodes / strata (`quadrature`, `stratified`)
+  int num_angular = 6;                   ///< Spherical design size (`6` octahedral or `12` icosahedral)
+  double quadrature_scale = 2.0;         ///< `\beta = quadrature_scale * 1.5 / <r>_\chi`
+  int sample_electrons = 1;              ///< `0` (sum top-`k`) or `1` (unbiased HT single-electron sampling)
+  double ht_eps = 0.01;                  ///< Defensive uniform floor in `[0, 1]` for HT sampling
+  bool eval_deterministic_electrons = true;  ///< Auto-switch `sample_electrons -> 0` when `optimizer == "none"`
+  double proposal_power = 2.0;           ///< Proposal fit exponent `q ~ <|\chi|^p>`
+  int proposal_components = 6;           ///< Number of NNLS components (excluding broad tail)
+  double proposal_broad_weight = 0.05;   ///< Broad safety component weight
+  double log_ratio_clip = 50.0;          ///< Clamp `ln|Psi(R')| - ln|Psi(R)|` (`<= 0` disables)
+  std::string chi_source = "delta_scf";  ///< `"delta_scf"|"neutral_hf"|"file"`
+  std::string chi_file;                  ///< Optional `.npz` orbital file path (for `chi_source == "file"`)
+  std::string basis = "cc-pCVTZ";        ///< GTO basis for `\chi` construction
+  bool pretrain_delta_scf = true;        ///< Pretrain on Delta-SCF core-hole determinant
+};
+
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
@@ -283,6 +343,7 @@ struct OptimConfig {
   bool reset_if_nan = false;
   double ema_decay = 0.0;            ///< Second-half evaluation parameter EMA decay in `(0, 1)` (`0` disables)
   double spin_energy = 0.0;
+  int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
 
   LrScheduleConfig lr{0.05, 1.0, 10000.0};
   AdamConfig adam{};
@@ -296,6 +357,7 @@ struct OptimConfig {
   SymmetrySubConfig symmetry{};
   BasisAnchorConfig basis_anchor{};
   MaxMinAnchorConfig maxmin_anchor{};
+  CoreHoleConfig core_hole{};
 };
 
 struct LogConfig {
@@ -391,6 +453,7 @@ FermiNetConfig make_li_wqmc();
 // Excited-state benchmark suite (`configs/excited/*`):
 void apply_psiformer_preset(FermiNetConfig& cfg);
 void apply_nodusformer_preset(FermiNetConfig& cfg);
+void apply_fir_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);
 void apply_ekspring_preset(FermiNetConfig& cfg);

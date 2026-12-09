@@ -887,6 +887,19 @@ EkSpringOptimizer::EkSpringOptimizer(EkSpringConfig cfg,
   }
 }
 
+void EkSpringOptimizer::warmup_curvature(std::size_t full_batch_walkers, bool refresh_eigenbases) {
+  if (full_batch_walkers > 0) {
+    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
+  }
+  if (refresh_eigenbases) {
+    if (state_.kfac_diag.size() != estimator_.num_params()) {
+      state_.kfac_diag.assign(estimator_.num_params(), 0.0);
+    }
+    estimator_.update_eigenbases();
+    estimator_.extract_kfac_diag(state_.kfac_diag.data());
+  }
+}
+
 OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     double* params_inout,
     const double* grad_all,
@@ -924,12 +937,14 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   const double lam_t = compute_damping(cfg_.damping, t, 0.0, clipped_variance, &state_.adaptive_var);
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
-  // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ 1D factor eigenvalues & KFAC diag):
-  if (kfac_stats_accumulated && full_batch_walkers > 0 &&
-      (t % std::max(cfg_.cov_update_every, 1) == 0)) {
+  // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup).
+  // Same-optimizer checkpoint restores do not carry Kronecker EMAs / eigenbases, so force a
+  // covariance + eigenbasis refresh whenever the eigenbases are not populated yet.
+  const bool eig_missing = !estimator_.eigenbases_ready();
+  if (kfac_stats_accumulated && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
     estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
   }
-  if (!skip_eigen_refresh && (t == 0 || (t % std::max(cfg_.eig_update_every, 1) == 0))) {
+  if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
     estimator_.update_eigenbases();
     estimator_.extract_kfac_diag(state_.kfac_diag.data());
   }
@@ -1043,9 +1058,11 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     for (std::size_t j = 0; j < P; ++j) u_prev[j] = v_eig[j] * m_sqrt[j];
   }
 
-  const double c_gain = (cfg_.momentum_gain_mode == MomentumGainMode::Calibrated)
-                            ? (1.0 + rho_t * (1.0 - mu_t))
-                            : (1.0 - mu_t);
+  const double c_gain = (cfg_.momentum_gain_mode == MomentumGainMode::UnitEma)
+                            ? (rho_t * (1.0 - mu_t))
+                            : ((cfg_.momentum_gain_mode == MomentumGainMode::Calibrated)
+                                   ? (1.0 + rho_t * (1.0 - mu_t))
+                                   : (1.0 - mu_t));
   const double s_g = c_gain / rho_t;
 
   std::vector<double> ar_g(m_tot, 0.0), ar_uprev(m_tot, 0.0), rhs1(m_tot, 0.0), w1(m_tot, 0.0);
@@ -1199,19 +1216,90 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
       geo_diag.accel_scale = geo_scale;
       geo_diag.d2_norm_sq = (geo_scale * v2_feff) * (geo_scale * v2_feff);
 
-      std::vector<double> sub_w(r, inv_r);
-      std::vector<double> ob_d1(m_tot, 0.0);
-      for (std::size_t i = 0; i < m_tot; ++i) ob_d1[i] = scale_1 * (rho_t * w1[i]);
-      curve_search_backtrack(*sub_geodesic_eval, params_inout, nullptr, nullptr,
-                             sub_w.data(), delta1.data(), delta2.data(), nullptr,
-                             ob_d1.data(), cfg_.geodesic_guard, delta_theta.data(), geo_diag);
+      const bool geo_guard_enabled =
+          (cfg_.geodesic_guard.min_ess > 0.0 || cfg_.geodesic_guard.max_defect > 0.0);
+      if (!geo_guard_enabled) {
+        for (std::size_t j = 0; j < P; ++j) delta_theta[j] = delta1[j] + 0.5 * delta2[j];
+        geo_diag.step_fraction = 1.0;
+        geo_diag.ess = 1.0;
+        geo_diag.defect = 0.0;
+        geo_diag.backtracks = 0;
+      } else {
+        // Binary accept/reject geodesic guard (matches JAX PR #18): never shrink first-order
+        // `delta1` on rejection; either accept `delta1 + 0.5 * delta2` or keep full `delta1`.
+        std::vector<double> base_re(r, 0.0), base_im(cmplx ? r : 0, 0.0);
+        sub_geodesic_eval->eval_log_psi(params_inout, base_re.data(),
+                                        cmplx ? base_im.data() : nullptr);
+        std::vector<double> trial_theta(P, 0.0);
+        for (std::size_t j = 0; j < P; ++j) {
+          trial_theta[j] = params_inout[j] + delta1[j] + 0.5 * delta2[j];
+        }
+        std::vector<double> trial_re(r, 0.0), trial_im(cmplx ? r : 0, 0.0);
+        sub_geodesic_eval->eval_log_psi(trial_theta.data(), trial_re.data(),
+                                        cmplx ? trial_im.data() : nullptr);
+
+        bool all_fin = true;
+        double mean_dre = 0.0, mean_dim = 0.0;
+        for (std::size_t i = 0; i < r; ++i) {
+          const double dr = trial_re[i] - base_re[i];
+          if (!std::isfinite(dr) || (cmplx && !std::isfinite(trial_im[i] - base_im[i]))) {
+            all_fin = false;
+            break;
+          }
+          mean_dre += inv_r * dr;
+          if (cmplx) mean_dim += inv_r * (trial_im[i] - base_im[i]);
+        }
+
+        double ess = 0.0, defect = 1.0e30;
+        if (all_fin) {
+          double max_2dl = -1.0e300;
+          for (std::size_t i = 0; i < r; ++i) {
+            max_2dl = std::max(max_2dl, 2.0 * ((trial_re[i] - base_re[i]) - mean_dre));
+          }
+          double s1 = 0.0, s2 = 0.0, lin_sq = 0.0, def_sq = 0.0;
+          for (std::size_t i = 0; i < r; ++i) {
+            const double d_act_re = (trial_re[i] - base_re[i]) - mean_dre;
+            const double u = std::exp(2.0 * d_act_re - max_2dl);
+            s1 += u;
+            s2 += u * u;
+            const double d_lin_re = scale_1 * (rho_t * w1[i]) * std::sqrt(static_cast<double>(r));
+            lin_sq += d_lin_re * d_lin_re;
+            def_sq += (d_act_re - d_lin_re) * (d_act_re - d_lin_re);
+            if (cmplx) {
+              const double d_act_im = (trial_im[i] - base_im[i]) - mean_dim;
+              const double d_lin_im = scale_1 * (rho_t * w1[r + i]) * std::sqrt(static_cast<double>(r));
+              lin_sq += d_lin_im * d_lin_im;
+              def_sq += (d_act_im - d_lin_im) * (d_act_im - d_lin_im);
+            }
+          }
+          ess = (s2 > 0.0) ? ((s1 * s1) / (static_cast<double>(r) * s2)) : 0.0;
+          const double sqrt_r = std::sqrt(static_cast<double>(r));
+          const double denom = std::max(
+              {std::sqrt(lin_sq), sqrt_r * oos_fs_norm, 0.25 * sqrt_r * delta1_feff_norm, 1.0e-12});
+          defect = std::sqrt(def_sq) / denom;
+        }
+
+        const bool ess_ok = (cfg_.geodesic_guard.min_ess <= 0.0) || (ess >= cfg_.geodesic_guard.min_ess);
+        const bool def_ok = (cfg_.geodesic_guard.max_defect <= 0.0) || (defect <= cfg_.geodesic_guard.max_defect);
+        geo_diag.step_fraction = 1.0;
+        geo_diag.ess = ess;
+        geo_diag.defect = defect;
+        if (all_fin && ess_ok && def_ok) {
+          for (std::size_t j = 0; j < P; ++j) delta_theta[j] = delta1[j] + 0.5 * delta2[j];
+          geo_diag.backtracks = 0;
+        } else {
+          delta_theta = delta1;
+          geo_diag.accel_scale = 0.0;
+          geo_diag.backtracks = 1;
+        }
+      }
     }
   }
 
   // Decoupled anti-windup velocity write-back `s_buf = min(1, gamma_aw * s_k)`:
   const double s_buf = cfg_.constrain_momentum
                            ? ((cfg_.anti_windup_factor > 0.0)
-                                  ? std::min(1.0, cfg_.anti_windup_factor * s_k * geo_diag.step_fraction)
+                                  ? std::min(1.0, cfg_.anti_windup_factor * s_k)
                                   : 1.0)
                            : 1.0;
 
@@ -1275,7 +1363,7 @@ OptimizerStepStats EkSpringOptimizer::step_wavefunction(Wavefunction& wf,
       local_energy_re, local_energy_im, B, cmplx,
       cfg_.clip_local_energy, cfg_.clip_from_median, cfg_.center_at_clipped_energy, nullptr);
 
-  const bool update_cov = (state_.step % std::max(cfg_.cov_update_every, 1) == 0);
+  const bool update_cov = cfg_.should_update_cov(state_.step) || !estimator_.eigenbases_ready();
   if (update_cov) estimator_.begin_batch();
 
   const int nthreads = num_threads > 0 ? num_threads : core::max_threads();

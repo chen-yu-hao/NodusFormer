@@ -180,6 +180,9 @@ void CsvStatsWriter::open(const std::string& csv_path,
   if (schema_.has_breit_pauli) {
     columns_.insert(columns_.end(), {"bp_mv", "bp_d1", "bp_d2", "bp_ssc", "bp_oo", "bp_total"});
   }
+  if (schema_.has_core_hole) {
+    columns_.insert(columns_.end(), {"e_h", "n_chi", "var_e_h", "var_lam_n", "max_chi_excl", "lam"});
+  }
 
   bool exists_nonempty = false;
   if (append_if_exists) {
@@ -261,6 +264,10 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
   if (schema_.has_breit_pauli) {
     ofs_ << ',' << r.bp_mv << ',' << r.bp_d1 << ',' << r.bp_d2
          << ',' << r.bp_ssc << ',' << r.bp_oo << ',' << r.bp_total;
+  }
+  if (schema_.has_core_hole) {
+    ofs_ << ',' << r.core_hole_e_h << ',' << r.core_hole_n_chi << ',' << r.core_hole_var_e_h
+         << ',' << r.core_hole_var_lam_n << ',' << r.core_hole_max_chi_excl << ',' << r.core_hole_lam;
   }
   ofs_ << '\n';
   if (flush_now) ofs_.flush();

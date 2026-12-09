@@ -12,6 +12,7 @@
 #include "ferminet/core/parallel.hpp"
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
+#include "ferminet/ham/core_hole.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/ham/relativistic.hpp"
 #include "ferminet/ham/scf.hpp"
@@ -81,6 +82,13 @@ struct TrainStepStats {
   double bp_ssc = 0.0;
   double bp_oo = 0.0;
   double bp_total = 0.0;
+  bool has_core_hole = false;
+  double core_hole_e_h = 0.0;
+  double core_hole_n_chi = 0.0;
+  double core_hole_var_e_h = 0.0;
+  double core_hole_var_lam_n = 0.0;
+  double core_hole_max_chi_excl = 0.0;
+  double core_hole_lam = 0.0;
   bool finite = true;
 };
 
@@ -116,6 +124,9 @@ class Trainer {
   /// Provide Frozen Density Embedding (FDE) external potential specification before `initialize()`.
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
 
+  /// Provide Core-Hole projector orbital `\chi` specification before `initialize()`.
+  void set_core_hole_spec(ham::CoreOrbitalSpec spec);
+
   /// Provide two-component complex GHF spinor orbitals (`[2*N_AO, N_e]`, e.g. from PySCF ZORA/SO-ECP GHF)
   /// for `SpinorWavefunction` pretraining.
   void set_spinor_ghf_spec(ham::SpinorGhfSpec spec);
@@ -143,6 +154,9 @@ class Trainer {
 
   /// MCMC burn-in without parameter updates (`steps < 0` -> `mcmc.burn_in`).
   void burn_in(int steps = -1);
+
+  /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
+  void warmup_curvature(int steps = 10);
 
   /// One full training (or inference, if `optimizer == "none"`) iteration.
   TrainStepStats step();
@@ -182,10 +196,15 @@ class Trainer {
   std::size_t num_states() const noexcept { return num_states_; }
   bool has_scf() const noexcept { return static_cast<bool>(scf_wf_); }
   bool has_fde() const noexcept { return fde_spec_.has_value() && fde_spec_->enabled(); }
+  bool has_core_hole() const noexcept { return core_hole_eval_ != nullptr; }
   const ham::ScfWavefunction* scf_wavefunction() const noexcept { return scf_wf_.get(); }
 
   /// Evaluate mean local energy & variance on the current walkers without updating anything.
   std::pair<double, double> evaluate_energy();
+
+  /// Evaluate core-hole projector diagnostics `(e_h, n_chi, var_e_h, var_lam_n, max_chi_excl, lam)`
+  /// on the current walkers without updating parameters.
+  ham::CoreHoleBatchSummary evaluate_core_hole();
 
  private:
   struct OptimizerBundle;
@@ -199,7 +218,7 @@ class Trainer {
   void init_walkers();
 
   bool has_local_penalties() const noexcept {
-    return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0;
+    return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0 || core_hole_eval_ != nullptr;
   }
   double run_mcmc(std::uint64_t step_seed_idx, double* smc_weights, double* spin_pmove_out = nullptr);
   std::complex<double> eval_spinor_walker_energy(std::size_t w,
@@ -235,6 +254,9 @@ class Trainer {
 
   std::unique_ptr<net::SymmetryPenaltyEvaluator> symm_penalty_;
   std::unique_ptr<net::SymmetryObservableEvaluator> symm_obs_;
+  std::optional<ham::CoreOrbitalSpec> core_hole_spec_;
+  std::unique_ptr<ham::CoreHoleProjector> core_hole_eval_;
+  ham::LambdaSchedule core_hole_schedule_{};
 
   std::shared_ptr<ham::ScfWavefunction> scf_wf_;
   std::optional<ham::FDEPotentialSpec> fde_spec_;
@@ -263,6 +285,8 @@ class Trainer {
   std::vector<double> el_re_, el_im_;
   std::vector<double> el_eff_re_, el_eff_im_;
   std::vector<double> symm_pen_re_, s2_vals_;
+  std::vector<double> core_hole_n_re_, core_hole_n_im_, core_hole_excl_;
+  double last_core_hole_lam_ = 0.0;
   bool s2_vals_valid_ = false;
   bool grad_r_cached_ = false;
   std::vector<double> grad_r_re_cache_, grad_r_im_cache_;
@@ -272,6 +296,9 @@ class Trainer {
   core::Tensor<double> score_matrix_;  ///< Fused SPRING `[B, P]` (reused, zero per-step allocation)
 
   std::int64_t t_ = 0;
+  int pending_restore_burn_in_ = 0;
+  int pending_restore_warmup_steps_ = 0;
+  void run_pending_restore_warmup();
   opt::EwStats ew_{0.1};
   core::ThreadArenaPool pool_;
   std::unique_ptr<opt::CsvStatsWriter> csv_;

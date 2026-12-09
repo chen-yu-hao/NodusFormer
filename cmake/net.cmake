@@ -8,6 +8,7 @@ add_library(ferminet_net STATIC
   src/net/orbital_det.cpp
   src/net/ferminet.cpp
   src/net/nodusformer.cpp
+  src/net/fir_nodusformer.cpp
   src/net/lapnet.cpp
   src/net/psiformer.cpp
   src/net/spinor.cpp
@@ -31,10 +32,18 @@ if(FERMINET_BUILD_TESTS)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nodusformer.cpp")
     add_executable(test_nodusformer tests/test_nodusformer.cpp)
-    target_link_libraries(test_nodusformer PRIVATE ferminet_net)
+    target_link_libraries(test_nodusformer PRIVATE ferminet_net ferminet_ham)
     target_compile_definitions(test_nodusformer PRIVATE
       FERMINET_GOLDEN_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/data"
     )
     add_test(NAME test_nodusformer COMMAND test_nodusformer)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fir_nodusformer.cpp")
+    add_executable(test_fir_nodusformer tests/test_fir_nodusformer.cpp)
+    target_link_libraries(test_fir_nodusformer PRIVATE ferminet_net)
+    target_compile_definitions(test_fir_nodusformer PRIVATE
+      FERMINET_GOLDEN_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/data"
+    )
+    add_test(NAME test_fir_nodusformer COMMAND test_fir_nodusformer)
   endif()
 endif()

@@ -21,6 +21,7 @@
 #endif
 
 #include "ferminet/core/parallel.hpp"
+#include "ferminet/ham/core_hole.hpp"
 #include "ferminet/ham/fde.hpp"
 #include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/gto.hpp"
@@ -28,6 +29,7 @@
 #include "ferminet/ham/relativistic.hpp"
 #include "ferminet/ham/scf.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/fir_nodusformer.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/net/spinor.hpp"
@@ -38,6 +40,7 @@
 #include "ferminet/vmc/samplers.hpp"
 
 #ifdef FERMINET_HAS_CUDA_TRAIN
+#include "ferminet/cuda/core_hole.hpp"
 #include "ferminet/cuda/ham_vmc.hpp"
 #include "ferminet/cuda/net.hpp"
 #include "ferminet/cuda/opt.hpp"
@@ -239,6 +242,26 @@ py::dict step_stats_dict(const train::TrainStepStats& s) {
   d["bp_ssc"] = s.bp_ssc;
   d["bp_oo"] = s.bp_oo;
   d["bp_total"] = s.bp_total;
+  d["has_core_hole"] = s.has_core_hole;
+  if (s.has_core_hole) {
+    d["e_h"] = s.core_hole_e_h;
+    d["n_chi"] = s.core_hole_n_chi;
+    d["var_e_h"] = s.core_hole_var_e_h;
+    d["var_lam_n"] = s.core_hole_var_lam_n;
+    d["max_chi_excl"] = s.core_hole_max_chi_excl;
+    d["lam"] = s.core_hole_lam;
+  }
+  return d;
+}
+
+py::dict core_hole_summary_dict(const ham::CoreHoleBatchSummary& r) {
+  py::dict d;
+  d["e_h"] = r.e_h;
+  d["n_chi"] = r.n_chi;
+  d["var_e_h"] = r.var_e_h;
+  d["var_lam_n"] = r.var_lam_n;
+  d["max_chi_excl"] = r.max_chi_excl;
+  d["lam"] = r.lam;
   return d;
 }
 
@@ -285,6 +308,29 @@ net::JastrowKind parse_jastrow(const std::string& n) {
   if (n == "simple_ee") return net::JastrowKind::kSimpleEE;
   if (n == "none") return net::JastrowKind::kNone;
   throw std::invalid_argument("unknown jastrow: " + n);
+}
+
+std::string envelope_kind_str(net::EnvelopeKind k) {
+  switch (k) {
+    case net::EnvelopeKind::kIsotropic: return "isotropic";
+    case net::EnvelopeKind::kDiagonal: return "diagonal";
+    case net::EnvelopeKind::kFull: return "full";
+    case net::EnvelopeKind::kBottleneck: return "bottleneck";
+    case net::EnvelopeKind::kNull: return "null";
+    case net::EnvelopeKind::kSto: return "sto";
+    case net::EnvelopeKind::kStoPoly: return "sto_poly";
+    case net::EnvelopeKind::kPbcMultiwave: return "multiwave";
+  }
+  return "isotropic";
+}
+
+std::string jastrow_kind_str(net::JastrowKind k) {
+  switch (k) {
+    case net::JastrowKind::kNone: return "none";
+    case net::JastrowKind::kSimpleEE: return "simple_ee";
+    case net::JastrowKind::kSpatialEE: return "spatial_ee";
+  }
+  return "simple_ee";
 }
 
 /// Shared-ownership holder so Python-side evaluators keep their wavefunction/hamiltonian alive.
@@ -346,6 +392,9 @@ template <typename T>
 struct PyGpuNodusFormer final : PyGpuWavefunction<T> {};
 
 template <typename T>
+struct PyGpuFirNodusFormer final : PyGpuWavefunction<T> {};
+
+template <typename T>
 struct PyGpuSpinorWavefunction final : PyGpuWavefunction<T> {
   cuda::GpuSpinorWavefunction<T>* spinor = nullptr;
 };
@@ -360,6 +409,12 @@ template <typename T>
 struct PyGpuLocalEnergy {
   std::shared_ptr<cuda::CudaContext> ctx;
   std::unique_ptr<cuda::GpuLocalEnergy<T>> ham;
+};
+
+template <typename T>
+struct PyGpuCoreHoleProjector {
+  std::shared_ptr<cuda::CudaContext> ctx;
+  std::unique_ptr<cuda::GpuCoreHoleProjector<T>> proj;
 };
 
 template <typename T>
@@ -398,7 +453,9 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
   const std::string fn_name = "GpuFermiNet" + sfx;
   const std::string ps_name = "GpuPsiformer" + sfx;
   const std::string nf_name = "GpuNodusFormer" + sfx;
+  const std::string fnf_name = "GpuFirNodusFormer" + sfx;
   const std::string ham_name = "GpuLocalEnergy" + sfx;
+  const std::string ch_name = "GpuCoreHoleProjector" + sfx;
   const std::string samp_name = "GpuSampler" + sfx;
   const std::string spr_name = "GpuSpringOptimizer" + sfx;
   const std::string kf_name = "GpuKfacOptimizer" + sfx;
@@ -655,6 +712,117 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("rescale_inputs") = true, py::arg("seed") = 42, py::arg("ctx") = nullptr,
            py::arg("device_id") = 0);
 
+  py::class_<PyGpuFirNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuFirNodusFormer<T>>>(
+      m, fnf_name.c_str())
+      .def("set_spins", [](PyGpuFirNodusFormer<T>& w, std::vector<double> spins) {
+             static_cast<cuda::GpuFirNodusFormer<T>&>(*w.wf).set_spins(*w.ctx, std::move(spins));
+           }, py::arg("spins"))
+      .def_property_readonly("spins", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).spins();
+           })
+      .def_property_readonly("config", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).config();
+           })
+      .def_property_readonly("ee_neighbor_cap", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).ee_neighbor_cap();
+           })
+      .def_property_readonly("en_neighbor_cap", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).en_neighbor_cap();
+           })
+      .def_property_readonly("overflow_fallback_count", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).overflow_fallback_count();
+           })
+      .def("reset_overflow_fallback_count", [](const PyGpuFirNodusFormer<T>& w) {
+             static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).reset_overflow_fallback_count();
+           })
+      .def(py::init([](const net::FirNodusFormerWavefunction& cpu_wf,
+                       std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuFirNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuFirNodusFormer<T>>(*h->ctx, cpu_wf);
+             return h;
+           }),
+           py::arg("cpu_wf"), py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+      .def(py::init([](const SystemSpec& sys, const net::FirNodusFormerConfig& cfg,
+                       std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuFirNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuFirNodusFormer<T>>(*h->ctx, sys, cfg, seed);
+             return h;
+           }),
+           py::arg("system"), py::arg("config"), py::arg("seed") = 42,
+           py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+      .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
+                       int qk_dim, std::vector<int> mlp_hidden_dims,
+                       std::optional<std::vector<std::size_t>> dense_steps,
+                       bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
+                       int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
+                       double pair_jastrow_r0, double ee_cutoff, double en_cutoff,
+                       double envelope_cutoff, double jastrow_cutoff,
+                       int max_ee_neighbors, int max_en_neighbors,
+                       bool use_register_jastrow, int num_registers, int register_dim,
+                       int register_mlp_dim, int determinants, bool bias_orbitals,
+                       const std::string& envelope, const std::string& jastrow,
+                       bool rescale_inputs, bool zora_features, int states,
+                       std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             if (max_ee_neighbors < 0 || max_en_neighbors < 0) {
+               throw std::invalid_argument("max_ee_neighbors and max_en_neighbors must be >= 0");
+             }
+             net::FirNodusFormerConfig c;
+             c.num_layers = static_cast<std::size_t>(num_layers);
+             c.embed_dim = static_cast<std::size_t>(embed_dim);
+             c.num_heads = static_cast<std::size_t>(num_heads);
+             c.heads_dim = static_cast<std::size_t>(heads_dim);
+             c.qk_dim = static_cast<std::size_t>(qk_dim);
+             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.dense_steps = std::move(dense_steps);
+             c.use_layer_norm = use_layer_norm;
+             c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
+             c.use_neural_pair_jastrow = use_neural_pair_jastrow;
+             c.pair_jastrow_ctx_dim = static_cast<std::size_t>(pair_jastrow_ctx_dim);
+             c.pair_jastrow_hidden_dim = static_cast<std::size_t>(pair_jastrow_hidden_dim);
+             c.pair_jastrow_scale = pair_jastrow_scale;
+             c.pair_jastrow_r0 = pair_jastrow_r0;
+             c.ee_cutoff = ee_cutoff;
+             c.en_cutoff = en_cutoff;
+             c.envelope_cutoff = envelope_cutoff;
+             c.jastrow_cutoff = jastrow_cutoff;
+             c.max_ee_neighbors = static_cast<std::size_t>(max_ee_neighbors);
+             c.max_en_neighbors = static_cast<std::size_t>(max_en_neighbors);
+             c.use_register_jastrow = use_register_jastrow;
+             c.num_registers = static_cast<std::size_t>(num_registers);
+             c.register_dim = static_cast<std::size_t>(register_dim);
+             c.register_mlp_dim = static_cast<std::size_t>(register_mlp_dim);
+             c.determinants = static_cast<std::size_t>(determinants);
+             c.bias_orbitals = bias_orbitals;
+             c.envelope.kind = parse_envelope(envelope);
+             c.jastrow = parse_jastrow(jastrow);
+             c.feature_layer.rescale_inputs = rescale_inputs;
+             c.feature_layer.zora_features = zora_features;
+             c.states = static_cast<std::size_t>(states);
+             auto h = std::make_shared<PyGpuFirNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuFirNodusFormer<T>>(*h->ctx, sys, c, seed);
+             return h;
+           }),
+           py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("mlp_hidden_dims") = std::vector<int>{256},
+           py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
+           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
+           py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
+           py::arg("ee_cutoff") = 5.0, py::arg("en_cutoff") = 20.0,
+           py::arg("envelope_cutoff") = 0.0, py::arg("jastrow_cutoff") = 0.0,
+           py::arg("max_ee_neighbors") = 64, py::arg("max_en_neighbors") = 64,
+           py::arg("use_register_jastrow") = true, py::arg("num_registers") = 16,
+           py::arg("register_dim") = 16, py::arg("register_mlp_dim") = 128,
+           py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
+           py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
+           py::arg("rescale_inputs") = true, py::arg("zora_features") = false,
+           py::arg("states") = 0, py::arg("seed") = 42, py::arg("ctx") = nullptr,
+           py::arg("device_id") = 0);
+
   py::class_<PyGpuLocalEnergy<T>, std::shared_ptr<PyGpuLocalEnergy<T>>>(m, ham_name.c_str())
       .def(py::init([](const SystemSpec& sys, const std::string& pp_type, const std::string& quad_rule,
                        std::shared_ptr<cuda::CudaContext> ctx, int device_id,
@@ -705,11 +873,95 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                                                     T* lap, const T* chol) {
                  wf_ptr->eval_jet_batch(c, b, r, s, la, g, lap, chol);
                };
-               h.ham->eval_batch(*h.ctx, B, d_R.data(), jf, lp, seed, step, d_el.data());
+               cuda::GpuSingleElectronBatchFn<T> se_fn;
+               if (wf_ptr->supports_single_electron_batch()) {
+                 se_fn = [wf_ptr](cuda::CudaContext& c, std::size_t b, const T* r, std::size_t ng,
+                                  std::size_t qtot, const int* gw, const int* ge, const int* gq,
+                                  const int* mg, const T* mp, T* s, T* la) {
+                   wf_ptr->eval_single_electron_batch(c, b, r, ng, qtot, gw, ge, gq, mg, mp, s, la);
+                 };
+               }
+               h.ham->eval_batch(*h.ctx, B, d_R.data(), jf, lp, seed, step, d_el.data(),
+                                 nullptr, nullptr, nullptr, nullptr, se_fn);
                download_to_f64(*h.ctx, d_el, B, el.mutable_data());
              }
              return el;
            }, py::arg("wf"), py::arg("positions"), py::arg("seed") = 0, py::arg("step") = 0);
+
+  py::class_<PyGpuCoreHoleProjector<T>, std::shared_ptr<PyGpuCoreHoleProjector<T>>>(m, ch_name.c_str())
+      .def(py::init([](const SystemSpec& sys, const ham::CoreOrbitalSpec& orbital,
+                       const ham::CoreHoleOptions& opts, std::shared_ptr<cuda::CudaContext> ctx,
+                       int device_id, std::size_t max_quad_batch) {
+             auto h = std::make_shared<PyGpuCoreHoleProjector<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->proj = std::make_unique<cuda::GpuCoreHoleProjector<T>>(sys, orbital, opts, max_quad_batch);
+             return h;
+           }),
+           py::arg("system"), py::arg("orbital"), py::arg("options") = ham::CoreHoleOptions{},
+           py::arg("ctx") = nullptr, py::arg("device_id") = 0, py::arg("max_quad_batch") = 131072)
+      .def_property_readonly("k_electrons", [](const PyGpuCoreHoleProjector<T>& h) { return h.proj->k_electrons(); })
+      .def_property_readonly("n_eval_electrons",
+                             [](const PyGpuCoreHoleProjector<T>& h) { return h.proj->n_eval_electrons(); })
+      .def_property_readonly("n_points_per_electron",
+                             [](const PyGpuCoreHoleProjector<T>& h) { return h.proj->n_points_per_electron(); })
+      .def_property("max_quad_batch",
+                    [](const PyGpuCoreHoleProjector<T>& h) { return h.proj->max_quad_batch(); },
+                    [](PyGpuCoreHoleProjector<T>& h, std::size_t v) { h.proj->set_max_quad_batch(v); })
+      .def("eval_batch",
+           [](const PyGpuCoreHoleProjector<T>& h, const PyGpuWavefunction<T>& w, F64Array pos,
+              std::uint64_t seed, std::uint64_t step, py::object fixed_rotations) {
+             const std::size_t D = h.proj->system().coord_dim();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const std::size_t B = X.rows();
+             F64Array n_local(static_cast<py::ssize_t>(B));
+             F64Array max_excl(static_cast<py::ssize_t>(B));
+             std::vector<double> rot_host;
+             bool has_rot = false;
+             if (!fixed_rotations.is_none()) {
+               F64Array rot_arr = fixed_rotations.cast<F64Array>();
+               const std::size_t expected =
+                   B * static_cast<std::size_t>(h.proj->n_eval_electrons()) *
+                   static_cast<std::size_t>(h.proj->options().num_radial) * 9ULL;
+               if (static_cast<std::size_t>(rot_arr.size()) != expected) {
+                 throw std::invalid_argument(
+                     "GpuCoreHoleProjector.eval_batch: fixed_rotations size mismatch");
+               }
+               rot_host.assign(rot_arr.data(), rot_arr.data() + expected);
+               has_rot = true;
+             }
+             {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D);
+               cuda::DeviceBuffer<double> d_n(B), d_excl(B), d_rot;
+               upload_from_f64(*h.ctx, X.data(), B * D, d_R);
+               const double* d_rot_ptr = nullptr;
+               if (has_rot) {
+                 d_rot.resize(rot_host.size());
+                 d_rot.upload(rot_host.data(), rot_host.size(), h.ctx->stream());
+                 d_rot_ptr = d_rot.data();
+               }
+               const cuda::GpuWavefunction<T>* wf_ptr = w.wf.get();
+               cuda::GpuLogPsiBatchFn<T> lp = [wf_ptr](cuda::CudaContext& c, std::size_t b, const T* r, T* s, T* la) {
+                 wf_ptr->eval_log_psi_batch(c, b, r, s, la);
+               };
+               cuda::GpuSingleElectronBatchFn<T> se_fn;
+               if (wf_ptr->supports_single_electron_batch()) {
+                 se_fn = [wf_ptr](cuda::CudaContext& c, std::size_t b, const T* r, std::size_t ng,
+                                  std::size_t qtot, const int* gw, const int* ge, const int* gq,
+                                  const int* mg, const T* mp, T* s, T* la) {
+                   wf_ptr->eval_single_electron_batch(c, b, r, ng, qtot, gw, ge, gq, mg, mp, s, la);
+                 };
+               }
+               h.proj->eval_batch(*h.ctx, B, d_R.data(), nullptr, nullptr, lp, seed, step, 0.0,
+                                  d_n.data(), nullptr, d_excl.data(), nullptr, d_rot_ptr, se_fn);
+               d_n.download(n_local.mutable_data(), B, h.ctx->stream());
+               d_excl.download(max_excl.mutable_data(), B, h.ctx->stream());
+               h.ctx->synchronize();
+             }
+             return py::make_tuple(n_local, max_excl);
+           },
+           py::arg("wf"), py::arg("positions"), py::arg("seed") = 0, py::arg("step") = 0,
+           py::arg("fixed_rotations") = py::none());
 
   py::class_<PyGpuSampler<T>, std::shared_ptr<PyGpuSampler<T>>>(m, samp_name.c_str())
       .def(py::init([](const SystemSpec& sys, const std::string& kernel, int steps, double move_width,
@@ -1420,6 +1672,137 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42)
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
+        core::Arena arena(1 << 20);
+        std::vector<F64Array> out;
+        for (const auto& t : wf.eval_orbitals(as_matrix(R, 3), arena)) out.push_back(tensor_to_np(t));
+        return out;
+      });
+
+  py::class_<net::FirNodusFormerConfig>(m, "FirNodusFormerConfig")
+      .def(py::init<>())
+      .def_readwrite("determinants", &net::FirNodusFormerConfig::determinants)
+      .def_readwrite("states", &net::FirNodusFormerConfig::states)
+      .def_readwrite("bias_orbitals", &net::FirNodusFormerConfig::bias_orbitals)
+      .def_property(
+          "rescale_inputs",
+          [](const net::FirNodusFormerConfig& c) { return c.feature_layer.rescale_inputs; },
+          [](net::FirNodusFormerConfig& c, bool v) { c.feature_layer.rescale_inputs = v; })
+      .def_property(
+          "zora_features",
+          [](const net::FirNodusFormerConfig& c) { return c.feature_layer.zora_features; },
+          [](net::FirNodusFormerConfig& c, bool v) { c.feature_layer.zora_features = v; })
+      .def_property(
+          "envelope",
+          [](const net::FirNodusFormerConfig& c) { return envelope_kind_str(c.envelope.kind); },
+          [](net::FirNodusFormerConfig& c, const std::string& v) { c.envelope.kind = parse_envelope(v); })
+      .def_property(
+          "jastrow",
+          [](const net::FirNodusFormerConfig& c) { return jastrow_kind_str(c.jastrow); },
+          [](net::FirNodusFormerConfig& c, const std::string& v) { c.jastrow = parse_jastrow(v); })
+      .def_readwrite("num_layers", &net::FirNodusFormerConfig::num_layers)
+      .def_readwrite("embed_dim", &net::FirNodusFormerConfig::embed_dim)
+      .def_readwrite("num_heads", &net::FirNodusFormerConfig::num_heads)
+      .def_readwrite("heads_dim", &net::FirNodusFormerConfig::heads_dim)
+      .def_readwrite("qk_dim", &net::FirNodusFormerConfig::qk_dim)
+      .def_readwrite("mlp_hidden_dims", &net::FirNodusFormerConfig::mlp_hidden_dims)
+      .def_readwrite("dense_steps", &net::FirNodusFormerConfig::dense_steps)
+      .def_readwrite("use_layer_norm", &net::FirNodusFormerConfig::use_layer_norm)
+      .def_readwrite("lowrank_rank", &net::FirNodusFormerConfig::lowrank_rank)
+      .def_readwrite("use_neural_pair_jastrow", &net::FirNodusFormerConfig::use_neural_pair_jastrow)
+      .def_readwrite("pair_jastrow_ctx_dim", &net::FirNodusFormerConfig::pair_jastrow_ctx_dim)
+      .def_readwrite("pair_jastrow_hidden_dim", &net::FirNodusFormerConfig::pair_jastrow_hidden_dim)
+      .def_readwrite("pair_jastrow_scale", &net::FirNodusFormerConfig::pair_jastrow_scale)
+      .def_readwrite("pair_jastrow_r0", &net::FirNodusFormerConfig::pair_jastrow_r0)
+      .def_readwrite("ee_cutoff", &net::FirNodusFormerConfig::ee_cutoff)
+      .def_readwrite("en_cutoff", &net::FirNodusFormerConfig::en_cutoff)
+      .def_readwrite("envelope_cutoff", &net::FirNodusFormerConfig::envelope_cutoff)
+      .def_readwrite("jastrow_cutoff", &net::FirNodusFormerConfig::jastrow_cutoff)
+      .def_readwrite("max_ee_neighbors", &net::FirNodusFormerConfig::max_ee_neighbors)
+      .def_readwrite("max_en_neighbors", &net::FirNodusFormerConfig::max_en_neighbors)
+      .def_readwrite("use_register_jastrow", &net::FirNodusFormerConfig::use_register_jastrow)
+      .def_readwrite("num_registers", &net::FirNodusFormerConfig::num_registers)
+      .def_readwrite("register_dim", &net::FirNodusFormerConfig::register_dim)
+      .def_readwrite("register_mlp_dim", &net::FirNodusFormerConfig::register_mlp_dim)
+      .def_readwrite("state_scale", &net::FirNodusFormerConfig::state_scale);
+
+  py::class_<net::FirNodusFormerWavefunction, Wavefunction, std::shared_ptr<net::FirNodusFormerWavefunction>>(
+      m, "FirNodusFormerWavefunction")
+      .def("set_spins", &net::FirNodusFormerWavefunction::set_spins, py::arg("spins"))
+      .def_property_readonly("spins", &net::FirNodusFormerWavefunction::spins)
+      .def_property_readonly("config", &net::FirNodusFormerWavefunction::config,
+                             py::return_value_policy::copy)
+      .def_property_readonly("supports_single_electron",
+                             &net::FirNodusFormerWavefunction::supports_single_electron)
+      .def(py::init([](const SystemSpec& sys, const net::FirNodusFormerConfig& cfg, std::uint64_t seed) {
+             return std::make_shared<net::FirNodusFormerWavefunction>(sys, cfg, seed);
+           }),
+           py::arg("system"), py::arg("config"), py::arg("seed") = 42)
+      .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
+                       int qk_dim, std::vector<int> mlp_hidden_dims,
+                       std::optional<std::vector<std::size_t>> dense_steps,
+                       bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
+                       int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
+                       double pair_jastrow_r0, double ee_cutoff, double en_cutoff,
+                       double envelope_cutoff, double jastrow_cutoff,
+                       int max_ee_neighbors, int max_en_neighbors,
+                       bool use_register_jastrow, int num_registers, int register_dim,
+                       int register_mlp_dim, int determinants, bool bias_orbitals,
+                       const std::string& envelope, const std::string& jastrow,
+                       bool rescale_inputs, bool zora_features, int states, std::uint64_t seed) {
+             if (max_ee_neighbors < 0 || max_en_neighbors < 0) {
+               throw std::invalid_argument("max_ee_neighbors and max_en_neighbors must be >= 0");
+             }
+             net::FirNodusFormerConfig c;
+             c.num_layers = static_cast<std::size_t>(num_layers);
+             c.embed_dim = static_cast<std::size_t>(embed_dim);
+             c.num_heads = static_cast<std::size_t>(num_heads);
+             c.heads_dim = static_cast<std::size_t>(heads_dim);
+             c.qk_dim = static_cast<std::size_t>(qk_dim);
+             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.dense_steps = std::move(dense_steps);
+             c.use_layer_norm = use_layer_norm;
+             c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
+             c.use_neural_pair_jastrow = use_neural_pair_jastrow;
+             c.pair_jastrow_ctx_dim = static_cast<std::size_t>(pair_jastrow_ctx_dim);
+             c.pair_jastrow_hidden_dim = static_cast<std::size_t>(pair_jastrow_hidden_dim);
+             c.pair_jastrow_scale = pair_jastrow_scale;
+             c.pair_jastrow_r0 = pair_jastrow_r0;
+             c.ee_cutoff = ee_cutoff;
+             c.en_cutoff = en_cutoff;
+             c.envelope_cutoff = envelope_cutoff;
+             c.jastrow_cutoff = jastrow_cutoff;
+             c.max_ee_neighbors = static_cast<std::size_t>(max_ee_neighbors);
+             c.max_en_neighbors = static_cast<std::size_t>(max_en_neighbors);
+             c.use_register_jastrow = use_register_jastrow;
+             c.num_registers = static_cast<std::size_t>(num_registers);
+             c.register_dim = static_cast<std::size_t>(register_dim);
+             c.register_mlp_dim = static_cast<std::size_t>(register_mlp_dim);
+             c.determinants = static_cast<std::size_t>(determinants);
+             c.bias_orbitals = bias_orbitals;
+             c.envelope.kind = parse_envelope(envelope);
+             c.jastrow = parse_jastrow(jastrow);
+             c.feature_layer.rescale_inputs = rescale_inputs;
+             c.feature_layer.zora_features = zora_features;
+             c.states = static_cast<std::size_t>(states);
+             return std::make_shared<net::FirNodusFormerWavefunction>(sys, c, seed);
+           }),
+           py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("mlp_hidden_dims") = std::vector<int>{256},
+           py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
+           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
+           py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
+           py::arg("ee_cutoff") = 5.0, py::arg("en_cutoff") = 20.0,
+           py::arg("envelope_cutoff") = 0.0, py::arg("jastrow_cutoff") = 0.0,
+           py::arg("max_ee_neighbors") = 64, py::arg("max_en_neighbors") = 64,
+           py::arg("use_register_jastrow") = true, py::arg("num_registers") = 16,
+           py::arg("register_dim") = 16, py::arg("register_mlp_dim") = 128,
+           py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
+           py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
+           py::arg("rescale_inputs") = true, py::arg("zora_features") = false,
+           py::arg("states") = 0, py::arg("seed") = 42)
+      .def("orbitals", [](const net::FirNodusFormerWavefunction& wf, F64Array R) {
         core::Arena arena(1 << 20);
         std::vector<F64Array> out;
         for (const auto& t : wf.eval_orbitals(as_matrix(R, 3), arena)) out.push_back(tensor_to_np(t));
@@ -2173,6 +2556,303 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              return d;
            }, py::arg("wf"), py::arg("R"), py::arg("seed") = 0);
 
+  // --------------------------------------------------------------------------- Core-Hole Projector
+  py::class_<ham::GaussianMixtureProposalSpec>(m, "GaussianMixtureProposalSpec")
+      .def(py::init<>())
+      .def(py::init([](std::array<double, 3> center, std::vector<double> weights, std::vector<double> sigmas) {
+             ham::GaussianMixtureProposalSpec p;
+             p.center = center;
+             p.weights = std::move(weights);
+             p.sigmas = std::move(sigmas);
+             p.validate();
+             return p;
+           }),
+           py::arg("center"), py::arg("weights"), py::arg("sigmas"))
+      .def_readwrite("center", &ham::GaussianMixtureProposalSpec::center)
+      .def_property(
+          "weights",
+          [](const ham::GaussianMixtureProposalSpec& p) { return vec_to_np(p.weights); },
+          [](ham::GaussianMixtureProposalSpec& p, F64Array w) { p.weights.assign(w.data(), w.data() + w.size()); })
+      .def_property(
+          "sigmas",
+          [](const ham::GaussianMixtureProposalSpec& p) { return vec_to_np(p.sigmas); },
+          [](ham::GaussianMixtureProposalSpec& p, F64Array s) { p.sigmas.assign(s.data(), s.data() + s.size()); })
+      .def("validate", &ham::GaussianMixtureProposalSpec::validate)
+      .def("log_density", [](const ham::GaussianMixtureProposalSpec& p, std::array<double, 3> u) {
+        return p.log_density(u.data());
+      }, py::arg("u"))
+      .def("density_r", &ham::GaussianMixtureProposalSpec::density_r, py::arg("r"))
+      .def("radial_cdf", &ham::GaussianMixtureProposalSpec::radial_cdf, py::arg("r"))
+      .def("radial_inverse_cdf", &ham::GaussianMixtureProposalSpec::radial_inverse_cdf,
+           py::arg("u"), py::arg("iterations") = 48);
+
+  py::class_<ham::CoreOrbitalSpec>(m, "CoreOrbitalSpec")
+      .def(py::init<>())
+      .def(py::init([](const ham::AOBasis& basis, F64Array coeff, std::size_t atom_index,
+                       std::array<double, 3> center, double mean_r, double mean_r2,
+                       std::optional<ham::GaussianMixtureProposalSpec> proposal) {
+             ham::CoreOrbitalSpec s;
+             s.basis = basis;
+             s.coeff.assign(coeff.data(), coeff.data() + coeff.size());
+             s.atom_index = atom_index;
+             s.center = center;
+             s.mean_r = mean_r;
+             s.mean_r2 = mean_r2;
+             if (proposal.has_value()) s.proposal = std::move(*proposal);
+             s.validate(false);
+             return s;
+           }),
+           py::arg("basis"), py::arg("coeff"), py::arg("atom_index") = 0,
+           py::arg("center") = std::array<double, 3>{0.0, 0.0, 0.0},
+           py::arg("mean_r") = 0.0, py::arg("mean_r2") = 0.0,
+           py::arg("proposal") = std::nullopt)
+      .def_readwrite("basis", &ham::CoreOrbitalSpec::basis)
+      .def_property(
+          "coeff",
+          [](const ham::CoreOrbitalSpec& s) { return vec_to_np(s.coeff); },
+          [](ham::CoreOrbitalSpec& s, F64Array c) { s.coeff.assign(c.data(), c.data() + c.size()); })
+      .def_readwrite("atom_index", &ham::CoreOrbitalSpec::atom_index)
+      .def_readwrite("center", &ham::CoreOrbitalSpec::center)
+      .def_readwrite("mean_r", &ham::CoreOrbitalSpec::mean_r)
+      .def_readwrite("mean_r2", &ham::CoreOrbitalSpec::mean_r2)
+      .def_readwrite("proposal", &ham::CoreOrbitalSpec::proposal)
+      .def("enabled", &ham::CoreOrbitalSpec::enabled)
+      .def("validate", &ham::CoreOrbitalSpec::validate, py::arg("check_norm") = false)
+      .def("eval_chi", [](const ham::CoreOrbitalSpec& s, F64Array coords) -> py::object {
+             if (coords.ndim() == 1) {
+               if (coords.size() != 3) throw std::invalid_argument("CoreOrbitalSpec.eval_chi: 1D coords must have size 3");
+               return py::float_(s.eval_point(coords.data()));
+             }
+             if (coords.ndim() != 2 || coords.shape(1) != 3) {
+               throw std::invalid_argument("CoreOrbitalSpec.eval_chi: coords must have shape (N, 3)");
+             }
+             const std::size_t N = static_cast<std::size_t>(coords.shape(0));
+             F64Array out(static_cast<py::ssize_t>(N));
+             if (N > 0) {
+               py::gil_scoped_release nogil;
+               s.eval_batch(core::ConstMatrixView(coords.data(), N, 3), out.mutable_data());
+             }
+             return out;
+           }, py::arg("coords"))
+      .def("min_exponent", &ham::CoreOrbitalSpec::min_exponent, py::arg("rel_threshold") = 1e-3)
+      .def("radial_moments", &ham::CoreOrbitalSpec::compute_radial_moments)
+      .def("fit_proposal", &ham::CoreOrbitalSpec::fit_proposal,
+           py::arg("power") = 2.0, py::arg("num_components") = 6, py::arg("broad_weight") = 0.05);
+
+  py::class_<ham::CoreHoleOptions>(m, "CoreHoleOptions")
+      .def(py::init([](int hole_spin, int num_electrons, const std::string& estimator,
+                       int num_samples, bool antithetic, int num_radial, int num_angular,
+                       double quadrature_scale, int sample_electrons, double ht_eps,
+                       double proposal_power, int proposal_components,
+                       double proposal_broad_weight, double log_ratio_clip) {
+             ham::CoreHoleOptions o;
+             o.hole_spin = hole_spin;
+             o.num_electrons = num_electrons;
+             o.estimator = ham::parse_core_hole_estimator(estimator);
+             o.num_samples = num_samples;
+             o.antithetic = antithetic;
+             o.num_radial = num_radial;
+             o.num_angular = num_angular;
+             o.quadrature_scale = quadrature_scale;
+             o.sample_electrons = sample_electrons;
+             o.ht_eps = ht_eps;
+             o.proposal_power = proposal_power;
+             o.proposal_components = proposal_components;
+             o.proposal_broad_weight = proposal_broad_weight;
+             o.log_ratio_clip = log_ratio_clip;
+             o.validate();
+             return o;
+           }),
+           py::arg("hole_spin") = 1, py::arg("num_electrons") = 3, py::arg("estimator") = "quadrature",
+           py::arg("num_samples") = 16, py::arg("antithetic") = true, py::arg("num_radial") = 4,
+           py::arg("num_angular") = 6, py::arg("quadrature_scale") = 2.0, py::arg("sample_electrons") = 1,
+           py::arg("ht_eps") = 0.01, py::arg("proposal_power") = 2.0, py::arg("proposal_components") = 6,
+           py::arg("proposal_broad_weight") = 0.05, py::arg("log_ratio_clip") = 50.0)
+      .def_readwrite("hole_spin", &ham::CoreHoleOptions::hole_spin)
+      .def_readwrite("num_electrons", &ham::CoreHoleOptions::num_electrons)
+      .def_property(
+          "estimator",
+          [](const ham::CoreHoleOptions& o) { return std::string(ham::core_hole_estimator_name(o.estimator)); },
+          [](ham::CoreHoleOptions& o, const std::string& e) { o.estimator = ham::parse_core_hole_estimator(e); })
+      .def_readwrite("num_samples", &ham::CoreHoleOptions::num_samples)
+      .def_readwrite("antithetic", &ham::CoreHoleOptions::antithetic)
+      .def_readwrite("num_radial", &ham::CoreHoleOptions::num_radial)
+      .def_readwrite("num_angular", &ham::CoreHoleOptions::num_angular)
+      .def_readwrite("quadrature_scale", &ham::CoreHoleOptions::quadrature_scale)
+      .def_readwrite("sample_electrons", &ham::CoreHoleOptions::sample_electrons)
+      .def_readwrite("ht_eps", &ham::CoreHoleOptions::ht_eps)
+      .def_readwrite("proposal_power", &ham::CoreHoleOptions::proposal_power)
+      .def_readwrite("proposal_components", &ham::CoreHoleOptions::proposal_components)
+      .def_readwrite("proposal_broad_weight", &ham::CoreHoleOptions::proposal_broad_weight)
+      .def_readwrite("log_ratio_clip", &ham::CoreHoleOptions::log_ratio_clip)
+      .def("validate", &ham::CoreHoleOptions::validate);
+
+  py::class_<ham::LambdaSchedule>(m, "LambdaSchedule")
+      .def(py::init<double, int, double>(), py::arg("lam") = 0.0, py::arg("ramp_steps") = 0, py::arg("lam_init") = 0.0)
+      .def_property_readonly("dynamic", &ham::LambdaSchedule::dynamic)
+      .def_property_readonly("lam", &ham::LambdaSchedule::lam)
+      .def_property_readonly("lam_init", &ham::LambdaSchedule::lam_init)
+      .def_property_readonly("ramp_steps", &ham::LambdaSchedule::ramp_steps)
+      .def("value", &ham::LambdaSchedule::value, py::arg("step"));
+
+  py::class_<ham::CoreHoleProjector, std::shared_ptr<ham::CoreHoleProjector>>(m, "CoreHoleProjector")
+      .def(py::init<const SystemSpec&, ham::CoreOrbitalSpec, ham::CoreHoleOptions>(),
+           py::arg("system"), py::arg("orbital"), py::arg("options") = ham::CoreHoleOptions{})
+      .def_property_readonly("spin_offset", &ham::CoreHoleProjector::spin_offset)
+      .def_property_readonly("n_spin", &ham::CoreHoleProjector::n_spin)
+      .def_property_readonly("k_electrons", &ham::CoreHoleProjector::k_electrons)
+      .def_property_readonly("n_eval_electrons", &ham::CoreHoleProjector::n_eval_electrons)
+      .def_property_readonly("n_points_per_electron", &ham::CoreHoleProjector::n_points_per_electron)
+      .def_property_readonly("quadrature_beta", &ham::CoreHoleProjector::quadrature_beta)
+      .def_property_readonly("rad_r", [](const ham::CoreHoleProjector& p) { return vec_to_np(p.rad_r()); })
+      .def_property_readonly("rad_w", [](const ham::CoreHoleProjector& p) { return vec_to_np(p.rad_w()); })
+      .def_property_readonly("ang_pts", [](const ham::CoreHoleProjector& p) {
+        const auto& a = p.ang_pts();
+        const py::ssize_t n = static_cast<py::ssize_t>(a.size() / 3);
+        F64Array out({n, static_cast<py::ssize_t>(3)});
+        if (!a.empty()) std::copy(a.begin(), a.end(), out.mutable_data());
+        return out;
+      })
+      .def_property_readonly("proposal", &ham::CoreHoleProjector::proposal, py::return_value_policy::copy)
+      .def("eval_batch",
+           [](const ham::CoreHoleProjector& p, const Wavefunction& wf, F64Array pos,
+              std::uint64_t seed, std::uint64_t step, py::object fixed_rotations) {
+             const core::ConstMatrixView X = as_matrix(pos, walker_width(wf));
+             const std::size_t B = X.rows();
+             F64Array n_local(static_cast<py::ssize_t>(B));
+             F64Array max_excl(static_cast<py::ssize_t>(B));
+             const double* rot_ptr = nullptr;
+             std::vector<double> rot_buf;
+             if (!fixed_rotations.is_none()) {
+               F64Array rot_arr = fixed_rotations.cast<F64Array>();
+               const std::size_t expected =
+                   B * static_cast<std::size_t>(p.n_eval_electrons()) *
+                   static_cast<std::size_t>(p.options().num_radial) * 9ULL;
+               if (static_cast<std::size_t>(rot_arr.size()) != expected) {
+                 throw std::invalid_argument("CoreHoleProjector.eval_batch: fixed_rotations size mismatch");
+               }
+               rot_buf.assign(rot_arr.data(), rot_arr.data() + expected);
+               rot_ptr = rot_buf.data();
+             }
+             {
+               py::gil_scoped_release nogil;
+               p.eval_batch(wf, X, seed, step, n_local.mutable_data(), nullptr,
+                            max_excl.mutable_data(), nullptr, rot_ptr);
+             }
+             return py::make_tuple(n_local, max_excl);
+           },
+           py::arg("wf"), py::arg("positions"), py::arg("seed") = 0, py::arg("step") = 0,
+           py::arg("fixed_rotations") = py::none());
+
+  m.def("compute_ao_overlap", [](const ham::AOBasis& basis) {
+    core::Tensor<double> S;
+    {
+      py::gil_scoped_release nogil;
+      S = ham::compute_ao_overlap(basis);
+    }
+    return tensor_to_np(S);
+  }, py::arg("basis"), "Exact analytical AO overlap matrix S_{mu,nu} [nao, nao].");
+
+  m.def("compute_orbital_norm", [](const ham::AOBasis& basis, F64Array coeff) {
+    std::vector<double> c(coeff.data(), coeff.data() + coeff.size());
+    py::gil_scoped_release nogil;
+    return ham::compute_orbital_norm(basis, c);
+  }, py::arg("basis"), py::arg("coeff"), "Analytical squared norm c^T S c of a GTO orbital.");
+
+  m.def("gauss_laguerre_roots", [](int n, double alpha) {
+    std::vector<double> x, w;
+    ham::gauss_laguerre_roots(n, alpha, x, w);
+    return py::make_tuple(vec_to_np(x), vec_to_np(w));
+  }, py::arg("n"), py::arg("alpha") = 2.0, "Generalized Gauss-Laguerre quadrature nodes and weights.");
+
+  m.def("spherical_design_points", [](int num_angular) {
+    std::vector<double> pts;
+    ham::spherical_design_points(num_angular, pts);
+    F64Array out({static_cast<py::ssize_t>(num_angular), static_cast<py::ssize_t>(3)});
+    std::copy(pts.begin(), pts.end(), out.mutable_data());
+    return out;
+  }, py::arg("num_angular"), "Canonical spherical design points on S^2 (6 octahedral or 12 icosahedral).");
+
+  m.def("build_sto3g_core_orbital", &ham::build_sto3g_core_orbital,
+        py::arg("system"), py::arg("atom_index") = 0, py::arg("hole_spin") = 1,
+        "Build a standalone STO-3G localized 1s core orbital via built-in UHF.");
+
+  m.def("eval_determinant_exact_n_local",
+        [](const ham::ScfWavefunction& scf_wf, const ham::CoreOrbitalSpec& chi,
+           F64Array positions, int hole_spin) -> py::object {
+          const std::size_t ne = scf_wf.system().num_electrons();
+          const std::size_t D = scf_wf.system().coord_dim();
+          if (positions.ndim() == 2 && static_cast<std::size_t>(positions.shape(0)) == ne &&
+              positions.shape(1) == 3) {
+            return py::float_(ham::eval_determinant_exact_n_local(
+                scf_wf.spec(), chi, core::ConstMatrixView(positions.data(), ne, 3), hole_spin));
+          }
+          const core::ConstMatrixView X = as_matrix(positions, D);
+          const std::size_t B = X.rows();
+          if (hole_spin != 0 && hole_spin != 1) {
+            throw std::invalid_argument("eval_determinant_exact_n_local: hole_spin must be 0 or 1");
+          }
+          const auto& scf = scf_wf.spec();
+          const std::size_t n_spin =
+              static_cast<std::size_t>((hole_spin == 0) ? scf.system.nspins[0] : scf.system.nspins[1]);
+          F64Array out(static_cast<py::ssize_t>(B));
+          double* po = out.mutable_data();
+          if (n_spin == 0) {
+            std::fill_n(po, B, 0.0);
+            return out;
+          }
+          const std::size_t nao = scf.basis.num_ao();
+          if (chi.basis.num_ao() != nao || chi.coeff.size() != nao) {
+            throw std::invalid_argument(
+                "eval_determinant_exact_n_local: scf.basis and chi AO count mismatch");
+          }
+          const auto& C = (hole_spin == 0 || scf.restricted || scf.mo_coeff_beta.empty())
+                              ? scf.mo_coeff_alpha
+                              : scf.mo_coeff_beta;
+          if (C.rank() != 2 || C.shape()[0] != nao) {
+            throw std::invalid_argument("eval_determinant_exact_n_local: invalid MO coefficient shape");
+          }
+          const std::vector<int>& occ = (hole_spin == 0) ? scf.occ_alpha : scf.occ_beta;
+          if (!occ.empty() && occ.size() < n_spin) {
+            throw std::invalid_argument("eval_determinant_exact_n_local: occupancy table too small");
+          }
+          const std::size_t nmo = C.shape()[1];
+          auto occ_col = [&](std::size_t j) -> std::size_t {
+            if (!occ.empty() && occ[j] < 0) {
+              throw std::invalid_argument("eval_determinant_exact_n_local: negative occupied MO index");
+            }
+            const std::size_t col = occ.empty() ? j : static_cast<std::size_t>(occ[j]);
+            if (col >= nmo) {
+              throw std::invalid_argument("eval_determinant_exact_n_local: occupied MO index out of range");
+            }
+            return col;
+          };
+          core::Tensor<double> S = ham::compute_ao_overlap(scf.basis);
+          std::vector<double> S_chi(nao, 0.0);
+          for (std::size_t mu = 0; mu < nao; ++mu) {
+            double acc = 0.0;
+            for (std::size_t nu = 0; nu < nao; ++nu) acc += S(mu, nu) * chi.coeff[nu];
+            S_chi[mu] = acc;
+          }
+          std::vector<double> s_vec(n_spin, 0.0);
+          for (std::size_t i = 0; i < n_spin; ++i) {
+            const std::size_t col = occ_col(i);
+            double acc = 0.0;
+            for (std::size_t mu = 0; mu < nao; ++mu) acc += C(mu, col) * S_chi[mu];
+            s_vec[i] = acc;
+          }
+          {
+            py::gil_scoped_release nogil;
+            for (std::size_t b = 0; b < B; ++b) {
+              po[b] = ham::eval_determinant_exact_n_local(
+                  scf, chi, core::ConstMatrixView(X.row_ptr(b), ne, 3), hole_spin, s_vec.data());
+            }
+          }
+          return out;
+        },
+        py::arg("scf_wavefunction"), py::arg("orbital"), py::arg("positions"), py::arg("hole_spin") = 1,
+        "Exact analytical N_L(R) = s^T A^{-1} chi(R) for a single-determinant ScfWavefunction.");
+
   // --------------------------------------------------------------------------- Sampler
   py::class_<vmc::SamplerState>(m, "SamplerState")
       .def(py::init([](std::size_t batch, double width) { return vmc::init_sampler_state(batch, width); }),
@@ -2336,6 +3016,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("scf_wavefunction"))
       .def("set_fde", [](train::Trainer& t, const ham::FDEPotentialSpec& fde) { t.set_fde_spec(fde); },
            py::arg("fde_spec"))
+      .def("set_core_hole", [](train::Trainer& t, const ham::CoreOrbitalSpec& orb) { t.set_core_hole_spec(orb); },
+           py::arg("orbital"))
+      .def_property_readonly("has_core_hole", &train::Trainer::has_core_hole)
       .def("set_anchor_references", &train::Trainer::set_anchor_references, py::arg("refs"))
       .def("set_point_group_symmetry", &train::Trainer::set_point_group_symmetry, py::arg("symmetry_config"))
       .def("set_spinor_ghf", &train::Trainer::set_spinor_ghf_spec, py::arg("ghf_spec"))
@@ -2348,6 +3031,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            }, py::arg("iterations") = -1)
       .def("burn_in", [](train::Trainer& t, int steps) { py::gil_scoped_release g; t.burn_in(steps); },
            py::arg("steps") = -1)
+      .def("warmup_curvature",
+           [](train::Trainer& t, int steps) { py::gil_scoped_release g; t.warmup_curvature(steps); },
+           py::arg("steps") = 10)
       .def("step", [](train::Trainer& t) {
         train::TrainStepStats s;
         { py::gil_scoped_release g; s = t.step(); }
@@ -2357,6 +3043,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              std::vector<train::TrainStepStats> h;
              { py::gil_scoped_release g; h = t.run(n); }
              std::vector<double> e, v, sp, se, sv, s2;
+             std::vector<double> eh, nchi, veh, vln, mex, lamv;
+             bool any_ch = false;
              for (const auto& s : h) {
                e.push_back(s.energy);
                v.push_back(s.variance);
@@ -2364,6 +3052,13 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                se.push_back(s.symm_err);
                sv.push_back(s.symm_var);
                s2.push_back(s.s2);
+               if (s.has_core_hole) any_ch = true;
+               eh.push_back(s.core_hole_e_h);
+               nchi.push_back(s.core_hole_n_chi);
+               veh.push_back(s.core_hole_var_e_h);
+               vln.push_back(s.core_hole_var_lam_n);
+               mex.push_back(s.core_hole_max_chi_excl);
+               lamv.push_back(s.core_hole_lam);
              }
              py::dict d;
              d["energy"] = vec_to_np(e);
@@ -2372,9 +3067,22 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              d["symm_err"] = vec_to_np(se);
              d["symm_var"] = vec_to_np(sv);
              d["s2"] = vec_to_np(s2);
+             if (any_ch) {
+               d["e_h"] = vec_to_np(eh);
+               d["n_chi"] = vec_to_np(nchi);
+               d["var_e_h"] = vec_to_np(veh);
+               d["var_lam_n"] = vec_to_np(vln);
+               d["max_chi_excl"] = vec_to_np(mex);
+               d["lam"] = vec_to_np(lamv);
+             }
              return d;
            }, py::arg("num_steps") = -1)
       .def("evaluate_energy", [](train::Trainer& t) { py::gil_scoped_release g; return t.evaluate_energy(); })
+      .def("evaluate_core_hole", [](train::Trainer& t) {
+             ham::CoreHoleBatchSummary s;
+             { py::gil_scoped_release g; s = t.evaluate_core_hole(); }
+             return core_hole_summary_dict(s);
+           })
       .def("benchmark", [](train::Trainer& t, int iters) {
              train::BenchmarkReport r;
              { py::gil_scoped_release g; r = t.benchmark(iters); }
@@ -2524,6 +3232,10 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       .def("set_fde", [](cuda::CudaTrainerRunner& t, const ham::FDEPotentialSpec& fde) {
              t.set_fde_spec(fde);
            }, py::arg("fde_spec"))
+      .def("set_core_hole", [](cuda::CudaTrainerRunner& t, const ham::CoreOrbitalSpec& orb) {
+             t.set_core_hole_spec(orb);
+           }, py::arg("orbital"))
+      .def_property_readonly("has_core_hole", &cuda::CudaTrainerRunner::has_core_hole)
       .def("set_anchor_references",
            [](cuda::CudaTrainerRunner& t, std::vector<std::shared_ptr<const Wavefunction>> refs,
               std::shared_ptr<const Wavefunction> pretrain_target_ref) {
@@ -2582,6 +3294,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            }, py::arg("iterations") = -1)
       .def("burn_in", [](cuda::CudaTrainerRunner& t, int steps) { py::gil_scoped_release g; t.burn_in(steps); },
            py::arg("steps") = -1)
+      .def("warmup_curvature",
+           [](cuda::CudaTrainerRunner& t, int steps) { py::gil_scoped_release g; t.warmup_curvature(steps); },
+           py::arg("steps") = 10)
       .def("step", [](cuda::CudaTrainerRunner& t) {
              train::TrainStepStats s;
              { py::gil_scoped_release g; s = t.step(); }
@@ -2591,6 +3306,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              std::vector<train::TrainStepStats> h;
              { py::gil_scoped_release g; h = t.run(n); }
              std::vector<double> e, v, ms, sp, se, sv, s2;
+             std::vector<double> eh, nchi, veh, vln, mex, lamv;
+             bool any_ch = false;
              for (const auto& s : h) {
                e.push_back(s.energy);
                v.push_back(s.variance);
@@ -2599,6 +3316,13 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                se.push_back(s.symm_err);
                sv.push_back(s.symm_var);
                s2.push_back(s.s2);
+               if (s.has_core_hole) any_ch = true;
+               eh.push_back(s.core_hole_e_h);
+               nchi.push_back(s.core_hole_n_chi);
+               veh.push_back(s.core_hole_var_e_h);
+               vln.push_back(s.core_hole_var_lam_n);
+               mex.push_back(s.core_hole_max_chi_excl);
+               lamv.push_back(s.core_hole_lam);
              }
              py::dict d;
              d["energy"] = vec_to_np(e);
@@ -2608,9 +3332,22 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              d["symm_err"] = vec_to_np(se);
              d["symm_var"] = vec_to_np(sv);
              d["s2"] = vec_to_np(s2);
+             if (any_ch) {
+               d["e_h"] = vec_to_np(eh);
+               d["n_chi"] = vec_to_np(nchi);
+               d["var_e_h"] = vec_to_np(veh);
+               d["var_lam_n"] = vec_to_np(vln);
+               d["max_chi_excl"] = vec_to_np(mex);
+               d["lam"] = vec_to_np(lamv);
+             }
              return d;
            }, py::arg("num_steps") = -1)
       .def("evaluate_energy", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; return t.evaluate_energy(); })
+      .def("evaluate_core_hole", [](cuda::CudaTrainerRunner& t) {
+             ham::CoreHoleBatchSummary s;
+             { py::gil_scoped_release g; s = t.evaluate_core_hole(); }
+             return core_hole_summary_dict(s);
+           })
       .def("benchmark", [](cuda::CudaTrainerRunner& t, int iters) {
              train::BenchmarkReport r;
              { py::gil_scoped_release g; r = t.benchmark(iters); }

@@ -11,6 +11,7 @@
 #include "ferminet/core/arena.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/net/nodusformer.hpp"
+#include "ferminet/ham/ecp.hpp"
 
 using namespace ferminet;
 using namespace ferminet::net;
@@ -80,6 +81,104 @@ struct DummyKfac final : public KfacBlockAccumulator {
   }
 };
 
+void check_signed_value(PsiVal got, PsiVal expected) {
+  if (got.sign_or_phase != expected.sign_or_phase ||
+      !(got.log_abs == expected.log_abs || std::abs(got.log_abs - expected.log_abs) < 1e-10)) {
+    throw std::runtime_error("single-electron sign or log amplitude differs from full forward");
+  }
+}
+
+void check_electron_moves(const NodusFormerWavefunction& wf, core::ConstMatrixView initial,
+                          core::Arena& arena) {
+  const auto ne = wf.system().num_electrons();
+  std::vector<double> coordinates(initial.data(), initial.data() + initial.size());
+  core::MatrixView<double> full(coordinates.data(), ne, 3);
+  auto state = wf.init_single_electron(initial, arena);
+  for (std::size_t move = 0; move < 4 * ne; ++move) {
+    const auto e = (move / 4 + move % 4) % ne;
+    const auto denominator = wf.eval_log_psi(full, arena);
+    check_signed_value(state->current_psi, denominator);
+    double original[3];
+    std::copy_n(full.row_ptr(e), 3, original);
+    double proposals[6];
+    for (int c = 0; c < 3; ++c) {
+      proposals[c] = full(e, c) + 0.11 * (1 + c);
+      proposals[3 + c] = full(e, c) - 0.17 * (1 + c);
+    }
+    PsiVal ratios[2];
+    wf.ratios_single_electron_batch(*state, e, {proposals, 2, 3}, ratios, arena);
+    if (!std::equal(coordinates.begin(), coordinates.end(), state->positions.data())) {
+      throw std::runtime_error("trial mutated accepted coordinates");
+    }
+    check_signed_value(state->current_psi, denominator);
+    for (int q = 0; q < 2; ++q) {
+      std::copy_n(proposals + 3 * q, 3, full.row_ptr(e));
+      check_signed_value(ratios[q], PsiVal::ratio(wf.eval_log_psi(full, arena), denominator));
+    }
+    // Two rejections followed by two acceptances, choosing both candidate slots.
+    if (move % 4 < 2) {
+      std::copy_n(original, 3, full.row_ptr(e));
+    } else {
+      const double* chosen = proposals + 3 * (move % 2);
+      std::copy_n(chosen, 3, full.row_ptr(e));
+      wf.accept_single_electron(*state, e, chosen, arena);
+    }
+    check_signed_value(state->current_psi, wf.eval_log_psi(full, arena));
+  }
+}
+
+void check_carbon_ecp() {
+  SystemSpec sys;
+  sys.atoms = {Atom{"C", 6, {0., 0., 0.}}};
+  sys.nspins = {2, 2};
+  auto spec = ham::load_ecp_spec("ccecp", "C");
+  ham::PPOptions opts;
+  opts.quad_rule = "icosahedron-12";
+  opts.cutoff_tol = 0;
+  ham::NonlocalECPTable table(sys, {&spec}, opts);
+  const auto rule = ham::get_quadrature_rule(opts.quad_rule);
+  NodusFormerConfig cfg;
+  cfg.embed_dim = 32;
+  cfg.mlp_hidden_dims = {32};
+  NodusFormerWavefunction wf(sys, cfg, 173);
+  if (!wf.supports_single_electron()) throw std::runtime_error("ccECP incremental path disabled");
+  double positions[] = {.3, -.5, .2, -.6, .4, .1, .7, -.2, .4, -.3, -.8, .4};
+  core::MatrixView<double> full(positions, 4, 3);
+  core::Arena arena(64ULL << 20);
+  auto state = wf.init_single_electron(full, arena);
+  auto denom = wf.eval_log_psi(full, arena);
+  double reference = 0;
+  double rotations[36] = {};
+  for (int e = 0; e < 4; ++e) {
+    rotations[e*9] = rotations[e*9+4] = rotations[e*9+8] = 1;
+    double original[3];
+    std::copy_n(full.row_ptr(e), 3, original);
+    const double r = std::hypot(original[0], original[1], original[2]);
+    std::vector<double> channels(table.atoms().at(0).n_channels);
+    table.eval_radial_channels(0, r, r*r, channels.data());
+    for (std::size_t q = 0; q < rule.num_points(); ++q) {
+      double cosine = 0;
+      for (int c = 0; c < 3; ++c) {
+        const double direction = rule.points.data()[3*q+c];
+        cosine += original[c] * direction / r;
+        full(e, c) = r * direction;
+      }
+      double weight;
+      ham::eval_legendre_fused_kernel(&cosine, 1, channels.data(), channels.size(),
+                                      &rule.weights[q], &weight);
+      auto ratio = PsiVal::ratio(wf.eval_log_psi(full, arena), denom);
+      check_signed_value(wf.ratio_single_electron(*state, e, full.row_ptr(e), arena), ratio);
+      reference += weight * ratio.sign_or_phase * std::exp(ratio.log_abs);
+    }
+    std::copy_n(original, 3, full.row_ptr(e));
+  }
+  core::PCG64 rng(83);
+  auto energy = table.eval_walker(wf, full, rng, arena, &denom, nullptr, rotations);
+  if (!(std::abs(energy - reference) < 1e-10)) throw std::runtime_error("carbon ccECP mismatch");
+  std::printf("[PASS] carbon ccECP | 48 signed ratios, quadrature error %.3e Ha\n",
+              std::abs(energy - reference));
+}
+
 void check_golden_case(const std::string& name,
                        const SystemSpec& sys,
                        const NodusFormerConfig& cfg,
@@ -106,6 +205,8 @@ void check_golden_case(const std::string& name,
 
   for (std::size_t w = 0; w < n_walkers; ++w) {
     core::ConstMatrixView Rw(g.ptr("R") + w * D, 1, D);
+
+    if (w == 0) check_electron_moves(wf, Rw, arena);
 
     // 1. Orbitals
     auto orbs = wf.eval_orbitals(Rw, arena);
@@ -380,6 +481,69 @@ int main() {
 
   // 5. Anisotropic Cholesky metric_chol_LT finite-difference test
   test_metric_chol_fd();
+  {
+    SystemSpec hydrogen;
+    hydrogen.atoms = {Atom{"H", 1, {0., 0., 0.}}};
+    hydrogen.nspins = {1, 0};
+    NodusFormerConfig cfg;
+    cfg.embed_dim = 16;
+    cfg.mlp_hidden_dims = {16};
+    NodusFormerWavefunction wf(hydrogen, cfg, 42);
+    double position[] = {.3, -.5, .2};
+    core::Arena arena(1ULL << 20);
+    check_electron_moves(wf, {position, 1, 3}, arena);
+  }
+  check_carbon_ecp();
+
+  // 6. Hardened ElectronState checks: dynamic_cast fallback & parameter-version invalidation
+  {
+    SystemSpec li;
+    li.atoms = {Atom{"Li", 3, {0., 0., 0.}}};
+    li.nspins = {2, 1};
+    NodusFormerConfig cfg;
+    cfg.embed_dim = 16;
+    cfg.mlp_hidden_dims = {16};
+    cfg.use_neural_pair_jastrow = true;
+    cfg.pair_jastrow_ctx_dim = 4;
+    cfg.pair_jastrow_hidden_dim = 8;
+    NodusFormerWavefunction wf(li, cfg, 91);
+    double coords[9] = {0.2, -0.4, 0.1, -0.5, 0.3, 0.2, 0.6, 0.1, -0.3};
+    core::MatrixView<double> R(coords, 3, 3);
+    core::Arena arena(8ULL << 20);
+
+    // Base SingleElectronState (non-ElectronState) must fall back cleanly via dynamic_cast.
+    SingleElectronState base_state;
+    base_state.positions.resize({3, 3}, false);
+    std::copy_n(coords, 9, base_state.positions.data());
+    base_state.current_psi = wf.eval_log_psi(R, arena);
+    const double moved[3] = {0.35, -0.25, 0.25};
+    double coords_moved[9];
+    std::copy_n(coords, 9, coords_moved);
+    std::copy_n(moved, 3, coords_moved);
+    const PsiVal ref_ratio = PsiVal::ratio(
+        wf.eval_log_psi(core::ConstMatrixView(coords_moved, 3, 3), arena), base_state.current_psi);
+    check_signed_value(wf.ratio_single_electron(base_state, 0, moved, arena), ref_ratio);
+    wf.accept_single_electron(base_state, 0, moved, arena);
+    check_signed_value(base_state.current_psi,
+                       wf.eval_log_psi(core::ConstMatrixView(coords_moved, 3, 3), arena));
+
+    // Parameter mutation after init_single_electron must invalidate cached ElectronState cleanly.
+    auto st = wf.init_single_electron(R, arena);
+    std::vector<double> params(wf.num_params());
+    wf.get_params(params.data());
+    params[wf.layout().embed.off_w] += 0.35;
+    wf.set_params(params.data());
+    const PsiVal new_den = wf.eval_log_psi(R, arena);
+    const PsiVal new_num = wf.eval_log_psi(core::ConstMatrixView(coords_moved, 3, 3), arena);
+    check_signed_value(wf.ratio_single_electron(*st, 0, moved, arena), PsiVal::ratio(new_num, new_den));
+    wf.accept_single_electron(*st, 0, moved, arena);
+    check_signed_value(st->current_psi, new_num);
+    // Subsequent incremental move after cache rebuild must remain exact.
+    const double moved2[3] = {-0.2, 0.55, -0.15};
+    std::copy_n(moved2, 3, coords_moved + 3);
+    const PsiVal new_num2 = wf.eval_log_psi(core::ConstMatrixView(coords_moved, 3, 3), arena);
+    check_signed_value(wf.ratio_single_electron(*st, 1, moved2, arena), PsiVal::ratio(new_num2, new_num));
+  }
 
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");
   return 0;

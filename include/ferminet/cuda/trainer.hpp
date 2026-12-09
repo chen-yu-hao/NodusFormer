@@ -12,6 +12,7 @@
 
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/cuda/buffer.hpp"
+#include "ferminet/cuda/core_hole.hpp"
 #include "ferminet/cuda/ham_vmc.hpp"
 #include "ferminet/cuda/net.hpp"
 #include "ferminet/cuda/opt.hpp"
@@ -105,6 +106,7 @@ class GpuTrainer {
 
   void set_scf_spec(ham::ScfSpec spec);
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+  void set_core_hole_spec(ham::CoreOrbitalSpec spec);
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
                              std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);
   void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
@@ -116,6 +118,8 @@ class GpuTrainer {
 
   vmc::PretrainHistory pretrain(int iterations = -1);
   void burn_in(int steps = -1);
+  /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
+  void warmup_curvature(int steps = 10);
   train::TrainStepStats step();
   std::vector<train::TrainStepStats> run(
       std::int64_t num_steps = -1,
@@ -123,6 +127,7 @@ class GpuTrainer {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  ham::CoreHoleBatchSummary evaluate_core_hole();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
                                                         bool promote_fp64 = true);
@@ -145,6 +150,7 @@ class GpuTrainer {
   const std::string& save_dir() const noexcept { return save_dir_; }
   CudaPrecision precision() const noexcept { return opts_.precision; }
   bool is_spinor() const noexcept { return spinor_wf_ != nullptr; }
+  bool has_core_hole() const noexcept { return core_hole_eval_ != nullptr; }
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);
@@ -167,12 +173,14 @@ class GpuTrainer {
   void build_optimizer();
   void init_walkers();
   bool has_local_penalties() const noexcept {
-    return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0;
+    return symm_penalty_ != nullptr || cfg_.optim.spin_energy != 0.0 || core_hole_eval_ != nullptr;
   }
   double run_mcmc_step(std::uint64_t step_idx,
                        bool should_adapt,
                        bool reuse_cached_psi,
                        double* spin_pmove_out = nullptr);
+  void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
+  void run_pending_restore_warmup();
   void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
                                              bool grad_cached,
                                              train::TrainStepStats& st);
@@ -203,6 +211,9 @@ class GpuTrainer {
   std::unique_ptr<GpuSymmetryPenalty<T>> symm_penalty_;
   std::unique_ptr<GpuSymmetryObservable<T>> symm_obs_;
   std::unique_ptr<GpuS2Evaluator<T>> s2_eval_;
+  std::optional<ham::CoreOrbitalSpec> core_hole_spec_;
+  std::unique_ptr<GpuCoreHoleProjector<T>> core_hole_eval_;
+  ham::LambdaSchedule core_hole_schedule_{};
 
   bool has_scf_spec_ = false;
   ham::ScfSpec scf_spec_;
@@ -247,6 +258,8 @@ class GpuTrainer {
   DeviceBuffer<T> d_E_eff_;           ///< `[B]` penalized local energy (when ST-VMC / spin penalty active)
   DeviceBuffer<T> d_sign_;            ///< `[B]` cached primal sign for penalties/observables
   DeviceBuffer<T> d_log_abs_;         ///< `[B]` cached primal `ln|Psi|` for penalties/observables
+  DeviceBuffer<double> d_ch_n_f64_;   ///< `[B]` per-walker core-hole `N_L(R)` (FP64)
+  DeviceBuffer<double> d_ch_excl_f64_;///< `[B]` per-walker `max_chi_excl` (FP64)
   DeviceBuffer<T> d_E_im_t_;          ///< `[B]` (complex SPRING)
   DeviceBuffer<double> d_E_re_f64_;   ///< `[B]` FP64 spinor local energy real
   DeviceBuffer<double> d_E_im_f64_;   ///< `[B]` FP64 spinor local energy imag
@@ -273,6 +286,8 @@ class GpuTrainer {
   bool ema_initialized_ = false;
 
   std::int64_t t_ = 0;
+  int pending_restore_burn_in_ = 0;
+  int pending_restore_warmup_steps_ = 0;
   ferminet::opt::EwStats ew_{0.1};
   std::unique_ptr<ferminet::opt::CsvStatsWriter> csv_;
   std::unique_ptr<ferminet::opt::PeriodicCheckpointer> ckpt_;
@@ -291,6 +306,7 @@ class CudaTrainerRunner {
 
   void set_scf_spec(ham::ScfSpec spec);
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+  void set_core_hole_spec(ham::CoreOrbitalSpec spec);
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
                              std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);
   void set_point_group_symmetry(vmc::PointGroupSymmetryConfig symm_cfg);
@@ -301,6 +317,8 @@ class CudaTrainerRunner {
 
   vmc::PretrainHistory pretrain(int iterations = -1);
   void burn_in(int steps = -1);
+  /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
+  void warmup_curvature(int steps = 10);
   train::TrainStepStats step();
   std::vector<train::TrainStepStats> run(
       std::int64_t num_steps = -1,
@@ -308,6 +326,7 @@ class CudaTrainerRunner {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  ham::CoreHoleBatchSummary evaluate_core_hole();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
                                                         bool promote_fp64 = true);
@@ -324,6 +343,7 @@ class CudaTrainerRunner {
   std::string device_name() const;
   CudaPrecision precision() const noexcept { return precision_; }
   bool is_spinor() const noexcept;
+  bool has_core_hole() const noexcept;
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);

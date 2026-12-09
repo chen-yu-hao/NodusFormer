@@ -1,4 +1,4 @@
-"""Native NodusFormer evaluation on a CUDA device or the CPU."""
+"""Native NodusFormer and FiR-NodusFormer evaluation on a CUDA device or the CPU."""
 
 from importlib import import_module
 from importlib.machinery import PathFinder
@@ -51,16 +51,26 @@ def _parameter_leaves(tree):
 
 
 class _NativeNodusFormer:
-    def __init__(self, nspins, charges, device, precision, device_id, workspace_mib, options):
+    def __init__(self, nspins, charges, device, precision, device_id, workspace_mib, options,
+                 arch='nodusformer'):
         self._fc = fc = _bindings()
         if device not in ('auto', 'cuda', 'cpu'):
             raise ValueError("device must be 'auto', 'cuda' or 'cpu'")
         if precision not in ('fp32', 'fp64', 'tf32'):
             raise ValueError("precision must be 'fp32', 'fp64' or 'tf32'")
+        if arch not in ('nodusformer', 'fir_nodusformer'):
+            raise ValueError("arch must be 'nodusformer' or 'fir_nodusformer'")
         if device == 'auto':
             device = 'cuda' if fc.cuda_device_count() else 'cpu'
         self.backend = device
         self.precision = precision if device == 'cuda' else 'fp64'
+        self.architecture = arch
+        self._cpu_cls_name = (
+            'FirNodusFormerWavefunction' if arch == 'fir_nodusformer' else 'NodusFormerWavefunction'
+        )
+        self._gpu_cls_prefix = (
+            'GpuFirNodusFormer' if arch == 'fir_nodusformer' else 'GpuNodusFormer'
+        )
         self._ctx = None
         if device == 'cuda':
             if not fc.has_cuda_support():
@@ -85,10 +95,10 @@ class _NativeNodusFormer:
         return self._fc.SystemSpec(nuclei, self._nspins)
 
     def init(self, key=42):
-        """Return immutable native parameters in the JAX flat checkpoint order."""
+        """Return immutable native parameters in the canonical flat checkpoint order."""
         # Native parameter initialization depends on the molecular composition.
         system = self._system(np.zeros((len(self._charges), 3)))
-        wf = self._fc.NodusFormerWavefunction(system, seed=_seed(key), **self._options)
+        wf = getattr(self._fc, self._cpu_cls_name)(system, seed=_seed(key), **self._options)
         params = np.frombuffer(wf.get_params().tobytes(), dtype=np.float64)
         with self._lock:
             self._initial_params = params
@@ -103,15 +113,15 @@ class _NativeNodusFormer:
         if self._atoms is None or not np.array_equal(self._atoms, atoms):
             fc = self._fc
             system = self._system(atoms)
-            wf = fc.NodusFormerWavefunction(system, **self._options)
+            wf = getattr(fc, self._cpu_cls_name)(system, **self._options)
             if self._ctx is None:
                 ham = fc.LocalEnergyEvaluator(system)
             else:
                 if self.precision == 'fp64':
-                    wf = fc.GpuNodusFormerF64(wf, ctx=self._ctx)
+                    wf = getattr(fc, self._gpu_cls_prefix + 'F64')(wf, ctx=self._ctx)
                     ham = fc.GpuLocalEnergyF64(system, ctx=self._ctx)
                 else:
-                    wf = fc.GpuNodusFormerF32(wf, ctx=self._ctx)
+                    wf = getattr(fc, self._gpu_cls_prefix + 'F32')(wf, ctx=self._ctx)
                     ham = fc.GpuLocalEnergyF32(system, ctx=self._ctx)
                 wf.set_workspace_budget(self._workspace_bytes)
             self._wf, self._ham = wf, ham
@@ -155,10 +165,9 @@ class _NativeNodusFormer:
         return values[0] if single else values
 
 
-def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0, workspace_mib=0, **options):
-    """Select native CUDA when available, with native FP64 CPU execution otherwise."""
+def _normalize_native_options(precision, options, label):
     if options.pop('ndim', 3) != 3 or options.pop('lattice', None) is not None:
-        raise ValueError('Native NodusFormer requires an open-boundary 3D system')
+        raise ValueError(f'Native {label} requires an open-boundary 3D system')
     if options.pop('complex_output', False) or options.pop('states', 0):
         raise ValueError('This native local-energy interface takes a real ground-state wavefunction')
     if options.pop('feature_layer', None) is not None:
@@ -169,7 +178,23 @@ def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device
         options.pop('dense_steps', None)
     if options.get('envelope') is None:
         options.pop('envelope', None)
-    return _NativeNodusFormer(nspins, charges, device, precision, device_id, workspace_mib, options)
+    return precision
+
+
+def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0, workspace_mib=0, **options):
+    """Select native CUDA when available, with native FP64 CPU execution otherwise."""
+    precision = _normalize_native_options(precision, options, 'NodusFormer')
+    return _NativeNodusFormer(
+        nspins, charges, device, precision, device_id, workspace_mib, options, arch='nodusformer'
+    )
+
+
+def make_fir_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0, workspace_mib=0, **options):
+    """Build native FiR-NodusFormer (CUDA when available, native FP64 CPU otherwise)."""
+    precision = _normalize_native_options(precision, options, 'FiR-NodusFormer')
+    return _NativeNodusFormer(
+        nspins, charges, device, precision, device_id, workspace_mib, options, arch='fir_nodusformer'
+    )
 
 
 def make_nodusformer_local_energy(f, charges, nspins):
@@ -177,6 +202,20 @@ def make_nodusformer_local_energy(f, charges, nspins):
     net = getattr(f, '__self__', None)
     if not isinstance(net, _NativeNodusFormer) or f != net.apply:
         raise TypeError('Pass net.apply from make_nodusformer, or use nodusformer.jax_reference for JAX functions')
+    if tuple(nspins) != net._nspins or not np.array_equal(charges, net._charges):
+        raise ValueError('Hamiltonian charges and spin counts must match the network')
+
+    def local_energy(params, key, data):
+        return net.local_energy(params, data.positions, data.atoms, data.spins, data.charges), None
+
+    return local_energy
+
+
+def make_fir_nodusformer_local_energy(f, charges, nspins):
+    """Build the native all-electron local energy for FiR-NodusFormer with the FermiNetData call signature."""
+    net = getattr(f, '__self__', None)
+    if not isinstance(net, _NativeNodusFormer) or net.architecture != 'fir_nodusformer' or f != net.apply:
+        raise TypeError('Pass net.apply from make_fir_nodusformer')
     if tuple(nspins) != net._nspins or not np.array_equal(charges, net._charges):
         raise ValueError('Hamiltonian charges and spin counts must match the network')
 

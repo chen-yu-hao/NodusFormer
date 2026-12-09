@@ -11,6 +11,7 @@
 
 #include "ferminet/ham/observables.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/fir_nodusformer.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/net/symmetry.hpp"
@@ -206,6 +207,14 @@ void Trainer::set_fde_spec(const ham::FDEPotentialSpec& spec) {
   fde_spec_ = spec;
 }
 
+void Trainer::set_core_hole_spec(ham::CoreOrbitalSpec spec) {
+  if (initialized_) {
+    throw std::logic_error("Trainer::set_core_hole_spec must be called before initialize()");
+  }
+  spec.validate(false);
+  core_hole_spec_ = std::move(spec);
+}
+
 void Trainer::set_spinor_ghf_spec(ham::SpinorGhfSpec spec) {
   ghf_spec_ = std::move(spec);
   has_ghf_spec_ = true;
@@ -345,18 +354,20 @@ void Trainer::build_wavefunction() {
   const std::string ntype = lower(nc.network_type);
   const bool psiformer = (ntype == "psiformer");
   const bool nodusformer = (ntype == "nodusformer" || ntype == "fast_psiformer_lowrank");
-  if (use_spinor && nodusformer) {
+  const bool fir_nodusformer = (ntype == "fir_nodusformer" || ntype == "fire_nodusformer");
+  if (use_spinor && (nodusformer || fir_nodusformer)) {
     throw std::invalid_argument(
-        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not 'nodusformer'");
+        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not '" +
+        nc.network_type + "'");
   }
   net::JastrowKind jkind = net::JastrowKind::kNone;
   if (jas == "spatial_ee") {
-    if (nodusformer) {
+    if (nodusformer || fir_nodusformer) {
       throw std::invalid_argument(
-          "network.jastrow='spatial_ee' is not supported with NodusFormer; use 'simple_ee' or 'none'");
+          "network.jastrow='spatial_ee' is not supported with NodusFormer/FiR-NodusFormer; use 'simple_ee' or 'none'");
     }
     jkind = net::JastrowKind::kSpatialEE;
-  } else if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer))) {
+  } else if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer || fir_nodusformer))) {
     jkind = net::JastrowKind::kSimpleEE;
   }
 
@@ -473,6 +484,43 @@ void Trainer::build_wavefunction() {
     nf.pair_jastrow_scale = nc.nodusformer.pair_jastrow_scale;
     nf.pair_jastrow_r0 = nc.nodusformer.pair_jastrow_r0;
     base = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
+  } else if (fir_nodusformer) {
+    net::FirNodusFormerConfig fnf;
+    fnf.determinants = static_cast<std::size_t>(nc.determinants);
+    fnf.states = states;
+    fnf.bias_orbitals = nc.bias_orbitals;
+    fnf.feature_layer = feat;
+    fnf.envelope = env;
+    fnf.jastrow = jkind;
+    fnf.num_layers = static_cast<std::size_t>(nc.fir_nodusformer.num_layers);
+    fnf.embed_dim = static_cast<std::size_t>(nc.fir_nodusformer.embed_dim);
+    fnf.num_heads = static_cast<std::size_t>(nc.fir_nodusformer.num_heads);
+    fnf.heads_dim = static_cast<std::size_t>(nc.fir_nodusformer.heads_dim);
+    fnf.qk_dim = static_cast<std::size_t>(nc.fir_nodusformer.qk_dim);
+    fnf.mlp_hidden_dims.assign(nc.fir_nodusformer.mlp_hidden_dims.begin(),
+                               nc.fir_nodusformer.mlp_hidden_dims.end());
+    if (nc.fir_nodusformer.dense_steps) {
+      const auto& steps = *nc.fir_nodusformer.dense_steps;
+      fnf.dense_steps.emplace(steps.begin(), steps.end());
+    }
+    fnf.use_layer_norm = nc.fir_nodusformer.use_layer_norm;
+    fnf.lowrank_rank = static_cast<std::size_t>(nc.fir_nodusformer.lowrank_rank);
+    fnf.use_neural_pair_jastrow = nc.fir_nodusformer.use_neural_pair_jastrow;
+    fnf.pair_jastrow_ctx_dim = static_cast<std::size_t>(nc.fir_nodusformer.pair_jastrow_ctx_dim);
+    fnf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.fir_nodusformer.pair_jastrow_hidden_dim);
+    fnf.pair_jastrow_scale = nc.fir_nodusformer.pair_jastrow_scale;
+    fnf.pair_jastrow_r0 = nc.fir_nodusformer.pair_jastrow_r0;
+    fnf.ee_cutoff = nc.fir_nodusformer.ee_cutoff;
+    fnf.en_cutoff = nc.fir_nodusformer.en_cutoff;
+    fnf.envelope_cutoff = nc.fir_nodusformer.envelope_cutoff;
+    fnf.jastrow_cutoff = nc.fir_nodusformer.jastrow_cutoff;
+    fnf.max_ee_neighbors = static_cast<std::size_t>(nc.fir_nodusformer.max_ee_neighbors);
+    fnf.max_en_neighbors = static_cast<std::size_t>(nc.fir_nodusformer.max_en_neighbors);
+    fnf.use_register_jastrow = nc.fir_nodusformer.use_register_jastrow;
+    fnf.num_registers = static_cast<std::size_t>(nc.fir_nodusformer.num_registers);
+    fnf.register_dim = static_cast<std::size_t>(nc.fir_nodusformer.register_dim);
+    fnf.register_mlp_dim = static_cast<std::size_t>(nc.fir_nodusformer.register_mlp_dim);
+    base = std::make_shared<net::FirNodusFormerWavefunction>(sys_, fnf, opts_.seed);
   } else if (psiformer) {
     net::PsiformerConfig pc;
     pc.determinants = static_cast<std::size_t>(nc.determinants);
@@ -628,6 +676,45 @@ void Trainer::build_symmetry() {
         }
       }
     }
+  }
+
+  core_hole_eval_.reset();
+  if (cfg_.optim.core_hole.enabled) {
+    const auto& ch = cfg_.optim.core_hole;
+    const bool is_eval = (lower(cfg_.optim.optimizer) == "none");
+    ham::CoreOrbitalSpec orb;
+    if (core_hole_spec_.has_value()) {
+      orb = *core_hole_spec_;
+    } else {
+      const std::string b = lower(ch.basis);
+      if (b == "sto-3g" || b == "sto3g") {
+        orb = ham::build_sto3g_core_orbital(sys_, static_cast<std::size_t>(ch.atom), ch.spin);
+      } else {
+        throw std::invalid_argument(
+            "Trainer: optim.core_hole.enabled=true with basis '" + ch.basis +
+            "' requires supplying a CoreOrbitalSpec via set_core_hole_spec() "
+            "(or use basis='sto-3g' for standalone C++ construction)");
+      }
+    }
+    ham::CoreHoleOptions copts;
+    copts.hole_spin = ch.spin;
+    copts.num_electrons = ch.num_electrons;
+    copts.estimator = ham::parse_core_hole_estimator(ch.estimator);
+    copts.num_samples = ch.num_samples;
+    copts.antithetic = ch.antithetic;
+    copts.num_radial = ch.num_radial;
+    copts.num_angular = ch.num_angular;
+    copts.quadrature_scale = ch.quadrature_scale;
+    copts.sample_electrons = (is_eval && ch.eval_deterministic_electrons) ? 0 : ch.sample_electrons;
+    copts.ht_eps = ch.ht_eps;
+    copts.proposal_power = ch.proposal_power;
+    copts.proposal_components = ch.proposal_components;
+    copts.proposal_broad_weight = ch.proposal_broad_weight;
+    copts.log_ratio_clip = ch.log_ratio_clip;
+
+    const int eff_ramp = is_eval ? 0 : ch.ramp_steps;
+    core_hole_schedule_ = ham::LambdaSchedule(ch.lam, eff_ramp, ch.lam_init);
+    core_hole_eval_ = std::make_unique<ham::CoreHoleProjector>(sys_, std::move(orb), copts);
   }
 }
 
@@ -866,6 +953,9 @@ void Trainer::init_walkers() {
   el_eff_im_.assign(B, 0.0);
   symm_pen_re_.assign(B, 0.0);
   s2_vals_.assign(B, 0.0);
+  core_hole_n_re_.assign(B, 0.0);
+  core_hole_n_im_.assign(B, 0.0);
+  core_hole_excl_.assign(B, 0.0);
   s2_vals_valid_ = false;
   grad_r_re_cache_.assign(B * D, 0.0);
   grad_r_im_cache_.assign(B * D, 0.0);
@@ -956,6 +1046,7 @@ void Trainer::initialize() {
     schema.has_spin_orbit = cfg_.observables.spin_orbit;
     schema.has_bp_so_2e = cfg_.observables.bp_so_2e;
     schema.has_breit_pauli = cfg_.observables.breit_pauli;
+    schema.has_core_hole = (core_hole_eval_ != nullptr);
     csv_ = std::make_unique<opt::CsvStatsWriter>(save_dir_ + "/train_stats.csv", schema, t_ > 0);
     ckpt_ = std::make_unique<opt::PeriodicCheckpointer>(save_dir_, cfg_.log.save_frequency);
   } else if (!cfg_.log.restore_path.empty()) {
@@ -1153,12 +1244,14 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   const bool orbital_vjp = !inner_wf->is_complex() &&
                            (dynamic_cast<const net::FermiNetWavefunction*>(inner_wf) != nullptr ||
                             dynamic_cast<const net::PsiformerWavefunction*>(inner_wf) != nullptr ||
-                            dynamic_cast<const net::NodusFormerWavefunction*>(inner_wf) != nullptr);
+                            dynamic_cast<const net::NodusFormerWavefunction*>(inner_wf) != nullptr ||
+                            dynamic_cast<const net::FirNodusFormerWavefunction*>(inner_wf) != nullptr);
   if (orbital_vjp) {
     const std::size_t na = sys_.n_alpha(), nb = sys_.n_beta();
     const std::string nt_lc = lower(cfg_.network.network_type);
     const bool full_det = nt_lc == "psiformer" || nt_lc == "nodusformer" ||
-                          nt_lc == "fast_psiformer_lowrank" || cfg_.network.full_det;
+                          nt_lc == "fast_psiformer_lowrank" || nt_lc == "fir_nodusformer" ||
+                          nt_lc == "fire_nodusformer" || cfg_.network.full_det;
     const std::size_t ndet = static_cast<std::size_t>(cfg_.network.determinants);
     const ham::ScfWavefunction* scf = scf_wf_.get();
     const std::size_t kdet = scf->num_dets();
@@ -1218,6 +1311,8 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
         f->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       } else if (const auto* nf = dynamic_cast<const net::NodusFormerWavefunction*>(uw)) {
         nf->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
+      } else if (const auto* fnf = dynamic_cast<const net::FirNodusFormerWavefunction*>(uw)) {
+        fnf->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       } else {
         dynamic_cast<const net::PsiformerWavefunction&>(*uw).eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       }
@@ -1312,13 +1407,82 @@ double Trainer::run_mcmc(std::uint64_t step_idx, double* smc_weights, double* sp
 void Trainer::burn_in(int steps) {
   initialize();
   const int n = (steps >= 0) ? steps : cfg_.mcmc.burn_in;
-  if (n <= 0 || t_ > 0) return;
+  if (steps > 0) pending_restore_burn_in_ = 0;
+  if (n <= 0 || (steps < 0 && t_ > 0)) return;
   const auto t0 = Clock::now();
   double pm = 0.0;
   for (int i = 0; i < n; ++i) pm = run_mcmc(0xB000000ULL + static_cast<std::uint64_t>(i), nullptr);
   if (opts_.verbose) {
     std::printf("[trainer] burn-in: %d sweeps, pmove = %.3f, width = %.4f (%.1f s)\n", n, pm,
                 mcmc_width(), ms_since(t0) / 1e3);
+  }
+}
+
+void Trainer::warmup_curvature(int steps) {
+  initialize();
+  pending_restore_warmup_steps_ = 0;
+  if (steps <= 0 || !optb_ || spinor_wf_ ||
+      (!optb_->kfac && !optb_->kspring && !optb_->ekspring)) {
+    return;
+  }
+  const auto t0 = Clock::now();
+  const std::size_t B = walkers_.dim(0);
+  const std::size_t P = opt_wf_->num_params();
+  const std::size_t nd = static_cast<std::size_t>(sys_.ndim);
+  const bool cmplx = opt_wf_->is_complex();
+  if (B == 0 || P == 0) return;
+
+  opt::KfacCurvatureEstimator* est =
+      optb_->kfac ? &optb_->kfac->estimator()
+                  : (optb_->kspring ? &optb_->kspring->estimator()
+                                    : &optb_->ekspring->estimator());
+  std::vector<double> dummy_re(P, 0.0), dummy_im(cmplx ? P : 0, 0.0);
+  double pm = 0.0;
+  for (int s = 0; s < steps; ++s) {
+    pm = run_mcmc(0xC000000ULL + static_cast<std::uint64_t>(s), nullptr);
+    est->begin_batch();
+    core::Arena arena;
+    const core::ConstMatrixView W = walkers_.matrix_view();
+    // Multi-state `opt_wf_` consumes `S * ne` rows per walker (cf. `Trainer::benchmark`).
+    const std::size_t rows = W.cols() / nd;
+    for (std::size_t w = 0; w < B; ++w) {
+      arena.reset();
+      core::ConstMatrixView R_w(W.row_ptr(w), rows, nd);
+      opt_wf_->eval_param_grad(R_w, dummy_re.data(), cmplx ? dummy_im.data() : nullptr, arena, est);
+    }
+    if (optb_->kfac) {
+      est->finalize_batch_and_update_ema(B, cfg_.optim.kfac.cov_ema_decay);
+    } else if (optb_->kspring) {
+      est->finalize_batch_and_update_ema(B, cfg_.optim.kspring.cov_ema_decay);
+    } else if (optb_->ekspring) {
+      optb_->ekspring->warmup_curvature(B, /*refresh_eigenbases=*/(s + 1 == steps));
+    }
+  }
+  if (opts_.verbose) {
+    std::printf("[trainer] curvature warmup (%s): %d steps, pmove = %.3f, width = %.4f (%.1f s)\n",
+                optb_->type.c_str(), steps, pm, mcmc_width(), ms_since(t0) / 1e3);
+  }
+}
+
+void Trainer::run_pending_restore_warmup() {
+  if (pending_restore_burn_in_ <= 0 && pending_restore_warmup_steps_ <= 0) return;
+  const int b_steps = pending_restore_burn_in_;
+  const int w_steps = pending_restore_warmup_steps_;
+  pending_restore_burn_in_ = 0;
+  pending_restore_warmup_steps_ = 0;
+  if (b_steps > 0) {
+    const auto t0 = Clock::now();
+    double pm = 0.0;
+    for (int i = 0; i < b_steps; ++i) {
+      pm = run_mcmc(0xB500000ULL + static_cast<std::uint64_t>(i), nullptr);
+    }
+    if (opts_.verbose) {
+      std::printf("[trainer] restore burn-in: %d sweeps, pmove = %.3f, width = %.4f (%.1f s)\n",
+                  b_steps, pm, mcmc_width(), ms_since(t0) / 1e3);
+    }
+  }
+  if (w_steps > 0) {
+    warmup_curvature(w_steps);
   }
 }
 
@@ -1452,6 +1616,9 @@ void Trainer::compute_local_energies(std::uint64_t step_idx, bool include_penalt
   }
   const ham::LocalEnergyEvaluator* h = ham_.get();
   const Wavefunction* base = wf_.get();
+  const ham::CoreHoleProjector* ch_eval = core_hole_eval_.get();
+  const double ch_lam = (ch_eval != nullptr) ? core_hole_schedule_.value(t_) : 0.0;
+  last_core_hole_lam_ = ch_lam;
   core::parallel_for_walkers(
       B, opts_.seed ^ 0xE1E1ULL, step_idx,
       [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
@@ -1462,6 +1629,7 @@ void Trainer::compute_local_energies(std::uint64_t step_idx, bool include_penalt
         el_re_[w] = br.total_re;
         el_im_[w] = br.total_im;
         double sp_re = 0.0, sp_im = 0.0, s2_v = 0.0;
+        double ch_re = 0.0, ch_im = 0.0, ch_ex = 0.0;
         if (spen != nullptr) {
           const auto p = spen->eval_single_state(*base, R, arena, &rng);
           sp_re = p.real();
@@ -1470,10 +1638,20 @@ void Trainer::compute_local_energies(std::uint64_t step_idx, bool include_penalt
         if (w_s2 != 0.0) {
           s2_v = ham::eval_s2_local(*base, R, arena);
         }
+        if (ch_eval != nullptr) {
+          core::PCG64 ch_rng = core::PCG64::for_walker(opts_.seed ^ 0x0C0EULL, step_idx, w);
+          const auto chr = ch_eval->eval_walker(*base, R, ch_rng, arena, &br.psi);
+          ch_re = chr.n_local.real();
+          ch_im = chr.n_local.imag();
+          ch_ex = chr.max_chi_excl;
+        }
         symm_pen_re_[w] = sp_re;
         s2_vals_[w] = s2_v;
-        el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v;
-        el_eff_im_[w] = el_im_[w] + sp_im;
+        core_hole_n_re_[w] = ch_re;
+        core_hole_n_im_[w] = ch_im;
+        core_hole_excl_[w] = ch_ex;
+        el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v + ((ch_lam != 0.0) ? (ch_lam * ch_re) : 0.0);
+        el_eff_im_[w] = el_im_[w] + sp_im + ((ch_lam != 0.0) ? (ch_lam * ch_im) : 0.0);
       },
       pool_, opts_.num_threads);
   grad_r_cached_ = cache_grad;
@@ -1503,6 +1681,9 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
   const auto t0 = Clock::now();
   const ham::LocalEnergyEvaluator* h = ham_.get();
   const Wavefunction* wf = wf_.get();
+  const ham::CoreHoleProjector* ch_eval = core_hole_eval_.get();
+  const double ch_lam = (ch_eval != nullptr) ? core_hole_schedule_.value(t_) : 0.0;
+  last_core_hole_lam_ = ch_lam;
   core::parallel_for_walkers(
       B, opts_.seed ^ 0xE1E1ULL, step_idx,
       [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
@@ -1525,6 +1706,7 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
           el_im_[w] = br.total_im;
           if (do_pen) {
             double sp_re = 0.0, sp_im = 0.0, s2_v = 0.0;
+            double ch_re = 0.0, ch_im = 0.0, ch_ex = 0.0;
             if (spen != nullptr) {
               const auto p = spen->eval_single_state(*wf, R, arena, &rng);
               sp_re = p.real();
@@ -1533,10 +1715,20 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
             if (w_s2 != 0.0) {
               s2_v = ham::eval_s2_local(*wf, R, arena);
             }
+            if (ch_eval != nullptr) {
+              core::PCG64 ch_rng = core::PCG64::for_walker(opts_.seed ^ 0x0C0EULL, step_idx, w);
+              const auto chr = ch_eval->eval_walker(*wf, R, ch_rng, arena, &br.psi);
+              ch_re = chr.n_local.real();
+              ch_im = chr.n_local.imag();
+              ch_ex = chr.max_chi_excl;
+            }
             symm_pen_re_[w] = sp_re;
             s2_vals_[w] = s2_v;
-            el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v;
-            el_eff_im_[w] = el_im_[w] + sp_im;
+            core_hole_n_re_[w] = ch_re;
+            core_hole_n_im_[w] = ch_im;
+            core_hole_excl_[w] = ch_ex;
+            el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v + ((ch_lam != 0.0) ? (ch_lam * ch_re) : 0.0);
+            el_eff_im_[w] = el_im_[w] + sp_im + ((ch_lam != 0.0) ? (ch_lam * ch_im) : 0.0);
           }
           wf->eval_param_grad(R, score_matrix_.data() + w * P,
                               cmplx ? score_matrix_.data() + (B + w) * P : nullptr, arena, nullptr);
@@ -1551,6 +1743,18 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
     if (w_s2 != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
     st.symm_penalty = sp_mean;
     st.penalty = sp_mean + w_s2 * s2_mean;
+    if (ch_eval != nullptr) {
+      const auto chs = ham::summarize_core_hole_diagnostics(
+          el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), B, ch_lam);
+      st.has_core_hole = true;
+      st.core_hole_e_h = chs.e_h;
+      st.core_hole_n_chi = chs.n_chi;
+      st.core_hole_var_e_h = chs.var_e_h;
+      st.core_hole_var_lam_n = chs.var_lam_n;
+      st.core_hole_max_chi_excl = chs.max_chi_excl;
+      st.core_hole_lam = chs.lam;
+      st.penalty += chs.lam * chs.n_chi;
+    }
   }
 
   const auto t1 = Clock::now();
@@ -1722,6 +1926,18 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     if (cfg_.optim.spin_energy != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
     st.symm_penalty = sp_mean;
     st.penalty = sp_mean + cfg_.optim.spin_energy * s2_mean;
+    if (core_hole_eval_ != nullptr) {
+      const auto chs = ham::summarize_core_hole_diagnostics(
+          el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), B, last_core_hole_lam_);
+      st.has_core_hole = true;
+      st.core_hole_e_h = chs.e_h;
+      st.core_hole_n_chi = chs.n_chi;
+      st.core_hole_var_e_h = chs.var_e_h;
+      st.core_hole_var_lam_n = chs.var_lam_n;
+      st.core_hole_max_chi_excl = chs.max_chi_excl;
+      st.core_hole_lam = chs.lam;
+      st.penalty += chs.lam * chs.n_chi;
+    }
     st.energy_time_ms = ms_since(t0);
 
     const auto t1 = Clock::now();
@@ -1756,6 +1972,18 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     if (cfg_.optim.spin_energy != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
     st.symm_penalty = sp_mean;
     st.penalty = sp_mean + cfg_.optim.spin_energy * s2_mean;
+    if (core_hole_eval_ != nullptr) {
+      const auto chs = ham::summarize_core_hole_diagnostics(
+          el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), B, last_core_hole_lam_);
+      st.has_core_hole = true;
+      st.core_hole_e_h = chs.e_h;
+      st.core_hole_n_chi = chs.n_chi;
+      st.core_hole_var_e_h = chs.var_e_h;
+      st.core_hole_var_lam_n = chs.var_lam_n;
+      st.core_hole_max_chi_excl = chs.max_chi_excl;
+      st.core_hole_lam = chs.lam;
+      st.penalty += chs.lam * chs.n_chi;
+    }
   }
   st.energy_time_ms = ms_since(t0);
   const auto t1 = Clock::now();
@@ -1912,6 +2140,7 @@ void Trainer::evaluate_relativistic_observables(std::uint64_t step_idx, TrainSte
 
 TrainStepStats Trainer::step() {
   initialize();
+  run_pending_restore_warmup();
   const auto t0 = Clock::now();
   const std::uint64_t step_idx = static_cast<std::uint64_t>(t_);
   std::vector<double> smc_w;
@@ -1932,7 +2161,7 @@ TrainStepStats Trainer::step() {
   st.spin_pmove = spin_pmove;
   st.mcmc_time_ms = mcmc_ms;
   st.mcmc_width = mcmc_width();
-  mean_var(el_re_, st.energy, st.variance);
+  mean_var(st.has_core_hole ? el_eff_re_ : el_re_, st.energy, st.variance);
   if (wf_->is_complex()) {
     double v_im = 0.0;
     mean_var(el_im_, st.energy_imag, v_im);
@@ -2044,6 +2273,16 @@ std::pair<double, double> Trainer::evaluate_energy() {
   return {m, v};
 }
 
+ham::CoreHoleBatchSummary Trainer::evaluate_core_hole() {
+  initialize();
+  if (!core_hole_eval_) {
+    throw std::logic_error("Trainer::evaluate_core_hole called when optim.core_hole.enabled == false");
+  }
+  compute_local_energies(static_cast<std::uint64_t>(t_) ^ 0xEEEEULL, /*include_penalties=*/true);
+  return ham::summarize_core_hole_diagnostics(
+      el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), walkers_.dim(0), last_core_hole_lam_);
+}
+
 void Trainer::log_step(const TrainStepStats& st) {
   if (csv_ && (cfg_.log.stats_frequency <= 1 || st.step % cfg_.log.stats_frequency == 0)) {
     opt::TrainStatsRow row;
@@ -2081,6 +2320,12 @@ void Trainer::log_step(const TrainStepStats& st) {
     row.bp_ssc = st.bp_ssc;
     row.bp_oo = st.bp_oo;
     row.bp_total = st.bp_total;
+    row.core_hole_e_h = st.core_hole_e_h;
+    row.core_hole_n_chi = st.core_hole_n_chi;
+    row.core_hole_var_e_h = st.core_hole_var_e_h;
+    row.core_hole_var_lam_n = st.core_hole_var_lam_n;
+    row.core_hole_max_chi_excl = st.core_hole_max_chi_excl;
+    row.core_hole_lam = st.core_hole_lam;
     csv_->write_row(row, false);
   }
   if (opts_.verbose && opts_.print_every > 0 && st.step % opts_.print_every == 0) {
@@ -2090,6 +2335,10 @@ void Trainer::log_step(const TrainStepStats& st) {
     if (symm_penalty_) std::printf(" | spen = %.3e", st.symm_penalty);
     if (symm_obs_) std::printf(" | serr = %.3e | svar = %.3e", st.symm_err, st.symm_var);
     if (cfg_.observables.s2) std::printf(" | S2 = %.4f", st.s2);
+    if (st.has_core_hole) {
+      std::printf(" | n_chi = %+.4e | lam = %.1f | excl = %.2e",
+                  st.core_hole_n_chi, st.core_hole_lam, st.core_hole_max_chi_excl);
+    }
     std::printf(" | %7.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n", st.step_time_ms, st.mcmc_time_ms,
                 st.energy_time_ms, st.update_time_ms);
     std::fflush(stdout);
@@ -2129,7 +2378,7 @@ BenchmarkReport Trainer::benchmark(int iters) {
         },
         pool_, opts_.num_threads);
   });
-  rep.local_energy_ms = time_it([&] { compute_local_energies(static_cast<std::uint64_t>(t_)); });
+  rep.local_energy_ms = time_it([&] { compute_local_energies(static_cast<std::uint64_t>(t_), has_local_penalties()); });
 
   const std::size_t P = opt_wf_->num_params();
   const int nthr = rep.num_threads;
@@ -2163,7 +2412,14 @@ BenchmarkReport Trainer::benchmark(int iters) {
   opts_.verbose = false;
   std::vector<double> saved_theta(P, 0.0);
   wf_->get_params(saved_theta.data());
+  // Keep pending restore burn-in / curvature warmup out of the timed `step()` and for the real run.
+  const int saved_pending_burn_in = pending_restore_burn_in_;
+  const int saved_pending_warmup = pending_restore_warmup_steps_;
+  pending_restore_burn_in_ = 0;
+  pending_restore_warmup_steps_ = 0;
   rep.train_step_ms = time_it([&] { step(); });
+  pending_restore_burn_in_ = saved_pending_burn_in;
+  pending_restore_warmup_steps_ = saved_pending_warmup;
   wf_->set_params(saved_theta.data());
   opts_.verbose = verbose;
   return rep;
@@ -2199,6 +2455,7 @@ opt::CheckpointPayload Trainer::make_checkpoint_payload() const {
   wf_->get_params(p.params.data());
   p.mcmc_width = mcmc_width();
   p.optimizer_type = optb_ ? optb_->type : "none";
+  p.sampler_kernel = lower(cfg_.mcmc.kernel);
   auto put = [&p](const std::string& name, const std::vector<double>& v) {
     if (v.empty()) return;
     core::Tensor<double> t({v.size()}, false);
@@ -2237,7 +2494,7 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
     throw std::logic_error("restore_checkpoint requires an initialized Trainer");
   }
   const opt::RestoreOutcome r = opt::load_checkpoint_npz(npz_path, cfg_.batch_size, optb_->type,
-                                                         wf_->num_params());
+                                                         wf_->num_params(), lower(cfg_.mcmc.kernel));
   if (!r.restored) return false;
   const auto& p = r.payload;
   if (p.params.size() != wf_->num_params()) {
@@ -2283,9 +2540,28 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
     if (optb_->kspring) { get("kspring_velocity", optb_->kspring->state().velocity); optb_->kspring->state().step = opt_step; }
     if (optb_->ekspring) { get("ekspring_velocity", optb_->ekspring->state().velocity); optb_->ekspring->state().step = opt_step; }
   }
+  const bool has_kfac_curv =
+      (!spinor_wf_) && optb_ && (optb_->kfac || optb_->kspring || optb_->ekspring);
+  pending_restore_burn_in_ =
+      (cfg_.mcmc.restore_burn_in > 0)
+          ? cfg_.mcmc.restore_burn_in
+          : ((cfg_.mcmc.restore_burn_in < 0 && !r.sampler_compatible) ? 30 : 0);
+  pending_restore_warmup_steps_ =
+      (cfg_.optim.restore_warmup_steps > 0)
+          ? (has_kfac_curv ? cfg_.optim.restore_warmup_steps : 0)
+          : ((cfg_.optim.restore_warmup_steps < 0 && !r.opt_state_compatible && has_kfac_curv) ? 10
+                                                                                                : 0);
   if (opts_.verbose) {
-    std::printf("[trainer] restored %s (t_init = %lld, opt_state %s)\n", npz_path.c_str(),
-                static_cast<long long>(t_), r.opt_state_compatible ? "restored" : "reset");
+    std::printf(
+        "[trainer] restored %s (t_init = %lld, opt_state %s, sampler %s%s)\n",
+        npz_path.c_str(), static_cast<long long>(t_),
+        r.opt_state_compatible ? "restored" : "reset",
+        r.sampler_compatible ? "matched" : "switched",
+        (pending_restore_burn_in_ > 0 || pending_restore_warmup_steps_ > 0)
+            ? (", queued burn_in=" + std::to_string(pending_restore_burn_in_) +
+               " warmup=" + std::to_string(pending_restore_warmup_steps_))
+                  .c_str()
+            : "");
   }
   return true;
 }

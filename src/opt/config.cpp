@@ -26,6 +26,15 @@ bool is_lapnet(const std::string& type) {
                     [](unsigned char c, char expected) { return std::tolower(c) == expected; });
 }
 
+bool eq_ci(const std::string& s, std::string_view expected) {
+  return std::equal(s.begin(), s.end(), expected.begin(), expected.end(),
+                    [](unsigned char c, char e) { return std::tolower(c) == e; });
+}
+
+bool is_fir_nodusformer(const std::string& type) {
+  return eq_ci(type, "fir_nodusformer") || eq_ci(type, "fire_nodusformer");
+}
+
 constexpr ElementInfo kElements[119] = {
     {"X", 0, 0, 0},
     {"H", 1, 1, -1},   {"He", 2, 1, -1},
@@ -168,6 +177,56 @@ core::Tensor<double> init_electrons(const SystemSpec& sys,
     if (n_atoms == 1) {
       atom_spins.push_back({sys.nspins[0], sys.nspins[1]});
       matched = true;
+    } else {
+      // Charged multi-atom molecule (e.g. core-ionized cations H2O+, CH4+, CO+, N2+):
+      // start from neutral atom Hund's-rule valence counts and remove/add electrons
+      // round-robin in descending nuclear-charge order (`ferminet/train.py`).
+      atom_spins.reserve(n_atoms);
+      for (const auto& atom : sys.atoms) {
+        const ElementInfo& el = atom.atomic_number > 0
+                                    ? element_by_z(atom.atomic_number)
+                                    : element_by_symbol(atom.symbol);
+        const int core_half = atom.core_electrons / 2;
+        atom_spins.push_back({std::max(0, el.nalpha() - core_half),
+                              std::max(0, el.nbeta() - core_half)});
+      }
+      std::vector<std::size_t> order(n_atoms);
+      for (std::size_t i = 0; i < n_atoms; ++i) order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return sys.atoms[a].charge > sys.atoms[b].charge;
+      });
+      auto adjust_channel = [&](int target, bool is_beta) {
+        auto cur_sum = [&]() {
+          int s = 0;
+          for (const auto& p : atom_spins) s += is_beta ? p.second : p.first;
+          return s;
+        };
+        std::size_t idx = 0;
+        std::size_t guard = 0;
+        while (cur_sum() > target && guard < 10000) {
+          auto& cnt = is_beta ? atom_spins[order[idx % n_atoms]].second
+                              : atom_spins[order[idx % n_atoms]].first;
+          if (cnt > 0) --cnt;
+          ++idx;
+          ++guard;
+        }
+        idx = 0;
+        while (cur_sum() < target && guard < 20000) {
+          auto& cnt = is_beta ? atom_spins[order[idx % n_atoms]].second
+                              : atom_spins[order[idx % n_atoms]].first;
+          ++cnt;
+          ++idx;
+          ++guard;
+        }
+      };
+      adjust_channel(sys.nspins[0], false);
+      adjust_channel(sys.nspins[1], true);
+      int sum_a = 0, sum_b = 0;
+      for (const auto& p : atom_spins) {
+        sum_a += p.first;
+        sum_b += p.second;
+      }
+      matched = (sum_a == sys.nspins[0] && sum_b == sys.nspins[1]);
     }
   } else {
     atom_spins.reserve(n_atoms);
@@ -444,6 +503,7 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       (rh == "zora_so") || (rh == "so_ecp") || rc.spin_orbit || network.spinor;
   const bool is_nodusformer_cfg =
       (network.network_type == "nodusformer" || network.network_type == "fast_psiformer_lowrank");
+  const bool is_fir_nodusformer_cfg = is_fir_nodusformer(network.network_type);
   if (use_spinor_cfg && is_nodusformer_cfg) {
     throw std::invalid_argument(
         "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not 'nodusformer'");
@@ -451,6 +511,99 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   if (is_nodusformer_cfg && network.jastrow == "spatial_ee") {
     throw std::invalid_argument(
         "network.jastrow='spatial_ee' is not supported with NodusFormer; use 'simple_ee' or 'none'");
+  }
+  if (is_fir_nodusformer_cfg) {
+    if (system.ndim != 3 || system.pbc_lattice.enabled) {
+      throw std::invalid_argument(
+          "FiR-NodusFormer requires a 3D open-boundary system (ndim == 3 and PBC disabled)");
+    }
+    if (use_spinor_cfg) {
+      throw std::invalid_argument(
+          "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not 'fir_nodusformer'");
+    }
+    if (network.complex_output) {
+      throw std::invalid_argument(
+          "FiR-NodusFormer does not support network.complex_output=true");
+    }
+    if (!network.full_det) {
+      throw std::invalid_argument(
+          "FiR-NodusFormer requires network.full_det=true");
+    }
+    if (network.determinants < 1) {
+      throw std::invalid_argument(
+          "FiR-NodusFormer requires network.determinants >= 1");
+    }
+    if (eq_ci(network.jastrow, "spatial_ee") ||
+        (!eq_ci(network.jastrow, "default") && !eq_ci(network.jastrow, "simple_ee") &&
+         !eq_ci(network.jastrow, "none"))) {
+      throw std::invalid_argument(
+          "network.jastrow='" + network.jastrow +
+          "' is not supported with FiR-NodusFormer; use 'default', 'simple_ee', or 'none'");
+    }
+    if (!network.envelope.empty() && !eq_ci(network.envelope, "isotropic") &&
+        !eq_ci(network.envelope, "diagonal") && !eq_ci(network.envelope, "full") &&
+        !eq_ci(network.envelope, "bottleneck") && !eq_ci(network.envelope, "null")) {
+      throw std::invalid_argument(
+          "FiR-NodusFormer requires a pre-determinant molecular envelope "
+          "('isotropic', 'diagonal', 'full', 'bottleneck', or 'null'); got '" +
+          network.envelope + "'");
+    }
+    const auto& f = network.fir_nodusformer;
+    if (f.num_layers < 1 || f.embed_dim < 1 || f.num_heads < 1 || f.heads_dim < 1 ||
+        f.qk_dim < 1 || f.lowrank_rank < 1) {
+      throw std::invalid_argument(
+          "Invalid FiR-NodusFormer dimensions: num_layers, embed_dim, num_heads, heads_dim, "
+          "qk_dim, and lowrank_rank must all be >= 1");
+    }
+    for (int d : f.mlp_hidden_dims) {
+      if (d < 1) {
+        throw std::invalid_argument(
+            "network.fir_nodusformer.mlp_hidden_dims entries must all be >= 1");
+      }
+    }
+    if (f.dense_steps) {
+      for (int s : *f.dense_steps) {
+        if (s <= 0 || s >= f.num_layers) {
+          throw std::invalid_argument(
+              "network.fir_nodusformer.dense_steps entries must satisfy 0 < s < num_layers");
+        }
+      }
+    }
+    if (f.use_neural_pair_jastrow &&
+        (f.pair_jastrow_ctx_dim < 1 || f.pair_jastrow_hidden_dim < 1)) {
+      throw std::invalid_argument(
+          "network.fir_nodusformer.pair_jastrow_ctx_dim and pair_jastrow_hidden_dim must be >= 1 "
+          "when use_neural_pair_jastrow=true");
+    }
+    if (!std::isfinite(f.pair_jastrow_scale)) {
+      throw std::invalid_argument("network.fir_nodusformer.pair_jastrow_scale must be finite");
+    }
+    if (!std::isfinite(f.pair_jastrow_r0) || !(f.pair_jastrow_r0 > 0.0)) {
+      throw std::invalid_argument(
+          "network.fir_nodusformer.pair_jastrow_r0 must be finite and > 0");
+    }
+    if (!std::isfinite(f.ee_cutoff) || !(f.ee_cutoff > 0.0)) {
+      throw std::invalid_argument("network.fir_nodusformer.ee_cutoff must be finite and > 0");
+    }
+    if (!std::isfinite(f.en_cutoff)) {
+      throw std::invalid_argument("network.fir_nodusformer.en_cutoff must be finite");
+    }
+    if (!std::isfinite(f.envelope_cutoff)) {
+      throw std::invalid_argument("network.fir_nodusformer.envelope_cutoff must be finite");
+    }
+    if (!std::isfinite(f.jastrow_cutoff)) {
+      throw std::invalid_argument("network.fir_nodusformer.jastrow_cutoff must be finite");
+    }
+    if (f.max_ee_neighbors < 0 || f.max_en_neighbors < 0) {
+      throw std::invalid_argument(
+          "network.fir_nodusformer.max_ee_neighbors and max_en_neighbors must be >= 0");
+    }
+    if (f.use_register_jastrow &&
+        (f.num_registers < 1 || f.register_dim < 1 || f.register_mlp_dim < 1)) {
+      throw std::invalid_argument(
+          "network.fir_nodusformer.num_registers, register_dim, and register_mlp_dim must be >= 1 "
+          "when use_register_jastrow=true");
+    }
   }
   if (use_spinor_cfg &&
       (optim.optimizer == "kspring" || optim.optimizer == "ekspring" ||
@@ -460,6 +613,78 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (optim.ema_decay < 0.0 || optim.ema_decay >= 1.0) {
     throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
+  }
+
+  // Core-hole projector validation (`optim.core_hole`):
+  if (optim.core_hole.enabled) {
+    const auto& ch = optim.core_hole;
+    if (system.states > 0) {
+      throw std::invalid_argument("optim.core_hole requires single-state mode (system.states == 0)");
+    }
+    if (use_spinor_cfg) {
+      throw std::invalid_argument("optim.core_hole is incompatible with two-component spinor wavefunctions");
+    }
+    if (optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
+      throw std::invalid_argument(
+          "optim.core_hole is incompatible with optim.basis_anchor / optim.maxmin_anchor");
+    }
+    if (optim.objective != "vmc") {
+      throw std::invalid_argument("optim.core_hole only supports optim.objective == 'vmc'");
+    }
+    if (system.pbc_lattice.enabled || system.ndim != 3) {
+      throw std::invalid_argument("optim.core_hole requires 3D open-boundary molecules");
+    }
+    if (!system.ecp.empty() || system.gen_ecp.enabled || system.pseudo_hamiltonian.enabled) {
+      throw std::invalid_argument("optim.core_hole requires all-electron atoms (no pseudopotentials)");
+    }
+    if (ch.spin != 0 && ch.spin != 1) {
+      throw std::invalid_argument("optim.core_hole.spin must be 0 or 1");
+    }
+    if (ch.num_electrons < 1) {
+      throw std::invalid_argument("optim.core_hole.num_electrons must be >= 1");
+    }
+    if (ch.sample_electrons != 0 && ch.sample_electrons != 1) {
+      throw std::invalid_argument("optim.core_hole.sample_electrons must be 0 or 1");
+    }
+    if (!std::isfinite(ch.ht_eps) || ch.ht_eps < 0.0 || ch.ht_eps > 1.0) {
+      throw std::invalid_argument("optim.core_hole.ht_eps must be in [0, 1]");
+    }
+    if (!std::isfinite(ch.lam) || ch.lam < 0.0 ||
+        !std::isfinite(ch.lam_init) || ch.lam_init < 0.0 || ch.ramp_steps < 0) {
+      throw std::invalid_argument("optim.core_hole.lam, lam_init, and ramp_steps must be finite and non-negative");
+    }
+    if (ch.estimator != "quadrature" && ch.estimator != "importance" && ch.estimator != "stratified") {
+      throw std::invalid_argument("Unknown optim.core_hole.estimator: " + ch.estimator);
+    }
+    if (ch.estimator == "importance") {
+      if (ch.num_samples < 1) {
+        throw std::invalid_argument("optim.core_hole.num_samples must be >= 1");
+      }
+      if (ch.antithetic && (ch.num_samples % 2 != 0)) {
+        throw std::invalid_argument("optim.core_hole antithetic importance sampling requires even num_samples");
+      }
+    } else {
+      if (ch.num_radial < 1) {
+        throw std::invalid_argument("optim.core_hole.num_radial must be >= 1");
+      }
+      if (ch.num_angular != 6 && ch.num_angular != 12) {
+        throw std::invalid_argument("optim.core_hole.num_angular must be 6 or 12");
+      }
+      if (ch.estimator == "quadrature" && (!std::isfinite(ch.quadrature_scale) || ch.quadrature_scale <= 0.0)) {
+        throw std::invalid_argument("optim.core_hole.quadrature_scale must be > 0");
+      }
+    }
+    if (ch.chi_source != "delta_scf" && ch.chi_source != "neutral_hf" && ch.chi_source != "file") {
+      throw std::invalid_argument("Unknown optim.core_hole.chi_source: " + ch.chi_source);
+    }
+    if (!system.molecule.empty() &&
+        (ch.atom < 0 || static_cast<std::size_t>(ch.atom) >= system.molecule.size())) {
+      throw std::invalid_argument("optim.core_hole.atom index out of range for system.molecule");
+    }
+    if ((system.electrons[0] + system.electrons[1] > 0) &&
+        system.electrons[static_cast<std::size_t>(ch.spin)] < 1) {
+      throw std::invalid_argument("optim.core_hole: no electrons in the hole spin channel");
+    }
   }
 }
 
@@ -911,6 +1136,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "system.relativistic.j0_projection") cfg.system.relativistic.j0_projection = raw_val;
   // MCMC & SMC:
   else if (key == "mcmc.burn_in") cfg.mcmc.burn_in = as_int();
+  else if (key == "mcmc.restore_burn_in") cfg.mcmc.restore_burn_in = as_int();
   else if (key == "mcmc.steps") cfg.mcmc.steps = as_int();
   else if (key == "mcmc.init_width") cfg.mcmc.init_width = as_dbl();
   else if (key == "mcmc.move_width") cfg.mcmc.move_width = as_dbl();
@@ -1025,6 +1251,50 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
     if (key == "network.nodusformer.dense_steps") cfg.network.nodusformer.dense_steps = std::move(dst);
     else cfg.network.nodusformer.mlp_hidden_dims = std::move(dst);
   }
+  else if (key == "network.fir_nodusformer.num_layers") cfg.network.fir_nodusformer.num_layers = as_int();
+  else if (key == "network.fir_nodusformer.embed_dim") cfg.network.fir_nodusformer.embed_dim = as_int();
+  else if (key == "network.fir_nodusformer.num_heads") cfg.network.fir_nodusformer.num_heads = as_int();
+  else if (key == "network.fir_nodusformer.heads_dim") cfg.network.fir_nodusformer.heads_dim = as_int();
+  else if (key == "network.fir_nodusformer.qk_dim") cfg.network.fir_nodusformer.qk_dim = as_int();
+  else if (key == "network.fir_nodusformer.use_layer_norm") cfg.network.fir_nodusformer.use_layer_norm = as_bool();
+  else if (key == "network.fir_nodusformer.lowrank_rank") cfg.network.fir_nodusformer.lowrank_rank = as_int();
+  else if (key == "network.fir_nodusformer.use_neural_pair_jastrow") cfg.network.fir_nodusformer.use_neural_pair_jastrow = as_bool();
+  else if (key == "network.fir_nodusformer.pair_jastrow_ctx_dim") cfg.network.fir_nodusformer.pair_jastrow_ctx_dim = as_int();
+  else if (key == "network.fir_nodusformer.pair_jastrow_hidden_dim") cfg.network.fir_nodusformer.pair_jastrow_hidden_dim = as_int();
+  else if (key == "network.fir_nodusformer.pair_jastrow_scale") cfg.network.fir_nodusformer.pair_jastrow_scale = as_dbl();
+  else if (key == "network.fir_nodusformer.pair_jastrow_r0") cfg.network.fir_nodusformer.pair_jastrow_r0 = as_dbl();
+  else if (key == "network.fir_nodusformer.ee_cutoff") cfg.network.fir_nodusformer.ee_cutoff = as_dbl();
+  else if (key == "network.fir_nodusformer.en_cutoff") cfg.network.fir_nodusformer.en_cutoff = as_dbl();
+  else if (key == "network.fir_nodusformer.envelope_cutoff") cfg.network.fir_nodusformer.envelope_cutoff = as_dbl();
+  else if (key == "network.fir_nodusformer.jastrow_cutoff") cfg.network.fir_nodusformer.jastrow_cutoff = as_dbl();
+  else if (key == "network.fir_nodusformer.max_ee_neighbors") cfg.network.fir_nodusformer.max_ee_neighbors = as_int();
+  else if (key == "network.fir_nodusformer.max_en_neighbors") cfg.network.fir_nodusformer.max_en_neighbors = as_int();
+  else if (key == "network.fir_nodusformer.use_register_jastrow") cfg.network.fir_nodusformer.use_register_jastrow = as_bool();
+  else if (key == "network.fir_nodusformer.num_registers") cfg.network.fir_nodusformer.num_registers = as_int();
+  else if (key == "network.fir_nodusformer.register_dim") cfg.network.fir_nodusformer.register_dim = as_int();
+  else if (key == "network.fir_nodusformer.register_mlp_dim") cfg.network.fir_nodusformer.register_mlp_dim = as_int();
+  else if (key == "network.fir_nodusformer.dense_steps" || key == "network.fir_nodusformer.mlp_hidden_dims") {
+    if (key == "network.fir_nodusformer.dense_steps" && (raw_val == "null" || raw_val == "None")) {
+      cfg.network.fir_nodusformer.dense_steps.reset();
+      return;
+    }
+    std::vector<int> dst;
+    std::string cur;
+    for (char ch : raw_val) {
+      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ') continue;
+      if (ch == ',') {
+        if (!cur.empty()) {
+          dst.push_back(std::stoi(cur));
+          cur.clear();
+        }
+      } else {
+        cur.push_back(ch);
+      }
+    }
+    if (!cur.empty()) dst.push_back(std::stoi(cur));
+    if (key == "network.fir_nodusformer.dense_steps") cfg.network.fir_nodusformer.dense_steps = std::move(dst);
+    else cfg.network.fir_nodusformer.mlp_hidden_dims = std::move(dst);
+  }
   else if (key.rfind("network.symmetry_projection.", 0) == 0) {
     apply_symmetry_subconfig_path(cfg.network.symmetry_projection, key.substr(28), raw_val);
   }
@@ -1038,6 +1308,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
   else if (key == "optim.ema_decay") cfg.optim.ema_decay = as_dbl();
   else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
+  else if (key == "optim.restore_warmup_steps") cfg.optim.restore_warmup_steps = as_int();
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
   else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
   else if (key == "optim.lr.delay") cfg.optim.lr.delay = as_dbl();
@@ -1078,6 +1349,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.damping_mode") cfg.optim.ekspring.damping.mode = parse_damping_mode(raw_val);
   else if (key == "optim.ekspring.cov_update_every") cfg.optim.ekspring.cov_update_every = as_int();
   else if (key == "optim.ekspring.eig_update_every") cfg.optim.ekspring.eig_update_every = as_int();
+  else if (key == "optim.ekspring.cov_warmup_steps") cfg.optim.ekspring.cov_warmup_steps = as_int();
   else if (key == "optim.ekspring.use_ekfac") cfg.optim.ekspring.use_ekfac = as_bool();
   else if (key == "optim.ekspring.ekfac_mode") cfg.optim.ekspring.ekfac_mode = parse_ekfac_mode(raw_val);
   else if (key == "optim.ekspring.use_pi_damping") cfg.optim.ekspring.use_pi_damping = as_bool();
@@ -1091,6 +1363,14 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.norm_constraint_min") cfg.optim.ekspring.norm_anneal.nc_min = as_dbl();
   else if (key == "optim.ekspring.norm_constraint_anneal_steps") cfg.optim.ekspring.norm_anneal.anneal_steps = as_i64();
   else if (key == "optim.ekspring.anti_windup_factor") cfg.optim.ekspring.anti_windup_factor = as_dbl();
+  else if (key == "optim.ekspring.momentum_gain_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "unit_ema" || m == "unitema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::UnitEma;
+    else if (m == "calibrated") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Calibrated;
+    else if (m == "ema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Ema;
+    else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
+  }
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
   else if (key == "optim.ekspring.geodesic_guard") {
     const bool en = as_bool();
@@ -1118,6 +1398,30 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.maxmin_anchor.penalty_weight") cfg.optim.maxmin_anchor.penalty_weight = as_dbl();
   else if (key == "optim.maxmin_anchor.m_clip") cfg.optim.maxmin_anchor.m_clip = as_dbl();
   else if (key == "optim.maxmin_anchor.anchor_batch_size") cfg.optim.maxmin_anchor.anchor_batch_size = as_int();
+  else if (key == "optim.core_hole.enabled") cfg.optim.core_hole.enabled = as_bool();
+  else if (key == "optim.core_hole.atom") cfg.optim.core_hole.atom = as_int();
+  else if (key == "optim.core_hole.spin") cfg.optim.core_hole.spin = as_int();
+  else if (key == "optim.core_hole.lam") cfg.optim.core_hole.lam = as_dbl();
+  else if (key == "optim.core_hole.lam_init") cfg.optim.core_hole.lam_init = as_dbl();
+  else if (key == "optim.core_hole.ramp_steps") cfg.optim.core_hole.ramp_steps = as_int();
+  else if (key == "optim.core_hole.num_electrons") cfg.optim.core_hole.num_electrons = as_int();
+  else if (key == "optim.core_hole.estimator") cfg.optim.core_hole.estimator = raw_val;
+  else if (key == "optim.core_hole.num_samples") cfg.optim.core_hole.num_samples = as_int();
+  else if (key == "optim.core_hole.antithetic") cfg.optim.core_hole.antithetic = as_bool();
+  else if (key == "optim.core_hole.num_radial") cfg.optim.core_hole.num_radial = as_int();
+  else if (key == "optim.core_hole.num_angular") cfg.optim.core_hole.num_angular = as_int();
+  else if (key == "optim.core_hole.quadrature_scale") cfg.optim.core_hole.quadrature_scale = as_dbl();
+  else if (key == "optim.core_hole.sample_electrons") cfg.optim.core_hole.sample_electrons = as_int();
+  else if (key == "optim.core_hole.ht_eps") cfg.optim.core_hole.ht_eps = as_dbl();
+  else if (key == "optim.core_hole.eval_deterministic_electrons") cfg.optim.core_hole.eval_deterministic_electrons = as_bool();
+  else if (key == "optim.core_hole.proposal_power") cfg.optim.core_hole.proposal_power = as_dbl();
+  else if (key == "optim.core_hole.proposal_components") cfg.optim.core_hole.proposal_components = as_int();
+  else if (key == "optim.core_hole.proposal_broad_weight") cfg.optim.core_hole.proposal_broad_weight = as_dbl();
+  else if (key == "optim.core_hole.log_ratio_clip") cfg.optim.core_hole.log_ratio_clip = as_dbl();
+  else if (key == "optim.core_hole.chi_source") cfg.optim.core_hole.chi_source = raw_val;
+  else if (key == "optim.core_hole.chi_file") cfg.optim.core_hole.chi_file = raw_val;
+  else if (key == "optim.core_hole.basis") cfg.optim.core_hole.basis = raw_val;
+  else if (key == "optim.core_hole.pretrain_delta_scf") cfg.optim.core_hole.pretrain_delta_scf = as_bool();
   else if (key == "optim.vmc_overlap.overlap_penalty") cfg.optim.vmc_overlap.overlap_penalty = as_dbl();
   else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = as_dbl_vec();
   else if (key.rfind("optim.symmetry.", 0) == 0) {
@@ -1205,6 +1509,19 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     if (v.type == JsonVal::kNull) cfg.network.nodusformer.dense_steps.reset();
     else if (v.type == JsonVal::kArr) {
       auto& steps = cfg.network.nodusformer.dense_steps.emplace();
+      for (const auto& x : v.arr) steps.push_back(static_cast<int>(x.num));
+    } else throw std::invalid_argument("dense_steps expects an array or null");
+    return;
+  }
+  if (prefix == "network.fir_nodusformer.mlp_hidden_dims" && v.type == JsonVal::kArr) {
+    cfg.network.fir_nodusformer.mlp_hidden_dims.clear();
+    for (const auto& x : v.arr) cfg.network.fir_nodusformer.mlp_hidden_dims.push_back(static_cast<int>(x.num));
+    return;
+  }
+  if (prefix == "network.fir_nodusformer.dense_steps") {
+    if (v.type == JsonVal::kNull) cfg.network.fir_nodusformer.dense_steps.reset();
+    else if (v.type == JsonVal::kArr) {
+      auto& steps = cfg.network.fir_nodusformer.dense_steps.emplace();
       for (const auto& x : v.arr) steps.push_back(static_cast<int>(x.num));
     } else throw std::invalid_argument("dense_steps expects an array or null");
     return;
@@ -1332,7 +1649,8 @@ std::string FermiNetConfig::to_json() const {
   o << "]\n  },\n";
 
   o << "  \"mcmc\": {\n";
-  o << "    \"burn_in\": " << mcmc.burn_in << ", \"steps\": " << mcmc.steps
+  o << "    \"burn_in\": " << mcmc.burn_in << ", \"restore_burn_in\": " << mcmc.restore_burn_in
+    << ", \"steps\": " << mcmc.steps
     << ", \"init_width\": " << mcmc.init_width << ", \"move_width\": " << mcmc.move_width
     << ", \"adapt_frequency\": " << mcmc.adapt_frequency << ", \"blocks\": " << mcmc.blocks
     << ", \"kernel\": " << json_escape(mcmc.kernel)
@@ -1427,6 +1745,40 @@ std::string FermiNetConfig::to_json() const {
     o << "]";
   } else o << "null";
   o << "},\n";
+  o << "    \"fir_nodusformer\": {\"num_layers\": " << network.fir_nodusformer.num_layers
+    << ", \"embed_dim\": " << network.fir_nodusformer.embed_dim
+    << ", \"num_heads\": " << network.fir_nodusformer.num_heads
+    << ", \"heads_dim\": " << network.fir_nodusformer.heads_dim
+    << ", \"qk_dim\": " << network.fir_nodusformer.qk_dim
+    << ", \"use_layer_norm\": " << (network.fir_nodusformer.use_layer_norm ? "true" : "false")
+    << ", \"lowrank_rank\": " << network.fir_nodusformer.lowrank_rank
+    << ", \"use_neural_pair_jastrow\": " << (network.fir_nodusformer.use_neural_pair_jastrow ? "true" : "false")
+    << ", \"pair_jastrow_ctx_dim\": " << network.fir_nodusformer.pair_jastrow_ctx_dim
+    << ", \"pair_jastrow_hidden_dim\": " << network.fir_nodusformer.pair_jastrow_hidden_dim
+    << ", \"pair_jastrow_scale\": " << network.fir_nodusformer.pair_jastrow_scale
+    << ", \"pair_jastrow_r0\": " << network.fir_nodusformer.pair_jastrow_r0
+    << ", \"ee_cutoff\": " << network.fir_nodusformer.ee_cutoff
+    << ", \"en_cutoff\": " << network.fir_nodusformer.en_cutoff
+    << ", \"envelope_cutoff\": " << network.fir_nodusformer.envelope_cutoff
+    << ", \"jastrow_cutoff\": " << network.fir_nodusformer.jastrow_cutoff
+    << ", \"max_ee_neighbors\": " << network.fir_nodusformer.max_ee_neighbors
+    << ", \"max_en_neighbors\": " << network.fir_nodusformer.max_en_neighbors
+    << ", \"use_register_jastrow\": " << (network.fir_nodusformer.use_register_jastrow ? "true" : "false")
+    << ", \"num_registers\": " << network.fir_nodusformer.num_registers
+    << ", \"register_dim\": " << network.fir_nodusformer.register_dim
+    << ", \"register_mlp_dim\": " << network.fir_nodusformer.register_mlp_dim
+    << ", \"mlp_hidden_dims\": [";
+  for (std::size_t i = 0; i < network.fir_nodusformer.mlp_hidden_dims.size(); ++i) {
+    o << (i ? ", " : "") << network.fir_nodusformer.mlp_hidden_dims[i];
+  }
+  o << "], \"dense_steps\": ";
+  if (network.fir_nodusformer.dense_steps) {
+    o << "[";
+    const auto& steps = *network.fir_nodusformer.dense_steps;
+    for (std::size_t i = 0; i < steps.size(); ++i) o << (i ? ", " : "") << steps[i];
+    o << "]";
+  } else o << "null";
+  o << "},\n";
   o << "    \"symmetry_projection\": ";
   write_symmetry_subconfig_json(o, network.symmetry_projection);
   o << "\n  },\n";
@@ -1440,7 +1792,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
     << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
     << ", \"ema_decay\": " << optim.ema_decay
-    << ", \"spin_energy\": " << optim.spin_energy << ",\n";
+    << ", \"spin_energy\": " << optim.spin_energy
+    << ", \"restore_warmup_steps\": " << optim.restore_warmup_steps << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
     << ", \"delay\": " << optim.lr.delay << "},\n";
   o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg
@@ -1479,9 +1832,20 @@ std::string FermiNetConfig::to_json() const {
     << ", \"oos_fs_scale\": " << optim.ekspring.oos_fs_scale
     << ", \"eig_update_every\": " << optim.ekspring.eig_update_every
     << ", \"cov_update_every\": " << optim.ekspring.cov_update_every
+    << ", \"cov_warmup_steps\": " << optim.ekspring.cov_warmup_steps
     << ", \"momentum\": " << optim.ekspring.momentum.mu
+    << ", \"momentum_init\": " << optim.ekspring.momentum.mu_init
+    << ", \"momentum_warmup\": " << optim.ekspring.momentum.warmup_steps
+    << ", \"momentum_gain_mode\": "
+    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
+                       ? "unit_ema"
+                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
+                              ? "calibrated"
+                              : "ema"))
+    << ", \"anti_windup_factor\": " << optim.ekspring.anti_windup_factor
     << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
     << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min
+    << ", \"norm_constraint_anneal_steps\": " << optim.ekspring.norm_anneal.anneal_steps
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
     << ", \"geodesic_guard\": "
     << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
@@ -1496,6 +1860,33 @@ std::string FermiNetConfig::to_json() const {
     << ", \"subspace_dim\": " << optim.maxmin_anchor.subspace_dim
     << ", \"num_targets\": " << optim.maxmin_anchor.num_targets
     << ", \"penalty_weight\": " << optim.maxmin_anchor.penalty_weight << "},\n";
+  {
+    const auto& ch = optim.core_hole;
+    o << "    \"core_hole\": {\"enabled\": " << (ch.enabled ? "true" : "false")
+      << ", \"atom\": " << ch.atom
+      << ", \"spin\": " << ch.spin
+      << ", \"lam\": " << ch.lam
+      << ", \"lam_init\": " << ch.lam_init
+      << ", \"ramp_steps\": " << ch.ramp_steps
+      << ", \"num_electrons\": " << ch.num_electrons
+      << ", \"estimator\": " << json_escape(ch.estimator)
+      << ", \"num_samples\": " << ch.num_samples
+      << ", \"antithetic\": " << (ch.antithetic ? "true" : "false")
+      << ", \"num_radial\": " << ch.num_radial
+      << ", \"num_angular\": " << ch.num_angular
+      << ", \"quadrature_scale\": " << ch.quadrature_scale
+      << ", \"sample_electrons\": " << ch.sample_electrons
+      << ", \"ht_eps\": " << ch.ht_eps
+      << ", \"eval_deterministic_electrons\": " << (ch.eval_deterministic_electrons ? "true" : "false")
+      << ", \"proposal_power\": " << ch.proposal_power
+      << ", \"proposal_components\": " << ch.proposal_components
+      << ", \"proposal_broad_weight\": " << ch.proposal_broad_weight
+      << ", \"log_ratio_clip\": " << ch.log_ratio_clip
+      << ", \"chi_source\": " << json_escape(ch.chi_source)
+      << ", \"chi_file\": " << json_escape(ch.chi_file)
+      << ", \"basis\": " << json_escape(ch.basis)
+      << ", \"pretrain_delta_scf\": " << (ch.pretrain_delta_scf ? "true" : "false") << "},\n";
+  }
   o << "    \"symmetry\": ";
   write_symmetry_subconfig_json(o, optim.symmetry);
   o << "\n  },\n";
@@ -1754,6 +2145,14 @@ void apply_psiformer_preset(FermiNetConfig& cfg) {
 
 void apply_nodusformer_preset(FermiNetConfig& cfg) {
   cfg.network.network_type = "nodusformer";
+  cfg.network.full_det = true;
+  cfg.network.rescale_inputs = true;
+  cfg.network.jastrow = "simple_ee";
+  cfg.sync_subconfigs();
+}
+
+void apply_fir_nodusformer_preset(FermiNetConfig& cfg) {
+  cfg.network.network_type = "fir_nodusformer";
   cfg.network.full_det = true;
   cfg.network.rescale_inputs = true;
   cfg.network.jastrow = "simple_ee";

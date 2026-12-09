@@ -21,6 +21,8 @@
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/cuda/ham_vmc.hpp"
+#include "ferminet/cuda/net.hpp"
+#include "ferminet/net/nodusformer.hpp"
 #include "ferminet/ham/ecp.hpp"
 #include "ferminet/ham/elements.hpp"
 #include "ferminet/ham/ewald.hpp"
@@ -836,6 +838,153 @@ void test_gpu_local_energy_typed(CudaContext& ctx, double tol_el, const char* ta
     CHECK_TRUE(max_sf_g < tol_el);
     std::printf("  [Batch-10 + SF6 Gen-PH %s B=32] |dVloc_B10|=%.2e, |dE_L_SF6|=%.2e, |dgrad_SF6|=%.2e\n",
                 tag, max_b10_vloc, max_sf_el, max_sf_g);
+  }
+  // 2f. NodusFormer Single-Electron Batched Nonlocal ccECP Parity (`se_fn` vs exact `log_psi_fn`)!
+  {
+    auto check_nf_ecp = [&](const SystemSpec& sys,
+                            const net::NodusFormerConfig& nf_cfg,
+                            std::size_t B,
+                            double tol_case,
+                            const char* cname) {
+      HamiltonianOptions opts;
+      opts.pp_type = "ccecp";
+      opts.pp_symbols = {"C"};
+      opts.pp_options = PPOptions::fast_exact();
+
+      GpuLocalEnergy<T> gpu_le(sys, opts);
+      CHECK_TRUE(gpu_le.has_nonlocal_ecp());
+
+      const SystemSpec eff = gpu_le.effective_system();
+      const std::size_t ne = eff.num_electrons();
+      const std::size_t D = 3 * ne;
+      const std::size_t na = eff.atoms.size();
+
+      net::NodusFormerWavefunction cpu_wf(eff, nf_cfg, 101);
+      GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+      CHECK_TRUE(gpu_wf.supports_single_electron_batch());
+
+      // Place electrons well-distributed around atoms so Slater matrices are well-conditioned.
+      PCG64 erng(4242 + B * 17 + ne);
+      std::vector<double> R_f64(B * D);
+      for (std::size_t b = 0; b < B; ++b) {
+        for (std::size_t i = 0; i < ne; ++i) {
+          const auto& at = eff.atoms[i % na];
+          double g[3];
+          erng.fill_normal(g, 3, 0.0, 0.55);
+          const int sx = static_cast<int>(i % 3) - 1;
+          const int sy = static_cast<int>((i / 3) % 3) - 1;
+          R_f64[b * D + 3 * i + 0] = at.coords[0] + g[0] + 0.15 * static_cast<double>(sx);
+          R_f64[b * D + 3 * i + 1] = at.coords[1] + g[1] + 0.15 * static_cast<double>(sy);
+          R_f64[b * D + 3 * i + 2] = at.coords[2] + g[2];
+        }
+      }
+      const auto R_t = cast_vec<T>(R_f64);
+      DeviceBuffer<T> d_R(B * D), d_s(B), d_la(B), d_vnl_ref(B), d_vnl_se(B), d_el_ref(B), d_el_se(B);
+      d_R.upload(R_t.data(), R_t.size(), ctx.stream());
+
+      auto log_psi_fn = [&](CudaContext& c, std::size_t n, const T* r, T* s, T* la) {
+        gpu_wf.eval_log_psi_batch(c, n, r, s, la);
+      };
+      auto jet_fn = [&](CudaContext& c, std::size_t n, const T* r, T* s, T* la, T* gr, T* lp, const T* m) {
+        gpu_wf.eval_jet_batch(c, n, r, s, la, gr, lp, m);
+      };
+      // Move large-N random-init walkers off unphysical Pauli nodes via 12 RWMH sweeps (same as H2O above)
+      // so `|Psi(R)|` is well-conditioned and not sitting on a nodal surface!
+      if (ne >= 20) {
+        SamplerConfig bcfg;
+        bcfg.kernel = SamplerKernel::kMultiscaleRwmh;
+        bcfg.steps = 12;
+        GpuSampler<T> burn_smp(eff, bcfg);
+        GpuSamplerState<T> bst;
+        bst.init(B, D, 0.15);
+        burn_smp.step(ctx, B, d_R.data(), bst, log_psi_fn, jet_fn, 999ULL, 0ULL, true, false);
+      }
+      GpuSingleElectronBatchFn<T> se_fn =
+          [&](CudaContext& c, std::size_t nb, const T* rb, std::size_t ng, std::size_t nq,
+              const int* gw, const int* ge, const int* gq, const int* mg, const T* mp3,
+              T* so, T* lao) {
+            gpu_wf.eval_single_electron_batch(c, nb, rb, ng, nq, gw, ge, gq, mg, mp3, so, lao);
+          };
+
+      gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_la.data());
+      gpu_le.eval_nonlocal_ecp_batch(ctx, B, d_R.data(), d_s.data(), d_la.data(),
+                                     log_psi_fn, 555ULL, 3ULL, d_vnl_ref.data(), nullptr, {});
+      gpu_le.eval_nonlocal_ecp_batch(ctx, B, d_R.data(), d_s.data(), d_la.data(),
+                                     log_psi_fn, 555ULL, 3ULL, d_vnl_se.data(), nullptr, se_fn);
+      gpu_le.eval_batch(ctx, B, d_R.data(), jet_fn, log_psi_fn, 555ULL, 3ULL,
+                        d_el_ref.data(), nullptr, nullptr, nullptr, nullptr, {});
+      gpu_le.eval_batch(ctx, B, d_R.data(), jet_fn, log_psi_fn, 555ULL, 3ULL,
+                        d_el_se.data(), nullptr, nullptr, nullptr, nullptr, se_fn);
+
+      const auto h_vnl_ref = download_as_f64(ctx, d_vnl_ref, B);
+      const auto h_vnl_se = download_as_f64(ctx, d_vnl_se, B);
+      const auto h_el_ref = download_as_f64(ctx, d_el_ref, B);
+      const auto h_el_se = download_as_f64(ctx, d_el_se, B);
+
+      double max_vnl = 0.0, max_el = 0.0;
+      for (std::size_t b = 0; b < B; ++b) {
+        CHECK_TRUE(std::isfinite(h_vnl_se[b]));
+        CHECK_TRUE(std::isfinite(h_el_se[b]));
+        max_vnl = std::max(max_vnl, rel_or_abs_err(h_vnl_se[b], h_vnl_ref[b]));
+        max_el = std::max(max_el, rel_or_abs_err(h_el_se[b], h_el_ref[b]));
+      }
+      CHECK_TRUE(max_vnl < tol_case);
+      CHECK_TRUE(max_el < tol_case);
+      std::printf("  [NodusFormer SE ccECP %-16s %s B=%2zu ne=%2zu] max |dV_nl|=%.2e, |dE_L|=%.2e\n",
+                  cname, tag, B, ne, max_vnl, max_el);
+    };
+
+    net::NodusFormerConfig nf_cfg;
+    nf_cfg.determinants = 4;
+    nf_cfg.num_layers = 4;
+    nf_cfg.embed_dim = 64;
+    nf_cfg.num_heads = 4;
+    nf_cfg.heads_dim = 16;
+    nf_cfg.qk_dim = 8;
+    nf_cfg.mlp_hidden_dims = {64};
+    nf_cfg.dense_steps = {1, 3};
+    nf_cfg.lowrank_rank = 16;
+    nf_cfg.use_layer_norm = true;
+    nf_cfg.use_neural_pair_jastrow = true;
+    nf_cfg.pair_jastrow_ctx_dim = 16;
+    nf_cfg.pair_jastrow_hidden_dim = 32;
+    nf_cfg.jastrow = net::JastrowKind::kSimpleEE;
+    nf_cfg.feature_layer.rescale_inputs = true;
+
+    const double tol_se = std::is_same_v<T, double> ? 1e-11 : 1e-4;
+
+    // (i) Carbon ccECP (4e, open-shell 3,1)
+    SystemSpec c_sys;
+    c_sys.nspins = {3, 1};
+    c_sys.atoms = {make_atom("C", 0.0, 0.0, 0.0)};
+    check_nf_ecp(c_sys, nf_cfg, 16, tol_se, "C-4e");
+
+    // (ii) Multi-atom open-shell C2H3 ccECP (11 valence e: 6 alpha, 5 beta)
+    SystemSpec c2h3;
+    c2h3.nspins = {6, 5};
+    c2h3.atoms = {
+        make_atom("C", -1.25, 0.0, 0.0),
+        make_atom("C",  1.25, 0.0, 0.0),
+        make_atom("H", -2.30,  1.70, 0.0),
+        make_atom("H", -2.30, -1.70, 0.0),
+        make_atom("H",  2.30,  1.70, 0.0),
+    };
+    net::NodusFormerConfig nf_cfg_r4 = nf_cfg;
+    nf_cfg_r4.lowrank_rank = 4;
+    check_nf_ecp(c2h3, nf_cfg_r4, 8, tol_se, "C2H3-11e-r4");
+
+    // (iii) Large 60e C12H12 ccECP (30,30 valence e, 12 ccECP C + 12 H, rank=16)
+    // FP64 must match to < 1e-11; FP32 on a 60x60 Slater ratio exp(log|Psi'|-log|Psi|) with
+    // |log|Psi|| ~ 100 has an irreducible ~1e-3..1e-2 ULP floor (cf. Ca2-40e-F32 tol=5e-3).
+    SystemSpec c12h12;
+    c12h12.nspins = {30, 30};
+    for (int a = 0; a < 12; ++a) {
+      const double ang = 2.0 * 3.141592653589793 * a / 12.0;
+      c12h12.atoms.push_back(make_atom("C", 5.2 * std::cos(ang), 5.2 * std::sin(ang), 0.0));
+      c12h12.atoms.push_back(make_atom("H", 7.2 * std::cos(ang), 7.2 * std::sin(ang), 0.0));
+    }
+    const double tol_se_60 = std::is_same_v<T, double> ? 1e-11 : 1.5e-2;
+    check_nf_ecp(c12h12, nf_cfg, 4, tol_se_60, "C12H12-60e-r16");
   }
 }
 

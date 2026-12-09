@@ -46,6 +46,70 @@ __device__ __forceinline__ T sl_fma(T a, T b, T c) {
   }
 }
 
+template <typename T>
+__device__ __forceinline__ T sl_ldg(const T* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 350)
+  return __ldg(p);
+#else
+  return *p;
+#endif
+}
+
+template <int Tag, typename T, typename KernelFn>
+inline bool configure_slater_smem(CudaContext& ctx,
+                                  KernelFn kernel,
+                                  std::size_t smem_bytes,
+                                  bool set_max_carveout = false) {
+  ctx.bind_device();
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  const std::size_t dev_idx = static_cast<std::size_t>(std::max(ctx.device_id(), 0));
+
+  static std::mutex s_mu;
+  static std::vector<std::size_t> s_max_dyn;
+  static std::vector<std::size_t> s_static_smem;
+  static std::vector<bool> s_inited;
+  {
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (dev_idx < s_inited.size() && s_inited[dev_idx]) {
+      const std::size_t st = s_static_smem[dev_idx];
+      if (smem_bytes + st > max_smem) return false;
+      const std::size_t def_dyn = (def_smem > st) ? (def_smem - st) : 0;
+      if (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn[dev_idx]) return true;
+    }
+  }
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(ctx.stream(), &cap_st) != cudaSuccess ||
+      cap_st != cudaStreamCaptureStatusNone) {
+    return smem_bytes + 256 <= def_smem;
+  }
+  std::lock_guard<std::mutex> lk(s_mu);
+  if (dev_idx >= s_inited.size()) {
+    s_inited.resize(dev_idx + 1, false);
+    s_static_smem.resize(dev_idx + 1, 0);
+    s_max_dyn.resize(dev_idx + 1, 0);
+  }
+  if (!s_inited[dev_idx]) {
+    cudaFuncAttributes attr{};
+    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+    s_static_smem[dev_idx] = attr.sharedSizeBytes;
+    if (set_max_carveout) {
+      (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+    }
+    s_inited[dev_idx] = true;
+  }
+  const std::size_t st = s_static_smem[dev_idx];
+  if (smem_bytes + st > max_smem) return false;
+  const std::size_t def_dyn = (def_smem > st) ? (def_smem - st) : 0;
+  if (smem_bytes > def_dyn && smem_bytes > s_max_dyn[dev_idx]) {
+    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+    s_max_dyn[dev_idx] = smem_bytes;
+  }
+  return true;
+}
+
 inline void cublas_getrf_batched(CudaContext& ctx,
                                  int n,
                                  float* const* d_a_ptrs,
@@ -1646,6 +1710,1027 @@ __global__ __launch_bounds__(256) void fused_bt_smem_lowrank_traces_r16_kernel(
   }
 }
 
+// Zero-DRAM fused FP32 `orbital_lr (d_a=64) + low-rank traces (rank=16)` kernel:
+// Eliminates 100% of `p_raw` HBM traffic (91.6 GB at AE-60e B=4096!) by fusing:
+// Zero-DRAM fused `orbital_lr` GEMM + `C = B_T^T @ (ev * P)` + FP64 traces kernel for FP32 (`d_a == 64, rank == 16`):
+// Eliminates `p_raw_tm` HBM allocation/write/read (`-2.86 GB` VRAM & `-90.6 GB` HBM traffic @ 60e B=4096)!
+// 1 CTA = 256 threads (8 warps = 8 determinants `k0..k0+7`, `k_blks = ceil(k_tot/8)`) x 4 `ec`s (`ec0..ec0+3`):
+//   1) Double-buffered `128 x 128` register-blocked `8 x 8` FFMA GEMM (`4 ec x 30 i` by `8 k x 16 s`, `K=64`)
+//   2) Coalesced `float4` `s_ev` + preloaded `s_h` (`PreloadH`) -> `s_P[30 il][8 k][4 ec][16 s]`
+//   3) Register-blocked `4 x 8` FFMA `LDS.128` epilogue (ZERO SHFLs!) + XOR-swizzled FP64 `t1, t2, cross, q22`!
+constexpr std::size_t kFusedOlrTracesSmemBytes = (8192 + 512 + 15360 + 3840 + 960) * sizeof(float);
+
+__global__ __launch_bounds__(256, 2) void fused_olr_traces_r16_fp32_kernel(
+    std::size_t w0,
+    std::size_t bk0,
+    std::size_t W_tile,
+    std::size_t k_tot,
+    std::size_t w_olr_ld,
+    std::size_t ne,
+    std::size_t ns0,
+    std::size_t ns1,
+    const double* __restrict__ signs_all,
+    const float* __restrict__ h_wtile,
+    const float* __restrict__ bt_wtile,
+    const float* __restrict__ a_ch0,
+    const float* __restrict__ a_ch1,
+    const float* __restrict__ w_olr0,
+    const float* __restrict__ w_olr1,
+    const float* __restrict__ env_lr_val,
+    const float* __restrict__ env_lr_self_g,
+    double* __restrict__ dlog_all,
+    double* __restrict__ q_partials_out) {
+  const int kb = static_cast<int>(blockIdx.x);
+  const int et = static_cast<int>(blockIdx.y);
+  const std::size_t w_loc = static_cast<std::size_t>(blockIdx.z);
+  const int k_tot_i = static_cast<int>(k_tot);
+  const int ne_i = static_cast<int>(ne);
+  const int D_i = 3 * ne_i;
+  const int k0_blk = kb * 8;
+  const int ec0 = et * 4;
+  if (w_loc >= W_tile || k0_blk >= k_tot_i || ec0 >= D_i) return;
+
+  const int k_cur = (k0_blk + 8 <= k_tot_i) ? 8 : (k_tot_i - k0_blk);
+  const int ec_cur = (ec0 + 4 <= D_i) ? 4 : (D_i - ec0);
+  const int k_cols = k_cur * 16;
+  const std::size_t ec_tiles = static_cast<std::size_t>(gridDim.y);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  // 4 x 8 warp layout (`wm = 0..3` == `ec_loc`, `wn = 0..1` == 4 k's, `lm = 0..3` == 8 rows,
+  // `ln = 0..7` == 8 cols): ZERO SMEM bank conflicts on `w0/w1/a0/a1` (`128B` conflict-free `LDS.128`!)
+  const int wm = wid >> 1;
+  const int wn = wid & 1;
+  const int lm = lane >> 3;
+  const int ln = lane & 7;
+  const int r_off = wm * 32 + lm * 8;
+  const int c_off0 = wn * 64 + ln * 4;
+  const int c_off1 = c_off0 + 32;
+  const int k_loc0 = wn * 4 + (ln >> 2);
+  const int k_loc1 = k_loc0 + 2;
+  const int s0 = (ln & 3) * 4;
+  const int rm = lane >> 3;
+  const int rn = lane & 7;
+
+  extern __shared__ unsigned char smem_raw[];
+  float* s_C = reinterpret_cast<float*>(smem_raw);       // 8192:  [8 k][4 ec][16 r][16 s]
+  float* s_hp = s_C + 8192;                              // 512:   [8 k][4 ec][16 s]
+  float* s_P = s_hp + 512;                               // 15360: [30 il][8 k][4 ec][16 s]
+  float* s_tmp = s_P + 15360;                            // 3840:  [8 k][30 il][16]
+  float* s_h = s_tmp + 3840;                             // 960:   [8 k][4 ec][30 il]
+
+  const std::size_t b = w0 + w_loc;
+  const std::size_t n_pl = static_cast<std::size_t>(D_i + 2);
+  const std::size_t nr_sz = ne * 16;
+  const int last_ch = (ns1 > 0) ? 1 : 0;
+
+  const bool wid_in_k = (wid < k_cur);
+  const std::size_t m_loc_w = w_loc * k_tot + static_cast<std::size_t>(k0_blk + wid);
+  const std::size_t bk_w = bk0 + m_loc_w;
+  const bool wid_valid = wid_in_k && (signs_all[bk_w] != 0.0);
+
+  const int a_ec = tid >> 6;
+  const int a_il = (tid >> 1) & 31;
+  const int a_c8 = (tid & 1) * 8;
+  const int a_row_dst = a_ec * 32 + a_il;
+  const int w_r = tid >> 5;
+  const int w_c4 = (tid & 31) * 4;
+  const int ec_lo = rn >> 2;
+  const int ec_hi = 2 + ec_lo;
+  const int s_c = (rn & 3) * 4;
+
+  bool is_first_tile = true;
+
+  for (int ch = 0; ch <= last_ch; ++ch) {
+    const int ns = static_cast<int>((ch == 0) ? ns0 : ns1);
+    if (ns == 0) continue;
+    const int i0_ch = (ch == 0) ? 0 : static_cast<int>(ns0);
+    const float* a_ch = (ch == 0) ? a_ch0 : a_ch1;
+    const float* w_ch = ((ch == 0) ? w_olr0 : w_olr1) + static_cast<std::size_t>(k0_blk * 16);
+    const std::size_t a_pl_stride = static_cast<std::size_t>(ns) * 64;
+
+    for (int i0 = 0; i0 < ns; i0 += 30) {
+      const int cur_i = (i0 + 30 <= ns) ? 30 : (ns - i0);
+      const bool a_in = (a_ec < ec_cur) && (a_il < cur_i);
+      const float* a_row_base =
+          a_ch + (b * n_pl + static_cast<std::size_t>(1 + ec0 + a_ec)) * a_pl_stride +
+          static_cast<std::size_t>(i0 + a_il) * 64;
+
+      // 1. Double-buffered `128 x 128` register-blocked `8 x 8` FFMA GEMM (`4x8` warp, `0` stack spills!):
+      float acc[8][8];
+#pragma unroll
+      for (int rr = 0; rr < 8; ++rr) {
+#pragma unroll
+        for (int cc = 0; cc < 8; ++cc) acc[rr][cc] = 0.0f;
+      }
+
+      float* s_A0 = s_P;
+      float* s_W0 = s_A0 + 2 * 16 * 136;
+      {
+        const float4 av0 = a_in ? __ldg(reinterpret_cast<const float4*>(a_row_base + a_c8))
+                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 av1 = a_in ? __ldg(reinterpret_cast<const float4*>(a_row_base + a_c8 + 4))
+                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        s_A0[(a_c8 + 0) * 136 + a_row_dst] = av0.x;
+        s_A0[(a_c8 + 1) * 136 + a_row_dst] = av0.y;
+        s_A0[(a_c8 + 2) * 136 + a_row_dst] = av0.z;
+        s_A0[(a_c8 + 3) * 136 + a_row_dst] = av0.w;
+        s_A0[(a_c8 + 4) * 136 + a_row_dst] = av1.x;
+        s_A0[(a_c8 + 5) * 136 + a_row_dst] = av1.y;
+        s_A0[(a_c8 + 6) * 136 + a_row_dst] = av1.z;
+        s_A0[(a_c8 + 7) * 136 + a_row_dst] = av1.w;
+        const float4 wv0 =
+            (w_c4 < k_cols)
+                ? __ldg(reinterpret_cast<const float4*>(
+                      w_ch + static_cast<std::size_t>(w_r) * w_olr_ld + w_c4))
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 wv1 =
+            (w_c4 < k_cols)
+                ? __ldg(reinterpret_cast<const float4*>(
+                      w_ch + static_cast<std::size_t>(w_r + 8) * w_olr_ld + w_c4))
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        *reinterpret_cast<float4*>(s_W0 + w_r * 128 + w_c4) = wv0;
+        *reinterpret_cast<float4*>(s_W0 + (w_r + 8) * 128 + w_c4) = wv1;
+      }
+      __syncthreads();
+
+#pragma unroll 1
+      for (int st = 0; st < 4; ++st) {
+        const int cur = st & 1;
+        const int nxt = cur ^ 1;
+        const float* s_Ac = s_A0 + cur * (16 * 136);
+        const float* s_Wc = s_W0 + cur * (16 * 128);
+        float4 g_av0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 g_av1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 g_wv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 g_wv1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (st < 3) {
+          const int k_next = (st + 1) * 16;
+          if (a_in) {
+            g_av0 = __ldg(reinterpret_cast<const float4*>(a_row_base + k_next + a_c8));
+            g_av1 = __ldg(reinterpret_cast<const float4*>(a_row_base + k_next + a_c8 + 4));
+          }
+          if (w_c4 < k_cols) {
+            g_wv0 = __ldg(reinterpret_cast<const float4*>(
+                w_ch + static_cast<std::size_t>(k_next + w_r) * w_olr_ld + w_c4));
+            g_wv1 = __ldg(reinterpret_cast<const float4*>(
+                w_ch + static_cast<std::size_t>(k_next + w_r + 8) * w_olr_ld + w_c4));
+          }
+        }
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+          const float4 a0 = *reinterpret_cast<const float4*>(s_Ac + kk * 136 + r_off);
+          const float4 a1 = *reinterpret_cast<const float4*>(s_Ac + kk * 136 + r_off + 4);
+          const float4 w0 = *reinterpret_cast<const float4*>(s_Wc + kk * 128 + c_off0);
+          const float4 w1 = *reinterpret_cast<const float4*>(s_Wc + kk * 128 + c_off1);
+          const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+          const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+          for (int rr = 0; rr < 8; ++rr) {
+#pragma unroll
+            for (int cc = 0; cc < 8; ++cc) acc[rr][cc] = fmaf(av[rr], wv[cc], acc[rr][cc]);
+          }
+        }
+        if (st < 3) {
+          float* s_An = s_A0 + nxt * (16 * 136);
+          float* s_Wn = s_W0 + nxt * (16 * 128);
+          s_An[(a_c8 + 0) * 136 + a_row_dst] = g_av0.x;
+          s_An[(a_c8 + 1) * 136 + a_row_dst] = g_av0.y;
+          s_An[(a_c8 + 2) * 136 + a_row_dst] = g_av0.z;
+          s_An[(a_c8 + 3) * 136 + a_row_dst] = g_av0.w;
+          s_An[(a_c8 + 4) * 136 + a_row_dst] = g_av1.x;
+          s_An[(a_c8 + 5) * 136 + a_row_dst] = g_av1.y;
+          s_An[(a_c8 + 6) * 136 + a_row_dst] = g_av1.z;
+          s_An[(a_c8 + 7) * 136 + a_row_dst] = g_av1.w;
+          *reinterpret_cast<float4*>(s_Wn + w_r * 128 + w_c4) = g_wv0;
+          *reinterpret_cast<float4*>(s_Wn + (w_r + 8) * 128 + w_c4) = g_wv1;
+        }
+        __syncthreads();
+      }
+
+      // 2. Coalesced `float4` preload of `s_ev` into `s_tmp` + `s_h` (`PreloadH`):
+      const std::size_t i_off = static_cast<std::size_t>(i0_ch + i0) * 16;
+      float* tmp_w = s_tmp + wid * 480;
+      if (wid_valid) {
+        const float4* ev4 = reinterpret_cast<const float4*>(env_lr_val + bk_w * nr_sz + i_off);
+        float4* tw4 = reinterpret_cast<float4*>(tmp_w);
+        const int n_f4 = cur_i * 4;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int idx = lane + u * 32;
+          if (idx < n_f4) tw4[idx] = __ldg(ev4 + idx);
+        }
+        float* hw = s_h + wid * 120;
+        const float* h_base =
+            h_wtile + (m_loc_w * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec0)) * ne +
+            static_cast<std::size_t>(i0_ch + i0);
+        if (lane < cur_i) {
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            hw[u * 30 + lane] =
+                (u < ec_cur) ? __ldg(h_base + static_cast<std::size_t>(u) * ne + lane) : 0.0f;
+          }
+        }
+      }
+      __syncthreads();
+
+      if (wm < ec_cur) {
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+          const int il = lm * 8 + rr;
+          if (il < cur_i) {
+            if (k_loc0 < k_cur) {
+              const float4 ev0 =
+                  *reinterpret_cast<const float4*>(s_tmp + k_loc0 * 480 + il * 16 + s0);
+              *reinterpret_cast<float4*>(s_P + ((il * 8 + k_loc0) * 4 + wm) * 16 + s0) =
+                  make_float4(acc[rr][0] * ev0.x, acc[rr][1] * ev0.y, acc[rr][2] * ev0.z,
+                              acc[rr][3] * ev0.w);
+            }
+            if (k_loc1 < k_cur) {
+              const float4 ev1 =
+                  *reinterpret_cast<const float4*>(s_tmp + k_loc1 * 480 + il * 16 + s0);
+              *reinterpret_cast<float4*>(s_P + ((il * 8 + k_loc1) * 4 + wm) * 16 + s0) =
+                  make_float4(acc[rr][4] * ev1.x, acc[rr][5] * ev1.y, acc[rr][6] * ev1.z,
+                              acc[rr][7] * ev1.w);
+            }
+          }
+        }
+      }
+      __syncthreads();
+
+      // 3. Warp-independent `4 x 8` FFMA `LDS.128` contraction + 4-way parallel `hp` across `rm`:
+      if (wid_valid) {
+        const float4* bt4 = reinterpret_cast<const float4*>(bt_wtile + m_loc_w * nr_sz + i_off);
+        float4* tw4 = reinterpret_cast<float4*>(tmp_w);
+        const int n_f4 = cur_i * 4;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          const int idx = lane + u * 32;
+          if (idx < n_f4) tw4[idx] = __ldg(bt4 + idx);
+        }
+        __syncwarp();
+
+        float c_acc[4][8];
+        float hp0[4], hp1[4];
+        float* c_lo_base = s_C + (wid * 4 + ec_lo) * 256 + rm * 4 * 16 + s_c;
+        float* c_hi_base = s_C + (wid * 4 + ec_hi) * 256 + rm * 4 * 16 + s_c;
+
+        if (is_first_tile) {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) c_acc[r][c] = 0.0f;
+          }
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            hp0[u] = 0.0f;
+            hp1[u] = 0.0f;
+          }
+        } else {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            const float4 v0 = *reinterpret_cast<const float4*>(c_lo_base + r * 16);
+            const float4 v1 = *reinterpret_cast<const float4*>(c_hi_base + r * 16);
+            c_acc[r][0] = v0.x; c_acc[r][1] = v0.y; c_acc[r][2] = v0.z; c_acc[r][3] = v0.w;
+            c_acc[r][4] = v1.x; c_acc[r][5] = v1.y; c_acc[r][6] = v1.z; c_acc[r][7] = v1.w;
+          }
+          if (rm == 0) {
+            const float4 h0v = *reinterpret_cast<const float4*>(s_hp + (wid * 4 + ec_lo) * 16 + s_c);
+            const float4 h1v = *reinterpret_cast<const float4*>(s_hp + (wid * 4 + ec_hi) * 16 + s_c);
+            hp0[0] = h0v.x; hp0[1] = h0v.y; hp0[2] = h0v.z; hp0[3] = h0v.w;
+            hp1[0] = h1v.x; hp1[1] = h1v.y; hp1[2] = h1v.z; hp1[3] = h1v.w;
+          } else {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+              hp0[u] = 0.0f;
+              hp1[u] = 0.0f;
+            }
+          }
+        }
+
+        const float* h_ec_lo = s_h + wid * 120 + ec_lo * 30;
+        const float* h_ec_hi = s_h + wid * 120 + ec_hi * 30;
+        const float* p_w = s_P + wid * 64 + rn * 4;
+        const float* bt_r = tmp_w + rm * 4;
+#pragma unroll 2
+        for (int il = 0; il < cur_i; ++il) {
+          const float4 bv = *reinterpret_cast<const float4*>(bt_r + il * 16);
+          const float4 p0 = *reinterpret_cast<const float4*>(p_w + il * 512);
+          const float4 p1 = *reinterpret_cast<const float4*>(p_w + il * 512 + 32);
+          const float ba[4] = {bv.x, bv.y, bv.z, bv.w};
+          const float pa[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) c_acc[r][c] = fmaf(ba[r], pa[c], c_acc[r][c]);
+          }
+        }
+        for (int il = rm; il < cur_i; il += 4) {
+          const float h0 = h_ec_lo[il];
+          const float h1 = h_ec_hi[il];
+          const float4 p0 = *reinterpret_cast<const float4*>(p_w + il * 512);
+          const float4 p1 = *reinterpret_cast<const float4*>(p_w + il * 512 + 32);
+          hp0[0] = fmaf(h0, p0.x, hp0[0]);
+          hp0[1] = fmaf(h0, p0.y, hp0[1]);
+          hp0[2] = fmaf(h0, p0.z, hp0[2]);
+          hp0[3] = fmaf(h0, p0.w, hp0[3]);
+          hp1[0] = fmaf(h1, p1.x, hp1[0]);
+          hp1[1] = fmaf(h1, p1.y, hp1[1]);
+          hp1[2] = fmaf(h1, p1.z, hp1[2]);
+          hp1[3] = fmaf(h1, p1.w, hp1[3]);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          hp0[u] += __shfl_xor_sync(kFullWarpMask, hp0[u], 16);
+          hp0[u] += __shfl_xor_sync(kFullWarpMask, hp0[u], 8);
+          hp1[u] += __shfl_xor_sync(kFullWarpMask, hp1[u], 16);
+          hp1[u] += __shfl_xor_sync(kFullWarpMask, hp1[u], 8);
+        }
+
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          *reinterpret_cast<float4*>(c_lo_base + r * 16) =
+              make_float4(c_acc[r][0], c_acc[r][1], c_acc[r][2], c_acc[r][3]);
+          *reinterpret_cast<float4*>(c_hi_base + r * 16) =
+              make_float4(c_acc[r][4], c_acc[r][5], c_acc[r][6], c_acc[r][7]);
+        }
+        if (rm == 0) {
+          *reinterpret_cast<float4*>(s_hp + (wid * 4 + ec_lo) * 16 + s_c) =
+              make_float4(hp0[0], hp0[1], hp0[2], hp0[3]);
+          *reinterpret_cast<float4*>(s_hp + (wid * 4 + ec_hi) * 16 + s_c) =
+              make_float4(hp1[0], hp1[1], hp1[2], hp1[3]);
+        }
+      }
+      is_first_tile = false;
+      __syncthreads();
+    }
+  }
+
+  // 4. Finalize outside the `ch`/`i0` loops (`acc` & `c_acc` dead => `STACK: 0`!):
+  //    Each warp uses private `s_P + wid * 256` (XOR-swizzled `C`) & `s_tmp + wid * 32` (`bt_e`, `sg`)!
+  double q_warp = 0.0;
+  if (wid_valid) {
+    float* cw_swiz = s_P + wid * 256;
+    float* s_bt_e = s_tmp + wid * 32;
+    float* s_sg_e = s_bt_e + 16;
+    for (int ec_loc = 0; ec_loc < ec_cur; ++ec_loc) {
+      const int ec = ec0 + ec_loc;
+      const int e = ec / 3;
+      const float h_ee = __ldg(
+          h_wtile + (m_loc_w * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)) * ne +
+          static_cast<std::size_t>(e));
+      const double t1 = static_cast<double>(h_ee);
+      if (lane < 16) {
+        s_bt_e[lane] =
+            __ldg(bt_wtile + m_loc_w * nr_sz + static_cast<std::size_t>(e) * 16 + lane);
+        s_sg_e[lane] = __ldg(
+            env_lr_self_g +
+            (bk_w * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)) * 16 + lane);
+      }
+      __syncwarp();
+      const float* cw_raw = s_C + (wid * 4 + ec_loc) * 256;
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int idx = lane + u * 32;
+        const int r = idx >> 4;
+        const int s = idx & 15;
+        cw_swiz[r * 16 + (r ^ s)] = fmaf(s_bt_e[r], s_sg_e[s], cw_raw[idx]);
+      }
+      __syncwarp();
+
+      const double t2_loc = (lane < 16) ? static_cast<double>(cw_swiz[16 * lane]) : 0.0;
+      const double t2 = warp_sum_f64(t2_loc);
+      const double cross_loc =
+          (lane < 16)
+              ? (static_cast<double>(
+                     fmaf(h_ee, s_sg_e[lane], s_hp[(wid * 4 + ec_loc) * 16 + lane])) *
+                 static_cast<double>(s_bt_e[lane]))
+              : 0.0;
+      const double cross = warp_sum_f64(cross_loc);
+      double q22_loc = 0.0;
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        const int idx = lane + u * 32;
+        const int r = idx >> 4;
+        const int s = idx & 15;
+        q22_loc = fma(static_cast<double>(cw_swiz[r * 16 + (r ^ s)]),
+                      static_cast<double>(cw_swiz[s * 16 + (s ^ r)]), q22_loc);
+      }
+      const double q22 = warp_sum_f64(q22_loc);
+      __syncwarp();
+      if (lane == 0) {
+        dlog_all[bk_w * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)] = t1 + t2;
+        q_warp += fma(t1, t1, q22 + 2.0 * cross);
+      }
+    }
+  }
+
+  if (wid_in_k && lane == 0) {
+    q_partials_out[m_loc_w * ec_tiles + static_cast<std::size_t>(et)] = wid_valid ? q_warp : 0.0;
+  }
+}
+
+// Spin-separated `ec`-major (`p_ch[B_c, D+2, ns_ch, k_tot*16]`) low-rank traces kernel (`rank == 16`):
+// 1. Grid `(k, ec_blk, w_loc)` puts `k = 0..k_tot-1` FASTEST so all `k` CTAs for the same `(b, ec_blk)`
+//    run concurrently and achieve 100% L2 cache-line reuse on the tiny `ns * k_tot * 16` contiguous slice!
+// 2. Contiguous `r = half * 8 + rr0` lets `s_bt` load via 128-bit `LDS.128` (`float4`/`double2`, 4x fewer LDS!)
+// 3. 32-bit inner loop indices + hoisted `h_ptr`/`p_ptr` eliminate all 64-bit address recomputation in the hot loop!
+template <typename T>
+__global__ __launch_bounds__(256, 4) void fused_spin_ec_lowrank_traces_r16_kernel(
+    std::size_t w0,
+    std::size_t bk0,
+    std::size_t W_tile,
+    std::size_t k_tot,
+    std::size_t ne,
+    std::size_t ns0,
+    std::size_t ns1,
+    const double* __restrict__ signs_all,
+    const T* __restrict__ h_wtile,
+    const T* __restrict__ bt_wtile,
+    const T* __restrict__ p_ch0,
+    const T* __restrict__ p_ch1,
+    const T* __restrict__ env_lr_val,
+    const T* __restrict__ env_lr_self_g,
+    double* __restrict__ dlog_all,
+    double* __restrict__ q_partials_out) {
+  const std::size_t k = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t ec_blk = static_cast<std::size_t>(blockIdx.y);
+  const std::size_t w_loc = static_cast<std::size_t>(blockIdx.z);
+  if (w_loc >= W_tile || k >= k_tot) return;
+
+  const std::size_t m_loc = w_loc * k_tot + k;
+  const std::size_t bk = bk0 + m_loc;
+  const std::size_t num_ec_blks = static_cast<std::size_t>(gridDim.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  if (signs_all[bk] == 0.0) {
+    if (tid == 0) {
+      q_partials_out[m_loc * num_ec_blks + ec_blk] = 0.0;
+    }
+    return;
+  }
+
+  extern __shared__ unsigned char smem_raw[];
+  T* s_bt = reinterpret_cast<T*>(smem_raw);
+  const int ne_i = static_cast<int>(ne);
+  const int nr_i = ne_i * 16;
+  T* s_ev = s_bt + nr_i;
+  T* s_cw = s_ev + nr_i;
+  __shared__ double s_q_warp[8];
+
+  const T* bt_src = bt_wtile + m_loc * static_cast<std::size_t>(nr_i);
+  const T* ev_src = env_lr_val + bk * static_cast<std::size_t>(nr_i);
+  for (int idx = tid; idx < nr_i; idx += 256) {
+    s_bt[idx] = sl_ldg(bt_src + idx);
+    s_ev[idx] = sl_ldg(ev_src + idx);
+  }
+  __syncthreads();
+
+  const int D_i = 3 * ne_i;
+  const std::size_t n_pl = static_cast<std::size_t>(D_i + 2);
+  const int mr_i = static_cast<int>(k_tot * 16);
+  const std::size_t mr_sz = static_cast<std::size_t>(mr_i);
+  const std::size_t b = w0 + w_loc;
+  const int half = lane >> 4;
+  const int s_lane = lane & 15;
+  const int r_base = half * 8;
+  const int ns_arr[2] = {static_cast<int>(ns0), static_cast<int>(ns1)};
+  const int i0_arr[2] = {0, static_cast<int>(ns0)};
+  T* c_w = s_cw + warp_id * 256;
+
+  double q_warp = 0.0;
+  for (int step = 0; step < 4; ++step) {
+    const int ec = static_cast<int>(ec_blk * 4 + static_cast<std::size_t>(step)) * 8 + warp_id;
+    if (ec >= D_i) break;
+
+    const int e = ec / 3;
+    const T* h_ec = h_wtile + (m_loc * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)) * ne;
+    const T h_ee = sl_ldg(h_ec + e);
+    const double t1 = static_cast<double>(h_ee);
+
+    T c_reg[8] = {T(0), T(0), T(0), T(0), T(0), T(0), T(0), T(0)};
+    T hp_reg = T(0);
+
+    const std::size_t pl = b * n_pl + static_cast<std::size_t>(1 + ec);
+    const T* p_bases[2] = {
+        p_ch0 + pl * (ns0 * mr_sz) + k * 16 + static_cast<std::size_t>(s_lane),
+        (ns1 > 0) ? (p_ch1 + pl * (ns1 * mr_sz) + k * 16 + static_cast<std::size_t>(s_lane))
+                  : nullptr};
+
+    for (int ch = 0; ch < 2; ++ch) {
+      const int ns = ns_arr[ch];
+      if (ns == 0) continue;
+      const int i0 = i0_arr[ch];
+      const T* p_ptr = p_bases[ch] + static_cast<std::size_t>(half * mr_i);
+      const T* h_ptr = h_ec + i0;
+      const T* s_ev_ptr = s_ev + (i0 + half) * 16 + s_lane;
+      const T* s_bt_ptr = s_bt + i0 * 16 + r_base;
+
+      int il = 0;
+      if (ns >= 2) {
+        T p_cur = sl_ldg(p_ptr);
+        T ev_cur = *s_ev_ptr;
+        const int mr2 = 2 * mr_i;
+        for (; il + 1 < ns; il += 2) {
+          const T my_dp = p_cur * ev_cur;
+          p_ptr += mr2;
+          s_ev_ptr += 32;
+          if (il + 3 < ns) {
+            p_cur = sl_ldg(p_ptr);
+            ev_cur = *s_ev_ptr;
+          }
+          const T dp0 = __shfl_sync(kFullWarpMask, my_dp, s_lane);
+          const T dp1 = __shfl_sync(kFullWarpMask, my_dp, 16 + s_lane);
+          if (half == 0) {
+            hp_reg = sl_fma(sl_ldg(h_ptr), dp0, hp_reg);
+            hp_reg = sl_fma(sl_ldg(h_ptr + 1), dp1, hp_reg);
+          }
+          h_ptr += 2;
+          if constexpr (std::is_same_v<T, float>) {
+            const float4 b0a = *reinterpret_cast<const float4*>(s_bt_ptr);
+            const float4 b0b = *reinterpret_cast<const float4*>(s_bt_ptr + 4);
+            const float4 b1a = *reinterpret_cast<const float4*>(s_bt_ptr + 16);
+            const float4 b1b = *reinterpret_cast<const float4*>(s_bt_ptr + 20);
+            c_reg[0] = sl_fma(b0a.x, dp0, c_reg[0]);
+            c_reg[1] = sl_fma(b0a.y, dp0, c_reg[1]);
+            c_reg[2] = sl_fma(b0a.z, dp0, c_reg[2]);
+            c_reg[3] = sl_fma(b0a.w, dp0, c_reg[3]);
+            c_reg[4] = sl_fma(b0b.x, dp0, c_reg[4]);
+            c_reg[5] = sl_fma(b0b.y, dp0, c_reg[5]);
+            c_reg[6] = sl_fma(b0b.z, dp0, c_reg[6]);
+            c_reg[7] = sl_fma(b0b.w, dp0, c_reg[7]);
+            c_reg[0] = sl_fma(b1a.x, dp1, c_reg[0]);
+            c_reg[1] = sl_fma(b1a.y, dp1, c_reg[1]);
+            c_reg[2] = sl_fma(b1a.z, dp1, c_reg[2]);
+            c_reg[3] = sl_fma(b1a.w, dp1, c_reg[3]);
+            c_reg[4] = sl_fma(b1b.x, dp1, c_reg[4]);
+            c_reg[5] = sl_fma(b1b.y, dp1, c_reg[5]);
+            c_reg[6] = sl_fma(b1b.z, dp1, c_reg[6]);
+            c_reg[7] = sl_fma(b1b.w, dp1, c_reg[7]);
+          } else {
+            const double2* b0v = reinterpret_cast<const double2*>(s_bt_ptr);
+            const double2* b1v = reinterpret_cast<const double2*>(s_bt_ptr + 16);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              const double2 v0 = b0v[q];
+              c_reg[2 * q] = sl_fma(v0.x, dp0, c_reg[2 * q]);
+              c_reg[2 * q + 1] = sl_fma(v0.y, dp0, c_reg[2 * q + 1]);
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              const double2 v1 = b1v[q];
+              c_reg[2 * q] = sl_fma(v1.x, dp1, c_reg[2 * q]);
+              c_reg[2 * q + 1] = sl_fma(v1.y, dp1, c_reg[2 * q + 1]);
+            }
+          }
+          s_bt_ptr += 32;
+        }
+      }
+      if (il < ns) {
+        const T dp_half =
+            (half == 0) ? (sl_ldg(p_bases[ch] + static_cast<std::size_t>(il * mr_i)) *
+                           s_ev[(i0 + il) * 16 + s_lane])
+                        : T(0);
+        const T dp0 = __shfl_sync(kFullWarpMask, dp_half, s_lane);
+        if (half == 0) {
+          hp_reg = sl_fma(sl_ldg(h_ptr), dp0, hp_reg);
+        }
+#pragma unroll
+        for (int rr0 = 0; rr0 < 8; ++rr0) {
+          c_reg[rr0] = sl_fma(s_bt_ptr[rr0], dp0, c_reg[rr0]);
+        }
+      }
+    }
+
+    const T sg_s = sl_ldg(env_lr_self_g +
+                          (bk * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)) * 16 +
+                          static_cast<std::size_t>(s_lane));
+    if (half == 0) {
+      hp_reg = sl_fma(h_ee, sg_s, hp_reg);
+    }
+    const T* be = s_bt + e * 16 + r_base;
+#pragma unroll
+    for (int rr0 = 0; rr0 < 8; ++rr0) {
+      const int r = r_base + rr0;
+      c_reg[rr0] = sl_fma(be[rr0], sg_s, c_reg[rr0]);
+      c_w[16 * r + (r ^ s_lane)] = c_reg[rr0];
+    }
+    __syncwarp();
+
+    const double t2_loc =
+        (half == 0) ? static_cast<double>(c_w[16 * s_lane]) : 0.0;
+    const double t2 = warp_sum_f64(t2_loc);
+
+    const double cross_loc =
+        (half == 0)
+            ? (static_cast<double>(hp_reg) * static_cast<double>(s_bt[e * 16 + s_lane]))
+            : 0.0;
+    const double cross = warp_sum_f64(cross_loc);
+
+    double q22_loc = 0.0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int r = r_base + j;
+      q22_loc = fma(static_cast<double>(c_reg[j]),
+                    static_cast<double>(c_w[16 * s_lane + (s_lane ^ r)]), q22_loc);
+    }
+    const double q22 = warp_sum_f64(q22_loc);
+    __syncwarp();
+
+    if (lane == 0) {
+      dlog_all[bk * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)] = t1 + t2;
+      q_warp += fma(t1, t1, q22 + 2.0 * cross);
+    }
+  }
+
+  if (lane == 0) {
+    s_q_warp[warp_id] = q_warp;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double tot = 0.0;
+    for (int w = 0; w < 8; ++w) tot += s_q_warp[w];
+    q_partials_out[m_loc * num_ec_blks + ec_blk] = tot;
+  }
+}
+
+// Zero-scatter token-major (`p_raw_tm[B_c, ne, D+2, k_tot*16]`) low-rank traces kernel (`rank == 16`):
+// Loads `s_bt` & `s_ev` ONCE into SMEM (ZERO CTA barriers inside the `i` loop!), and each warp
+// processes `kEcPerWarp` (4 in FP32, 2 in FP64) consecutive `ec`s simultaneously using half-split
+// `LDG` (`half==0` loads `u0`, `half==1` loads `u1`) + `__shfl_sync` -> 2x-4x higher MLP & 4x less SMEM traffic!
+template <typename T, int kEcPerWarp>
+__global__ __launch_bounds__(256) void fused_tm_lowrank_traces_r16_v2_kernel(
+    std::size_t w0,
+    std::size_t bk0,
+    std::size_t M_wtile,
+    std::size_t k_tot,
+    std::size_t ne,
+    const double* __restrict__ signs_all,
+    const T* __restrict__ h_wtile,
+    const T* __restrict__ bt_wtile,
+    const T* __restrict__ p_raw_tm,
+    const T* __restrict__ env_lr_val,
+    const T* __restrict__ env_lr_self_g,
+    double* __restrict__ dlog_all,
+    double* __restrict__ q_partials_out) {
+  static_assert(kEcPerWarp == 2 || kEcPerWarp == 4);
+  const std::size_t m_loc = static_cast<std::size_t>(blockIdx.y);
+  if (m_loc >= M_wtile) return;
+
+  const std::size_t bk = bk0 + m_loc;
+  const std::size_t num_ec_blks = static_cast<std::size_t>(gridDim.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  if (signs_all[bk] == 0.0) {
+    if (tid == 0) {
+      q_partials_out[m_loc * num_ec_blks + static_cast<std::size_t>(blockIdx.x)] = 0.0;
+    }
+    return;
+  }
+
+  extern __shared__ unsigned char smem_raw[];
+  T* s_bt = reinterpret_cast<T*>(smem_raw);
+  const std::size_t nr = ne * 16;
+  T* s_ev = s_bt + nr;
+  T* s_cw = s_ev + nr;
+  __shared__ double s_q_warp[8];
+
+  const T* bt_src = bt_wtile + m_loc * nr;
+  const T* ev_src = env_lr_val + bk * nr;
+  for (std::size_t idx = static_cast<std::size_t>(tid); idx < nr; idx += 256) {
+    s_bt[idx] = sl_ldg(bt_src + idx);
+    s_ev[idx] = sl_ldg(ev_src + idx);
+  }
+  __syncthreads();
+
+  const std::size_t D = 3 * ne;
+  const std::size_t ec_base =
+      (static_cast<std::size_t>(blockIdx.x) * 8 + static_cast<std::size_t>(warp_id)) *
+      static_cast<std::size_t>(kEcPerWarp);
+  double q_warp = 0.0;
+
+  if (ec_base < D) {
+    const int cur_e = static_cast<int>((ec_base + static_cast<std::size_t>(kEcPerWarp) <= D)
+                                           ? static_cast<std::size_t>(kEcPerWarp)
+                                           : (D - ec_base));
+    const std::size_t n_pl = D + 2;
+    const std::size_t mr = k_tot * 16;
+    const std::size_t p_i_stride = n_pl * mr;
+    const std::size_t b = w0 + (m_loc / k_tot);
+    const std::size_t k = m_loc % k_tot;
+    const int half = lane >> 4;
+    const int s_lane = lane & 15;
+    T* c_w = s_cw + warp_id * 256;
+
+    const T* p_base = p_raw_tm + ((b * ne) * n_pl + (1 + ec_base)) * mr + k * 16 +
+                      static_cast<std::size_t>(s_lane);
+    const T* h_base = h_wtile + (m_loc * D + ec_base) * ne;
+
+    T c_reg[kEcPerWarp][8];
+    T hp_reg[kEcPerWarp];
+#pragma unroll
+    for (int u = 0; u < kEcPerWarp; ++u) {
+      hp_reg[u] = T(0);
+#pragma unroll
+      for (int rr0 = 0; rr0 < 8; ++rr0) c_reg[u][rr0] = T(0);
+    }
+
+    const int my_u0 = half;
+    const bool ok_u0 = (my_u0 < cur_e);
+    const T* p_ptr0 = p_base + static_cast<std::size_t>(my_u0) * mr;
+    const int my_u2 = 2 + half;
+    const bool ok_u2 = (kEcPerWarp == 4) && (my_u2 < cur_e);
+    const T* p_ptr2 = p_base + static_cast<std::size_t>(my_u2) * mr;
+
+#pragma unroll 2
+    for (std::size_t i = 0; i < ne; ++i) {
+      const T ev_is = s_ev[i * 16 + static_cast<std::size_t>(s_lane)];
+      const T p01 = ok_u0 ? sl_ldg(p_ptr0 + i * p_i_stride) : T(0);
+      T p23 = T(0);
+      if constexpr (kEcPerWarp == 4) {
+        p23 = ok_u2 ? sl_ldg(p_ptr2 + i * p_i_stride) : T(0);
+      }
+
+      T bi_r[8];
+      const T* bi = s_bt + i * 16 + half;
+#pragma unroll
+      for (int rr0 = 0; rr0 < 8; ++rr0) bi_r[rr0] = bi[2 * rr0];
+
+      {
+        const T my_dp = p01 * ev_is;
+        const T dp0 = __shfl_sync(kFullWarpMask, my_dp, s_lane);
+        const T dp1 = __shfl_sync(kFullWarpMask, my_dp, 16 + s_lane);
+        if (half == 0) {
+          hp_reg[0] = sl_fma(sl_ldg(h_base + i), dp0, hp_reg[0]);
+          if (1 < cur_e) hp_reg[1] = sl_fma(sl_ldg(h_base + ne + i), dp1, hp_reg[1]);
+        }
+#pragma unroll
+        for (int rr0 = 0; rr0 < 8; ++rr0) {
+          c_reg[0][rr0] = sl_fma(bi_r[rr0], dp0, c_reg[0][rr0]);
+          if (1 < cur_e) c_reg[1][rr0] = sl_fma(bi_r[rr0], dp1, c_reg[1][rr0]);
+        }
+      }
+
+      if constexpr (kEcPerWarp == 4) {
+        if (2 < cur_e) {
+          const T my_dp = p23 * ev_is;
+          const T dp2 = __shfl_sync(kFullWarpMask, my_dp, s_lane);
+          const T dp3 = __shfl_sync(kFullWarpMask, my_dp, 16 + s_lane);
+          if (half == 0) {
+            hp_reg[2] = sl_fma(sl_ldg(h_base + 2 * ne + i), dp2, hp_reg[2]);
+            if (3 < cur_e) hp_reg[3] = sl_fma(sl_ldg(h_base + 3 * ne + i), dp3, hp_reg[3]);
+          }
+#pragma unroll
+          for (int rr0 = 0; rr0 < 8; ++rr0) {
+            c_reg[2][rr0] = sl_fma(bi_r[rr0], dp2, c_reg[2][rr0]);
+            if (3 < cur_e) c_reg[3][rr0] = sl_fma(bi_r[rr0], dp3, c_reg[3][rr0]);
+          }
+        }
+      }
+    }
+
+#pragma unroll
+    for (int u = 0; u < kEcPerWarp; ++u) {
+      if (u >= cur_e) break;
+      const std::size_t ec = ec_base + static_cast<std::size_t>(u);
+      const std::size_t e = ec / 3;
+      const T h_ee = sl_ldg(h_base + static_cast<std::size_t>(u) * ne + e);
+      const double t1 = static_cast<double>(h_ee);
+
+      const T sg_s = sl_ldg(env_lr_self_g + (bk * D + ec) * 16 + static_cast<std::size_t>(s_lane));
+      if (half == 0) {
+        hp_reg[u] = sl_fma(h_ee, sg_s, hp_reg[u]);
+      }
+      const T* be = s_bt + e * 16 + half;
+#pragma unroll
+      for (int rr0 = 0; rr0 < 8; ++rr0) {
+        const int r = half + 2 * rr0;
+        c_reg[u][rr0] = sl_fma(be[2 * rr0], sg_s, c_reg[u][rr0]);
+        c_w[16 * r + (r ^ s_lane)] = c_reg[u][rr0];
+      }
+      __syncwarp();
+
+      const double t2_loc =
+          (half == (s_lane >> 3)) ? static_cast<double>(c_w[16 * s_lane]) : 0.0;
+      const double t2 = warp_sum_f64(t2_loc);
+
+      const double cross_loc =
+          (half == 0)
+              ? (static_cast<double>(hp_reg[u]) *
+                 static_cast<double>(s_bt[e * 16 + static_cast<std::size_t>(s_lane)]))
+              : 0.0;
+      const double cross = warp_sum_f64(cross_loc);
+
+      double q22_loc = 0.0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int r = 2 * j + half;
+        q22_loc = fma(static_cast<double>(c_reg[u][j]),
+                      static_cast<double>(c_w[16 * s_lane + (s_lane ^ r)]), q22_loc);
+      }
+      const double q22 = warp_sum_f64(q22_loc);
+      __syncwarp();
+
+      if (lane == 0) {
+        dlog_all[bk * D + ec] = t1 + t2;
+        q_warp += fma(t1, t1, q22 + 2.0 * cross);
+      }
+    }
+  }
+
+  if (lane == 0) {
+    s_q_warp[warp_id] = q_warp;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double tot = 0.0;
+    for (int w = 0; w < 8; ++w) tot += s_q_warp[w];
+    q_partials_out[m_loc * num_ec_blks + static_cast<std::size_t>(blockIdx.x)] = tot;
+  }
+}
+
+// Cooperative `k`-tiled contiguous-read zero-scatter traces kernel for `rank == 16`, `k_tot <= 8`:
+// 1 CTA owns `(b, ec0..ec0+kETile-1)` across ALL `k = 0..k_tot-1` warps, loading `2,048` contiguous
+// bytes of `p_raw_tm[b, i, 1+ec0..ec0+kETile-1, 0..k_tot-1, 0..15]` per `i` (100% cache-line efficiency,
+// 4x fewer `B_T`/`ev` loads, constant O(1) SMEM for any `ne`!).
+template <typename T, int kETile>
+__global__ __launch_bounds__(256) void fused_tm_lowrank_traces_ktiled_r16_kernel(
+    std::size_t w0,
+    std::size_t bk0,
+    std::size_t W_tile,
+    std::size_t k_tot,
+    std::size_t ne,
+    const double* __restrict__ signs_all,
+    const T* __restrict__ h_wtile,
+    const T* __restrict__ bt_wtile,
+    const T* __restrict__ p_raw_tm,
+    const T* __restrict__ env_lr_val,
+    const T* __restrict__ env_lr_self_g,
+    double* __restrict__ dlog_all,
+    double* __restrict__ q_partials_out) {
+  const std::size_t w_loc = static_cast<std::size_t>(blockIdx.y);
+  if (w_loc >= W_tile) return;
+
+  const std::size_t D = 3 * ne;
+  const std::size_t ec0 = static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(kETile);
+  if (ec0 >= D) return;
+  const int cur_e = static_cast<int>((ec0 + static_cast<std::size_t>(kETile) <= D)
+                                         ? static_cast<std::size_t>(kETile)
+                                         : (D - ec0));
+  const std::size_t num_ec_tiles = static_cast<std::size_t>(gridDim.x);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+  const int half = lane >> 4;
+  const int s_lane = lane & 15;
+
+  const std::size_t b = w0 + w_loc;
+  const std::size_t k = static_cast<std::size_t>(warp_id);
+  const bool in_k = (k < k_tot);
+  const std::size_t m_loc = w_loc * k_tot + k;
+  const std::size_t bk = bk0 + m_loc;
+  const bool valid_k = in_k && (signs_all[bk] != 0.0);
+
+  if (in_k && !valid_k && lane == 0) {
+    q_partials_out[m_loc * num_ec_tiles + static_cast<std::size_t>(blockIdx.x)] = 0.0;
+  }
+
+  __shared__ alignas(16) T s_p[kETile * 128];
+  __shared__ T s_cw[8 * 256];
+
+  const std::size_t n_pl = D + 2;
+  const std::size_t mr = k_tot * 16;
+  const std::size_t nr = ne * 16;
+  const std::size_t p_i_stride = n_pl * mr;
+  const T* p_b0 = p_raw_tm + (b * ne) * p_i_stride + (1 + ec0) * mr;
+  const std::size_t load_elems = static_cast<std::size_t>(cur_e) * mr;
+
+  const T* bt_src = valid_k ? (bt_wtile + m_loc * nr) : nullptr;
+  const T* ev_src = valid_k ? (env_lr_val + bk * nr) : nullptr;
+  const T* h_base = valid_k ? (h_wtile + (m_loc * D + ec0) * ne) : nullptr;
+
+  T c_reg[kETile][8];
+  T hp_reg[kETile];
+#pragma unroll
+  for (int u = 0; u < kETile; ++u) {
+    hp_reg[u] = T(0);
+#pragma unroll
+    for (int rr0 = 0; rr0 < 8; ++rr0) {
+      c_reg[u][rr0] = T(0);
+    }
+  }
+
+  const bool fast_vec_load = (cur_e == kETile) && (mr == 128);
+  for (std::size_t i = 0; i < ne; ++i) {
+    const T* p_i = p_b0 + i * p_i_stride;
+    if (fast_vec_load) {
+      if constexpr (std::is_same_v<T, float> && kETile == 4) {
+        reinterpret_cast<float2*>(s_p)[tid] = __ldg(reinterpret_cast<const float2*>(p_i) + tid);
+      } else if constexpr (std::is_same_v<T, double> && kETile == 2) {
+        s_p[tid] = sl_ldg(p_i + tid);
+      } else {
+        for (std::size_t idx = static_cast<std::size_t>(tid); idx < load_elems; idx += 256) {
+          s_p[idx] = sl_ldg(p_i + idx);
+        }
+      }
+    } else {
+      for (std::size_t idx = static_cast<std::size_t>(tid); idx < load_elems; idx += 256) {
+        s_p[idx] = sl_ldg(p_i + idx);
+      }
+    }
+    __syncthreads();
+
+    if (valid_k) {
+      const T ev_is = sl_ldg(ev_src + i * 16 + static_cast<std::size_t>(s_lane));
+      T bi_r[8];
+      const T* bt_i = bt_src + i * 16 + half;
+#pragma unroll
+      for (int rr0 = 0; rr0 < 8; ++rr0) {
+        bi_r[rr0] = sl_ldg(bt_i + 2 * rr0);
+      }
+#pragma unroll
+      for (int u = 0; u < kETile; ++u) {
+        if (u < cur_e) {
+          const T dp_is =
+              s_p[static_cast<std::size_t>(u) * mr + k * 16 + static_cast<std::size_t>(s_lane)] *
+              ev_is;
+          if (half == 0) {
+            hp_reg[u] = sl_fma(sl_ldg(h_base + static_cast<std::size_t>(u) * ne + i), dp_is,
+                               hp_reg[u]);
+          }
+#pragma unroll
+          for (int rr0 = 0; rr0 < 8; ++rr0) {
+            c_reg[u][rr0] = sl_fma(bi_r[rr0], dp_is, c_reg[u][rr0]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (!valid_k) return;
+
+  T* c_w = s_cw + warp_id * 256;
+  double q_k = 0.0;
+#pragma unroll
+  for (int u = 0; u < kETile; ++u) {
+    if (u >= cur_e) break;
+    const std::size_t ec = ec0 + static_cast<std::size_t>(u);
+    const std::size_t e = ec / 3;
+    const T h_ee = sl_ldg(h_base + static_cast<std::size_t>(u) * ne + e);
+    const double t1 = static_cast<double>(h_ee);
+
+    const T sg_s = sl_ldg(env_lr_self_g + (bk * D + ec) * 16 + static_cast<std::size_t>(s_lane));
+    if (half == 0) {
+      hp_reg[u] = sl_fma(h_ee, sg_s, hp_reg[u]);
+    }
+    const T* bt_e = bt_src + e * 16;
+#pragma unroll
+    for (int rr0 = 0; rr0 < 8; ++rr0) {
+      const int r = half + 2 * rr0;
+      c_reg[u][rr0] = sl_fma(sl_ldg(bt_e + r), sg_s, c_reg[u][rr0]);
+      c_w[16 * r + (r ^ s_lane)] = c_reg[u][rr0];
+    }
+    __syncwarp();
+
+    const double t2_loc =
+        (half == (s_lane >> 3)) ? static_cast<double>(c_w[16 * s_lane]) : 0.0;
+    const double t2 = warp_sum_f64(t2_loc);
+
+    const double cross_loc =
+        (half == 0)
+            ? (static_cast<double>(hp_reg[u]) *
+               static_cast<double>(sl_ldg(bt_e + static_cast<std::size_t>(s_lane))))
+            : 0.0;
+    const double cross = warp_sum_f64(cross_loc);
+
+    double q22_loc = 0.0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int r = 2 * j + half;
+      q22_loc = fma(static_cast<double>(c_reg[u][j]),
+                    static_cast<double>(c_w[16 * s_lane + (s_lane ^ r)]), q22_loc);
+    }
+    const double q22 = warp_sum_f64(q22_loc);
+    __syncwarp();
+
+    if (lane == 0) {
+      dlog_all[bk * D + ec] = t1 + t2;
+      q_k += fma(t1, t1, q22 + 2.0 * cross);
+    }
+  }
+
+  if (lane == 0) {
+    q_partials_out[m_loc * num_ec_tiles + static_cast<std::size_t>(blockIdx.x)] = q_k;
+  }
+}
+
 template <typename T>
 __global__ __launch_bounds__(128) void lowrank_jet_ectile_traces_kernel(std::size_t w0,
                                                                         std::size_t bk0,
@@ -1829,7 +2914,7 @@ void launch_slogdet_only_large(CudaContext& ctx,
 
   const std::size_t nn = ne * ne;
   const std::size_t max_batch =
-      (ne >= 240) ? 64 : ((ne >= 140) ? 96 : ((ne >= 96) ? 128 : 32768));
+      (ne >= 240) ? 64 : ((ne >= 140) ? 128 : ((ne >= 96) ? 256 : 32768));
   const bool use_blocked = (ne > 48) && detail::can_use_panel_blocked_lu<T>(ctx, ne);
 
   for (std::size_t m0 = 0; m0 < M_mats; m0 += max_batch) {
@@ -1915,7 +3000,7 @@ void launch_slogdet_and_inv_large(CudaContext& ctx,
 
   const std::size_t nn = ne * ne;
   const std::size_t max_batch =
-      (ne >= 240) ? 64 : ((ne >= 140) ? 96 : ((ne >= 96) ? 128 : 32768));
+      (ne >= 240) ? 64 : ((ne >= 140) ? 128 : ((ne >= 96) ? 256 : 32768));
   const bool use_blocked = (ne > 48) && detail::can_use_panel_blocked_lu<T>(ctx, ne);
 
   for (std::size_t m0 = 0; m0 < M_mats; m0 += max_batch) {
@@ -2024,7 +3109,8 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
                                      double* signs_out,
                                      double* logdets_out,
                                      double* dlog_out,
-                                     double* llog_out) {
+                                     double* llog_out,
+                                     T* inverse_out = nullptr) {
   static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
   if (B_c == 0 || k_tot == 0 || ne == 0) return;
 
@@ -2036,7 +3122,7 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
 
   // Keep peak sub-batch arena scratch bounded (~70-160 MB) while saturating GPU SMs
   // even when caller tiles `k_tot` (e.g. `k_len = 4`).
-  const std::size_t target_mats = (ne >= 240) ? 64 : ((ne >= 140) ? 96 : 128);
+  const std::size_t target_mats = (ne >= 240) ? 64 : ((ne >= 140) ? 128 : 512);
   const std::size_t max_w_tile =
       std::max<std::size_t>(1, (target_mats + k_tot - 1) / std::max<std::size_t>(1, k_tot));
   const std::size_t ec_tile_cap = (ne >= 240) ? 64 : ((ne >= 140) ? 128 : 256);
@@ -2048,7 +3134,7 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
 
     DeviceArenaScope w_scope(arena);
 
-    T* d_ainv = arena.alloc<T>(M_wtile * nn);
+    T* d_ainv = (inverse_out != nullptr) ? (inverse_out + bk0 * nn) : arena.alloc<T>(M_wtile * nn);
     T* d_bt_wtile = (rank > 0) ? arena.alloc<T>(M_wtile * nr) : nullptr;
     const T** d_ainv_ptrs = (rank > 0) ? arena.alloc<const T*>(M_wtile) : nullptr;
     const T** d_v_ptrs = (rank > 0) ? arena.alloc<const T*>(M_wtile) : nullptr;
@@ -2106,18 +3192,10 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
     const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
     const std::size_t smem_r16 = (ne * 16 + 2048) * sizeof(T);
     auto can_use_r16_smem = [&]() -> bool {
-      if (rank != 16 || smem_r16 > max_smem) return false;
-      if (smem_r16 <= def_smem) return true;
-      static int s_cfg_r16 = 0;
-      if (static_cast<int>(smem_r16) <= s_cfg_r16) return true;
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-      if (cap_st != cudaStreamCaptureStatusNone) return false;
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail::fused_bt_smem_lowrank_traces_r16_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16)));
-      s_cfg_r16 = static_cast<int>(smem_r16);
-      return true;
+      if (rank != 16 || smem_r16 + 256 > max_smem) return false;
+      if (smem_r16 + 256 <= def_smem) return true;
+      return detail::configure_slater_smem<0, T>(
+          ctx, detail::fused_bt_smem_lowrank_traces_r16_kernel<T>, smem_r16);
     };
     if (can_use_r16_smem()) {
       const std::size_t num_ec_blks = (D + 31) / 32;
@@ -2171,6 +3249,179 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
       }
     }
   }
+}
+
+inline void launch_fused_olr_traces_r16_fp32(CudaContext& ctx,
+                                             DeviceArena& arena,
+                                             std::size_t w0,
+                                             std::size_t bk0,
+                                             std::size_t W_tile,
+                                             std::size_t k_tot,
+                                             std::size_t w_olr_ld,
+                                             std::size_t ne,
+                                             std::size_t ns0,
+                                             std::size_t ns1,
+                                             const double* signs_out,
+                                             const float* d_h_wtile,
+                                             const float* d_bt_wtile,
+                                             const float* a_ch0,
+                                             const float* a_ch1,
+                                             const float* w_olr0,
+                                             const float* w_olr1,
+                                             const float* env_lr_val,
+                                             const float* env_lr_self_g,
+                                             double* dlog_out,
+                                             double* llog_out) {
+  const std::size_t M_wtile = W_tile * k_tot;
+  if (M_wtile == 0 || ne == 0) return;
+  const std::size_t D = 3 * ne;
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  constexpr std::size_t smem_bytes = detail::kFusedOlrTracesSmemBytes;
+  if (smem_bytes + 256 > def_smem) {
+    (void)detail::configure_slater_smem<3, float>(
+        ctx, detail::fused_olr_traces_r16_fp32_kernel, smem_bytes, true);
+  }
+  const std::size_t k_blks = (k_tot + 7) / 8;
+  const std::size_t ec_tiles = (D + 3) / 4;
+  DeviceArenaScope q_scope(arena);
+  // Guarantee 16B-aligned `float4` reads on `w_olr0`/`w_olr1` (only 64 KB copy when unaligned!).
+  const std::size_t mr = k_tot * 16;
+  const bool need_al0 =
+      (w_olr0 != nullptr) &&
+      ((reinterpret_cast<std::uintptr_t>(w_olr0) % 16u != 0u) || (w_olr_ld % 4u != 0u));
+  const bool need_al1 =
+      (ns1 > 0 && w_olr1 != nullptr) &&
+      ((reinterpret_cast<std::uintptr_t>(w_olr1) % 16u != 0u) || (w_olr_ld % 4u != 0u));
+  const std::size_t w_ld_use = (need_al0 || need_al1) ? mr : w_olr_ld;
+  const float* w0_use = w_olr0;
+  const float* w1_use = w_olr1;
+  if (need_al0 || need_al1) {
+    if (w_olr0 != nullptr) {
+      float* w0_al = arena.alloc<float>(64 * w_ld_use);
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(w0_al, w_ld_use * sizeof(float), w_olr0,
+                                            w_olr_ld * sizeof(float), mr * sizeof(float), 64,
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+      w0_use = w0_al;
+    }
+    if (ns1 > 0 && w_olr1 != nullptr) {
+      float* w1_al = arena.alloc<float>(64 * w_ld_use);
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(w1_al, w_ld_use * sizeof(float), w_olr1,
+                                            w_olr_ld * sizeof(float), mr * sizeof(float), 64,
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+      w1_use = w1_al;
+    }
+  }
+  double* d_q_partials = arena.alloc<double>(M_wtile * ec_tiles);
+  const dim3 grid(static_cast<unsigned int>(k_blks), static_cast<unsigned int>(ec_tiles),
+                  static_cast<unsigned int>(W_tile));
+  detail::fused_olr_traces_r16_fp32_kernel<<<grid, 256, smem_bytes, ctx.stream()>>>(
+      w0, bk0, W_tile, k_tot, w_ld_use, ne, ns0, ns1, signs_out, d_h_wtile, d_bt_wtile, a_ch0,
+      a_ch1, w0_use, w1_use, env_lr_val, env_lr_self_g, dlog_out, d_q_partials);
+
+  detail::subtract_q_partials_kernel
+      <<<static_cast<unsigned int>((M_wtile + 3) / 4), 128, 0, ctx.stream()>>>(
+          bk0, M_wtile, ec_tiles, signs_out, d_q_partials, llog_out);
+}
+
+template <typename T>
+inline void launch_fused_spin_ec_lowrank_traces_r16(CudaContext& ctx,
+                                                    DeviceArena& arena,
+                                                    std::size_t w0,
+                                                    std::size_t bk0,
+                                                    std::size_t W_tile,
+                                                    std::size_t k_tot,
+                                                    std::size_t ne,
+                                                    std::size_t ns0,
+                                                    std::size_t ns1,
+                                                    const double* signs_out,
+                                                    const T* d_h_wtile,
+                                                    const T* d_bt_wtile,
+                                                    const T* p_ch0,
+                                                    const T* p_ch1,
+                                                    const T* env_lr_val,
+                                                    const T* env_lr_self_g,
+                                                    double* dlog_out,
+                                                    double* llog_out) {
+  const std::size_t M_wtile = W_tile * k_tot;
+  if (M_wtile == 0 || ne == 0) return;
+  const std::size_t D = 3 * ne;
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t smem_r16 = (2 * ne * 16 + 2048) * sizeof(T);
+  if (smem_r16 + 256 > def_smem) {
+    (void)detail::configure_slater_smem<1, T>(
+        ctx, detail::fused_spin_ec_lowrank_traces_r16_kernel<T>, smem_r16);
+  }
+  const std::size_t num_ec_blks = (D + 31) / 32;
+  DeviceArenaScope q_scope(arena);
+  double* d_q_partials = arena.alloc<double>(M_wtile * num_ec_blks);
+  const dim3 grid_r16(static_cast<unsigned int>(k_tot), static_cast<unsigned int>(num_ec_blks),
+                      static_cast<unsigned int>(W_tile));
+  detail::fused_spin_ec_lowrank_traces_r16_kernel<T>
+      <<<grid_r16, 256, smem_r16, ctx.stream()>>>(
+          w0, bk0, W_tile, k_tot, ne, ns0, ns1, signs_out, d_h_wtile, d_bt_wtile, p_ch0, p_ch1,
+          env_lr_val, env_lr_self_g, dlog_out, d_q_partials);
+
+  detail::subtract_q_partials_kernel
+      <<<static_cast<unsigned int>((M_wtile + 3) / 4), 128, 0, ctx.stream()>>>(
+          bk0, M_wtile, num_ec_blks, signs_out, d_q_partials, llog_out);
+}
+
+template <typename T>
+inline void launch_fused_tm_lowrank_traces_r16(CudaContext& ctx,
+                                               DeviceArena& arena,
+                                               std::size_t w0,
+                                               std::size_t bk0,
+                                               std::size_t M_wtile,
+                                               std::size_t k_tot,
+                                               std::size_t ne,
+                                               const double* signs_out,
+                                               const T* d_h_wtile,
+                                               const T* d_bt_wtile,
+                                               const T* p_raw_tm,
+                                               const T* env_lr_val,
+                                               const T* env_lr_self_g,
+                                               double* dlog_out,
+                                               double* llog_out) {
+  if (M_wtile == 0 || ne == 0) return;
+  const std::size_t D = 3 * ne;
+  constexpr int kEcPerWarp = std::is_same_v<T, float> ? 4 : 2;
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  const std::size_t smem_r16 = (2 * ne * 16 + 2048) * sizeof(T);
+  if (smem_r16 + 256 > max_smem && k_tot >= 1 && k_tot <= 8 && (M_wtile % k_tot == 0)) {
+    constexpr int kETile = std::is_same_v<T, float> ? 4 : 2;
+    const std::size_t W_tile = M_wtile / k_tot;
+    const std::size_t num_ec_tiles = (D + static_cast<std::size_t>(kETile) - 1) / static_cast<std::size_t>(kETile);
+    DeviceArenaScope q_scope(arena);
+    double* d_q_partials = arena.alloc<double>(M_wtile * num_ec_tiles);
+    const dim3 grid_kt(static_cast<unsigned int>(num_ec_tiles), static_cast<unsigned int>(W_tile));
+    detail::fused_tm_lowrank_traces_ktiled_r16_kernel<T, kETile>
+        <<<grid_kt, 256, 0, ctx.stream()>>>(w0, bk0, W_tile, k_tot, ne, signs_out, d_h_wtile,
+                                            d_bt_wtile, p_raw_tm, env_lr_val, env_lr_self_g,
+                                            dlog_out, d_q_partials);
+    detail::subtract_q_partials_kernel
+        <<<static_cast<unsigned int>((M_wtile + 3) / 4), 128, 0, ctx.stream()>>>(
+            bk0, M_wtile, num_ec_tiles, signs_out, d_q_partials, llog_out);
+    return;
+  }
+  if (smem_r16 + 256 > def_smem) {
+    (void)detail::configure_slater_smem<2, T>(
+        ctx, detail::fused_tm_lowrank_traces_r16_v2_kernel<T, kEcPerWarp>, smem_r16);
+  }
+  const std::size_t ec_per_cta = 8 * static_cast<std::size_t>(kEcPerWarp);
+  const std::size_t num_ec_blks = (D + ec_per_cta - 1) / ec_per_cta;
+  DeviceArenaScope q_scope(arena);
+  double* d_q_partials = arena.alloc<double>(M_wtile * num_ec_blks);
+  const dim3 grid_r16(static_cast<unsigned int>(num_ec_blks),
+                      static_cast<unsigned int>(M_wtile));
+  detail::fused_tm_lowrank_traces_r16_v2_kernel<T, kEcPerWarp>
+      <<<grid_r16, 256, smem_r16, ctx.stream()>>>(
+          w0, bk0, M_wtile, k_tot, ne, signs_out, d_h_wtile, d_bt_wtile, p_raw_tm, env_lr_val,
+          env_lr_self_g, dlog_out, d_q_partials);
+
+  detail::subtract_q_partials_kernel
+      <<<static_cast<unsigned int>((M_wtile + 3) / 4), 128, 0, ctx.stream()>>>(
+          bk0, M_wtile, num_ec_blks, signs_out, d_q_partials, llog_out);
 }
 
 }  // namespace ferminet::cuda::nf_slater

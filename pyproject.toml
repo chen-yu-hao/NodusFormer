@@ -24,7 +24,7 @@ package-dir = {"" = "python"}
 
 [tool.setuptools.packages.find]
 where = ["python"]
-include = ["nodusformer*", "nodusformer_fde*", "nodusformer_relativistic*"]
+include = ["nodusformer*", "nodusformer_fde*", "nodusformer_relativistic*", "nodusformer_core_hole*"]
 
 [tool.pytest.ini_options]
 testpaths = [

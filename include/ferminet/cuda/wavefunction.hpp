@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <vector>
 
 #include "ferminet/cuda/buffer.hpp"
@@ -173,6 +174,46 @@ class GpuWavefunction {
                                   T* d_sign,
                                   T* d_log_abs) const = 0;
 
+  /// Whether this wavefunction provides an exact fast batched single-electron evaluator
+  /// (`eval_single_electron_batch`) for nonlocal ECP quadrature points.
+  virtual bool supports_single_electron_batch() const noexcept { return false; }
+
+  /// Evaluate exact `(sign(Psi(R')), ln|Psi(R')|)` for `total_moves` single-electron moves from
+  /// base walker batch `d_R_base` (`[B, 3 * N_e]`):
+  ///   - Moves are grouped into `num_groups` contiguous `(walker, electron)` ranges sorted by
+  ///     walker index: group `g in [0, num_groups)` owns moves `q in [d_group_q_offsets[g],
+  ///     d_group_q_offsets[g+1])` moving electron `d_group_elec[g]` of walker `d_group_walker[g]`.
+  ///   - Move `q in [0, total_moves)` belongs to group `d_move_group[q]` and places that electron
+  ///     at `d_move_pos_3[3 * q + 0..2]`.
+  ///   - Writes exact `(sign, ln|Psi|)` to `d_sign_out[0..total_moves-1]` and
+  ///     `d_log_abs_out[0..total_moves-1]`.
+  virtual void eval_single_electron_batch(CudaContext& ctx,
+                                          std::size_t B,
+                                          const T* d_R_base,
+                                          std::size_t num_groups,
+                                          std::size_t total_moves,
+                                          const int* d_group_walker,
+                                          const int* d_group_elec,
+                                          const int* d_group_q_offsets,
+                                          const int* d_move_group,
+                                          const T* d_move_pos_3,
+                                          T* d_sign_out,
+                                          T* d_log_abs_out) const {
+    (void)ctx;
+    (void)B;
+    (void)d_R_base;
+    (void)num_groups;
+    (void)total_moves;
+    (void)d_group_walker;
+    (void)d_group_elec;
+    (void)d_group_q_offsets;
+    (void)d_move_group;
+    (void)d_move_pos_3;
+    (void)d_sign_out;
+    (void)d_log_abs_out;
+    throw std::logic_error("GpuWavefunction::eval_single_electron_batch: not supported");
+  }
+
   // ---------------------------------------------------------------------------
   // 2. Batched Analytical Forward-Laplacian Jet (`Euclidean` & `metric_chol_LT`)
   //    & Fast 1st-Order Value+Gradient (`eval_val_grad_batch`) for MALA/GHMC
@@ -335,8 +376,12 @@ class GpuWavefunction {
 
  protected:
   enum Phase : std::size_t { Forward, Jet, Vjp, Pretrain };
-  static unsigned vjp_mode(const DeviceKfacStats<T>* stats, DeviceMatrixView<T> scores, const T* gradient) {
-    return (stats ? 4u : 0u) | (scores.empty() ? 0u : 2u) | (gradient ? 1u : 0u);
+  static unsigned vjp_mode(const DeviceKfacStats<T>* stats,
+                           DeviceMatrixView<T> scores,
+                           const T* gradient,
+                           bool reuse = false) {
+    return (reuse ? 8u : 0u) | (stats ? 4u : 0u) | (scores.empty() ? 0u : 2u) |
+           (gradient ? 1u : 0u);
   }
   // Learn from a real walker, with the exact model, precision and derivative outputs in use.
   // The singleton contributes to the answer once. All later chunks retain global walker indices.
@@ -370,8 +415,8 @@ class GpuWavefunction {
     capture_chunks_[phase][mode] = largest;
   }
   std::size_t workspace_budget_ = 0;
-  mutable std::array<std::array<std::size_t, 8>, 4> walker_bytes_{};
-  mutable std::array<std::array<std::size_t, 8>, 4> capture_chunks_{};
+  mutable std::array<std::array<std::size_t, 16>, 4> walker_bytes_{};
+  mutable std::array<std::array<std::size_t, 16>, 4> capture_chunks_{};
   mutable std::array<std::size_t, 4> last_chunks_{};
   std::size_t log_psi_chunk_size_ = 4096;
   std::size_t jet_chunk_size_ = 256;
