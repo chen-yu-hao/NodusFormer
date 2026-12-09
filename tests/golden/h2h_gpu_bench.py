@@ -548,7 +548,7 @@ def main() -> None:
   p.add_argument("--stages", default="parity,forward,energy,mcmc,train")
   p.add_argument("--optimizers", default="adam,kfac,spring")
   p.add_argument("--mala", action="store_true", help="Also benchmark 10-step UNR-MALA")
-  p.add_argument("--out", default="/data2/lyl/VMC/ferminet_cpp/tests/golden/data/gpu_h2h_rtx4090.jsonl")
+  p.add_argument("--out", default="tests/golden/data/gpu_h2h_rtx4090.jsonl")
   a = p.parse_args()
   t0 = time.time()
   rows = run_jax(a) if a.side == "jax" else run_cpp(a)

@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Must execute on cn64 with CUDA_VISIBLE_DEVICES=7 and taskset -c 0-7
-PY="/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3"
-GDIR="/data2/lyl/VMC/ferminet_cpp/tests/golden"
+PY="${PYTHON:-python3}"
+GDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 H2H="$GDIR/data/gpu_h2h_rtx4090.jsonl"
 CONV="$GDIR/data/gpu_convergence_rtx4090.jsonl"
 
-export CUDA_VISIBLE_DEVICES=7
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export JAX_DEFAULT_MATMUL_PRECISION=highest
-export TMPDIR=/scratch/lyl/ferminet_cpp_gpu7/tmp
-export OMP_NUM_THREADS=4
-export LD_LIBRARY_PATH="/home/xdy/software/cuda-11.8/lib64:/home/lyl/anaconda3/lib:${LD_LIBRARY_PATH:-}"
+export TMPDIR="${TMPDIR:-/tmp/ferminet_cpp_gpu_bench}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 
 mkdir -p -m 700 "$TMPDIR"
-rm -rf /scratch/lyl/ferminet_cpp_gpu7/h2h_gpu_cache /scratch/lyl/ferminet_cpp_gpu7/smoke*.jsonl
 rm -f "$H2H" "$CONV"
 
 run_h2h() {
@@ -117,5 +114,4 @@ run_conv fp32 Be      spring
 run_conv fp32 C_ccecp spring
 run_conv fp32 CH4     spring
 
-rm -rf /scratch/lyl/ferminet_cpp_gpu7/h2h_gpu_cache
 echo "=== ALL PHASE 4D GPU7 BENCHMARKS COMPLETED SUCCESSFULLY ==="

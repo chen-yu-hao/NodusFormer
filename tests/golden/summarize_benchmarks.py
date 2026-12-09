@@ -1,4 +1,4 @@
-#!/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3
+#!/usr/bin/env python3
 """Summarize h2h_pinned_28c.jsonl, h2h_pinned_56c.jsonl, and convergence_pinned_28c.jsonl."""
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-DATA = Path("/data2/lyl/VMC/ferminet_cpp/tests/golden/data")
+DATA = Path(__file__).resolve().parent / "data"
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:

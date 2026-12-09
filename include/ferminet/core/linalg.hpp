@@ -28,17 +28,21 @@ struct SlogdetResult {
 /// Set thread-local BLAS thread count (returns previous setting if MKL is active).
 int set_blas_threads_local(int num_threads) noexcept;
 
+/// Reference-counted single-thread BLAS guard helpers (safe for process-global backends like OpenBLAS).
+int acquire_blas_single_thread() noexcept;
+void release_blas_single_thread(int token) noexcept;
+
 /// RAII guard forcing single-threaded BLAS on the current thread (used inside walker loops).
 class ScopedBlasSingleThread {
  public:
-  ScopedBlasSingleThread() noexcept : prev_(set_blas_threads_local(1)) {}
-  ~ScopedBlasSingleThread() noexcept { set_blas_threads_local(prev_); }
+  ScopedBlasSingleThread() noexcept : token_(acquire_blas_single_thread()) {}
+  ~ScopedBlasSingleThread() noexcept { release_blas_single_thread(token_); }
 
   ScopedBlasSingleThread(const ScopedBlasSingleThread&) = delete;
   ScopedBlasSingleThread& operator=(const ScopedBlasSingleThread&) = delete;
 
  private:
-  int prev_;
+  int token_;
 };
 
 // -----------------------------------------------------------------------------

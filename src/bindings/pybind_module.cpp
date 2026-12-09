@@ -55,18 +55,130 @@ namespace {
 
 using F64Array = py::array_t<double, py::array::c_style | py::array::forcecast>;
 
-/// View a numpy array as `[rows, cols]` row-major matrix (zero-copy).
+/// View a numpy array as `[rows, cols]` row-major matrix (zero-copy after forcecast).
 core::ConstMatrixView as_matrix(const F64Array& a, std::size_t cols) {
+  if (cols == 0) throw std::invalid_argument("expected positive column width");
+  const py::ssize_t nd = a.ndim();
   const std::size_t n = static_cast<std::size_t>(a.size());
-  if (cols == 0 || n % cols != 0) throw std::invalid_argument("array size incompatible with expected width");
+  if (nd == 2) {
+    if (static_cast<std::size_t>(a.shape(1)) != cols) {
+      throw std::invalid_argument("2D array second dimension does not match expected width");
+    }
+  } else if (nd == 1) {
+    if (n % cols != 0) {
+      throw std::invalid_argument("1D array size incompatible with expected width");
+    }
+  } else {
+    throw std::invalid_argument("expected a 1D or 2D array");
+  }
   return core::ConstMatrixView(a.data(), n / cols, cols);
 }
 
-core::MatrixView<double> as_mut_matrix(F64Array& a, std::size_t cols) {
-  const std::size_t n = static_cast<std::size_t>(a.size());
-  if (cols == 0 || n % cols != 0) throw std::invalid_argument("array size incompatible with expected width");
-  return core::MatrixView<double>(a.mutable_data(), n / cols, cols);
-}
+/// RAII adapter for in-place `[B, cols]` walker arrays: rejects read-only or non-C-contiguous
+/// views (preventing silent `forcecast` copy discard), operates zero-copy on `float64`, and
+/// writes back in-place when given a C-contiguous writeable `float32` array.
+class InplaceWalkerBuffer {
+ public:
+  InplaceWalkerBuffer(py::array& arr, std::size_t cols) : cols_(cols) {
+    if (cols_ == 0) throw std::invalid_argument("expected positive column width");
+    if (!arr.writeable()) {
+      throw std::invalid_argument("walkers array must be writeable for in-place MCMC step");
+    }
+    if ((arr.flags() & py::array::c_style) == 0) {
+      throw std::invalid_argument("walkers array must be C-contiguous for in-place MCMC step");
+    }
+    const py::ssize_t nd = arr.ndim();
+    const std::size_t n = static_cast<std::size_t>(arr.size());
+    if (nd == 2) {
+      if (static_cast<std::size_t>(arr.shape(1)) != cols_) {
+        throw std::invalid_argument("2D walkers array second dimension does not match coord_dim");
+      }
+      rows_ = static_cast<std::size_t>(arr.shape(0));
+    } else if (nd == 1) {
+      if (n != cols_) {
+        throw std::invalid_argument("1D walkers array length does not match coord_dim");
+      }
+      rows_ = 1;
+    } else {
+      throw std::invalid_argument("walkers array must be 1D [D] or 2D [B, D]");
+    }
+
+    if (arr.dtype().is(py::dtype::of<double>())) {
+      f64_ptr_ = static_cast<double*>(arr.mutable_data());
+    } else if (arr.dtype().is(py::dtype::of<float>())) {
+      f32_ptr_ = static_cast<float*>(arr.mutable_data());
+      staging_.resize(rows_ * cols_);
+      for (std::size_t i = 0; i < staging_.size(); ++i) {
+        staging_[i] = static_cast<double>(f32_ptr_[i]);
+      }
+      f64_ptr_ = staging_.data();
+    } else {
+      throw std::invalid_argument("walkers array must have dtype float64 or float32");
+    }
+  }
+
+  core::MatrixView<double> view() noexcept {
+    return core::MatrixView<double>(f64_ptr_, rows_, cols_);
+  }
+
+  void commit() noexcept {
+    if (f32_ptr_ != nullptr) {
+      for (std::size_t i = 0; i < staging_.size(); ++i) {
+        f32_ptr_[i] = static_cast<float>(staging_[i]);
+      }
+    }
+  }
+
+ private:
+  std::size_t rows_ = 0;
+  std::size_t cols_ = 0;
+  double* f64_ptr_ = nullptr;
+  float* f32_ptr_ = nullptr;
+  std::vector<double> staging_;
+};
+
+/// RAII adapter for in-place flat parameter vectors (`AdamOptimizer.step`): rejects read-only
+/// or non-C-contiguous arrays, operates zero-copy on `float64`, and writes back in-place on `float32`.
+class InplaceParamBuffer {
+ public:
+  explicit InplaceParamBuffer(py::array& arr) : size_(static_cast<std::size_t>(arr.size())) {
+    if (!arr.writeable()) {
+      throw std::invalid_argument("params array must be writeable for in-place optimizer step");
+    }
+    if ((arr.flags() & py::array::c_style) == 0) {
+      throw std::invalid_argument("params array must be C-contiguous for in-place optimizer step");
+    }
+    if (arr.dtype().is(py::dtype::of<double>())) {
+      f64_ptr_ = static_cast<double*>(arr.mutable_data());
+    } else if (arr.dtype().is(py::dtype::of<float>())) {
+      f32_ptr_ = static_cast<float*>(arr.mutable_data());
+      staging_.resize(size_);
+      for (std::size_t i = 0; i < size_; ++i) {
+        staging_[i] = static_cast<double>(f32_ptr_[i]);
+      }
+      f64_ptr_ = staging_.data();
+    } else {
+      throw std::invalid_argument("params array must have dtype float64 or float32");
+    }
+  }
+
+  double* data() noexcept { return f64_ptr_; }
+  std::size_t size() const noexcept { return size_; }
+
+  void commit() noexcept {
+    if (f32_ptr_ != nullptr) {
+      for (std::size_t i = 0; i < size_; ++i) {
+        f32_ptr_[i] = static_cast<float>(staging_[i]);
+      }
+    }
+  }
+
+ private:
+  std::size_t size_ = 0;
+  double* f64_ptr_ = nullptr;
+  float* f32_ptr_ = nullptr;
+  std::vector<double> staging_;
+};
 
 F64Array vec_to_np(const std::vector<double>& v) {
   F64Array out(static_cast<py::ssize_t>(v.size()));
@@ -686,10 +798,11 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              }
              return out;
            })
-      .def("step", [](PyGpuSampler<T>& s, const PyGpuWavefunction<T>& w, F64Array walkers,
+      .def("step", [](PyGpuSampler<T>& s, const PyGpuWavefunction<T>& w, py::array walkers,
                       std::uint64_t seed, std::uint64_t step_idx) {
              const std::size_t D = s.sampler->system().coord_dim();
-             core::MatrixView<double> W = as_mut_matrix(walkers, D);
+             InplaceWalkerBuffer wbuf(walkers, D);
+             core::MatrixView<double> W = wbuf.view();
              const std::size_t B = W.rows();
              vmc::SamplerDiagnostics d;
              {
@@ -716,6 +829,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                d = s.sampler->step(*s.ctx, B, s.d_walkers.data(), s.state, lp, jf, seed, step_idx,
                                    true, false, vgf);
                download_to_f64(*s.ctx, s.d_walkers, B * D, W.data());
+               wbuf.commit();
              }
              py::dict r;
              r["pmove"] = d.pmove;
@@ -2090,13 +2204,15 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              return vmc::QmcSampler(c);
            }),
            py::arg("kernel") = "rwmh", py::arg("steps") = 10, py::arg("nuclear_scale") = true)
-      .def("step", [](const vmc::QmcSampler& s, const Wavefunction& wf, F64Array walkers, vmc::SamplerState& st,
+      .def("step", [](const vmc::QmcSampler& s, const Wavefunction& wf, py::array walkers, vmc::SamplerState& st,
                       std::uint64_t seed, std::uint64_t step) {
-             core::MatrixView<double> W = as_mut_matrix(walkers, walker_width(wf));
+             InplaceWalkerBuffer wbuf(walkers, walker_width(wf));
+             core::MatrixView<double> W = wbuf.view();
              vmc::SamplerDiagnostics d;
              {
                py::gil_scoped_release nogil;
                d = s.step(wf, W, st, seed, step);
+               wbuf.commit();
              }
              py::dict r;
              r["pmove"] = d.pmove;
@@ -2104,7 +2220,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              r["msjd"] = d.msjd;
              return r;
            }, py::arg("wf"), py::arg("walkers"), py::arg("state"), py::arg("seed") = 0, py::arg("step") = 0,
-           "In-place MCMC step on a C-contiguous float64 walkers array [B, 3*N_e]");
+           "In-place MCMC step on a writeable C-contiguous float64/float32 walkers array [B, 3*N_e]");
 
   // --------------------------------------------------------------------------- Loss
   py::class_<LossHolder>(m, "VmcLossEvaluator")
@@ -2152,10 +2268,20 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              return o;
            }),
            py::arg("num_params"), py::arg("lr") = 0.05, py::arg("lr_decay") = 1.0, py::arg("lr_delay") = 10000.0)
-      .def("step", [](opt::AdamOptimizer& o, F64Array params, F64Array grad) {
-        if (params.size() != grad.size()) throw std::invalid_argument("params/grad size mismatch");
-        return opt_stats_dict(o.step(params.mutable_data(), grad.data(), static_cast<std::size_t>(params.size())));
-      }, py::arg("params"), py::arg("grad"), "In-place Adam update of a float64 params array");
+      .def("step", [](opt::AdamOptimizer& o, py::array params, F64Array grad) {
+        InplaceParamBuffer pbuf(params);
+        if (pbuf.size() != static_cast<std::size_t>(grad.size())) {
+          throw std::invalid_argument("params/grad size mismatch");
+        }
+        opt::OptimizerStepStats st;
+        {
+          py::gil_scoped_release nogil;
+          st = o.step(pbuf.data(), grad.data(), pbuf.size());
+          pbuf.commit();
+        }
+        return opt_stats_dict(st);
+      }, py::arg("params"), py::arg("grad"),
+      "In-place Adam update of a writeable C-contiguous float64/float32 params array");
 
   py::class_<opt::KfacOptimizer>(m, "KfacOptimizer")
       .def(py::init([](const Wavefunction& wf, double lr, double damping, double norm_constraint) {

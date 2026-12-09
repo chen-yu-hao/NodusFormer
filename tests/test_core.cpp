@@ -1262,6 +1262,7 @@ void test_vjp_and_shared_interfaces() {
     ferminet::SystemSpec sys;
     sys.atoms = {ferminet::Atom("Li", 3, {0.0, 0.0, 0.0}),
                  ferminet::Atom("H",  1, {0.0, 0.0, 3.015})};
+    const int fails_before = g_failures;
     sys.nspins = {2, 2};
     CHECK_TRUE(sys.num_electrons() == 4 && sys.coord_dim() == 12 && sys.num_atoms() == 2);
 
@@ -1306,7 +1307,8 @@ void test_vjp_and_shared_interfaces() {
         CHECK_CLOSE(g_tilde[3 * e + b], g_fd_y, 1e-11, "Wavefunction PH L^T * grad");
       }
     }
-    CHECK_CLOSE(ph_jet.lap_log_abs, fd_ph_lap, 1e-10, "Wavefunction PH 1-pass Cholesky Tr(M H)");
+    // 4th-order central FD with h_y = 4e-3 has O(h_y^4) ~ 2.6e-10 truncation floor (matches Section 3 < 1e-9):
+    CHECK_CLOSE(ph_jet.lap_log_abs, fd_ph_lap, 1e-9, "Wavefunction PH 1-pass Cholesky Tr(M H)");
 
     // Verify `eval_param_grad` + `KfacBlockAccumulator` against parameter finite differences (< 1e-11):
     std::vector<double> theta(wf.num_params());
@@ -1335,8 +1337,10 @@ void test_vjp_and_shared_interfaces() {
     CHECK_CLOSE(se_state->current_psi.log_abs - p0.log_abs, r_se.log_abs, 1e-14,
                 "SingleElectron ratio vs accept");
 
-    std::printf("  [PASS] Wavefunction eval_param_grad (err=%.2e), KFAC (1,2) collector, "
-                "1-pass Cholesky PH, & single-electron hooks\n", ep_err);
+    if (g_failures == fails_before) {
+      std::printf("  [PASS] Wavefunction eval_param_grad (err=%.2e), KFAC (1,2) collector, "
+                  "1-pass Cholesky PH, & single-electron hooks\n", ep_err);
+    }
   }
 }
 

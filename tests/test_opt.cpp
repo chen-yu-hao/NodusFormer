@@ -11,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ferminet/core/arena.hpp"
@@ -1324,6 +1325,140 @@ void bench_optimizers() {
               us_small, ms_med, ms_lg);
 }
 
+void test_npy_and_npz_hardening() {
+  // 1. Fortran-order 2x3 matrix decoding (`[[1, 2, 3], [4, 5, 6]]` stored col-major `[1,4,2,5,3,6]`):
+  const std::string f_dict = "{'descr': '<f8', 'fortran_order': True, 'shape': (2, 3), }";
+  std::vector<std::uint8_t> f_npy(128, static_cast<std::uint8_t>(' '));
+  f_npy[0] = 0x93; std::memcpy(f_npy.data() + 1, "NUMPY", 5);
+  f_npy[6] = 1; f_npy[7] = 0; f_npy[8] = 118; f_npy[9] = 0;
+  std::memcpy(f_npy.data() + 10, f_dict.data(), f_dict.size());
+  f_npy[127] = '\n';
+  const double col_major[6] = {1.0, 4.0, 2.0, 5.0, 3.0, 6.0};
+  const auto* cm_bytes = reinterpret_cast<const std::uint8_t*>(col_major);
+  f_npy.insert(f_npy.end(), cm_bytes, cm_bytes + sizeof(col_major));
+  // Prepend 1 dummy byte to force unaligned odd offset:
+  std::vector<std::uint8_t> unaligned_buf{0xAB};
+  unaligned_buf.insert(unaligned_buf.end(), f_npy.begin(), f_npy.end());
+  const auto t_f = opt::decode_npy_to_f64(unaligned_buf.data() + 1, f_npy.size());
+  REQUIRE_TRUE(t_f.rank() == 2 && t_f.dim(0) == 2 && t_f.dim(1) == 3, "Fortran .npy shape");
+  REQUIRE_TRUE(t_f(0, 0) == 1.0 && t_f(0, 1) == 2.0 && t_f(0, 2) == 3.0 &&
+               t_f(1, 0) == 4.0 && t_f(1, 1) == 5.0 && t_f(1, 2) == 6.0,
+               "Fortran .npy col-major -> row-major transpose");
+
+  // 2. Unaligned `<i8` decoding:
+  const std::string i8_dict = "{'descr': '<i8', 'fortran_order': False, 'shape': (3,), }";
+  std::vector<std::uint8_t> i8_npy(129, static_cast<std::uint8_t>(' '));
+  i8_npy[0] = 0xAB;
+  i8_npy[1] = 0x93; std::memcpy(i8_npy.data() + 2, "NUMPY", 5);
+  i8_npy[7] = 1; i8_npy[8] = 0; i8_npy[9] = 118; i8_npy[10] = 0;
+  std::memcpy(i8_npy.data() + 11, i8_dict.data(), i8_dict.size());
+  i8_npy[128] = '\n';
+  const std::int64_t ivals[3] = {-7, 0, 42};
+  const auto* ibytes = reinterpret_cast<const std::uint8_t*>(ivals);
+  i8_npy.insert(i8_npy.end(), ibytes, ibytes + sizeof(ivals));
+  const auto t_i8 = opt::decode_npy_to_f64(i8_npy.data() + 1, i8_npy.size() - 1);
+  REQUIRE_TRUE(t_i8.size() == 3 && t_i8[0] == -7.0 && t_i8[1] == 0.0 && t_i8[2] == 42.0,
+               "Unaligned <i8 .npy decode");
+
+  // 3. Big-endian `>f8` and rank > 6 must throw cleanly:
+  std::vector<std::uint8_t> be_npy = f_npy;
+  const std::string be_dict = "{'descr': '>f8', 'fortran_order': False, 'shape': (2, 3), }";
+  std::memcpy(be_npy.data() + 10, be_dict.data(), be_dict.size());
+  bool threw_be = false;
+  try { (void)opt::decode_npy_to_f64(be_npy.data(), be_npy.size()); } catch (...) { threw_be = true; }
+  REQUIRE_TRUE(threw_be, "Big-endian .npy rejected");
+
+  std::vector<std::uint8_t> r7_npy(128, static_cast<std::uint8_t>(' '));
+  r7_npy[0] = 0x93; std::memcpy(r7_npy.data() + 1, "NUMPY", 5);
+  r7_npy[6] = 1; r7_npy[7] = 0; r7_npy[8] = 118; r7_npy[9] = 0;
+  const std::string r7_dict = "{'descr': '<f8', 'fortran_order': False, 'shape': (1,1,1,1,1,1,1), }";
+  std::memcpy(r7_npy.data() + 10, r7_dict.data(), r7_dict.size());
+  r7_npy[127] = '\n';
+  bool threw_r7 = false;
+  try { (void)opt::decode_npy_to_f64(r7_npy.data(), r7_npy.size()); } catch (...) { threw_r7 = true; }
+  REQUIRE_TRUE(threw_r7, "Rank > 6 .npy rejected");
+
+  // 4. Corrupt `.npz` with oversized central-directory `fn_len` must throw without OOB read:
+  const std::string bad_npz = "/tmp/ferminet_test_corrupt_fnlen.npz";
+  {
+    opt::CheckpointPayload p;
+    p.step = 1;
+    p.params = {1.0, 2.0};
+    opt::save_checkpoint_npz(bad_npz, p);
+    std::ifstream ifs(bad_npz, std::ios::binary | std::ios::ate);
+    std::vector<char> raw(static_cast<std::size_t>(ifs.tellg()));
+    ifs.seekg(0);
+    ifs.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+    for (std::size_t i = 0; i + 46 <= raw.size(); ++i) {
+      if (static_cast<unsigned char>(raw[i]) == 0x50 &&
+          static_cast<unsigned char>(raw[i + 1]) == 0x4B &&
+          static_cast<unsigned char>(raw[i + 2]) == 0x01 &&
+          static_cast<unsigned char>(raw[i + 3]) == 0x02) {
+        raw[i + 28] = static_cast<char>(0xFF);
+        raw[i + 29] = static_cast<char>(0xFF);
+        break;
+      }
+    }
+    std::ofstream ofs(bad_npz, std::ios::binary | std::ios::trunc);
+    ofs.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+  }
+  bool threw_npz = false;
+  try {
+    (void)opt::load_checkpoint_npz(bad_npz, 0, "", 0);
+  } catch (...) {
+    threw_npz = true;
+  }
+  std::remove(bad_npz.c_str());
+  REQUIRE_TRUE(threw_npz, "Corrupt .npz oversized fn_len rejected safely");
+
+  // 5. `slogdet` & `slogdet_and_inv` NaN detection for N = 1, 2:
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  core::Tensor<double> m1({1, 1}), inv1({1, 1});
+  m1(0, 0) = qnan;
+  const auto r1 = core::linalg::slogdet_and_inv(m1.matrix_view(), inv1.matrix_view());
+  REQUIRE_TRUE(r1.info < 0 && std::isnan(r1.sign) && std::isnan(r1.logabsdet),
+               "slogdet_and_inv N=1 NaN detected");
+  core::Tensor<double> m2({2, 2}), inv2({2, 2});
+  m2(0, 0) = 1.0; m2(0, 1) = qnan; m2(1, 0) = 0.0; m2(1, 1) = 1.0;
+  const auto r2a = core::linalg::slogdet(m2.matrix_view());
+  const auto r2b = core::linalg::slogdet_and_inv(m2.matrix_view(), inv2.matrix_view());
+  REQUIRE_TRUE(r2a.info < 0 && std::isnan(r2a.sign) && r2b.info < 0 && std::isnan(r2b.sign),
+               "slogdet & slogdet_and_inv N=2 NaN detected");
+
+  // 6. Concurrent host threads calling `parallel_for_walkers` on default `global_arena_pool()`:
+  auto worker = [](int id) {
+    for (int it = 0; it < 16; ++it) {
+      std::vector<double> out(32, 0.0);
+      core::parallel_for_walkers(32, 1234ULL + id, static_cast<std::uint64_t>(it),
+                                 [&](std::size_t w, core::Arena& a, core::PCG64& rng) {
+                                   double* buf = a.alloc<double>(256);
+                                   for (int k = 0; k < 256; ++k) buf[k] = rng.uniform_01();
+                                   out[w] = buf[0] + buf[255];
+                                 });
+      REQUIRE_TRUE(std::isfinite(out[0]) && std::isfinite(out[31]), "Concurrent arena output finite");
+    }
+  };
+  std::thread t1(worker, 1), t2(worker, 2), t3(worker, 3);
+  t1.join(); t2.join(); t3.join();
+
+  // 7. JSON parser hardening: trailing garbage rejected, \uXXXX + surrogate pairs & control escapes:
+  bool threw_trailing = false;
+  try {
+    (void)opt::FermiNetConfig::from_json("{\"batch_size\": 16} trailing");
+  } catch (...) {
+    threw_trailing = true;
+  }
+  REQUIRE_TRUE(threw_trailing, "JSON trailing garbage rejected");
+
+  const auto cfg_u = opt::FermiNetConfig::from_json(
+      "{\"log\": {\"save_path\": \"/tmp/\\u4e2d\\u6587\\t\\r\\n\\uD83D\\uDE80\"}}");
+  REQUIRE_TRUE(cfg_u.log.save_path == "/tmp/\xE4\xB8\xAD\xE6\x96\x87\t\r\n\xF0\x9F\x9A\x80",
+               "JSON \\uXXXX & UTF-16 surrogate pair decoded");
+  const auto cfg_rt = opt::FermiNetConfig::from_json(cfg_u.to_json());
+  REQUIRE_TRUE(cfg_rt.log.save_path == cfg_u.log.save_path,
+               "JSON escape round-trip preserves control chars & UTF-8");
+}
+
 }  // namespace
 
 int main() {
@@ -1351,6 +1486,7 @@ int main() {
   std::printf("[PASS] 7. EK-SPRING Traps A/B/C, +/-1 eigenbasis sign-flip invariance & geodesic\n");
 
   test_config_checkpoint_and_stats();
+  test_npy_and_npz_hardening();
   std::printf("[PASS] 8. FermiNetConfig (all 20 presets + JSON/CLI), init_electrons, .npz ckpt & stats\n");
 
   bench_optimizers();

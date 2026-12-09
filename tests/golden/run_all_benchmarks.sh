@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PY="/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3"
-GDIR="/data2/lyl/VMC/ferminet_cpp/tests/golden"
+PY="${PYTHON:-python3}"
+GDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 H2H28="$GDIR/data/h2h_pinned_28c.jsonl"
 H2H56="$GDIR/data/h2h_pinned_56c.jsonl"
 CONV="$GDIR/data/convergence_pinned_28c.jsonl"

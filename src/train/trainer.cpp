@@ -635,7 +635,7 @@ void Trainer::build_sampler() {
   const auto& mc = cfg_.mcmc;
   legacy_width_ = mc.move_width;
   sampler_state_ = vmc::init_sampler_state(cfg_.batch_size, mc.move_width);
-  if (mc.kernel == "legacy") return;
+  if (lower(mc.kernel) == "legacy") return;
 
   vmc::SamplerConfig sc;
   sc.kernel = sampler_kernel(mc.kernel);

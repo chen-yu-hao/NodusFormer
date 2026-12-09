@@ -863,19 +863,25 @@ __global__ void ghmc_shock_mean_dlp_kernel(std::size_t B,
                                            const T* sign_curr,
                                            const T* log_abs_curr,
                                            const double* log_psi_prev,
-                                           double* sum_dlp_out) {
+                                           double* sum_and_cnt_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   double v = 0.0;
+  double cnt = 0.0;
   if (b < B) {
     const double s = static_cast<double>(sign_curr[b]);
     const double la = static_cast<double>(log_abs_curr[b]);
     const double lp_c = (s == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : la;
     const double raw = lp_c - log_psi_prev[b];
-    if (isfinite(raw)) v = raw;
+    if (isfinite(raw)) {
+      v = raw;
+      cnt = 1.0;
+    }
   }
   const double w = warp_sum_f64_smp(v);
-  if ((threadIdx.x & 31) == 0 && w != 0.0) {
-    atomicAdd(sum_dlp_out, w);
+  const double wc = warp_sum_f64_smp(cnt);
+  if ((threadIdx.x & 31) == 0 && wc > 0.0) {
+    atomicAdd(sum_and_cnt_out + 0, w);
+    atomicAdd(sum_and_cnt_out + 1, wc);
   }
 }
 
@@ -886,13 +892,14 @@ __global__ void ghmc_shock_apply_kernel(std::size_t B,
                                         const T* sign_curr,
                                         const T* log_abs_curr,
                                         const double* log_psi_prev,
-                                        const double* sum_dlp_in,
+                                        const double* sum_and_cnt_in,
                                         std::uint64_t seed,
                                         std::uint64_t step_tag,
                                         double* mom_b_x_d) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B) return;
-  const double mean_dlp = (*sum_dlp_in) / static_cast<double>(B);
+  const double valid_cnt = sum_and_cnt_in[1];
+  const double mean_dlp = (valid_cnt > 0.0) ? (sum_and_cnt_in[0] / valid_cnt) : 0.0;
   double c_w = 0.0;
   if (has_prev_log_psi) {
     const double s = static_cast<double>(sign_curr[b]);
@@ -2195,7 +2202,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
   // Moving-node cross-step GHMC momentum shock absorber (zero host sync!)
   if (use_ghmc && state.momentum_valid && !reuse_cached_psi) {
-    double* d_sum_dlp = ctx.arena().alloc_zero<double>(1, ctx.stream());
+    double* d_sum_dlp = ctx.arena().alloc_zero<double>(2, ctx.stream());
     ghmc_shock_mean_dlp_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
         batch_size, state.d_sign.data(), state.d_log_abs.data(),
         state.d_log_psi_prev.data(), d_sum_dlp);
@@ -2207,9 +2214,6 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
   T* d_pos_before = nullptr;
   double* d_lp_before = nullptr;
-  save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, d_lp_curr, state.d_log_psi_prev.data());
-  state.has_prev_log_psi = true;
 
   if (scfg.compute_diagnostics) {
     d_pos_before = ctx.arena().alloc<T>(batch_size * D);
@@ -2434,9 +2438,11 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     }
   }
 
-  save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, d_lp_curr, state.d_log_psi_prev.data());
-  state.has_prev_log_psi = true;
+  if (use_ghmc) {
+    save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
+        batch_size, d_lp_curr, state.d_log_psi_prev.data());
+    state.has_prev_log_psi = true;
+  }
 
   if (scfg.compute_diagnostics) {
     const unsigned int diag_warp_blocks = static_cast<unsigned int>((batch_size + 3) / 4);

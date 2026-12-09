@@ -80,3 +80,54 @@ def test_explicit_empty_steps_and_walker_validation():
         fn(p.copy(), walkers)
         with pytest.raises(TypeError, match='params'):
             fn(None, walkers)
+
+
+def test_sampler_inplace_shape_and_negative_seed():
+    import pytest
+    import ferminet_cpp as fc
+
+    model = make_nodusformer((1, 1), [2.], device='cpu', num_layers=1, embed_dim=8,
+                             mlp_hidden_dims=[8], num_heads=1, heads_dim=4, qk_dim=2,
+                             determinants=2, lowrank_rank=2)
+    assert model.init(-1).ndim == 1
+    assert model.init(np.array([-1, -2], dtype=np.int32)).ndim == 1
+
+    sys_he = fc.SystemSpec([fc.Atom('He', 2, [0.0, 0.0, 0.0])], [1, 1])
+    wf = fc.FermiNetWavefunction(sys_he, hidden_dims=[(16, 8)], determinants=2)
+    sampler = fc.QmcSampler('rwmh', steps=4)
+
+    orig = np.random.default_rng(0).normal(size=(8, 6)).astype(np.float64)
+    pos64 = orig.copy()
+    st64 = fc.SamplerState(8, 0.2)
+    sampler.step(wf, pos64, st64, seed=42, step=1)
+    assert not np.array_equal(pos64, orig)
+
+    pos32 = orig.astype(np.float32)
+    st32 = fc.SamplerState(8, 0.2)
+    sampler.step(wf, pos32, st32, seed=42, step=1)
+    assert not np.array_equal(pos32, orig.astype(np.float32))
+
+    with pytest.raises(ValueError, match='C-contiguous'):
+        sampler.step(wf, np.zeros((16, 6), dtype=np.float64)[::2], st64, seed=42, step=2)
+
+    ro = orig.copy()
+    ro.flags.writeable = False
+    with pytest.raises(ValueError, match='writeable'):
+        sampler.step(wf, ro, st64, seed=42, step=2)
+
+    bad_2d = np.zeros((3, 4), dtype=np.float64)
+    with pytest.raises(ValueError, match='second dimension'):
+        wf.log_psi(bad_2d)
+    with pytest.raises(ValueError, match='second dimension'):
+        sampler.step(wf, bad_2d, st64, seed=42, step=2)
+
+    adam = fc.AdamOptimizer(4, lr=0.05)
+    p32 = np.ones(4, dtype=np.float32)
+    adam.step(p32, np.ones(4, dtype=np.float32))
+    assert not np.array_equal(p32, np.ones(4, dtype=np.float32))
+    p_ro = np.ones(4, dtype=np.float64)
+    p_ro.flags.writeable = False
+    with pytest.raises(ValueError, match='writeable'):
+        adam.step(p_ro, np.ones(4, dtype=np.float64))
+    with pytest.raises(ValueError, match='C-contiguous'):
+        adam.step(np.ones(8, dtype=np.float64)[::2], np.ones(4, dtype=np.float64))

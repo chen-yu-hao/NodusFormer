@@ -94,7 +94,7 @@ The public `nodusformer` factories use CUDA FP32 when the extension sees a GPU a
 ./build_cuda/ferminet_cli --preset=c_ccecp --device=cuda --precision=fp32 \
   --config.batch_size=1024 --config.optim.optimizer=spring --steps=750
 
-# 3. GPU stage-by-stage throughput benchmark (fp32 pedantic, tf32 Tensor Core, or fp64)
+# 3. GPU stage-by-stage throughput benchmark (fp32 IEEE FMA, pedantic_fp32, tf32 Tensor Core, or fp64)
 ./build_cuda/ferminet_cli --preset=ch4 --device=cuda --precision=fp32 --config.batch_size=4096 --benchmark
 ./build_cuda/ferminet_cli --preset=ch4 --device=cuda --precision=tf32 --config.batch_size=4096 --benchmark
 
@@ -175,7 +175,9 @@ Complete methodology, `FP64`/`FP32` parity across all 14 `(system, arch)` combin
 | **`Li` ($3e$, `-7.478060 Ha`)** | `400` STO-3G HF + `650` `P-SPRING` | `71.62 s` (`-7.47779 Ha`) | **`14.50 s` (`-7.47782 Ha`, `+0.24 mHa`)** | **`4.94×`** (`10.3×` faster pretrain) |
 | **`Be` ($4e$, `-14.66736 Ha`)** | `300` STO-3G HF + `550` `P-SPRING` | `55.59 s` (`-14.66604 Ha`) | **`12.23 s` (`-14.66680 Ha`, `+0.56 mHa`)** | **`4.55×`** |
 | **`C_ccecp` ($4e$, `-5.41751 Ha`)** | `750` `P-SPRING` (icosahedron-12 ECP) | `76.16 s` (`-5.41202 Ha`) | **`18.94 s` (`-5.41413 Ha`)** | **`4.02×`** (`1.60×` steady) |
-| **`CH4` ($10e$, `-40.5140 Ha`)** | `300` STO-3G HF + `350` `P-SPRING` | `69.40 s` (`-40.3160 Ha`) | **`31.81 s` (`-39.9904 Ha`)** | **`2.18×`** |
+| **`CH4` ($10e$, `-40.5140 Ha`)** | `300` STO-3G HF + `350` `P-SPRING`¹ | `69.40 s` (`-40.3160 Ha`) | **`31.81 s` (`-39.9904 Ha`)** | **`2.18×`** *(fixed-step wall)* |
+
+*(¹ Fixed `300` pretrain + `350` VMC step wall-clock comparison including XLA JIT compilation; at `350` steps on `10e` `CH4`, the two independent stochastic trajectories have not yet reached identical energy accuracy — see [`docs/gpu_benchmark_report.md`](docs/gpu_benchmark_report.md) §4 for steady-state step times and error bars.)*
 
 ### 3. Relativistic & Two-Component Spinor GPU Speedups (`NVIDIA H200` vs `28c` Xeon CPU)
 

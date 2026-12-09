@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -484,6 +486,9 @@ class JsonParser {
     skip_ws();
     JsonVal v = parse_value();
     skip_ws();
+    if (pos_ != s_.size()) {
+      throw std::invalid_argument("Unexpected trailing characters in JSON");
+    }
     return v;
   }
 
@@ -494,6 +499,42 @@ class JsonParser {
 
   char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
   char get() { return pos_ < s_.size() ? s_[pos_++] : '\0'; }
+
+  std::uint32_t parse_hex4() {
+    if (pos_ + 4 > s_.size()) {
+      throw std::invalid_argument("Truncated \\uXXXX escape in JSON string");
+    }
+    std::uint32_t code = 0;
+    for (int i = 0; i < 4; ++i) {
+      const char ch = s_[pos_++];
+      code <<= 4U;
+      if (ch >= '0' && ch <= '9') code |= static_cast<std::uint32_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') code |= static_cast<std::uint32_t>(10 + (ch - 'a'));
+      else if (ch >= 'A' && ch <= 'F') code |= static_cast<std::uint32_t>(10 + (ch - 'A'));
+      else throw std::invalid_argument("Invalid hex digit in \\uXXXX JSON escape");
+    }
+    return code;
+  }
+
+  static void append_utf8(std::string& out, std::uint32_t cp) {
+    if (cp <= 0x7FU) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFU) {
+      out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+      out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0xFFFFU) {
+      out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+      out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+      out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else if (cp <= 0x10FFFFU) {
+      out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+      out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+      out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+      out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+      throw std::invalid_argument("Unicode codepoint out of range in JSON escape");
+    }
+  }
 
   JsonVal parse_value() {
     skip_ws();
@@ -518,15 +559,38 @@ class JsonParser {
       const char c = get();
       if (c == '"') return out;
       if (c == '\\') {
+        if (pos_ >= s_.size()) throw std::invalid_argument("Unterminated escape in JSON string");
         const char esc = get();
         switch (esc) {
           case '"': out.push_back('"'); break;
           case '\\': out.push_back('\\'); break;
           case '/': out.push_back('/'); break;
+          case 'b': out.push_back('\b'); break;
+          case 'f': out.push_back('\f'); break;
           case 'n': out.push_back('\n'); break;
           case 'r': out.push_back('\r'); break;
           case 't': out.push_back('\t'); break;
-          default: out.push_back(esc); break;
+          case 'u': {
+            std::uint32_t cp = parse_hex4();
+            if (cp >= 0xD800U && cp <= 0xDBFFU) {
+              if (pos_ + 6 <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                pos_ += 2;
+                const std::uint32_t low = parse_hex4();
+                if (low < 0xDC00U || low > 0xDFFFU) {
+                  throw std::invalid_argument("Invalid UTF-16 low surrogate in JSON \\u escape");
+                }
+                cp = 0x10000U + (((cp - 0xD800U) << 10U) | (low - 0xDC00U));
+              } else {
+                throw std::invalid_argument("Unpaired UTF-16 high surrogate in JSON \\u escape");
+              }
+            } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
+              throw std::invalid_argument("Unpaired UTF-16 low surrogate in JSON \\u escape");
+            }
+            append_utf8(out, cp);
+            break;
+          }
+          default:
+            throw std::invalid_argument(std::string("Invalid JSON string escape \\") + esc);
         }
       } else {
         out.push_back(c);
@@ -622,11 +686,25 @@ class JsonParser {
 
 std::string json_escape(const std::string& s) {
   std::string out = "\"";
-  for (char c : s) {
-    if (c == '"') out += "\\\"";
-    else if (c == '\\') out += "\\\\";
-    else if (c == '\n') out += "\\n";
-    else out.push_back(c);
+  for (unsigned char uc : s) {
+    switch (uc) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (uc < 0x20U) {
+          char hex_buf[8];
+          std::snprintf(hex_buf, sizeof(hex_buf), "\\u%04x", static_cast<unsigned int>(uc));
+          out += hex_buf;
+        } else {
+          out.push_back(static_cast<char>(uc));
+        }
+        break;
+    }
   }
   out.push_back('"');
   return out;

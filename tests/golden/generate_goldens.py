@@ -1,13 +1,13 @@
-#!/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3
+#!/usr/bin/env python3
 """Generate deterministic IEEE-754 float64 golden reference test cases for ferminet_cpp.
 
 Usage:
-  JAX_PLATFORMS=cpu /home/lyl/anaconda3/envs/ferminet-gpu/bin/python3 \
-      /data2/lyl/VMC/ferminet_cpp/tests/golden/generate_goldens.py
+  JAX_PLATFORMS=cpu python3 \
+      tests/golden/generate_goldens.py
 
-Reads `/data2/lyl/VMC/ferminet` strictly read-only with `jax_enable_x64=True`
+Reads `$FERMINET_ROOT` (or installed `ferminet`) strictly read-only with `jax_enable_x64=True`
 and writes deterministic golden reference cases to:
-  `/data2/lyl/VMC/ferminet_cpp/tests/golden/data/`
+  `tests/golden/data/`
 
 Each case `<name>` exports three files:
   - `<name>.bin`: contiguous little-endian IEEE-754 float64 (`<f8`) array blob
@@ -28,8 +28,9 @@ from typing import Any, Dict, List, Sequence, Tuple
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 os.environ.setdefault("JAX_ENABLE_X64", "1")
 
-FERMINET_ROOT = "/data2/lyl/VMC/ferminet"
-if FERMINET_ROOT not in sys.path:
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FERMINET_ROOT = os.environ.get("FERMINET_ROOT", "")
+if FERMINET_ROOT and FERMINET_ROOT not in sys.path:
   sys.path.insert(0, FERMINET_ROOT)
 
 import jax
@@ -53,7 +54,7 @@ from ferminet.optimizers import spring as spring_opt  # noqa: E402
 from ferminet.utils import pseudopotential as pp_utils  # noqa: E402
 
 
-OUT_DIR = Path("/data2/lyl/VMC/ferminet_cpp/tests/golden/data")
+OUT_DIR = REPO_ROOT / "tests" / "golden" / "data"
 
 
 def _path_to_str(path: Tuple[Any, ...]) -> str:

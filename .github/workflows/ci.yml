@@ -1,0 +1,51 @@
+name: CI (CPU C++17 & Python)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-build-and-test:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system C++ & BLAS/LAPACK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libopenblas-dev liblapack-dev libeigen3-dev
+
+      - name: Install Python build & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pybind11>=2.12" numpy pytest setuptools
+          python -m pip install --no-build-isolation --no-deps -e .
+
+      - name: Configure & build ferminet_cpp (CPU + pybind11)
+        run: |
+          cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFERMINET_ENABLE_NATIVE_ARCH=OFF \
+            -DFERMINET_PYTHON_EXECUTABLE="$(which python)"
+          cmake --build build -j"$(nproc)"
+
+      - name: Run C++ & Python CTest unit suites
+        run: |
+          ctest --test-dir build --output-on-failure \
+            -E "test_train_e2e|test_relativistic"
+
+      - name: Run native NodusFormer pytest suite
+        run: |
+          PYTHONPATH="$PWD/build/python:$PWD/python" pytest python/nodusformer/tests/test_nodusformer_native.py -v

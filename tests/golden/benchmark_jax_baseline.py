@@ -1,4 +1,4 @@
-#!/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3
+#!/usr/bin/env python3
 """Clean, reproducible JAX CPU wall-clock baseline benchmarks for ferminet.
 
 Separates first-call XLA JIT compilation overhead from warmed-up steady-state
@@ -12,10 +12,10 @@ execution latency (ms/call) and throughput (walkers/sec) across:
      plus standalone optimizer step (Adam & SPRING) for exact bottleneck attribution.
 
 Usage:
-  JAX_PLATFORMS=cpu /home/lyl/anaconda3/envs/ferminet-gpu/bin/python3 \
-      /data2/lyl/VMC/ferminet_cpp/tests/golden/benchmark_jax_baseline.py \
+  JAX_PLATFORMS=cpu python3 \
+      tests/golden/benchmark_jax_baseline.py \
       --dtype float64 \
-      --out /data2/lyl/VMC/ferminet_cpp/tests/golden/data/jax_bench_f64.json
+      --out tests/golden/data/jax_bench_f64.json
 """
 
 from __future__ import annotations
@@ -32,8 +32,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
-FERMINET_ROOT = "/data2/lyl/VMC/ferminet"
-if FERMINET_ROOT not in sys.path:
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FERMINET_ROOT = os.environ.get("FERMINET_ROOT", "")
+if FERMINET_ROOT and FERMINET_ROOT not in sys.path:
   sys.path.insert(0, FERMINET_ROOT)
 
 
@@ -54,7 +55,7 @@ def _parse_args() -> argparse.Namespace:
   p.add_argument(
       "--out",
       type=str,
-      default="/data2/lyl/VMC/ferminet_cpp/tests/golden/data/jax_bench_f64.json",
+      default="tests/golden/data/jax_bench_f64.json",
   )
   return p.parse_args()
 

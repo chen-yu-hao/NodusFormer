@@ -3,6 +3,8 @@
 #include "src/cuda/net_common.cuh"
 
 #include <algorithm>
+#include <mutex>
+#include <vector>
 #include <cmath>
 #include <cstddef>
 #include <type_traits>
@@ -75,26 +77,57 @@ inline void configure_attn_kernel_smem(int device_id,
                                        std::size_t smem_bytes,
                                        std::size_t default_smem,
                                        cudaStream_t stream) {
-  static thread_local int last_dev = -1;
-  static thread_local std::size_t max_dyn_set = 0;
-  if (last_dev == device_id && (smem_bytes <= default_smem || smem_bytes <= max_dyn_set)) {
-    return;
+  int cur_dev = -1;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != device_id) {
+    FERMINET_CUDA_CHECK(cudaSetDevice(device_id));
   }
+
+  static std::mutex s_mu;
+  static std::vector<std::size_t> s_max_dyn_per_dev;
+  static std::vector<std::size_t> s_static_smem_per_dev;
+  static std::vector<bool> s_carveout_set;
+  const std::size_t dev_idx = static_cast<std::size_t>(std::max(device_id, 0));
+  {
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (dev_idx < s_carveout_set.size() && s_carveout_set[dev_idx]) {
+      const std::size_t def_dyn =
+          (default_smem > s_static_smem_per_dev[dev_idx])
+              ? (default_smem - s_static_smem_per_dev[dev_idx])
+              : 0;
+      if (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn_per_dev[dev_idx]) {
+        return;
+      }
+    }
+  }
+
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess ||
       cap != cudaStreamCaptureStatusNone) {
     return;
   }
-  if (last_dev != device_id) {
+
+  std::lock_guard<std::mutex> lk(s_mu);
+  if (dev_idx >= s_carveout_set.size()) {
+    s_carveout_set.resize(dev_idx + 1, false);
+    s_static_smem_per_dev.resize(dev_idx + 1, 0);
+    s_max_dyn_per_dev.resize(dev_idx + 1, 0);
+  }
+  if (!s_carveout_set[dev_idx]) {
+    cudaFuncAttributes attr{};
+    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+    s_static_smem_per_dev[dev_idx] = attr.sharedSizeBytes;
     (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
-    last_dev = device_id;
-    max_dyn_set = 0;
+    s_carveout_set[dev_idx] = true;
   }
-  if (smem_bytes > default_smem && smem_bytes > max_dyn_set) {
+  const std::size_t def_dyn =
+      (default_smem > s_static_smem_per_dev[dev_idx])
+          ? (default_smem - s_static_smem_per_dev[dev_idx])
+          : 0;
+  if (smem_bytes > def_dyn && smem_bytes > s_max_dyn_per_dev[dev_idx]) {
     FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    max_dyn_set = smem_bytes;
+    s_max_dyn_per_dev[dev_idx] = smem_bytes;
   }
 }
 

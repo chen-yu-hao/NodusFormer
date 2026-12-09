@@ -6720,17 +6720,21 @@ void GpuNodusFormer<T>::invalidate_log_psi_graphs() const noexcept {
     bk.bc = 0;
     bk.last_use = 0;
   }
-  for (int i = 0; i < kNumDirectSlots; ++i) {
-    if (val_grad_direct_slots_[i].exec != nullptr) {
-      (void)cudaGraphExecDestroy(val_grad_direct_slots_[i].exec);
-      val_grad_direct_slots_[i].exec = nullptr;
+  for (int b = 0; b < kNumValGradBuckets; ++b) {
+    auto& bk = val_grad_buckets_[b];
+    for (int i = 0; i < kNumDirectSlots; ++i) {
+      if (bk.direct_slots[i].exec != nullptr) {
+        (void)cudaGraphExecDestroy(bk.direct_slots[i].exec);
+        bk.direct_slots[i].exec = nullptr;
+      }
+      bk.direct_slots[i].r_ptr = nullptr;
+      bk.direct_slots[i].s_ptr = nullptr;
+      bk.direct_slots[i].l_ptr = nullptr;
+      bk.direct_slots[i].g_ptr = nullptr;
     }
-    val_grad_direct_slots_[i].r_ptr = nullptr;
-    val_grad_direct_slots_[i].s_ptr = nullptr;
-    val_grad_direct_slots_[i].l_ptr = nullptr;
-    val_grad_direct_slots_[i].g_ptr = nullptr;
+    bk.bc = 0;
+    bk.last_use = 0;
   }
-  val_grad_graph_bc_ = 0;
 }
 
 template <typename T>
@@ -7179,6 +7183,43 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
   }
 }
 
+namespace {
+
+/// RAII guard for CUDA stream capture: guarantees `cudaStreamEndCapture` + `cudaGraphDestroy`
+/// on stack unwinding so an exception inside capture never leaves `ctx.stream()` poisoned.
+class ScopedStreamCapture {
+ public:
+  explicit ScopedStreamCapture(cudaStream_t s) : stream_(s), active_(true) {
+    FERMINET_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+  }
+
+  cudaGraph_t finish() {
+    cudaGraph_t graph = nullptr;
+    active_ = false;
+    FERMINET_CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+    return graph;
+  }
+
+  ~ScopedStreamCapture() noexcept {
+    if (active_ && stream_ != nullptr) {
+      cudaGraph_t abandoned = nullptr;
+      (void)cudaStreamEndCapture(stream_, &abandoned);
+      if (abandoned != nullptr) {
+        (void)cudaGraphDestroy(abandoned);
+      }
+    }
+  }
+
+  ScopedStreamCapture(const ScopedStreamCapture&) = delete;
+  ScopedStreamCapture& operator=(const ScopedStreamCapture&) = delete;
+
+ private:
+  cudaStream_t stream_ = nullptr;
+  bool active_ = false;
+};
+
+}  // namespace
+
 template <typename T>
 void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
                                            std::size_t B_c,
@@ -7186,6 +7227,7 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
                                            T* d_sign_c,
                                            T* d_log_abs_c) const {
   if (B_c == 0) return;
+  ctx.bind_device();
 
   cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
   FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_status));
@@ -7231,6 +7273,9 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
       eval_log_psi_chunk_impl(ctx, ctx.arena(), B_c, d_R_c, d_sign_c, d_log_abs_c);
       return;
     }
+    if (bk.bc != 0 && bk.stream != nullptr && bk.stream != ctx.stream()) {
+      FERMINET_CUDA_CHECK(cudaDeviceSynchronize());
+    }
     for (int i = 0; i < kNumDirectSlots; ++i) {
       if (bk.direct_slots[i].exec != nullptr) {
         (void)cudaGraphExecDestroy(bk.direct_slots[i].exec);
@@ -7244,20 +7289,26 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
       (void)cudaGraphExecDestroy(bk.staging_exec);
       bk.staging_exec = nullptr;
     }
+    bk.bc = 0;
+    // Warm all optional output paths (`d_sign_c` & `d_log_abs_c` non-null) so later captures
+    // never trigger a new `bk.arena` slab `cudaMalloc` inside `cudaStreamBeginCapture`.
+    DeviceArenaScope warm_io_scope(ctx.arena());
+    T* warm_sign = (d_sign_c != nullptr) ? d_sign_c : ctx.arena().template alloc<T>(B_c);
+    T* warm_log = (d_log_abs_c != nullptr) ? d_log_abs_c : ctx.arena().template alloc<T>(B_c);
+    eval_log_psi_chunk_impl(ctx, bk.arena, B_c, d_R_c, warm_sign, warm_log);
     bk.stream = ctx.stream();
     bk.prec = prec;
     bk.bc = B_c;
     bk.state = s_idx;
     bk.scale = s_scale;
     bk.last_use = ++log_psi_lru_tick_;
-    eval_log_psi_chunk_impl(ctx, bk.arena, B_c, d_R_c, d_sign_c, d_log_abs_c);
     return;
   }
 
   auto& bk = log_psi_buckets_[b_idx];
   bk.last_use = ++log_psi_lru_tick_;
 
-  // Fast path #1: hit one of the 4 zero-copy direct pointer CUDA Graph slots (`0` `cudaMemcpyAsync`!)
+  // Fast path #1: hit one of the zero-copy direct pointer CUDA Graph slots (`0` `cudaMemcpyAsync`!)
   for (int i = 0; i < kNumDirectSlots; ++i) {
     const auto& slot = bk.direct_slots[i];
     if (slot.exec != nullptr && slot.r_ptr == d_R_c && slot.s_ptr == d_sign_c &&
@@ -7272,11 +7323,14 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
     auto& slot = bk.direct_slots[i];
     if (slot.exec == nullptr) {
       cudaGraph_t graph = nullptr;
-      FERMINET_CUDA_CHECK(cudaStreamBeginCapture(ctx.stream(), cudaStreamCaptureModeThreadLocal));
-      eval_log_psi_chunk_impl(ctx, bk.arena, B_c, d_R_c, d_sign_c, d_log_abs_c);
-      FERMINET_CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &graph));
-      FERMINET_CUDA_CHECK(cudaGraphInstantiate(&slot.exec, graph, nullptr, nullptr, 0));
-      FERMINET_CUDA_CHECK(cudaGraphDestroy(graph));
+      {
+        ScopedStreamCapture cap(ctx.stream());
+        eval_log_psi_chunk_impl(ctx, bk.arena, B_c, d_R_c, d_sign_c, d_log_abs_c);
+        graph = cap.finish();
+      }
+      const cudaError_t inst_err = cudaGraphInstantiate(&slot.exec, graph, nullptr, nullptr, 0);
+      (void)cudaGraphDestroy(graph);
+      FERMINET_CUDA_CHECK(inst_err);
       slot.r_ptr = d_R_c;
       slot.s_ptr = d_sign_c;
       slot.l_ptr = d_log_abs_c;
@@ -7285,18 +7339,21 @@ void GpuNodusFormer<T>::eval_log_psi_chunk(CudaContext& ctx,
     }
   }
 
-  // Fallback path #3 (5th+ distinct pointer triple with identical `B_c`):
+  // Fallback path #3 (distinct pointer triple beyond direct slots with identical `B_c`):
   if (bk.staging_exec == nullptr) {
     bk.staging_R.resize(B_c * D, false);
     bk.staging_sign.resize(B_c, false);
     bk.staging_log.resize(B_c, false);
     cudaGraph_t graph = nullptr;
-    FERMINET_CUDA_CHECK(cudaStreamBeginCapture(ctx.stream(), cudaStreamCaptureModeThreadLocal));
-    eval_log_psi_chunk_impl(ctx, bk.arena, B_c, bk.staging_R.data(), bk.staging_sign.data(),
-                            bk.staging_log.data());
-    FERMINET_CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &graph));
-    FERMINET_CUDA_CHECK(cudaGraphInstantiate(&bk.staging_exec, graph, nullptr, nullptr, 0));
-    FERMINET_CUDA_CHECK(cudaGraphDestroy(graph));
+    {
+      ScopedStreamCapture cap(ctx.stream());
+      eval_log_psi_chunk_impl(ctx, bk.arena, B_c, bk.staging_R.data(), bk.staging_sign.data(),
+                              bk.staging_log.data());
+      graph = cap.finish();
+    }
+    const cudaError_t inst_err = cudaGraphInstantiate(&bk.staging_exec, graph, nullptr, nullptr, 0);
+    (void)cudaGraphDestroy(graph);
+    FERMINET_CUDA_CHECK(inst_err);
   }
 
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(bk.staging_R.data(), d_R_c, B_c * D * sizeof(T),
@@ -8504,6 +8561,7 @@ void GpuNodusFormer<T>::eval_val_grad_chunk(CudaContext& ctx,
     return;
   }
   if (B_c == 0) return;
+  ctx.bind_device();
 
   const bool iso_or_null_envs =
       (lay_.env_1e_spec.cfg.kind == net::EnvelopeKind::kIsotropic ||
@@ -8523,33 +8581,69 @@ void GpuNodusFormer<T>::eval_val_grad_chunk(CudaContext& ctx,
   const std::size_t s_idx = (this->active_state() < lay_.num_states) ? this->active_state() : 0;
   const double s_scale = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
   const MatmulPrecision prec = ctx.matmul_precision();
-  const bool key_match = (val_grad_graph_stream_ == ctx.stream() && val_grad_graph_prec_ == prec &&
-                          val_grad_graph_bc_ == B_c && val_grad_graph_state_ == s_idx &&
-                          val_grad_graph_scale_ == s_scale);
 
-  if (!key_match) {
-    for (int i = 0; i < kNumDirectSlots; ++i) {
-      if (val_grad_direct_slots_[i].exec != nullptr) {
-        (void)cudaGraphExecDestroy(val_grad_direct_slots_[i].exec);
-        val_grad_direct_slots_[i].exec = nullptr;
-      }
-      val_grad_direct_slots_[i].r_ptr = nullptr;
-      val_grad_direct_slots_[i].s_ptr = nullptr;
-      val_grad_direct_slots_[i].l_ptr = nullptr;
-      val_grad_direct_slots_[i].g_ptr = nullptr;
+  int b_idx = -1;
+  for (int b = 0; b < kNumValGradBuckets; ++b) {
+    const auto& bk = val_grad_buckets_[b];
+    if (bk.bc == B_c && bk.stream == ctx.stream() && bk.prec == prec && bk.state == s_idx &&
+        bk.scale == s_scale) {
+      b_idx = b;
+      break;
     }
-    val_grad_graph_stream_ = ctx.stream();
-    val_grad_graph_prec_ = prec;
-    val_grad_graph_bc_ = B_c;
-    val_grad_graph_state_ = s_idx;
-    val_grad_graph_scale_ = s_scale;
-    eval_val_grad_chunk_impl(ctx, val_grad_graph_arena_, B_c, d_R_c, d_sign_c, d_log_abs_c,
-                             d_grad_c, nullptr);
+  }
+
+  if (b_idx < 0) {
+    int victim = 0;
+    for (int b = 0; b < kNumValGradBuckets; ++b) {
+      if (val_grad_buckets_[b].bc == 0) {
+        victim = b;
+        break;
+      }
+      if (val_grad_buckets_[b].last_use < val_grad_buckets_[victim].last_use) {
+        victim = b;
+      }
+    }
+    auto& bk = val_grad_buckets_[victim];
+    const auto bytes_per_walker = this->walker_bytes_[this->Jet][2];
+    const auto graph_budget = bk.arena.reusable_bytes() + ctx.free_and_total_vram().first / 2;
+    if (bytes_per_walker && B_c > graph_budget / bytes_per_walker) {
+      DeviceArenaScope scope(ctx.arena());
+      eval_val_grad_chunk_impl(ctx, ctx.arena(), B_c, d_R_c, d_sign_c, d_log_abs_c, d_grad_c,
+                               nullptr);
+      return;
+    }
+    if (bk.bc != 0 && bk.stream != nullptr && bk.stream != ctx.stream()) {
+      FERMINET_CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    for (int i = 0; i < kNumDirectSlots; ++i) {
+      if (bk.direct_slots[i].exec != nullptr) {
+        (void)cudaGraphExecDestroy(bk.direct_slots[i].exec);
+        bk.direct_slots[i].exec = nullptr;
+      }
+      bk.direct_slots[i].r_ptr = nullptr;
+      bk.direct_slots[i].s_ptr = nullptr;
+      bk.direct_slots[i].l_ptr = nullptr;
+      bk.direct_slots[i].g_ptr = nullptr;
+    }
+    bk.bc = 0;
+    DeviceArenaScope warm_io_scope(ctx.arena());
+    T* warm_sign = (d_sign_c != nullptr) ? d_sign_c : ctx.arena().template alloc<T>(B_c);
+    T* warm_log = (d_log_abs_c != nullptr) ? d_log_abs_c : ctx.arena().template alloc<T>(B_c);
+    eval_val_grad_chunk_impl(ctx, bk.arena, B_c, d_R_c, warm_sign, warm_log, d_grad_c, nullptr);
+    bk.stream = ctx.stream();
+    bk.prec = prec;
+    bk.bc = B_c;
+    bk.state = s_idx;
+    bk.scale = s_scale;
+    bk.last_use = ++val_grad_lru_tick_;
     return;
   }
 
+  auto& bk = val_grad_buckets_[b_idx];
+  bk.last_use = ++val_grad_lru_tick_;
+
   for (int i = 0; i < kNumDirectSlots - 1; ++i) {
-    const auto& slot = val_grad_direct_slots_[i];
+    const auto& slot = bk.direct_slots[i];
     if (slot.exec != nullptr && slot.r_ptr == d_R_c && slot.s_ptr == d_sign_c &&
         slot.l_ptr == d_log_abs_c && slot.g_ptr == d_grad_c) {
       FERMINET_CUDA_CHECK(cudaGraphLaunch(slot.exec, ctx.stream()));
@@ -8558,15 +8652,18 @@ void GpuNodusFormer<T>::eval_val_grad_chunk(CudaContext& ctx,
   }
 
   for (int i = 0; i < kNumDirectSlots - 1; ++i) {
-    auto& slot = val_grad_direct_slots_[i];
+    auto& slot = bk.direct_slots[i];
     if (slot.exec == nullptr) {
       cudaGraph_t graph = nullptr;
-      FERMINET_CUDA_CHECK(cudaStreamBeginCapture(ctx.stream(), cudaStreamCaptureModeThreadLocal));
-      eval_val_grad_chunk_impl(ctx, val_grad_graph_arena_, B_c, d_R_c, d_sign_c, d_log_abs_c,
-                               d_grad_c, nullptr);
-      FERMINET_CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &graph));
-      FERMINET_CUDA_CHECK(cudaGraphInstantiate(&slot.exec, graph, nullptr, nullptr, 0));
-      FERMINET_CUDA_CHECK(cudaGraphDestroy(graph));
+      {
+        ScopedStreamCapture cap(ctx.stream());
+        eval_val_grad_chunk_impl(ctx, bk.arena, B_c, d_R_c, d_sign_c, d_log_abs_c, d_grad_c,
+                                 nullptr);
+        graph = cap.finish();
+      }
+      const cudaError_t inst_err = cudaGraphInstantiate(&slot.exec, graph, nullptr, nullptr, 0);
+      (void)cudaGraphDestroy(graph);
+      FERMINET_CUDA_CHECK(inst_err);
       slot.r_ptr = d_R_c;
       slot.s_ptr = d_sign_c;
       slot.l_ptr = d_log_abs_c;
@@ -8578,10 +8675,10 @@ void GpuNodusFormer<T>::eval_val_grad_chunk(CudaContext& ctx,
 
   // Use the last slot for the rest of the walker chunks. Its graph sees stable
   // I/O addresses even when the caller advances to the next set of walkers.
-  auto& slot = val_grad_direct_slots_[kNumDirectSlots - 1];
-  DeviceArenaScope staging_scope(val_grad_graph_arena_);
+  auto& slot = bk.direct_slots[kNumDirectSlots - 1];
+  DeviceArenaScope staging_scope(bk.arena);
   const std::size_t coords = B_c * sys_.coord_dim();
-  T* r = val_grad_graph_arena_.template alloc<T>(2 * coords + 2 * B_c);
+  T* r = bk.arena.template alloc<T>(2 * coords + 2 * B_c);
   T* grad = r + coords;
   T* sign = grad + coords;
   T* log_abs = sign + B_c;
@@ -8589,16 +8686,19 @@ void GpuNodusFormer<T>::eval_val_grad_chunk(CudaContext& ctx,
                                       cudaMemcpyDeviceToDevice, ctx.stream()));
   if (slot.r_ptr == nullptr) {
     // Warm the new arena layout before capture, including both optional outputs.
-    eval_val_grad_chunk_impl(ctx, val_grad_graph_arena_, B_c, r, sign, log_abs, grad, nullptr);
+    eval_val_grad_chunk_impl(ctx, bk.arena, B_c, r, sign, log_abs, grad, nullptr);
     slot.r_ptr = r;
   } else {
     if (slot.exec == nullptr) {
       cudaGraph_t graph = nullptr;
-      FERMINET_CUDA_CHECK(cudaStreamBeginCapture(ctx.stream(), cudaStreamCaptureModeThreadLocal));
-      eval_val_grad_chunk_impl(ctx, val_grad_graph_arena_, B_c, r, sign, log_abs, grad, nullptr);
-      FERMINET_CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &graph));
-      FERMINET_CUDA_CHECK(cudaGraphInstantiate(&slot.exec, graph, nullptr, nullptr, 0));
-      FERMINET_CUDA_CHECK(cudaGraphDestroy(graph));
+      {
+        ScopedStreamCapture cap(ctx.stream());
+        eval_val_grad_chunk_impl(ctx, bk.arena, B_c, r, sign, log_abs, grad, nullptr);
+        graph = cap.finish();
+      }
+      const cudaError_t inst_err = cudaGraphInstantiate(&slot.exec, graph, nullptr, nullptr, 0);
+      (void)cudaGraphDestroy(graph);
+      FERMINET_CUDA_CHECK(inst_err);
     }
     FERMINET_CUDA_CHECK(cudaGraphLaunch(slot.exec, ctx.stream()));
   }
@@ -8643,8 +8743,11 @@ void GpuNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
     if (capture == cudaStreamCaptureStatusNone) {
-      const std::size_t graph_avail =
-          ctx.free_and_total_vram().first + val_grad_graph_arena_.reusable_bytes();
+      std::size_t reusable = 0;
+      for (const auto& b : val_grad_buckets_) {
+        if (b.bc == chunk) reusable = std::max(reusable, b.arena.reusable_bytes());
+      }
+      const std::size_t graph_avail = ctx.free_and_total_vram().first + reusable;
       if (chunk * vg_bytes > graph_avail / 2) {
         chunk = std::max<std::size_t>(1, (graph_avail / 2) / vg_bytes);
       }
