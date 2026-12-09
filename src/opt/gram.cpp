@@ -945,16 +945,35 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
           max_cols_by_bytes,
           std::max<std::size_t>(1, (P + gram_cfg.sharded_num_shards - 1) /
                                        std::max<std::size_t>(gram_cfg.sharded_num_shards, 1)));
-      core::linalg::ScopedBlasSingleThread guard;
-      for (std::size_t c0 = 0; c0 < P; c0 += shard_cols) {
-        const std::size_t nc = std::min(shard_cols, P - c0);
-        const double beta = (c0 == 0) ? 0.0 : 1.0;
-        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
-                    static_cast<int>(M), static_cast<int>(nc),
-                    1.0, ws.O_tilde.data() + c0, static_cast<int>(P),
-                    beta, ws.G_c.data(), static_cast<int>(M));
+      bool used_mt_sharded = false;
+#if defined(FERMINET_HAS_MKL_H)
+      if (M * M * P >= (1ULL << 20) && mkl_get_max_threads() > 1) {
+        for (std::size_t c0 = 0; c0 < P; c0 += shard_cols) {
+          const std::size_t nc = std::min(shard_cols, P - c0);
+          const double beta = (c0 == 0) ? 0.0 : 1.0;
+          cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
+                      static_cast<int>(M), static_cast<int>(nc),
+                      1.0, ws.O_tilde.data() + c0, static_cast<int>(P),
+                      beta, ws.G_c.data(), static_cast<int>(M));
+        }
+        used_mt_sharded = true;
+      }
+#endif
+      if (!used_mt_sharded) {
+        core::linalg::ScopedBlasSingleThread guard;
+        for (std::size_t c0 = 0; c0 < P; c0 += shard_cols) {
+          const std::size_t nc = std::min(shard_cols, P - c0);
+          const double beta = (c0 == 0) ? 0.0 : 1.0;
+          cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans,
+                      static_cast<int>(M), static_cast<int>(nc),
+                      1.0, ws.O_tilde.data() + c0, static_cast<int>(P),
+                      beta, ws.G_c.data(), static_cast<int>(M));
+        }
       }
       double* g_base = ws.G_c.data();
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) if (M >= 256)
+#endif
       for (std::size_t i = 0; i < M; ++i) {
         for (std::size_t j = i + 1; j < M; ++j) {
           g_base[j * M + i] = g_base[i * M + j];
@@ -1189,18 +1208,27 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
                                 core::MatrixView<double> raw_im,
                                 core::Tensor<double>& dst_buf) {
       provider.eval_chunk(w0, nw, raw_re, raw_im);
+      const double* mu_r = ws.mu_re.data();
+      const double* mu_i = ws.is_complex ? ws.mu_im.data() : nullptr;
+      const double* dis = ws.precond.d_inv_sqrt.data();
+      double* dst = dst_buf.data();
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) if (nw * P >= 32768)
+#endif
       for (std::size_t i = 0; i < nw; ++i) {
         const double sp = std::sqrt(ws.weights[w0 + i]);
         const double* sr = raw_re.row_ptr(i);
-        double* dr = dst_buf.data() + i * P;
+        double* dr = dst + i * P;
+#pragma omp simd
         for (std::size_t j = 0; j < P; ++j) {
-          dr[j] = sp * (sr[j] - ws.mu_re[j]) * ws.precond.d_inv_sqrt[j];
+          dr[j] = sp * (sr[j] - mu_r[j]) * dis[j];
         }
         if (ws.is_complex) {
           const double* si = raw_im.row_ptr(i);
-          double* di = dst_buf.data() + (nw + i) * P;
+          double* di = dst + (nw + i) * P;
+#pragma omp simd
           for (std::size_t j = 0; j < P; ++j) {
-            di[j] = sp * (si[j] - ws.mu_im[j]) * ws.precond.d_inv_sqrt[j];
+            di[j] = sp * (si[j] - mu_i[j]) * dis[j];
           }
         }
       }
@@ -1587,15 +1615,24 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
   }
 
   // Final metric norms:
+  double fs_sq = 0.0, phi_sq = 0.0, d_sq = 0.0;
   {
     core::linalg::ScopedBlasSingleThread guard;
-    ws.fs_norm_sq = core::linalg::dot(M, ws.o_bar_phi.data(), ws.o_bar_phi.data());
-    ws.phi_norm_sq = core::linalg::dot(P, ws.phi.data(), ws.phi.data());
+    fs_sq = core::linalg::dot(M, ws.o_bar_phi.data(), ws.o_bar_phi.data());
   }
-  double d_sq = 0.0;
+  const double* phi_p = ws.phi.data();
+  const double* d_p = ws.precond.d.data();
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : phi_sq, d_sq) if (P >= 32768)
+#endif
   for (std::size_t j = 0; j < P; ++j) {
-    d_sq += ws.precond.d[j] * ws.phi[j] * ws.phi[j];
+    const double pj = phi_p[j];
+    const double pj2 = pj * pj;
+    phi_sq += pj2;
+    d_sq += d_p[j] * pj2;
   }
+  ws.fs_norm_sq = fs_sq;
+  ws.phi_norm_sq = phi_sq;
   ws.precond_norm_sq = d_sq;
 }
 

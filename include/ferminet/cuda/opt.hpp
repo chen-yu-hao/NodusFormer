@@ -268,6 +268,13 @@ class GpuKfacOptimizer {
   /// Project parameter vector into Kronecker eigenbasis: `d_u_out = P_k^T * d_v_in` (`[P]`).
   void project_to_eigenbasis(CudaContext& ctx, const T* d_v_in, T* d_u_out) const;
 
+  /// Batched 1-or-2 vector eigenbasis projection (`d_u1 = P_k^T * d_v1`, optional `d_u2 = P_k^T * d_v2`).
+  void project_2vecs_to_eigenbasis(CudaContext& ctx,
+                                   const T* d_v1_in,
+                                   const T* d_v2_in,
+                                   T* d_u1_out,
+                                   T* d_u2_out) const;
+
   /// Project batch of `M` rows into Kronecker eigenbasis: `d_U_out = d_O_in * P_k` (`[M, P]`).
   void project_batch_to_eigenbasis(CudaContext& ctx,
                                    ConstDeviceMatrixView<T> d_O_in,
@@ -292,7 +299,54 @@ class GpuKfacOptimizer {
   void download_velocities(CudaContext& ctx, double* host_vel_out) const;
   void upload_velocities(CudaContext& ctx, const double* host_vel_in);
 
+  // Internal flat POD device descriptors (public for NVCC `__global__` template instantiation):
+  struct KronSubDesc {
+    std::size_t d_a = 0;
+    std::size_t d_g = 0;
+    std::size_t w_off = 0;
+    std::size_t b_off = 0;
+    std::size_t in_dim = 0;
+    std::size_t out_dim = 0;
+    std::size_t n_atoms = 0;
+    std::size_t atom_j = 0;
+    std::size_t n_orb = 0;
+    std::size_t packed_off = 0;   ///< Offset in packed `[P_kron]` vector/slab layout
+    std::size_t block_idx = 0;    ///< Parent block index in `states_`
+    double scale = 1.0;
+    const T* d_eig_q_a = nullptr;
+    const T* d_eig_q_g = nullptr;
+    const double* d_eig_s_a = nullptr;
+    const double* d_eig_s_g = nullptr;
+    std::uint8_t has_bias = 0;
+    std::uint8_t is_qmc = 0;
+  };
+
+  struct DiagBlockDesc {
+    std::size_t offset = 0;
+    std::size_t len = 0;
+    std::size_t block_idx = 0;
+    double scale = 1.0;
+    const double* d_ema_diag = nullptr;
+  };
+
+  struct CalBlockDesc {
+    std::size_t o1 = 0;
+    std::size_t l1 = 0;
+    std::size_t o2 = 0;
+    std::size_t l2 = 0;
+  };
+
+  struct BlockTileDesc {
+    std::uint32_t item_idx = 0;
+    std::uint32_t elem_off = 0;
+    std::uint32_t elem_cnt = 0;
+    std::uint32_t kind = 0;  ///< `0` = Kronecker sub, `1` = Diag block
+  };
+
  private:
+  template <typename U>
+  friend class GpuEkSpringOptimizer;
+
   struct SubKroneckerGpu {
     std::size_t d_a = 0;
     std::size_t d_g = 0;
@@ -316,6 +370,25 @@ class GpuKfacOptimizer {
     DeviceBuffer<T> d_inv_diag;        ///< `[meta.size]` `1 / (s * D + id_weight)`
   };
 
+  /// Pre-grouped Kronecker sub-blocks sharing identical `(d_a, d_g)` for batched cuBLAS GEMMs.
+  struct KronShapeGroup {
+    std::size_t d_a = 0;
+    std::size_t d_g = 0;
+    std::vector<std::size_t> sub_indices;
+  };
+
+  void rebuild_cached_descriptors(CudaContext& ctx);
+  void refresh_kron_eig_ptrs(CudaContext& ctx);
+  void update_kron_pi_coeffs(CudaContext& ctx, double id_w) const;
+  void project_2vecs_to_packed_eigenbasis(CudaContext& ctx,
+                                          const T* d_v1_in,
+                                          const T* d_v2_in,
+                                          T* d_u1_packed_out,
+                                          T* d_u2_packed_out) const;
+  void lift_from_packed_eigenbasis(CudaContext& ctx,
+                                   const T* d_u_kron_packed,
+                                   T* d_v_global_out) const;
+
   ferminet::opt::KfacConfig cfg_;
   std::vector<ParamBlockMeta> blocks_;
   std::size_t num_params_ = 0;
@@ -332,6 +405,29 @@ class GpuKfacOptimizer {
   DeviceBuffer<T> d_pgrad_;
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
+
+  // Persistent cached metadata & scratch for fast batched EKFAC / eigenbasis operations:
+  std::vector<KronSubDesc> host_kron_descs_;
+  std::vector<DiagBlockDesc> host_diag_descs_;
+  std::vector<CalBlockDesc> host_cal_blocks_;
+  std::vector<KronShapeGroup> kron_shape_groups_;
+  std::vector<std::uint32_t> host_nonkron_indices_;
+  std::size_t total_kron_elems_ = 0;
+  bool blocks_disjoint_ = false;
+  bool kron_eig_ptrs_dirty_ = true;
+
+  DeviceBuffer<KronSubDesc> d_kron_descs_;
+  DeviceBuffer<DiagBlockDesc> d_diag_descs_;
+  DeviceBuffer<CalBlockDesc> d_cal_blocks_;
+  DeviceBuffer<BlockTileDesc> d_param_tiles_;
+  DeviceBuffer<BlockTileDesc> d_cal_tiles_;
+  DeviceBuffer<std::uint32_t> d_nonkron_indices_;
+  DeviceBuffer<double> d_kron_eig_means_;       ///< `[2 * num_kron]` precomputed `(n_a, n_g)`
+  mutable DeviceBuffer<double> d_kron_pi_coeffs_; ///< `[4 * num_kron]` `(scale_a, add_a, scale_g, add_g)`
+  mutable DeviceBuffer<double> d_cal_traces_;   ///< `[2 * num_cal_blocks]` `(tr_k, tr_e)`
+  mutable DeviceBuffer<double> d_cal_ratios_;   ///< `[num_cal_blocks]` trace ratios (`< 0` = fallback)
+  mutable DeviceBuffer<T*> d_batched_qa_ptrs_;  ///< Persistent pointer arrays for `cublasGemmBatched`
+  mutable DeviceBuffer<T*> d_batched_qg_ptrs_;
 };
 
 // =============================================================================
@@ -592,6 +688,23 @@ template <typename T = float>
 using GpuLogPsiAtParamsFn =
     std::function<void(CudaContext& ctx, const T* d_params_eval, T* d_log_abs_out)>;
 
+/// Optional batched perturbed-parameter callback evaluating `log|psi|` at `num_pts` parameter
+/// vectors `d_params_list[0..num_pts-1]` -> `d_log_abs_list[0..num_pts-1]` with a single
+/// wavefunction parameter save/restore (eliminates repeated full-P D2D copies in `GpuTrainer`).
+template <typename T = float>
+using GpuLogPsiMultiParamsFn = std::function<void(
+    CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_log_abs_list)>;
+
+/// Optional performance hooks for `GpuEkSpringOptimizer<T>::step_from_subsample` (all optional;
+/// default-constructed struct reproduces exact standard behavior).
+template <typename T = float>
+struct EkSpringStepHooks {
+  DeviceMatrixView<T> reusable_subsample_scores{};
+  const T* d_log_abs_sub0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `r` subsample walkers
+  GpuLogPsiMultiParamsFn<T> oos_multi_fn{}; ///< Optional 2-pt batched OOS FD callback
+  GpuLogPsiMultiParamsFn<T> sub_multi_fn{}; ///< Optional 4-pt batched geodesic FD callback
+};
+
 /// 100% VRAM-resident Whitened Predictive-Residual `EK-SPRING v2` optimizer (`T = float` & `double`):
 ///   - Trace-matched EKFAC eigenbasis diagonal (`EK_tm`) + exact 1D pi-adjusted Kronecker cross-damping
 ///     (`m_cross = max(m_pi - kfac_diag, id_w)`), lazily refreshed every `eig_update_every` (`T_eig = 25`).
@@ -651,6 +764,24 @@ class GpuEkSpringOptimizer {
       const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
       DeviceMatrixView<T> reusable_subsample_scores);
 
+  /// Full overload supporting optional trainer integration hooks (precomputed `d_log_abs_sub0`,
+  /// batched perturbed-parameter `log|psi|` evaluation, and reusable subsample score buffer).
+  ferminet::opt::OptimizerStepStats step_from_subsample(
+      CudaContext& ctx,
+      T* d_params_inout,
+      const T* d_grad_all,
+      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+      std::size_t full_batch_walkers,
+      double loss_re,
+      double clipped_variance,
+      bool skip_eigen_refresh,
+      ConstDeviceMatrixView<T> d_O_oos_r_x_p,
+      std::size_t oos_eval_walkers,
+      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
+      const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
+      const EkSpringStepHooks<T>& hooks);
+
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
   std::size_t num_params() const noexcept { return num_params_; }
@@ -680,11 +811,16 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<T> d_velocity_;
   DeviceBuffer<double> d_kfac_diag_;
   DeviceBuffer<double> d_ekfac_diag_ema_;
-  DeviceBuffer<double> d_ekfac_ema_backup_;
+  DeviceBuffer<double> d_ekfac_ema_backup_;  ///< Ping-pong next-EMA buffer (zero backup/rollback copy!)
   DeviceBuffer<T> d_wd_mask_;
   DeviceBuffer<T> d_anchor_params_;
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
+
+  // Persistent `[r, r]` FP64 SPD factorization buffers (zero per-step `cudaMalloc`/`cudaFree`!):
+  DeviceBuffer<double> d_gw_sym_;
+  DeviceBuffer<double> d_gw_factor_;
+  DeviceBuffer<double> d_gw_eigs_;
 };
 
 }  // namespace ferminet::cuda::opt

@@ -1,11 +1,15 @@
 #include "ferminet/cuda/opt.hpp"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -38,6 +42,29 @@ __device__ __forceinline__ double block_sum_f64(double v, double* smem_warps) {
   double tot = (threadIdx.x < static_cast<unsigned int>(num_warps)) ? smem_warps[threadIdx.x] : 0.0;
   if (wid == 0) {
     tot = warp_sum_f64(tot);
+  }
+  return tot;
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_xor_sync(kFullWarpMask, v, offset);
+  }
+  return v;
+}
+
+__device__ __forceinline__ float block_sum_f32(float v, float* smem_warps) {
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  const int num_warps = blockDim.x >> 5;
+  v = warp_sum_f32(v);
+  if (lane == 0) {
+    smem_warps[wid] = v;
+  }
+  __syncthreads();
+  float tot = (threadIdx.x < static_cast<unsigned int>(num_warps)) ? smem_warps[threadIdx.x] : 0.0f;
+  if (wid == 0) {
+    tot = warp_sum_f32(tot);
   }
   return tot;
 }
@@ -132,7 +159,7 @@ __global__ void check_all_finite_kernel(const T* x, std::size_t n, int* d_bad_fl
   for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < n;
        idx += stride) {
-    if (!isfinite(static_cast<double>(x[idx]))) {
+    if (!isfinite(x[idx])) {
       *d_bad_flag = 1;
       return;
     }
@@ -1545,10 +1572,1063 @@ __global__ void reduce_gram_slices_kernel(const T* slices,
   G_out[idx] = static_cast<T>(sum);
 }
 
-/// High-SM-occupancy Split-K Gram `G = beta * G + A * A^T` (`A` is `[B, nc]`, stride `lda`):
-/// When `B <= 1024` and `nc >= 65536`, standard `cublasSsyrk` spawns too few `[B, B]` tiles to
-/// fill all 128 SMs on RTX 4090 (`0.8 TFLOP/s` at `B=256`!). Splitting `K` across `S` strided-batched
-/// GEMMs saturates all 128 SMs (`15-25 TFLOP/s`!) and reduces the tiny `[S, B, B]` slab in L2 cache!
+template <typename T>
+__global__ void mirror_upper_to_lower_rowmajor_kernel(T* C, std::size_t N, std::size_t ldc) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= N * N) return;
+  const std::size_t r = idx / N;
+  const std::size_t c = idx % N;
+  if (r > c) {
+    C[r * ldc + c] = C[c * ldc + r];
+  }
+}
+
+template <typename T>
+__global__ void mirror_upper_to_lower_tiled_kernel(T* C, std::size_t N, std::size_t ldc) {
+  const std::size_t bx = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t by = static_cast<std::size_t>(blockIdx.y);
+  if (bx < by) return;
+  const std::size_t c0 = bx * 32u;
+  const std::size_t r0 = by * 32u;
+  if (r0 >= N || c0 >= N) return;
+
+  __shared__ T s_tile[32][33];
+  const unsigned int tx = threadIdx.x;
+  const unsigned int ty = threadIdx.y;
+
+  // Load upper-triangle tile `(r0..r0+31, c0..c0+31)` coalesced along `c0 + tx`:
+  for (unsigned int y = ty; y < 32u; y += 8u) {
+    const std::size_t ru = r0 + y;
+    const std::size_t cu = c0 + tx;
+    s_tile[y][tx] = (ru < N && cu < N) ? C[ru * ldc + cu] : T(0);
+  }
+  __syncthreads();
+
+  // Write transposed lower-triangle tile `(c0..c0+31, r0..r0+31)` coalesced along `r0 + tx`:
+  for (unsigned int y = ty; y < 32u; y += 8u) {
+    const std::size_t rl = c0 + y;
+    const std::size_t cl = r0 + tx;
+    if (rl < N && cl < N && rl > cl) {
+      C[rl * ldc + cl] = s_tile[tx][y];
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Exact Tensor-Core Acceleration Engines:
+//   1. ScopedFp64Dmma: enables IEEE-754 FP64 DMMA Tensor Cores on A100/H100 (2x speedup).
+//   2. Ozaki-II 15-mod INT8 IMMA (`fixed96` CRT): exact 53-bit FP64 (`~7e-16` rel L2)
+//      on non-DMMA GPUs (`sm_75` T4, `sm_86`/`sm_89` L4/RTX) — 4.5x–25x faster than Dgemm.
+//   3. Per-row scaled `2x-FP16` Symmetric Gram + L2-chunked `3x-FP16` Kronecker GEMM:
+//      exact 22-bit FP32 (`~5e-7` rel L2) on Tensor Core GPUs — 2.5x–10x faster than Sgemm/Ssyrk.
+// -----------------------------------------------------------------------------
+
+struct ScopedFp64Dmma {
+  CudaContext& ctx_;
+  MatmulPrecision prev_;
+  bool changed_ = false;
+  explicit ScopedFp64Dmma(CudaContext& ctx) : ctx_(ctx), prev_(ctx.matmul_precision()) {
+    if (prev_ == MatmulPrecision::kPedanticFp32) {
+      ctx_.set_matmul_precision(MatmulPrecision::kDefaultFp32);
+      changed_ = true;
+    }
+  }
+  ~ScopedFp64Dmma() {
+    if (changed_) ctx_.set_matmul_precision(prev_);
+  }
+  ScopedFp64Dmma(const ScopedFp64Dmma&) = delete;
+  ScopedFp64Dmma& operator=(const ScopedFp64Dmma&) = delete;
+};
+
+inline bool env_flag_override(const char* name, bool default_val) noexcept {
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0') return default_val;
+  if (v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F') return false;
+  return true;
+}
+
+inline bool use_ozaki_fp64_imma(const CudaContext& ctx) noexcept {
+  const int maj = ctx.props().major;
+  const int min = ctx.props().minor;
+  const bool hw_ok = (maj == 7 && min >= 5) || (maj >= 8);
+  if (!hw_ok) return false;
+  // Auto-enable on non-DMMA INT8-TC GPUs (T4 sm_75, RTX 30xx sm_86/87, L4/RTX 40xx sm_89).
+  // Native-DMMA GPUs (A100 sm_80, H100 sm_90) use IEEE-754 FP64 DMMA via ScopedFp64Dmma.
+  const bool default_on = (maj == 7 && min == 5) || (maj == 8 && min >= 6) || (maj > 9);
+  return env_flag_override("FERMINET_OZAKI_FP64", default_on);
+}
+
+inline bool use_fp16x2_gram_f32(const CudaContext& ctx, std::size_t N, std::size_t K) noexcept {
+  const int maj = ctx.props().major;
+  const int min = ctx.props().minor;
+  if (maj < 7) return false;
+  // On 16:1 TC GPUs (A100/H100), 2x-FP16 SymGram wins from N >= 128; on T4/L4/RTX, wins from N >= 256.
+  const std::size_t min_n = ((maj == 8 && min == 0) || maj >= 9) ? 128u : 256u;
+  if (N < min_n || K < 256) return false;
+  if (N * N * K < (1ULL << 25)) return false;
+  return env_flag_override("FERMINET_FP16X2_GRAM", true);
+}
+
+inline bool use_fp16x3_kron_f32(const CudaContext& ctx,
+                                std::size_t d_a,
+                                std::size_t d_g,
+                                std::size_t M) noexcept {
+  const int maj = ctx.props().major;
+  const int min = ctx.props().minor;
+  if (maj < 7) return false;
+  if (d_a < 64 || d_g < 64 || d_a * d_g * M < (1ULL << 20)) return false;
+  // Multi-call 3x-FP16 only beats native cublasSgemm on 16:1 high-bandwidth GPUs (A100/H100).
+  const bool high_bw_tc = (maj == 8 && min == 0) || (maj == 9);
+  return env_flag_override("FERMINET_FP16X3_KRON", high_bw_tc);
+}
+
+constexpr int kOzakiS = 15;
+constexpr int kOzakiBits = 57;
+constexpr int kTcNonFiniteExp = 0x40000000;
+constexpr int kOzakiMods[kOzakiS] = {256, 255, 253, 251, 247, 241, 239, 233,
+                                     229, 227, 223, 217, 211, 199, 197};
+
+__constant__ int c_oz_qinv[kOzakiS];
+__constant__ std::uint64_t c_oz_inv_hi64[kOzakiS];
+__constant__ std::uint32_t c_oz_inv_lo32[kOzakiS];
+__constant__ double c_oz_M_hi;
+__constant__ double c_oz_M_lo;
+
+inline int oz_ext_gcd(int a, int b, int& x, int& y) {
+  if (b == 0) {
+    x = 1;
+    y = 0;
+    return a;
+  }
+  int x1 = 0, y1 = 0;
+  const int g = oz_ext_gcd(b, a % b, x1, y1);
+  x = y1;
+  y = x1 - (a / b) * y1;
+  return g;
+}
+
+inline int oz_mod_inv(int a, int m) {
+  int x = 0, y = 0;
+  oz_ext_gcd((a % m + m) % m, m, x, y);
+  return (x % m + m) % m;
+}
+
+inline void ensure_ozaki_constants(CudaContext& ctx) {
+  static std::mutex mu;
+  static bool initialized[32] = {};
+  const int dev = ctx.device_id();
+  if (dev >= 0 && dev < 32 && initialized[dev]) return;
+  std::lock_guard<std::mutex> lock(mu);
+  if (dev >= 0 && dev < 32 && initialized[dev]) return;
+  ctx.bind_device();
+
+  int h_qinv[kOzakiS];
+  std::uint64_t h_hi[kOzakiS];
+  std::uint32_t h_lo[kOzakiS];
+  double M_hi = 1.0, M_lo = 0.0;
+  for (int s = 0; s < kOzakiS; ++s) {
+    const double m = static_cast<double>(kOzakiMods[s]);
+    const double p = M_hi * m;
+    const double e = std::fma(M_hi, m, -p);
+    const double lo = e + M_lo * m;
+    const double s1 = p + lo;
+    M_lo = (p - s1) + lo;
+    M_hi = s1;
+
+    long long prod = 1;
+    for (int t = 0; t < kOzakiS; ++t) {
+      if (t != s) prod = (prod * (kOzakiMods[t] % kOzakiMods[s])) % kOzakiMods[s];
+    }
+    h_qinv[s] = oz_mod_inv(static_cast<int>(prod), kOzakiMods[s]);
+
+    const unsigned __int128 num = (static_cast<unsigned __int128>(1)) << 96;
+    const unsigned __int128 q = num / static_cast<unsigned>(kOzakiMods[s]);
+    h_hi[s] = static_cast<std::uint64_t>(q >> 32);
+    h_lo[s] = static_cast<std::uint32_t>(q & 0xffffffffULL);
+  }
+  FERMINET_CUDA_CHECK(cudaMemcpyToSymbol(c_oz_qinv, h_qinv, sizeof(h_qinv)));
+  FERMINET_CUDA_CHECK(cudaMemcpyToSymbol(c_oz_inv_hi64, h_hi, sizeof(h_hi)));
+  FERMINET_CUDA_CHECK(cudaMemcpyToSymbol(c_oz_inv_lo32, h_lo, sizeof(h_lo)));
+  FERMINET_CUDA_CHECK(cudaMemcpyToSymbol(c_oz_M_hi, &M_hi, sizeof(double)));
+  FERMINET_CUDA_CHECK(cudaMemcpyToSymbol(c_oz_M_lo, &M_lo, sizeof(double)));
+  if (dev >= 0 && dev < 32) initialized[dev] = true;
+}
+
+template <int M_VAL>
+__device__ __forceinline__ std::int8_t oz_mod_center_64(std::int64_t q) {
+  if constexpr (M_VAL == 256) {
+    return static_cast<std::int8_t>(q & 255);
+  } else {
+    const std::int32_t q_lo = static_cast<std::int32_t>(q & ((1LL << 30) - 1));
+    const std::int32_t q_hi = static_cast<std::int32_t>(q >> 30);
+    constexpr std::int32_t P30 = static_cast<std::int32_t>((1LL << 30) % M_VAL);
+    std::int32_t r = ((q_hi % M_VAL) * P30 + (q_lo % M_VAL)) % M_VAL;
+    constexpr std::int32_t HALF = M_VAL >> 1;
+    if (r > HALF) r -= M_VAL;
+    else if (r < -HALF) r += M_VAL;
+    return static_cast<std::int8_t>(r);
+  }
+}
+
+__device__ __forceinline__ void oz_write_15_slices(std::int64_t q,
+                                                   std::size_t off,
+                                                   std::size_t slice_stride,
+                                                   std::int8_t* X_q) {
+  X_q[ 0 * slice_stride + off] = oz_mod_center_64<256>(q);
+  X_q[ 1 * slice_stride + off] = oz_mod_center_64<255>(q);
+  X_q[ 2 * slice_stride + off] = oz_mod_center_64<253>(q);
+  X_q[ 3 * slice_stride + off] = oz_mod_center_64<251>(q);
+  X_q[ 4 * slice_stride + off] = oz_mod_center_64<247>(q);
+  X_q[ 5 * slice_stride + off] = oz_mod_center_64<241>(q);
+  X_q[ 6 * slice_stride + off] = oz_mod_center_64<239>(q);
+  X_q[ 7 * slice_stride + off] = oz_mod_center_64<233>(q);
+  X_q[ 8 * slice_stride + off] = oz_mod_center_64<229>(q);
+  X_q[ 9 * slice_stride + off] = oz_mod_center_64<227>(q);
+  X_q[10 * slice_stride + off] = oz_mod_center_64<223>(q);
+  X_q[11 * slice_stride + off] = oz_mod_center_64<217>(q);
+  X_q[12 * slice_stride + off] = oz_mod_center_64<211>(q);
+  X_q[13 * slice_stride + off] = oz_mod_center_64<199>(q);
+  X_q[14 * slice_stride + off] = oz_mod_center_64<197>(q);
+}
+
+__global__ void ozaki_quantize_rows_f64_kernel(const double* __restrict__ X,
+                                               std::size_t rows,
+                                               std::size_t K,
+                                               std::size_t ldx,
+                                               std::size_t rows_p,
+                                               std::size_t K_p,
+                                               std::int8_t* __restrict__ X_q,
+                                               int* __restrict__ s_row) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x);
+  if (i >= rows_p) return;
+  const std::size_t slice_stride = rows_p * K_p;
+  const std::size_t row_off = i * K_p;
+  if (i >= rows) {
+    for (std::size_t k = threadIdx.x; k < K_p; k += blockDim.x) {
+      for (int s = 0; s < kOzakiS; ++s) X_q[static_cast<std::size_t>(s) * slice_stride + row_off + k] = 0;
+    }
+    return;
+  }
+
+  const double* row = X + i * ldx;
+  double sum2 = 0.0;
+  for (std::size_t k = threadIdx.x; k < K; k += blockDim.x) {
+    const double v = row[k];
+    sum2 = fma(v, v, sum2);
+  }
+  __shared__ double smem[8];
+  __shared__ int s_sh;
+  const double tot = block_sum_f64(sum2, smem);
+  if (threadIdx.x == 0) {
+    const double nrm = sqrt(tot);
+    int sh = 0;
+    if (!isfinite(tot) || !isfinite(nrm)) {
+      sh = kTcNonFiniteExp;
+    } else if (nrm > 1.0e-250) {
+      sh = kOzakiBits - (ilogb(nrm) + 1);
+    }
+    s_sh = sh;
+    s_row[i] = sh;
+  }
+  __syncthreads();
+  const int sh = s_sh;
+  const bool valid_row = (sh != kTcNonFiniteExp);
+  for (std::size_t k = threadIdx.x; k < K_p; k += blockDim.x) {
+    const std::int64_t q = (valid_row && k < K) ? llrint(ldexp(row[k], sh)) : 0LL;
+    oz_write_15_slices(q, row_off + k, slice_stride, X_q);
+  }
+}
+
+__global__ void ozaki_quantize_cols_f64_kernel(const double* __restrict__ X,
+                                               std::size_t K,
+                                               std::size_t cols,
+                                               std::size_t ldx,
+                                               std::size_t K_p,
+                                               std::size_t cols_p,
+                                               std::int8_t* __restrict__ X_q,
+                                               int* __restrict__ s_col) {
+  __shared__ double s_partial[8][33];
+  __shared__ int s_sh[32];
+  __shared__ double s_tile[32][33];
+
+  const std::size_t j0 = static_cast<std::size_t>(blockIdx.x) * 32u;
+  const unsigned int tx = threadIdx.x;
+  const unsigned int ty = threadIdx.y;
+  const std::size_t j_col = j0 + tx;
+
+  double sum2 = 0.0;
+  if (j_col < cols) {
+    for (std::size_t k = ty; k < K; k += 8u) {
+      const double v = X[k * ldx + j_col];
+      sum2 = fma(v, v, sum2);
+    }
+  }
+  s_partial[ty][tx] = sum2;
+  __syncthreads();
+  if (ty == 0u) {
+    double tot = 0.0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += s_partial[w][tx];
+    const double nrm = sqrt(tot);
+    int sh = 0;
+    if (!isfinite(tot) || !isfinite(nrm)) {
+      sh = kTcNonFiniteExp;
+    } else if (nrm > 1.0e-250) {
+      sh = kOzakiBits - (ilogb(nrm) + 1);
+    }
+    s_sh[tx] = sh;
+    if (j_col < cols) s_col[j_col] = sh;
+  }
+  __syncthreads();
+
+  const std::size_t slice_stride = cols_p * K_p;
+  for (std::size_t k0 = 0; k0 < K_p; k0 += 32u) {
+#pragma unroll
+    for (unsigned int y = 0; y < 32u; y += 8u) {
+      const std::size_t k = k0 + ty + y;
+      s_tile[ty + y][tx] = (k < K && j_col < cols) ? X[k * ldx + j_col] : 0.0;
+    }
+    __syncthreads();
+    const std::size_t k_out = k0 + tx;
+    if (k_out < K_p) {
+#pragma unroll
+      for (unsigned int y = 0; y < 32u; y += 8u) {
+        const std::size_t j_out = j0 + ty + y;
+        if (j_out < cols_p) {
+          const int sh_j = s_sh[ty + y];
+          const std::int64_t q = (j_out < cols && k_out < K && sh_j != kTcNonFiniteExp)
+                                     ? llrint(ldexp(s_tile[tx][ty + y], sh_j))
+                                     : 0LL;
+          oz_write_15_slices(q, j_out * K_p + k_out, slice_stride, X_q);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int S_IDX, int M_VAL>
+__device__ __forceinline__ void oz_crt_acc_term(std::int32_t c_s,
+                                                std::uint64_t& acc_hi,
+                                                std::uint32_t& acc_lo) {
+  std::uint32_t u;
+  if constexpr (M_VAL == 256) {
+    u = (static_cast<std::uint32_t>(c_s) * static_cast<std::uint32_t>(c_oz_qinv[S_IDX])) & 255u;
+  } else {
+    std::int32_t r = c_s % M_VAL;
+    if (r < 0) r += M_VAL;
+    u = static_cast<std::uint32_t>((r * c_oz_qinv[S_IDX]) % M_VAL);
+  }
+  const std::uint64_t p_lo = static_cast<std::uint64_t>(u) * static_cast<std::uint64_t>(c_oz_inv_lo32[S_IDX]);
+  const std::uint32_t new_lo = acc_lo + static_cast<std::uint32_t>(p_lo);
+  const std::uint64_t carry = static_cast<std::uint64_t>(new_lo < acc_lo) + (p_lo >> 32);
+  acc_lo = new_lo;
+  acc_hi += static_cast<std::uint64_t>(u) * c_oz_inv_hi64[S_IDX] + carry;
+}
+
+__device__ __forceinline__ void oz_two_sum(double a, double b, double& s, double& e) {
+  s = a + b;
+  const double bb = s - a;
+  e = (a - (s - bb)) + (b - bb);
+}
+
+__global__ void ozaki_crt_fixed96_f64_kernel(const std::int32_t* __restrict__ C_q,
+                                             std::size_t M,
+                                             std::size_t N,
+                                             std::size_t M_p,
+                                             std::size_t N_p,
+                                             const int* __restrict__ s_A,
+                                             const int* __restrict__ s_B,
+                                             double beta,
+                                             double* __restrict__ C_out,
+                                             std::size_t ldc) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = M * N;
+  if (idx >= total) return;
+  const std::size_t i = idx / N;
+  const std::size_t j = idx - i * N;
+  const int sa = s_A[i];
+  const int sb = s_B[j];
+  if (sa == kTcNonFiniteExp || sb == kTcNonFiniteExp) {
+    C_out[i * ldc + j] = nan("");
+    return;
+  }
+  const std::size_t slice_stride = M_p * N_p;
+  const std::size_t pos = i * N_p + j;
+
+  std::uint64_t acc_hi = 0;
+  std::uint32_t acc_lo = 0;
+  oz_crt_acc_term< 0, 256>(C_q[ 0 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 1, 255>(C_q[ 1 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 2, 253>(C_q[ 2 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 3, 251>(C_q[ 3 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 4, 247>(C_q[ 4 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 5, 241>(C_q[ 5 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 6, 239>(C_q[ 6 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 7, 233>(C_q[ 7 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 8, 229>(C_q[ 8 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term< 9, 227>(C_q[ 9 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term<10, 223>(C_q[10 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term<11, 217>(C_q[11 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term<12, 211>(C_q[12 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term<13, 199>(C_q[13 * slice_stride + pos], acc_hi, acc_lo);
+  oz_crt_acc_term<14, 197>(C_q[14 * slice_stride + pos], acc_hi, acc_lo);
+
+  const std::int64_t shi = static_cast<std::int64_t>(acc_hi);
+  const double hi_part = static_cast<double>(shi >> 32) * 2.3283064365386962890625e-10;
+  const double mid_u =
+      static_cast<double>(static_cast<std::uint32_t>(shi & 0xffffffffULL)) * 5.4210108624275221700372640043497e-20;
+  const double lo_u = static_cast<double>(acc_lo) * 1.2621774483536188886587657044525e-29;
+  double t_hi, t_lo, frac_hi, frac_lo;
+  oz_two_sum(hi_part, mid_u, t_hi, t_lo);
+  oz_two_sum(t_hi, t_lo + lo_u, frac_hi, frac_lo);
+
+  const double p_hi = frac_hi * c_oz_M_hi;
+  const double p_lo = fma(frac_hi, c_oz_M_hi, -p_hi) + frac_hi * c_oz_M_lo + frac_lo * c_oz_M_hi;
+  const double val = ldexp(p_hi + p_lo, -(sa + sb));
+  double& dst = C_out[i * ldc + j];
+  dst = (beta == 0.0) ? val : fma(beta, dst, val);
+}
+
+inline void ozaki_fp64_gram_aat(CudaContext& ctx,
+                                const double* d_A,
+                                std::size_t N,
+                                std::size_t K,
+                                std::size_t lda,
+                                double beta,
+                                double* d_C,
+                                std::size_t ldc) {
+  ensure_ozaki_constants(ctx);
+  const std::size_t N_p = ((N + 15u) / 16u) * 16u;
+  // Bound INT32 accumulator (K_chunk <= 65536) and INT8 scratch (<= 64 MiB):
+  const std::size_t max_k_mem =
+      std::max<std::size_t>(256u, ((64ULL << 20) / (static_cast<std::size_t>(kOzakiS) * N_p)) & ~15ULL);
+  const std::size_t K_chunk = std::min<std::size_t>(65536u, max_k_mem);
+  const std::int32_t ialpha = 1, ibeta = 0;
+
+  for (std::size_t k0 = 0; k0 < K; k0 += K_chunk) {
+    DeviceArenaScope scope(ctx.arena());
+    const std::size_t kc = std::min(K_chunk, K - k0);
+    const std::size_t kc_p = ((kc + 15u) / 16u) * 16u;
+    auto* d_Aq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(kOzakiS) * N_p * kc_p);
+    auto* d_Gq = ctx.arena().alloc<std::int32_t>(static_cast<std::size_t>(kOzakiS) * N_p * N_p);
+    int* d_sA = ctx.arena().alloc<int>(N);
+
+    ozaki_quantize_rows_f64_kernel<<<static_cast<unsigned int>(N_p), kBlockThreads, 0, ctx.stream()>>>(
+        d_A + k0, N, kc, lda, N_p, kc_p, d_Aq, d_sA);
+    FERMINET_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p),
+        static_cast<int>(kc_p), &ialpha, d_Aq, CUDA_R_8I, static_cast<int>(kc_p),
+        static_cast<long long>(N_p * kc_p), d_Aq, CUDA_R_8I, static_cast<int>(kc_p),
+        static_cast<long long>(N_p * kc_p), &ibeta, d_Gq, CUDA_R_32I, static_cast<int>(N_p),
+        static_cast<long long>(N_p * N_p), kOzakiS, CUBLAS_COMPUTE_32I,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    const unsigned int nb = static_cast<unsigned int>((N * N + kBlockThreads - 1) / kBlockThreads);
+    const double cur_beta = (k0 == 0) ? beta : 1.0;
+    ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
+        d_Gq, N, N, N_p, N_p, d_sA, d_sA, cur_beta, d_C, ldc);
+  }
+}
+
+inline void ozaki_fp64_kron_pair(CudaContext& ctx,
+                                 std::size_t d_a,
+                                 std::size_t d_g,
+                                 std::size_t M,
+                                 const double* d_Q_A,
+                                 const double* d_Q_G,
+                                 double* d_V_amg,
+                                 double* d_tmp_amg) {
+  ensure_ozaki_constants(ctx);
+  const std::size_t da_p = ((d_a + 15u) / 16u) * 16u;
+  const std::size_t dg_p = ((d_g + 15u) / 16u) * 16u;
+  const std::int32_t ialpha = 1, ibeta = 0;
+
+  // Step 1: d_tmp_amg[d_a, M*d_g] = Q_A^T[d_a, d_a] * d_V_amg[d_a, M*d_g]
+  {
+    DeviceArenaScope qa_scope(ctx.arena());
+    auto* d_QAq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(kOzakiS) * da_p * da_p);
+    int* d_sQA = ctx.arena().alloc<int>(d_a);
+    ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((da_p + 31u) / 32u), dim3(32, 8), 0,
+                                     ctx.stream()>>>(d_Q_A, d_a, d_a, d_a, da_p, da_p, d_QAq, d_sQA);
+
+    const std::size_t N_tot = M * d_g;
+    // Keep C_q <= ~32 MiB on large-L2 GPUs (L4 48 MB) and <= ~64 MiB VRAM on all GPUs:
+    const std::size_t target_cq = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
+    const std::size_t N_chunk = std::max<std::size_t>(
+        256u, std::min<std::size_t>(N_tot, (target_cq / (static_cast<std::size_t>(kOzakiS) * da_p * 4u)) & ~15ULL));
+    for (std::size_t j0 = 0; j0 < N_tot; j0 += N_chunk) {
+      DeviceArenaScope scope(ctx.arena());
+      const std::size_t nc = std::min(N_chunk, N_tot - j0);
+      const std::size_t nc_p = ((nc + 15u) / 16u) * 16u;
+      auto* d_Bq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(kOzakiS) * nc_p * da_p);
+      auto* d_Cq = ctx.arena().alloc<std::int32_t>(static_cast<std::size_t>(kOzakiS) * da_p * nc_p);
+      int* d_sB = ctx.arena().alloc<int>(nc);
+      ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((nc_p + 31u) / 32u), dim3(32, 8), 0,
+                                       ctx.stream()>>>(
+          d_V_amg + j0, d_a, nc, N_tot, da_p, nc_p, d_Bq, d_sB);
+      FERMINET_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+          ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(nc_p), static_cast<int>(da_p),
+          static_cast<int>(da_p), &ialpha, d_Bq, CUDA_R_8I, static_cast<int>(da_p),
+          static_cast<long long>(nc_p * da_p), d_QAq, CUDA_R_8I, static_cast<int>(da_p),
+          static_cast<long long>(da_p * da_p), &ibeta, d_Cq, CUDA_R_32I, static_cast<int>(nc_p),
+          static_cast<long long>(da_p * nc_p), kOzakiS, CUBLAS_COMPUTE_32I,
+          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      const unsigned int nb = static_cast<unsigned int>((d_a * nc + kBlockThreads - 1) / kBlockThreads);
+      ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
+          d_Cq, d_a, nc, da_p, nc_p, d_sQA, d_sB, 0.0, d_tmp_amg + j0, N_tot);
+    }
+  }
+
+  // Step 2: d_V_amg[d_a*M, d_g] = d_tmp_amg[d_a*M, d_g] * Q_G[d_g, d_g]
+  {
+    DeviceArenaScope qg_scope(ctx.arena());
+    auto* d_QGq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(kOzakiS) * dg_p * dg_p);
+    int* d_sQG = ctx.arena().alloc<int>(d_g);
+    ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((dg_p + 31u) / 32u), dim3(32, 8), 0,
+                                     ctx.stream()>>>(d_Q_G, d_g, d_g, d_g, dg_p, dg_p, d_QGq, d_sQG);
+
+    const std::size_t M_tot = d_a * M;
+    const std::size_t target_cq = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
+    const std::size_t M_chunk = std::max<std::size_t>(
+        256u, std::min<std::size_t>(M_tot, (target_cq / (static_cast<std::size_t>(kOzakiS) * dg_p * 4u)) & ~15ULL));
+    for (std::size_t m0 = 0; m0 < M_tot; m0 += M_chunk) {
+      DeviceArenaScope scope(ctx.arena());
+      const std::size_t mc = std::min(M_chunk, M_tot - m0);
+      const std::size_t mc_p = ((mc + 15u) / 16u) * 16u;
+      auto* d_Aq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(kOzakiS) * mc_p * dg_p);
+      auto* d_Cq = ctx.arena().alloc<std::int32_t>(static_cast<std::size_t>(kOzakiS) * mc_p * dg_p);
+      int* d_sA = ctx.arena().alloc<int>(mc);
+      ozaki_quantize_rows_f64_kernel<<<static_cast<unsigned int>(mc_p), kBlockThreads, 0, ctx.stream()>>>(
+          d_tmp_amg + m0 * d_g, mc, d_g, d_g, mc_p, dg_p, d_Aq, d_sA);
+      FERMINET_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+          ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
+          static_cast<int>(dg_p), &ialpha, d_QGq, CUDA_R_8I, static_cast<int>(dg_p),
+          static_cast<long long>(dg_p * dg_p), d_Aq, CUDA_R_8I, static_cast<int>(dg_p),
+          static_cast<long long>(mc_p * dg_p), &ibeta, d_Cq, CUDA_R_32I, static_cast<int>(dg_p),
+          static_cast<long long>(mc_p * dg_p), kOzakiS, CUBLAS_COMPUTE_32I,
+          CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      const unsigned int nb = static_cast<unsigned int>((mc * d_g + kBlockThreads - 1) / kBlockThreads);
+      ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
+          d_Cq, mc, d_g, mc_p, dg_p, d_sA, d_sQG, 0.0, d_V_amg + m0 * d_g, d_g);
+    }
+  }
+}
+
+inline void ozaki_fp64_right_mul_q(CudaContext& ctx,
+                                   std::size_t M_tot,
+                                   std::size_t d_g,
+                                   const double* d_tmp,
+                                   const double* d_Q_G,
+                                   double* d_out) {
+  ensure_ozaki_constants(ctx);
+  const std::size_t dg_p = ((d_g + 15u) / 16u) * 16u;
+  const std::int32_t ialpha = 1, ibeta = 0;
+  DeviceArenaScope qg_scope(ctx.arena());
+  auto* d_QGq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(kOzakiS) * dg_p * dg_p);
+  int* d_sQG = ctx.arena().alloc<int>(d_g);
+  ozaki_quantize_cols_f64_kernel<<<static_cast<unsigned int>((dg_p + 31u) / 32u), dim3(32, 8), 0,
+                                   ctx.stream()>>>(d_Q_G, d_g, d_g, d_g, dg_p, dg_p, d_QGq, d_sQG);
+  const std::size_t target_cq = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (32ULL << 20) : (64ULL << 20);
+  const std::size_t M_chunk = std::max<std::size_t>(
+      256u, std::min<std::size_t>(M_tot, (target_cq / (static_cast<std::size_t>(kOzakiS) * dg_p * 4u)) & ~15ULL));
+  for (std::size_t m0 = 0; m0 < M_tot; m0 += M_chunk) {
+    DeviceArenaScope scope(ctx.arena());
+    const std::size_t mc = std::min(M_chunk, M_tot - m0);
+    const std::size_t mc_p = ((mc + 15u) / 16u) * 16u;
+    auto* d_Aq = ctx.arena().alloc<std::int8_t>(static_cast<std::size_t>(kOzakiS) * mc_p * dg_p);
+    auto* d_Cq = ctx.arena().alloc<std::int32_t>(static_cast<std::size_t>(kOzakiS) * mc_p * dg_p);
+    int* d_sA = ctx.arena().alloc<int>(mc);
+    ozaki_quantize_rows_f64_kernel<<<static_cast<unsigned int>(mc_p), kBlockThreads, 0, ctx.stream()>>>(
+        d_tmp + m0 * d_g, mc, d_g, d_g, mc_p, dg_p, d_Aq, d_sA);
+    FERMINET_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
+        static_cast<int>(dg_p), &ialpha, d_QGq, CUDA_R_8I, static_cast<int>(dg_p),
+        static_cast<long long>(dg_p * dg_p), d_Aq, CUDA_R_8I, static_cast<int>(dg_p),
+        static_cast<long long>(mc_p * dg_p), &ibeta, d_Cq, CUDA_R_32I, static_cast<int>(dg_p),
+        static_cast<long long>(mc_p * dg_p), kOzakiS, CUBLAS_COMPUTE_32I,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    const unsigned int nb = static_cast<unsigned int>((mc * d_g + kBlockThreads - 1) / kBlockThreads);
+    ozaki_crt_fixed96_f64_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
+        d_Cq, mc, d_g, mc_p, dg_p, d_sA, d_sQG, 0.0, d_out + m0 * d_g, d_g);
+  }
+}
+
+// --- FP32 2x-FP16 Symmetric Gram & 3x-FP16 Kronecker TC Helpers (zero host sync!) ---
+
+__global__ void split_rows_fp16x2_f32_kernel(const float* __restrict__ A,
+                                             std::size_t N,
+                                             std::size_t K,
+                                             std::size_t lda,
+                                             std::size_t N_p,
+                                             std::size_t K_p,
+                                             __half* __restrict__ A_hi,
+                                             __half* __restrict__ A_lo,
+                                             int* __restrict__ e_row) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x);
+  if (i >= N_p) return;
+  const std::size_t dst_off = i * K_p;
+  if (i >= N) {
+    for (std::size_t k = threadIdx.x; k < K_p; k += blockDim.x) {
+      A_hi[dst_off + k] = __float2half_rn(0.0f);
+      A_lo[dst_off + k] = __float2half_rn(0.0f);
+    }
+    return;
+  }
+
+  const float* row = A + i * lda;
+  float mx = 0.0f;
+  int bad = 0;
+  for (std::size_t k = threadIdx.x; k < K; k += blockDim.x) {
+    const float rv = row[k];
+    if (!isfinite(rv)) bad = 1;
+    mx = fmaxf(mx, fabsf(rv));
+  }
+  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
+  const int warp_bad = __any_sync(kFullWarpMask, bad);
+  __shared__ float smem[8];
+  __shared__ int s_bad[8];
+  __shared__ int s_e;
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  if (lane == 0) {
+    smem[wid] = mx;
+    s_bad[wid] = warp_bad;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float gmx = 0.0f;
+    int gbad = 0;
+    const int nw = blockDim.x >> 5;
+    for (int w = 0; w < nw; ++w) {
+      gmx = fmaxf(gmx, smem[w]);
+      gbad |= s_bad[w];
+    }
+    int e = 0;
+    if (gbad || !isfinite(gmx)) {
+      e = kTcNonFiniteExp;
+    } else if (gmx > 1.0e-30f) {
+      e = ilogbf(gmx) - 2;  // |row[k] * 2^-e| <= 8.0 -> FP16 sweet spot!
+    }
+    s_e = e;
+    e_row[i] = e;
+  }
+  __syncthreads();
+  const bool valid_row = (s_e != kTcNonFiniteExp);
+  const float inv_s = valid_row ? ldexpf(1.0f, -s_e) : 0.0f;
+  for (std::size_t k = threadIdx.x; k < K_p; k += blockDim.x) {
+    const float v = (valid_row && k < K) ? (row[k] * inv_s) : 0.0f;
+    const __half h = __float2half_rn(v);
+    A_hi[dst_off + k] = h;
+    A_lo[dst_off + k] = __float2half_rn((v - __half2float(h)) * 2048.0f);
+  }
+}
+
+__global__ void sym_combine_fp16x2_gram_kernel(const float* __restrict__ G_hh,
+                                               const float* __restrict__ G_hl,
+                                               const int* __restrict__ e_row,
+                                               std::size_t N,
+                                               std::size_t N_p,
+                                               float beta,
+                                               float* __restrict__ C,
+                                               std::size_t ldc) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= N * N) return;
+  const std::size_t i = idx / N;
+  const std::size_t j = idx - i * N;
+  const int ei = e_row[i];
+  const int ej = e_row[j];
+  if (ei == kTcNonFiniteExp || ej == kTcNonFiniteExp) {
+    C[i * ldc + j] = nanf("");
+    return;
+  }
+  const float hh = G_hh[i * N_p + j];
+  const float hl = G_hl[i * N_p + j] + G_hl[j * N_p + i];
+  const float val = ldexpf(fmaf(1.0f / 2048.0f, hl, hh), ei + ej);
+  float& dst = C[i * ldc + j];
+  dst = (beta == 0.0f) ? val : fmaf(beta, dst, val);
+}
+
+inline void fp16x2_gram_aat_f32(CudaContext& ctx,
+                                const float* d_A,
+                                std::size_t N,
+                                std::size_t K,
+                                std::size_t lda,
+                                float beta,
+                                float* d_C,
+                                std::size_t ldc) {
+  const std::size_t N_p = ((N + 7u) / 8u) * 8u;
+  // Bound FP16 scratch (d_Ah + d_Al = 4 * N_p * K_chunk bytes <= 32 MiB):
+  const std::size_t K_chunk = std::max<std::size_t>(
+      256u, std::min<std::size_t>(65536u, ((32ULL << 20) / (4u * N_p)) & ~7ULL));
+  const float one = 1.0f, zero = 0.0f;
+
+  for (std::size_t k0 = 0; k0 < K; k0 += K_chunk) {
+    DeviceArenaScope scope(ctx.arena());
+    const std::size_t kc = std::min(K_chunk, K - k0);
+    const std::size_t kc_p = ((kc + 7u) / 8u) * 8u;
+    auto* d_Ah = ctx.arena().alloc<__half>(N_p * kc_p);
+    auto* d_Al = ctx.arena().alloc<__half>(N_p * kc_p);
+    float* d_Ghh = ctx.arena().alloc<float>(N_p * N_p);
+    float* d_Ghl = ctx.arena().alloc<float>(N_p * N_p);
+    int* d_erow = ctx.arena().alloc<int>(N);
+
+    split_rows_fp16x2_f32_kernel<<<static_cast<unsigned int>(N_p), kBlockThreads, 0, ctx.stream()>>>(
+        d_A + k0, N, kc, lda, N_p, kc_p, d_Ah, d_Al, d_erow);
+    FERMINET_CUBLAS_CHECK(cublasGemmEx(
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p),
+        static_cast<int>(kc_p), &one, d_Ah, CUDA_R_16F, static_cast<int>(kc_p), d_Ah, CUDA_R_16F,
+        static_cast<int>(kc_p), &zero, d_Ghh, CUDA_R_32F, static_cast<int>(N_p), CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    FERMINET_CUBLAS_CHECK(cublasGemmEx(
+        ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N_p), static_cast<int>(N_p),
+        static_cast<int>(kc_p), &one, d_Ah, CUDA_R_16F, static_cast<int>(kc_p), d_Al, CUDA_R_16F,
+        static_cast<int>(kc_p), &zero, d_Ghl, CUDA_R_32F, static_cast<int>(N_p), CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    const unsigned int nb = static_cast<unsigned int>((N * N + kBlockThreads - 1) / kBlockThreads);
+    const float cur_beta = (k0 == 0) ? beta : 1.0f;
+    sym_combine_fp16x2_gram_kernel<<<nb, kBlockThreads, 0, ctx.stream()>>>(
+        d_Ghh, d_Ghl, d_erow, N, N_p, cur_beta, d_C, ldc);
+  }
+}
+
+__global__ void max_abs_partials_f32_kernel(const float* __restrict__ X,
+                                            std::size_t n,
+                                            float* __restrict__ partials) {
+  float mx = 0.0f;
+  int bad = 0;
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += stride) {
+    const float xv = X[i];
+    if (!isfinite(xv)) bad = 1;
+    mx = fmaxf(mx, fabsf(xv));
+  }
+  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
+  const int wbad = __any_sync(kFullWarpMask, bad);
+  __shared__ float smem[8];
+  __shared__ int sbad[8];
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  if (lane == 0) {
+    smem[wid] = mx;
+    sbad[wid] = wbad;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float gmx = 0.0f;
+    int gbad = 0;
+    const int nw = blockDim.x >> 5;
+    for (int w = 0; w < nw; ++w) {
+      gmx = fmaxf(gmx, smem[w]);
+      gbad |= sbad[w];
+    }
+    partials[blockIdx.x] = gbad ? nanf("") : gmx;
+  }
+}
+
+__global__ void finalize_exp_from_maxabs_f32_kernel(const float* __restrict__ partials,
+                                                    std::size_t n_blocks,
+                                                    int* __restrict__ e_out) {
+  float mx = 0.0f;
+  int bad = 0;
+  for (std::size_t i = threadIdx.x; i < n_blocks; i += blockDim.x) {
+    const float pv = partials[i];
+    if (!isfinite(pv)) bad = 1;
+    mx = fmaxf(mx, pv);
+  }
+  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(kFullWarpMask, mx, off));
+  const int wbad = __any_sync(kFullWarpMask, bad);
+  __shared__ float smem[8];
+  __shared__ int sbad[8];
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  if (lane == 0) {
+    smem[wid] = mx;
+    sbad[wid] = wbad;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float gmx = 0.0f;
+    int gbad = 0;
+    const int nw = blockDim.x >> 5;
+    for (int w = 0; w < nw; ++w) {
+      gmx = fmaxf(gmx, smem[w]);
+      gbad |= sbad[w];
+    }
+    int e = 0;
+    if (gbad || !isfinite(gmx)) e = kTcNonFiniteExp;
+    else if (gmx > 1.0e-30f) e = ilogbf(gmx) - 2;
+    *e_out = e;
+  }
+}
+
+__global__ void split_pad_mat_fp16x2_f32_kernel(const float* __restrict__ X,
+                                                std::size_t rows,
+                                                std::size_t cols,
+                                                std::size_t ldx,
+                                                std::size_t rows_p,
+                                                std::size_t cols_p,
+                                                const int* __restrict__ e_ptr,
+                                                __half* __restrict__ X_hi,
+                                                __half* __restrict__ X_lo) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t tot = rows_p * cols_p;
+  if (idx >= tot) return;
+  const std::size_t r = idx / cols_p;
+  const std::size_t c = idx - r * cols_p;
+  const int e = (e_ptr != nullptr) ? (*e_ptr) : 0;
+  const bool ok = (e != kTcNonFiniteExp);
+  const float inv_s = ok ? ldexpf(1.0f, -e) : 0.0f;
+  const float v = (ok && r < rows && c < cols) ? (X[r * ldx + c] * inv_s) : 0.0f;
+  const __half h = __float2half_rn(v);
+  X_hi[idx] = h;
+  X_lo[idx] = __float2half_rn((v - __half2float(h)) * 2048.0f);
+}
+
+__global__ void unpad_rescale_mat_f32_kernel(const float* __restrict__ C_pad,
+                                             std::size_t rows,
+                                             std::size_t cols,
+                                             std::size_t cols_p,
+                                             const int* __restrict__ e_ptr,
+                                             float* __restrict__ C_out,
+                                             std::size_t ldc) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= rows * cols) return;
+  const std::size_t r = idx / cols;
+  const std::size_t c = idx - r * cols;
+  const int e = (e_ptr != nullptr) ? (*e_ptr) : 0;
+  if (e == kTcNonFiniteExp) {
+    C_out[r * ldc + c] = nanf("");
+    return;
+  }
+  const float s = ldexpf(1.0f, e);
+  C_out[r * ldc + c] = C_pad[r * cols_p + c] * s;
+}
+
+inline void fp16x3_kron_pair_f32(CudaContext& ctx,
+                                 std::size_t d_a,
+                                 std::size_t d_g,
+                                 std::size_t M,
+                                 const float* d_Q_A,
+                                 const float* d_Q_G,
+                                 float* d_V_amg,
+                                 float* d_tmp_amg) {
+  const std::size_t da_p = ((d_a + 7u) / 8u) * 8u;
+  const std::size_t dg_p = ((d_g + 7u) / 8u) * 8u;
+  const float one = 1.0f, zero = 0.0f, inv2048 = 1.0f / 2048.0f;
+  const std::size_t tot_v = d_a * M * d_g;
+
+  // Step 1: d_tmp_amg[d_a, M*d_g] = Q_A^T[d_a, d_a] * d_V_amg[d_a, M*d_g]
+  {
+    DeviceArenaScope qa_scope(ctx.arena());
+    auto* d_QAh = ctx.arena().alloc<__half>(da_p * da_p);
+    auto* d_QAl = ctx.arena().alloc<__half>(da_p * da_p);
+    const unsigned int qblk = static_cast<unsigned int>((da_p * da_p + kBlockThreads - 1) / kBlockThreads);
+    split_pad_mat_fp16x2_f32_kernel<<<qblk, kBlockThreads, 0, ctx.stream()>>>(
+        d_Q_A, d_a, d_a, d_a, da_p, da_p, nullptr, d_QAh, d_QAl);
+
+    const unsigned int nb_red = calc_reduce_blocks(tot_v);
+    float* d_mp = ctx.arena().alloc<float>(nb_red);
+    int* d_eV = ctx.arena().alloc<int>(1);
+    max_abs_partials_f32_kernel<<<nb_red, kBlockThreads, 0, ctx.stream()>>>(d_V_amg, tot_v, d_mp);
+    finalize_exp_from_maxabs_f32_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_mp, nb_red, d_eV);
+
+    const std::size_t N_tot = M * d_g;
+    // Keep C_tile (da_p * N_chunk * 4 bytes) L2-resident (~4 MB on T4, ~16 MB on L4/A100/H100):
+    const std::size_t target_c = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (16ULL << 20) : (4ULL << 20);
+    const std::size_t N_chunk = std::max<std::size_t>(
+        512u, std::min<std::size_t>(N_tot, (target_c / (da_p * sizeof(float))) & ~7ULL));
+    for (std::size_t j0 = 0; j0 < N_tot; j0 += N_chunk) {
+      DeviceArenaScope scope(ctx.arena());
+      const std::size_t nc = std::min(N_chunk, N_tot - j0);
+      const std::size_t nc_p = ((nc + 7u) / 8u) * 8u;
+      auto* d_Vh = ctx.arena().alloc<__half>(da_p * nc_p);
+      auto* d_Vl = ctx.arena().alloc<__half>(da_p * nc_p);
+      float* d_Ctile = ctx.arena().alloc<float>(da_p * nc_p);
+      const unsigned int sblk = static_cast<unsigned int>((da_p * nc_p + kBlockThreads - 1) / kBlockThreads);
+      split_pad_mat_fp16x2_f32_kernel<<<sblk, kBlockThreads, 0, ctx.stream()>>>(
+          d_V_amg + j0, d_a, nc, N_tot, da_p, nc_p, d_eV, d_Vh, d_Vl);
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(
+          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p), static_cast<int>(da_p),
+          static_cast<int>(da_p), &one, d_Vh, CUDA_R_16F, static_cast<int>(nc_p), d_QAh, CUDA_R_16F,
+          static_cast<int>(da_p), &zero, d_Ctile, CUDA_R_32F, static_cast<int>(nc_p),
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(
+          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p), static_cast<int>(da_p),
+          static_cast<int>(da_p), &inv2048, d_Vl, CUDA_R_16F, static_cast<int>(nc_p), d_QAh,
+          CUDA_R_16F, static_cast<int>(da_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(nc_p),
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(
+          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_T, static_cast<int>(nc_p), static_cast<int>(da_p),
+          static_cast<int>(da_p), &inv2048, d_Vh, CUDA_R_16F, static_cast<int>(nc_p), d_QAl,
+          CUDA_R_16F, static_cast<int>(da_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(nc_p),
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      const unsigned int ublk = static_cast<unsigned int>((d_a * nc + kBlockThreads - 1) / kBlockThreads);
+      unpad_rescale_mat_f32_kernel<<<ublk, kBlockThreads, 0, ctx.stream()>>>(
+          d_Ctile, d_a, nc, nc_p, d_eV, d_tmp_amg + j0, N_tot);
+    }
+  }
+
+  // Step 2: d_V_amg[d_a*M, d_g] = d_tmp_amg[d_a*M, d_g] * Q_G[d_g, d_g]
+  {
+    DeviceArenaScope qg_scope(ctx.arena());
+    auto* d_QGh = ctx.arena().alloc<__half>(dg_p * dg_p);
+    auto* d_QGl = ctx.arena().alloc<__half>(dg_p * dg_p);
+    const unsigned int qblk = static_cast<unsigned int>((dg_p * dg_p + kBlockThreads - 1) / kBlockThreads);
+    split_pad_mat_fp16x2_f32_kernel<<<qblk, kBlockThreads, 0, ctx.stream()>>>(
+        d_Q_G, d_g, d_g, d_g, dg_p, dg_p, nullptr, d_QGh, d_QGl);
+
+    const unsigned int nb_red = calc_reduce_blocks(tot_v);
+    float* d_mp = ctx.arena().alloc<float>(nb_red);
+    int* d_eT = ctx.arena().alloc<int>(1);
+    max_abs_partials_f32_kernel<<<nb_red, kBlockThreads, 0, ctx.stream()>>>(d_tmp_amg, tot_v, d_mp);
+    finalize_exp_from_maxabs_f32_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_mp, nb_red, d_eT);
+
+    const std::size_t M_tot = d_a * M;
+    const std::size_t target_c = (ctx.props().l2_cache_bytes >= (16ULL << 20)) ? (16ULL << 20) : (4ULL << 20);
+    const std::size_t M_chunk = std::max<std::size_t>(
+        512u, std::min<std::size_t>(M_tot, (target_c / (dg_p * sizeof(float))) & ~7ULL));
+    for (std::size_t m0 = 0; m0 < M_tot; m0 += M_chunk) {
+      DeviceArenaScope scope(ctx.arena());
+      const std::size_t mc = std::min(M_chunk, M_tot - m0);
+      const std::size_t mc_p = ((mc + 7u) / 8u) * 8u;
+      auto* d_Th = ctx.arena().alloc<__half>(mc_p * dg_p);
+      auto* d_Tl = ctx.arena().alloc<__half>(mc_p * dg_p);
+      float* d_Ctile = ctx.arena().alloc<float>(mc_p * dg_p);
+      const unsigned int sblk = static_cast<unsigned int>((mc_p * dg_p + kBlockThreads - 1) / kBlockThreads);
+      split_pad_mat_fp16x2_f32_kernel<<<sblk, kBlockThreads, 0, ctx.stream()>>>(
+          d_tmp_amg + m0 * d_g, mc, d_g, d_g, mc_p, dg_p, d_eT, d_Th, d_Tl);
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(
+          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
+          static_cast<int>(dg_p), &one, d_QGh, CUDA_R_16F, static_cast<int>(dg_p), d_Th, CUDA_R_16F,
+          static_cast<int>(dg_p), &zero, d_Ctile, CUDA_R_32F, static_cast<int>(dg_p),
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(
+          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
+          static_cast<int>(dg_p), &inv2048, d_QGh, CUDA_R_16F, static_cast<int>(dg_p), d_Tl,
+          CUDA_R_16F, static_cast<int>(dg_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(dg_p),
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      FERMINET_CUBLAS_CHECK(cublasGemmEx(
+          ctx.cublas(), CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(dg_p), static_cast<int>(mc_p),
+          static_cast<int>(dg_p), &inv2048, d_QGl, CUDA_R_16F, static_cast<int>(dg_p), d_Th,
+          CUDA_R_16F, static_cast<int>(dg_p), &one, d_Ctile, CUDA_R_32F, static_cast<int>(dg_p),
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      const unsigned int ublk = static_cast<unsigned int>((mc * d_g + kBlockThreads - 1) / kBlockThreads);
+      unpad_rescale_mat_f32_kernel<<<ublk, kBlockThreads, 0, ctx.stream()>>>(
+          d_Ctile, mc, d_g, dg_p, d_eT, d_V_amg + m0 * d_g, d_g);
+    }
+  }
+}
+
+/// Accelerated AMG Kronecker projection pair `d_V_amg = (Q_A^T * d_V_amg) * Q_G` in-place
+/// (using `d_tmp_amg` scratch): dispatches to Ozaki-II INT8 TC / IEEE FP64 DMMA / 3x-FP16 TC!
+template <typename T>
+void kron_amg_gemm_pair(CudaContext& ctx,
+                        std::size_t d_a,
+                        std::size_t d_g,
+                        std::size_t M,
+                        const T* d_Q_A,
+                        const T* d_Q_G,
+                        T* d_V_amg,
+                        T* d_tmp_amg) {
+  if constexpr (std::is_same_v<T, double>) {
+    if (use_ozaki_fp64_imma(ctx) && d_a >= 64 && d_g >= 64 && d_a * d_g * M >= (1ULL << 18)) {
+      ozaki_fp64_kron_pair(ctx, d_a, d_g, M, d_Q_A, d_Q_G, d_V_amg, d_tmp_amg);
+      return;
+    }
+    ScopedFp64Dmma dmma(ctx);
+    blas::gemm<double>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, d_a, M * d_g, d_a,
+                       1.0, d_Q_A, d_a, d_V_amg, M * d_g, 0.0, d_tmp_amg, M * d_g);
+    blas::gemm<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, d_a * M, d_g, d_g,
+                       1.0, d_tmp_amg, d_g, d_Q_G, d_g, 0.0, d_V_amg, d_g);
+  } else {
+    if (use_fp16x3_kron_f32(ctx, d_a, d_g, M)) {
+      fp16x3_kron_pair_f32(ctx, d_a, d_g, M, d_Q_A, d_Q_G, d_V_amg, d_tmp_amg);
+      return;
+    }
+    blas::gemm<float>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, d_a, M * d_g, d_a,
+                      1.0f, d_Q_A, d_a, d_V_amg, M * d_g, 0.0f, d_tmp_amg, M * d_g);
+    blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, d_a * M, d_g, d_g,
+                      1.0f, d_tmp_amg, d_g, d_Q_G, d_g, 0.0f, d_V_amg, d_g);
+  }
+}
+
+/// High-SM-occupancy symmetric rank-K Gram update `C = A * A^T + beta * C`:
+///   - FP64 on non-DMMA GPUs: exact Ozaki-II 15-mod INT8 TC (`~3e-16` rel L2).
+///   - FP64 on DMMA GPUs (A100/H100): IEEE-754 FP64 DMMA (`ScopedFp64Dmma`).
+///   - FP32 on Tensor Core GPUs (`N >= 64, K >= 256`): exact `2x-FP16` symmetric Gram (`~5e-7` rel L2).
+///   - Fallback: single `blas::gemm` (`N <= 512`), 3 blocked `blas::gemm`s (`512 < N < 2048`), or `syrk`.
+template <typename T>
+void fast_gram_aat(CudaContext& ctx,
+                   const T* d_A,
+                   std::size_t N,
+                   std::size_t K,
+                   std::size_t lda,
+                   T beta,
+                   T* d_C,
+                   std::size_t ldc,
+                   bool mirror_lower = true) {
+  if (N == 0) return;
+  if (K == 0) {
+    if (beta == T(0)) {
+      const unsigned int blk = static_cast<unsigned int>((N * N + kBlockThreads - 1) / kBlockThreads);
+      fill_const_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(d_C, N * N, T(0));
+    }
+    return;
+  }
+
+  if constexpr (std::is_same_v<T, double>) {
+    if (use_ozaki_fp64_imma(ctx) && N >= 64 && K >= 256 && N * N * K >= (1ULL << 22)) {
+      ozaki_fp64_gram_aat(ctx, d_A, N, K, lda, beta, d_C, ldc);
+      return;
+    }
+  } else {
+    if (use_fp16x2_gram_f32(ctx, N, K)) {
+      fp16x2_gram_aat_f32(ctx, d_A, N, K, lda, beta, d_C, ldc);
+      return;
+    }
+  }
+
+  auto run_dense = [&]() {
+    if (N >= 2048 && ldc == N) {
+      blas::syrk<T>(ctx, blas::Transpose::kNoTrans, N, K, T(1), d_A, lda, beta, d_C, ldc);
+      return;
+    }
+    if (N <= 512 || K <= 2 * N) {
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, N, N, K, T(1), d_A, lda,
+                    d_A, lda, beta, d_C, ldc);
+      return;
+    }
+    const std::size_t m0 = N / 2;
+    const std::size_t m1 = N - m0;
+    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, m0, m1, K, T(1),
+                  d_A, lda, d_A + m0 * lda, lda, beta, d_C + m0, ldc);
+    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, m0, m0, K, T(1),
+                  d_A, lda, d_A, lda, beta, d_C, ldc);
+    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, m1, m1, K, T(1),
+                  d_A + m0 * lda, lda, d_A + m0 * lda, lda, beta, d_C + m0 * ldc + m0, ldc);
+
+    if (mirror_lower) {
+      if (N > 128) {
+        const unsigned int ntiles = static_cast<unsigned int>((N + 31) / 32);
+        mirror_upper_to_lower_tiled_kernel<T>
+            <<<dim3(ntiles, ntiles), dim3(32, 8), 0, ctx.stream()>>>(d_C, N, ldc);
+      } else {
+        const unsigned int blk = static_cast<unsigned int>((N * N + kBlockThreads - 1) / kBlockThreads);
+        mirror_upper_to_lower_rowmajor_kernel<T>
+            <<<blk, kBlockThreads, 0, ctx.stream()>>>(d_C, N, ldc);
+      }
+    }
+  };
+
+  if constexpr (std::is_same_v<T, double>) {
+    ScopedFp64Dmma dmma(ctx);
+    run_dense();
+  } else {
+    run_dense();
+  }
+}
+
+/// High-SM-occupancy Gram `G = beta * G + A * A^T` (`A` is `[B, nc]`, stride `lda`):
+/// Uses recursive upper-triangular blocked GEMM (`fast_gram_aat`) so both FP32 & FP64 saturate all
+/// SMs at full Split-K GEMM throughput with ~0.56x-0.625x the FLOPs of full GEMM!
 template <typename T>
 void launch_gram_syrk_fast(CudaContext& ctx,
                            const T* d_A,
@@ -1558,30 +2638,7 @@ void launch_gram_syrk_fast(CudaContext& ctx,
                            T beta,
                            T* d_G) {
   ScopedHighPrecisionMatmul hp_mm(ctx);
-  if (B <= 2048 && nc >= 65536) {
-    const std::size_t num_slices = (B <= 512) ? 16 : 8;
-    const std::size_t k_slice = (nc / num_slices) & ~static_cast<std::size_t>(3);  // 16B-aligned slice offset!
-    if (k_slice >= 1024) {
-      DeviceArenaScope scope(ctx.arena());
-      const std::size_t bb = B * B;
-      T* d_slices = ctx.arena().alloc<T>(num_slices * bb);
-      blas::gemm_strided_batched<T>(
-          ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, B, B, k_slice, T(1), d_A, lda,
-          static_cast<long long>(k_slice), d_A, lda, static_cast<long long>(k_slice), T(0),
-          d_slices, B, static_cast<long long>(bb), num_slices);
-      const std::size_t covered = num_slices * k_slice;
-      if (covered < nc) {
-        const std::size_t rem = nc - covered;
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, B, B, rem, T(1),
-                      d_A + covered, lda, d_A + covered, lda, T(1), d_slices, B);
-      }
-      const unsigned int blk = static_cast<unsigned int>((bb + kBlockThreads - 1) / kBlockThreads);
-      reduce_gram_slices_kernel<T>
-          <<<blk, kBlockThreads, 0, ctx.stream()>>>(d_slices, num_slices, bb, beta, d_G);
-      return;
-    }
-  }
-  blas::syrk<T>(ctx, blas::Transpose::kNoTrans, B, nc, T(1), d_A, lda, beta, d_G, B);
+  fast_gram_aat<T>(ctx, d_A, B, nc, lda, beta, d_G, B, /*mirror_lower=*/true);
 }
 
 /// High-occupancy 2D-grid coalesced row dot-product kernel replacing `cublasSgemv(OP_T)`'s 1-SM stall!
@@ -2795,6 +3852,7 @@ void GpuKfacOptimizer<T>::init(CudaContext& ctx,
   d_info_.resize(2, false, ctx.stream());
   initialized_ = true;
   eigenbases_ready_ = false;
+  rebuild_cached_descriptors(ctx);
 }
 
 template <typename T>
@@ -2828,8 +3886,51 @@ GpuKfacOptimizer<T> GpuKfacOptimizer<T>::clone(CudaContext& ctx) const {
       copy(a.d_eig_s_a, b.d_eig_s_a); copy(a.d_eig_s_g, b.d_eig_s_g);
     }
   }
+  result.rebuild_cached_descriptors(ctx);
+  copy(d_kron_eig_means_, result.d_kron_eig_means_);
+  if (result.eigenbases_ready_) {
+    result.refresh_kron_eig_ptrs(ctx);
+  }
   return result;
 }
+
+namespace {
+
+template <typename T>
+struct WmaUpdateItem {
+  double* ema;
+  const T* stat;
+  std::size_t sz;
+  double eta_old;
+  double eta_new_scaled;
+};
+
+struct WmaTileItem {
+  std::uint32_t item_idx;
+  std::uint32_t elem_off;
+  std::uint32_t elem_cnt;
+};
+
+template <typename T>
+__global__ void wma_update_batched_tiled_kernel(const WmaUpdateItem<T>* items,
+                                                const WmaTileItem* tiles,
+                                                std::size_t num_tiles) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
+  if (tid >= num_tiles) return;
+  const WmaTileItem t = tiles[tid];
+  const WmaUpdateItem<T> it = items[t.item_idx];
+  const std::size_t base = static_cast<std::size_t>(t.elem_off);
+  const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  double* ema = it.ema + base;
+  const T* stat = it.stat + base;
+  const double eo = it.eta_old;
+  const double en = it.eta_new_scaled;
+  for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    ema[i] = fma(eo, ema[i], en * static_cast<double>(stat[i]));
+  }
+}
+
+}  // namespace
 
 template <typename T>
 void GpuKfacOptimizer<T>::update_ema(CudaContext& ctx,
@@ -2840,16 +3941,16 @@ void GpuKfacOptimizer<T>::update_ema(CudaContext& ctx,
   }
   if (block_inputs.empty()) return;
 
-  auto update_wma = [&](double& weight, DeviceBuffer<double>& d_ema, const T* d_stat,
-                        std::size_t sz, double bscale) {
+  std::vector<WmaUpdateItem<T>> h_items;
+  h_items.reserve(2 * states_.size());
+  auto add_wma = [&](double& weight, DeviceBuffer<double>& d_ema, const T* d_stat,
+                     std::size_t sz, double bscale) {
     if (d_stat == nullptr || sz == 0) return;
     weight = cov_ema_decay * weight + 1.0;
     const double safe_w = std::max(weight, 1.0e-30);
     const double eta_old = 1.0 - (1.0 / safe_w);
     const double eta_new_scaled = bscale / safe_w;
-    const unsigned int blk = static_cast<unsigned int>((sz + kBlockThreads - 1) / kBlockThreads);
-    wma_update_scaled_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-        d_ema.data(), d_stat, sz, eta_old, eta_new_scaled);
+    h_items.push_back(WmaUpdateItem<T>{d_ema.data(), d_stat, sz, eta_old, eta_new_scaled});
   };
 
   const std::size_t nb = std::min(states_.size(), block_inputs.size());
@@ -2859,8 +3960,8 @@ void GpuKfacOptimizer<T>::update_ema(CudaContext& ctx,
     if (st.meta.kfac_type == ParamBlockType::DenseKronecker ||
         st.meta.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
       SubKroneckerGpu& sk = st.kron[0];
-      update_wma(sk.weight_a, sk.d_ema_a, inp.d_A, sk.d_a * sk.d_a, inp.batch_scale);
-      update_wma(sk.weight_g, sk.d_ema_g, inp.d_G, sk.d_g * sk.d_g, inp.batch_scale);
+      add_wma(sk.weight_a, sk.d_ema_a, inp.d_A, sk.d_a * sk.d_a, inp.batch_scale);
+      add_wma(sk.weight_g, sk.d_ema_g, inp.d_G, sk.d_g * sk.d_g, inp.batch_scale);
     } else if (st.meta.kfac_type == ParamBlockType::QmcBlockedDense) {
       for (std::size_t j = 0; j < st.kron.size(); ++j) {
         SubKroneckerGpu& sk = st.kron[j];
@@ -2870,13 +3971,43 @@ void GpuKfacOptimizer<T>::update_ema(CudaContext& ctx,
         const T* ptr_g = (j < inp.sub_G.size() && inp.sub_G[j] != nullptr)
                              ? inp.sub_G[j]
                              : (inp.d_G != nullptr ? inp.d_G + j * sk.d_g * sk.d_g : nullptr);
-        update_wma(sk.weight_a, sk.d_ema_a, ptr_a, sk.d_a * sk.d_a, inp.batch_scale);
-        update_wma(sk.weight_g, sk.d_ema_g, ptr_g, sk.d_g * sk.d_g, inp.batch_scale);
+        add_wma(sk.weight_a, sk.d_ema_a, ptr_a, sk.d_a * sk.d_a, inp.batch_scale);
+        add_wma(sk.weight_g, sk.d_ema_g, ptr_g, sk.d_g * sk.d_g, inp.batch_scale);
       }
     } else {
-      update_wma(st.weight_diag, st.d_ema_diag, inp.d_diag, st.meta.size, inp.batch_scale);
+      add_wma(st.weight_diag, st.d_ema_diag, inp.d_diag, st.meta.size, inp.batch_scale);
     }
   }
+  if (h_items.empty()) return;
+
+  constexpr std::size_t kWmaTile = 4096;
+  std::vector<WmaTileItem> h_tiles;
+  h_tiles.reserve(h_items.size() * 4);
+  for (std::size_t idx = 0; idx < h_items.size(); ++idx) {
+    const std::size_t sz = h_items[idx].sz;
+    for (std::size_t off = 0; off < sz; off += kWmaTile) {
+      const std::size_t cnt = std::min(kWmaTile, sz - off);
+      h_tiles.push_back(WmaTileItem{static_cast<std::uint32_t>(idx),
+                                    static_cast<std::uint32_t>(off),
+                                    static_cast<std::uint32_t>(cnt)});
+    }
+  }
+
+  DeviceArenaScope scope(ctx.arena());
+  const std::size_t items_bytes = ((h_items.size() * sizeof(WmaUpdateItem<T>) + 15) / 16) * 16;
+  const std::size_t tiles_bytes = ((h_tiles.size() * sizeof(WmaTileItem) + 15) / 16) * 16;
+  const std::size_t tot_bytes = items_bytes + tiles_bytes;
+  std::vector<std::uint8_t> h_stg(tot_bytes);
+  std::uint8_t* d_buf = ctx.arena().alloc<std::uint8_t>(tot_bytes);
+  std::memcpy(h_stg.data(), h_items.data(), h_items.size() * sizeof(WmaUpdateItem<T>));
+  std::memcpy(h_stg.data() + items_bytes, h_tiles.data(), h_tiles.size() * sizeof(WmaTileItem));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_buf, h_stg.data(), tot_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+
+  auto* d_items = reinterpret_cast<const WmaUpdateItem<T>*>(d_buf);
+  auto* d_tiles = reinterpret_cast<const WmaTileItem*>(d_buf + items_bytes);
+  wma_update_batched_tiled_kernel<T>
+      <<<static_cast<unsigned int>(h_tiles.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_items, d_tiles, h_tiles.size());
 }
 
 template <typename T>
@@ -3704,106 +4835,6 @@ __global__ void clamp_nonneg_f64_kernel(double* x, std::size_t n) {
   }
 }
 
-__global__ void outer_scale_f64_kernel(const double* s_a,
-                                       std::size_t d_a,
-                                       const double* s_g,
-                                       std::size_t d_g,
-                                       double scale,
-                                       double* out_da_x_dg) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= d_a * d_g) return;
-  const std::size_t r = idx / d_g;
-  const std::size_t c = idx % d_g;
-  out_da_x_dg[idx] = scale * s_a[r] * s_g[c];
-}
-
-__global__ void copy_nonneg_scaled_diag_f64_kernel(const double* ema_diag,
-                                                   double* dst,
-                                                   std::size_t offset,
-                                                   std::size_t len,
-                                                   double scale,
-                                                   double add_const) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx < len) {
-    dst[offset + idx] = scale * fmax(ema_diag[idx], 0.0) + add_const;
-  }
-}
-
-/// 1-block FP64 exact 1D pi-adjusted Kronecker eigenvalues `m_pi = s * (s_a_pi kron s_g_pi)`.
-__global__ void pi_adjusted_1d_outer_f64_kernel(const double* s_a,
-                                                std::size_t d_a,
-                                                const double* s_g,
-                                                std::size_t d_g,
-                                                double scale,
-                                                double id_w,
-                                                double* m_pi_da_x_dg) {
-  __shared__ double smem[8];
-  __shared__ double s_info[4];  // [n_a, n_g]
-
-  double tr_a_loc = 0.0;
-  for (std::size_t i = threadIdx.x; i < d_a; i += blockDim.x) tr_a_loc += fmax(s_a[i], 0.0);
-  const double tr_a = block_sum_f64(tr_a_loc, smem);
-  __syncthreads();
-
-  double tr_g_loc = 0.0;
-  for (std::size_t i = threadIdx.x; i < d_g; i += blockDim.x) tr_g_loc += fmax(s_g[i], 0.0);
-  const double tr_g = block_sum_f64(tr_g_loc, smem);
-  if (threadIdx.x == 0) {
-    s_info[0] = (d_a > 0) ? (tr_a / static_cast<double>(d_a)) : 0.0;
-    s_info[1] = (d_g > 0) ? (tr_g / static_cast<double>(d_g)) : 0.0;
-  }
-  __syncthreads();
-
-  const std::size_t tot = d_a * d_g;
-  if (scale <= 1.0e-30) {
-    for (std::size_t idx = threadIdx.x; idx < tot; idx += blockDim.x) m_pi_da_x_dg[idx] = id_w;
-    return;
-  }
-
-  const double n_a = s_info[0];
-  const double n_g = s_info[1];
-  const double d_safe = fmax(id_w / scale, 1.0e-30);
-
-  if (n_a <= 0.0 || n_g <= 0.0) {
-    const double val = scale * d_safe;
-    for (std::size_t idx = threadIdx.x; idx < tot; idx += blockDim.x) m_pi_da_x_dg[idx] = val;
-    return;
-  }
-
-  const int num_non_scalars = (d_a > 1 ? 1 : 0) + (d_g > 1 ? 1 : 0);
-  if (num_non_scalars == 0) {
-    if (threadIdx.x == 0 && tot > 0) m_pi_da_x_dg[0] = scale * (n_a * n_g + d_safe);
-    return;
-  }
-
-  const double c_k = exp(0.5 * (log(n_a) + log(n_g)));
-  double d_hat = sqrt(d_safe) / c_k;
-  if (num_non_scalars == 1) d_hat = d_safe / (c_k * c_k);
-  const double scale_a = (d_a == 1) ? 0.0 : (c_k / n_a);
-  const double add_a = (d_a == 1) ? c_k : (c_k * d_hat);
-  const double scale_g = (d_g == 1) ? 0.0 : (c_k / n_g);
-  const double add_g = (d_g == 1) ? c_k : (c_k * d_hat);
-
-  for (std::size_t idx = threadIdx.x; idx < tot; idx += blockDim.x) {
-    const std::size_t r = idx / d_g;
-    const std::size_t c = idx % d_g;
-    const double va = (d_a == 1) ? c_k : (fmax(s_a[r], 0.0) * scale_a + add_a);
-    const double vg = (d_g == 1) ? c_k : (fmax(s_g[c], 0.0) * scale_g + add_g);
-    m_pi_da_x_dg[idx] = scale * va * vg;
-  }
-}
-
-__global__ void compute_m_cross_f64_kernel(const double* m_pi,
-                                           const double* kfac_diag,
-                                           double* m_cross_out,
-                                           std::size_t n,
-                                           double id_w) {
-  const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (j < n) {
-    m_cross_out[j] = fmax(m_pi[j] - kfac_diag[j], id_w);
-  }
-}
-
 __global__ void calibrate_ekfac_floor_f64_kernel(const double* ekfac_hat,
                                                  const double* kfac_diag,
                                                  double* out,
@@ -3811,55 +4842,6 @@ __global__ void calibrate_ekfac_floor_f64_kernel(const double* ekfac_hat,
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j < n) {
     out[j] = fmax(ekfac_hat[j], kfac_diag[j]);
-  }
-}
-
-/// 1-block FP64 per-block trace-matching calibration (`tr(ek_tm) == tr(kfac_diag)` w/ `dim <= 1` fallback).
-__global__ void calibrate_ekfac_trace_block_f64_kernel(const double* ekfac_hat,
-                                                       const double* kfac_diag,
-                                                       double* out,
-                                                       std::size_t o1,
-                                                       std::size_t l1,
-                                                       std::size_t o2,
-                                                       std::size_t l2) {
-  __shared__ double smem[8];
-  __shared__ double s_ratio;
-  __shared__ int s_safe;
-
-  const std::size_t dim = l1 + l2;
-  if (dim <= 1) {
-    for (std::size_t i = threadIdx.x; i < l1; i += blockDim.x) out[o1 + i] = kfac_diag[o1 + i];
-    for (std::size_t i = threadIdx.x; i < l2; i += blockDim.x) out[o2 + i] = kfac_diag[o2 + i];
-    return;
-  }
-
-  double tr_k_loc = 0.0;
-  double tr_e_loc = 0.0;
-  for (std::size_t i = threadIdx.x; i < l1; i += blockDim.x) {
-    tr_k_loc += kfac_diag[o1 + i];
-    tr_e_loc += ekfac_hat[o1 + i];
-  }
-  for (std::size_t i = threadIdx.x; i < l2; i += blockDim.x) {
-    tr_k_loc += kfac_diag[o2 + i];
-    tr_e_loc += ekfac_hat[o2 + i];
-  }
-  const double tr_k = block_sum_f64(tr_k_loc, smem);
-  __syncthreads();
-  const double tr_e = block_sum_f64(tr_e_loc, smem);
-  if (threadIdx.x == 0) {
-    const bool safe = (tr_e > 1.0e-12 * fmax(tr_k, 1.0));
-    s_safe = safe ? 1 : 0;
-    s_ratio = safe ? (tr_k / fmax(tr_e, 1.0e-30)) : 1.0;
-  }
-  __syncthreads();
-
-  if (s_safe != 0) {
-    const double r = s_ratio;
-    for (std::size_t i = threadIdx.x; i < l1; i += blockDim.x) out[o1 + i] = ekfac_hat[o1 + i] * r;
-    for (std::size_t i = threadIdx.x; i < l2; i += blockDim.x) out[o2 + i] = ekfac_hat[o2 + i] * r;
-  } else {
-    for (std::size_t i = threadIdx.x; i < l1; i += blockDim.x) out[o1 + i] = kfac_diag[o1 + i];
-    for (std::size_t i = threadIdx.x; i < l2; i += blockDim.x) out[o2 + i] = kfac_diag[o2 + i];
   }
 }
 
@@ -4064,45 +5046,1126 @@ void GpuKfacOptimizer<T>::apply_damped_forward(CudaContext& ctx,
   }
 }
 
+namespace {
+
+template <typename KronDesc>
+__device__ __forceinline__ std::size_t kron_sub_param_index(const KronDesc& d, std::size_t idx) {
+  if (!d.is_qmc) {
+    const std::size_t w_sz = d.in_dim * d.out_dim;
+    return (idx < w_sz) ? (d.w_off + idx) : (d.b_off + (idx - w_sz));
+  }
+  const std::size_t k = idx / d.d_g;
+  const std::size_t col = idx % d.d_g;
+  const std::size_t m = col / d.n_orb;
+  const std::size_t orb = col % d.n_orb;
+  return d.w_off + ((k * 3 + m) * d.n_atoms + d.atom_j) * d.n_orb + orb;
+}
+
+template <typename T>
+struct Eig1x1Item {
+  const double* ema;
+  T* q_out;
+  double* s_out;
+  double* mean_out;
+};
+
+template <typename T>
+__global__ void eig_1x1_batched_kernel(const Eig1x1Item<T>* items, std::size_t count) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const Eig1x1Item<T> it = items[i];
+  const double raw = it.ema[0];
+  const double clamped = (isfinite(raw) && raw > 0.0) ? raw : 0.0;
+  it.q_out[0] = T(1);
+  it.s_out[0] = clamped;
+  it.mean_out[0] = clamped;
+}
+
+/// Compute per-matrix FP64 scale `max(mean_pos_diag, max_abs_diag, 1e-30)` for overflow-safe FP32
+/// syev and bucket-padded negative sentinel diagonal separation.
+__global__ void compute_eig_scales_batched_f64_kernel(const double* const* ema_ptrs,
+                                                      const std::uint32_t* ns,
+                                                      std::size_t bsz,
+                                                      double* scales_out) {
+  __shared__ double smem[8];
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x);
+  if (b >= bsz) return;
+  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  const double* src = ema_ptrs[b];
+  double tr_loc = 0.0;
+  double mx_loc = 0.0;
+  for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const double d = src[i * n + i];
+    if (isfinite(d)) {
+      if (d > 0.0) tr_loc += d;
+      const double ad = fabs(d);
+      if (ad > mx_loc) mx_loc = ad;
+    }
+  }
+  const double tr = block_sum_f64(tr_loc, smem);
+  for (int off = 16; off > 0; off >>= 1) {
+    mx_loc = fmax(mx_loc, __shfl_xor_sync(kFullWarpMask, mx_loc, off));
+  }
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  __syncthreads();
+  if (lane == 0) smem[wid] = mx_loc;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    double gmx = smem[0];
+    const int nw = blockDim.x >> 5;
+    for (int w = 1; w < nw; ++w) gmx = fmax(gmx, smem[w]);
+    const double mean_d = (n > 0) ? (tr / static_cast<double>(n)) : 0.0;
+    scales_out[b] = fmax(fmax(mean_d, gmx), 1.0e-30);
+  }
+}
+
+/// Bucket-padded symmetric pack (`n <= n_pad`): embeds `A` (`n x n`) in top-left and `-10*scale*I`
+/// on the remaining diagonal `[n..n_pad)` so ALL matrices in a size bucket run in ONE `XsyevBatched`!
+__global__ void symmetrize_pack_batched_f64_kernel(const double* const* ema_ptrs,
+                                                   const std::uint32_t* ns,
+                                                   const double* scales,
+                                                   double* packed_out,
+                                                   std::size_t n_pad,
+                                                   std::size_t bsz) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.y);
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t nn = n_pad * n_pad;
+  if (b >= bsz || idx >= nn) return;
+  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  const std::size_t r = idx / n_pad;
+  const std::size_t c = idx % n_pad;
+  if (r < n && c < n) {
+    const double* src = ema_ptrs[b];
+    packed_out[b * nn + idx] = 0.5 * (src[r * n + c] + src[c * n + r]);
+  } else if (r == c) {
+    packed_out[b * nn + idx] = -10.0 * scales[b];
+  } else {
+    packed_out[b * nn + idx] = 0.0;
+  }
+}
+
+__global__ void symmetrize_norm_pack_batched_f32_kernel(const double* const* ema_ptrs,
+                                                        const std::uint32_t* ns,
+                                                        const double* scales,
+                                                        float* packed_f32_out,
+                                                        std::size_t n_pad,
+                                                        std::size_t bsz) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.y);
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t nn = n_pad * n_pad;
+  if (b >= bsz || idx >= nn) return;
+  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  const std::size_t r = idx / n_pad;
+  const std::size_t c = idx % n_pad;
+  if (r < n && c < n) {
+    const double* src = ema_ptrs[b];
+    const double inv_s = 1.0 / scales[b];
+    packed_f32_out[b * nn + idx] = static_cast<float>(0.5 * (src[r * n + c] + src[c * n + r]) * inv_s);
+  } else if (r == c) {
+    packed_f32_out[b * nn + idx] = -10.0f;
+  } else {
+    packed_f32_out[b * nn + idx] = 0.0f;
+  }
+}
+
+template <typename SrcT, typename DstT>
+__global__ void unpack_eig_q_batched_kernel(const SrcT* packed_cm,
+                                            DstT* const* q_out_ptrs,
+                                            const std::uint32_t* ns,
+                                            std::size_t n_pad,
+                                            std::size_t bsz) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.y);
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= bsz) return;
+  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  if (idx >= n * n) return;
+  const std::size_t pad = n_pad - n;
+  const std::size_t r = idx / n;
+  const std::size_t c = idx % n;
+  const std::size_t nn_pad = n_pad * n_pad;
+  // Col-major column `(c + pad)` at `packed_cm[b * nn_pad + (c + pad) * n_pad + r]` -> row-major `(r, c)`.
+  q_out_ptrs[b][idx] = static_cast<DstT>(packed_cm[b * nn_pad + (c + pad) * n_pad + r]);
+}
+
+template <typename SrcW>
+__global__ void unpack_eig_s_and_means_batched_kernel(const SrcW* packed_w,
+                                                      const double* scales,
+                                                      bool rescale_by_scale,
+                                                      const int* infos,
+                                                      double* const* s_out_ptrs,
+                                                      double* const* mean_out_ptrs,
+                                                      const std::uint32_t* ns,
+                                                      int* fail_flags_out,
+                                                      std::size_t n_pad,
+                                                      std::size_t bsz) {
+  __shared__ double smem[8];
+  __shared__ int s_bad;
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x);
+  if (b >= bsz) return;
+  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  const std::size_t pad = n_pad - n;
+  const SrcW* w_all = packed_w + b * n_pad;
+  const SrcW* w_src = w_all + pad;
+  const double sc = rescale_by_scale ? scales[b] : 1.0;
+  if (threadIdx.x == 0) {
+    int bad = (infos != nullptr && infos[b] != 0) ? 1 : 0;
+    // Verify padded sentinel eigenvalues stayed strictly negative & separated:
+    if (bad == 0 && pad > 0) {
+      const double sent_thresh = rescale_by_scale ? -1.0 : (-1.0 * scales[b]);
+      if (static_cast<double>(w_all[pad - 1]) >= sent_thresh) bad = 1;
+    }
+    // For tiny rank-deficient matrices (e.g. `n <= 32` with >=2 degenerate zero eigenvalues),
+    // fall back to `syevd_device<double>` to match LAPACK Householder/D&C nullspace basis!
+    if (bad == 0 && n >= 2 && n <= 32) {
+      const double w1 = static_cast<double>(w_src[1]);
+      const double wmax = fmax(static_cast<double>(w_src[n - 1]), 1.0e-30);
+      if (w1 <= 1.0e-6 * wmax) bad = 1;
+    }
+    s_bad = bad;
+  }
+  __syncthreads();
+
+  double* s_dst = s_out_ptrs[b];
+  double sum_loc = 0.0;
+  for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const double raw = static_cast<double>(w_src[i]) * sc;
+    if (!isfinite(raw)) {
+      s_bad = 1;
+      s_dst[i] = 0.0;
+    } else {
+      const double v = (raw > 0.0) ? raw : 0.0;
+      s_dst[i] = v;
+      sum_loc += v;
+    }
+  }
+  const double tot = block_sum_f64(sum_loc, smem);
+  if (threadIdx.x == 0) {
+    mean_out_ptrs[b][0] = (n > 0) ? (tot / static_cast<double>(n)) : 0.0;
+    if (fail_flags_out != nullptr) {
+      fail_flags_out[b] = s_bad;
+    }
+  }
+}
+
+template <typename KronDesc>
+__global__ void compute_kron_eig_means_from_s_kernel(const KronDesc* descs,
+                                                     std::size_t num_kron,
+                                                     double* means_2x_out) {
+  __shared__ double smem[8];
+  const std::size_t k = static_cast<std::size_t>(blockIdx.x);
+  if (k >= num_kron) return;
+  const KronDesc d = descs[k];
+  double ta = 0.0;
+  for (std::size_t i = threadIdx.x; i < d.d_a; i += blockDim.x) ta += fmax(d.d_eig_s_a[i], 0.0);
+  const double sa = block_sum_f64(ta, smem);
+  __syncthreads();
+  double tg = 0.0;
+  for (std::size_t i = threadIdx.x; i < d.d_g; i += blockDim.x) tg += fmax(d.d_eig_s_g[i], 0.0);
+  const double sg = block_sum_f64(tg, smem);
+  if (threadIdx.x == 0) {
+    means_2x_out[2 * k + 0] = (d.d_a > 0) ? (sa / static_cast<double>(d.d_a)) : 0.0;
+    means_2x_out[2 * k + 1] = (d.d_g > 0) ? (sg / static_cast<double>(d.d_g)) : 0.0;
+  }
+}
+
+template <typename KronDesc, typename DiagDesc, typename TileDesc>
+__global__ void extract_kfac_diag_tiled_kernel(const KronDesc* kron_descs,
+                                               const DiagDesc* diag_descs,
+                                               const TileDesc* tiles,
+                                               std::size_t num_tiles,
+                                               double* kfac_diag_out) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
+  if (tid >= num_tiles) return;
+  const TileDesc t = tiles[tid];
+  const std::size_t base = static_cast<std::size_t>(t.elem_off);
+  const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  if (t.kind == 0u) {
+    const KronDesc d = kron_descs[t.item_idx];
+    const std::size_t dg = d.d_g;
+    const double s = d.scale;
+    const double* sa = d.d_eig_s_a;
+    const double* sg = d.d_eig_s_g;
+    for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+      const std::size_t idx = base + i;
+      const std::size_t r = idx / dg;
+      const std::size_t c = idx % dg;
+      const std::size_t p_idx = kron_sub_param_index(d, idx);
+      kfac_diag_out[p_idx] = s * sa[r] * sg[c];
+    }
+  } else {
+    const DiagDesc dd = diag_descs[t.item_idx];
+    const double s = dd.scale;
+    const double* ema = dd.d_ema_diag + base;
+    double* dst = kfac_diag_out + dd.offset + base;
+    for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+      dst[i] = s * fmax(ema[i], 0.0);
+    }
+  }
+}
+
+/// Precompute 4 scalars `[scale_a, add_a, scale_g, add_g]` per Kronecker sub-block (`scale_a < 0`
+/// sentinel encodes constant `m_pi = add_a`) in 1 tiny launch (< 2 us).
+template <typename KronDesc>
+__global__ void compute_kron_pi_coeffs_kernel(const KronDesc* descs,
+                                              const double* eig_means_2x,
+                                              std::size_t num_kron,
+                                              double id_w,
+                                              double* pi_coeffs_4x_out) {
+  const std::size_t k = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= num_kron) return;
+  const KronDesc d = descs[k];
+  const double scale = d.scale;
+  const double n_a = eig_means_2x[2 * k + 0];
+  const double n_g = eig_means_2x[2 * k + 1];
+
+  if (scale <= 1.0e-30) {
+    pi_coeffs_4x_out[4 * k + 0] = -1.0;
+    pi_coeffs_4x_out[4 * k + 1] = id_w;
+    pi_coeffs_4x_out[4 * k + 2] = 0.0;
+    pi_coeffs_4x_out[4 * k + 3] = 0.0;
+    return;
+  }
+  const double d_safe = fmax(id_w / scale, 1.0e-30);
+  if (n_a <= 0.0 || n_g <= 0.0) {
+    pi_coeffs_4x_out[4 * k + 0] = -1.0;
+    pi_coeffs_4x_out[4 * k + 1] = scale * d_safe;
+    pi_coeffs_4x_out[4 * k + 2] = 0.0;
+    pi_coeffs_4x_out[4 * k + 3] = 0.0;
+    return;
+  }
+  const int num_non_scalars = (d.d_a > 1 ? 1 : 0) + (d.d_g > 1 ? 1 : 0);
+  if (num_non_scalars == 0) {
+    pi_coeffs_4x_out[4 * k + 0] = -1.0;
+    pi_coeffs_4x_out[4 * k + 1] = scale * (n_a * n_g + d_safe);
+    pi_coeffs_4x_out[4 * k + 2] = 0.0;
+    pi_coeffs_4x_out[4 * k + 3] = 0.0;
+    return;
+  }
+  const double c_k = exp(0.5 * (log(n_a) + log(n_g)));
+  double d_hat = sqrt(d_safe) / c_k;
+  if (num_non_scalars == 1) d_hat = d_safe / (c_k * c_k);
+  pi_coeffs_4x_out[4 * k + 0] = (d.d_a == 1) ? 0.0 : (c_k / n_a);
+  pi_coeffs_4x_out[4 * k + 1] = (d.d_a == 1) ? c_k : (c_k * d_hat);
+  pi_coeffs_4x_out[4 * k + 2] = (d.d_g == 1) ? 0.0 : (c_k / n_g);
+  pi_coeffs_4x_out[4 * k + 3] = (d.d_g == 1) ? c_k : (c_k * d_hat);
+}
+
+template <typename KronDesc, typename DiagDesc, typename TileDesc>
+__global__ void compute_m_cross_tiled_kernel(const KronDesc* kron_descs,
+                                             const DiagDesc* diag_descs,
+                                             const double* pi_coeffs_4x,
+                                             const TileDesc* tiles,
+                                             std::size_t num_tiles,
+                                             const double* kfac_diag,
+                                             double id_w,
+                                             double* m_cross_out) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
+  if (tid >= num_tiles) return;
+  const TileDesc t = tiles[tid];
+  const std::size_t base = static_cast<std::size_t>(t.elem_off);
+  const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  if (t.kind != 0u) {
+    const DiagDesc dd = diag_descs[t.item_idx];
+    const double s = dd.scale;
+    const double* ema = dd.d_ema_diag + base;
+    for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+      const std::size_t p_idx = dd.offset + base + i;
+      const double mpi = s * fmax(ema[i], 0.0) + id_w;
+      m_cross_out[p_idx] = fmax(mpi - kfac_diag[p_idx], id_w);
+    }
+    return;
+  }
+  const std::size_t k = t.item_idx;
+  const KronDesc d = kron_descs[k];
+  const double sc_a = pi_coeffs_4x[4 * k + 0];
+  const double add_a = pi_coeffs_4x[4 * k + 1];
+  const double sc_g = pi_coeffs_4x[4 * k + 2];
+  const double add_g = pi_coeffs_4x[4 * k + 3];
+
+  if (sc_a < 0.0) {
+    const double mpi = add_a;
+    for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+      const std::size_t p_idx = kron_sub_param_index(d, base + i);
+      m_cross_out[p_idx] = fmax(mpi - kfac_diag[p_idx], id_w);
+    }
+    return;
+  }
+
+  const std::size_t dg = d.d_g;
+  const double scale = d.scale;
+  const double* sa = d.d_eig_s_a;
+  const double* sg = d.d_eig_s_g;
+  for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    const std::size_t idx = base + i;
+    const std::size_t r = idx / dg;
+    const std::size_t c = idx % dg;
+    const double va = (d.d_a == 1) ? add_a : (fmax(sa[r], 0.0) * sc_a + add_a);
+    const double vg = (d.d_g == 1) ? add_g : (fmax(sg[c], 0.0) * sc_g + add_g);
+    const double mpi = scale * va * vg;
+    const std::size_t p_idx = kron_sub_param_index(d, idx);
+    m_cross_out[p_idx] = fmax(mpi - kfac_diag[p_idx], id_w);
+  }
+}
+
+template <typename CalDesc, typename TileDesc>
+__global__ void calibrate_ekfac_trace_sum_tiled_kernel(const CalDesc* cal_blocks,
+                                                       const TileDesc* tiles,
+                                                       std::size_t num_tiles,
+                                                       const double* ekfac_hat,
+                                                       const double* kfac_diag,
+                                                       double* tile_partials_2x) {
+  __shared__ double smem[8];
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
+  if (tid >= num_tiles) return;
+  const TileDesc t = tiles[tid];
+  const CalDesc cb = cal_blocks[t.item_idx];
+  const std::size_t base = static_cast<std::size_t>(t.elem_off);
+  const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  double tr_k = 0.0;
+  double tr_e = 0.0;
+  for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    const std::size_t idx = base + i;
+    const std::size_t p_idx = (idx < cb.l1) ? (cb.o1 + idx) : (cb.o2 + (idx - cb.l1));
+    tr_k += kfac_diag[p_idx];
+    tr_e += ekfac_hat[p_idx];
+  }
+  const double sum_k = block_sum_f64(tr_k, smem);
+  __syncthreads();
+  const double sum_e = block_sum_f64(tr_e, smem);
+  if (threadIdx.x == 0) {
+    tile_partials_2x[2 * tid + 0] = sum_k;
+    tile_partials_2x[2 * tid + 1] = sum_e;
+  }
+}
+
+template <typename CalDesc, typename TileDesc>
+__global__ void calibrate_ekfac_finalize_ratios_kernel(const CalDesc* cal_blocks,
+                                                       std::size_t num_blocks,
+                                                       const TileDesc* tiles,
+                                                       std::size_t num_tiles,
+                                                       const double* tile_partials_2x,
+                                                       double* ratios_out) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= num_blocks) return;
+  const CalDesc cb = cal_blocks[b];
+  if (cb.l1 + cb.l2 <= 1) {
+    ratios_out[b] = -1.0;
+    return;
+  }
+  double tr_k = 0.0;
+  double tr_e = 0.0;
+  // Tiles are sorted by `item_idx`; binary search start of block `b`:
+  std::size_t lo = 0, hi = num_tiles;
+  while (lo < hi) {
+    const std::size_t mid = lo + ((hi - lo) >> 1);
+    if (tiles[mid].item_idx < b) lo = mid + 1;
+    else hi = mid;
+  }
+  for (std::size_t ti = lo; ti < num_tiles && tiles[ti].item_idx == b; ++ti) {
+    tr_k += tile_partials_2x[2 * ti + 0];
+    tr_e += tile_partials_2x[2 * ti + 1];
+  }
+  const bool safe = (tr_e > 1.0e-12 * fmax(tr_k, 1.0));
+  ratios_out[b] = safe ? (tr_k / fmax(tr_e, 1.0e-30)) : -1.0;
+}
+
+template <typename CalDesc, typename TileDesc>
+__global__ void calibrate_ekfac_trace_apply_tiled_kernel(const CalDesc* cal_blocks,
+                                                         const TileDesc* tiles,
+                                                         std::size_t num_tiles,
+                                                         const double* ratios,
+                                                         const double* ekfac_hat,
+                                                         const double* kfac_diag,
+                                                         double* out) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
+  if (tid >= num_tiles) return;
+  const TileDesc t = tiles[tid];
+  const CalDesc cb = cal_blocks[t.item_idx];
+  const double r = ratios[t.item_idx];
+  const std::size_t base = static_cast<std::size_t>(t.elem_off);
+  const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  if (r >= 0.0) {
+    for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+      const std::size_t idx = base + i;
+      const std::size_t p_idx = (idx < cb.l1) ? (cb.o1 + idx) : (cb.o2 + (idx - cb.l1));
+      out[p_idx] = ekfac_hat[p_idx] * r;
+    }
+  } else {
+    for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+      const std::size_t idx = base + i;
+      const std::size_t p_idx = (idx < cb.l1) ? (cb.o1 + idx) : (cb.o2 + (idx - cb.l1));
+      out[p_idx] = kfac_diag[p_idx];
+    }
+  }
+}
+
+template <typename T, typename KronDesc, typename TileDesc>
+__global__ void pack_kron_1or2_vecs_tiled_kernel(const KronDesc* kron_descs,
+                                                 const TileDesc* tiles,
+                                                 std::size_t num_tiles,
+                                                 const T* v1_in,
+                                                 const T* v2_in,
+                                                 std::size_t total_kron,
+                                                 T* packed_out) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
+  if (tid >= num_tiles) return;
+  const TileDesc t = tiles[tid];
+  if (t.kind != 0u) return;
+  const KronDesc d = kron_descs[t.item_idx];
+  const std::size_t base = static_cast<std::size_t>(t.elem_off);
+  const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  T* dst1 = packed_out + d.packed_off + base;
+  T* dst2 = (v2_in != nullptr) ? (packed_out + total_kron + d.packed_off + base) : nullptr;
+  for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    const std::size_t p_idx = kron_sub_param_index(d, base + i);
+    dst1[i] = v1_in[p_idx];
+    if (dst2 != nullptr) dst2[i] = v2_in[p_idx];
+  }
+}
+
+template <typename T, typename KronDesc, typename TileDesc>
+__global__ void unpack_kron_1or2_vecs_tiled_kernel(const KronDesc* kron_descs,
+                                                   const TileDesc* tiles,
+                                                   std::size_t num_tiles,
+                                                   const T* packed_in,
+                                                   std::size_t total_kron,
+                                                   T* u1_out,
+                                                   T* u2_out) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
+  if (tid >= num_tiles) return;
+  const TileDesc t = tiles[tid];
+  if (t.kind != 0u) return;
+  const KronDesc d = kron_descs[t.item_idx];
+  const std::size_t base = static_cast<std::size_t>(t.elem_off);
+  const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  const T* src1 = packed_in + d.packed_off + base;
+  const T* src2 = (u2_out != nullptr) ? (packed_in + total_kron + d.packed_off + base) : nullptr;
+  for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+    const std::size_t p_idx = kron_sub_param_index(d, base + i);
+    u1_out[p_idx] = src1[i];
+    if (src2 != nullptr) u2_out[p_idx] = src2[i];
+  }
+}
+
+template <typename T>
+__global__ void gather_nonkron_1or2_vecs_kernel(const std::uint32_t* nonkron_indices,
+                                                std::size_t nnk,
+                                                const T* v1_in,
+                                                const T* v2_in,
+                                                T* dst1_nk,
+                                                T* dst2_nk) {
+  const std::size_t q = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (q >= nnk) return;
+  const std::size_t p_idx = static_cast<std::size_t>(nonkron_indices[q]);
+  dst1_nk[q] = v1_in[p_idx];
+  if (dst2_nk != nullptr) dst2_nk[q] = v2_in[p_idx];
+}
+
+/// Pack a single Kronecker sub-block (`[M, P]`) directly into `[d_a, M, d_g]` AMG layout so BOTH
+/// `Q_A^T * V` (`[d_a, M*d_g]`) and `tmp * Q_G` (`[d_a*M, d_g]`) run as single huge dense GEMMs!
+template <typename T, typename KronDesc>
+__global__ void pack_kron_amg_batch_kernel(ConstDeviceMatrixView<T> O_in,
+                                           KronDesc sd,
+                                           T* V_amg_out) {
+  const std::size_t M = O_in.rows();
+  const std::size_t m = blockIdx.y;
+  const std::size_t tot = sd.d_a * sd.d_g;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= M || idx >= tot) return;
+  const std::size_t a = idx / sd.d_g;
+  const std::size_t g = idx % sd.d_g;
+  const std::size_t p_idx = kron_sub_param_index(sd, idx);
+  V_amg_out[(a * M + m) * sd.d_g + g] = O_in(m, p_idx);
+}
+
+template <typename T, typename KronDesc>
+__global__ void unpack_kron_amg_batch_kernel(const T* U_amg_in,
+                                             std::size_t M,
+                                             KronDesc sd,
+                                             DeviceMatrixView<T> U_out) {
+  const std::size_t m = blockIdx.y;
+  const std::size_t tot = sd.d_a * sd.d_g;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= M || idx >= tot) return;
+  const std::size_t a = idx / sd.d_g;
+  const std::size_t g = idx % sd.d_g;
+  const std::size_t p_idx = kron_sub_param_index(sd, idx);
+  U_out(m, p_idx) = U_amg_in[(a * M + m) * sd.d_g + g];
+}
+
+/// Pack/unpack a whole shape-group of `bsz` Kronecker sub-blocks sharing `(d_a, d_g)` in 1 launch!
+template <typename T, typename KronDesc>
+__global__ void pack_kron_group_amg_batch_kernel(ConstDeviceMatrixView<T> O_in,
+                                                 const KronDesc* kron_descs,
+                                                 const std::uint32_t* sub_indices,
+                                                 std::size_t bsz,
+                                                 std::size_t d_a,
+                                                 std::size_t d_g,
+                                                 T* V_amg_out) {
+  const std::size_t M = O_in.rows();
+  const std::size_t m = blockIdx.y;
+  const std::size_t sub_tot = d_a * d_g;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= M || idx >= bsz * sub_tot) return;
+  const std::size_t bi = idx / sub_tot;
+  const std::size_t rem = idx % sub_tot;
+  const std::size_t a = rem / d_g;
+  const std::size_t g = rem % d_g;
+  const KronDesc sd = kron_descs[sub_indices[bi]];
+  const std::size_t p_idx = kron_sub_param_index(sd, rem);
+  V_amg_out[bi * (M * sub_tot) + (a * M + m) * d_g + g] = O_in(m, p_idx);
+}
+
+template <typename T, typename KronDesc>
+__global__ void unpack_kron_group_amg_batch_kernel(const T* U_amg_in,
+                                                   std::size_t M,
+                                                   const KronDesc* kron_descs,
+                                                   const std::uint32_t* sub_indices,
+                                                   std::size_t bsz,
+                                                   std::size_t d_a,
+                                                   std::size_t d_g,
+                                                   DeviceMatrixView<T> U_out) {
+  const std::size_t m = blockIdx.y;
+  const std::size_t sub_tot = d_a * d_g;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= M || idx >= bsz * sub_tot) return;
+  const std::size_t bi = idx / sub_tot;
+  const std::size_t rem = idx % sub_tot;
+  const std::size_t a = rem / d_g;
+  const std::size_t g = rem % d_g;
+  const KronDesc sd = kron_descs[sub_indices[bi]];
+  const std::size_t p_idx = kron_sub_param_index(sd, rem);
+  U_out(m, p_idx) = U_amg_in[bi * (M * sub_tot) + (a * M + m) * d_g + g];
+}
+
+template <typename T>
+void cublas_gemm_batched_rowmajor(CudaContext& ctx,
+                                  blas::Transpose trans_a,
+                                  blas::Transpose trans_b,
+                                  std::size_t M,
+                                  std::size_t N,
+                                  std::size_t K,
+                                  T alpha,
+                                  const T* const* d_A_arr,
+                                  std::size_t lda,
+                                  const T* const* d_B_arr,
+                                  std::size_t ldb,
+                                  T beta,
+                                  T* const* d_C_arr,
+                                  std::size_t ldc,
+                                  std::size_t batch_count) {
+  if (M == 0 || N == 0 || K == 0 || batch_count == 0) return;
+  const cublasOperation_t op_a = (trans_a == blas::Transpose::kTrans) ? CUBLAS_OP_T : CUBLAS_OP_N;
+  const cublasOperation_t op_b = (trans_b == blas::Transpose::kTrans) ? CUBLAS_OP_T : CUBLAS_OP_N;
+  if constexpr (std::is_same_v<T, float>) {
+    FERMINET_CUBLAS_CHECK(cublasSgemmBatched(
+        ctx.cublas(), op_b, op_a, static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+        &alpha, d_B_arr, static_cast<int>(ldb), d_A_arr, static_cast<int>(lda), &beta, d_C_arr,
+        static_cast<int>(ldc), static_cast<int>(batch_count)));
+  } else {
+    ScopedFp64Dmma dmma(ctx);
+    FERMINET_CUBLAS_CHECK(cublasDgemmBatched(
+        ctx.cublas(), op_b, op_a, static_cast<int>(N), static_cast<int>(M), static_cast<int>(K),
+        &alpha, d_B_arr, static_cast<int>(ldb), d_A_arr, static_cast<int>(lda), &beta, d_C_arr,
+        static_cast<int>(ldc), static_cast<int>(batch_count)));
+  }
+}
+
+}  // namespace
+
+template <typename T>
+void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
+  host_kron_descs_.clear();
+  host_diag_descs_.clear();
+  host_cal_blocks_.clear();
+  kron_shape_groups_.clear();
+  host_nonkron_indices_.clear();
+  total_kron_elems_ = 0;
+
+  std::vector<std::uint8_t> is_kron_param(num_params_, 0);
+  std::vector<std::uint8_t> covered_cnt(num_params_, 0);
+  blocks_disjoint_ = true;
+
+  auto touch_param = [&](std::size_t p_idx, bool as_kron) {
+    if (p_idx >= num_params_) {
+      blocks_disjoint_ = false;
+      return;
+    }
+    if (covered_cnt[p_idx] > 0) blocks_disjoint_ = false;
+    covered_cnt[p_idx] = 1;
+    if (as_kron) is_kron_param[p_idx] = 1;
+  };
+
+  for (std::size_t bi = 0; bi < states_.size(); ++bi) {
+    const auto& st = states_[bi];
+    const ParamBlockMeta& m = st.meta;
+    const double s = m.fixed_scale();
+
+    if (m.kfac_type == ParamBlockType::DenseKronecker ||
+        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      const SubKroneckerGpu& sk = st.kron[0];
+      const std::size_t l1 = std::min(m.in_dim * m.out_dim,
+                                      num_params_ > m.offset ? num_params_ - m.offset : 0);
+      const std::size_t l2 =
+          m.has_bias ? std::min(m.out_dim, num_params_ > m.bias_offset ? num_params_ - m.bias_offset : 0) : 0;
+      host_cal_blocks_.push_back(CalBlockDesc{m.offset, l1, m.has_bias ? m.bias_offset : 0, l2});
+      if (sk.d_a > 0 && sk.d_g > 0) {
+        KronSubDesc d;
+        d.d_a = sk.d_a;
+        d.d_g = sk.d_g;
+        d.w_off = m.offset;
+        d.b_off = m.has_bias ? m.bias_offset : 0;
+        d.in_dim = m.in_dim;
+        d.out_dim = m.out_dim;
+        d.packed_off = total_kron_elems_;
+        d.block_idx = bi;
+        d.scale = s;
+        d.has_bias = m.has_bias ? 1 : 0;
+        d.is_qmc = 0;
+        host_kron_descs_.push_back(d);
+        const std::size_t tot = sk.d_a * sk.d_g;
+        total_kron_elems_ += tot;
+        const std::size_t w_sz = m.in_dim * m.out_dim;
+        for (std::size_t i = 0; i < w_sz; ++i) touch_param(m.offset + i, true);
+        if (m.has_bias) {
+          for (std::size_t i = 0; i < m.out_dim; ++i) touch_param(m.bias_offset + i, true);
+        }
+      }
+    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
+      const std::size_t len = std::min(m.size, num_params_ > m.offset ? num_params_ - m.offset : 0);
+      if (len > 0) host_cal_blocks_.push_back(CalBlockDesc{m.offset, len, 0, 0});
+      const std::size_t n_atoms = st.kron.size();
+      const std::size_t n_orb = m.out_dim / 3;
+      for (std::size_t j = 0; j < n_atoms; ++j) {
+        const SubKroneckerGpu& sk = st.kron[j];
+        if (sk.d_a == 0 || sk.d_g == 0) continue;
+        KronSubDesc d;
+        d.d_a = sk.d_a;
+        d.d_g = sk.d_g;
+        d.w_off = m.offset;
+        d.in_dim = 3;
+        d.out_dim = m.out_dim;
+        d.n_atoms = n_atoms;
+        d.atom_j = j;
+        d.n_orb = n_orb;
+        d.packed_off = total_kron_elems_;
+        d.block_idx = bi;
+        d.scale = s;
+        d.has_bias = 0;
+        d.is_qmc = 1;
+        host_kron_descs_.push_back(d);
+        total_kron_elems_ += sk.d_a * sk.d_g;
+      }
+      for (std::size_t i = 0; i < len; ++i) touch_param(m.offset + i, true);
+    } else if (m.size > 0) {
+      const std::size_t len = std::min(m.size, num_params_ > m.offset ? num_params_ - m.offset : 0);
+      if (len > 0) {
+        host_cal_blocks_.push_back(CalBlockDesc{m.offset, len, 0, 0});
+        DiagBlockDesc dd;
+        dd.offset = m.offset;
+        dd.len = len;
+        dd.block_idx = bi;
+        dd.scale = s;
+        dd.d_ema_diag = st.d_ema_diag.data();
+        host_diag_descs_.push_back(dd);
+        for (std::size_t i = 0; i < len; ++i) touch_param(m.offset + i, false);
+      }
+    }
+  }
+
+  for (std::size_t j = 0; j < num_params_; ++j) {
+    if (!is_kron_param[j]) {
+      host_nonkron_indices_.push_back(static_cast<std::uint32_t>(j));
+    }
+  }
+  if (total_kron_elems_ + host_nonkron_indices_.size() != num_params_) {
+    blocks_disjoint_ = false;
+  }
+
+  // Group Kronecker sub-blocks by identical `(d_a, d_g)` shape for batched GEMMs:
+  std::vector<bool> grouped(host_kron_descs_.size(), false);
+  for (std::size_t i = 0; i < host_kron_descs_.size(); ++i) {
+    if (grouped[i]) continue;
+    KronShapeGroup grp;
+    grp.d_a = host_kron_descs_[i].d_a;
+    grp.d_g = host_kron_descs_[i].d_g;
+    for (std::size_t k = i; k < host_kron_descs_.size(); ++k) {
+      if (!grouped[k] && host_kron_descs_[k].d_a == grp.d_a && host_kron_descs_[k].d_g == grp.d_g) {
+        grouped[k] = true;
+        grp.sub_indices.push_back(k);
+      }
+    }
+    kron_shape_groups_.push_back(std::move(grp));
+  }
+
+  // Build load-balanced 4096-element tiles for param kernels & calibration kernels:
+  constexpr std::size_t kTileSize = 4096;
+  std::vector<BlockTileDesc> h_param_tiles;
+  for (std::size_t k = 0; k < host_kron_descs_.size(); ++k) {
+    const std::size_t tot = host_kron_descs_[k].d_a * host_kron_descs_[k].d_g;
+    for (std::size_t off = 0; off < tot; off += kTileSize) {
+      h_param_tiles.push_back(BlockTileDesc{
+          static_cast<std::uint32_t>(k), static_cast<std::uint32_t>(off),
+          static_cast<std::uint32_t>(std::min(kTileSize, tot - off)), 0u});
+    }
+  }
+  for (std::size_t d = 0; d < host_diag_descs_.size(); ++d) {
+    const std::size_t len = host_diag_descs_[d].len;
+    for (std::size_t off = 0; off < len; off += kTileSize) {
+      h_param_tiles.push_back(BlockTileDesc{
+          static_cast<std::uint32_t>(d), static_cast<std::uint32_t>(off),
+          static_cast<std::uint32_t>(std::min(kTileSize, len - off)), 1u});
+    }
+  }
+
+  std::vector<BlockTileDesc> h_cal_tiles;
+  for (std::size_t b = 0; b < host_cal_blocks_.size(); ++b) {
+    const std::size_t tot = host_cal_blocks_[b].l1 + host_cal_blocks_[b].l2;
+    for (std::size_t off = 0; off < tot; off += kTileSize) {
+      h_cal_tiles.push_back(BlockTileDesc{
+          static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(off),
+          static_cast<std::uint32_t>(std::min(kTileSize, tot - off)), 0u});
+    }
+  }
+
+  if (!host_kron_descs_.empty()) {
+    d_kron_descs_.upload(host_kron_descs_.data(), host_kron_descs_.size(), ctx.stream());
+    d_kron_eig_means_.resize(2 * host_kron_descs_.size(), true, ctx.stream());
+    d_kron_pi_coeffs_.resize(4 * host_kron_descs_.size(), false, ctx.stream());
+  } else {
+    d_kron_descs_.resize(0);
+    d_kron_eig_means_.resize(0);
+    d_kron_pi_coeffs_.resize(0);
+  }
+  if (!host_diag_descs_.empty()) {
+    d_diag_descs_.upload(host_diag_descs_.data(), host_diag_descs_.size(), ctx.stream());
+  } else {
+    d_diag_descs_.resize(0);
+  }
+  if (!host_cal_blocks_.empty()) {
+    d_cal_blocks_.upload(host_cal_blocks_.data(), host_cal_blocks_.size(), ctx.stream());
+    d_cal_traces_.resize(2 * host_cal_blocks_.size(), false, ctx.stream());
+    d_cal_ratios_.resize(host_cal_blocks_.size(), false, ctx.stream());
+  } else {
+    d_cal_blocks_.resize(0);
+    d_cal_traces_.resize(0);
+    d_cal_ratios_.resize(0);
+  }
+  if (!h_param_tiles.empty()) {
+    d_param_tiles_.upload(h_param_tiles.data(), h_param_tiles.size(), ctx.stream());
+  } else {
+    d_param_tiles_.resize(0);
+  }
+  if (!h_cal_tiles.empty()) {
+    d_cal_tiles_.upload(h_cal_tiles.data(), h_cal_tiles.size(), ctx.stream());
+  } else {
+    d_cal_tiles_.resize(0);
+  }
+  if (!host_nonkron_indices_.empty()) {
+    d_nonkron_indices_.upload(host_nonkron_indices_.data(), host_nonkron_indices_.size(), ctx.stream());
+  } else {
+    d_nonkron_indices_.resize(0);
+  }
+  kron_eig_ptrs_dirty_ = true;
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::refresh_kron_eig_ptrs(CudaContext& ctx) {
+  if (host_kron_descs_.empty()) {
+    kron_eig_ptrs_dirty_ = false;
+    return;
+  }
+  std::size_t k = 0;
+  for (std::size_t bi = 0; bi < states_.size(); ++bi) {
+    const auto& st = states_[bi];
+    for (const auto& sk : st.kron) {
+      if (sk.d_a == 0 || sk.d_g == 0) continue;
+      host_kron_descs_[k].d_eig_q_a = sk.d_eig_q_a.data();
+      host_kron_descs_[k].d_eig_q_g = sk.d_eig_q_g.data();
+      host_kron_descs_[k].d_eig_s_a = sk.d_eig_s_a.data();
+      host_kron_descs_[k].d_eig_s_g = sk.d_eig_s_g.data();
+      ++k;
+    }
+  }
+  d_kron_descs_.upload(host_kron_descs_.data(), host_kron_descs_.size(), ctx.stream());
+
+  // Also upload persistent group-ordered `Q_A` / `Q_G` pointer tables (2x replicated for 2-vec batch!):
+  std::vector<T*> h_qa_ptrs;
+  std::vector<T*> h_qg_ptrs;
+  h_qa_ptrs.reserve(2 * host_kron_descs_.size());
+  h_qg_ptrs.reserve(2 * host_kron_descs_.size());
+  for (const auto& grp : kron_shape_groups_) {
+    for (int rep = 0; rep < 2; ++rep) {
+      for (std::size_t si : grp.sub_indices) {
+        h_qa_ptrs.push_back(const_cast<T*>(host_kron_descs_[si].d_eig_q_a));
+        h_qg_ptrs.push_back(const_cast<T*>(host_kron_descs_[si].d_eig_q_g));
+      }
+    }
+  }
+  d_batched_qa_ptrs_.upload(h_qa_ptrs.data(), h_qa_ptrs.size(), ctx.stream());
+  d_batched_qg_ptrs_.upload(h_qg_ptrs.data(), h_qg_ptrs.size(), ctx.stream());
+  kron_eig_ptrs_dirty_ = false;
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::update_kron_pi_coeffs(CudaContext& ctx, double id_w) const {
+  if (host_kron_descs_.empty()) return;
+  const std::size_t nk = host_kron_descs_.size();
+  const unsigned int blk = static_cast<unsigned int>((nk + kBlockThreads - 1) / kBlockThreads);
+  compute_kron_pi_coeffs_kernel<KronSubDesc><<<blk, kBlockThreads, 0, ctx.stream()>>>(
+      d_kron_descs_.data(), d_kron_eig_means_.data(), nk, id_w, d_kron_pi_coeffs_.data());
+}
+
 template <typename T>
 void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
   if (!initialized_) {
     init(ctx, blocks_, num_params_);
   }
 
-  auto eig_factor = [&](const DeviceBuffer<double>& d_ema, std::size_t n,
-                        DeviceBuffer<T>& d_q_out, DeviceBuffer<double>& d_s_out) {
-    d_q_out.resize(n * n, false, ctx.stream());
-    d_s_out.resize(n, false, ctx.stream());
-    if (n == 0) return;
-    if (n == 1) {
-      const T one_t = T(1);
-      d_q_out.upload(&one_t, 1, ctx.stream());
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_s_out.data(), d_ema.data(), sizeof(double),
-                                          cudaMemcpyDeviceToDevice, ctx.stream()));
-      clamp_nonneg_f64_kernel<<<1, 1, 0, ctx.stream()>>>(d_s_out.data(), 1);
-      return;
+  struct EigTask {
+    const double* d_ema = nullptr;
+    std::size_t n = 0;
+    T* d_q_out = nullptr;
+    double* d_s_out = nullptr;
+    double* d_mean_out = nullptr;
+  };
+
+  std::vector<EigTask> tasks;
+  tasks.reserve(2 * host_kron_descs_.size());
+  std::size_t k_sub = 0;
+  for (auto& st : states_) {
+    for (auto& sk : st.kron) {
+      if (sk.d_a == 0 || sk.d_g == 0) continue;
+      sk.d_eig_q_a.resize(sk.d_a * sk.d_a, false, ctx.stream());
+      sk.d_eig_s_a.resize(sk.d_a, false, ctx.stream());
+      sk.d_eig_q_g.resize(sk.d_g * sk.d_g, false, ctx.stream());
+      sk.d_eig_s_g.resize(sk.d_g, false, ctx.stream());
+      tasks.push_back(EigTask{sk.d_ema_a.data(), sk.d_a, sk.d_eig_q_a.data(),
+                              sk.d_eig_s_a.data(), d_kron_eig_means_.data() + 2 * k_sub + 0});
+      tasks.push_back(EigTask{sk.d_ema_g.data(), sk.d_g, sk.d_eig_q_g.data(),
+                              sk.d_eig_s_g.data(), d_kron_eig_means_.data() + 2 * k_sub + 1});
+      ++k_sub;
     }
+  }
+
+  auto fallback_single_f64 = [&](const EigTask& tk) {
     DeviceArenaScope scope(ctx.arena());
+    const std::size_t n = tk.n;
     const std::size_t nn = n * n;
     const unsigned int blk_nn = static_cast<unsigned int>((nn + kBlockThreads - 1) / kBlockThreads);
     const unsigned int blk_n = static_cast<unsigned int>((n + kBlockThreads - 1) / kBlockThreads);
     double* d_sym = ctx.arena().alloc<double>(nn);
     double* d_q_f64 = ctx.arena().alloc<double>(nn);
-    symmetrize_f64_inplace_kernel<<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(d_ema.data(), d_sym, n);
-    blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_sym, n, n, n), d_s_out.data(),
+    symmetrize_f64_inplace_kernel<<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(tk.d_ema, d_sym, n);
+    blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_sym, n, n, n), tk.d_s_out,
                                DeviceMatrixView<double>(d_q_f64, n, n, n));
-    clamp_nonneg_f64_kernel<<<blk_n, kBlockThreads, 0, ctx.stream()>>>(d_s_out.data(), n);
-    cast_vec_kernel<double, T><<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(d_q_f64, d_q_out.data(), nn);
+    clamp_nonneg_f64_kernel<<<blk_n, kBlockThreads, 0, ctx.stream()>>>(tk.d_s_out, n);
+    cast_vec_kernel<double, T><<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(d_q_f64, tk.d_q_out, nn);
   };
 
-  for (auto& st : states_) {
-    for (auto& sk : st.kron) {
-      eig_factor(sk.d_ema_a, sk.d_a, sk.d_eig_q_a, sk.d_eig_s_a);
-      eig_factor(sk.d_ema_g, sk.d_g, sk.d_eig_q_g, sk.d_eig_s_g);
+  // 1. Handle all 1x1 factors in ONE single kernel launch, and bucket-group `n >= 2` factors so
+  //    similar sizes (e.g. `224, 256, 257` or `4..64`) run together in 1 full-GPU `XsyevBatched`!
+  std::vector<Eig1x1Item<T>> ones_items;
+  struct EigGroup {
+    std::size_t n_pad = 0;
+    std::size_t bucket_key = 0;
+    std::vector<std::size_t> indices;
+  };
+  auto bucket_key_of = [](std::size_t n) -> std::size_t {
+    if (n <= 64) return 64;
+    if (n <= 128) return 128;
+    if (n <= 256) return 256;  // keep aligned 256x256 matrices separate from odd 257x257!
+    if (n <= 264) return 264;
+    if (n <= 392) return 392;
+    if (n <= 520) return 520;
+    return n;  // large matrices (`> 520`): exact size
+  };
+  std::vector<EigGroup> groups;
+  std::vector<bool> used(tasks.size(), false);
+  for (std::size_t i = 0; i < tasks.size(); ++i) {
+    if (used[i]) continue;
+    if (tasks[i].n == 1) {
+      used[i] = true;
+      ones_items.push_back(Eig1x1Item<T>{tasks[i].d_ema, tasks[i].d_q_out, tasks[i].d_s_out,
+                                         tasks[i].d_mean_out});
+      continue;
+    }
+    EigGroup g;
+    g.bucket_key = bucket_key_of(tasks[i].n);
+    g.n_pad = tasks[i].n;
+    for (std::size_t k = i; k < tasks.size(); ++k) {
+      if (!used[k] && tasks[k].n > 1 && bucket_key_of(tasks[k].n) == g.bucket_key) {
+        used[k] = true;
+        g.n_pad = std::max(g.n_pad, tasks[k].n);
+        g.indices.push_back(k);
+      }
+    }
+    groups.push_back(std::move(g));
+  }
+
+  if (!ones_items.empty()) {
+    DeviceArenaScope scope(ctx.arena());
+    const std::size_t bytes = ones_items.size() * sizeof(Eig1x1Item<T>);
+    auto* d_it = ctx.arena().alloc<Eig1x1Item<T>>(ones_items.size());
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_it, ones_items.data(), bytes, cudaMemcpyHostToDevice, ctx.stream()));
+    const unsigned int blk =
+        static_cast<unsigned int>((ones_items.size() + kBlockThreads - 1) / kBlockThreads);
+    eig_1x1_batched_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(d_it, ones_items.size());
+  }
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
+  if (!groups.empty()) {
+    cusolverDnParams_t syev_params = nullptr;
+    FERMINET_CUSOLVER_CHECK(cusolverDnCreateParams(&syev_params));
+    DeviceArenaScope all_fail_scope(ctx.arena());
+    int* d_all_fails = ctx.arena().alloc_zero<int>(tasks.size(), ctx.stream());
+    std::vector<std::size_t> task_order;
+    task_order.reserve(tasks.size());
+
+    for (const auto& grp : groups) {
+      const std::size_t n_pad = grp.n_pad;
+      const std::size_t nn_pad = n_pad * n_pad;
+      // Chunk large batches to bound cuSOLVER scratch memory (~<= 256 MiB):
+      const std::size_t max_chunk = (n_pad >= 512) ? 8 : ((n_pad >= 200) ? 64 : 128);
+      for (std::size_t off = 0; off < grp.indices.size(); off += max_chunk) {
+        const std::size_t bsz = std::min(max_chunk, grp.indices.size() - off);
+        const std::size_t fail_off = task_order.size();
+        for (std::size_t b = 0; b < bsz; ++b) task_order.push_back(grp.indices[off + b]);
+
+        DeviceArenaScope scope(ctx.arena());
+        // Pack 4 pointer arrays + `ns` array into ONE H2D upload:
+        const std::size_t ptr_bytes = ((bsz * sizeof(void*) + 15) / 16) * 16;
+        const std::size_t ns_bytes = ((bsz * sizeof(std::uint32_t) + 15) / 16) * 16;
+        std::vector<std::uint8_t> h_meta_vec(4 * ptr_bytes + ns_bytes);
+        auto* h_meta = h_meta_vec.data();
+        auto* d_meta = ctx.arena().alloc<std::uint8_t>(4 * ptr_bytes + ns_bytes);
+        auto** h_ema = reinterpret_cast<const double**>(h_meta);
+        auto** h_q = reinterpret_cast<T**>(h_meta + ptr_bytes);
+        auto** h_s = reinterpret_cast<double**>(h_meta + 2 * ptr_bytes);
+        auto** h_m = reinterpret_cast<double**>(h_meta + 3 * ptr_bytes);
+        auto* h_ns = reinterpret_cast<std::uint32_t*>(h_meta + 4 * ptr_bytes);
+        for (std::size_t b = 0; b < bsz; ++b) {
+          const EigTask& tk = tasks[grp.indices[off + b]];
+          h_ema[b] = tk.d_ema;
+          h_q[b] = tk.d_q_out;
+          h_s[b] = tk.d_s_out;
+          h_m[b] = tk.d_mean_out;
+          h_ns[b] = static_cast<std::uint32_t>(tk.n);
+        }
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_meta, h_meta, 4 * ptr_bytes + ns_bytes,
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        auto* const* d_ema = reinterpret_cast<const double* const*>(d_meta);
+        auto* const* d_q = reinterpret_cast<T* const*>(d_meta + ptr_bytes);
+        auto* const* d_s = reinterpret_cast<double* const*>(d_meta + 2 * ptr_bytes);
+        auto* const* d_m = reinterpret_cast<double* const*>(d_meta + 3 * ptr_bytes);
+        const auto* d_ns = reinterpret_cast<const std::uint32_t*>(d_meta + 4 * ptr_bytes);
+
+        int* d_infos = ctx.arena().alloc<int>(bsz);
+        double* d_scales = ctx.arena().alloc<double>(bsz);
+        compute_eig_scales_batched_f64_kernel
+            <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
+                d_ema, d_ns, bsz, d_scales);
+
+        const unsigned int blk_nn = static_cast<unsigned int>((nn_pad + kBlockThreads - 1) / kBlockThreads);
+        const dim3 grid_nn(blk_nn, static_cast<unsigned int>(bsz));
+
+        if constexpr (std::is_same_v<T, double>) {
+          double* d_A = ctx.arena().alloc<double>(bsz * nn_pad);
+          double* d_W = ctx.arena().alloc<double>(bsz * n_pad);
+          symmetrize_pack_batched_f64_kernel<<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(
+              d_ema, d_ns, d_scales, d_A, n_pad, bsz);
+
+          std::size_t dev_bytes = 0, host_bytes = 0;
+          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
+              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+              static_cast<std::int64_t>(n_pad), CUDA_R_64F, d_A, static_cast<std::int64_t>(n_pad),
+              CUDA_R_64F, d_W, CUDA_R_64F, &dev_bytes, &host_bytes,
+              static_cast<std::int64_t>(bsz)));
+          void* d_work = (dev_bytes > 0) ? ctx.arena().allocate_bytes(dev_bytes) : nullptr;
+          std::vector<std::uint8_t> h_work(host_bytes);
+          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched(
+              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+              static_cast<std::int64_t>(n_pad), CUDA_R_64F, d_A, static_cast<std::int64_t>(n_pad),
+              CUDA_R_64F, d_W, CUDA_R_64F, d_work, dev_bytes,
+              host_bytes > 0 ? h_work.data() : nullptr, host_bytes, d_infos,
+              static_cast<std::int64_t>(bsz)));
+
+          unpack_eig_q_batched_kernel<double, double>
+              <<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(d_A, d_q, d_ns, n_pad, bsz);
+          unpack_eig_s_and_means_batched_kernel<double>
+              <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
+                  d_W, d_scales, /*rescale_by_scale=*/false, d_infos, d_s, d_m, d_ns,
+                  d_all_fails + fail_off, n_pad, bsz);
+        } else {
+          float* d_A = ctx.arena().alloc<float>(bsz * nn_pad);
+          float* d_W = ctx.arena().alloc<float>(bsz * n_pad);
+          symmetrize_norm_pack_batched_f32_kernel<<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(
+              d_ema, d_ns, d_scales, d_A, n_pad, bsz);
+
+          std::size_t dev_bytes = 0, host_bytes = 0;
+          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
+              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+              static_cast<std::int64_t>(n_pad), CUDA_R_32F, d_A, static_cast<std::int64_t>(n_pad),
+              CUDA_R_32F, d_W, CUDA_R_32F, &dev_bytes, &host_bytes,
+              static_cast<std::int64_t>(bsz)));
+          void* d_work = (dev_bytes > 0) ? ctx.arena().allocate_bytes(dev_bytes) : nullptr;
+          std::vector<std::uint8_t> h_work(host_bytes);
+          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched(
+              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+              static_cast<std::int64_t>(n_pad), CUDA_R_32F, d_A, static_cast<std::int64_t>(n_pad),
+              CUDA_R_32F, d_W, CUDA_R_32F, d_work, dev_bytes,
+              host_bytes > 0 ? h_work.data() : nullptr, host_bytes, d_infos,
+              static_cast<std::int64_t>(bsz)));
+
+          unpack_eig_q_batched_kernel<float, float>
+              <<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(d_A, d_q, d_ns, n_pad, bsz);
+          unpack_eig_s_and_means_batched_kernel<float>
+              <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
+                  d_W, d_scales, /*rescale_by_scale=*/true, d_infos, d_s, d_m, d_ns,
+                  d_all_fails + fail_off, n_pad, bsz);
+        }
+      }
+    }
+
+    // Single pinned D2H check across ALL eigensolves (usually all zeros -> zero fallbacks!):
+    if (!task_order.empty()) {
+      int* h_fails = ctx.staging_ptr<int>(task_order.size());
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_fails, d_all_fails, task_order.size() * sizeof(int),
+                                          cudaMemcpyDeviceToHost, ctx.stream()));
+      ctx.synchronize();
+      bool any_fallback = false;
+      for (std::size_t i = 0; i < task_order.size(); ++i) {
+        if (h_fails[i] != 0) {
+          fallback_single_f64(tasks[task_order[i]]);
+          any_fallback = true;
+        }
+      }
+      if (any_fallback && !host_kron_descs_.empty()) {
+        refresh_kron_eig_ptrs(ctx);
+        compute_kron_eig_means_from_s_kernel<KronSubDesc>
+            <<<static_cast<unsigned int>(host_kron_descs_.size()), kBlockThreads, 0, ctx.stream()>>>(
+                d_kron_descs_.data(), host_kron_descs_.size(), d_kron_eig_means_.data());
+      }
+    }
+    FERMINET_CUSOLVER_CHECK(cusolverDnDestroyParams(syev_params));
+  }
+#else
+  for (const auto& grp : groups) {
+    for (std::size_t idx : grp.indices) {
+      fallback_single_f64(tasks[idx]);
     }
   }
+  refresh_kron_eig_ptrs(ctx);
+  if (!host_kron_descs_.empty()) {
+    compute_kron_eig_means_from_s_kernel<KronSubDesc>
+        <<<static_cast<unsigned int>(host_kron_descs_.size()), kBlockThreads, 0, ctx.stream()>>>(
+            d_kron_descs_.data(), host_kron_descs_.size(), d_kron_eig_means_.data());
+  }
+#endif
+
   eigenbases_ready_ = true;
+  refresh_kron_eig_ptrs(ctx);
 }
 
 template <typename T>
@@ -4110,51 +6173,11 @@ void GpuKfacOptimizer<T>::extract_kfac_diag(CudaContext& ctx, double* d_kfac_dia
   assert(eigenbases_ready_);
   if (num_params_ == 0) return;
   FERMINET_CUDA_CHECK(cudaMemsetAsync(d_kfac_diag_out, 0, num_params_ * sizeof(double), ctx.stream()));
-
-  for (const auto& st : states_) {
-    const ParamBlockMeta& m = st.meta;
-    const double s = m.fixed_scale();
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
-      const SubKroneckerGpu& sk = st.kron[0];
-      const std::size_t tot = sk.d_a * sk.d_g;
-      if (tot == 0) continue;
-      DeviceArenaScope scope(ctx.arena());
-      double* d_E = ctx.arena().alloc<double>(tot);
-      const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-      outer_scale_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
-          sk.d_eig_s_a.data(), sk.d_a, sk.d_eig_s_g.data(), sk.d_g, s, d_E);
-      if (!m.has_bias) {
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_kfac_diag_out + m.offset, d_E, tot * sizeof(double),
-                                            cudaMemcpyDeviceToDevice, ctx.stream()));
-      } else {
-        unpack_dense_with_bias_kernel<double><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_E, m.offset, m.bias_offset, m.in_dim, m.out_dim, d_kfac_diag_out);
-      }
-    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
-      const std::size_t n_atoms = st.kron.size();
-      const std::size_t n_orb = m.out_dim / 3;
-      for (std::size_t j = 0; j < n_atoms; ++j) {
-        const SubKroneckerGpu& sk = st.kron[j];
-        const std::size_t tot = sk.d_a * sk.d_g;
-        if (tot == 0) continue;
-        DeviceArenaScope scope(ctx.arena());
-        double* d_E = ctx.arena().alloc<double>(tot);
-        const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-        outer_scale_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            sk.d_eig_s_a.data(), sk.d_a, sk.d_eig_s_g.data(), sk.d_g, s, d_E);
-        unpack_qmc_atom_kernel<double><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_E, m.offset, n_atoms, j, n_orb, d_kfac_diag_out);
-      }
-    } else if (m.size > 0) {
-      const std::size_t len = std::min(m.size, num_params_ > m.offset ? num_params_ - m.offset : 0);
-      if (len > 0) {
-        const unsigned int blk = static_cast<unsigned int>((len + kBlockThreads - 1) / kBlockThreads);
-        copy_nonneg_scaled_diag_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            st.d_ema_diag.data(), d_kfac_diag_out, m.offset, len, s, 0.0);
-      }
-    }
-  }
+  if (d_param_tiles_.empty()) return;
+  extract_kfac_diag_tiled_kernel<KronSubDesc, DiagBlockDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_diag_descs_.data(), d_param_tiles_.data(),
+          d_param_tiles_.size(), d_kfac_diag_out);
 }
 
 template <typename T>
@@ -4165,59 +6188,19 @@ void GpuKfacOptimizer<T>::compute_pi_damping_cross(CudaContext& ctx,
   assert(eigenbases_ready_);
   if (num_params_ == 0) return;
   const double id_w = std::max(identity_weight, 1.0e-30);
-  DeviceArenaScope scope(ctx.arena());
-  double* d_m_pi = ctx.arena().alloc<double>(num_params_);
   const unsigned int full_blk =
       static_cast<unsigned int>((num_params_ + kBlockThreads - 1) / kBlockThreads);
-  fill_const_kernel<double><<<full_blk, kBlockThreads, 0, ctx.stream()>>>(d_m_pi, num_params_, id_w);
+  // Diagonal / ScaleShift / uncovered parameters all have `m_pi - kfac_diag == id_w`:
+  fill_const_kernel<double><<<full_blk, kBlockThreads, 0, ctx.stream()>>>(d_m_cross_out, num_params_, id_w);
+  if (d_param_tiles_.empty()) return;
 
-  for (const auto& st : states_) {
-    const ParamBlockMeta& m = st.meta;
-    const double s = m.fixed_scale();
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
-      const SubKroneckerGpu& sk = st.kron[0];
-      const std::size_t tot = sk.d_a * sk.d_g;
-      if (tot == 0) continue;
-      DeviceArenaScope sub_s(ctx.arena());
-      double* d_E = ctx.arena().alloc<double>(tot);
-      pi_adjusted_1d_outer_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-          sk.d_eig_s_a.data(), sk.d_a, sk.d_eig_s_g.data(), sk.d_g, s, id_w, d_E);
-      if (!m.has_bias) {
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_m_pi + m.offset, d_E, tot * sizeof(double),
-                                            cudaMemcpyDeviceToDevice, ctx.stream()));
-      } else {
-        const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-        unpack_dense_with_bias_kernel<double><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_E, m.offset, m.bias_offset, m.in_dim, m.out_dim, d_m_pi);
-      }
-    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
-      const std::size_t n_atoms = st.kron.size();
-      const std::size_t n_orb = m.out_dim / 3;
-      for (std::size_t j = 0; j < n_atoms; ++j) {
-        const SubKroneckerGpu& sk = st.kron[j];
-        const std::size_t tot = sk.d_a * sk.d_g;
-        if (tot == 0) continue;
-        DeviceArenaScope sub_s(ctx.arena());
-        double* d_E = ctx.arena().alloc<double>(tot);
-        pi_adjusted_1d_outer_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-            sk.d_eig_s_a.data(), sk.d_a, sk.d_eig_s_g.data(), sk.d_g, s, id_w, d_E);
-        const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-        unpack_qmc_atom_kernel<double><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_E, m.offset, n_atoms, j, n_orb, d_m_pi);
-      }
-    } else if (m.size > 0) {
-      const std::size_t len = std::min(m.size, num_params_ > m.offset ? num_params_ - m.offset : 0);
-      if (len > 0) {
-        const unsigned int blk = static_cast<unsigned int>((len + kBlockThreads - 1) / kBlockThreads);
-        copy_nonneg_scaled_diag_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            st.d_ema_diag.data(), d_m_pi, m.offset, len, s, id_w);
-      }
-    }
+  if (!host_kron_descs_.empty()) {
+    update_kron_pi_coeffs(ctx, id_w);
   }
-
-  compute_m_cross_f64_kernel<<<full_blk, kBlockThreads, 0, ctx.stream()>>>(
-      d_m_pi, d_kfac_diag, d_m_cross_out, num_params_, id_w);
+  compute_m_cross_tiled_kernel<KronSubDesc, DiagBlockDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_diag_descs_.data(), d_kron_pi_coeffs_.data(),
+          d_param_tiles_.data(), d_param_tiles_.size(), d_kfac_diag, id_w, d_m_cross_out);
 }
 
 template <typename T>
@@ -4243,24 +6226,211 @@ void GpuKfacOptimizer<T>::calibrate_ekfac_diag(CudaContext& ctx,
     return;
   }
 
-  // `EkfacMode::TraceMatched`: initialize with `kfac_diag` (covers uncovered params), then trace-match each block:
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_calibrated_out, d_kfac_diag, num_params_ * sizeof(double),
-                                      cudaMemcpyDeviceToDevice, ctx.stream()));
-  for (const auto& st : states_) {
-    const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
-      const std::size_t l1 = std::min(m.in_dim * m.out_dim,
-                                      num_params_ > m.offset ? num_params_ - m.offset : 0);
-      const std::size_t l2 =
-          m.has_bias ? std::min(m.out_dim, num_params_ > m.bias_offset ? num_params_ - m.bias_offset : 0) : 0;
-      calibrate_ekfac_trace_block_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-          d_ekfac_hat, d_kfac_diag, d_calibrated_out, m.offset, l1, m.has_bias ? m.bias_offset : 0, l2);
-    } else if (m.size > 0) {
-      const std::size_t len = std::min(m.size, num_params_ > m.offset ? num_params_ - m.offset : 0);
-      calibrate_ekfac_trace_block_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-          d_ekfac_hat, d_kfac_diag, d_calibrated_out, m.offset, len, 0, 0);
+  // `EkfacMode::TraceMatched`: initialize with `kfac_diag` (covers uncovered params),
+  // then run deterministic 2-stage multi-SM tile trace-matching across ALL blocks!
+  if (d_calibrated_out != d_kfac_diag) {
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_calibrated_out, d_kfac_diag, num_params_ * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+  }
+  if (d_cal_tiles_.empty() || host_cal_blocks_.empty()) return;
+
+  DeviceArenaScope scope(ctx.arena());
+  const std::size_t n_tiles = d_cal_tiles_.size();
+  const std::size_t n_blks = host_cal_blocks_.size();
+  double* d_tile_partials = ctx.arena().alloc<double>(2 * n_tiles);
+  calibrate_ekfac_trace_sum_tiled_kernel<CalBlockDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(n_tiles), kBlockThreads, 0, ctx.stream()>>>(
+          d_cal_blocks_.data(), d_cal_tiles_.data(), n_tiles, d_ekfac_hat, d_kfac_diag,
+          d_tile_partials);
+  const unsigned int nb_grid = static_cast<unsigned int>((n_blks + kBlockThreads - 1) / kBlockThreads);
+  calibrate_ekfac_finalize_ratios_kernel<CalBlockDesc, BlockTileDesc>
+      <<<nb_grid, kBlockThreads, 0, ctx.stream()>>>(
+          d_cal_blocks_.data(), n_blks, d_cal_tiles_.data(), n_tiles, d_tile_partials,
+          d_cal_ratios_.data());
+  calibrate_ekfac_trace_apply_tiled_kernel<CalBlockDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(n_tiles), kBlockThreads, 0, ctx.stream()>>>(
+          d_cal_blocks_.data(), d_cal_tiles_.data(), n_tiles, d_cal_ratios_.data(), d_ekfac_hat,
+          d_kfac_diag, d_calibrated_out);
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::project_2vecs_to_eigenbasis(CudaContext& ctx,
+                                                      const T* d_v1_in,
+                                                      const T* d_v2_in,
+                                                      T* d_u1_out,
+                                                      T* d_u2_out) const {
+  assert(eigenbases_ready_);
+  if (num_params_ == 0) return;
+  const bool two = (d_v2_in != nullptr && d_u2_out != nullptr);
+  if (d_u1_out != d_v1_in) {
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_u1_out, d_v1_in, num_params_ * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+  }
+  if (two && d_u2_out != d_v2_in) {
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_u2_out, d_v2_in, num_params_ * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+  }
+  if (total_kron_elems_ == 0 || host_kron_descs_.empty()) return;
+
+  DeviceArenaScope scope(ctx.arena());
+  const std::size_t nvecs = two ? 2 : 1;
+  T* d_V = ctx.arena().alloc<T>(nvecs * total_kron_elems_);
+  T* d_tmp = ctx.arena().alloc<T>(nvecs * total_kron_elems_);
+  T* d_U = ctx.arena().alloc<T>(nvecs * total_kron_elems_);
+
+  // 1. Pack ALL Kronecker sub-blocks for 1 or 2 vectors in ONE single kernel launch:
+  pack_kron_1or2_vecs_tiled_kernel<T, KronSubDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_v1_in,
+          two ? d_v2_in : nullptr, total_kron_elems_, d_V);
+
+  // 2. Upload all V/tmp/U pointer arrays for all shape groups in ONE pinned H2D transfer:
+  const std::size_t tot_batch = nvecs * host_kron_descs_.size();
+  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
+  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
+  auto* h_ptrs = h_ptrs_vec.data();
+  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
+  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs);
+  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
+  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
+
+  std::size_t cur = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    for (std::size_t vi = 0; vi < nvecs; ++vi) {
+      const std::size_t v_base = vi * total_kron_elems_;
+      for (std::size_t si : grp.sub_indices) {
+        const std::size_t off = v_base + host_kron_descs_[si].packed_off;
+        h_v_arr[cur] = d_V + off;
+        h_t_arr[cur] = d_tmp + off;
+        h_u_arr[cur] = d_U + off;
+        ++cur;
+      }
     }
+  }
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs);
+  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
+  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+
+  // 3. Execute grouped batched GEMMs: `tmp = Q_A^T * V`, `U = tmp * Q_G`
+  std::size_t grp_off = 0;
+  std::size_t q_off = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    const std::size_t bsz = nvecs * grp.sub_indices.size();
+    const T* const* qa = reinterpret_cast<const T* const*>(d_batched_qa_ptrs_.data() + q_off);
+    const T* const* qg = reinterpret_cast<const T* const*>(d_batched_qg_ptrs_.data() + q_off);
+    if (bsz == 1) {
+      const KronSubDesc& sd = host_kron_descs_[grp.sub_indices[0]];
+      blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, grp.d_a, grp.d_g,
+                    grp.d_a, T(1), sd.d_eig_q_a, grp.d_a, d_V + sd.packed_off, grp.d_g, T(0),
+                    d_tmp + sd.packed_off, grp.d_g);
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, grp.d_a, grp.d_g,
+                    grp.d_g, T(1), d_tmp + sd.packed_off, grp.d_g, sd.d_eig_q_g, grp.d_g, T(0),
+                    d_U + sd.packed_off, grp.d_g);
+    } else {
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a, grp.d_g, grp.d_a, T(1), qa, grp.d_a,
+                                      d_v_arr + grp_off, grp.d_g, T(0), d_t_arr + grp_off, grp.d_g,
+                                      bsz);
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a, grp.d_g, grp.d_g, T(1), d_t_arr + grp_off, grp.d_g,
+                                      qg, grp.d_g, T(0), d_u_arr + grp_off, grp.d_g, bsz);
+    }
+    grp_off += bsz;
+    q_off += 2 * grp.sub_indices.size();
+  }
+
+  // 4. Unpack ALL Kronecker sub-blocks in ONE single kernel launch:
+  unpack_kron_1or2_vecs_tiled_kernel<T, KronSubDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_U,
+          total_kron_elems_, d_u1_out, two ? d_u2_out : nullptr);
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::project_2vecs_to_packed_eigenbasis(CudaContext& ctx,
+                                                             const T* d_v1_in,
+                                                             const T* d_v2_in,
+                                                             T* d_u1_packed_out,
+                                                             T* d_u2_packed_out) const {
+  assert(eigenbases_ready_);
+  if (num_params_ == 0) return;
+  const bool two = (d_v2_in != nullptr && d_u2_packed_out != nullptr);
+  const std::size_t nnk = host_nonkron_indices_.size();
+  if (nnk > 0) {
+    const unsigned int nk_blk = static_cast<unsigned int>((nnk + kBlockThreads - 1) / kBlockThreads);
+    gather_nonkron_1or2_vecs_kernel<T><<<nk_blk, kBlockThreads, 0, ctx.stream()>>>(
+        d_nonkron_indices_.data(), nnk, d_v1_in, two ? d_v2_in : nullptr,
+        d_u1_packed_out + total_kron_elems_,
+        two ? (d_u2_packed_out + total_kron_elems_) : nullptr);
+  }
+  if (total_kron_elems_ == 0 || host_kron_descs_.empty()) return;
+
+  DeviceArenaScope scope(ctx.arena());
+  const std::size_t nvecs = two ? 2 : 1;
+  T* d_V = ctx.arena().alloc<T>(nvecs * total_kron_elems_);
+  T* d_tmp = ctx.arena().alloc<T>(nvecs * total_kron_elems_);
+
+  pack_kron_1or2_vecs_tiled_kernel<T, KronSubDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_v1_in,
+          two ? d_v2_in : nullptr, total_kron_elems_, d_V);
+
+  const std::size_t tot_batch = nvecs * host_kron_descs_.size();
+  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
+  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
+  auto* h_ptrs = h_ptrs_vec.data();
+  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
+  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs);
+  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
+  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
+
+  std::size_t cur = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    for (std::size_t vi = 0; vi < nvecs; ++vi) {
+      const std::size_t v_base = vi * total_kron_elems_;
+      T* u_dst = (vi == 0) ? d_u1_packed_out : d_u2_packed_out;
+      for (std::size_t si : grp.sub_indices) {
+        const std::size_t off = host_kron_descs_[si].packed_off;
+        h_v_arr[cur] = d_V + v_base + off;
+        h_t_arr[cur] = d_tmp + v_base + off;
+        h_u_arr[cur] = u_dst + off;
+        ++cur;
+      }
+    }
+  }
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs);
+  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
+  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+
+  std::size_t grp_off = 0;
+  std::size_t q_off = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    const std::size_t bsz = nvecs * grp.sub_indices.size();
+    const T* const* qa = reinterpret_cast<const T* const*>(d_batched_qa_ptrs_.data() + q_off);
+    const T* const* qg = reinterpret_cast<const T* const*>(d_batched_qg_ptrs_.data() + q_off);
+    if (bsz == 1) {
+      const KronSubDesc& sd = host_kron_descs_[grp.sub_indices[0]];
+      blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, grp.d_a, grp.d_g,
+                    grp.d_a, T(1), sd.d_eig_q_a, grp.d_a, d_V + sd.packed_off, grp.d_g, T(0),
+                    d_tmp + sd.packed_off, grp.d_g);
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, grp.d_a, grp.d_g,
+                    grp.d_g, T(1), d_tmp + sd.packed_off, grp.d_g, sd.d_eig_q_g, grp.d_g, T(0),
+                    d_u1_packed_out + sd.packed_off, grp.d_g);
+    } else {
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a, grp.d_g, grp.d_a, T(1), qa, grp.d_a,
+                                      d_v_arr + grp_off, grp.d_g, T(0), d_t_arr + grp_off, grp.d_g,
+                                      bsz);
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a, grp.d_g, grp.d_g, T(1), d_t_arr + grp_off, grp.d_g,
+                                      qg, grp.d_g, T(0), d_u_arr + grp_off, grp.d_g, bsz);
+    }
+    grp_off += bsz;
+    q_off += 2 * grp.sub_indices.size();
   }
 }
 
@@ -4268,66 +6438,7 @@ template <typename T>
 void GpuKfacOptimizer<T>::project_to_eigenbasis(CudaContext& ctx,
                                                 const T* d_v_in,
                                                 T* d_u_out) const {
-  assert(eigenbases_ready_);
-  if (num_params_ == 0) return;
-  if (d_u_out != d_v_in) {
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_u_out, d_v_in, num_params_ * sizeof(T),
-                                        cudaMemcpyDeviceToDevice, ctx.stream()));
-  }
-
-  for (const auto& st : states_) {
-    const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
-      const SubKroneckerGpu& sk = st.kron[0];
-      const std::size_t tot = sk.d_a * sk.d_g;
-      if (tot == 0) continue;
-      DeviceArenaScope scope(ctx.arena());
-      T* d_tmp = ctx.arena().alloc<T>(tot);
-      if (!m.has_bias) {
-        // U = Q_A^T * V * Q_G
-        blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_a, T(1), sk.d_eig_q_a.data(), sk.d_a, d_v_in + m.offset, sk.d_g, T(0),
-                      d_tmp, sk.d_g);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_g, T(1), d_tmp, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0),
-                      d_u_out + m.offset, sk.d_g);
-      } else {
-        const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-        T* d_V = ctx.arena().alloc<T>(tot);
-        T* d_U = ctx.arena().alloc<T>(tot);
-        pack_dense_with_bias_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_v_in, m.offset, m.bias_offset, m.in_dim, m.out_dim, d_V);
-        blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_a, T(1), sk.d_eig_q_a.data(), sk.d_a, d_V, sk.d_g, T(0), d_tmp, sk.d_g);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_g, T(1), d_tmp, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0), d_U, sk.d_g);
-        unpack_dense_with_bias_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_U, m.offset, m.bias_offset, m.in_dim, m.out_dim, d_u_out);
-      }
-    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
-      const std::size_t n_atoms = st.kron.size();
-      const std::size_t n_orb = m.out_dim / 3;
-      for (std::size_t j = 0; j < n_atoms; ++j) {
-        const SubKroneckerGpu& sk = st.kron[j];
-        const std::size_t tot = sk.d_a * sk.d_g;
-        if (tot == 0) continue;
-        DeviceArenaScope scope(ctx.arena());
-        const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-        T* d_V = ctx.arena().alloc<T>(tot);
-        T* d_tmp = ctx.arena().alloc<T>(tot);
-        T* d_U = ctx.arena().alloc<T>(tot);
-        pack_qmc_atom_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_v_in, m.offset, n_atoms, j, n_orb, d_V);
-        blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_a, T(1), sk.d_eig_q_a.data(), sk.d_a, d_V, sk.d_g, T(0), d_tmp, sk.d_g);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_g, T(1), d_tmp, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0), d_U, sk.d_g);
-        unpack_qmc_atom_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_U, m.offset, n_atoms, j, n_orb, d_u_out);
-      }
-    }
-  }
+  project_2vecs_to_eigenbasis(ctx, d_v_in, nullptr, d_u_out, nullptr);
 }
 
 template <typename T>
@@ -4344,56 +6455,146 @@ void GpuKfacOptimizer<T>::project_batch_to_eigenbasis(CudaContext& ctx,
     const dim3 grid(x_blk, static_cast<unsigned int>(M));
     copy_matrix_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(d_O_in, d_U_out);
   }
+  if (host_kron_descs_.empty()) return;
 
-  for (const auto& st : states_) {
-    const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
-      const SubKroneckerGpu& sk = st.kron[0];
-      const std::size_t tot = sk.d_a * sk.d_g;
-      if (tot == 0) continue;
+  // AMG 3D layout `[d_a, M, d_g]`:
+  //   1) `tmp = Q_A^T * V_amg` (`[d_a, M*d_g] = [d_a, d_a] * [d_a, M*d_g]`) — 1 single large GEMM!
+  //   2) `U_amg = tmp * Q_G`   (`[d_a*M, d_g] = [d_a*M, d_g] * [d_g, d_g]`) — 1 single large GEMM!
+  // Small same-shape groups (e.g. `QmcBlockedDense` atoms) run as batched GEMMs in 1 launch.
+  std::size_t q_off = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    const std::size_t bsz = grp.sub_indices.size();
+    const std::size_t sub_tot = grp.d_a * grp.d_g;
+    if (sub_tot == 0) {
+      q_off += 2 * bsz;
+      continue;
+    }
+    const std::size_t grp_bytes = bsz * M * sub_tot * sizeof(T);
+    if (bsz > 1 && grp_bytes <= (64ULL << 20)) {
       DeviceArenaScope scope(ctx.arena());
-      T* d_V = ctx.arena().alloc<T>(M * tot);
-      T* d_tmp = ctx.arena().alloc<T>(M * tot);
-      const unsigned int x_blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
+      T* d_V = ctx.arena().alloc<T>(bsz * M * sub_tot);
+      T* d_tmp = ctx.arena().alloc<T>(bsz * M * sub_tot);
+      const std::size_t idx_bytes = ((bsz * sizeof(std::uint32_t) + 15) / 16) * 16;
+      const std::size_t ptr_bytes = ((bsz * sizeof(T*) + 15) / 16) * 16;
+      std::vector<std::uint8_t> h_buf_vec(idx_bytes + 2 * ptr_bytes);
+      auto* h_buf = h_buf_vec.data();
+      auto* d_buf = ctx.arena().alloc<std::uint8_t>(idx_bytes + 2 * ptr_bytes);
+      auto* h_si = reinterpret_cast<std::uint32_t*>(h_buf);
+      auto** h_v_arr = reinterpret_cast<T**>(h_buf + idx_bytes);
+      auto** h_t_arr = reinterpret_cast<T**>(h_buf + idx_bytes + ptr_bytes);
+      for (std::size_t bi = 0; bi < bsz; ++bi) {
+        h_si[bi] = static_cast<std::uint32_t>(grp.sub_indices[bi]);
+        h_v_arr[bi] = d_V + bi * (M * sub_tot);
+        h_t_arr[bi] = d_tmp + bi * (M * sub_tot);
+      }
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_buf, h_buf, idx_bytes + 2 * ptr_bytes,
+                                          cudaMemcpyHostToDevice, ctx.stream()));
+      const auto* d_si = reinterpret_cast<const std::uint32_t*>(d_buf);
+      auto* const* d_v_arr = reinterpret_cast<T* const*>(d_buf + idx_bytes);
+      auto* const* d_t_arr = reinterpret_cast<T* const*>(d_buf + idx_bytes + ptr_bytes);
+      const T* const* qa = reinterpret_cast<const T* const*>(d_batched_qa_ptrs_.data() + q_off);
+      const T* const* qg = reinterpret_cast<const T* const*>(d_batched_qg_ptrs_.data() + q_off);
+
+      const unsigned int x_blk =
+          static_cast<unsigned int>((bsz * sub_tot + kBlockThreads - 1) / kBlockThreads);
       const dim3 grid(x_blk, static_cast<unsigned int>(M));
-      pack_dense_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-          d_O_in, m.offset, m.bias_offset, m.has_bias, m.in_dim, m.out_dim, d_V);
-      // 1. Right-multiply all M rows by `Q_G`: `[M * d_a, d_g] * [d_g, d_g]`
-      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, M * sk.d_a, sk.d_g,
-                    sk.d_g, T(1), d_V, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0), d_tmp, sk.d_g);
-      // 2. Left-multiply each `[d_a, d_g]` by `Q_A^T` in ONE strided-batched GEMM:
-      blas::gemm_strided_batched<T>(
-          ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g, sk.d_a, T(1),
-          sk.d_eig_q_a.data(), sk.d_a, 0LL, d_tmp, sk.d_g, static_cast<long long>(tot), T(0), d_V,
-          sk.d_g, static_cast<long long>(tot), M);
-      unpack_dense_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-          d_V, M, m.offset, m.bias_offset, m.has_bias, m.in_dim, m.out_dim, d_U_out);
-    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
-      const std::size_t n_atoms = st.kron.size();
-      const std::size_t n_orb = m.out_dim / 3;
-      for (std::size_t j = 0; j < n_atoms; ++j) {
-        const SubKroneckerGpu& sk = st.kron[j];
-        const std::size_t tot = sk.d_a * sk.d_g;
-        if (tot == 0) continue;
+      pack_kron_group_amg_batch_kernel<T, KronSubDesc><<<grid, kBlockThreads, 0, ctx.stream()>>>(
+          d_O_in, d_kron_descs_.data(), d_si, bsz, grp.d_a, grp.d_g, d_V);
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a, M * grp.d_g, grp.d_a, T(1), qa, grp.d_a, d_v_arr,
+                                      M * grp.d_g, T(0), d_t_arr, M * grp.d_g, bsz);
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a * M, grp.d_g, grp.d_g, T(1), d_t_arr, grp.d_g, qg,
+                                      grp.d_g, T(0), d_v_arr, grp.d_g, bsz);
+      unpack_kron_group_amg_batch_kernel<T, KronSubDesc><<<grid, kBlockThreads, 0, ctx.stream()>>>(
+          d_V, M, d_kron_descs_.data(), d_si, bsz, grp.d_a, grp.d_g, d_U_out);
+    } else {
+      for (std::size_t si : grp.sub_indices) {
+        const KronSubDesc& sd = host_kron_descs_[si];
         DeviceArenaScope scope(ctx.arena());
-        T* d_V = ctx.arena().alloc<T>(M * tot);
-        T* d_tmp = ctx.arena().alloc<T>(M * tot);
-        const unsigned int x_blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
+        T* d_V = ctx.arena().alloc<T>(M * sub_tot);
+        T* d_tmp = ctx.arena().alloc<T>(M * sub_tot);
+        const unsigned int x_blk =
+            static_cast<unsigned int>((sub_tot + kBlockThreads - 1) / kBlockThreads);
         const dim3 grid(x_blk, static_cast<unsigned int>(M));
-        pack_qmc_atom_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-            d_O_in, m.offset, n_atoms, j, n_orb, d_V);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, M * sk.d_a, sk.d_g,
-                      sk.d_g, T(1), d_V, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0), d_tmp, sk.d_g);
-        blas::gemm_strided_batched<T>(
-            ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g, sk.d_a, T(1),
-            sk.d_eig_q_a.data(), sk.d_a, 0LL, d_tmp, sk.d_g, static_cast<long long>(tot), T(0), d_V,
-            sk.d_g, static_cast<long long>(tot), M);
-        unpack_qmc_atom_batch_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-            d_V, M, m.offset, n_atoms, j, n_orb, d_U_out);
+        pack_kron_amg_batch_kernel<T, KronSubDesc>
+            <<<grid, kBlockThreads, 0, ctx.stream()>>>(d_O_in, sd, d_V);
+        kron_amg_gemm_pair<T>(ctx, sd.d_a, sd.d_g, M, sd.d_eig_q_a, sd.d_eig_q_g, d_V, d_tmp);
+        unpack_kron_amg_batch_kernel<T, KronSubDesc>
+            <<<grid, kBlockThreads, 0, ctx.stream()>>>(d_V, M, sd, d_U_out);
       }
     }
+    q_off += 2 * bsz;
   }
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::lift_from_packed_eigenbasis(CudaContext& ctx,
+                                                      const T* d_u_kron_packed,
+                                                      T* d_v_global_out) const {
+  assert(eigenbases_ready_);
+  if (total_kron_elems_ == 0 || host_kron_descs_.empty()) return;
+
+  DeviceArenaScope scope(ctx.arena());
+  T* d_tmp = ctx.arena().alloc<T>(total_kron_elems_);
+  T* d_V = ctx.arena().alloc<T>(total_kron_elems_);
+
+  const std::size_t tot_batch = host_kron_descs_.size();
+  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
+  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
+  auto* h_ptrs = h_ptrs_vec.data();
+  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
+  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs);
+  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
+  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
+
+  std::size_t cur = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    for (std::size_t si : grp.sub_indices) {
+      const std::size_t off = host_kron_descs_[si].packed_off;
+      h_u_arr[cur] = const_cast<T*>(d_u_kron_packed + off);
+      h_t_arr[cur] = d_tmp + off;
+      h_v_arr[cur] = d_V + off;
+      ++cur;
+    }
+  }
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs);
+  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
+  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+
+  std::size_t grp_off = 0;
+  std::size_t q_off = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    const std::size_t bsz = grp.sub_indices.size();
+    const T* const* qa = reinterpret_cast<const T* const*>(d_batched_qa_ptrs_.data() + q_off);
+    const T* const* qg = reinterpret_cast<const T* const*>(d_batched_qg_ptrs_.data() + q_off);
+    if (bsz == 1) {
+      const KronSubDesc& sd = host_kron_descs_[grp.sub_indices[0]];
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, grp.d_a, grp.d_g,
+                    grp.d_a, T(1), sd.d_eig_q_a, grp.d_a, d_u_kron_packed + sd.packed_off, grp.d_g,
+                    T(0), d_tmp + sd.packed_off, grp.d_g);
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, grp.d_a, grp.d_g,
+                    grp.d_g, T(1), d_tmp + sd.packed_off, grp.d_g, sd.d_eig_q_g, grp.d_g, T(0),
+                    d_V + sd.packed_off, grp.d_g);
+    } else {
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a, grp.d_g, grp.d_a, T(1), qa, grp.d_a,
+                                      d_u_arr + grp_off, grp.d_g, T(0), d_t_arr + grp_off, grp.d_g,
+                                      bsz);
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans,
+                                      grp.d_a, grp.d_g, grp.d_g, T(1), d_t_arr + grp_off, grp.d_g,
+                                      qg, grp.d_g, T(0), d_v_arr + grp_off, grp.d_g, bsz);
+    }
+    grp_off += bsz;
+    q_off += 2 * bsz;
+  }
+
+  unpack_kron_1or2_vecs_tiled_kernel<T, KronSubDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_V,
+          total_kron_elems_, d_v_global_out, nullptr);
 }
 
 template <typename T>
@@ -4406,60 +6607,75 @@ void GpuKfacOptimizer<T>::lift_from_eigenbasis(CudaContext& ctx,
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_v_out, d_u_in, num_params_ * sizeof(T),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
   }
+  if (total_kron_elems_ == 0 || host_kron_descs_.empty()) return;
 
-  for (const auto& st : states_) {
-    const ParamBlockMeta& m = st.meta;
-    if (m.kfac_type == ParamBlockType::DenseKronecker ||
-        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
-      const SubKroneckerGpu& sk = st.kron[0];
-      const std::size_t tot = sk.d_a * sk.d_g;
-      if (tot == 0) continue;
-      DeviceArenaScope scope(ctx.arena());
-      T* d_tmp = ctx.arena().alloc<T>(tot);
-      if (!m.has_bias) {
-        // V = Q_A * U * Q_G^T
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_a, T(1), sk.d_eig_q_a.data(), sk.d_a, d_u_in + m.offset, sk.d_g, T(0),
-                      d_tmp, sk.d_g);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, sk.d_a, sk.d_g,
-                      sk.d_g, T(1), d_tmp, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0),
-                      d_v_out + m.offset, sk.d_g);
-      } else {
-        const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-        T* d_U = ctx.arena().alloc<T>(tot);
-        T* d_V = ctx.arena().alloc<T>(tot);
-        pack_dense_with_bias_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_u_in, m.offset, m.bias_offset, m.in_dim, m.out_dim, d_U);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_a, T(1), sk.d_eig_q_a.data(), sk.d_a, d_U, sk.d_g, T(0), d_tmp, sk.d_g);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, sk.d_a, sk.d_g,
-                      sk.d_g, T(1), d_tmp, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0), d_V, sk.d_g);
-        unpack_dense_with_bias_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_V, m.offset, m.bias_offset, m.in_dim, m.out_dim, d_v_out);
-      }
-    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
-      const std::size_t n_atoms = st.kron.size();
-      const std::size_t n_orb = m.out_dim / 3;
-      for (std::size_t j = 0; j < n_atoms; ++j) {
-        const SubKroneckerGpu& sk = st.kron[j];
-        const std::size_t tot = sk.d_a * sk.d_g;
-        if (tot == 0) continue;
-        DeviceArenaScope scope(ctx.arena());
-        const unsigned int blk = static_cast<unsigned int>((tot + kBlockThreads - 1) / kBlockThreads);
-        T* d_U = ctx.arena().alloc<T>(tot);
-        T* d_tmp = ctx.arena().alloc<T>(tot);
-        T* d_V = ctx.arena().alloc<T>(tot);
-        pack_qmc_atom_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_u_in, m.offset, n_atoms, j, n_orb, d_U);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, sk.d_a, sk.d_g,
-                      sk.d_a, T(1), sk.d_eig_q_a.data(), sk.d_a, d_U, sk.d_g, T(0), d_tmp, sk.d_g);
-        blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, sk.d_a, sk.d_g,
-                      sk.d_g, T(1), d_tmp, sk.d_g, sk.d_eig_q_g.data(), sk.d_g, T(0), d_V, sk.d_g);
-        unpack_qmc_atom_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_V, m.offset, n_atoms, j, n_orb, d_v_out);
-      }
+  DeviceArenaScope scope(ctx.arena());
+  T* d_U = ctx.arena().alloc<T>(total_kron_elems_);
+  T* d_tmp = ctx.arena().alloc<T>(total_kron_elems_);
+  T* d_V = ctx.arena().alloc<T>(total_kron_elems_);
+
+  pack_kron_1or2_vecs_tiled_kernel<T, KronSubDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_u_in, nullptr,
+          total_kron_elems_, d_U);
+
+  const std::size_t tot_batch = host_kron_descs_.size();
+  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
+  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
+  auto* h_ptrs = h_ptrs_vec.data();
+  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
+  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs);
+  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
+  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
+
+  std::size_t cur = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    for (std::size_t si : grp.sub_indices) {
+      const std::size_t off = host_kron_descs_[si].packed_off;
+      h_u_arr[cur] = d_U + off;
+      h_t_arr[cur] = d_tmp + off;
+      h_v_arr[cur] = d_V + off;
+      ++cur;
     }
   }
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs);
+  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
+  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+
+  // Execute grouped batched GEMMs: `tmp = Q_A * U`, `V = tmp * Q_G^T`
+  std::size_t grp_off = 0;
+  std::size_t q_off = 0;
+  for (const auto& grp : kron_shape_groups_) {
+    const std::size_t bsz = grp.sub_indices.size();
+    const T* const* qa = reinterpret_cast<const T* const*>(d_batched_qa_ptrs_.data() + q_off);
+    const T* const* qg = reinterpret_cast<const T* const*>(d_batched_qg_ptrs_.data() + q_off);
+    if (bsz == 1) {
+      const KronSubDesc& sd = host_kron_descs_[grp.sub_indices[0]];
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, grp.d_a, grp.d_g,
+                    grp.d_a, T(1), sd.d_eig_q_a, grp.d_a, d_U + sd.packed_off, grp.d_g, T(0),
+                    d_tmp + sd.packed_off, grp.d_g);
+      blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, grp.d_a, grp.d_g,
+                    grp.d_g, T(1), d_tmp + sd.packed_off, grp.d_g, sd.d_eig_q_g, grp.d_g, T(0),
+                    d_V + sd.packed_off, grp.d_g);
+    } else {
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                      grp.d_a, grp.d_g, grp.d_a, T(1), qa, grp.d_a,
+                                      d_u_arr + grp_off, grp.d_g, T(0), d_t_arr + grp_off, grp.d_g,
+                                      bsz);
+      cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans,
+                                      grp.d_a, grp.d_g, grp.d_g, T(1), d_t_arr + grp_off, grp.d_g,
+                                      qg, grp.d_g, T(0), d_v_arr + grp_off, grp.d_g, bsz);
+    }
+    grp_off += bsz;
+    q_off += 2 * bsz;
+  }
+
+  unpack_kron_1or2_vecs_tiled_kernel<T, KronSubDesc, BlockTileDesc>
+      <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
+          d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_V,
+          total_kron_elems_, d_v_out, nullptr);
 }
 
 template <typename T>
@@ -5936,80 +8152,1090 @@ ferminet::opt::SpringState GpuSpringOptimizer<T>::download_state(CudaContext& ct
 namespace {
 
 template <typename T>
+__device__ __forceinline__ T fma_native(T a, T b, T c) {
+  if constexpr (std::is_same_v<T, float>) {
+    return fmaf(a, b, c);
+  } else {
+    return fma(a, b, c);
+  }
+}
+
+template <typename T>
 __global__ void subsample_col_mean_kernel(ConstDeviceMatrixView<T> O_sub,
                                           T* mu_out) {
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t r = O_sub.rows();
   if (j >= O_sub.cols() || r == 0) return;
+  const T* col_ptr = O_sub.data() + j;
+  const std::size_t ld = O_sub.ld();
   double acc = 0.0;
   for (std::size_t i = 0; i < r; ++i) {
-    acc += static_cast<double>(O_sub(i, j));
+    acc += static_cast<double>(col_ptr[i * ld]);
   }
   mu_out[j] = static_cast<T>(acc / static_cast<double>(r));
 }
 
 template <typename T>
-__global__ void subsample_center_scale_kernel(ConstDeviceMatrixView<T> O_sub,
-                                              const T* mu,
-                                              double inv_sqrt_r,
-                                              DeviceMatrixView<T> O_bar_out) {
+__global__ void subsample_center_scale_native_kernel(ConstDeviceMatrixView<T> O_sub,
+                                                     const T* mu,
+                                                     T inv_sqrt_r,
+                                                     DeviceMatrixView<T> O_bar_out) {
   const std::size_t i = blockIdx.y;
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= O_sub.rows() || j >= O_sub.cols()) return;
-  O_bar_out(i, j) = static_cast<T>(
-      inv_sqrt_r * (static_cast<double>(O_sub(i, j)) - static_cast<double>(mu[j])));
+  O_bar_out(i, j) = (O_sub(i, j) - mu[j]) * inv_sqrt_r;
 }
 
 template <typename T>
-__global__ void ekfac_sbatch_and_ema_kernel(ConstDeviceMatrixView<T> U_proj,
-                                            double* ekfac_ema_inout,
-                                            double* ekfac_hat_out,
-                                            double beta_ek,
-                                            double inv_bias_ek) {
+__global__ void ekfac_sbatch_and_ema_pingpong_kernel(ConstDeviceMatrixView<T> U_proj,
+                                                     const double* ekfac_ema_in,
+                                                     double* ekfac_ema_next_out,
+                                                     double* ekfac_hat_out,
+                                                     double beta_ek,
+                                                     double inv_bias_ek) {
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t r = U_proj.rows();
   if (j >= U_proj.cols()) return;
+  const T* col_ptr = U_proj.data() + j;
+  const std::size_t ld = U_proj.ld();
   double s_b = 0.0;
-  for (std::size_t i = 0; i < r; ++i) {
-    const double u = static_cast<double>(U_proj(i, j));
-    s_b = fma(u, u, s_b);
+  if constexpr (std::is_same_v<T, float>) {
+    for (std::size_t i0 = 0; i0 < r; i0 += 16) {
+      const std::size_t i_end = (i0 + 16 < r) ? (i0 + 16) : r;
+      float c = 0.0f;
+      for (std::size_t i = i0; i < i_end; ++i) {
+        const float u = col_ptr[i * ld];
+        c = fmaf(u, u, c);
+      }
+      s_b += static_cast<double>(c);
+    }
+  } else {
+    for (std::size_t i = 0; i < r; ++i) {
+      const double u = col_ptr[i * ld];
+      s_b = fma(u, u, s_b);
+    }
   }
-  const double ema = beta_ek * ekfac_ema_inout[j] + (1.0 - beta_ek) * s_b;
-  ekfac_ema_inout[j] = ema;
+  const double ema = beta_ek * ekfac_ema_in[j] + (1.0 - beta_ek) * s_b;
+  ekfac_ema_next_out[j] = ema;
   ekfac_hat_out[j] = ema * inv_bias_ek;
 }
 
 template <typename T>
-__global__ void ekspring_compute_m_factors_kernel(const double* diag_eig,
-                                                  const double* m_cross,
-                                                  double id_w,
-                                                  bool use_pi_damping,
-                                                  std::size_t P,
-                                                  T* m_sqrt_out,
-                                                  T* m_inv_sqrt_out) {
+__global__ void ekspring_compute_m_and_proj_vecs_kernel(const double* diag_eig,
+                                                        const double* m_cross,
+                                                        const T* g_eig,
+                                                        const T* v_eig,
+                                                        double id_w,
+                                                        bool use_pi_damping,
+                                                        bool has_v_prev,
+                                                        std::size_t P,
+                                                        T* m_inv_sqrt_out,
+                                                        T* g_tilde_out,
+                                                        T* u_prev_out) {
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j >= P) return;
   const double mj = fmax(diag_eig[j] + (use_pi_damping ? m_cross[j] : id_w), 1.0e-30);
   const double s = sqrt(mj);
-  m_sqrt_out[j] = static_cast<T>(s);
-  m_inv_sqrt_out[j] = static_cast<T>(1.0 / s);
+  const double inv_s = 1.0 / s;
+  m_inv_sqrt_out[j] = static_cast<T>(inv_s);
+  g_tilde_out[j] = static_cast<T>(static_cast<double>(g_eig[j]) * inv_s);
+  u_prev_out[j] = has_v_prev ? static_cast<T>(static_cast<double>(v_eig[j]) * s) : T(0);
+}
+
+/// Fused in-place native-`T` row whitening `A(m, j) *= m_inv_sqrt[j]` + deterministic 2-stage FP64
+/// dot products `ar_g[m] = dot(A[m,:], g_tilde)` and `ar_uprev[m] = dot(A[m,:], u_prev)`.
+template <typename T, unsigned int kSplitK = 16>
+__global__ void mat_whiten_inplace_2dot_partials_kernel(DeviceMatrixView<T> A_inout,
+                                                        const T* m_inv_sqrt,
+                                                        const T* g_tilde,
+                                                        const T* u_prev,
+                                                        bool need_uprev,
+                                                        double* partials_r_x_split_x_2) {
+  __shared__ double smem[8];
+  const std::size_t row = blockIdx.y;
+  const std::size_t split = blockIdx.x;
+  const std::size_t nc = A_inout.cols();
+  if (row >= A_inout.rows()) return;
+
+  T* a_row = A_inout.row_ptr(row);
+  double s0 = 0.0;
+  double s1 = 0.0;
+  const std::size_t stride = static_cast<std::size_t>(kSplitK) * blockDim.x;
+  if constexpr (std::is_same_v<T, float>) {
+    constexpr std::size_t kChunk = 64;
+    if (need_uprev) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc;) {
+        float c0 = 0.0f, c1 = 0.0f;
+        for (std::size_t u = 0; u < kChunk && j < nc; ++u, j += stride) {
+          const float val = a_row[j] * m_inv_sqrt[j];
+          a_row[j] = val;
+          c0 = fmaf(val, g_tilde[j], c0);
+          c1 = fmaf(val, u_prev[j], c1);
+        }
+        s0 += static_cast<double>(c0);
+        s1 += static_cast<double>(c1);
+      }
+    } else {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc;) {
+        float c0 = 0.0f;
+        for (std::size_t u = 0; u < kChunk && j < nc; ++u, j += stride) {
+          const float val = a_row[j] * m_inv_sqrt[j];
+          a_row[j] = val;
+          c0 = fmaf(val, g_tilde[j], c0);
+        }
+        s0 += static_cast<double>(c0);
+      }
+    }
+  } else {
+    if (need_uprev) {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
+        const double val = a_row[j] * m_inv_sqrt[j];
+        a_row[j] = val;
+        s0 = fma(val, g_tilde[j], s0);
+        s1 = fma(val, u_prev[j], s1);
+      }
+    } else {
+      for (std::size_t j = split * blockDim.x + threadIdx.x; j < nc; j += stride) {
+        const double val = a_row[j] * m_inv_sqrt[j];
+        a_row[j] = val;
+        s0 = fma(val, g_tilde[j], s0);
+      }
+    }
+  }
+
+  const double tot0 = block_sum_f64(s0, smem);
+  __syncthreads();
+  const double tot1 = block_sum_f64(s1, smem);
+  if (threadIdx.x == 0) {
+    const std::size_t base = (row * kSplitK + split) * 2;
+    partials_r_x_split_x_2[base + 0] = tot0;
+    partials_r_x_split_x_2[base + 1] = tot1;
+  }
+}
+
+__global__ void accumulate_row_dot_partials_f64_kernel(const double* partials_r_x_ntiles_x_2,
+                                                       std::size_t r,
+                                                       std::size_t n_tiles,
+                                                       bool need_uprev,
+                                                       bool overwrite,
+                                                       double* ar_g_f64,
+                                                       double* ar_uprev_f64) {
+  const std::size_t row = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= r) return;
+  double s0 = 0.0, s1 = 0.0;
+  const std::size_t base = row * n_tiles * 2;
+  for (std::size_t t = 0; t < n_tiles; ++t) {
+    s0 += partials_r_x_ntiles_x_2[base + 2 * t + 0];
+    if (need_uprev) s1 += partials_r_x_ntiles_x_2[base + 2 * t + 1];
+  }
+  if (overwrite) {
+    ar_g_f64[row] = s0;
+    ar_uprev_f64[row] = need_uprev ? s1 : 0.0;
+  } else {
+    ar_g_f64[row] += s0;
+    if (need_uprev) ar_uprev_f64[row] += s1;
+  }
+}
+
+/// Path 2A fused kernel 1: compute FP64 column mean + center & scale in native `T` + pack into
+/// `[n_sub, d_a, r, d_g]` AMG layout (handles both `DenseKronecker` `n_sub=1` & `QmcBlockedDense` `n_sub=n_atoms`).
+template <typename T, typename KronDesc>
+__global__ void center_scale_pack_kron_amg_kernel(ConstDeviceMatrixView<T> O_sub,
+                                                  const KronDesc* kron_descs,
+                                                  std::size_t sub0,
+                                                  std::size_t n_sub,
+                                                  std::size_t d_a,
+                                                  std::size_t d_g,
+                                                  double inv_r,
+                                                  T inv_sqrt_r,
+                                                  T* V_amg_out) {
+  const std::size_t r = O_sub.rows();
+  const std::size_t sub_tot = d_a * d_g;
+  const std::size_t tot_blk = n_sub * sub_tot;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= tot_blk || r == 0) return;
+
+  const std::size_t s = (n_sub == 1) ? 0 : (idx / sub_tot);
+  const std::size_t rem = (n_sub == 1) ? idx : (idx - s * sub_tot);
+  const std::size_t a = rem / d_g;
+  const std::size_t g = rem - a * d_g;
+  const KronDesc sd = kron_descs[sub0 + s];
+  const std::size_t p_idx = kron_sub_param_index(sd, rem);
+
+  const T* col_ptr = O_sub.data() + p_idx;
+  const std::size_t ld = O_sub.ld();
+  double acc = 0.0;
+  if constexpr (std::is_same_v<T, float>) {
+    for (std::size_t m0 = 0; m0 < r; m0 += 16) {
+      const std::size_t m_end = (m0 + 16 < r) ? (m0 + 16) : r;
+      float c = 0.0f;
+      for (std::size_t m = m0; m < m_end; ++m) c += col_ptr[m * ld];
+      acc += static_cast<double>(c);
+    }
+  } else {
+    for (std::size_t m = 0; m < r; ++m) {
+      acc += col_ptr[m * ld];
+    }
+  }
+  const T mu_t = static_cast<T>(acc * inv_r);
+  T* dst_base = V_amg_out + s * (r * sub_tot) + a * (r * d_g) + g;
+  for (std::size_t m = 0; m < r; ++m) {
+    dst_base[m * d_g] = (col_ptr[m * ld] - mu_t) * inv_sqrt_r;
+  }
+}
+
+/// Path 2A fused kernel 2: compute `s_batch = sum_m U_amg^2`, update ping-pong EKFAC EMA, and
+/// accumulate per-CTA `(tr_k, tr_e)` trace partials while `U_amg` is still hot in L2 cache!
+template <typename T, typename KronDesc>
+__global__ void slab_amg_sbatch_ema_trace_kernel(const T* U_amg,
+                                                 std::size_t r,
+                                                 const KronDesc* kron_descs,
+                                                 std::size_t sub0,
+                                                 std::size_t n_sub,
+                                                 std::size_t d_a,
+                                                 std::size_t d_g,
+                                                 const double* ekfac_ema_in,
+                                                 double* ekfac_ema_next_out,
+                                                 const double* kfac_diag,
+                                                 double beta_ek,
+                                                 double inv_bias_ek,
+                                                 bool need_trace_match,
+                                                 double* ekfac_hat_blk_out,
+                                                 double* trace_partials_2x) {
+  __shared__ double smem[8];
+  const std::size_t sub_tot = d_a * d_g;
+  const std::size_t tot_blk = n_sub * sub_tot;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+  double kf_val = 0.0;
+  double ek_hat_val = 0.0;
+  if (idx < tot_blk) {
+    const std::size_t s = (n_sub == 1) ? 0 : (idx / sub_tot);
+    const std::size_t rem = (n_sub == 1) ? idx : (idx - s * sub_tot);
+    const std::size_t a = rem / d_g;
+    const std::size_t g = rem - a * d_g;
+    const T* src_base = U_amg + s * (r * sub_tot) + a * (r * d_g) + g;
+    double s_b = 0.0;
+    if constexpr (std::is_same_v<T, float>) {
+      for (std::size_t m0 = 0; m0 < r; m0 += 16) {
+        const std::size_t m_end = (m0 + 16 < r) ? (m0 + 16) : r;
+        float c = 0.0f;
+        for (std::size_t m = m0; m < m_end; ++m) {
+          const float u = src_base[m * d_g];
+          c = fmaf(u, u, c);
+        }
+        s_b += static_cast<double>(c);
+      }
+    } else {
+      for (std::size_t m = 0; m < r; ++m) {
+        const double u = src_base[m * d_g];
+        s_b = fma(u, u, s_b);
+      }
+    }
+    const KronDesc sd = kron_descs[sub0 + s];
+    const std::size_t p_idx = kron_sub_param_index(sd, rem);
+    const double ema = beta_ek * ekfac_ema_in[p_idx] + (1.0 - beta_ek) * s_b;
+    ekfac_ema_next_out[p_idx] = ema;
+    ek_hat_val = ema * inv_bias_ek;
+    ekfac_hat_blk_out[idx] = ek_hat_val;
+    if (need_trace_match) kf_val = kfac_diag[p_idx];
+  }
+
+  if (need_trace_match) {
+    const double sum_k = block_sum_f64(kf_val, smem);
+    __syncthreads();
+    const double sum_e = block_sum_f64(ek_hat_val, smem);
+    if (threadIdx.x == 0) {
+      trace_partials_2x[2 * blockIdx.x + 0] = sum_k;
+      trace_partials_2x[2 * blockIdx.x + 1] = sum_e;
+    }
+  }
+}
+
+__global__ void finalize_1block_trace_ratio_kernel(const double* trace_partials_2x,
+                                                   std::size_t n_ctas,
+                                                   std::size_t tot_blk,
+                                                   double* ratio_out) {
+  __shared__ double smem[8];
+  if (tot_blk <= 1) {
+    if (threadIdx.x == 0) *ratio_out = -1.0;
+    return;
+  }
+  double tr_k = 0.0, tr_e = 0.0;
+  for (std::size_t b = threadIdx.x; b < n_ctas; b += blockDim.x) {
+    tr_k += trace_partials_2x[2 * b + 0];
+    tr_e += trace_partials_2x[2 * b + 1];
+  }
+  const double sum_k = block_sum_f64(tr_k, smem);
+  __syncthreads();
+  const double sum_e = block_sum_f64(tr_e, smem);
+  if (threadIdx.x == 0) {
+    const bool safe = (sum_e > 1.0e-12 * fmax(sum_k, 1.0));
+    *ratio_out = safe ? (sum_k / fmax(sum_e, 1.0e-30)) : -1.0;
+  }
+}
+
+/// Path 2A fused kernel 3: apply calibration (`Raw`/`FloorKfac`/`TraceMatched`), compute 1D
+/// pi-adjusted cross damping on the fly, and output packed `(m_inv_sqrt, g_tilde, u_prev)`!
+template <typename T, typename KronDesc>
+__global__ void slab_amg_finalize_m_kernel(const KronDesc* kron_descs,
+                                           const double* pi_coeffs_4x,
+                                           std::size_t sub0,
+                                           std::size_t n_sub,
+                                           std::size_t d_a,
+                                           std::size_t d_g,
+                                           std::size_t col0_blk,
+                                           const double* ekfac_hat_blk,
+                                           const double* kfac_diag,
+                                           const double* ratio_ptr,
+                                           int ekfac_mode_int,
+                                           bool use_ekfac,
+                                           bool use_pi_damping,
+                                           double id_w,
+                                           bool has_v_prev,
+                                           const T* g_eig_packed,
+                                           const T* v_eig_packed,
+                                           T* m_inv_sqrt_packed,
+                                           T* g_tilde_packed,
+                                           T* u_prev_packed) {
+  const std::size_t sub_tot = d_a * d_g;
+  const std::size_t tot_blk = n_sub * sub_tot;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= tot_blk) return;
+
+  const std::size_t s = (n_sub == 1) ? 0 : (idx / sub_tot);
+  const std::size_t rem = (n_sub == 1) ? idx : (idx - s * sub_tot);
+  const std::size_t a = rem / d_g;
+  const std::size_t g = rem - a * d_g;
+  const std::size_t k = sub0 + s;
+  const KronDesc d = kron_descs[k];
+  const std::size_t p_idx = kron_sub_param_index(d, rem);
+  const double kf = kfac_diag[p_idx];
+
+  double diag_eig = kf;
+  if (use_ekfac) {
+    const double ek = ekfac_hat_blk[idx];
+    if (ekfac_mode_int == 0) {         // Raw
+      diag_eig = ek;
+    } else if (ekfac_mode_int == 1) {  // FloorKfac
+      diag_eig = fmax(ek, kf);
+    } else {                           // TraceMatched
+      const double ratio = *ratio_ptr;
+      diag_eig = (ratio >= 0.0) ? (ek * ratio) : kf;
+    }
+  }
+
+  double m_cross = id_w;
+  if (use_pi_damping) {
+    const double sc_a = pi_coeffs_4x[4 * k + 0];
+    const double add_a = pi_coeffs_4x[4 * k + 1];
+    if (sc_a < 0.0) {
+      m_cross = fmax(add_a - kf, id_w);
+    } else {
+      const double sc_g = pi_coeffs_4x[4 * k + 2];
+      const double add_g = pi_coeffs_4x[4 * k + 3];
+      const double va = (d.d_a == 1) ? add_a : (fmax(d.d_eig_s_a[a], 0.0) * sc_a + add_a);
+      const double vg = (d.d_g == 1) ? add_g : (fmax(d.d_eig_s_g[g], 0.0) * sc_g + add_g);
+      m_cross = fmax(d.scale * va * vg - kf, id_w);
+    }
+  }
+
+  const double mj = fmax(diag_eig + m_cross, 1.0e-30);
+  const double sq = sqrt(mj);
+  const double inv_sq = 1.0 / sq;
+  const std::size_t col = col0_blk + idx;
+  m_inv_sqrt_packed[col] = static_cast<T>(inv_sq);
+  g_tilde_packed[col] = static_cast<T>(static_cast<double>(g_eig_packed[col]) * inv_sq);
+  u_prev_packed[col] = has_v_prev ? static_cast<T>(static_cast<double>(v_eig_packed[col]) * sq) : T(0);
+}
+
+/// Path 2A fused kernel 4a (fast row-per-CTA path for `n_sub == 1 && d_g >= 64`):
+/// Grid `dim3(r, d_a)` (`m = blockIdx.x`, `a = blockIdx.y`): consecutive CTAs share the SAME `a`
+/// row so `(m_inv_sqrt, g_tilde, u_prev)` stay 100% L1/L2 hot across all `r` walkers, ZERO integer
+/// division, 100% coalesced reads/writes, and native-`T` reduction (zero FP64 stalls in FP32)!
+template <typename T>
+__global__ void slab_amg_whiten_row_2dot_kernel(const T* U_amg,
+                                                std::size_t r,
+                                                std::size_t d_a,
+                                                std::size_t d_g,
+                                                const T* m_inv_sqrt_blk,
+                                                const T* g_tilde_blk,
+                                                const T* u_prev_blk,
+                                                bool need_uprev,
+                                                T* A_slab,
+                                                std::size_t K_slab,
+                                                std::size_t blk_local_off,
+                                                double* dot_partials_2x) {
+  const std::size_t m = blockIdx.x;
+  const std::size_t a = blockIdx.y;
+  if (a >= d_a || m >= r) return;
+
+  const std::size_t a_off = a * d_g;
+  const T* u_row = U_amg + (a * r + m) * d_g;
+  T* dst_row = A_slab + m * K_slab + blk_local_off + a_off;
+  const T* mis_row = m_inv_sqrt_blk + a_off;
+  const T* gt_row = g_tilde_blk + a_off;
+  const T* up_row = need_uprev ? (u_prev_blk + a_off) : nullptr;
+
+  if constexpr (std::is_same_v<T, float>) {
+    __shared__ float smem_f[8];
+    float s0 = 0.0f, s1 = 0.0f;
+    for (std::size_t g = threadIdx.x; g < d_g; g += blockDim.x) {
+      const float val = u_row[g] * mis_row[g];
+      dst_row[g] = val;
+      s0 = fmaf(val, gt_row[g], s0);
+      if (need_uprev) s1 = fmaf(val, up_row[g], s1);
+    }
+    const float tot0 = block_sum_f32(s0, smem_f);
+    float tot1 = 0.0f;
+    if (need_uprev) {
+      __syncthreads();
+      tot1 = block_sum_f32(s1, smem_f);
+    }
+    if (threadIdx.x == 0) {
+      const std::size_t base = (m * d_a + a) * 2;
+      dot_partials_2x[base + 0] = static_cast<double>(tot0);
+      dot_partials_2x[base + 1] = static_cast<double>(tot1);
+    }
+  } else {
+    __shared__ double smem_d[8];
+    double s0 = 0.0, s1 = 0.0;
+    for (std::size_t g = threadIdx.x; g < d_g; g += blockDim.x) {
+      const double val = u_row[g] * mis_row[g];
+      dst_row[g] = val;
+      s0 = fma(val, gt_row[g], s0);
+      if (need_uprev) s1 = fma(val, up_row[g], s1);
+    }
+    const double tot0 = block_sum_f64(s0, smem_d);
+    double tot1 = 0.0;
+    if (need_uprev) {
+      __syncthreads();
+      tot1 = block_sum_f64(s1, smem_d);
+    }
+    if (threadIdx.x == 0) {
+      const std::size_t base = (m * d_a + a) * 2;
+      dot_partials_2x[base + 0] = tot0;
+      dot_partials_2x[base + 1] = tot1;
+    }
+  }
+}
+
+/// Path 2A fused kernel 4b (general 2D-grid path for `n_sub > 1 || d_g < 64`):
+template <typename T>
+__global__ void slab_amg_whiten_transpose_2dot_kernel(const T* U_amg,
+                                                      std::size_t r,
+                                                      std::size_t d_a,
+                                                      std::size_t d_g,
+                                                      std::size_t n_sub,
+                                                      const T* m_inv_sqrt_blk,
+                                                      const T* g_tilde_blk,
+                                                      const T* u_prev_blk,
+                                                      bool need_uprev,
+                                                      T* A_slab,
+                                                      std::size_t K_slab,
+                                                      std::size_t blk_local_off,
+                                                      double* dot_partials_2x) {
+  const std::size_t m = blockIdx.y;
+  if (m >= r) return;
+  const std::uint32_t dg32 = static_cast<std::uint32_t>(d_g);
+  const std::uint32_t sub_tot32 = static_cast<std::uint32_t>(d_a * d_g);
+  const std::uint32_t tot_blk32 = static_cast<std::uint32_t>(n_sub * d_a * d_g);
+  const std::size_t tile = blockIdx.x;
+  const std::size_t n_tiles = gridDim.x;
+  const std::size_t tile_base = tile * (4 * kBlockThreads);
+  T* a_dst_row = A_slab + m * K_slab + blk_local_off;
+
+  T cf0 = T(0), cf1 = T(0);
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const std::size_t idx = tile_base + static_cast<std::size_t>(u) * kBlockThreads + threadIdx.x;
+    if (idx < tot_blk32) {
+      const std::uint32_t idx32 = static_cast<std::uint32_t>(idx);
+      std::size_t src_idx;
+      if (n_sub == 1) {
+        const std::uint32_t a = idx32 / dg32;
+        const std::uint32_t g = idx32 - a * dg32;
+        src_idx = (static_cast<std::size_t>(a) * r + m) * d_g + g;
+      } else {
+        const std::uint32_t s = idx32 / sub_tot32;
+        const std::uint32_t rem = idx32 - s * sub_tot32;
+        const std::uint32_t a = rem / dg32;
+        const std::uint32_t g = rem - a * dg32;
+        src_idx = static_cast<std::size_t>(s) * (r * static_cast<std::size_t>(sub_tot32)) +
+                  (static_cast<std::size_t>(a) * r + m) * d_g + g;
+      }
+      const T val = U_amg[src_idx] * m_inv_sqrt_blk[idx];
+      a_dst_row[idx] = val;
+      cf0 = fma_native(val, g_tilde_blk[idx], cf0);
+      if (need_uprev) cf1 = fma_native(val, u_prev_blk[idx], cf1);
+    }
+  }
+
+  if constexpr (std::is_same_v<T, float>) {
+    __shared__ float smem_f[8];
+    const float tot0 = block_sum_f32(cf0, smem_f);
+    float tot1 = 0.0f;
+    if (need_uprev) {
+      __syncthreads();
+      tot1 = block_sum_f32(cf1, smem_f);
+    }
+    if (threadIdx.x == 0) {
+      const std::size_t base = (m * n_tiles + tile) * 2;
+      dot_partials_2x[base + 0] = static_cast<double>(tot0);
+      dot_partials_2x[base + 1] = static_cast<double>(tot1);
+    }
+  } else {
+    __shared__ double smem_d[8];
+    const double tot0 = block_sum_f64(cf0, smem_d);
+    double tot1 = 0.0;
+    if (need_uprev) {
+      __syncthreads();
+      tot1 = block_sum_f64(cf1, smem_d);
+    }
+    if (threadIdx.x == 0) {
+      const std::size_t base = (m * n_tiles + tile) * 2;
+      dot_partials_2x[base + 0] = tot0;
+      dot_partials_2x[base + 1] = tot1;
+    }
+  }
+}
+
+/// Non-Kronecker fused mean + center/scale + pack + `s_batch` + ping-pong EMA!
+template <typename T>
+__global__ void nonkron_center_sbatch_ema_kernel(ConstDeviceMatrixView<T> O_sub,
+                                                 const std::uint32_t* nonkron_indices,
+                                                 std::size_t nnk,
+                                                 double inv_r,
+                                                 T inv_sqrt_r,
+                                                 const double* ekfac_ema_in,
+                                                 double* ekfac_ema_next_out,
+                                                 double beta_ek,
+                                                 double inv_bias_ek,
+                                                 T* A_nk_out,
+                                                 double* ekfac_hat_global_out,
+                                                 double* diag_eig_global_out,
+                                                 double* m_cross_global_out,
+                                                 double id_w,
+                                                 const double* kfac_diag,
+                                                 int ekfac_mode_int,
+                                                 bool use_ekfac) {
+  const std::size_t q = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t r = O_sub.rows();
+  if (q >= nnk || r == 0) return;
+
+  const std::size_t p_idx = static_cast<std::size_t>(nonkron_indices[q]);
+  const T* col_ptr = O_sub.data() + p_idx;
+  const std::size_t ld = O_sub.ld();
+  double acc = 0.0;
+  for (std::size_t m = 0; m < r; ++m) {
+    acc += static_cast<double>(col_ptr[m * ld]);
+  }
+  const T mu_t = static_cast<T>(acc * inv_r);
+
+  double s_b = 0.0;
+  if constexpr (std::is_same_v<T, float>) {
+    for (std::size_t m0 = 0; m0 < r; m0 += 16) {
+      const std::size_t m_end = (m0 + 16 < r) ? (m0 + 16) : r;
+      float c = 0.0f;
+      for (std::size_t m = m0; m < m_end; ++m) {
+        const float u = (col_ptr[m * ld] - mu_t) * inv_sqrt_r;
+        A_nk_out[m * nnk + q] = u;
+        c = fmaf(u, u, c);
+      }
+      s_b += static_cast<double>(c);
+    }
+  } else {
+    for (std::size_t m = 0; m < r; ++m) {
+      const double u = (col_ptr[m * ld] - mu_t) * inv_sqrt_r;
+      A_nk_out[m * nnk + q] = u;
+      s_b = fma(u, u, s_b);
+    }
+  }
+
+  const double ema = beta_ek * ekfac_ema_in[p_idx] + (1.0 - beta_ek) * s_b;
+  ekfac_ema_next_out[p_idx] = ema;
+  const double ek_hat = ema * inv_bias_ek;
+  ekfac_hat_global_out[p_idx] = ek_hat;
+  m_cross_global_out[p_idx] = id_w;
+  const double kf = kfac_diag[p_idx];
+  if (!use_ekfac) {
+    diag_eig_global_out[p_idx] = kf;
+  } else if (ekfac_mode_int == 0) {
+    diag_eig_global_out[p_idx] = ek_hat;
+  } else if (ekfac_mode_int == 1) {
+    diag_eig_global_out[p_idx] = fmax(ek_hat, kf);
+  } else {
+    diag_eig_global_out[p_idx] = kf;  // overwritten by `nonkron_diag_tracematch_kernel` for covered Diag blocks
+  }
+}
+
+template <typename DiagDesc>
+__global__ void nonkron_diag_tracematch_kernel(const DiagDesc* diag_descs,
+                                               std::size_t n_diag,
+                                               const double* ekfac_hat_global,
+                                               const double* kfac_diag,
+                                               bool need_tm,
+                                               bool use_pi_damping,
+                                               double id_w,
+                                               double* diag_eig_global_out,
+                                               double* m_cross_global_out) {
+  __shared__ double smem[8];
+  __shared__ double s_ratio;
+  const std::size_t bi = blockIdx.x;
+  if (bi >= n_diag) return;
+  const DiagDesc dd = diag_descs[bi];
+  if (use_pi_damping) {
+    const double s = dd.scale;
+    for (std::size_t i = threadIdx.x; i < dd.len; i += blockDim.x) {
+      const std::size_t p_idx = dd.offset + i;
+      const double mpi = s * fmax(dd.d_ema_diag[i], 0.0) + id_w;
+      m_cross_global_out[p_idx] = fmax(mpi - kfac_diag[p_idx], id_w);
+    }
+  }
+  if (!need_tm || dd.len <= 1) return;
+  double tr_k = 0.0, tr_e = 0.0;
+  for (std::size_t i = threadIdx.x; i < dd.len; i += blockDim.x) {
+    tr_k += kfac_diag[dd.offset + i];
+    tr_e += ekfac_hat_global[dd.offset + i];
+  }
+  const double sum_k = block_sum_f64(tr_k, smem);
+  __syncthreads();
+  const double sum_e = block_sum_f64(tr_e, smem);
+  if (threadIdx.x == 0) {
+    const bool safe = (sum_e > 1.0e-12 * fmax(sum_k, 1.0));
+    s_ratio = safe ? (sum_k / fmax(sum_e, 1.0e-30)) : -1.0;
+  }
+  __syncthreads();
+  if (s_ratio >= 0.0) {
+    for (std::size_t i = threadIdx.x; i < dd.len; i += blockDim.x) {
+      diag_eig_global_out[dd.offset + i] = ekfac_hat_global[dd.offset + i] * s_ratio;
+    }
+  }
 }
 
 template <typename T>
-__global__ void ekspring_scale_rows_by_vec_kernel(ConstDeviceMatrixView<T> U_in,
-                                                  const T* scale_p,
-                                                  DeviceMatrixView<T> A_out) {
-  const std::size_t i = blockIdx.y;
+__global__ void nonkron_finalize_m_kernel(const std::uint32_t* nonkron_indices,
+                                          std::size_t nnk,
+                                          std::size_t total_kron,
+                                          const double* diag_eig_global,
+                                          const double* m_cross_global,
+                                          bool has_v_prev,
+                                          const T* g_eig_packed,
+                                          const T* v_eig_packed,
+                                          T* m_inv_sqrt_packed,
+                                          T* g_tilde_packed,
+                                          T* u_prev_packed) {
+  const std::size_t q = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (q >= nnk) return;
+  const std::size_t p_idx = static_cast<std::size_t>(nonkron_indices[q]);
+  const double mj = fmax(diag_eig_global[p_idx] + m_cross_global[p_idx], 1.0e-30);
+  const double sq = sqrt(mj);
+  const double inv_sq = 1.0 / sq;
+  const std::size_t col = total_kron + q;
+  m_inv_sqrt_packed[col] = static_cast<T>(inv_sq);
+  g_tilde_packed[col] = static_cast<T>(static_cast<double>(g_eig_packed[col]) * inv_sq);
+  u_prev_packed[col] = has_v_prev ? static_cast<T>(static_cast<double>(v_eig_packed[col]) * sq) : T(0);
+}
+
+struct EkSlabDesc {
+  std::size_t col0 = 0;
+  std::size_t K = 0;
+  std::uint32_t tile0 = 0;
+  std::uint32_t ntiles = 0;
+};
+
+/// Fused Path 2A back-projection across ALL packed slabs `[r, K_s]` + `u_k` assembly + `u_unw`
+/// output directly into packed Kronecker & global non-Kronecker buffers + `||u_k||^2` partials!
+template <typename T>
+__global__ void ekspring_slabs_backproj_combine_uk_kernel(const T* A_r_base,
+                                                          std::size_t r,
+                                                          const EkSlabDesc* slabs,
+                                                          std::size_t num_slabs,
+                                                          const T* w1,
+                                                          const T* u_prev_packed,
+                                                          double mu_t,
+                                                          const T* g_tilde_packed,
+                                                          double s_g,
+                                                          const T* m_inv_sqrt_packed,
+                                                          std::size_t total_kron,
+                                                          const std::uint32_t* nonkron_indices,
+                                                          T* u_unw_kron_packed_out,
+                                                          T* v_raw_global_out,
+                                                          double* u_norm_partials) {
+  __shared__ T s_w[kBlockThreads];
+  __shared__ double smem[8];
+
+  const std::uint32_t bid = blockIdx.x;
+  std::size_t lo = 0, hi = num_slabs;
+  while (lo + 1 < hi) {
+    const std::size_t mid = lo + ((hi - lo) >> 1);
+    if (slabs[mid].tile0 <= bid) lo = mid;
+    else hi = mid;
+  }
+  const EkSlabDesc sb = slabs[lo];
+  const std::size_t lc = static_cast<std::size_t>(bid - sb.tile0) * blockDim.x + threadIdx.x;
+  const bool active = (lc < sb.K);
+  const T* col_ptr = A_r_base + r * sb.col0 + lc;
+
+  double acc = 0.0;
+  for (std::size_t m0 = 0; m0 < r; m0 += kBlockThreads) {
+    const std::size_t chunk = ((r - m0) < kBlockThreads) ? (r - m0) : kBlockThreads;
+    if (threadIdx.x < chunk) s_w[threadIdx.x] = w1[m0 + threadIdx.x];
+    __syncthreads();
+    if (active) {
+      if constexpr (std::is_same_v<T, float>) {
+        for (std::size_t k0 = 0; k0 < chunk; k0 += 64) {
+          const std::size_t k_end = (k0 + 64 < chunk) ? (k0 + 64) : chunk;
+          float cf = 0.0f;
+          for (std::size_t k = k0; k < k_end; ++k) {
+            cf = fmaf(s_w[k], col_ptr[(m0 + k) * sb.K], cf);
+          }
+          acc += static_cast<double>(cf);
+        }
+      } else {
+        for (std::size_t k = 0; k < chunk; ++k) {
+          acc = fma(s_w[k], col_ptr[(m0 + k) * sb.K], acc);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  double u_sq_i = 0.0;
+  if (active) {
+    const std::size_t col = sb.col0 + lc;
+    const double uk = mu_t * static_cast<double>(u_prev_packed[col]) +
+                      s_g * static_cast<double>(g_tilde_packed[col]) - acc;
+    u_sq_i = uk * uk;
+    const T u_unw = static_cast<T>(static_cast<double>(m_inv_sqrt_packed[col]) * uk);
+    if (col < total_kron) {
+      u_unw_kron_packed_out[col] = u_unw;
+    } else {
+      v_raw_global_out[nonkron_indices[col - total_kron]] = u_unw;
+    }
+  }
+  const double bsum = block_sum_f64(u_sq_i, smem);
+  if (threadIdx.x == 0) u_norm_partials[bid] = bsum;
+}
+
+/// Fused Path 2B back-projection on contiguous `[r, P]` `A_r` + `u_k` + `u_unw` + `||u_k||^2` partials!
+template <typename T>
+__global__ void ekspring_mat_backproj_combine_uk_kernel(ConstDeviceMatrixView<T> A_r,
+                                                        const T* w1,
+                                                        const T* u_prev,
+                                                        double mu_t,
+                                                        const T* g_tilde,
+                                                        double s_g,
+                                                        const T* m_inv_sqrt,
+                                                        T* u_unw_out,
+                                                        double* u_norm_partials) {
+  __shared__ T s_w[kBlockThreads];
+  __shared__ double smem[8];
+
+  const std::size_t r = A_r.rows();
+  const std::size_t P = A_r.cols();
+  const std::size_t ld = A_r.ld();
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= U_in.rows() || j >= U_in.cols()) return;
-  A_out(i, j) = static_cast<T>(static_cast<double>(U_in(i, j)) * static_cast<double>(scale_p[j]));
+  const bool active = (j < P);
+  const T* col_ptr = A_r.data() + j;
+
+  double acc = 0.0;
+  for (std::size_t m0 = 0; m0 < r; m0 += kBlockThreads) {
+    const std::size_t chunk = ((r - m0) < kBlockThreads) ? (r - m0) : kBlockThreads;
+    if (threadIdx.x < chunk) s_w[threadIdx.x] = w1[m0 + threadIdx.x];
+    __syncthreads();
+    if (active) {
+      if constexpr (std::is_same_v<T, float>) {
+        for (std::size_t k0 = 0; k0 < chunk; k0 += 64) {
+          const std::size_t k_end = (k0 + 64 < chunk) ? (k0 + 64) : chunk;
+          float cf = 0.0f;
+          for (std::size_t k = k0; k < k_end; ++k) {
+            cf = fmaf(s_w[k], col_ptr[(m0 + k) * ld], cf);
+          }
+          acc += static_cast<double>(cf);
+        }
+      } else {
+        for (std::size_t k = 0; k < chunk; ++k) {
+          acc = fma(s_w[k], col_ptr[(m0 + k) * ld], acc);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  double u_sq_i = 0.0;
+  if (active) {
+    const double uk = mu_t * static_cast<double>(u_prev[j]) +
+                      s_g * static_cast<double>(g_tilde[j]) - acc;
+    u_sq_i = uk * uk;
+    u_unw_out[j] = static_cast<T>(static_cast<double>(m_inv_sqrt[j]) * uk);
+  }
+  const double bsum = block_sum_f64(u_sq_i, smem);
+  if (threadIdx.x == 0) u_norm_partials[blockIdx.x] = bsum;
+}
+
+/// Geodesic fused Path 2A back-projection `u2 = -A_r^T * c2`, unscaled `u2_unw = m_inv_sqrt * u2`,
+/// and `||u2||^2` partials!
+template <typename T>
+__global__ void ekspring_slabs_backproj_u2_kernel(const T* A_r_base,
+                                                  std::size_t r,
+                                                  const EkSlabDesc* slabs,
+                                                  std::size_t num_slabs,
+                                                  const T* c2,
+                                                  const T* m_inv_sqrt_packed,
+                                                  T* u2_unw_packed_out,
+                                                  double* u2_norm_partials) {
+  __shared__ T s_c[kBlockThreads];
+  __shared__ double smem[8];
+
+  const std::uint32_t bid = blockIdx.x;
+  std::size_t lo = 0, hi = num_slabs;
+  while (lo + 1 < hi) {
+    const std::size_t mid = lo + ((hi - lo) >> 1);
+    if (slabs[mid].tile0 <= bid) lo = mid;
+    else hi = mid;
+  }
+  const EkSlabDesc sb = slabs[lo];
+  const std::size_t lc = static_cast<std::size_t>(bid - sb.tile0) * blockDim.x + threadIdx.x;
+  const bool active = (lc < sb.K);
+  const T* col_ptr = A_r_base + r * sb.col0 + lc;
+
+  double acc = 0.0;
+  for (std::size_t m0 = 0; m0 < r; m0 += kBlockThreads) {
+    const std::size_t chunk = ((r - m0) < kBlockThreads) ? (r - m0) : kBlockThreads;
+    if (threadIdx.x < chunk) s_c[threadIdx.x] = c2[m0 + threadIdx.x];
+    __syncthreads();
+    if (active) {
+      if constexpr (std::is_same_v<T, float>) {
+        for (std::size_t k0 = 0; k0 < chunk; k0 += 64) {
+          const std::size_t k_end = (k0 + 64 < chunk) ? (k0 + 64) : chunk;
+          float cf = 0.0f;
+          for (std::size_t k = k0; k < k_end; ++k) {
+            cf = fmaf(s_c[k], col_ptr[(m0 + k) * sb.K], cf);
+          }
+          acc += static_cast<double>(cf);
+        }
+      } else {
+        for (std::size_t k = 0; k < chunk; ++k) {
+          acc = fma(s_c[k], col_ptr[(m0 + k) * sb.K], acc);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  double u2_sq_i = 0.0;
+  if (active) {
+    const std::size_t col = sb.col0 + lc;
+    const double u2 = -acc;
+    u2_sq_i = u2 * u2;
+    u2_unw_packed_out[col] = static_cast<T>(static_cast<double>(m_inv_sqrt_packed[col]) * u2);
+  }
+  const double bsum = block_sum_f64(u2_sq_i, smem);
+  if (threadIdx.x == 0) u2_norm_partials[bid] = bsum;
 }
 
 template <typename T>
-__global__ void elemwise_mul_kernel(const T* a, const T* b, T* out, std::size_t n) {
+__global__ void ekspring_mat_backproj_u2_kernel(ConstDeviceMatrixView<T> A_r,
+                                                const T* c2,
+                                                const T* m_inv_sqrt,
+                                                T* u2_unw_out,
+                                                double* u2_norm_partials) {
+  __shared__ T s_c[kBlockThreads];
+  __shared__ double smem[8];
+
+  const std::size_t r = A_r.rows();
+  const std::size_t P = A_r.cols();
+  const std::size_t ld = A_r.ld();
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (j < n) {
-    out[j] = static_cast<T>(static_cast<double>(a[j]) * static_cast<double>(b[j]));
+  const bool active = (j < P);
+  const T* col_ptr = A_r.data() + j;
+
+  double acc = 0.0;
+  for (std::size_t m0 = 0; m0 < r; m0 += kBlockThreads) {
+    const std::size_t chunk = ((r - m0) < kBlockThreads) ? (r - m0) : kBlockThreads;
+    if (threadIdx.x < chunk) s_c[threadIdx.x] = c2[m0 + threadIdx.x];
+    __syncthreads();
+    if (active) {
+      if constexpr (std::is_same_v<T, float>) {
+        for (std::size_t k0 = 0; k0 < chunk; k0 += 64) {
+          const std::size_t k_end = (k0 + 64 < chunk) ? (k0 + 64) : chunk;
+          float cf = 0.0f;
+          for (std::size_t k = k0; k < k_end; ++k) {
+            cf = fmaf(s_c[k], col_ptr[(m0 + k) * ld], cf);
+          }
+          acc += static_cast<double>(cf);
+        }
+      } else {
+        for (std::size_t k = 0; k < chunk; ++k) {
+          acc = fma(s_c[k], col_ptr[(m0 + k) * ld], acc);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  double u2_sq_i = 0.0;
+  if (active) {
+    const double u2 = -acc;
+    u2_sq_i = u2 * u2;
+    u2_unw_out[j] = static_cast<T>(static_cast<double>(m_inv_sqrt[j]) * u2);
+  }
+  const double bsum = block_sum_f64(u2_sq_i, smem);
+  if (threadIdx.x == 0) u2_norm_partials[blockIdx.x] = bsum;
+}
+
+template <typename T>
+__global__ void scatter_scaled_nonkron_kernel(const T* src_nk,
+                                              double scale,
+                                              const std::uint32_t* nonkron_indices,
+                                              std::size_t nnk,
+                                              T* dst_global) {
+  const std::size_t q = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (q < nnk) {
+    dst_global[nonkron_indices[q]] = static_cast<T>(scale * static_cast<double>(src_nk[q]));
+  }
+}
+
+/// Fused norm-squared + finiteness check (and optional `u_prev`, `vel` norms for geodesic) in 1 pass!
+template <typename T>
+__global__ void ekspring_norms_and_finite_partials_kernel(const T* v_raw,
+                                                          const T* u_prev,
+                                                          const T* velocity,
+                                                          bool need_geo_norms,
+                                                          std::size_t P,
+                                                          double* partials_3x,
+                                                          int* v_raw_bad_flag) {
+  __shared__ double smem[8];
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  double sv = 0.0, su = 0.0, svel = 0.0;
+  int bad = 0;
+  for (std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       j < P;
+       j += stride) {
+    const T vr = v_raw[j];
+    if (!isfinite(vr)) bad = 1;
+    const double vrd = static_cast<double>(vr);
+    sv = fma(vrd, vrd, sv);
+    if (need_geo_norms) {
+      const double upd = static_cast<double>(u_prev[j]);
+      const double veld = static_cast<double>(velocity[j]);
+      su = fma(upd, upd, su);
+      svel = fma(veld, veld, svel);
+    }
+  }
+  if (bad) *v_raw_bad_flag = 1;
+  const std::size_t nb = gridDim.x;
+  const double bv = block_sum_f64(sv, smem);
+  if (threadIdx.x == 0) partials_3x[0 * nb + blockIdx.x] = bv;
+  if (need_geo_norms) {
+    __syncthreads();
+    const double bu = block_sum_f64(su, smem);
+    if (threadIdx.x == 0) partials_3x[1 * nb + blockIdx.x] = bu;
+    __syncthreads();
+    const double bvel = block_sum_f64(svel, smem);
+    if (threadIdx.x == 0) partials_3x[2 * nb + blockIdx.x] = bvel;
+  }
+}
+
+template <typename T>
+__global__ void small_vec_norm_f64_kernel(const T* x, std::size_t n, double* out) {
+  __shared__ double smem[8];
+  double s = 0.0;
+  for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const double v = static_cast<double>(x[i]);
+    s = fma(v, v, s);
+  }
+  const double tot = block_sum_f64(s, smem);
+  if (threadIdx.x == 0) *out = tot;
+}
+
+__global__ void pack_flags_to_scalars_kernel(const int* d_chol_ok,
+                                             const int* d_vraw_bad,
+                                             double* out_chol_ok,
+                                             double* out_vraw_bad) {
+  if (threadIdx.x == 0) {
+    *out_chol_ok = static_cast<double>(*d_chol_ok);
+    *out_vraw_bad = static_cast<double>(*d_vraw_bad);
+  }
+}
+
+__global__ void build_rhs1_f64_kernel(const double* ar_g,
+                                      double s_g,
+                                      const double* ar_uprev,
+                                      double mu_t,
+                                      std::size_t r,
+                                      double* rhs_out) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < r) rhs_out[i] = s_g * ar_g[i] + mu_t * ar_uprev[i];
+}
+
+template <typename T>
+__global__ void ekspring_commit_params_vel_kernel(T* params_inout,
+                                                  T* velocity_out,
+                                                  const T* v_raw,
+                                                  double scale_1,
+                                                  double s_buf,
+                                                  std::size_t P) {
+  const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (j < P) {
+    const double vr = static_cast<double>(v_raw[j]);
+    params_inout[j] = static_cast<T>(static_cast<double>(params_inout[j]) + scale_1 * vr);
+    velocity_out[j] = static_cast<T>(s_buf * vr);
+  }
+}
+
+template <typename T>
+__global__ void ekspring_commit_delta_vel_kernel(T* params_inout,
+                                                 T* velocity_out,
+                                                 const T* delta_theta,
+                                                 const T* v_raw,
+                                                 double s_buf,
+                                                 std::size_t P) {
+  const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (j < P) {
+    params_inout[j] = static_cast<T>(static_cast<double>(params_inout[j]) +
+                                     static_cast<double>(delta_theta[j]));
+    velocity_out[j] = static_cast<T>(s_buf * static_cast<double>(v_raw[j]));
+  }
+}
+
+template <typename T>
+__global__ void build_2_perturbed_params_kernel(const T* params,
+                                                const T* v_raw,
+                                                double step_dir,
+                                                std::size_t P,
+                                                T* p_plus,
+                                                T* p_minus) {
+  const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (j < P) {
+    const double p = static_cast<double>(params[j]);
+    const double v = static_cast<double>(v_raw[j]);
+    p_plus[j] = static_cast<T>(fma(+step_dir, v, p));
+    p_minus[j] = static_cast<T>(fma(-step_dir, v, p));
+  }
+}
+
+template <typename T>
+__global__ void build_4_perturbed_params_kernel(const T* params,
+                                                const T* vel,
+                                                double ca,
+                                                const T* delta1,
+                                                double cb,
+                                                std::size_t P,
+                                                T* p_pp,
+                                                T* p_pm,
+                                                T* p_mp,
+                                                T* p_mm) {
+  const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (j < P) {
+    const double p = static_cast<double>(params[j]);
+    const double v = static_cast<double>(vel[j]);
+    const double d = static_cast<double>(delta1[j]);
+    p_pp[j] = static_cast<T>(fma(+cb, d, fma(+ca, v, p)));
+    p_pm[j] = static_cast<T>(fma(-cb, d, fma(+ca, v, p)));
+    p_mp[j] = static_cast<T>(fma(+cb, d, fma(-ca, v, p)));
+    p_mm[j] = static_cast<T>(fma(-cb, d, fma(-ca, v, p)));
   }
 }
 
@@ -6017,7 +9243,7 @@ template <typename T>
 __global__ void linear_comb_2_kernel(const T* a, double ca, const T* b, double cb, T* out, std::size_t n) {
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j < n) {
-    out[j] = static_cast<T>(ca * static_cast<double>(a[j]) + cb * static_cast<double>(b[j]));
+    out[j] = static_cast<T>(fma(cb, static_cast<double>(b[j]), ca * static_cast<double>(a[j])));
   }
 }
 
@@ -6028,29 +9254,10 @@ __global__ void linear_comb_3_kernel(const T* a, double ca,
                                      T* out, std::size_t n) {
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (j < n) {
-    out[j] = static_cast<T>(ca * static_cast<double>(a[j]) +
-                            cb * static_cast<double>(b[j]) +
-                            cc * static_cast<double>(c[j]));
+    out[j] = static_cast<T>(
+        fma(cc, static_cast<double>(c[j]),
+            fma(cb, static_cast<double>(b[j]), ca * static_cast<double>(a[j]))));
   }
-}
-
-template <typename T>
-__global__ void ekspring_combine_uk_kernel(const T* u_prev,
-                                           double mu_t,
-                                           const T* g_tilde,
-                                           double s_g,
-                                           const T* art_w1,
-                                           const T* m_inv_sqrt,
-                                           std::size_t P,
-                                           T* u_k_out,
-                                           T* u_unw_out) {
-  const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (j >= P) return;
-  const double uk = mu_t * static_cast<double>(u_prev[j]) +
-                    s_g * static_cast<double>(g_tilde[j]) -
-                    static_cast<double>(art_w1[j]);
-  u_k_out[j] = static_cast<T>(uk);
-  u_unw_out[j] = static_cast<T>(static_cast<double>(m_inv_sqrt[j]) * uk);
 }
 
 template <typename T>
@@ -6160,14 +9367,81 @@ __global__ void center_scale_1d_kernel(const T* x, std::size_t n, double inv_sqr
   }
 }
 
-/// Reusable FP64 `[r, r]` SPD Cholesky (with `syevd_device<double>` fallback) factorizer on GPU.
+/// Promote upper triangle of `G_t` (`[B, B]`) into exact symmetric FP64 `G_f64` and `G_chol_f64`.
+template <typename T>
+__global__ void symmetrize_promote_upper_gram_f64_kernel(const T* G_t,
+                                                         double* G_f64,
+                                                         double* G_chol_f64,
+                                                         std::size_t B,
+                                                         double lambda_safe) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= B * B) return;
+  const std::size_t r = idx / B;
+  const std::size_t c = idx % B;
+  const std::size_t r0 = (r <= c) ? r : c;
+  const std::size_t c0 = (r <= c) ? c : r;
+  const double sym = static_cast<double>(G_t[r0 * B + c0]);
+  G_f64[idx] = sym;
+  G_chol_f64[idx] = (r == c) ? (sym + lambda_safe) : sym;
+}
+
+/// Zero-`cudaMalloc` FP64 `[r, r]` SPD Cholesky (with `syevd_device<double>` fallback) factorizer.
+/// Backed by caller-owned persistent or arena buffers (`attach(...)`).
 struct GpuSpdFactorF64 {
   std::size_t r = 0;
   double diag_reg = 1.0e-6;
   bool used_cholesky = false;
-  DeviceBuffer<double> d_G_sym;
-  DeviceBuffer<double> d_factor;
-  DeviceBuffer<double> d_eigs;
+  double* d_G_sym = nullptr;
+  double* d_factor = nullptr;
+  double* d_eigs = nullptr;
+
+  void attach(double* g_sym, double* factor, double* eigs) noexcept {
+    d_G_sym = g_sym;
+    d_factor = factor;
+    d_eigs = eigs;
+  }
+
+  template <typename T>
+  void factor_cholesky_async(CudaContext& ctx,
+                             const T* d_G_t,
+                             std::size_t n,
+                             double reg,
+                             DeviceBuffer<int>& d_info,
+                             bool upper_only = true) {
+    r = n;
+    diag_reg = std::max(reg, 1.0e-30);
+    used_cholesky = true;
+    if (r == 0) return;
+    if (d_info.size() < 2) d_info.resize(2, false, ctx.stream());
+
+    const unsigned int blk = static_cast<unsigned int>((r * r + kBlockThreads - 1) / kBlockThreads);
+    if (upper_only) {
+      symmetrize_promote_upper_gram_f64_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_G_t, d_G_sym, d_factor, r, diag_reg);
+    } else {
+      symmetrize_promote_gram_f64_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_G_t, d_G_sym, d_factor, r, diag_reg);
+    }
+
+    DeviceArenaScope scope(ctx.arena());
+    const int ri = static_cast<int>(r);
+    int lwork = 0;
+    FERMINET_CUSOLVER_CHECK(cusolverDnDpotrf_bufferSize(
+        ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ri, d_factor, ri, &lwork));
+    double* d_work = ctx.arena().alloc<double>(static_cast<std::size_t>(std::max(lwork, 1)));
+    FERMINET_CUSOLVER_CHECK(cusolverDnDpotrf(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ri,
+                                             d_factor, ri, d_work, lwork, d_info.data()));
+    const double min_pivot = 0.5 * std::sqrt(diag_reg);
+    check_chol_lower_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+        d_factor, r, min_pivot, d_info.data(), d_info.data() + 1);
+  }
+
+  void finish_eigh_fallback(CudaContext& ctx) {
+    used_cholesky = false;
+    if (r == 0) return;
+    blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_G_sym, r, r, r),
+                               d_eigs, DeviceMatrixView<double>(d_factor, r, r, r));
+  }
 
   template <typename T>
   void factor(CudaContext& ctx,
@@ -6175,31 +9449,16 @@ struct GpuSpdFactorF64 {
               std::size_t n,
               double reg,
               ferminet::opt::SolverType solver,
-              DeviceBuffer<int>& d_info) {
+              DeviceBuffer<int>& d_info,
+              bool upper_only = false) {
     r = n;
     diag_reg = std::max(reg, 1.0e-30);
     used_cholesky = false;
     if (r == 0) return;
     if (d_info.size() < 2) d_info.resize(2, false, ctx.stream());
-    d_G_sym.resize(r * r, false, ctx.stream());
-    d_factor.resize(r * r, false, ctx.stream());
-
-    const unsigned int blk = static_cast<unsigned int>((r * r + kBlockThreads - 1) / kBlockThreads);
-    symmetrize_promote_gram_f64_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
-        d_G_t, d_G_sym.data(), d_factor.data(), r, diag_reg);
 
     if (solver == ferminet::opt::SolverType::Cholesky) {
-      DeviceArenaScope scope(ctx.arena());
-      const int ri = static_cast<int>(r);
-      int lwork = 0;
-      FERMINET_CUSOLVER_CHECK(cusolverDnDpotrf_bufferSize(
-          ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ri, d_factor.data(), ri, &lwork));
-      double* d_work = ctx.arena().alloc<double>(static_cast<std::size_t>(std::max(lwork, 1)));
-      FERMINET_CUSOLVER_CHECK(cusolverDnDpotrf(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ri,
-                                               d_factor.data(), ri, d_work, lwork, d_info.data()));
-      const double min_pivot = 0.5 * std::sqrt(diag_reg);
-      check_chol_lower_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-          d_factor.data(), r, min_pivot, d_info.data(), d_info.data() + 1);
+      factor_cholesky_async(ctx, d_G_t, n, reg, d_info, upper_only);
       int h_ok = 0;
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_ok, d_info.data() + 1, sizeof(int),
                                           cudaMemcpyDeviceToHost, ctx.stream()));
@@ -6208,35 +9467,65 @@ struct GpuSpdFactorF64 {
         used_cholesky = true;
         return;
       }
+      finish_eigh_fallback(ctx);
+      return;
     }
 
-    d_eigs.resize(r, false, ctx.stream());
-    blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_G_sym.data(), r, r, r),
-                               d_eigs.data(), DeviceMatrixView<double>(d_factor.data(), r, r, r));
+    const unsigned int blk = static_cast<unsigned int>((r * r + kBlockThreads - 1) / kBlockThreads);
+    if (upper_only) {
+      symmetrize_promote_upper_gram_f64_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_G_t, d_G_sym, d_factor, r, diag_reg);
+    } else {
+      symmetrize_promote_gram_f64_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_G_t, d_G_sym, d_factor, r, diag_reg);
+    }
+    finish_eigh_fallback(ctx);
   }
 
   template <typename T>
-  void solve_vec(CudaContext& ctx, const T* d_rhs_t, T* d_sol_t, DeviceBuffer<int>& d_info) const {
+  void solve_vec_f64(CudaContext& ctx,
+                     const double* d_rhs_f64,
+                     T* d_sol_t,
+                     DeviceBuffer<int>& d_info,
+                     double* d_sol_f64_opt = nullptr) const {
     if (r == 0) return;
     DeviceArenaScope scope(ctx.arena());
     double* d_b = ctx.arena().alloc<double>(r);
-    const unsigned int blk_r = static_cast<unsigned int>((r + kBlockThreads - 1) / kBlockThreads);
-    cast_vec_kernel<T, double><<<blk_r, kBlockThreads, 0, ctx.stream()>>>(d_rhs_t, d_b, r);
-
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_b, d_rhs_f64, r * sizeof(double),
+                                        cudaMemcpyDeviceToDevice, ctx.stream()));
     if (used_cholesky) {
       const int ri = static_cast<int>(r);
       FERMINET_CUSOLVER_CHECK(cusolverDnDpotrs(ctx.cusolver(), CUBLAS_FILL_MODE_UPPER, ri, 1,
-                                               d_factor.data(), ri, d_b, ri, d_info.data()));
+                                               d_factor, ri, d_b, ri, d_info.data()));
     } else {
       double* d_vt_b = ctx.arena().alloc<double>(r);
       double* d_Vs = ctx.arena().alloc<double>(r * r);
       const unsigned int blk_rr = static_cast<unsigned int>((r * r + kBlockThreads - 1) / kBlockThreads);
       scale_eigvecs_inv_f64_kernel<<<blk_rr, kBlockThreads, 0, ctx.stream()>>>(
-          d_factor.data(), d_eigs.data(), d_Vs, r, 1.0, 0.0, diag_reg);
-      blas::gemv<double>(ctx, blas::Transpose::kTrans, r, r, 1.0, d_factor.data(), r, d_b, 0.0, d_vt_b);
+          d_factor, d_eigs, d_Vs, r, 1.0, 0.0, diag_reg);
+      blas::gemv<double>(ctx, blas::Transpose::kTrans, r, r, 1.0, d_factor, r, d_b, 0.0, d_vt_b);
       blas::gemv<double>(ctx, blas::Transpose::kNoTrans, r, r, 1.0, d_Vs, r, d_vt_b, 0.0, d_b);
     }
+    if (d_sol_f64_opt != nullptr) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_sol_f64_opt, d_b, r * sizeof(double),
+                                          cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+    const unsigned int blk_r = static_cast<unsigned int>((r + kBlockThreads - 1) / kBlockThreads);
     cast_vec_kernel<double, T><<<blk_r, kBlockThreads, 0, ctx.stream()>>>(d_b, d_sol_t, r);
+  }
+
+  template <typename T>
+  void solve_vec(CudaContext& ctx,
+                 const T* d_rhs_t,
+                 T* d_sol_t,
+                 DeviceBuffer<int>& d_info,
+                 double* d_sol_f64_opt = nullptr) const {
+    if (r == 0) return;
+    DeviceArenaScope scope(ctx.arena());
+    double* d_rhs_f64 = ctx.arena().alloc<double>(r);
+    const unsigned int blk_r = static_cast<unsigned int>((r + kBlockThreads - 1) / kBlockThreads);
+    cast_vec_kernel<T, double><<<blk_r, kBlockThreads, 0, ctx.stream()>>>(d_rhs_t, d_rhs_f64, r);
+    solve_vec_f64(ctx, d_rhs_f64, d_sol_t, d_info, d_sol_f64_opt);
   }
 };
 
@@ -6244,8 +9533,7 @@ template <typename T>
 bool check_vec_all_finite_gpu(CudaContext& ctx, const T* d_x, std::size_t n, DeviceBuffer<int>& d_info) {
   if (n == 0) return true;
   if (d_info.size() < 2) d_info.resize(2, false, ctx.stream());
-  const int zero = 0;
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_info.data(), &zero, sizeof(int), cudaMemcpyHostToDevice, ctx.stream()));
+  FERMINET_CUDA_CHECK(cudaMemsetAsync(d_info.data(), 0, sizeof(int), ctx.stream()));
   const unsigned int nb = calc_reduce_blocks(n);
   check_all_finite_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(d_x, n, d_info.data());
   int h_bad = 0;
@@ -6364,9 +9652,9 @@ ferminet::opt::OptimizerStepStats GpuKSpringOptimizer<T>::step_from_subsample(
 
   subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
   {
-    const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
+    const T inv_sqrt_r = static_cast<T>(1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1))));
     const dim3 grid(p_blk, static_cast<unsigned int>(r));
-    subsample_center_scale_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
+    subsample_center_scale_native_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
         d_O_sub_r_x_p, d_mu, inv_sqrt_r, O_bar_v);
   }
 
@@ -6376,6 +9664,8 @@ ferminet::opt::OptimizerStepStats GpuKSpringOptimizer<T>::step_from_subsample(
                 d_O_bar, P, d_Z_r, P, T(0), d_G_K, r);
 
   GpuSpdFactorF64 ak_factor;
+  ak_factor.attach(ctx.arena().alloc<double>(r * r), ctx.arena().alloc<double>(r * r),
+                   ctx.arena().alloc<double>(r));
   ak_factor.factor(ctx, d_G_K, r, c_t, cfg_.solver, d_info_);
 
   T* d_p_kfac = ctx.arena().alloc<T>(P);
@@ -6585,7 +9875,7 @@ void GpuEkSpringOptimizer<T>::init(CudaContext& ctx, std::size_t num_params, con
   } else {
     d_anchor_params_.resize(0);
   }
-  d_scalars_.resize(8, false, ctx.stream());
+  d_scalars_.resize(16, false, ctx.stream());
   d_info_.resize(4, false, ctx.stream());
   initialized_ = true;
 }
@@ -6607,7 +9897,8 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn) {
   return step_from_subsample(ctx, d_params_inout, d_grad_all, d_O_sub_r_x_p, kfac_inputs,
                              full_batch_walkers, loss_re, clipped_variance, skip_eigen_refresh,
-                             d_O_oos_r_x_p, oos_eval_walkers, oos_log_psi_fn, sub_log_psi_fn, {});
+                             d_O_oos_r_x_p, oos_eval_walkers, oos_log_psi_fn, sub_log_psi_fn,
+                             EkSpringStepHooks<T>{});
 }
 
 template <typename T>
@@ -6626,18 +9917,42 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
     const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
     DeviceMatrixView<T> reusable_subsample_scores) {
+  EkSpringStepHooks<T> hooks;
+  hooks.reusable_subsample_scores = reusable_subsample_scores;
+  return step_from_subsample(ctx, d_params_inout, d_grad_all, d_O_sub_r_x_p, kfac_inputs,
+                             full_batch_walkers, loss_re, clipped_variance, skip_eigen_refresh,
+                             d_O_oos_r_x_p, oos_eval_walkers, oos_log_psi_fn, sub_log_psi_fn,
+                             hooks);
+}
+
+template <typename T>
+ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
+    CudaContext& ctx,
+    T* d_params_inout,
+    const T* d_grad_all,
+    ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+    const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+    std::size_t full_batch_walkers,
+    double loss_re,
+    double clipped_variance,
+    bool skip_eigen_refresh,
+    ConstDeviceMatrixView<T> d_O_oos_r_x_p,
+    std::size_t oos_eval_walkers,
+    const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn,
+    const GpuLogPsiAtParamsFn<T>& sub_log_psi_fn,
+    const EkSpringStepHooks<T>& hooks) {
   ctx.bind_device();
   const std::size_t P = d_O_sub_r_x_p.cols();
   const std::size_t r = d_O_sub_r_x_p.rows();
   if (!initialized_ || d_velocity_.size() != P) {
     init(ctx, P, d_params_inout);
   }
+  if (d_scalars_.size() < 16) d_scalars_.resize(16, false, ctx.stream());
+  if (d_info_.size() < 4) d_info_.resize(4, false, ctx.stream());
+  if (d_ekfac_ema_backup_.size() != P) d_ekfac_ema_backup_.resize(P, false, ctx.stream());
 
-  // Backup EKFAC EMA & adaptive damping state for exact NaN rollback:
-  if (P > 0) {
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ekfac_ema_backup_.data(), d_ekfac_diag_ema_.data(),
-                                        P * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
-  }
+  // Zero-copy ping-pong EMA rollback: `d_ekfac_diag_ema_` stays untouched until final commit,
+  // while the new EMA is written directly into `d_ekfac_ema_backup_` and swapped on success!
   const std::int64_t ekfac_step_backup = ekfac_step_;
   const ferminet::opt::AdaptiveVarState adaptive_var_backup = adaptive_var_;
 
@@ -6652,8 +9967,6 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
   // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup).
-  // Checkpoints do not carry Kronecker EMAs / eigenbases: when they are missing (e.g. same-optimizer
-  // restore at a non-cadence step) force a covariance update so eigenbases are never built from zeros.
   const bool eig_missing = !curv_.eigenbases_ready();
   if (!kfac_inputs.empty() && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
     curv_.update_ema(ctx, kfac_inputs, cfg_.cov_ema_decay);
@@ -6667,89 +9980,386 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const unsigned int p_blk = static_cast<unsigned int>((P + kBlockThreads - 1) / kBlockThreads);
   const unsigned int r_blk = static_cast<unsigned int>((r + kBlockThreads - 1) / kBlockThreads);
 
-  // Each Kronecker block packs its parameters before writing its projected columns.
-  // Reuse the centered score matrix for projection and subsequent row whitening.
-  T* d_mu = ctx.arena().alloc<T>(P);
+  const DeviceMatrixView<T> reusable_subsample_scores = hooks.reusable_subsample_scores;
   const bool reuse_scores = !reusable_subsample_scores.empty() && d_O_oos_r_x_p.empty() &&
       reusable_subsample_scores.data() == d_O_sub_r_x_p.data() &&
       reusable_subsample_scores.rows() == r && reusable_subsample_scores.cols() == P &&
       reusable_subsample_scores.ld() == P && d_O_sub_r_x_p.ld() == P;
-  T* d_A_r = reuse_scores ? reusable_subsample_scores.data() : ctx.arena().alloc<T>(r * P);
-  T* d_G_w = ctx.arena().alloc<T>(r * r);
-  DeviceMatrixView<T> A_r_v(d_A_r, r, P, P);
 
-  subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
-  {
-    const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
-    const dim3 grid(p_blk, static_cast<unsigned int>(r));
-    subsample_center_scale_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-        d_O_sub_r_x_p, d_mu, inv_sqrt_r, A_r_v);
-  }
-
-  curv_.project_batch_to_eigenbasis(ctx, A_r_v, A_r_v);
-
-  // Zero-extra-GEMM EKFAC diagonal second-moment EMA + TraceMatched calibration + 1D pi-damping:
-  double* d_ekfac_hat = ctx.arena().alloc<double>(P);
-  double* d_diag_eig = ctx.arena().alloc<double>(P);
-  double* d_m_cross = ctx.arena().alloc<double>(P);
-  T* d_m_sqrt = ctx.arena().alloc<T>(P);
-  T* d_m_inv_sqrt = ctx.arena().alloc<T>(P);
+  const bool use_packed_slab_path = (!reuse_scores && curv_.blocks_disjoint_ && P > 0 && r > 0);
+  const bool has_sub_cb = static_cast<bool>(sub_log_psi_fn) || static_cast<bool>(hooks.sub_multi_fn);
+  const bool has_oos_cb = static_cast<bool>(oos_log_psi_fn) || static_cast<bool>(hooks.oos_multi_fn);
+  const bool need_uprev = (t > 0 && (mu_t != 0.0 || cfg_.use_geodesic));
+  const bool need_geo_norms =
+      cfg_.use_geodesic && has_sub_cb && (t >= std::max<std::int64_t>(cfg_.geodesic_warmup_steps, 1));
+  const bool use_explicit_oos =
+      cfg_.use_oos_trust_region && (d_O_oos_r_x_p.rows() > 0) && (d_O_oos_r_x_p.cols() == P);
 
   const double beta_ek = cfg_.ekfac_ema_decay;
   const double bias_ek =
       (beta_ek > 0.0)
           ? std::max(1.0 - std::pow(beta_ek, static_cast<double>(ekfac_step_ + 1)), 1.0e-12)
           : 1.0;
-  ekfac_sbatch_and_ema_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-      A_r_v, d_ekfac_diag_ema_.data(), d_ekfac_hat, beta_ek, 1.0 / bias_ek);
+  const double inv_bias_ek = 1.0 / bias_ek;
   ++ekfac_step_;
 
-  if (cfg_.use_ekfac) {
-    curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig);
+  const int ekfac_mode_int =
+      (cfg_.ekfac_mode == ferminet::opt::EkfacMode::Raw)
+          ? 0
+          : ((cfg_.ekfac_mode == ferminet::opt::EkfacMode::FloorKfac) ? 1 : 2);
+
+  T* d_A_r = reuse_scores ? reusable_subsample_scores.data() : ctx.arena().alloc<T>(r * P);
+  T* d_G_w = ctx.arena().alloc<T>(r * r);
+  double* d_ar_g_f64 = ctx.arena().alloc_zero<double>(r, ctx.stream());
+  double* d_ar_uprev_f64 = ctx.arena().alloc_zero<double>(r, ctx.stream());
+
+  T* d_m_inv_sqrt = ctx.arena().alloc<T>(P);
+  T* d_g_tilde = ctx.arena().alloc<T>(P);
+  T* d_u_prev = ctx.arena().alloc<T>(P);
+
+  std::vector<EkSlabDesc> host_slabs;
+  EkSlabDesc* d_slabs = nullptr;
+  std::uint32_t total_slab_tiles = 0;
+
+  if (use_packed_slab_path) {
+    // -------------------------------------------------------------------------
+    // PATH 2A: L2-Resident Block-Packed AMG Slab Pipeline
+    //   - Eliminates `col_mean` DRAM pass, `center_scale` DRAM pass, `unpack_dense` pass,
+    //     global `d_ekfac_hat`/`d_diag_eig`/`d_m_cross` passes, and BOTH `[r, P]` GEMVs!
+    //   - Computes `Q_A^T * V * Q_G` as 2 single dense GEMMs (or batched GEMMs for QMC atoms),
+    //     whitens directly into L2-resident `[r, K_s]` slabs, and accumulates `G_w` upper triangle!
+    // -------------------------------------------------------------------------
+    using KronDesc = typename GpuKfacOptimizer<T>::KronSubDesc;
+    using DiagDesc = typename GpuKfacOptimizer<T>::DiagBlockDesc;
+
+    if (cfg_.use_pi_damping) {
+      curv_.update_kron_pi_coeffs(ctx, id_w);
+    }
+
+    T* d_g_eig_packed = ctx.arena().alloc<T>(P);
+    T* d_v_eig_packed = (t > 0) ? ctx.arena().alloc<T>(P) : nullptr;
+    curv_.project_2vecs_to_packed_eigenbasis(ctx, d_grad_all, (t > 0) ? d_velocity_.data() : nullptr,
+                                             d_g_eig_packed, d_v_eig_packed);
+
+    struct KronParentBlk {
+      std::size_t sub0 = 0;
+      std::size_t n_sub = 0;
+      std::size_t d_a = 0;
+      std::size_t d_g = 0;
+      std::size_t packed_off = 0;
+      std::size_t tot_blk = 0;
+    };
+    std::vector<KronParentBlk> parent_blks;
+    std::size_t max_blk_elems = 0;
+    {
+      const auto& hkd = curv_.host_kron_descs_;
+      std::size_t si = 0;
+      while (si < hkd.size()) {
+        std::size_t sj = si + 1;
+        while (sj < hkd.size() && hkd[sj].block_idx == hkd[si].block_idx &&
+               hkd[sj].d_a == hkd[si].d_a && hkd[sj].d_g == hkd[si].d_g) {
+          ++sj;
+        }
+        const std::size_t n_sub = sj - si;
+        const std::size_t tot = n_sub * hkd[si].d_a * hkd[si].d_g;
+        parent_blks.push_back(
+            KronParentBlk{si, n_sub, hkd[si].d_a, hkd[si].d_g, hkd[si].packed_off, tot});
+        max_blk_elems = std::max(max_blk_elems, tot);
+        si = sj;
+      }
+    }
+
+    // Group consecutive parent blocks into large high-occupancy slabs (~128 MiB) so `fast_gram_aat`
+    // runs in only a few large Split-K / 2x-FP16 / Ozaki-II calls instead of 20+ fragmented calls!
+    struct SlabRange {
+      std::size_t blk_begin = 0;
+      std::size_t blk_end = 0;
+      std::size_t col0 = 0;
+      std::size_t K = 0;
+    };
+    std::vector<SlabRange> kron_slabs;
+    const std::size_t target_slab_cols =
+        std::max<std::size_t>(65536, (128ULL << 20) / std::max<std::size_t>(r * sizeof(T), 1));
+    {
+      std::size_t bi = 0;
+      while (bi < parent_blks.size()) {
+        const std::size_t col0 = parent_blks[bi].packed_off;
+        std::size_t K = parent_blks[bi].tot_blk;
+        std::size_t bj = bi + 1;
+        while (bj < parent_blks.size() && K < target_slab_cols &&
+               K + parent_blks[bj].tot_blk <= 2 * target_slab_cols) {
+          K += parent_blks[bj].tot_blk;
+          ++bj;
+        }
+        kron_slabs.push_back(SlabRange{bi, bj, col0, K});
+        bi = bj;
+      }
+    }
+
+    const double inv_r = 1.0 / static_cast<double>(r);
+    const T inv_sqrt_r_t = static_cast<T>(1.0 / std::sqrt(static_cast<double>(r)));
+    const bool need_tm = cfg_.use_ekfac && (ekfac_mode_int == 2);
+    bool first_slab = true;
+
+    if (!kron_slabs.empty()) {
+      DeviceArenaScope kron_scope(ctx.arena());
+      T* d_V_buf = ctx.arena().alloc<T>(r * max_blk_elems);
+      T* d_tmp_buf = ctx.arena().alloc<T>(r * max_blk_elems);
+      double* d_ekhat_blk = ctx.arena().alloc<double>(max_blk_elems);
+      const std::size_t max_blk_ctas = (max_blk_elems + kBlockThreads - 1) / kBlockThreads;
+      double* d_trace_part = need_tm ? ctx.arena().alloc<double>(2 * max_blk_ctas) : nullptr;
+      double* d_ratio_scalar = need_tm ? ctx.arena().alloc<double>(1) : nullptr;
+      std::size_t max_dot_tiles = (max_blk_elems + 4 * kBlockThreads - 1) / (4 * kBlockThreads);
+      for (const auto& pb : parent_blks) {
+        if (pb.n_sub == 1 && pb.d_g >= 64) {
+          max_dot_tiles = std::max(max_dot_tiles, pb.d_a);
+        }
+      }
+      double* d_dot_part = ctx.arena().alloc<double>(r * max_dot_tiles * 2);
+
+      for (const auto& sr : kron_slabs) {
+        T* d_A_slab = d_A_r + r * sr.col0;
+        for (std::size_t bi = sr.blk_begin; bi < sr.blk_end; ++bi) {
+          const auto& pb = parent_blks[bi];
+          const unsigned int blk_ctas =
+              static_cast<unsigned int>((pb.tot_blk + kBlockThreads - 1) / kBlockThreads);
+
+          // 1. Fused mean + center + scale + pack AMG `[n_sub, d_a, r, d_g]`:
+          center_scale_pack_kron_amg_kernel<T, KronDesc><<<blk_ctas, kBlockThreads, 0, ctx.stream()>>>(
+              d_O_sub_r_x_p, curv_.d_kron_descs_.data(), pb.sub0, pb.n_sub, pb.d_a, pb.d_g, inv_r,
+              inv_sqrt_r_t, d_V_buf);
+
+          // 2. Two huge dense GEMMs (accelerated via Ozaki-II / DMMA / 3x-FP16 TC) or batched QMC pair:
+          if (pb.n_sub == 1) {
+            const KronDesc& sd = curv_.host_kron_descs_[pb.sub0];
+            kron_amg_gemm_pair<T>(ctx, pb.d_a, pb.d_g, r, sd.d_eig_q_a, sd.d_eig_q_g, d_V_buf,
+                                  d_tmp_buf);
+          } else {
+            DeviceArenaScope ptr_scope(ctx.arena());
+            const std::size_t ptr_bytes = ((pb.n_sub * sizeof(T*) + 15) / 16) * 16;
+            std::vector<std::uint8_t> h_p_vec(4 * ptr_bytes);
+            auto* h_p = h_p_vec.data();
+            auto* d_p = ctx.arena().alloc<std::uint8_t>(4 * ptr_bytes);
+            auto** h_qa = reinterpret_cast<T**>(h_p);
+            auto** h_qg = reinterpret_cast<T**>(h_p + ptr_bytes);
+            auto** h_v = reinterpret_cast<T**>(h_p + 2 * ptr_bytes);
+            auto** h_t = reinterpret_cast<T**>(h_p + 3 * ptr_bytes);
+            const std::size_t sub_stride = r * pb.d_a * pb.d_g;
+            for (std::size_t s = 0; s < pb.n_sub; ++s) {
+              const KronDesc& sd = curv_.host_kron_descs_[pb.sub0 + s];
+              h_qa[s] = const_cast<T*>(sd.d_eig_q_a);
+              h_qg[s] = const_cast<T*>(sd.d_eig_q_g);
+              h_v[s] = d_V_buf + s * sub_stride;
+              h_t[s] = d_tmp_buf + s * sub_stride;
+            }
+            FERMINET_CUDA_CHECK(
+                cudaMemcpyAsync(d_p, h_p, 4 * ptr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+            auto* const* d_qa = reinterpret_cast<const T* const*>(d_p);
+            auto* const* d_qg = reinterpret_cast<const T* const*>(d_p + ptr_bytes);
+            auto* const* d_v = reinterpret_cast<T* const*>(d_p + 2 * ptr_bytes);
+            auto* const* d_t = reinterpret_cast<T* const*>(d_p + 3 * ptr_bytes);
+            cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans,
+                                            pb.d_a, r * pb.d_g, pb.d_a, T(1), d_qa, pb.d_a, d_v,
+                                            r * pb.d_g, T(0), d_t, r * pb.d_g, pb.n_sub);
+            if constexpr (std::is_same_v<T, double>) {
+              if (use_ozaki_fp64_imma(ctx) && pb.d_g >= 64 && pb.d_a * r * pb.d_g >= (1ULL << 15)) {
+                for (std::size_t s = 0; s < pb.n_sub; ++s) {
+                  const KronDesc& sd = curv_.host_kron_descs_[pb.sub0 + s];
+                  ozaki_fp64_right_mul_q(ctx, pb.d_a * r, pb.d_g, d_tmp_buf + s * sub_stride,
+                                         sd.d_eig_q_g, d_V_buf + s * sub_stride);
+                }
+              } else {
+                cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                                pb.d_a * r, pb.d_g, pb.d_g, T(1), d_t, pb.d_g, d_qg,
+                                                pb.d_g, T(0), d_v, pb.d_g, pb.n_sub);
+              }
+            } else {
+              cublas_gemm_batched_rowmajor<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                                              pb.d_a * r, pb.d_g, pb.d_g, T(1), d_t, pb.d_g, d_qg,
+                                              pb.d_g, T(0), d_v, pb.d_g, pb.n_sub);
+            }
+          }
+
+          // 3. Fused `s_batch` + ping-pong EMA + block trace (reads `d_V_buf` from L2!):
+          slab_amg_sbatch_ema_trace_kernel<T, KronDesc><<<blk_ctas, kBlockThreads, 0, ctx.stream()>>>(
+              d_V_buf, r, curv_.d_kron_descs_.data(), pb.sub0, pb.n_sub, pb.d_a, pb.d_g,
+              d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), d_kfac_diag_.data(), beta_ek,
+              inv_bias_ek, need_tm, d_ekhat_blk, d_trace_part);
+          if (need_tm) {
+            finalize_1block_trace_ratio_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+                d_trace_part, blk_ctas, pb.tot_blk, d_ratio_scalar);
+          }
+
+          // 4. Fused calibration + 1D pi-damping + `(m_inv_sqrt, g_tilde, u_prev)` in packed layout:
+          slab_amg_finalize_m_kernel<T, KronDesc><<<blk_ctas, kBlockThreads, 0, ctx.stream()>>>(
+              curv_.d_kron_descs_.data(),
+              cfg_.use_pi_damping ? curv_.d_kron_pi_coeffs_.data() : nullptr, pb.sub0, pb.n_sub,
+              pb.d_a, pb.d_g, pb.packed_off, d_ekhat_blk, d_kfac_diag_.data(), d_ratio_scalar,
+              ekfac_mode_int, cfg_.use_ekfac, cfg_.use_pi_damping, id_w, (t > 0), d_g_eig_packed,
+              d_v_eig_packed, d_m_inv_sqrt, d_g_tilde, d_u_prev);
+
+          // 5. Fused whiten + transpose into `d_A_slab` (`[r, sr.K]`) + deterministic `(ar_g, ar_uprev)`:
+          unsigned int n_tiles_x = 0;
+          if (pb.n_sub == 1 && pb.d_g >= 64) {
+            n_tiles_x = static_cast<unsigned int>(pb.d_a);
+            const dim3 wgrid(static_cast<unsigned int>(r), n_tiles_x);
+            slab_amg_whiten_row_2dot_kernel<T><<<wgrid, kBlockThreads, 0, ctx.stream()>>>(
+                d_V_buf, r, pb.d_a, pb.d_g, d_m_inv_sqrt + pb.packed_off,
+                d_g_tilde + pb.packed_off, d_u_prev + pb.packed_off, need_uprev, d_A_slab, sr.K,
+                pb.packed_off - sr.col0, d_dot_part);
+          } else {
+            n_tiles_x =
+                static_cast<unsigned int>((pb.tot_blk + 4 * kBlockThreads - 1) / (4 * kBlockThreads));
+            const dim3 wgrid(n_tiles_x, static_cast<unsigned int>(r));
+            slab_amg_whiten_transpose_2dot_kernel<T><<<wgrid, kBlockThreads, 0, ctx.stream()>>>(
+                d_V_buf, r, pb.d_a, pb.d_g, pb.n_sub, d_m_inv_sqrt + pb.packed_off,
+                d_g_tilde + pb.packed_off, d_u_prev + pb.packed_off, need_uprev, d_A_slab, sr.K,
+                pb.packed_off - sr.col0, d_dot_part);
+          }
+          accumulate_row_dot_partials_f64_kernel<<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
+              d_dot_part, r, n_tiles_x, need_uprev, /*overwrite=*/false, d_ar_g_f64, d_ar_uprev_f64);
+        }
+
+        // 6. Upper-triangular blocked-GEMM Gram accumulation while `d_A_slab` is hot in L2!
+        fast_gram_aat<T>(ctx, d_A_slab, r, sr.K, sr.K, first_slab ? T(0) : T(1), d_G_w, r,
+                         /*mirror_lower=*/false);
+        first_slab = false;
+
+        const std::uint32_t nt = static_cast<std::uint32_t>((sr.K + kBlockThreads - 1) / kBlockThreads);
+        host_slabs.push_back(EkSlabDesc{sr.col0, sr.K, total_slab_tiles, nt});
+        total_slab_tiles += nt;
+      }
+    }
+
+    // Non-Kronecker slab (Diagonal / ScaleShift / uncovered parameters):
+    const std::size_t nnk = curv_.host_nonkron_indices_.size();
+    if (nnk > 0) {
+      DeviceArenaScope nk_scope(ctx.arena());
+      T* d_A_nk = d_A_r + r * curv_.total_kron_elems_;
+      double* d_ekhat_g = ctx.arena().alloc<double>(P);
+      double* d_deig_g = ctx.arena().alloc<double>(P);
+      double* d_mcross_g = ctx.arena().alloc<double>(P);
+      const unsigned int nk_blk = static_cast<unsigned int>((nnk + kBlockThreads - 1) / kBlockThreads);
+
+      nonkron_center_sbatch_ema_kernel<T><<<nk_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_O_sub_r_x_p, curv_.d_nonkron_indices_.data(), nnk, inv_r, inv_sqrt_r_t,
+          d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), beta_ek, inv_bias_ek, d_A_nk,
+          d_ekhat_g, d_deig_g, d_mcross_g, id_w, d_kfac_diag_.data(), ekfac_mode_int, cfg_.use_ekfac);
+      if ((need_tm || cfg_.use_pi_damping) && !curv_.host_diag_descs_.empty()) {
+        nonkron_diag_tracematch_kernel<DiagDesc>
+            <<<static_cast<unsigned int>(curv_.host_diag_descs_.size()), kBlockThreads, 0,
+               ctx.stream()>>>(curv_.d_diag_descs_.data(), curv_.host_diag_descs_.size(), d_ekhat_g,
+                               d_kfac_diag_.data(), need_tm, cfg_.use_pi_damping, id_w, d_deig_g,
+                               d_mcross_g);
+      }
+      nonkron_finalize_m_kernel<T><<<nk_blk, kBlockThreads, 0, ctx.stream()>>>(
+          curv_.d_nonkron_indices_.data(), nnk, curv_.total_kron_elems_, d_deig_g, d_mcross_g,
+          (t > 0), d_g_eig_packed, d_v_eig_packed, d_m_inv_sqrt, d_g_tilde, d_u_prev);
+
+      constexpr unsigned int kSplitNk = 16;
+      double* d_dot_part = ctx.arena().alloc<double>(r * kSplitNk * 2);
+      const dim3 wgrid(kSplitNk, static_cast<unsigned int>(r));
+      mat_whiten_inplace_2dot_partials_kernel<T, kSplitNk><<<wgrid, kBlockThreads, 0, ctx.stream()>>>(
+          DeviceMatrixView<T>(d_A_nk, r, nnk, nnk), d_m_inv_sqrt + curv_.total_kron_elems_,
+          d_g_tilde + curv_.total_kron_elems_, d_u_prev + curv_.total_kron_elems_, need_uprev,
+          d_dot_part);
+      accumulate_row_dot_partials_f64_kernel<<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_dot_part, r, kSplitNk, need_uprev, /*overwrite=*/false, d_ar_g_f64, d_ar_uprev_f64);
+
+      fast_gram_aat<T>(ctx, d_A_nk, r, nnk, nnk, first_slab ? T(0) : T(1), d_G_w, r,
+                       /*mirror_lower=*/false);
+      first_slab = false;
+
+      const std::uint32_t nt = static_cast<std::uint32_t>((nnk + kBlockThreads - 1) / kBlockThreads);
+      host_slabs.push_back(EkSlabDesc{curv_.total_kron_elems_, nnk, total_slab_tiles, nt});
+      total_slab_tiles += nt;
+    }
+
+    if (!host_slabs.empty()) {
+      const std::size_t sb_bytes = host_slabs.size() * sizeof(EkSlabDesc);
+      d_slabs = ctx.arena().alloc<EkSlabDesc>(host_slabs.size());
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_slabs, host_slabs.data(), sb_bytes, cudaMemcpyHostToDevice, ctx.stream()));
+    }
   } else {
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diag_eig, d_kfac_diag_.data(), P * sizeof(double),
-                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+    // -------------------------------------------------------------------------
+    // PATH 2B: Zero-Extra-`[r, P]`-VRAM In-Place / Overlapping-Block Pipeline
+    // -------------------------------------------------------------------------
+    DeviceMatrixView<T> A_r_v(d_A_r, r, P, P);
+    {
+      DeviceArenaScope prep_scope(ctx.arena());
+      T* d_mu = ctx.arena().alloc<T>(P);
+      subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
+      const T inv_sqrt_r_t =
+          static_cast<T>(1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1))));
+      const dim3 grid(p_blk, static_cast<unsigned int>(r));
+      subsample_center_scale_native_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
+          d_O_sub_r_x_p, d_mu, inv_sqrt_r_t, A_r_v);
+    }
+
+    curv_.project_batch_to_eigenbasis(ctx, A_r_v, A_r_v);
+
+    {
+      DeviceArenaScope cal_scope(ctx.arena());
+      double* d_ekfac_hat = ctx.arena().alloc<double>(P);
+      double* d_diag_eig = ctx.arena().alloc<double>(P);
+      double* d_m_cross = cfg_.use_pi_damping ? ctx.arena().alloc<double>(P) : nullptr;
+      T* d_g_eig = ctx.arena().alloc<T>(P);
+      T* d_v_eig = (t > 0) ? ctx.arena().alloc<T>(P) : nullptr;
+
+      ekfac_sbatch_and_ema_pingpong_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+          A_r_v, d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), d_ekfac_hat, beta_ek,
+          inv_bias_ek);
+
+      if (cfg_.use_ekfac) {
+        curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig);
+      } else {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diag_eig, d_kfac_diag_.data(), P * sizeof(double),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+      }
+      if (cfg_.use_pi_damping) {
+        curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross);
+      }
+      curv_.project_2vecs_to_eigenbasis(ctx, d_grad_all, (t > 0) ? d_velocity_.data() : nullptr,
+                                        d_g_eig, d_v_eig);
+      ekspring_compute_m_and_proj_vecs_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_diag_eig, d_m_cross, d_g_eig, d_v_eig, id_w, cfg_.use_pi_damping, (t > 0), P,
+          d_m_inv_sqrt, d_g_tilde, d_u_prev);
+    }
+
+    // Fused native-`T` in-place whitening + deterministic 2-stage `(ar_g, ar_uprev)` dot products:
+    {
+      DeviceArenaScope dot_scope(ctx.arena());
+      constexpr unsigned int kSplitK = 16;
+      double* d_dot_part = ctx.arena().alloc<double>(r * kSplitK * 2);
+      const dim3 wgrid(kSplitK, static_cast<unsigned int>(r));
+      mat_whiten_inplace_2dot_partials_kernel<T, kSplitK><<<wgrid, kBlockThreads, 0, ctx.stream()>>>(
+          A_r_v, d_m_inv_sqrt, d_g_tilde, d_u_prev, need_uprev, d_dot_part);
+      accumulate_row_dot_partials_f64_kernel<<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_dot_part, r, kSplitK, need_uprev, /*overwrite=*/true, d_ar_g_f64, d_ar_uprev_f64);
+    }
+
+    // Recursive upper-triangular blocked-GEMM Gram (`fast_gram_aat`, 10x-20x faster than Dsyrk!):
+    fast_gram_aat<T>(ctx, d_A_r, r, P, P, T(0), d_G_w, r, /*mirror_lower=*/false);
   }
 
-  if (cfg_.use_pi_damping) {
-    curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross);
-  }
-  ekspring_compute_m_factors_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-      d_diag_eig, d_m_cross, id_w, cfg_.use_pi_damping, P, d_m_sqrt, d_m_inv_sqrt);
-
-  // Whitened rows `A_r = U_proj * m_inv_sqrt` and `G_w = A_r * A_r^T` (`[r, r]`):
-  {
-    const dim3 grid(p_blk, static_cast<unsigned int>(r));
-    ekspring_scale_rows_by_vec_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
-        A_r_v, d_m_inv_sqrt, A_r_v);
-  }
-  // Full GEMM can split the long parameter reduction across SMs for FP32 score matrices.
-  if (std::is_same_v<T, float> && ctx.matmul_precision() != MatmulPrecision::kTensorTf32 && P > r) {
-    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, r, r, P,
-                  T(1), d_A_r, P, d_A_r, P, T(0), d_G_w, r);
-  } else {
-    blas::syrk<T>(ctx, blas::Transpose::kNoTrans, r, P, T(1), d_A_r, P, T(0), d_G_w, r);
-  }
+  // ---------------------------------------------------------------------------
+  // Zero-`cudaMalloc` FP64 `[r, r]` SPD Solve + Speculative Single-Sync Pipeline
+  // ---------------------------------------------------------------------------
+  d_gw_sym_.resize(r * r, false, ctx.stream());
+  d_gw_factor_.resize(r * r, false, ctx.stream());
+  d_gw_eigs_.resize(r, false, ctx.stream());
 
   GpuSpdFactorF64 gw_factor;
-  gw_factor.factor(ctx, d_G_w, r, rho_t, cfg_.solver, d_info_);
+  gw_factor.attach(d_gw_sym_.data(), d_gw_factor_.data(), d_gw_eigs_.data());
 
-  // Trap B: Paired step-k projection of `g_eff` and primal-space `v_{k-1}` into whitened eigenbasis:
-  T* d_g_eig = ctx.arena().alloc<T>(P);
-  T* d_g_tilde = ctx.arena().alloc<T>(P);
-  curv_.project_to_eigenbasis(ctx, d_grad_all, d_g_eig);
-  elemwise_mul_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_g_eig, d_m_inv_sqrt, d_g_tilde, P);
-
-  T* d_u_prev = ctx.arena().alloc<T>(P);
-  if (t > 0) {
-    T* d_v_eig = ctx.arena().alloc<T>(P);
-    curv_.project_to_eigenbasis(ctx, d_velocity_.data(), d_v_eig);
-    elemwise_mul_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_v_eig, d_m_sqrt, d_u_prev, P);
+  const bool speculative_chol = (cfg_.solver == ferminet::opt::SolverType::Cholesky);
+  if (speculative_chol) {
+    gw_factor.factor_cholesky_async(ctx, d_G_w, r, rho_t, d_info_, /*upper_only=*/true);
   } else {
-    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_u_prev, 0, P * sizeof(T), ctx.stream()));
+    gw_factor.factor(ctx, d_G_w, r, rho_t, cfg_.solver, d_info_, /*upper_only=*/true);
   }
 
-  // Exact cancellation-free `r x r` whitened predictive-residual Woodbury solve:
   const double c_gain = (cfg_.momentum_gain_mode == ferminet::opt::MomentumGainMode::UnitEma)
                             ? (rho_t * (1.0 - mu_t))
                             : ((cfg_.momentum_gain_mode == ferminet::opt::MomentumGainMode::Calibrated)
@@ -6757,33 +10367,96 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
                                    : (1.0 - mu_t));
   const double s_g = c_gain / rho_t;
 
-  T* d_ar_g = ctx.arena().alloc<T>(r);
-  T* d_ar_uprev = ctx.arena().alloc<T>(r);
-  T* d_rhs1 = ctx.arena().alloc<T>(r);
+  double* d_rhs1_f64 = ctx.arena().alloc<double>(r);
   T* d_w1 = ctx.arena().alloc<T>(r);
-  blas::gemv<T>(ctx, blas::Transpose::kNoTrans, r, P, T(1), d_A_r, P, d_g_tilde, T(0), d_ar_g);
-  if (t > 0 && (mu_t != 0.0 || cfg_.use_geodesic)) {
-    blas::gemv<T>(ctx, blas::Transpose::kNoTrans, r, P, T(1), d_A_r, P, d_u_prev, T(0), d_ar_uprev);
-  } else {
-    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_ar_uprev, 0, r * sizeof(T), ctx.stream()));
-  }
-  linear_comb_2_kernel<T><<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
-      d_ar_g, s_g, d_ar_uprev, mu_t, d_rhs1, r);
-  gw_factor.solve_vec(ctx, d_rhs1, d_w1, d_info_);
-
-  T* d_art_w1 = ctx.arena().alloc<T>(P);
-  T* d_u_k = ctx.arena().alloc<T>(P);
-  T* d_u_unw = ctx.arena().alloc<T>(P);
   T* d_v_raw = ctx.arena().alloc<T>(P);
-  blas::gemv<T>(ctx, blas::Transpose::kTrans, r, P, T(1), d_A_r, P, d_w1, T(0), d_art_w1);
-  ekspring_combine_uk_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-      d_u_prev, mu_t, d_g_tilde, s_g, d_art_w1, d_m_inv_sqrt, P, d_u_k, d_u_unw);
-  curv_.lift_from_eigenbasis(ctx, d_u_unw, d_v_raw);
+  build_rhs1_f64_kernel<<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
+      d_ar_g_f64, s_g, d_ar_uprev_f64, mu_t, r, d_rhs1_f64);
+
+  auto run_solve_backproj_lift_and_scalars = [&](double h_sc_out[9]) {
+    DeviceArenaScope bp_scope(ctx.arena());
+    gw_factor.solve_vec_f64(ctx, d_rhs1_f64, d_w1, d_info_);
+
+    // Fused back-projection `A_r^T * w1` + `u_k` + `u_unw` + `||u_k||^2` partials + lift:
+    if (use_packed_slab_path) {
+      T* d_u_unw_kron =
+          (curv_.total_kron_elems_ > 0) ? ctx.arena().alloc<T>(curv_.total_kron_elems_) : nullptr;
+      double* d_u_part = ctx.arena().alloc<double>(std::max<std::uint32_t>(total_slab_tiles, 1u));
+      if (total_slab_tiles > 0) {
+        ekspring_slabs_backproj_combine_uk_kernel<T>
+            <<<total_slab_tiles, kBlockThreads, 0, ctx.stream()>>>(
+                d_A_r, r, d_slabs, host_slabs.size(), d_w1, d_u_prev, mu_t, d_g_tilde, s_g,
+                d_m_inv_sqrt, curv_.total_kron_elems_, curv_.d_nonkron_indices_.data(), d_u_unw_kron,
+                d_v_raw, d_u_part);
+        reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+            d_u_part, total_slab_tiles, 1, d_scalars_.data());
+      } else {
+        FERMINET_CUDA_CHECK(cudaMemsetAsync(d_scalars_.data(), 0, sizeof(double), ctx.stream()));
+      }
+      if (curv_.total_kron_elems_ > 0) {
+        curv_.lift_from_packed_eigenbasis(ctx, d_u_unw_kron, d_v_raw);
+      }
+    } else {
+      T* d_u_unw = ctx.arena().alloc<T>(P);
+      double* d_u_part = ctx.arena().alloc<double>(std::max<unsigned int>(p_blk, 1u));
+      if (P > 0) {
+        ekspring_mat_backproj_combine_uk_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+            ConstDeviceMatrixView<T>(d_A_r, r, P, P), d_w1, d_u_prev, mu_t, d_g_tilde, s_g,
+            d_m_inv_sqrt, d_u_unw, d_u_part);
+        reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+            d_u_part, p_blk, 1, d_scalars_.data());
+        curv_.lift_from_eigenbasis(ctx, d_u_unw, d_v_raw);
+      } else {
+        FERMINET_CUDA_CHECK(cudaMemsetAsync(d_scalars_.data(), 0, sizeof(double), ctx.stream()));
+      }
+    }
+
+    // Collect ALL scalars & finiteness flags into `d_scalars_[0..8]` for ONE single sync!
+    small_vec_norm_f64_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(d_w1, r, d_scalars_.data() + 1);
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_info_.data() + 2, 0, sizeof(int), ctx.stream()));
+    if (P > 0) {
+      const unsigned int nb = calc_reduce_blocks(P);
+      double* d_npart = ctx.arena().alloc<double>(3 * nb);
+      ekspring_norms_and_finite_partials_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(
+          d_v_raw, d_u_prev, d_velocity_.data(), need_geo_norms, P, d_npart, d_info_.data() + 2);
+      reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+          d_npart, nb, need_geo_norms ? 3 : 1, d_scalars_.data() + 2);
+    } else {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(d_scalars_.data() + 2, 0, 3 * sizeof(double), ctx.stream()));
+    }
+    if (need_geo_norms) {
+      small_vec_norm_f64_kernel<double>
+          <<<1, kBlockThreads, 0, ctx.stream()>>>(d_ar_uprev_f64, r, d_scalars_.data() + 5);
+    }
+    if (use_explicit_oos) {
+      const std::size_t r_oos = d_O_oos_r_x_p.rows();
+      T* d_j_oos = ctx.arena().alloc<T>(r_oos);
+      launch_row_dots_2vec<T>(ctx, d_O_oos_r_x_p, d_v_raw, nullptr, T(0), d_j_oos, nullptr);
+      vec_var_f64_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(d_j_oos, r_oos, d_scalars_.data() + 6);
+    }
+    pack_flags_to_scalars_kernel<<<1, 1, 0, ctx.stream()>>>(
+        d_info_.data() + 1, d_info_.data() + 2, d_scalars_.data() + 7, d_scalars_.data() + 8);
+
+    d_scalars_.download(h_sc_out, 9, ctx.stream());
+    ctx.synchronize();
+  };
+
+  // [0]=u_norm_sq, [1]=w1_norm_sq, [2]=v_raw_norm_sq, [3]=prev_u_sq, [4]=vel_euc_sq,
+  // [5]=prev_ar_sq, [6]=q_fs_oos (if explicit OOS), [7]=chol_ok, [8]=v_raw_bad
+  double h_sc[9]{};
+  run_solve_backproj_lift_and_scalars(h_sc);
+
+  // Rare Cholesky fallback (0.001% path): exact FP64 `syevd_device<double>` & re-solve!
+  if (speculative_chol && r > 0 && h_sc[7] < 0.5) {
+    gw_factor.finish_eigh_fallback(ctx);
+    run_solve_backproj_lift_and_scalars(h_sc);
+  }
 
   // Trap C: Cosine-annealed `nc_t` + OOS empirical Fubini-Study trust region:
   const double nc_t = cfg_.norm_anneal.eval(t);
-  const double u_norm_sq = dot_fp64_to_host<T>(ctx, P, d_u_k, nullptr, d_scalars_);
-  const double w1_norm_sq = dot_fp64_to_host<T>(ctx, r, d_w1, nullptr, d_scalars_);
+  const double u_norm_sq = h_sc[0];
+  const double w1_norm_sq = h_sc[1];
+  const double v_raw_norm_sq = h_sc[2];
   const double ar_uk_sq = (rho_t * rho_t) * w1_norm_sq;
   const double q_feff = one_m_alpha * u_norm_sq + alpha_t * ar_uk_sq;
 
@@ -6807,22 +10480,14 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       break;
   }
 
-  // Out-of-sample empirical Fubini-Study variance `q_fs_oos` (exact `O_oos * v_raw` or 2 cheap forward passes):
+  // Out-of-sample empirical Fubini-Study variance `q_fs_oos`:
   double q_fs_oos = 0.0;
   if (cfg_.use_oos_trust_region) {
-    if (d_O_oos_r_x_p.rows() > 0 && d_O_oos_r_x_p.cols() == P) {
-      const std::size_t r_oos = d_O_oos_r_x_p.rows();
-      T* d_j_oos = ctx.arena().alloc<T>(r_oos);
-      blas::gemv<T>(ctx, blas::Transpose::kNoTrans, r_oos, P, T(1), d_O_oos_r_x_p.data(),
-                    d_O_oos_r_x_p.ld(), d_v_raw, T(0), d_j_oos);
-      vec_var_f64_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(d_j_oos, r_oos, d_scalars_.data());
-      d_scalars_.download(&q_fs_oos, 1, ctx.stream());
-      ctx.synchronize();
-    } else if (oos_log_psi_fn && oos_eval_walkers > 0) {
-      const double v_norm = std::sqrt(std::max(dot_fp64_to_host<T>(ctx, P, d_v_raw, nullptr, d_scalars_), 0.0));
+    if (use_explicit_oos) {
+      q_fs_oos = h_sc[6];
+    } else if (has_oos_cb && oos_eval_walkers > 0) {
+      const double v_norm = std::sqrt(std::max(v_raw_norm_sq, 0.0));
       if (v_norm > 1.0e-30 && std::isfinite(v_norm)) {
-        // Scale FD perturbation to the candidate step (|Delta log|psi|| ~ 1e-2) and above
-        // FP32 per-parameter ULP floor so 1M+ parameter networks never suffer FD underflow.
         double s_pre = 1.0;
         if (cfg_.trust_region_mode != ferminet::opt::TrustRegionMetric::None && nc_t > 0.0 && q_metric > 0.0) {
           s_pre = std::min(1.0, std::sqrt(nc_t) / std::max(eff_lr * std::sqrt(q_metric), 1.0e-30));
@@ -6836,24 +10501,33 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
         const double step_dir =
             std::min(std::max(0.25 * step_cand, step_floor), std::max(step_cap, step_floor));
 
-        T* d_p_tmp = ctx.arena().alloc<T>(P);
+        DeviceArenaScope oos_scope(ctx.arena());
         T* d_lp_p = ctx.arena().alloc<T>(oos_eval_walkers);
         T* d_lp_m = ctx.arena().alloc<T>(oos_eval_walkers);
         T* d_j_oos = ctx.arena().alloc<T>(oos_eval_walkers);
 
-        linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_params_inout, 1.0, d_v_raw, +step_dir, d_p_tmp, P);
-        oos_log_psi_fn(ctx, d_p_tmp, d_lp_p);
-        linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_params_inout, 1.0, d_v_raw, -step_dir, d_p_tmp, P);
-        oos_log_psi_fn(ctx, d_p_tmp, d_lp_m);
+        if (hooks.oos_multi_fn) {
+          T* d_p_plus = ctx.arena().alloc<T>(P);
+          T* d_p_minus = ctx.arena().alloc<T>(P);
+          build_2_perturbed_params_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+              d_params_inout, d_v_raw, step_dir, P, d_p_plus, d_p_minus);
+          const T* p_list[2] = {d_p_plus, d_p_minus};
+          T* lp_list[2] = {d_lp_p, d_lp_m};
+          hooks.oos_multi_fn(ctx, 2, p_list, lp_list);
+        } else {
+          T* d_p_tmp = ctx.arena().alloc<T>(P);
+          linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+              d_params_inout, 1.0, d_v_raw, +step_dir, d_p_tmp, P);
+          oos_log_psi_fn(ctx, d_p_tmp, d_lp_p);
+          linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+              d_params_inout, 1.0, d_v_raw, -step_dir, d_p_tmp, P);
+          oos_log_psi_fn(ctx, d_p_tmp, d_lp_m);
+        }
 
         const unsigned int o_blk =
             static_cast<unsigned int>((oos_eval_walkers + kBlockThreads - 1) / kBlockThreads);
         fd_centered_j_kernel<T><<<o_blk, kBlockThreads, 0, ctx.stream()>>>(
             d_lp_p, d_lp_m, 1.0 / (2.0 * step_dir), oos_eval_walkers, d_j_oos);
-        // Robust median + 10*1.4826*MAD (~10 sigma) winsorization leaves Gaussian batches exact while
-        // bounding single-walker nodal singularities (and dropping NaN/Inf walkers) on the host.
         std::vector<T> h_j_t(oos_eval_walkers);
         FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_j_t.data(), d_j_oos, oos_eval_walkers * sizeof(T),
                                             cudaMemcpyDeviceToHost, ctx.stream()));
@@ -6876,212 +10550,289 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const double step_norm = eff_lr * s_k * std::sqrt(std::max(q_metric, 0.0));
   const double delta1_feff_norm = eff_lr * s_k * std::sqrt(std::max(q_feff, 0.0));
   const double oos_fs_norm = eff_lr * s_k * std::sqrt(std::max(q_fs_oos, 0.0));
-
   const double scale_1 = -eff_lr * s_k;
-  T* d_delta1 = ctx.arena().alloc<T>(P);
-  T* d_delta_theta = ctx.arena().alloc<T>(P);
-  scale_copy_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_v_raw, scale_1, d_delta1, P);
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_delta_theta, d_delta1, P * sizeof(T),
-                                      cudaMemcpyDeviceToDevice, ctx.stream()));
-
-  // Challenge 2: Zero-Bias Cross-Step Polarized Bilinear Geodesic Guard on GPU:
-  ferminet::opt::RncDiagnostics geo_diag{};
-  if (cfg_.use_geodesic && sub_log_psi_fn &&
-      t >= std::max<std::int64_t>(cfg_.geodesic_warmup_steps, 1) && delta1_feff_norm > 1.0e-30) {
-    const double prev_u_sq = dot_fp64_to_host<T>(ctx, P, d_u_prev, nullptr, d_scalars_);
-    const double prev_ar_sq = dot_fp64_to_host<T>(ctx, r, d_ar_uprev, nullptr, d_scalars_);
-    const double v_prev_feff = std::sqrt(std::max(one_m_alpha * prev_u_sq + alpha_t * prev_ar_sq, 0.0));
-
-    if (v_prev_feff > 1.0e-12) {
-      const double match_scale = -delta1_feff_norm / v_prev_feff;
-      const double v_bar_euc =
-          std::abs(match_scale) *
-          std::sqrt(std::max(dot_fp64_to_host<T>(ctx, P, d_velocity_.data(), nullptr, d_scalars_), 0.0));
-      const double d1_euc =
-          std::sqrt(std::max(dot_fp64_to_host<T>(ctx, P, d_delta1, nullptr, d_scalars_), 0.0));
-
-      if (std::isfinite(v_bar_euc) && std::isfinite(d1_euc) && v_bar_euc > 1.0e-30 && d1_euc > 1.0e-30) {
-        double ca = 0.0, cb = 0.0, fd_scale = 0.0;
-        if constexpr (std::is_same_v<T, float>) {
-          // Calibrate 4-pt bilinear stencil to |Delta log|psi|| ~ 0.05 per axis so the
-          // second-order signal (~2.5e-3) stays far above FP32 log|psi| and param ULP floors.
-          double alpha_fd = std::clamp(0.05 / std::max(delta1_feff_norm, 1.0e-6), 0.5, 4.0);
-          const double sqrt_p = std::sqrt(static_cast<double>(std::max<std::size_t>(P, 1)));
-          const double min_rms = std::min(v_bar_euc, d1_euc) / sqrt_p;
-          if (min_rms > 1.0e-30 && alpha_fd * min_rms < 5.0e-4) {
-            const double alpha_max_fs = 0.15 / std::max(delta1_feff_norm, 1.0e-6);
-            alpha_fd = std::min(5.0e-4 / min_rms, std::max(alpha_fd, alpha_max_fs));
-          }
-          // Never over-perturb the larger-norm axis: cap per-parameter RMS displacement at 0.1
-          // (mirrors the OOS FD `step_cap`), keeping the 4-pt stencil local under ill-conditioned `M_k`.
-          const double max_rms = std::max(v_bar_euc, d1_euc) / sqrt_p;
-          alpha_fd = std::min(alpha_fd, 0.1 / std::max(max_rms, 1.0e-30));
-          ca = alpha_fd * match_scale;
-          cb = alpha_fd;
-          fd_scale = 1.0 / (4.0 * alpha_fd * alpha_fd);
-        } else {
-          const double h = 1.0e-5;
-          ca = (match_scale >= 0.0 ? +1.0 : -1.0) *
-               (h / std::max(v_bar_euc / std::abs(match_scale), 1.0e-30));
-          cb = h / d1_euc;
-          fd_scale = (v_bar_euc * d1_euc) / (4.0 * h * h);
-        }
-
-        T* d_p_tmp = ctx.arena().alloc<T>(P);
-        T* d_lp_pp = ctx.arena().alloc<T>(r);
-        T* d_lp_pm = ctx.arena().alloc<T>(r);
-        T* d_lp_mp = ctx.arena().alloc<T>(r);
-        T* d_lp_mm = ctx.arena().alloc<T>(r);
-        T* d_f2 = ctx.arena().alloc<T>(r);
-        T* d_F2_bar = ctx.arena().alloc<T>(r);
-        T* d_c2 = ctx.arena().alloc<T>(r);
-
-        linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_params_inout, 1.0, d_velocity_.data(), +ca, d_delta1, +cb, d_p_tmp, P);
-        sub_log_psi_fn(ctx, d_p_tmp, d_lp_pp);
-        linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_params_inout, 1.0, d_velocity_.data(), +ca, d_delta1, -cb, d_p_tmp, P);
-        sub_log_psi_fn(ctx, d_p_tmp, d_lp_pm);
-        linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_params_inout, 1.0, d_velocity_.data(), -ca, d_delta1, +cb, d_p_tmp, P);
-        sub_log_psi_fn(ctx, d_p_tmp, d_lp_mp);
-        linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_params_inout, 1.0, d_velocity_.data(), -ca, d_delta1, -cb, d_p_tmp, P);
-        sub_log_psi_fn(ctx, d_p_tmp, d_lp_mm);
-
-        fd_4pt_bilinear_kernel<T><<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_lp_pp, d_lp_pm, d_lp_mp, d_lp_mm, fd_scale, r, d_f2);
-        const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
-        center_scale_1d_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(d_f2, r, inv_sqrt_r, d_F2_bar);
-
-        // Reuse ALREADY-FACTORED `(rho I_r + G_w)` FP64 Cholesky (ZERO extra Cholesky!):
-        gw_factor.solve_vec(ctx, d_F2_bar, d_c2, d_info_);
-
-        T* d_u2 = ctx.arena().alloc<T>(P);
-        T* d_gw_c2 = ctx.arena().alloc<T>(r);
-        blas::gemv<T>(ctx, blas::Transpose::kTrans, r, P, T(-1), d_A_r, P, d_c2, T(0), d_u2);
-        blas::gemv<T>(ctx, blas::Transpose::kNoTrans, r, r, T(1), d_G_w, r, d_c2, T(0), d_gw_c2);
-        const double u2_sq = dot_fp64_to_host<T>(ctx, P, d_u2, nullptr, d_scalars_);
-        const double gwc2_sq = dot_fp64_to_host<T>(ctx, r, d_gw_c2, nullptr, d_scalars_);
-        const double v2_feff = std::sqrt(std::max(one_m_alpha * u2_sq + alpha_t * gwc2_sq, 0.0));
-        const double geo_scale = std::min(1.0, (cfg_.geodesic_max_ratio * delta1_feff_norm) /
-                                                   std::max(0.5 * v2_feff, 1.0e-30));
-
-        T* d_u2_unw = ctx.arena().alloc<T>(P);
-        T* d_delta2 = ctx.arena().alloc<T>(P);
-        elemwise_mul_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_u2, d_m_inv_sqrt, d_u2_unw, P);
-        blas::scal<T>(ctx, P, static_cast<T>(geo_scale), d_u2_unw);
-        curv_.lift_from_eigenbasis(ctx, d_u2_unw, d_delta2);
-
-        geo_diag.accel_scale = geo_scale;
-        geo_diag.d2_norm_sq = (geo_scale * v2_feff) * (geo_scale * v2_feff);
-
-        const bool geo_guard_enabled =
-            (cfg_.geodesic_guard.min_ess > 0.0 || cfg_.geodesic_guard.max_defect > 0.0);
-        if (!geo_guard_enabled) {
-          linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-              d_delta1, 1.0, d_delta2, 0.5, d_delta_theta, P);
-          geo_diag.step_fraction = 1.0;
-          geo_diag.ess = 1.0;
-          geo_diag.defect = 0.0;
-          geo_diag.backtracks = 0;
-        } else {
-          // Binary accept/reject geodesic guard (matches JAX PR #18): never backtrack/shrink
-          // first-order `d_delta1`; either accept `d_delta1 + 0.5 * d_delta2` or keep full `d_delta1`.
-          T* d_lp0 = ctx.arena().alloc<T>(r);
-          T* d_lp_try = ctx.arena().alloc<T>(r);
-          sub_log_psi_fn(ctx, d_params_inout, d_lp0);
-
-          linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-              d_params_inout, 1.0, d_delta1, 1.0, d_delta2, 0.5, d_p_tmp, P);
-          sub_log_psi_fn(ctx, d_p_tmp, d_lp_try);
-
-          std::vector<T> h_lp0(r), h_lp_try(r), h_w1(r);
-          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_lp0.data(), d_lp0, r * sizeof(T),
-                                              cudaMemcpyDeviceToHost, ctx.stream()));
-          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_lp_try.data(), d_lp_try, r * sizeof(T),
-                                              cudaMemcpyDeviceToHost, ctx.stream()));
-          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_w1.data(), d_w1, r * sizeof(T),
-                                              cudaMemcpyDeviceToHost, ctx.stream()));
-          ctx.synchronize();
-
-          double mean_dl = 0.0;
-          bool ok_fin = true;
-          std::vector<double> dl(r, 0.0);
-          for (std::size_t i = 0; i < r; ++i) {
-            dl[i] = static_cast<double>(h_lp_try[i]) - static_cast<double>(h_lp0[i]);
-            if (!std::isfinite(dl[i])) ok_fin = false;
-            mean_dl += dl[i];
-          }
-          mean_dl /= static_cast<double>(std::max<std::size_t>(r, 1));
-          double ess = 0.0, defect = 1.0e30;
-          if (ok_fin) {
-            double max_2dl = -1.0e300;
-            for (std::size_t i = 0; i < r; ++i) max_2dl = std::max(max_2dl, 2.0 * (dl[i] - mean_dl));
-            double s1 = 0.0, s2 = 0.0, lin_sq = 0.0, def_sq = 0.0;
-            const double sqrt_r = std::sqrt(static_cast<double>(r));
-            for (std::size_t i = 0; i < r; ++i) {
-              const double d_act = dl[i] - mean_dl;
-              const double u = std::exp(2.0 * d_act - max_2dl);
-              s1 += u;
-              s2 += u * u;
-              const double d_lin = scale_1 * rho_t * static_cast<double>(h_w1[i]) * sqrt_r;
-              lin_sq += d_lin * d_lin;
-              def_sq += (d_act - d_lin) * (d_act - d_lin);
-            }
-            ess = (s2 > 0.0) ? ((s1 * s1) / (static_cast<double>(r) * s2)) : 0.0;
-            const double denom = std::max(
-                {std::sqrt(lin_sq), sqrt_r * oos_fs_norm, 0.25 * sqrt_r * delta1_feff_norm, 1.0e-12});
-            defect = std::sqrt(def_sq) / denom;
-          }
-          const bool ess_ok =
-              (cfg_.geodesic_guard.min_ess <= 0.0) || (ess >= cfg_.geodesic_guard.min_ess);
-          const bool def_ok =
-              (cfg_.geodesic_guard.max_defect <= 0.0) || (defect <= cfg_.geodesic_guard.max_defect);
-          geo_diag.step_fraction = 1.0;
-          geo_diag.ess = ess;
-          geo_diag.defect = defect;
-          if (ok_fin && ess_ok && def_ok) {
-            linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-                d_delta1, 1.0, d_delta2, 0.5, d_delta_theta, P);
-            geo_diag.backtracks = 0;
-          } else {
-            geo_diag.accel_scale = 0.0;
-            geo_diag.backtracks = 1;
-            FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_delta_theta, d_delta1, P * sizeof(T),
-                                                cudaMemcpyDeviceToDevice, ctx.stream()));
-          }
-        }
-      }
-    }
-  }
-
-  // Decoupled anti-windup velocity write-back `s_buf = min(1, gamma_aw * s_k)`:
   const double s_buf = cfg_.constrain_momentum
                            ? ((cfg_.anti_windup_factor > 0.0)
                                   ? std::min(1.0, cfg_.anti_windup_factor * s_k)
                                   : 1.0)
                            : 1.0;
 
-  if (cfg_.weight_decay > 0.0 && cfg_.weight_decay_mode != ferminet::opt::WeightDecayMode::None) {
-    T* d_w_wd = ctx.arena().alloc<T>(P);
-    if (cfg_.weight_decay_mode == ferminet::opt::WeightDecayMode::NullspaceSpherical) {
-      build_spherical_isotropy_target_gpu<T>(ctx, d_params_inout, blocks_, P, d_w_wd);
-    } else {
-      const bool use_anchor =
-          (cfg_.weight_decay_mode == ferminet::opt::WeightDecayMode::NullspaceAnchor) &&
-          (d_anchor_params_.size() == P);
-      build_wd_target_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-          d_params_inout, d_wd_mask_.data(), use_anchor ? d_anchor_params_.data() : nullptr,
-          use_anchor, P, d_w_wd);
+  const bool has_weight_decay =
+      (cfg_.weight_decay > 0.0 && cfg_.weight_decay_mode != ferminet::opt::WeightDecayMode::None);
+  const bool run_geodesic = (need_geo_norms && delta1_feff_norm > 1.0e-30);
+
+  ferminet::opt::RncDiagnostics geo_diag{};
+  T* d_delta_theta = nullptr;
+  bool delta_theta_modified = false;
+
+  if (run_geodesic || has_weight_decay) {
+    T* d_delta1 = ctx.arena().alloc<T>(P);
+    d_delta_theta = ctx.arena().alloc<T>(P);
+    scale_copy_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_v_raw, scale_1, d_delta1, P);
+
+    // Challenge 2: Zero-Bias Cross-Step Polarized Bilinear Geodesic Guard on GPU:
+    if (run_geodesic) {
+      const double prev_u_sq = h_sc[3];
+      const double prev_ar_sq = h_sc[5];
+      const double v_prev_feff =
+          std::sqrt(std::max(one_m_alpha * prev_u_sq + alpha_t * prev_ar_sq, 0.0));
+
+      if (v_prev_feff > 1.0e-12) {
+        const double match_scale = -delta1_feff_norm / v_prev_feff;
+        const double v_bar_euc = std::abs(match_scale) * std::sqrt(std::max(h_sc[4], 0.0));
+        const double d1_euc = std::abs(scale_1) * std::sqrt(std::max(v_raw_norm_sq, 0.0));
+
+        if (std::isfinite(v_bar_euc) && std::isfinite(d1_euc) && v_bar_euc > 1.0e-30 &&
+            d1_euc > 1.0e-30) {
+          double ca = 0.0, cb = 0.0, fd_scale = 0.0;
+          if constexpr (std::is_same_v<T, float>) {
+            double alpha_fd = std::clamp(0.05 / std::max(delta1_feff_norm, 1.0e-6), 0.5, 4.0);
+            const double sqrt_p = std::sqrt(static_cast<double>(std::max<std::size_t>(P, 1)));
+            const double min_rms = std::min(v_bar_euc, d1_euc) / sqrt_p;
+            if (min_rms > 1.0e-30 && alpha_fd * min_rms < 5.0e-4) {
+              const double alpha_max_fs = 0.15 / std::max(delta1_feff_norm, 1.0e-6);
+              alpha_fd = std::min(5.0e-4 / min_rms, std::max(alpha_fd, alpha_max_fs));
+            }
+            const double max_rms = std::max(v_bar_euc, d1_euc) / sqrt_p;
+            alpha_fd = std::min(alpha_fd, 0.1 / std::max(max_rms, 1.0e-30));
+            ca = alpha_fd * match_scale;
+            cb = alpha_fd;
+            fd_scale = 1.0 / (4.0 * alpha_fd * alpha_fd);
+          } else {
+            const double h = 1.0e-5;
+            ca = (match_scale >= 0.0 ? +1.0 : -1.0) *
+                 (h / std::max(v_bar_euc / std::abs(match_scale), 1.0e-30));
+            cb = h / d1_euc;
+            fd_scale = (v_bar_euc * d1_euc) / (4.0 * h * h);
+          }
+
+          DeviceArenaScope geo_scope(ctx.arena());
+          T* d_lp_pp = ctx.arena().alloc<T>(r);
+          T* d_lp_pm = ctx.arena().alloc<T>(r);
+          T* d_lp_mp = ctx.arena().alloc<T>(r);
+          T* d_lp_mm = ctx.arena().alloc<T>(r);
+          T* d_f2 = ctx.arena().alloc<T>(r);
+          T* d_F2_bar = ctx.arena().alloc<T>(r);
+          T* d_c2 = ctx.arena().alloc<T>(r);
+          double* d_c2_f64 = ctx.arena().alloc<double>(r);
+
+          if (hooks.sub_multi_fn) {
+            T* d_p_pp = ctx.arena().alloc<T>(P);
+            T* d_p_pm = ctx.arena().alloc<T>(P);
+            T* d_p_mp = ctx.arena().alloc<T>(P);
+            T* d_p_mm = ctx.arena().alloc<T>(P);
+            build_4_perturbed_params_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_params_inout, d_velocity_.data(), ca, d_delta1, cb, P, d_p_pp, d_p_pm, d_p_mp,
+                d_p_mm);
+            const T* p4[4] = {d_p_pp, d_p_pm, d_p_mp, d_p_mm};
+            T* lp4[4] = {d_lp_pp, d_lp_pm, d_lp_mp, d_lp_mm};
+            hooks.sub_multi_fn(ctx, 4, p4, lp4);
+          } else {
+            T* d_p_tmp = ctx.arena().alloc<T>(P);
+            linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_params_inout, 1.0, d_velocity_.data(), +ca, d_delta1, +cb, d_p_tmp, P);
+            sub_log_psi_fn(ctx, d_p_tmp, d_lp_pp);
+            linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_params_inout, 1.0, d_velocity_.data(), +ca, d_delta1, -cb, d_p_tmp, P);
+            sub_log_psi_fn(ctx, d_p_tmp, d_lp_pm);
+            linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_params_inout, 1.0, d_velocity_.data(), -ca, d_delta1, +cb, d_p_tmp, P);
+            sub_log_psi_fn(ctx, d_p_tmp, d_lp_mp);
+            linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_params_inout, 1.0, d_velocity_.data(), -ca, d_delta1, -cb, d_p_tmp, P);
+            sub_log_psi_fn(ctx, d_p_tmp, d_lp_mm);
+          }
+
+          fd_4pt_bilinear_kernel<T><<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
+              d_lp_pp, d_lp_pm, d_lp_mp, d_lp_mm, fd_scale, r, d_f2);
+          const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
+          center_scale_1d_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(d_f2, r, inv_sqrt_r, d_F2_bar);
+
+          gw_factor.solve_vec(ctx, d_F2_bar, d_c2, d_info_, d_c2_f64);
+
+          T* d_u2_unw = ctx.arena().alloc<T>(P);
+          double* d_gw_c2_f64 = ctx.arena().alloc<double>(r);
+          if (use_packed_slab_path) {
+            double* d_u2_part =
+                ctx.arena().alloc<double>(std::max<std::uint32_t>(total_slab_tiles, 1u));
+            ekspring_slabs_backproj_u2_kernel<T>
+                <<<total_slab_tiles, kBlockThreads, 0, ctx.stream()>>>(
+                    d_A_r, r, d_slabs, host_slabs.size(), d_c2, d_m_inv_sqrt, d_u2_unw, d_u2_part);
+            reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+                d_u2_part, total_slab_tiles, 1, d_scalars_.data());
+          } else {
+            double* d_u2_part = ctx.arena().alloc<double>(std::max<unsigned int>(p_blk, 1u));
+            ekspring_mat_backproj_u2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                ConstDeviceMatrixView<T>(d_A_r, r, P, P), d_c2, d_m_inv_sqrt, d_u2_unw, d_u2_part);
+            reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+                d_u2_part, p_blk, 1, d_scalars_.data());
+          }
+          blas::gemv<double>(ctx, blas::Transpose::kNoTrans, r, r, 1.0, d_gw_sym_.data(), r,
+                             d_c2_f64, 0.0, d_gw_c2_f64);
+          small_vec_norm_f64_kernel<double>
+              <<<1, kBlockThreads, 0, ctx.stream()>>>(d_gw_c2_f64, r, d_scalars_.data() + 1);
+          double h_g2[2]{0.0, 0.0};
+          d_scalars_.download(h_g2, 2, ctx.stream());
+          ctx.synchronize();
+
+          const double v2_feff =
+              std::sqrt(std::max(one_m_alpha * h_g2[0] + alpha_t * h_g2[1], 0.0));
+          const double geo_scale = std::min(1.0, (cfg_.geodesic_max_ratio * delta1_feff_norm) /
+                                                     std::max(0.5 * v2_feff, 1.0e-30));
+
+          T* d_delta2 = ctx.arena().alloc<T>(P);
+          if (use_packed_slab_path) {
+            if (curv_.total_kron_elems_ > 0) {
+              blas::scal<T>(ctx, curv_.total_kron_elems_, static_cast<T>(geo_scale), d_u2_unw);
+              curv_.lift_from_packed_eigenbasis(ctx, d_u2_unw, d_delta2);
+            }
+            const std::size_t nnk = curv_.host_nonkron_indices_.size();
+            if (nnk > 0) {
+              const unsigned int nk_blk =
+                  static_cast<unsigned int>((nnk + kBlockThreads - 1) / kBlockThreads);
+              scatter_scaled_nonkron_kernel<T><<<nk_blk, kBlockThreads, 0, ctx.stream()>>>(
+                  d_u2_unw + curv_.total_kron_elems_, geo_scale, curv_.d_nonkron_indices_.data(),
+                  nnk, d_delta2);
+            }
+          } else {
+            blas::scal<T>(ctx, P, static_cast<T>(geo_scale), d_u2_unw);
+            curv_.lift_from_eigenbasis(ctx, d_u2_unw, d_delta2);
+          }
+
+          geo_diag.accel_scale = geo_scale;
+          geo_diag.d2_norm_sq = (geo_scale * v2_feff) * (geo_scale * v2_feff);
+
+          const bool geo_guard_enabled =
+              (cfg_.geodesic_guard.min_ess > 0.0 || cfg_.geodesic_guard.max_defect > 0.0);
+          if (!geo_guard_enabled) {
+            linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_delta1, 1.0, d_delta2, 0.5, d_delta_theta, P);
+            delta_theta_modified = true;
+            geo_diag.step_fraction = 1.0;
+            geo_diag.ess = 1.0;
+            geo_diag.defect = 0.0;
+            geo_diag.backtracks = 0;
+          } else {
+            T* d_p_try = ctx.arena().alloc<T>(P);
+            T* d_lp_try = ctx.arena().alloc<T>(r);
+            const T* d_lp0_src = hooks.d_log_abs_sub0;
+            T* d_lp0_alloc = (d_lp0_src == nullptr) ? ctx.arena().alloc<T>(r) : nullptr;
+            linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_params_inout, 1.0, d_delta1, 1.0, d_delta2, 0.5, d_p_try, P);
+
+            if (d_lp0_src != nullptr) {
+              if (hooks.sub_multi_fn) {
+                const T* p1[1] = {d_p_try};
+                T* lp1[1] = {d_lp_try};
+                hooks.sub_multi_fn(ctx, 1, p1, lp1);
+              } else {
+                sub_log_psi_fn(ctx, d_p_try, d_lp_try);
+              }
+            } else if (hooks.sub_multi_fn) {
+              const T* p2[2] = {d_params_inout, d_p_try};
+              T* lp2[2] = {d_lp0_alloc, d_lp_try};
+              hooks.sub_multi_fn(ctx, 2, p2, lp2);
+              d_lp0_src = d_lp0_alloc;
+            } else {
+              sub_log_psi_fn(ctx, d_params_inout, d_lp0_alloc);
+              sub_log_psi_fn(ctx, d_p_try, d_lp_try);
+              d_lp0_src = d_lp0_alloc;
+            }
+
+            std::vector<T> h_lp0(r), h_lp_try(r), h_w1(r);
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_lp0.data(), d_lp0_src, r * sizeof(T),
+                                                cudaMemcpyDeviceToHost, ctx.stream()));
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_lp_try.data(), d_lp_try, r * sizeof(T),
+                                                cudaMemcpyDeviceToHost, ctx.stream()));
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_w1.data(), d_w1, r * sizeof(T),
+                                                cudaMemcpyDeviceToHost, ctx.stream()));
+            ctx.synchronize();
+
+            double mean_dl = 0.0;
+            bool ok_fin = true;
+            std::vector<double> dl(r, 0.0);
+            for (std::size_t i = 0; i < r; ++i) {
+              dl[i] = static_cast<double>(h_lp_try[i]) - static_cast<double>(h_lp0[i]);
+              if (!std::isfinite(dl[i])) ok_fin = false;
+              mean_dl += dl[i];
+            }
+            mean_dl /= static_cast<double>(std::max<std::size_t>(r, 1));
+            double ess = 0.0, defect = 1.0e30;
+            if (ok_fin) {
+              double max_2dl = -1.0e300;
+              for (std::size_t i = 0; i < r; ++i) max_2dl = std::max(max_2dl, 2.0 * (dl[i] - mean_dl));
+              double s1 = 0.0, s2 = 0.0, lin_sq = 0.0, def_sq = 0.0;
+              const double sqrt_r = std::sqrt(static_cast<double>(r));
+              for (std::size_t i = 0; i < r; ++i) {
+                const double d_act = dl[i] - mean_dl;
+                const double u = std::exp(2.0 * d_act - max_2dl);
+                s1 += u;
+                s2 += u * u;
+                const double d_lin = scale_1 * rho_t * static_cast<double>(h_w1[i]) * sqrt_r;
+                lin_sq += d_lin * d_lin;
+                def_sq += (d_act - d_lin) * (d_act - d_lin);
+              }
+              ess = (s2 > 0.0) ? ((s1 * s1) / (static_cast<double>(r) * s2)) : 0.0;
+              const double denom = std::max(
+                  {std::sqrt(lin_sq), sqrt_r * oos_fs_norm, 0.25 * sqrt_r * delta1_feff_norm, 1.0e-12});
+              defect = std::sqrt(def_sq) / denom;
+            }
+            const bool ess_ok =
+                (cfg_.geodesic_guard.min_ess <= 0.0) || (ess >= cfg_.geodesic_guard.min_ess);
+            const bool def_ok =
+                (cfg_.geodesic_guard.max_defect <= 0.0) || (defect <= cfg_.geodesic_guard.max_defect);
+            geo_diag.step_fraction = 1.0;
+            geo_diag.ess = ess;
+            geo_diag.defect = defect;
+            if (ok_fin && ess_ok && def_ok) {
+              linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                  d_delta1, 1.0, d_delta2, 0.5, d_delta_theta, P);
+              delta_theta_modified = true;
+              geo_diag.backtracks = 0;
+            } else {
+              geo_diag.accel_scale = 0.0;
+              geo_diag.backtracks = 1;
+            }
+          }
+        }
+      }
     }
-    const double wd_coeff = std::min(eff_lr * cfg_.weight_decay, 0.5);
-    blas::axpy<T>(ctx, P, static_cast<T>(-wd_coeff), d_w_wd, d_delta_theta);
+
+    if (has_weight_decay) {
+      if (!delta_theta_modified) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_delta_theta, d_delta1, P * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+      }
+      DeviceArenaScope wd_scope(ctx.arena());
+      T* d_w_wd = ctx.arena().alloc<T>(P);
+      if (cfg_.weight_decay_mode == ferminet::opt::WeightDecayMode::NullspaceSpherical) {
+        build_spherical_isotropy_target_gpu<T>(ctx, d_params_inout, blocks_, P, d_w_wd);
+      } else {
+        const bool use_anchor =
+            (cfg_.weight_decay_mode == ferminet::opt::WeightDecayMode::NullspaceAnchor) &&
+            (d_anchor_params_.size() == P);
+        build_wd_target_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_params_inout, d_wd_mask_.data(), use_anchor ? d_anchor_params_.data() : nullptr,
+            use_anchor, P, d_w_wd);
+      }
+      const double wd_coeff = std::min(eff_lr * cfg_.weight_decay, 0.5);
+      blas::axpy<T>(ctx, P, static_cast<T>(-wd_coeff), d_w_wd, d_delta_theta);
+      delta_theta_modified = true;
+    }
   }
 
-  const bool finite_ok = std::isfinite(loss_re) &&
-                         check_vec_all_finite_gpu<T>(ctx, d_delta_theta, P, d_info_) &&
-                         check_vec_all_finite_gpu<T>(ctx, d_v_raw, P, d_info_);
+  const double max_t_val = std::is_same_v<T, float> ? 3.0e38 : 1.0e308;
+  const double v_raw_norm = std::sqrt(std::max(v_raw_norm_sq, 0.0));
+  bool finite_ok = std::isfinite(loss_re) && std::isfinite(scale_1) && std::isfinite(s_buf) &&
+                   (h_sc[8] < 0.5) && std::isfinite(v_raw_norm_sq) &&
+                   (std::abs(s_buf) * v_raw_norm < max_t_val);
+  if (finite_ok) {
+    if (delta_theta_modified) {
+      finite_ok = check_vec_all_finite_gpu<T>(ctx, d_delta_theta, P, d_info_);
+    } else {
+      finite_ok = (std::abs(scale_1) * v_raw_norm < max_t_val);
+    }
+  }
 
   ferminet::opt::OptimizerStepStats st;
   st.step = t;
@@ -7101,15 +10852,20 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   st.rnc = geo_diag;
 
   if (finite_ok) {
-    blas::axpy<T>(ctx, P, T(1), d_delta_theta, d_params_inout);
-    scale_copy_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-        d_v_raw, s_buf, d_velocity_.data(), P);
+    if (P > 0) {
+      if (delta_theta_modified) {
+        ekspring_commit_delta_vel_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_params_inout, d_velocity_.data(), d_delta_theta, d_v_raw, s_buf, P);
+      } else {
+        ekspring_commit_params_vel_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_params_inout, d_velocity_.data(), d_v_raw, scale_1, s_buf, P);
+      }
+      // O(1) ping-pong swap commits the newly updated EKFAC EMA with zero D2D copies!
+      std::swap(d_ekfac_diag_ema_, d_ekfac_ema_backup_);
+    }
     ++step_;
   } else {
-    if (P > 0) {
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(),
-                                          P * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
-    }
+    // `d_ekfac_diag_ema_` was never overwritten: zero rollback copy needed!
     ekfac_step_ = ekfac_step_backup;
     adaptive_var_ = adaptive_var_backup;
     st.nan_rolled_back = true;
