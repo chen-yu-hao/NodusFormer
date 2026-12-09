@@ -13,7 +13,7 @@ NodusFormer separates **1-electron fast coordinates** from **many-body slow corr
    - Across $L = 4$ layers, each electron evolves strictly independently via an MLP residual block with $g_0$ skip injection (`g0_scale`) and analytic RMSNorm (`norm_g`). Because electron $i$'s feature depends only on $\mathbf{r}_i$, its Forward-Laplacian Jet has only **5 planes** `(val, dx_i, dy_i, dz_i, lap_i)` ($O(N)$ instead of $O(N^2)$).
 2. **8-Plane Pair-Sparse Smooth RBF + Factored Pair-Biased Attention (`a`)**:
    - Each electron pair $(i, j)$ computes 16 spin-separated smooth radial basis functions of $u_{ij} = \|\mathbf{r}_j - \mathbf{r}_i\|^2$ (1 constant + 12 Gaussian shells in $\sqrt{u_{ij} + c^2}$ + 3 inverse-power channels $(u_{ij} + a_m^2)^{-p_m}$), yielding an **8-plane** pair-sparse Jet `(val, d_i[3], d_j[3], lap)`.
-   - Multi-head pair-biased attention updates a compact many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 16` $\Rightarrow d_a = 64$, `qk_dim = 8`) at layer $0$ (sparse-QK) and sparse `dense_steps = (1, 3)` (factored dense-$Q$ with $K, V$ from 1e-sparse $g$, followed by a fused dense MLP + RMSNorm).
+   - Multi-head pair-biased attention updates the many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 64` $\Rightarrow d_a = 256$, `qk_dim = 8`) at layer $0$ (sparse-QK) and `dense_steps = (1, 2, 3)` (factored dense-$Q$ with $K, V$ from 1e-sparse $g$, followed by a fused dense MLP + RMSNorm).
    - Complexity: $O(H N^2 d_a)$ for values and $O(H N^3)$ for exact Forward-Laplacian propagation (vs $O(N^4)$ in standard Psiformer).
 3. **$O(N^3)$ Low-Rank Backflow Determinant**:
    - Each determinant $k \in \{1, \dots, K\}$ (`K = 16`) is parameterized as a 1-electron base matrix plus a rank-$R$ (`R = 16`) many-body correction:
@@ -114,14 +114,14 @@ For JAX transformations or folx reference calculations, import the factories fro
 | `nodusformer_be_noln_nonj` (4e, no LN/NJ) | `9,176` | `2.1e-15 / 8.5e-15 / 5.5e-15 / 1.4e-14` | `1.1e-15 / 4.0e-15 / 2.4e-15 / 3.0e-15` | `4.1e-07 / 1.9e-06 / 2.1e-06` |
 | `nodusformer_ch4` (10e) | `44,546` | `2.1e-14 / 5.7e-13 / 6.3e-13 / 8.3e-13` | `1.8e-14 / 2.9e-13 / 5.1e-13 / 3.0e-13` | `2.3e-06 / 7.3e-05 / 3.4e-05` |
 | `nodusformer_h2o_prod` (10e, `embed=64, K=8, R=8`) | `105,314` | `4.2e-16 / 1.3e-14 / 7.5e-15 / 3.5e-14` | `4.2e-16 / 8.7e-15 / 1.1e-14 / 2.7e-15` | `1.3e-07 / 1.9e-07 / 1.0e-06` |
-| `H2O` Full Default (`embed=256, K=16, R=16`) | `805,026` | `1.5e-14 / 1.5e-13 / 1.6e-13 / 3.9e-13` | `1.5e-14 / 2.1e-13 / 4.0e-13 / 2.4e-13` | `1.1e-06 / 3.1e-05 / 3.2e-05` |
+| `H2O` Compact (`embed=256, hd=16, dense=(1,3), K=16, R=16`) | `805,026` | `1.5e-14 / 1.5e-13 / 1.6e-13 / 3.9e-13` | `1.5e-14 / 2.1e-13 / 4.0e-13 / 2.4e-13` | `1.1e-06 / 3.1e-05 / 3.2e-05` |
 | `CH4` Multi-Chunk `KFAC / SPRING / HF-MSE / Metric` | `22,562` | Reference | `O=3.0e-13, KFAC=5.5e-13, MSE=1.8e-15, pre=2.8e-17` | `O=2.7e-05, KFAC=4.4e-05, MSE=1.9e-08` |
 
 ---
 
 ## 5. Production Benchmark Results (Single RTX 4090 24 GB)
 
-All molecules trained with `bs = 4096`, `200k` KFAC steps (`30` MCMC steps/iter), `2.05M` evaluation samples, default NodusFormer hyperparameters (`L=4, embed_dim=256, H=4, heads_dim=16, qk_dim=8, K=16, R=16, dense_steps=(1,3)`):
+All molecules trained with `bs = 4096`, `200k` KFAC steps (`30` MCMC steps/iter), `2.05M` evaluation samples, compact NodusFormer hyperparameters (`L=4, embed_dim=256, H=4, heads_dim=16, qk_dim=8, K=16, R=16, dense_steps=(1,3)`):
 
 | Molecule | $N_e$ | NodusFormer $E$ (Ha) | $\Delta E$ vs CCSD(T) (mHa) | $\Delta E$ vs Psiformer S (mHa) | Peak VRAM |
 |---|---:|---:|---:|---:|---:|

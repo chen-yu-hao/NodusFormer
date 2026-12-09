@@ -28,10 +28,10 @@ struct NodusFormerConfig {
   std::size_t num_layers = 4;
   std::size_t embed_dim = 256;
   std::size_t num_heads = 4;
-  std::size_t heads_dim = 16;   ///< Value dim per head (`many_body_dim = num_heads * heads_dim`)
+  std::size_t heads_dim = 64;   ///< Value dim per head (`many_body_dim = num_heads * heads_dim`)
   std::size_t qk_dim = 8;       ///< Query/key dim per head
   std::vector<std::size_t> mlp_hidden_dims{256};
-  std::optional<std::vector<std::size_t>> dense_steps;  ///< Unset derives the schedule from the depth.
+  std::optional<std::vector<std::size_t>> dense_steps;  ///< Unset derives `{1, ..., num_layers - 1}` (`{1, 2, 3}` for `num_layers = 4`).
   bool use_layer_norm = true;   ///< Analytic RMSNorm on 1e and many-body streams
 
   std::size_t lowrank_rank = 16;
@@ -178,7 +178,7 @@ class NodusFormerWavefunction final : public Wavefunction {
     std::vector<std::size_t> active_spin_offsets;
     std::size_t num_states = 1;
     std::size_t k_tot = 16;
-    std::size_t many_body_dim = 64;
+    std::size_t many_body_dim = 256;
     std::vector<std::size_t> dense_steps;
 
     AttnL0Ref attn_l0;

@@ -202,10 +202,10 @@ struct NodusFormerArchConfig {
   int num_layers = 4;
   int embed_dim = 256;
   int num_heads = 4;
-  int heads_dim = 16;
+  int heads_dim = 64;
   int qk_dim = 8;
   std::vector<int> mlp_hidden_dims{256};
-  std::optional<std::vector<int>> dense_steps;  ///< Unset derives the schedule from the depth.
+  std::optional<std::vector<int>> dense_steps;  ///< Unset derives `{1, ..., num_layers - 1}` (`{1, 2, 3}` for `num_layers = 4`).
   bool use_layer_norm = true;
   int lowrank_rank = 16;
   bool use_neural_pair_jastrow = true;

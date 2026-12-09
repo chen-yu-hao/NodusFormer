@@ -701,7 +701,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              return h;
            }),
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
-           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 64, py::arg("qk_dim") = 8,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
            py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
            py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
@@ -1662,7 +1662,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              return std::make_shared<net::NodusFormerWavefunction>(sys, c, seed);
            }),
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
-           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 64, py::arg("qk_dim") = 8,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
            py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
            py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
