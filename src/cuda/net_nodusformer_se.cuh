@@ -4191,7 +4191,7 @@ void eval_single_electron_batch_impl(
                 d_r_ae, d_P_base, v_active, d_a1e_base, d_M_base_f64);
 
         if (use_lemma) {
-          constexpr double kCondLimit = std::is_same_v<T, float> ? 1.0e3 : 1.0e5;
+          constexpr double kCondLimit = std::is_same_v<T, float> ? 5.0e4 : 1.0e5;
           launch_se_fp64_slogdet_inv_cond(
               ctx, arena, B_c * K, ne, d_M_base_f64, kCondLimit,
               d_signs_base, d_logdets_base, d_Minv_f64, d_det_bad);
@@ -4717,8 +4717,8 @@ void eval_single_electron_batch_impl(
             FERMINET_CUDA_CHECK(cudaMemsetAsync(d_move_fb, 0, Q_c * sizeof(std::uint8_t), ctx.stream()));
             FERMINET_CUDA_CHECK(cudaMemsetAsync(d_move_fb_cnt, 0, sizeof(unsigned int), ctx.stream()));
           }
-          constexpr double kMaxCLimit = std::is_same_v<T, float> ? 1.0e3 : 1.0e5;
-          constexpr double kMinPivRatio = std::is_same_v<T, float> ? 1.0e-4 : 1.0e-7;
+          constexpr double kMaxCLimit = std::is_same_v<T, float> ? 5.0e4 : 1.0e5;
+          constexpr double kMinPivRatio = std::is_same_v<T, float> ? 1.0e-6 : 1.0e-7;
 
           const dim3 wt_grid(static_cast<unsigned int>(K), static_cast<unsigned int>(N_wtiles));
           auto launch_lemma = [&](auto rank_tag, auto smem_tag) {
