@@ -1927,6 +1927,154 @@ int main() {
       verify_checkpoint_case<double>(ctx, ne2_20e, cfg_w96_pm, 4, 1e-10, "20e-wide-hd96-PM-F64");
     }
   }
+
+  // 8) Production default `H=4, qk_dim=8, heads_dim=64 (d_a=256), dense_steps=(1,2,3), k=8, r=16`
+  //    parity across compact L0 + compact dense attn + exact 3x-FP16 (kBM=32/64, FuseOlr) +
+  //    Ozaki-II 16-mod FP64 + wide hd=64 attn bwd + JetTape + noLN + metric_chol_LT!
+  {
+    SystemSpec ch4_10e;
+    ch4_10e.ndim = 3;
+    ch4_10e.atoms = {
+        Atom("C", 6, {0.0, 0.0, 0.0}),
+        Atom("H", 1, {+1.19, +1.19, +1.19}),
+        Atom("H", 1, {+1.19, -1.19, -1.19}),
+        Atom("H", 1, {-1.19, +1.19, -1.19}),
+        Atom("H", 1, {-1.19, -1.19, +1.19}),
+    };
+    ch4_10e.nspins = {5, 5};
+
+    SystemSpec c2h4_16e;
+    c2h4_16e.ndim = 3;
+    c2h4_16e.atoms = {
+        Atom("C", 6, {0.0, 0.0, -1.26}),
+        Atom("C", 6, {0.0, 0.0, +1.26}),
+        Atom("H", 1, {0.0, +1.75, -2.32}),
+        Atom("H", 1, {0.0, -1.75, -2.32}),
+        Atom("H", 1, {0.0, +1.75, +2.32}),
+        Atom("H", 1, {0.0, -1.75, +2.32}),
+    };
+    c2h4_16e.nspins = {8, 8};
+
+    auto check_prod_c256 = [&](const SystemSpec& sys_in, bool use_ln, bool use_nj, bool with_metric,
+                               const char* label) {
+      NodusFormerConfig cfg;
+      cfg.determinants = 8;
+      cfg.num_layers = 4;
+      cfg.embed_dim = 256;
+      cfg.num_heads = 4;
+      cfg.qk_dim = 8;
+      cfg.heads_dim = 64;
+      cfg.mlp_hidden_dims = {256};
+      cfg.dense_steps = {1, 2, 3};
+      cfg.use_layer_norm = use_ln;
+      cfg.lowrank_rank = 16;
+      cfg.use_neural_pair_jastrow = use_nj;
+      cfg.jastrow = JastrowKind::kSimpleEE;
+
+      const std::size_t B = 4;
+      const std::size_t N = sys_in.num_electrons();
+      const std::size_t D = 3 * N;
+      core::Arena arena(128 * 1024 * 1024);
+      NodusFormerWavefunction cpu_wf(sys_in, cfg, 73);
+      std::vector<double> h_R = make_walkers(sys_in, B, 20261209ULL);
+      std::vector<double> h_M;
+      if (with_metric) {
+        h_M.assign(B * N * 9, 0.0);
+        for (std::size_t b = 0; b < B; ++b) {
+          for (std::size_t e = 0; e < N; ++e) {
+            double* L = h_M.data() + (b * N + e) * 9;
+            L[0] = 1.05; L[4] = 0.96; L[8] = 1.02;
+            L[1] = 0.04; L[2] = -0.03; L[5] = 0.02;
+          }
+        }
+      }
+
+      std::vector<double> cl(B), cg(B * D), clap(B);
+      for (std::size_t b = 0; b < B; ++b) {
+        const double* mb = with_metric ? (h_M.data() + b * N * 9) : nullptr;
+        const JetEvalResult jr =
+            cpu_wf.eval_jet(core::ConstMatrixView(h_R.data() + b * D, N, 3), cg.data() + b * D,
+                            nullptr, arena, mb);
+        cl[b] = jr.psi.log_abs;
+        clap[b] = jr.lap_log_abs;
+      }
+
+      // FP64 check (< 1e-11 vs CPU!)
+      {
+        GpuNodusFormer<double> wf64(ctx, cpu_wf);
+        DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+        DeviceBuffer<double> d_M(with_metric ? B * N * 9 : 1);
+        d_R.upload(h_R.data(), B * D, ctx.stream());
+        if (with_metric) d_M.upload(h_M.data(), B * N * 9, ctx.stream());
+        wf64.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data(),
+                            with_metric ? d_M.data() : nullptr);
+        const auto gl = download_as_double(ctx, d_l);
+        const auto gg = download_as_double(ctx, d_g);
+        const auto glap = download_as_double(ctx, d_lap);
+        const double el = max_rel_or_abs_diff(gl.data(), cl.data(), B);
+        const double eg = max_rel_or_abs_diff(gg.data(), cg.data(), B * D);
+        const double elap = max_rel_or_abs_diff(glap.data(), clap.data(), B);
+        std::printf("[GPU-PROD-C256 F64 %-16s] log=%.2e grad=%.2e lap=%.2e\n", label, el, eg, elap);
+        CHECK_COND(el < 1e-11, std::string("ProdC256-F64-") + label + " log");
+        CHECK_COND(eg < 1e-10, std::string("ProdC256-F64-") + label + " grad");
+        CHECK_COND(elap < 1e-10, std::string("ProdC256-F64-") + label + " lap");
+      }
+
+      // FP32 check (exact 3x-FP16 + FuseOlr!)
+      {
+        NodusFormerWavefunction cpu_q = cpu_wf;
+        std::vector<double> pq(cpu_q.params_data(), cpu_q.params_data() + cpu_q.num_params());
+        quantize_to_fp32(pq);
+        cpu_q.set_params(pq.data());
+        std::vector<double> rq = h_R;
+        quantize_to_fp32(rq);
+        std::vector<double> mq = h_M;
+        if (with_metric) quantize_to_fp32(mq);
+        std::vector<double> clq(B), cgq(B * D), clapq(B);
+        for (std::size_t b = 0; b < B; ++b) {
+          const double* mb = with_metric ? (mq.data() + b * N * 9) : nullptr;
+          const JetEvalResult jr =
+              cpu_q.eval_jet(core::ConstMatrixView(rq.data() + b * D, N, 3), cgq.data() + b * D,
+                             nullptr, arena, mb);
+          clq[b] = jr.psi.log_abs;
+          clapq[b] = jr.lap_log_abs;
+        }
+        GpuNodusFormer<float> wf32(ctx, cpu_q);
+        const auto rq_f = cast_vec<float>(rq);
+        DeviceBuffer<float> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+        DeviceBuffer<float> d_M(with_metric ? B * N * 9 : 1);
+        d_R.upload(rq_f.data(), B * D, ctx.stream());
+        if (with_metric) {
+          const auto mq_f = cast_vec<float>(mq);
+          d_M.upload(mq_f.data(), B * N * 9, ctx.stream());
+        }
+        wf32.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data(),
+                            with_metric ? d_M.data() : nullptr);
+        const auto gl = download_as_double(ctx, d_l);
+        const auto gg = download_as_double(ctx, d_g);
+        const auto glap = download_as_double(ctx, d_lap);
+        const double el = max_rel_or_abs_diff(gl.data(), clq.data(), B);
+        const double eg = max_rel_or_abs_diff(gg.data(), cgq.data(), B * D);
+        const double elap = max_rel_or_abs_diff(glap.data(), clapq.data(), B);
+        std::printf("[GPU-PROD-C256 F32 %-16s] log=%.2e grad=%.2e lap=%.2e\n", label, el, eg, elap);
+        CHECK_COND(el < 5e-4, std::string("ProdC256-F32-") + label + " log");
+        CHECK_COND(eg < 5e-3, std::string("ProdC256-F32-") + label + " grad");
+        CHECK_COND(elap < 5e-3, std::string("ProdC256-F32-") + label + " lap");
+      }
+
+      // JetTape + wide hd=64 attn bwd check (when !with_metric)
+      if (!with_metric) {
+        verify_checkpoint_case<double>(ctx, sys_in, cfg, B, 1e-10,
+                                       std::string("prod-c256-") + label + "-F64");
+        verify_checkpoint_case<float>(ctx, sys_in, cfg, B, 5e-3,
+                                      std::string("prod-c256-") + label + "-F32");
+      }
+    };
+
+    check_prod_c256(ch4_10e, true, true, false, "CH4-LN-NJ");
+    check_prod_c256(ch4_10e, false, false, true, "CH4-noLN-M");
+    check_prod_c256(c2h4_16e, true, true, false, "C2H4-LN-NJ");
+  }
   if (g_failures > 0) {
     std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";
     return 1;
