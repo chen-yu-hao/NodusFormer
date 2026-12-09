@@ -2074,6 +2074,128 @@ int main() {
     check_prod_c256(ch4_10e, true, true, false, "CH4-LN-NJ");
     check_prod_c256(ch4_10e, false, false, true, "CH4-noLN-M");
     check_prod_c256(c2h4_16e, true, true, false, "C2H4-LN-NJ");
+
+    // 8b) PR #30 default `det=16, rank=16, hd=64, dense=(1,2,3)` (`N_olr=256 FuseOlr + FuseWqa`),
+    //     `bias_orbitals=true`, `CUDA Graph` replay + weight-update safety, `C_ccecp 4e`, and
+    //     explicit `NaN` propagation in BOTH FP32 (`3x-FP16`) and FP64 (`Ozaki-II`).
+    auto check_v2_features = [&](const SystemSpec& sys_in, bool bias_orb, const char* label) {
+      NodusFormerConfig cfg;  // PR #30 defaults: det=16, rank=16, hd=64, dense=(1,2,3)
+      cfg.bias_orbitals = bias_orb;
+      const std::size_t B = 4;
+      const std::size_t N = sys_in.num_electrons();
+      const std::size_t D = 3 * N;
+      core::Arena arena(128 * 1024 * 1024);
+      NodusFormerWavefunction cpu_wf(sys_in, cfg, 91);
+      std::vector<double> h_R = make_walkers(sys_in, B, 20261210ULL);
+      std::vector<double> cl(B), cg(B * D), clap(B);
+      for (std::size_t b = 0; b < B; ++b) {
+        const JetEvalResult jr =
+            cpu_wf.eval_jet(core::ConstMatrixView(h_R.data() + b * D, N, 3), cg.data() + b * D,
+                            nullptr, arena);
+        cl[b] = jr.psi.log_abs;
+        clap[b] = jr.lap_log_abs;
+      }
+
+      // FP64: 3 calls (eager -> capture -> graph replay) + weight update under graph replay!
+      {
+        GpuNodusFormer<double> wf64(ctx, cpu_wf);
+        DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+        d_R.upload(h_R.data(), B * D, ctx.stream());
+        for (int rep = 0; rep < 3; ++rep) {
+          wf64.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+        }
+        const auto gl = download_as_double(ctx, d_l);
+        const auto gg = download_as_double(ctx, d_g);
+        const auto glap = download_as_double(ctx, d_lap);
+        const double el = max_rel_or_abs_diff(gl.data(), cl.data(), B);
+        const double eg = max_rel_or_abs_diff(gg.data(), cg.data(), B * D);
+        const double elap = max_rel_or_abs_diff(glap.data(), clap.data(), B);
+        std::printf("[GPU-V2-DEF16 F64 %-16s] log=%.2e grad=%.2e lap=%.2e\n", label, el, eg, elap);
+        CHECK_COND(el < 1e-11, std::string("V2Def16-F64-") + label + " log");
+        CHECK_COND(eg < 1e-10, std::string("V2Def16-F64-") + label + " grad");
+        CHECK_COND(elap < 1e-10, std::string("V2Def16-F64-") + label + " lap");
+
+        // Verify NaN coordinate propagates as NaN (never silently zeroed by Ozaki-II!)
+        std::vector<double> h_R_nan = h_R;
+        h_R_nan[0] = std::numeric_limits<double>::quiet_NaN();
+        d_R.upload(h_R_nan.data(), B * D, ctx.stream());
+        wf64.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+        const auto nl = download_as_double(ctx, d_l);
+        const auto nlap = download_as_double(ctx, d_lap);
+        CHECK_COND(std::isnan(nl[0]) && std::isnan(nlap[0]),
+                   std::string("V2Def16-F64-") + label + " NaN propagation");
+        CHECK_COND(std::isfinite(nl[1]) && std::isfinite(nlap[1]),
+                   std::string("V2Def16-F64-") + label + " finite walker unaffected");
+      }
+
+      // FP32: 3 calls (graph replay) + weight update parity + NaN propagation!
+      {
+        NodusFormerWavefunction cpu_q = cpu_wf;
+        std::vector<double> pq(cpu_q.params_data(), cpu_q.params_data() + cpu_q.num_params());
+        quantize_to_fp32(pq);
+        cpu_q.set_params(pq.data());
+        std::vector<double> rq = h_R;
+        quantize_to_fp32(rq);
+        std::vector<double> clq(B), cgq(B * D), clapq(B);
+        for (std::size_t b = 0; b < B; ++b) {
+          const JetEvalResult jr =
+              cpu_q.eval_jet(core::ConstMatrixView(rq.data() + b * D, N, 3), cgq.data() + b * D,
+                             nullptr, arena);
+          clq[b] = jr.psi.log_abs;
+          clapq[b] = jr.lap_log_abs;
+        }
+        GpuNodusFormer<float> wf32(ctx, cpu_q);
+        const auto rq_f = cast_vec<float>(rq);
+        DeviceBuffer<float> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+        d_R.upload(rq_f.data(), B * D, ctx.stream());
+        for (int rep = 0; rep < 3; ++rep) {
+          wf32.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+        }
+        const auto gl = download_as_double(ctx, d_l);
+        const auto gg = download_as_double(ctx, d_g);
+        const auto glap = download_as_double(ctx, d_lap);
+        const double el = max_rel_or_abs_diff(gl.data(), clq.data(), B);
+        const double eg = max_rel_or_abs_diff(gg.data(), cgq.data(), B * D);
+        const double elap = max_rel_or_abs_diff(glap.data(), clapq.data(), B);
+        std::printf("[GPU-V2-DEF16 F32 %-16s] log=%.2e grad=%.2e lap=%.2e\n", label, el, eg, elap);
+        CHECK_COND(el < 5e-4, std::string("V2Def16-F32-") + label + " log");
+        CHECK_COND(eg < 5e-3, std::string("V2Def16-F32-") + label + " grad");
+        CHECK_COND(elap < 5e-3, std::string("V2Def16-F32-") + label + " lap");
+
+        // Parameter update under active CUDA Graph must immediately reflect updated weights!
+        std::vector<double> pq2 = pq;
+        for (std::size_t k = 0; k < pq2.size(); k += 17) pq2[k] += 0.02;
+        quantize_to_fp32(pq2);
+        cpu_q.set_params(pq2.data());
+        wf32.upload_params(ctx, pq2.data());
+        wf32.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+        const auto gl2 = download_as_double(ctx, d_l);
+        const JetEvalResult jr2 =
+            cpu_q.eval_jet(core::ConstMatrixView(rq.data(), N, 3), cgq.data(), nullptr, arena);
+        const double el2 = max_rel_or_abs_diff(&gl2[0], &jr2.psi.log_abs, 1);
+        CHECK_COND(el2 < 5e-4, std::string("V2Def16-F32-") + label + " graph param-update parity");
+
+        // NaN propagation in 3x-FP16 TC path
+        std::vector<float> rq_nan = rq_f;
+        rq_nan[0] = std::numeric_limits<float>::quiet_NaN();
+        d_R.upload(rq_nan.data(), B * D, ctx.stream());
+        wf32.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+        const auto nl = download_as_double(ctx, d_l);
+        const auto nlap = download_as_double(ctx, d_lap);
+        CHECK_COND(std::isnan(nl[0]) && std::isnan(nlap[0]),
+                   std::string("V2Def16-F32-") + label + " NaN propagation");
+        CHECK_COND(std::isfinite(nl[1]) && std::isfinite(nlap[1]),
+                   std::string("V2Def16-F32-") + label + " finite walker unaffected");
+      }
+    };
+
+    SystemSpec c_4e;
+    c_4e.ndim = 3;
+    c_4e.nspins = {2, 2};
+    c_4e.atoms = {Atom("C", 4, {0.0, 0.0, 0.0})};
+    check_v2_features(c2h4_16e, false, "C2H4-def16");
+    check_v2_features(c2h4_16e, true, "C2H4-def16-bias");
+    check_v2_features(c_4e, false, "C4e-def16");
   }
   if (g_failures > 0) {
     std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";
