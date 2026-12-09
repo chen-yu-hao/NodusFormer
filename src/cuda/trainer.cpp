@@ -1518,20 +1518,73 @@ double GpuTrainer<T>::run_mcmc_step(std::uint64_t step_idx,
 }
 
 template <typename T>
-void GpuTrainer<T>::burn_in(int steps) {
-  initialize();
-  const int n = (steps >= 0) ? steps : cfg_.mcmc.burn_in;
-  if (n <= 0 || t_ > 0) return;
+void GpuTrainer<T>::run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label) {
+  if (n <= 0) return;
   const auto t0 = Clock::now();
   double pm = 0.0;
   for (int i = 0; i < n; ++i) {
-    pm = run_mcmc_step(0xB000000ULL + static_cast<std::uint64_t>(i), /*should_adapt=*/true,
+    pm = run_mcmc_step(seed_base + static_cast<std::uint64_t>(i), /*should_adapt=*/true,
                        /*reuse_cached_psi=*/(i > 0));
   }
   ctx_.synchronize();
   if (opts_.verbose) {
-    std::printf("[gpu_trainer] burn-in: %d sweeps, pmove = %.3f, width = %.4f (%.2f s)\n", n, pm,
+    std::printf("[gpu_trainer] %s: %d sweeps, pmove = %.3f, width = %.4f (%.2f s)\n", label, n, pm,
                 mcmc_width(), ms_since(t0) / 1e3);
+  }
+}
+
+template <typename T>
+void GpuTrainer<T>::burn_in(int steps) {
+  initialize();
+  const int n = (steps >= 0) ? steps : cfg_.mcmc.burn_in;
+  if (steps > 0) pending_restore_burn_in_ = 0;
+  if (n <= 0 || (steps < 0 && t_ > 0)) return;
+  run_burn_in_sweeps(n, 0xB000000ULL, "burn-in");
+}
+
+template <typename T>
+void GpuTrainer<T>::warmup_curvature(int steps) {
+  initialize();
+  pending_restore_warmup_steps_ = 0;
+  if (steps <= 0 || spinor_wf_ || (!kfac_ && !kspring_ && !ekspring_)) return;
+  const auto t0 = Clock::now();
+  const std::size_t B = cfg_.batch_size;
+  if (B == 0) return;
+  FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_weights_.data(), 0, B * sizeof(T), ctx_.stream()));
+  double pm = 0.0;
+  for (int s = 0; s < steps; ++s) {
+    pm = run_mcmc_step(0xC000000ULL + static_cast<std::uint64_t>(s), /*should_adapt=*/true,
+                       /*reuse_cached_psi=*/(s > 0 || sampler_state_.cache_valid));
+    wf_->eval_param_grad_batch(ctx_, B, d_R_.data(), d_grad_weights_.data(), d_grad_.data(),
+                               nullptr, &kfac_stats_);
+    const auto kfac_inputs = make_kfac_inputs<T>(kfac_stats_);
+    if (kfac_) {
+      kfac_->update_ema(ctx_, kfac_inputs, cfg_.optim.kfac.cov_ema_decay);
+    } else if (kspring_) {
+      kspring_->curvature().update_ema(ctx_, kfac_inputs, cfg_.optim.kspring.cov_ema_decay);
+    } else if (ekspring_) {
+      ekspring_->warmup_curvature(ctx_, kfac_inputs, /*refresh_eigenbases=*/(s + 1 == steps));
+    }
+  }
+  ctx_.synchronize();
+  if (opts_.verbose) {
+    std::printf("[gpu_trainer] curvature warmup (%s): %d steps, pmove = %.3f, width = %.4f (%.2f s)\n",
+                opt_type_.c_str(), steps, pm, mcmc_width(), ms_since(t0) / 1e3);
+  }
+}
+
+template <typename T>
+void GpuTrainer<T>::run_pending_restore_warmup() {
+  if (pending_restore_burn_in_ <= 0 && pending_restore_warmup_steps_ <= 0) return;
+  const int b_steps = pending_restore_burn_in_;
+  const int w_steps = pending_restore_warmup_steps_;
+  pending_restore_burn_in_ = 0;
+  pending_restore_warmup_steps_ = 0;
+  if (b_steps > 0) {
+    run_burn_in_sweeps(b_steps, 0xB500000ULL, "restore burn-in");
+  }
+  if (w_steps > 0) {
+    warmup_curvature(w_steps);
   }
 }
 
@@ -1651,6 +1704,7 @@ void GpuTrainer<T>::evaluate_relativistic_observables_gpu(std::uint64_t step_idx
 template <typename T>
 train::TrainStepStats GpuTrainer<T>::step() {
   initialize();
+  run_pending_restore_warmup();
   const auto t_step0 = Clock::now();
   const std::uint64_t step_idx = static_cast<std::uint64_t>(t_);
   const std::size_t B = cfg_.batch_size;
@@ -2659,6 +2713,7 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
   p.params = download_params();
   p.mcmc_width = mcmc_width();
   p.optimizer_type = opt_type_;
+  p.sampler_kernel = lower(cfg_.mcmc.kernel);
 
   auto put = [&p](const std::string& name, const std::vector<double>& v) {
     if (v.empty()) return;
@@ -2720,7 +2775,8 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
     throw std::logic_error("restore_checkpoint requires an initialized GpuTrainer");
   }
   const ferminet::opt::RestoreOutcome r =
-      ferminet::opt::load_checkpoint_npz(npz_path, cfg_.batch_size, opt_type_, wf_->num_params());
+      ferminet::opt::load_checkpoint_npz(npz_path, cfg_.batch_size, opt_type_, wf_->num_params(),
+                                         lower(cfg_.mcmc.kernel));
   if (!r.restored) return false;
   const auto& p = r.payload;
   const std::size_t P = wf_->num_params();
@@ -2801,11 +2857,29 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       ekspring_->upload_state(ctx_, st);
     }
   }
+  const bool has_kfac_curv = (!spinor_wf_) && (kfac_ || kspring_ || ekspring_);
+  pending_restore_burn_in_ =
+      (cfg_.mcmc.restore_burn_in > 0)
+          ? cfg_.mcmc.restore_burn_in
+          : ((cfg_.mcmc.restore_burn_in < 0 && !r.sampler_compatible) ? 30 : 0);
+  pending_restore_warmup_steps_ =
+      (cfg_.optim.restore_warmup_steps > 0)
+          ? (has_kfac_curv ? cfg_.optim.restore_warmup_steps : 0)
+          : ((cfg_.optim.restore_warmup_steps < 0 && !r.opt_state_compatible && has_kfac_curv) ? 10
+                                                                                                : 0);
   ctx_.synchronize();
 
   if (opts_.verbose) {
-    std::printf("[gpu_trainer] restored %s (t_init = %lld, opt_state %s)\n", npz_path.c_str(),
-                static_cast<long long>(t_), r.opt_state_compatible ? "restored" : "reset");
+    std::printf(
+        "[gpu_trainer] restored %s (t_init = %lld, opt_state %s, sampler %s%s)\n",
+        npz_path.c_str(), static_cast<long long>(t_),
+        r.opt_state_compatible ? "restored" : "reset",
+        r.sampler_compatible ? "matched" : "switched",
+        (pending_restore_burn_in_ > 0 || pending_restore_warmup_steps_ > 0)
+            ? (", queued burn_in=" + std::to_string(pending_restore_burn_in_) +
+               " warmup=" + std::to_string(pending_restore_warmup_steps_))
+                  .c_str()
+            : "");
   }
   return true;
 }
@@ -2877,6 +2951,11 @@ vmc::PretrainHistory CudaTrainerRunner::pretrain(int iterations) {
 void CudaTrainerRunner::burn_in(int steps) {
   if (f64_) f64_->burn_in(steps);
   else f32_->burn_in(steps);
+}
+
+void CudaTrainerRunner::warmup_curvature(int steps) {
+  if (f64_) f64_->warmup_curvature(steps);
+  else f32_->warmup_curvature(steps);
 }
 
 train::TrainStepStats CudaTrainerRunner::step() {

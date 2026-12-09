@@ -887,6 +887,19 @@ EkSpringOptimizer::EkSpringOptimizer(EkSpringConfig cfg,
   }
 }
 
+void EkSpringOptimizer::warmup_curvature(std::size_t full_batch_walkers, bool refresh_eigenbases) {
+  if (full_batch_walkers > 0) {
+    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
+  }
+  if (refresh_eigenbases) {
+    if (state_.kfac_diag.size() != estimator_.num_params()) {
+      state_.kfac_diag.assign(estimator_.num_params(), 0.0);
+    }
+    estimator_.update_eigenbases();
+    estimator_.extract_kfac_diag(state_.kfac_diag.data());
+  }
+}
+
 OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     double* params_inout,
     const double* grad_all,

@@ -1236,6 +1236,7 @@ void test_config_checkpoint_and_stats() {
     pay.spins.fill(1.0);
     pay.params = {1.5, -2.5, 3.5, 4.5};
     pay.optimizer_type = "kfac";
+    pay.sampler_kernel = "rwmh";
     core::Tensor<double> vel({4}, false);
     for (int i = 0; i < 4; ++i) vel[i] = 0.1 * (i + 1);
     pay.opt_tensors["velocity"] = vel;
@@ -1246,19 +1247,28 @@ void test_config_checkpoint_and_stats() {
     const std::string found = resolve_restore_checkpoint(tmp_dir, "");
     REQUIRE_TRUE(found == ckpt_file, "find_last_checkpoint discovery");
 
-    // Same optimizer + batch_size=8 -> `opt_state_compatible == true`, `t_init == 43`:
-    const RestoreOutcome r_same = load_checkpoint_npz(found, 8, "kfac", 4);
-    REQUIRE_TRUE(r_same.restored && r_same.t_init == 43 && r_same.opt_state_compatible,
-                 "Checkpoint same-optimizer restore");
+    // Same optimizer + same sampler + batch_size=8 -> compatible == true, `t_init == 43`:
+    const RestoreOutcome r_same = load_checkpoint_npz(found, 8, "kfac", 4, "rwmh");
+    REQUIRE_TRUE(r_same.restored && r_same.t_init == 43 && r_same.opt_state_compatible &&
+                     r_same.sampler_compatible && r_same.payload.sampler_kernel == "rwmh",
+                 "Checkpoint same-optimizer same-sampler restore");
     REQUIRE_NEAR(r_same.payload.mcmc_width, 0.035, 1.0e-15, "Restored mcmc_width");
     REQUIRE_TRUE(max_abs_diff(r_same.payload.params.data(), pay.params.data(), 4) == 0.0,
                  "Restored params exact");
 
-    // Cross-optimizer (`kfac -> spring`) + walker tiling (`8 -> 12`):
-    const RestoreOutcome r_cross = load_checkpoint_npz(found, 12, "spring", 4);
+    // Cross-optimizer (`kfac -> spring`) + cross-sampler (`rwmh -> unr_ghmc`) + walker tiling (`8 -> 12`):
+    const RestoreOutcome r_cross = load_checkpoint_npz(found, 12, "spring", 4, "unr_ghmc");
     REQUIRE_TRUE(r_cross.restored && !r_cross.opt_state_compatible &&
-                     r_cross.payload.positions.dim(0) == 12,
-                 "Checkpoint cross-optimizer warmstart + batch tiling");
+                     !r_cross.sampler_compatible && r_cross.payload.positions.dim(0) == 12,
+                 "Checkpoint cross-optimizer + cross-sampler warmstart + batch tiling");
+
+    // Config keys for restore burn-in & curvature warmup round-trip via JSON:
+    FermiNetConfig rcfg = presets::make_ch4();
+    rcfg.apply_cli_override("mcmc.restore_burn_in=40");
+    rcfg.apply_cli_override("optim.restore_warmup_steps=12");
+    const auto rcfg2 = FermiNetConfig::from_json(rcfg.to_json());
+    REQUIRE_TRUE(rcfg2.mcmc.restore_burn_in == 40 && rcfg2.optim.restore_warmup_steps == 12,
+                 "restore_burn_in and restore_warmup_steps JSON round-trip");
 
     // Streaming `.npy` appender +CsvStatsWriter:
     const std::string npy_stream = tmp_dir + "/energy_matrix.npy";

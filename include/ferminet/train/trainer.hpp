@@ -144,6 +144,9 @@ class Trainer {
   /// MCMC burn-in without parameter updates (`steps < 0` -> `mcmc.burn_in`).
   void burn_in(int steps = -1);
 
+  /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
+  void warmup_curvature(int steps = 10);
+
   /// One full training (or inference, if `optimizer == "none"`) iteration.
   TrainStepStats step();
 
@@ -272,6 +275,9 @@ class Trainer {
   core::Tensor<double> score_matrix_;  ///< Fused SPRING `[B, P]` (reused, zero per-step allocation)
 
   std::int64_t t_ = 0;
+  int pending_restore_burn_in_ = 0;
+  int pending_restore_warmup_steps_ = 0;
+  void run_pending_restore_warmup();
   opt::EwStats ew_{0.1};
   core::ThreadArenaPool pool_;
   std::unique_ptr<opt::CsvStatsWriter> csv_;

@@ -22,6 +22,7 @@ struct CheckpointPayload {
   double mcmc_width = 0.02;
 
   std::string optimizer_type = "none";   ///< `"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"none"`
+  std::string sampler_kernel;            ///< `"legacy"|"rwmh"|"multiscale_rwmh"|"unr_mala"|"unr_ghmc"|...`
   std::map<std::string, core::Tensor<double>> opt_tensors;  ///< Named optimizer state arrays (`opt/*`)
   std::map<std::string, core::Tensor<double>> extra_tensors;///< Optional `sampler/*`, `density/*`, `param_leaf/*`
 };
@@ -31,6 +32,7 @@ struct RestoreOutcome {
   std::int64_t t_init = 0;               ///< `payload.step + 1` (`0` if no checkpoint found)
   bool restored = false;
   bool opt_state_compatible = false;
+  bool sampler_compatible = true;
   std::string checkpoint_path;
 };
 
@@ -58,7 +60,8 @@ void save_checkpoint_npz(const std::string& npz_path, const CheckpointPayload& p
 RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
                                    std::size_t target_batch_size = 0,
                                    const std::string& expected_optimizer = "",
-                                   std::size_t expected_num_params = 0);
+                                   std::size_t expected_num_params = 0,
+                                   const std::string& expected_sampler = "");
 
 /// Periodic wall-clock checkpoint manager (`save_frequency` in minutes + forced final-step save).
 class PeriodicCheckpointer {

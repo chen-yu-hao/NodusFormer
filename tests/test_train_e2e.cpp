@@ -174,6 +174,24 @@ void test_checkpoint_continuity() {
               static_cast<long long>(b.current_step() - 1), next_a.energy, next_b.energy);
   CHECK(std::abs(next_a.energy - next_b.energy) < 1e-10, "continuation mismatch %.3e",
         std::abs(next_a.energy - next_b.energy));
+
+  // Cross-sampler + cross-optimizer restore triggers automatic burn-in + curvature warmup:
+  auto c3 = c;
+  c3.log.restore_path = dir;
+  c3.mcmc.kernel = "unr_ghmc";
+  c3.mcmc.restore_burn_in = 3;
+  c3.optim.optimizer = "ekspring";
+  c3.optim.restore_warmup_steps = 2;
+  c3.optim.ekspring.subsample_size = 32;
+  c3.sync_subconfigs();
+  train::Trainer cross(c3, quiet_opts(22));
+  cross.initialize();
+  const auto cross_e0 = cross.evaluate_energy();
+  CHECK(std::isfinite(cross_e0.first), "cross-restore evaluate_energy non-finite");
+  const auto cross_s = cross.step();
+  CHECK(cross_s.finite && cross.current_step() == 6,
+        "cross-restore warmup step failed (step=%lld, E=%.6f)",
+        static_cast<long long>(cross.current_step()), cross_s.energy);
   std::filesystem::remove_all(dir);
 }
 

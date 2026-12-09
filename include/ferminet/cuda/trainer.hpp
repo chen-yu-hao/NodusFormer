@@ -116,6 +116,8 @@ class GpuTrainer {
 
   vmc::PretrainHistory pretrain(int iterations = -1);
   void burn_in(int steps = -1);
+  /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
+  void warmup_curvature(int steps = 10);
   train::TrainStepStats step();
   std::vector<train::TrainStepStats> run(
       std::int64_t num_steps = -1,
@@ -173,6 +175,8 @@ class GpuTrainer {
                        bool should_adapt,
                        bool reuse_cached_psi,
                        double* spin_pmove_out = nullptr);
+  void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
+  void run_pending_restore_warmup();
   void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
                                              bool grad_cached,
                                              train::TrainStepStats& st);
@@ -273,6 +277,8 @@ class GpuTrainer {
   bool ema_initialized_ = false;
 
   std::int64_t t_ = 0;
+  int pending_restore_burn_in_ = 0;
+  int pending_restore_warmup_steps_ = 0;
   ferminet::opt::EwStats ew_{0.1};
   std::unique_ptr<ferminet::opt::CsvStatsWriter> csv_;
   std::unique_ptr<ferminet::opt::PeriodicCheckpointer> ckpt_;
@@ -301,6 +307,8 @@ class CudaTrainerRunner {
 
   vmc::PretrainHistory pretrain(int iterations = -1);
   void burn_in(int steps = -1);
+  /// Frozen-parameter curvature EMA warmup (`steps` MCMC sweeps + Kronecker Fisher EMA accumulation).
+  void warmup_curvature(int steps = 10);
   train::TrainStepStats step();
   std::vector<train::TrainStepStats> run(
       std::int64_t num_steps = -1,

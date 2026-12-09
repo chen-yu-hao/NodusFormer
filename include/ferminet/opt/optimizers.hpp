@@ -662,6 +662,10 @@ class EkSpringOptimizer {
   EkSpringState& state() noexcept { return state_; }
   const EkSpringState& state() const noexcept { return state_; }
 
+  /// Frozen-parameter curvature EMA warmup (finalizes accumulated KFAC stats & optionally refreshes
+  /// eigenbases without modifying parameters or advancing `state_.step`).
+  void warmup_curvature(std::size_t full_batch_walkers, bool refresh_eigenbases);
+
  private:
   EkSpringConfig cfg_;
   KfacCurvatureEstimator estimator_;

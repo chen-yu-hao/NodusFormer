@@ -7089,6 +7089,19 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
 }
 
 template <typename T>
+void GpuEkSpringOptimizer<T>::warmup_curvature(CudaContext& ctx,
+                                               const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+                                               bool refresh_eigenbases) {
+  if (!kfac_inputs.empty()) {
+    curv_.update_ema(ctx, kfac_inputs, cfg_.cov_ema_decay);
+  }
+  if (refresh_eigenbases) {
+    curv_.update_eigenbases(ctx);
+    curv_.extract_kfac_diag(ctx, d_kfac_diag_.data());
+  }
+}
+
+template <typename T>
 void GpuEkSpringOptimizer<T>::upload_state(CudaContext& ctx,
                                            const ferminet::opt::EkSpringState& host_state) {
   const std::size_t P = host_state.velocity.size();
