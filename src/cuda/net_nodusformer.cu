@@ -5953,15 +5953,104 @@ void GpuNodusFormer<T>::set_spins(CudaContext& ctx, std::vector<double> spins) {
 // 1. Primal Batched Evaluation (`eval_log_psi_batch`) + 2-Slot Zero-Copy CUDA Graph!
 // =============================================================================
 
+namespace {
+template <typename T>
+__global__ void gather_moved_features(std::size_t count, std::size_t ne, std::size_t width,
+                                      int electron, const int2* indices, const T* full, T* moved) {
+  const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count * width) return;
+  const auto b = i / width;
+  const auto e = indices ? indices[b].y : electron;
+  moved[i] = full[(b * ne + e) * width + i % width];
+}
+
+template <typename T>
+__global__ void assemble_trial_layer(std::size_t count, std::size_t ne, std::size_t width,
+                                     std::size_t offset, int electron, const int2* indices,
+                                     const T* base, const T* moved, T* full) {
+  const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count * ne * width) return;
+  const auto row = i / width;
+  const auto b = row / ne;
+  const auto parent = indices ? static_cast<std::size_t>(indices[b].x) : offset + b;
+  const auto e = indices ? indices[b].y : electron;
+  full[i] = row % ne == static_cast<std::size_t>(e) ? moved[b*width + i%width]
+              : base[(parent*ne + row%ne)*width + i%width];
+}
+
+template <typename T>
+__global__ void commit_trial_layers(std::size_t count, std::size_t batch, std::size_t ne,
+                                    std::size_t width, int electron, const std::uint8_t* mask,
+                                    const T* moved, T* base) {
+  const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count && mask[(i / width) % batch])
+    base[((i / width) * ne + electron) * width + i % width] = moved[i];
+}
+}  // namespace
+
+template <typename T>
+struct GpuNodusFormer<T>::ElectronTrials final : GpuElectronTrials<T> {
+  const GpuNodusFormer& wf;
+  const std::size_t batch;
+  DeviceBuffer<T> layers, moved;
+  int pending = -1;
+
+  ElectronTrials(const GpuNodusFormer& model, std::size_t b)
+      : wf(model), batch(b), layers(b * model.sys_.num_electrons() * model.cfg_.embed_dim *
+                                    model.cfg_.num_layers) {}
+
+  void run(CudaContext& ctx, std::size_t count, const T* r, int e, const int2* indices,
+           T* sign, T* log_abs) {
+    wf.walker_chunks(ctx, count, wf.log_psi_chunk_size_, wf.Forward, 0,
+                     [&](std::size_t offset, std::size_t n) {
+      wf.eval_log_psi_chunk_impl(ctx, ctx.arena(), n, r + offset * wf.sys_.coord_dim(),
+                                 sign ? sign + offset : nullptr, log_abs ? log_abs + offset : nullptr,
+                                 this, offset, e, indices ? indices + offset : nullptr);
+    });
+  }
+
+  void evaluate(CudaContext& ctx, std::size_t count, const T* r, int e, const int2* indices,
+                T* sign, T* log_abs) override {
+    pending = -1;
+    if (!indices) {
+      if (count != batch || e < 0 || static_cast<std::size_t>(e) >= wf.sys_.num_electrons())
+        throw std::invalid_argument("invalid single-electron proposal batch");
+      moved.resize(batch * wf.cfg_.embed_dim * wf.cfg_.num_layers);
+    }
+    run(ctx, count, r, e, indices, sign, log_abs);
+    if (!indices) pending = e;
+  }
+
+  void accept(CudaContext& ctx, const std::uint8_t* mask) override {
+    if (pending < 0) throw std::logic_error("no committable single-electron proposal");
+    commit_trial_layers<<<(moved.size()+255)/256,256,0,ctx.stream()>>>(
+        moved.size(), batch, wf.sys_.num_electrons(), wf.cfg_.embed_dim, pending, mask,
+        moved.data(), layers.data());
+    pending = -1;
+  }
+};
+
+template <typename T>
+std::unique_ptr<GpuElectronTrials<T>> GpuNodusFormer<T>::begin_electron_trials(
+    CudaContext& ctx, std::size_t batch, const T* positions) const {
+  auto trials = std::make_unique<ElectronTrials>(*this, batch);
+  trials->run(ctx, batch, positions, -1, nullptr, nullptr, nullptr);
+  return trials;
+}
+
 template <typename T>
 void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
                                                 DeviceArena& arena,
                                                 std::size_t B_c,
                                                 const T* d_R_c,
                                                 T* d_sign_c,
-                                                T* d_log_abs_c) const {
+                                                T* d_log_abs_c, ElectronTrials* trials,
+                                                std::size_t offset, int electron, const int2* indices) const {
   DeviceArenaScope scope(arena);
   const std::size_t ne = sys_.num_electrons();
+  const bool preparing = trials && electron < 0 && !indices;
+  const bool proposal = trials && !preparing;
+  const auto rows = proposal ? B_c : B_c * ne;
   const std::size_t na = sys_.num_atoms();
   const std::size_t n_upairs = (ne * (ne - 1)) / 2;
   const std::size_t d_in = lay_.feat_spec.d1_in + 1;
@@ -5997,7 +6086,7 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
     {
       DeviceArenaScope backbone_scope(arena);
       DeviceMatrixView<T> g0 =
-          (cfg_.num_layers > 0) ? make_device_arena_matrix<T>(arena, B_c * ne, d_g) : g;
+          (cfg_.num_layers > 0) ? make_device_arena_matrix<T>(arena, rows, d_g) : g;
       {
         DeviceArenaScope feat_scope(arena);
         DeviceMatrixView<T> feat = make_device_arena_matrix<T>(arena, B_c * ne, d_in);
@@ -6017,13 +6106,19 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
                   B_c, detail::GpuFeatureParams::from_spec(lay_.feat_spec), d_ae, d_r_ae,
                   d_spins_.data(), feat.data());
         }
+        if (proposal) {
+          auto moved = make_device_arena_matrix<T>(arena, rows, d_in);
+          gather_moved_features<<<(rows*d_in+255)/256,256,0,ctx.stream()>>>(
+              B_c, ne, d_in, electron, indices, feat.data(), moved.data());
+          feat = moved;
+        }
         blas::gemm<T>(ctx, feat, ConstDeviceMatrixView<T>(P + lay_.embed.off_w, d_in, d_g), g0);
       }
 
       // Unordered-pair RBFs + single fused projection for ALL attention layers (`pair_f_u` freed immediately!)
       std::size_t h_tot = 0;
       T* b_u_all_ptr = nullptr;
-      if (n_upairs > 0 && cfg_.num_layers > 0) {
+      if (!preparing && n_upairs > 0 && cfg_.num_layers > 0) {
         h_tot = H * (1 + lay_.dense_attn.size());
         DeviceMatrixView<T> b_u_all = make_device_arena_matrix<T>(arena, B_c * n_upairs, h_tot);
         {
@@ -6073,12 +6168,14 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
       const unsigned int attn_warp_blks = static_cast<unsigned int>((B_c * H * ne + 3) / 4);
       const std::size_t smem_attn_p = 4 * ne * sizeof(T);
 
+      DeviceMatrixView<T> g_rows = proposal ? make_device_arena_matrix<T>(arena, rows, d_g) : g;
+      const unsigned int row_blocks = static_cast<unsigned int>((rows * 32 + 127) / 128);
       std::size_t d_idx = 0;
       for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
-        DeviceMatrixView<T> g_in = (t == 0) ? g0 : g;
+        DeviceMatrixView<T> g_in = (t == 0) ? g0 : g_rows;
         const std::size_t n_mlp = lay_.mlp[t].size();
         if (n_mlp == 0 && t == 0) {
-          FERMINET_CUDA_CHECK(cudaMemcpyAsync(g.data(), g0.data(), g.size() * sizeof(T),
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(g_rows.data(), g0.data(), g_rows.size() * sizeof(T),
                                               cudaMemcpyDeviceToDevice, ctx.stream()));
         }
         {
@@ -6086,24 +6183,39 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
           DeviceMatrixView<T> z = g_in;
           for (std::size_t p = 0; p < n_mlp; ++p) {
             const auto& mr = lay_.mlp[t][p];
-            DeviceMatrixView<T> zn = make_device_arena_matrix<T>(arena, B_c * ne, mr.out_dim);
+            DeviceMatrixView<T> zn = make_device_arena_matrix<T>(arena, rows, mr.out_dim);
             blas::gemm<T>(ctx, z, ConstDeviceMatrixView<T>(P + mr.off_w, mr.in_dim, mr.out_dim),
                           zn);
             if (p + 1 < n_mlp) {
               tanh_bias_nf_kernel<T>
                   <<<static_cast<unsigned int>((zn.size() + 255) / 256), 256, 0, ctx.stream()>>>(
-                      zn.data(), P + mr.off_b, zn.data(), B_c * ne, mr.out_dim);
+                      zn.data(), P + mr.off_b, zn.data(), rows, mr.out_dim);
               z = zn;
             } else {
               const T* gs_ptr = (t > 0) ? (P + lay_.g0_scale[t - 1].off) : nullptr;
               const T* ns_ptr = cfg_.use_layer_norm ? (P + lay_.norm_g[t].off) : nullptr;
-              fused_tanh_res_g0_rmsnorm_primal_warp_kernel<T><<<rn_blks, 128, 0, ctx.stream()>>>(
+              fused_tanh_res_g0_rmsnorm_primal_warp_kernel<T><<<row_blocks, 128, 0, ctx.stream()>>>(
                   g_in.data(), zn.data(), P + mr.off_b, g0.data(), gs_ptr, ns_ptr, nullptr, nullptr,
-                  g.data(), B_c * ne, d_g);
+                  g_rows.data(), rows, d_g);
             }
           }
         }
 
+        if (trials) {
+          T* layer = trials->layers.data() + t * trials->batch * ne * d_g;
+          if (preparing) {
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(layer + offset*ne*d_g, g.data(), g.size()*sizeof(T),
+                                                cudaMemcpyDeviceToDevice, ctx.stream()));
+            continue;
+          }
+          assemble_trial_layer<<<(g.size()+255)/256,256,0,ctx.stream()>>>(
+              B_c, ne, d_g, offset, electron, indices, layer, g_rows.data(), g.data());
+          if (!indices) {
+            T* staged = trials->moved.data() + (t * trials->batch + offset) * d_g;
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(staged, g_rows.data(), g_rows.size()*sizeof(T),
+                                                cudaMemcpyDeviceToDevice, ctx.stream()));
+          }
+        }
         if (t == 0) {
           blas::gemm<T>(ctx, g, ConstDeviceMatrixView<T>(w_l0_qkv, d_g, l0_cols),
                         DeviceMatrixView<T>(qkv_buf, B_c * ne, l0_cols));
@@ -6149,6 +6261,7 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
       }
     }  // `backbone_scope` freed before Step 4 Determinants!
 
+    if (preparing) return;
     ScopedHighPrecisionMatmul hp_guard(ctx);
     const std::size_t n_ch = lay_.active_spin_counts.size();
     if (fast_iso_orb && n_ch >= 1 && n_ch <= 2 && lay_.active_spin_offsets[0] == 0) {

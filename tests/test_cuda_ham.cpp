@@ -21,6 +21,7 @@
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/cuda/ham_vmc.hpp"
+#include "ferminet/cuda/net.hpp"
 #include "ferminet/ham/ecp.hpp"
 #include "ferminet/ham/elements.hpp"
 #include "ferminet/ham/ewald.hpp"
@@ -1359,6 +1360,58 @@ void run_gpu_ham_benchmarks(CudaContext& ctx, const char* tag) {
 
 }  // namespace
 
+void check_nodusformer_electron_dispatch(CudaContext& ctx) {
+  SystemSpec sys;
+  sys.nspins = {2, 2};
+  sys.atoms = {make_atom("C", 0.0, 0.0, 0.0)};
+  HamiltonianOptions opts;
+  opts.pp_type = "ccecp";
+  opts.pp_symbols = {"C"};
+  opts.pp_options.quad_rule = "icosahedron-12";
+  opts.pp_options.cutoff_tol = 0;
+  LocalEnergyEvaluator cpu(sys, opts);
+  GpuLocalEnergy<double> energy(cpu);
+  auto cfg = net::NodusFormerConfig{};
+  cfg.embed_dim = 32;
+  cfg.mlp_hidden_dims = {32};
+  GpuNodusFormer<double> wf(ctx, cpu.effective_system(), cfg, 81);
+  CHECK_TRUE(wf.supports_single_electron());
+  GpuLogPsiBatchFn<double> incremental = GpuWavefunctionLogPsi<double>{&wf};
+  GpuLogPsiBatchFn<double> dense = [&](CudaContext& c, std::size_t n, const double* x,
+                                       double* sign, double* log_abs) {
+    wf.eval_log_psi_batch(c, n, x, sign, log_abs);
+  };
+  constexpr std::size_t B = 8, D = 12;
+  PCG64 rng(9172);
+  std::vector<double> initial(B*D);
+  rng.fill_normal(initial.data(), initial.size(), 0., .6);
+  DeviceBuffer<double> positions(B*D), sign(B), log_abs(B), vnl(B);
+  GpuSamplerOptions sampler_opts;
+  sampler_opts.sampler.kernel = SamplerKernel::kSingleElectron;
+  sampler_opts.sampler.steps = 3;
+  GpuSampler<double> sampler(sys, sampler_opts);
+  std::vector<double> expected_vnl, expected_positions;
+  for (const auto* callback : {&dense, &incremental}) {
+    positions.upload(initial.data(), initial.size(), ctx.stream());
+    dense(ctx, B, positions.data(), sign.data(), log_abs.data());
+    energy.eval_nonlocal_ecp_batch(ctx, B, positions.data(), sign.data(), log_abs.data(),
+                                   *callback, 123, 7, vnl.data());
+    GpuSamplerState<double> state;
+    state.init(B, D, 0.3, 0.3, sampler.effective_target_pmove());
+    sampler.step(ctx, B, positions.data(), state, *callback, {}, 839, 1, false);
+    const auto values = download_as_f64(ctx, vnl, B);
+    const auto walkers = download_as_f64(ctx, positions, B*D);
+    if (callback == &dense) {
+      expected_vnl = values;
+      expected_positions = walkers;
+    } else {
+      CHECK_TRUE(walkers == expected_positions && walkers != initial);
+      for (std::size_t i = 0; i < B; ++i) CHECK_TRUE(std::abs(values[i]-expected_vnl[i]) < 1e-10);
+      std::printf("[NodusFormer] ccECP and three single-electron sweeps match dense forward\n");
+    }
+  }
+}
+
 int main() {
   std::printf("==========================================================================\n");
   std::printf(" ferminet_cpp :: Phase 4B CUDA GPU Hamiltonian / ECP / Ewald / Sampler Suite\n");
@@ -1367,6 +1420,7 @@ int main() {
   CHECK_TRUE(n_dev >= 1);
 
   CudaContext ctx(0, 256ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);
+  check_nodusformer_electron_dispatch(ctx);
   std::printf(" GPU 0: %s (sm_%d%d, %d SMs, %.1f GiB VRAM)\n",
               ctx.props().name.c_str(), ctx.props().major, ctx.props().minor,
               ctx.props().sm_count,

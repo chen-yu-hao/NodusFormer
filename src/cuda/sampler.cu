@@ -1,4 +1,5 @@
 #include "ferminet/cuda/ham_vmc.hpp"
+#include "ferminet/cuda/wavefunction.hpp"
 
 #include <cuda_runtime.h>
 
@@ -757,7 +758,7 @@ __global__ void accept_rwmh_substep_kernel(std::size_t B,
                                            const T* sign_prop,
                                            const T* log_abs_prop,
                                            const double* sig1_b_x_ne,
-                                           std::uint64_t* accept_counter) {
+                                           std::uint64_t* accept_counter, std::uint8_t* accepted) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   std::uint64_t acc_flag = 0ULL;
 
@@ -828,6 +829,7 @@ __global__ void accept_rwmh_substep_kernel(std::size_t B,
     const bool cond = state_1_ok
                           ? (valid_2 && !isnan(log_ratio) && (log_ratio > log_u))
                           : (valid_2 && q_rev_finite);
+    if (accepted) accepted[b] = cond;
     if (cond) {
       for (int d = 0; d < D; ++d) x1[d] = x2[d];
       sign_curr[b] = sign_prop[b];
@@ -1655,6 +1657,11 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     const int n_blk = (opts_.legacy_padded_blocks && scfg.blocks > 1)
                           ? scfg.blocks
                           : impl_->eff_blocks;
+    const bool one_electron = !impl_->pbc_enabled && n_blk == impl_->ne &&
+                              (!opts_.legacy_padded_blocks || scfg.blocks == impl_->ne);
+    auto trials = one_electron ? begin_electron_trials(log_psi_fn, ctx, batch_size, d_walkers_b_x_d)
+                               : nullptr;
+    auto* accepted = trials ? ctx.arena().alloc<std::uint8_t>(batch_size) : nullptr;
     const int total_sub = num_sweeps * n_blk;
     const bool asym = (!opts_.legacy_padded_blocks || scfg.blocks <= 1) &&
                       ((use_legacy_harmonic && impl_->natoms > 0) ||
@@ -1690,7 +1697,11 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
       }
 
-      log_psi_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop);
+      if (trials) {
+        trials->evaluate(ctx, batch_size, d_R_prop, sub % n_blk, nullptr, d_sign_prop, d_log_abs_prop);
+      } else {
+        log_psi_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop);
+      }
 
       accept_rwmh_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
           batch_size, impl_->ne, impl_->natoms, width,
@@ -1701,7 +1712,8 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
           impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
           base_seed, sub_tag,
           d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
-          d_R_prop, d_sign_prop, d_log_abs_prop, d_sig1, d_counter_dst);
+          d_R_prop, d_sign_prop, d_log_abs_prop, d_sig1, d_counter_dst, accepted);
+      if (trials) trials->accept(ctx, accepted);
     }
     state.grad_cache_valid = false;
     return total_sub;

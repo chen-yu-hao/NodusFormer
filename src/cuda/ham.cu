@@ -1,4 +1,5 @@
 #include "ferminet/cuda/ham_vmc.hpp"
+#include "ferminet/cuda/wavefunction.hpp"
 
 #if defined(__CUDACC__) && !defined(__extension__)
 #define FERMINET_CUDA_HAM_CU_UNDEF_EXT 1
@@ -1876,7 +1877,7 @@ __global__ void build_nonlocal_quad_positions_kernel(std::size_t m_begin,
                                                      std::uint64_t seed,
                                                      std::uint64_t step,
                                                      T* R_quad_out,
-                                                     double* cos_theta_out) {
+                                                     double* cos_theta_out, int2* trial_indices) {
   const std::size_t m = m_begin + static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (m >= m_end) return;
 
@@ -1922,6 +1923,7 @@ __global__ void build_nonlocal_quad_positions_kernel(std::size_t m_begin,
     const double cth = fmin(fmax(r_hat[0] * dir_x + r_hat[1] * dir_y + r_hat[2] * dir_z, -1.0), 1.0);
     cos_theta_out[q0_local + static_cast<std::size_t>(q)] = cth;
 
+    if (trial_indices) trial_indices[q0_local + q] = make_int2(ap.walker_idx, ap.elec_idx);
     T* R_dst = R_quad_out + (q0_local + static_cast<std::size_t>(q)) * static_cast<std::size_t>(D);
     for (int d = 0; d < D; ++d) {
       R_dst[d] = R_orig[d];
@@ -3311,6 +3313,8 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
   const std::size_t max_pairs_per_chunk =
       std::max<std::size_t>(1, max_ecp_quad_batch / static_cast<std::size_t>(std::max(1, max_rule_nq)));
 
+  auto trials = begin_electron_trials(log_psi_fn, ctx, batch_size, d_R_b_x_d);
+
   // Download all `m_active + 1` quadrature prefix offsets in ONE single sync before the chunk loop:
   std::size_t* h_offsets = ctx.staging_ptr<std::size_t>(m_active + 1);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(
@@ -3325,6 +3329,7 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
     if (chunk_nq == 0) continue;
 
     DeviceArenaScope chunk_scope(ctx.arena());
+    auto* indices = trials ? ctx.arena().alloc<int2>(chunk_nq) : nullptr;
     T* d_R_quad = ctx.arena().alloc<T>(chunk_nq * D);
     T* d_quad_sign = ctx.arena().alloc<T>(chunk_nq);
     T* d_quad_log_abs = ctx.arena().alloc<T>(chunk_nq);
@@ -3334,9 +3339,13 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
     build_nonlocal_quad_positions_kernel<T><<<m_blocks, kThreads, 0, ctx.stream()>>>(
         m0, m1, q_begin, ne, pairs_per_w, d_R_b_x_d, d_active_pairs, d_quad_offsets,
         d_quad_rules, d_quad_pts, d_fixed_so3_rotations_f64, base_seed, step,
-        d_R_quad, d_cos_theta);
+        d_R_quad, d_cos_theta, indices);
 
-    log_psi_fn(ctx, chunk_nq, d_R_quad, d_quad_sign, d_quad_log_abs);
+    if (trials) {
+      trials->evaluate(ctx, chunk_nq, d_R_quad, -1, indices, d_quad_sign, d_quad_log_abs);
+    } else {
+      log_psi_fn(ctx, chunk_nq, d_R_quad, d_quad_sign, d_quad_log_abs);
+    }
 
     reduce_nonlocal_pairs_kernel<T><<<m_blocks, kThreads, 0, ctx.stream()>>>(
         m0, m1, q_begin, d_active_pairs, d_quad_offsets, d_nl_atoms, d_quad_rules,

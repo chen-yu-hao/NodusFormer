@@ -87,6 +87,17 @@ class DeviceKfacStats {
   std::vector<DeviceKfacBlockStats<T>> blocks_;
 };
 
+template <typename T>
+class GpuElectronTrials {
+ public:
+  virtual ~GpuElectronTrials() = default;
+  // Candidate coordinates differ only at the specified electron. An indexed batch
+  // supplies (base walker, electron) per candidate. Uniform batches use walker order.
+  virtual void evaluate(CudaContext& ctx, std::size_t count, const T* positions,
+                        int electron, const int2* indices, T* sign, T* log_abs) = 0;
+  virtual void accept(CudaContext& ctx, const std::uint8_t* accepted) = 0;
+};
+
 /// Abstract Walker-Batched GPU Wavefunction Interface (`T = float` or `double`).
 ///
 /// Design invariants:
@@ -101,6 +112,11 @@ template <typename T>
 class GpuWavefunction {
  public:
   virtual ~GpuWavefunction() = default;
+  virtual bool supports_single_electron() const noexcept { return false; }
+  // A session belongs to one chain or integral, with parameters and spins fixed.
+  virtual std::unique_ptr<GpuElectronTrials<T>> begin_electron_trials(
+      CudaContext&, std::size_t, const T*) const { return {}; }
+
 
   // ---------------------------------------------------------------------------
   // System & Parameter Introspection / VRAM Access
@@ -379,5 +395,22 @@ class GpuWavefunction {
   std::size_t coordinate_chunk_size_ = 256;
   mutable std::size_t active_state_idx_ = 0;
 };
+
+// Preserve the wavefunction identity only for the unmodified log-psi callback.
+template <typename T>
+struct GpuWavefunctionLogPsi {
+  const GpuWavefunction<T>* wf;
+  void operator()(CudaContext& ctx, std::size_t b, const T* r, T* s, T* la) const {
+    wf->eval_log_psi_batch(ctx, b, r, s, la);
+  }
+};
+
+template <typename T>
+std::unique_ptr<GpuElectronTrials<T>> begin_electron_trials(
+    const std::function<void(CudaContext&, std::size_t, const T*, T*, T*)>& fn, CudaContext& ctx, std::size_t b, const T* r) {
+  const auto* callback = fn.template target<GpuWavefunctionLogPsi<T>>();
+  return callback && callback->wf->supports_single_electron()
+             ? callback->wf->begin_electron_trials(ctx, b, r) : nullptr;
+}
 
 }  // namespace ferminet::cuda

@@ -207,6 +207,58 @@ struct GoldenCase {
   double tol_f32;
 };
 
+template <typename T>
+void check_electron_trials(CudaContext& ctx, GpuNodusFormer<T>& wf, std::vector<T> base,
+                           double tolerance) {
+  const auto ne = wf.system().num_electrons(), D = 3 * ne, B = base.size() / D;
+  DeviceBuffer<T> r(2*B*D), s(2*B), l(2*B), ref_s(2*B), ref_l(2*B);
+  DeviceBuffer<int2> ids(2*B);
+  DeviceBuffer<std::uint8_t> accepted(B);
+  r.upload(base.data(), base.size(), ctx.stream());
+  auto trials = wf.begin_electron_trials(ctx, B, r.data());
+  double max_error = 0;
+  for (std::size_t step = 0; step < 2*ne + 4; ++step) {
+    const int e = static_cast<int>(step % ne);
+    // ECP candidates repeat and reorder the source walkers, and vary the moved electron.
+    for (bool indexed : {true, false}) {
+      const auto count = indexed ? 2*B : B;
+      std::vector<T> candidate(count*D);
+      std::vector<int2> mapping(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto parent = indexed ? B - 1 - i/2 : i;
+        const auto moved = indexed ? (step + i) % ne : static_cast<std::size_t>(e);
+        mapping[i] = make_int2(static_cast<int>(parent), static_cast<int>(moved));
+        std::copy_n(base.data()+parent*D, D, candidate.data()+i*D);
+        candidate[i*D + moved*3 + step%3] += T(0.13 + 0.03*i);
+      }
+      r.upload(candidate.data(), candidate.size(), ctx.stream());
+      if (indexed) ids.upload(mapping.data(), count, ctx.stream());
+      trials->evaluate(ctx, count, r.data(), e, indexed ? ids.data() : nullptr, s.data(), l.data());
+      wf.eval_log_psi_batch(ctx, count, r.data(), ref_s.data(), ref_l.data());
+      const auto signs = download_as_double(ctx, s), expected_signs = download_as_double(ctx, ref_s);
+      const auto logs = download_as_double(ctx, l), expected_logs = download_as_double(ctx, ref_l);
+      // Both signed ratios have the same accepted denominator.
+      for (std::size_t i = 0; i < count; ++i) {
+        const double err = std::abs(logs[i] - expected_logs[i]);
+        CHECK_COND(signs[i] == expected_signs[i] && err <= tolerance, "single-electron trial ratio");
+        max_error = std::max(max_error, err);
+      }
+      if (!indexed) {
+        std::vector<std::uint8_t> mask(B);
+        for (std::size_t i = 0; i < B; ++i) {
+          mask[i] = ((step+i) % 4 >= 2);
+          if (mask[i]) std::copy_n(candidate.data()+i*D, D, base.data()+i*D);
+        }
+        accepted.upload(mask.data(), B, ctx.stream());
+        trials->accept(ctx, accepted.data());
+        ctx.synchronize();
+      }
+    }
+  }
+  std::printf("[electron trials] ne=%zu B=%zu FP%zu max log-ratio error %.3e\n",
+              ne, B, 8*sizeof(T), max_error);
+}
+
 void run_golden_case_gpu(CudaContext& ctx, const GoldenCase& tc) {
   const std::string base = std::string(FERMINET_GOLDEN_DATA_DIR) + "/" + tc.name;
   const GoldenBundle g = load_golden_bundle(base);
@@ -231,6 +283,7 @@ void run_golden_case_gpu(CudaContext& ctx, const GoldenCase& tc) {
   {
     GpuNodusFormer<double> gpu_wf(ctx, cpu_wf);
 
+    check_electron_trials(ctx, gpu_wf, g_R.data, tc.tol_f64);
     DeviceBuffer<double> d_R(B * D);
     d_R.upload(g_R.data.data(), B * D, ctx.stream());
 
@@ -327,6 +380,7 @@ void run_golden_case_gpu(CudaContext& ctx, const GoldenCase& tc) {
     GpuNodusFormer<float> gpu_wf(ctx, cpu_wf);
 
     const auto h_R_f32 = cast_vec<float>(g_R.data);
+    check_electron_trials(ctx, gpu_wf, h_R_f32, tc.tol_f32);
     DeviceBuffer<float> d_R(B * D);
     d_R.upload(h_R_f32.data(), B * D, ctx.stream());
 

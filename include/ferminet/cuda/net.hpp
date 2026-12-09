@@ -360,6 +360,10 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                  net::NodusFormerConfig cfg = {},
                  std::uint64_t init_seed = 42ULL);
 
+  bool supports_single_electron() const noexcept override { return num_states() == 1; }
+  std::unique_ptr<GpuElectronTrials<T>> begin_electron_trials(
+      CudaContext& ctx, std::size_t batch, const T* positions) const override;
+
   ~GpuNodusFormer() override;
 
   const SystemSpec& system() const noexcept override { return sys_; }
@@ -455,12 +459,15 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   bool matches_tape(CudaContext&, std::size_t, const T*) const;
   void invalidate_log_psi_graphs() const noexcept;
 
+  struct ElectronTrials;
   void eval_log_psi_chunk_impl(CudaContext& ctx,
                                DeviceArena& arena,
                                std::size_t B_c,
                                const T* d_R_c,
                                T* d_sign_c,
-                               T* d_log_abs_c) const;
+                               T* d_log_abs_c, ElectronTrials* trials = nullptr,
+                               std::size_t offset = 0, int electron = -1,
+                               const int2* indices = nullptr) const;
 
   void eval_log_psi_chunk(CudaContext& ctx,
                           std::size_t B_c,

@@ -725,9 +725,7 @@ void GpuTrainer<T>::build_wavefunction() {
   sample_coord_dim_ = wf_->system().coord_dim();
 
   const GpuWavefunction<T>* wf_ptr = wf_.get();
-  log_psi_fn_ = [wf_ptr](CudaContext& c, std::size_t b, const T* d_r, T* d_s, T* d_la) {
-    wf_ptr->eval_log_psi_batch(c, b, d_r, d_s, d_la);
-  };
+  log_psi_fn_ = GpuWavefunctionLogPsi<T>{wf_ptr};
   jet_fn_ = [wf_ptr](CudaContext& c, std::size_t b, const T* d_r, T* d_s, T* d_la, T* d_g, T* d_lap,
                      const T* d_chol) {
     wf_ptr->eval_jet_batch(c, b, d_r, d_s, d_la, d_g, d_lap, d_chol);
