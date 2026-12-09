@@ -1353,6 +1353,160 @@ void test_ekspring_v2_hooks_and_tc_parity(CudaContext& ctx) {
     REQUIRE_TRUE(fp32_tc_vs_f64_rel < 1.0e-4 && fp32_tc_vs_f64_abs < 1.0e-4,
                  "EK-SPRING v2 FP32 Tensor-Core parity vs FP64 >= 1e-4");
   }
+
+  // Part C: Ill-conditioned KFAC/EK-SPRING v2 FP32 parity (`cond >= 1e9`, mimicking real NodusFormer
+  //         KFAC blocks where FP32 `XsyevBatched` corrupts tail eigenvalues & rotates eigenbases!).
+  //         With `CUDA_R_64F` batched `update_eigenbases`, FP32 `dtheta` must match FP64 to `< 1e-4`!
+  {
+    const std::size_t d_in = 128, d_out = 128, d_a = d_in + 1, d_g = d_out;
+    const std::size_t P = d_in * d_out + d_out + 64;
+    const std::size_t r = 64;
+    std::vector<ParamBlockMeta> blocks(2);
+    blocks[0].name = "illcond_dense";
+    blocks[0].kfac_type = ParamBlockType::DenseKronecker;
+    blocks[0].offset = 0;
+    blocks[0].in_dim = d_in;
+    blocks[0].out_dim = d_out;
+    blocks[0].has_bias = true;
+    blocks[0].bias_offset = d_in * d_out;
+    blocks[0].size = d_in * d_out + d_out;
+    blocks[0].weight_decay = true;
+
+    blocks[1].name = "illcond_diag";
+    blocks[1].kfac_type = ParamBlockType::Diagonal;
+    blocks[1].offset = blocks[0].size;
+    blocks[1].size = 64;
+
+    // Build exact symmetric ill-conditioned `A` (`d_a x d_a`) & `G` (`d_g x d_g`) with `cond >= 1e9`
+    // via multi-scale diagonal scaling `M = D * (Q diag(0.5..2.0) Q^T) * D` (`D_i = 10^(-4.5*i/n)`):
+    // just like real NodusFormer KFAC blocks, every entry stays exact in FP32 while `cond(M) >= 1e9`,
+    // so FP32 `XsyevBatched` swamps the `1e-9` modes whereas `CUDA_R_64F` resolves all of them!
+    auto make_illcond_spd = [](std::size_t n, double log10_cond, std::uint64_t seed) {
+      core::PCG64 rng(seed);
+      std::vector<double> Q(n * n, 0.0);
+      rng.fill_normal(Q.data(), Q.size(), 0.0, 1.0);
+      for (std::size_t c = 0; c < n; ++c) {
+        for (std::size_t prev = 0; prev < c; ++prev) {
+          double dot = 0.0;
+          for (std::size_t i = 0; i < n; ++i) dot += Q[i * n + prev] * Q[i * n + c];
+          for (std::size_t i = 0; i < n; ++i) Q[i * n + c] -= dot * Q[i * n + prev];
+        }
+        double nrm = 0.0;
+        for (std::size_t i = 0; i < n; ++i) nrm += Q[i * n + c] * Q[i * n + c];
+        const double inv = 1.0 / std::sqrt(std::max(nrm, 1.0e-30));
+        for (std::size_t i = 0; i < n; ++i) Q[i * n + c] *= inv;
+      }
+      std::vector<double> d_scale(n), eigs(n);
+      for (std::size_t c = 0; c < n; ++c) {
+        const double frac = (n > 1) ? static_cast<double>(c) / static_cast<double>(n - 1) : 0.0;
+        d_scale[c] = std::pow(10.0, -0.5 * log10_cond * frac);
+        eigs[c] = 0.5 + 1.5 * frac;
+      }
+      std::vector<double> M(n * n, 0.0);
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          double s = 0.0;
+          for (std::size_t c = 0; c < n; ++c) s += Q[i * n + c] * eigs[c] * Q[j * n + c];
+          M[i * n + j] = d_scale[i] * s * d_scale[j];
+        }
+      }
+      return M;
+    };
+
+    const auto hA64 = make_illcond_spd(d_a, 9.0, 901);
+    const auto hG64 = make_illcond_spd(d_g, 9.0, 902);
+    // Keep exact FP32-representable inputs so `d_ema` starts identically in FP32 and FP64:
+    const auto hA32 = to_vec_T<float>(hA64);
+    const auto hG32 = to_vec_T<float>(hG64);
+    std::vector<double> hA64_eq(hA32.begin(), hA32.end());
+    std::vector<double> hG64_eq(hG32.begin(), hG32.end());
+
+    GpuKfacStats<double> ks64(ctx, blocks, P);
+    GpuKfacStats<float> ks32(ctx, blocks, P);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks64.dense_A_view(0).data(), hA64_eq.data(),
+                                        hA64_eq.size() * sizeof(double), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks64.dense_G_view(0).data(), hG64_eq.data(),
+                                        hG64_eq.size() * sizeof(double), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.dense_A_view(0).data(), hA32.data(),
+                                        hA32.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.dense_G_view(0).data(), hG32.data(),
+                                        hG32.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    std::vector<float> hD32(64);
+    for (std::size_t i = 0; i < 64; ++i) hD32[i] = static_cast<float>(std::pow(10.0, -9.0 * i / 63.0));
+    std::vector<double> hD64(hD32.begin(), hD32.end());
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks64.diag_ptr(1), hD64.data(), 64 * sizeof(double),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.diag_ptr(1), hD32.data(), 64 * sizeof(float),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    const auto kv64 = ks64.views(1.0);
+    const auto kv32 = ks32.views(1.0);
+
+    core::PCG64 rng(903);
+    std::vector<double> h_init(P), h_grad(P), h_O(r * P);
+    rng.fill_normal(h_init.data(), P, 0.0, 0.08);
+    rng.fill_normal(h_grad.data(), P, 0.0, 0.02);
+    rng.fill_normal(h_O.data(), r * P, 0.0, 0.05);
+    const auto h_init32 = to_vec_T<float>(h_init);
+    const auto h_grad32 = to_vec_T<float>(h_grad);
+    const auto h_O32 = to_vec_T<float>(h_O);
+    std::vector<double> h_init64_eq(h_init32.begin(), h_init32.end());
+    std::vector<double> h_grad64_eq(h_grad32.begin(), h_grad32.end());
+    std::vector<double> h_O64_eq(h_O32.begin(), h_O32.end());
+
+    DeviceBuffer<double> d_p64, d_g64, d_O64;
+    DeviceBuffer<float> d_p32, d_g32, d_O32;
+    d_p64.upload(h_init64_eq.data(), P, ctx.stream());
+    d_g64.upload(h_grad64_eq.data(), P, ctx.stream());
+    d_O64.upload(h_O64_eq.data(), r * P, ctx.stream());
+    d_p32.upload(h_init32.data(), P, ctx.stream());
+    d_g32.upload(h_grad32.data(), P, ctx.stream());
+    d_O32.upload(h_O32.data(), r * P, ctx.stream());
+
+    EkSpringConfig cfg;
+    cfg.lr = {0.04, 0.0, 1000.0};
+    cfg.damping.damping = 1.0e-5;  // small damping so tail eigenvalues matter!
+    cfg.cov_update_every = 1;
+    cfg.eig_update_every = 1;
+    cfg.use_ekfac = true;
+    cfg.ekfac_mode = EkfacMode::TraceMatched;
+    cfg.use_pi_damping = true;
+    cfg.use_oos_trust_region = false;
+    cfg.use_geodesic = false;
+
+    GpuEkSpringOptimizer<double> opt64(cfg, blocks, P, &ctx, d_p64.data());
+    GpuEkSpringOptimizer<float> opt32(cfg, blocks, P, &ctx, d_p32.data());
+    for (int s = 0; s < 2; ++s) {
+      opt64.step_from_subsample(ctx, d_p64.data(), d_g64.data(), d_O64.matrix_view(r, P), kv64, 512,
+                                -10.0, 0.1);
+      opt32.step_from_subsample(ctx, d_p32.data(), d_g32.data(), d_O32.matrix_view(r, P), kv32, 512,
+                                -10.0, 0.1);
+    }
+    const auto out64 = download_as_f64(ctx, d_p64);
+    const auto out32 = download_as_f64(ctx, d_p32);
+    const auto st64 = opt64.download_state(ctx);
+    const auto st32 = opt32.download_state(ctx);
+
+    double d2 = 0.0, r2 = 0.0, ed2 = 0.0, er2 = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      const double da = out32[j] - h_init64_eq[j];
+      const double db = out64[j] - h_init64_eq[j];
+      d2 += (da - db) * (da - db);
+      r2 += db * db;
+      const double ed = st32.ekfac_diag_ema[j] - st64.ekfac_diag_ema[j];
+      ed2 += ed * ed;
+      er2 += st64.ekfac_diag_ema[j] * st64.ekfac_diag_ema[j];
+    }
+    const double dtheta_rel = std::sqrt(d2 / std::max(r2, 1.0e-30));
+    const double ema_rel = std::sqrt(ed2 / std::max(er2, 1.0e-30));
+    std::printf("  [EK-SPRING v2 IllCond 1e9] FP32 vs FP64: dtheta_rel=%.3e | ema_rel=%.3e\n",
+                dtheta_rel, ema_rel);
+    REQUIRE_TRUE(dtheta_rel < 1.0e-4, "Ill-conditioned (cond=1e9) FP32 dtheta parity >= 1e-4");
+    REQUIRE_TRUE(ema_rel < 1.0e-4, "Ill-conditioned (cond=1e9) FP32 ekfac_diag_ema parity >= 1e-4");
+  }
 }
 
 // =============================================================================

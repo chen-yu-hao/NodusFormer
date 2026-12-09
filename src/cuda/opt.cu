@@ -5145,30 +5145,6 @@ __global__ void symmetrize_pack_batched_f64_kernel(const double* const* ema_ptrs
   }
 }
 
-__global__ void symmetrize_norm_pack_batched_f32_kernel(const double* const* ema_ptrs,
-                                                        const std::uint32_t* ns,
-                                                        const double* scales,
-                                                        float* packed_f32_out,
-                                                        std::size_t n_pad,
-                                                        std::size_t bsz) {
-  const std::size_t b = static_cast<std::size_t>(blockIdx.y);
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t nn = n_pad * n_pad;
-  if (b >= bsz || idx >= nn) return;
-  const std::size_t n = static_cast<std::size_t>(ns[b]);
-  const std::size_t r = idx / n_pad;
-  const std::size_t c = idx % n_pad;
-  if (r < n && c < n) {
-    const double* src = ema_ptrs[b];
-    const double inv_s = 1.0 / scales[b];
-    packed_f32_out[b * nn + idx] = static_cast<float>(0.5 * (src[r * n + c] + src[c * n + r]) * inv_s);
-  } else if (r == c) {
-    packed_f32_out[b * nn + idx] = -10.0f;
-  } else {
-    packed_f32_out[b * nn + idx] = 0.0f;
-  }
-}
-
 template <typename SrcT, typename DstT>
 __global__ void unpack_eig_q_batched_kernel(const SrcT* packed_cm,
                                             DstT* const* q_out_ptrs,
@@ -6070,61 +6046,36 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
         const unsigned int blk_nn = static_cast<unsigned int>((nn_pad + kBlockThreads - 1) / kBlockThreads);
         const dim3 grid_nn(blk_nn, static_cast<unsigned int>(bsz));
 
-        if constexpr (std::is_same_v<T, double>) {
-          double* d_A = ctx.arena().alloc<double>(bsz * nn_pad);
-          double* d_W = ctx.arena().alloc<double>(bsz * n_pad);
-          symmetrize_pack_batched_f64_kernel<<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(
-              d_ema, d_ns, d_scales, d_A, n_pad, bsz);
+        // Always eigensolve KFAC covariances in IEEE FP64 (`CUDA_R_64F`) for BOTH `T=double` and
+        // `T=float`: real NodusFormer KFAC blocks are ill-conditioned (`cond >> 1e7`), so FP32
+        // eigensolves swamp tail eigenvalues and rotate near-degenerate eigenbases. Cast `Q` to
+        // `T` only during unpack!
+        double* d_A = ctx.arena().alloc<double>(bsz * nn_pad);
+        double* d_W = ctx.arena().alloc<double>(bsz * n_pad);
+        symmetrize_pack_batched_f64_kernel<<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(
+            d_ema, d_ns, d_scales, d_A, n_pad, bsz);
 
-          std::size_t dev_bytes = 0, host_bytes = 0;
-          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
-              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-              static_cast<std::int64_t>(n_pad), CUDA_R_64F, d_A, static_cast<std::int64_t>(n_pad),
-              CUDA_R_64F, d_W, CUDA_R_64F, &dev_bytes, &host_bytes,
-              static_cast<std::int64_t>(bsz)));
-          void* d_work = (dev_bytes > 0) ? ctx.arena().allocate_bytes(dev_bytes) : nullptr;
-          std::vector<std::uint8_t> h_work(host_bytes);
-          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched(
-              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-              static_cast<std::int64_t>(n_pad), CUDA_R_64F, d_A, static_cast<std::int64_t>(n_pad),
-              CUDA_R_64F, d_W, CUDA_R_64F, d_work, dev_bytes,
-              host_bytes > 0 ? h_work.data() : nullptr, host_bytes, d_infos,
-              static_cast<std::int64_t>(bsz)));
+        std::size_t dev_bytes = 0, host_bytes = 0;
+        FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
+            ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<std::int64_t>(n_pad), CUDA_R_64F, d_A, static_cast<std::int64_t>(n_pad),
+            CUDA_R_64F, d_W, CUDA_R_64F, &dev_bytes, &host_bytes,
+            static_cast<std::int64_t>(bsz)));
+        void* d_work = (dev_bytes > 0) ? ctx.arena().allocate_bytes(dev_bytes) : nullptr;
+        std::vector<std::uint8_t> h_work(host_bytes);
+        FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched(
+            ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+            static_cast<std::int64_t>(n_pad), CUDA_R_64F, d_A, static_cast<std::int64_t>(n_pad),
+            CUDA_R_64F, d_W, CUDA_R_64F, d_work, dev_bytes,
+            host_bytes > 0 ? h_work.data() : nullptr, host_bytes, d_infos,
+            static_cast<std::int64_t>(bsz)));
 
-          unpack_eig_q_batched_kernel<double, double>
-              <<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(d_A, d_q, d_ns, n_pad, bsz);
-          unpack_eig_s_and_means_batched_kernel<double>
-              <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
-                  d_W, d_scales, /*rescale_by_scale=*/false, d_infos, d_s, d_m, d_ns,
-                  d_all_fails + fail_off, n_pad, bsz);
-        } else {
-          float* d_A = ctx.arena().alloc<float>(bsz * nn_pad);
-          float* d_W = ctx.arena().alloc<float>(bsz * n_pad);
-          symmetrize_norm_pack_batched_f32_kernel<<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(
-              d_ema, d_ns, d_scales, d_A, n_pad, bsz);
-
-          std::size_t dev_bytes = 0, host_bytes = 0;
-          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
-              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-              static_cast<std::int64_t>(n_pad), CUDA_R_32F, d_A, static_cast<std::int64_t>(n_pad),
-              CUDA_R_32F, d_W, CUDA_R_32F, &dev_bytes, &host_bytes,
-              static_cast<std::int64_t>(bsz)));
-          void* d_work = (dev_bytes > 0) ? ctx.arena().allocate_bytes(dev_bytes) : nullptr;
-          std::vector<std::uint8_t> h_work(host_bytes);
-          FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched(
-              ctx.cusolver(), syev_params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-              static_cast<std::int64_t>(n_pad), CUDA_R_32F, d_A, static_cast<std::int64_t>(n_pad),
-              CUDA_R_32F, d_W, CUDA_R_32F, d_work, dev_bytes,
-              host_bytes > 0 ? h_work.data() : nullptr, host_bytes, d_infos,
-              static_cast<std::int64_t>(bsz)));
-
-          unpack_eig_q_batched_kernel<float, float>
-              <<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(d_A, d_q, d_ns, n_pad, bsz);
-          unpack_eig_s_and_means_batched_kernel<float>
-              <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
-                  d_W, d_scales, /*rescale_by_scale=*/true, d_infos, d_s, d_m, d_ns,
-                  d_all_fails + fail_off, n_pad, bsz);
-        }
+        unpack_eig_q_batched_kernel<double, T>
+            <<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(d_A, d_q, d_ns, n_pad, bsz);
+        unpack_eig_s_and_means_batched_kernel<double>
+            <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
+                d_W, d_scales, /*rescale_by_scale=*/false, d_infos, d_s, d_m, d_ns,
+                d_all_fails + fail_off, n_pad, bsz);
       }
     }
 
