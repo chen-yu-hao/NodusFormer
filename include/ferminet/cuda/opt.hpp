@@ -661,6 +661,12 @@ class GpuEkSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
 
+  /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
+  /// without touching parameters or advancing `step_`).
+  void warmup_curvature(CudaContext& ctx,
+                        const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+                        bool refresh_eigenbases);
+
  private:
   ferminet::opt::EkSpringConfig cfg_;
   std::vector<ParamBlockMeta> blocks_;

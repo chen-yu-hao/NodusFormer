@@ -1363,13 +1363,82 @@ double Trainer::run_mcmc(std::uint64_t step_idx, double* smc_weights, double* sp
 void Trainer::burn_in(int steps) {
   initialize();
   const int n = (steps >= 0) ? steps : cfg_.mcmc.burn_in;
-  if (n <= 0 || t_ > 0) return;
+  if (steps > 0) pending_restore_burn_in_ = 0;
+  if (n <= 0 || (steps < 0 && t_ > 0)) return;
   const auto t0 = Clock::now();
   double pm = 0.0;
   for (int i = 0; i < n; ++i) pm = run_mcmc(0xB000000ULL + static_cast<std::uint64_t>(i), nullptr);
   if (opts_.verbose) {
     std::printf("[trainer] burn-in: %d sweeps, pmove = %.3f, width = %.4f (%.1f s)\n", n, pm,
                 mcmc_width(), ms_since(t0) / 1e3);
+  }
+}
+
+void Trainer::warmup_curvature(int steps) {
+  initialize();
+  pending_restore_warmup_steps_ = 0;
+  if (steps <= 0 || !optb_ || spinor_wf_ ||
+      (!optb_->kfac && !optb_->kspring && !optb_->ekspring)) {
+    return;
+  }
+  const auto t0 = Clock::now();
+  const std::size_t B = walkers_.dim(0);
+  const std::size_t P = opt_wf_->num_params();
+  const std::size_t nd = static_cast<std::size_t>(sys_.ndim);
+  const bool cmplx = opt_wf_->is_complex();
+  if (B == 0 || P == 0) return;
+
+  opt::KfacCurvatureEstimator* est =
+      optb_->kfac ? &optb_->kfac->estimator()
+                  : (optb_->kspring ? &optb_->kspring->estimator()
+                                    : &optb_->ekspring->estimator());
+  std::vector<double> dummy_re(P, 0.0), dummy_im(cmplx ? P : 0, 0.0);
+  double pm = 0.0;
+  for (int s = 0; s < steps; ++s) {
+    pm = run_mcmc(0xC000000ULL + static_cast<std::uint64_t>(s), nullptr);
+    est->begin_batch();
+    core::Arena arena;
+    const core::ConstMatrixView W = walkers_.matrix_view();
+    // Multi-state `opt_wf_` consumes `S * ne` rows per walker (cf. `Trainer::benchmark`).
+    const std::size_t rows = W.cols() / nd;
+    for (std::size_t w = 0; w < B; ++w) {
+      arena.reset();
+      core::ConstMatrixView R_w(W.row_ptr(w), rows, nd);
+      opt_wf_->eval_param_grad(R_w, dummy_re.data(), cmplx ? dummy_im.data() : nullptr, arena, est);
+    }
+    if (optb_->kfac) {
+      est->finalize_batch_and_update_ema(B, cfg_.optim.kfac.cov_ema_decay);
+    } else if (optb_->kspring) {
+      est->finalize_batch_and_update_ema(B, cfg_.optim.kspring.cov_ema_decay);
+    } else if (optb_->ekspring) {
+      optb_->ekspring->warmup_curvature(B, /*refresh_eigenbases=*/(s + 1 == steps));
+    }
+  }
+  if (opts_.verbose) {
+    std::printf("[trainer] curvature warmup (%s): %d steps, pmove = %.3f, width = %.4f (%.1f s)\n",
+                optb_->type.c_str(), steps, pm, mcmc_width(), ms_since(t0) / 1e3);
+  }
+}
+
+void Trainer::run_pending_restore_warmup() {
+  if (pending_restore_burn_in_ <= 0 && pending_restore_warmup_steps_ <= 0) return;
+  const int b_steps = pending_restore_burn_in_;
+  const int w_steps = pending_restore_warmup_steps_;
+  pending_restore_burn_in_ = 0;
+  pending_restore_warmup_steps_ = 0;
+  if (b_steps > 0) {
+    const auto t0 = Clock::now();
+    double pm = 0.0;
+    for (int i = 0; i < b_steps; ++i) {
+      pm = run_mcmc(0xB500000ULL + static_cast<std::uint64_t>(i), nullptr);
+    }
+    if (opts_.verbose) {
+      std::printf("[trainer] restore burn-in: %d sweeps, pmove = %.3f, width = %.4f (%.1f s)\n",
+                  b_steps, pm, mcmc_width(), ms_since(t0) / 1e3);
+    }
+  }
+  if (w_steps > 0) {
+    warmup_curvature(w_steps);
   }
 }
 
@@ -2027,6 +2096,7 @@ void Trainer::evaluate_relativistic_observables(std::uint64_t step_idx, TrainSte
 
 TrainStepStats Trainer::step() {
   initialize();
+  run_pending_restore_warmup();
   const auto t0 = Clock::now();
   const std::uint64_t step_idx = static_cast<std::uint64_t>(t_);
   std::vector<double> smc_w;
@@ -2298,7 +2368,14 @@ BenchmarkReport Trainer::benchmark(int iters) {
   opts_.verbose = false;
   std::vector<double> saved_theta(P, 0.0);
   wf_->get_params(saved_theta.data());
+  // Keep pending restore burn-in / curvature warmup out of the timed `step()` and for the real run.
+  const int saved_pending_burn_in = pending_restore_burn_in_;
+  const int saved_pending_warmup = pending_restore_warmup_steps_;
+  pending_restore_burn_in_ = 0;
+  pending_restore_warmup_steps_ = 0;
   rep.train_step_ms = time_it([&] { step(); });
+  pending_restore_burn_in_ = saved_pending_burn_in;
+  pending_restore_warmup_steps_ = saved_pending_warmup;
   wf_->set_params(saved_theta.data());
   opts_.verbose = verbose;
   return rep;
@@ -2334,6 +2411,7 @@ opt::CheckpointPayload Trainer::make_checkpoint_payload() const {
   wf_->get_params(p.params.data());
   p.mcmc_width = mcmc_width();
   p.optimizer_type = optb_ ? optb_->type : "none";
+  p.sampler_kernel = lower(cfg_.mcmc.kernel);
   auto put = [&p](const std::string& name, const std::vector<double>& v) {
     if (v.empty()) return;
     core::Tensor<double> t({v.size()}, false);
@@ -2372,7 +2450,7 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
     throw std::logic_error("restore_checkpoint requires an initialized Trainer");
   }
   const opt::RestoreOutcome r = opt::load_checkpoint_npz(npz_path, cfg_.batch_size, optb_->type,
-                                                         wf_->num_params());
+                                                         wf_->num_params(), lower(cfg_.mcmc.kernel));
   if (!r.restored) return false;
   const auto& p = r.payload;
   if (p.params.size() != wf_->num_params()) {
@@ -2418,9 +2496,28 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
     if (optb_->kspring) { get("kspring_velocity", optb_->kspring->state().velocity); optb_->kspring->state().step = opt_step; }
     if (optb_->ekspring) { get("ekspring_velocity", optb_->ekspring->state().velocity); optb_->ekspring->state().step = opt_step; }
   }
+  const bool has_kfac_curv =
+      (!spinor_wf_) && optb_ && (optb_->kfac || optb_->kspring || optb_->ekspring);
+  pending_restore_burn_in_ =
+      (cfg_.mcmc.restore_burn_in > 0)
+          ? cfg_.mcmc.restore_burn_in
+          : ((cfg_.mcmc.restore_burn_in < 0 && !r.sampler_compatible) ? 30 : 0);
+  pending_restore_warmup_steps_ =
+      (cfg_.optim.restore_warmup_steps > 0)
+          ? (has_kfac_curv ? cfg_.optim.restore_warmup_steps : 0)
+          : ((cfg_.optim.restore_warmup_steps < 0 && !r.opt_state_compatible && has_kfac_curv) ? 10
+                                                                                                : 0);
   if (opts_.verbose) {
-    std::printf("[trainer] restored %s (t_init = %lld, opt_state %s)\n", npz_path.c_str(),
-                static_cast<long long>(t_), r.opt_state_compatible ? "restored" : "reset");
+    std::printf(
+        "[trainer] restored %s (t_init = %lld, opt_state %s, sampler %s%s)\n",
+        npz_path.c_str(), static_cast<long long>(t_),
+        r.opt_state_compatible ? "restored" : "reset",
+        r.sampler_compatible ? "matched" : "switched",
+        (pending_restore_burn_in_ > 0 || pending_restore_warmup_steps_ > 0)
+            ? (", queued burn_in=" + std::to_string(pending_restore_burn_in_) +
+               " warmup=" + std::to_string(pending_restore_warmup_steps_))
+                  .c_str()
+            : "");
   }
   return true;
 }

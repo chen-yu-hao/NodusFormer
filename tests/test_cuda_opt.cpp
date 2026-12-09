@@ -869,6 +869,102 @@ void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
   REQUIRE_TRUE(ek_err64 < 1.0e-11, "GPU FP64 EK-SPRING v2 error >= 1e-11");
   REQUIRE_TRUE(ek_flip_err < 1.0e-13, "GPU EK-SPRING v2 +/-1 eigenvector sign-flip invariance violated");
   REQUIRE_TRUE(ek_err32 < 1.0e-4, "GPU FP32 EK-SPRING v2 error >= 1e-4");
+
+  // 5c. GPU FP32 binary geodesic rejection must preserve exact delta1 & buffer_scale,
+  //     and winsorized FD OOS trust region must resist single-walker nodal outliers.
+  {
+    EkSpringConfig gcfg = ekcfg;
+    gcfg.use_geodesic = true;
+    gcfg.geodesic_warmup_steps = 1;
+    gcfg.geodesic_guard.max_defect = 1.0e-12;  // Guaranteed rejection
+    gcfg.use_oos_trust_region = true;
+
+    EkSpringConfig ncfg = gcfg;
+    ncfg.use_geodesic = false;
+
+    DeviceBuffer<float> d_p_rej, d_p_nogeo;
+    d_p_rej.upload(init_f32.data(), P, ctx.stream());
+    d_p_nogeo.upload(init_f32.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<float> opt_rej(gcfg, blocks, P, &ctx, d_p_rej.data());
+    GpuEkSpringOptimizer<float> opt_nogeo(ncfg, blocks, P, &ctx, d_p_nogeo.data());
+
+    std::vector<float> g_f(P, 0.05f), O_f(r * P, 0.0f);
+    for (std::size_t i = 0; i < r * P; ++i) O_f[i] = static_cast<float>(0.15 * std::sin(0.13 * i));
+    DeviceBuffer<float> d_gf, d_Of;
+    d_gf.upload(g_f.data(), P, ctx.stream());
+    d_Of.upload(O_f.data(), r * P, ctx.stream());
+    const auto v32_final = ks_stats32.views(1.0);
+
+    // Quadratic synthetic log_psi callback on GPU (with a 100x nodal spike on walker 0 in OOS):
+    auto make_quad_cb = [&](std::size_t n_w, bool inject_outlier) {
+      return [n_w, P, inject_outlier](CudaContext& c, const float* d_p, float* d_out) {
+        std::vector<float> hp(P), ho(n_w, 0.0f);
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_p, P * sizeof(float),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double s1 = 0.0, s2 = 0.0;
+        for (std::size_t j = 0; j < P; ++j) {
+          s1 += static_cast<double>(hp[j]) * (1.0 + 0.01 * static_cast<double>(j % 7));
+          s2 += static_cast<double>(hp[j]) * static_cast<double>(hp[j]);
+        }
+        for (std::size_t i = 0; i < n_w; ++i) {
+          const double w = 0.5 + 0.05 * static_cast<double>(i);
+          ho[i] = static_cast<float>(-80.0 + w * s1 + 0.1 * w * s2);
+        }
+        if (inject_outlier && n_w > 0) ho[0] = static_cast<float>(-80.0 + 500.0 * s1);
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out, ho.data(), n_w * sizeof(float),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      };
+    };
+    auto oos_cb = make_quad_cb(32, true);
+    auto sub_cb = make_quad_cb(r, false);
+
+    // Step 0 + Step 1 (geodesic active & forced rejected on step 1):
+    opt_rej.step_from_subsample(ctx, d_p_rej.data(), d_gf.data(), d_Of.matrix_view(r, P),
+                                v32_final, B, -2.9, 0.08, false, {}, 32, oos_cb, sub_cb);
+    opt_nogeo.step_from_subsample(ctx, d_p_nogeo.data(), d_gf.data(), d_Of.matrix_view(r, P),
+                                  v32_final, B, -2.9, 0.08, false, {}, 32, oos_cb, {});
+    const auto st_rej = opt_rej.step_from_subsample(
+        ctx, d_p_rej.data(), d_gf.data(), d_Of.matrix_view(r, P),
+        v32_final, B, -2.9, 0.08, false, {}, 32, oos_cb, sub_cb);
+    const auto st_nogeo = opt_nogeo.step_from_subsample(
+        ctx, d_p_nogeo.data(), d_gf.data(), d_Of.matrix_view(r, P),
+        v32_final, B, -2.9, 0.08, false, {}, 32, oos_cb, {});
+
+    REQUIRE_TRUE(std::isfinite(st_rej.oos_fs_norm), "GPU FP32 OOS FD norm must be finite");
+    REQUIRE_TRUE(std::abs(st_rej.rnc.step_fraction - 1.0) < 1.0e-12,
+                 "GPU binary geodesic rejection keeps step_fraction=1");
+    REQUIRE_TRUE(std::abs(st_rej.rnc.accel_scale) < 1.0e-12,
+                 "GPU binary geodesic rejection zeroes accel_scale");
+    REQUIRE_TRUE(std::abs(st_rej.buffer_scale - st_nogeo.buffer_scale) < 1.0e-12,
+                 "GPU binary geodesic rejection must not throttle buffer_scale");
+    const auto out_rej = download_as_f64(ctx, d_p_rej);
+    const auto out_nogeo = download_as_f64(ctx, d_p_nogeo);
+    REQUIRE_TRUE(max_abs_diff(out_rej.data(), out_nogeo.data(), P) < 1.0e-6,
+                 "GPU binary geodesic rejection must match exact first-order step delta1");
+
+    // Robust (median + MAD) OOS FD variance: a 1000x single-walker spike must keep `oos_fs_norm`
+    // within a bounded factor of the clean batch (mean + TV winsorization let it scale as O(M)).
+    {
+      DeviceBuffer<float> d_p_spk, d_p_cln;
+      d_p_spk.upload(init_f32.data(), P, ctx.stream());
+      d_p_cln.upload(init_f32.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<float> opt_spk(ncfg, blocks, P, &ctx, d_p_spk.data());
+      GpuEkSpringOptimizer<float> opt_cln(ncfg, blocks, P, &ctx, d_p_cln.data());
+      auto oos_cln = make_quad_cb(32, false);
+      const auto st_spk = opt_spk.step_from_subsample(ctx, d_p_spk.data(), d_gf.data(), d_Of.matrix_view(r, P),
+                                                      v32_final, B, -2.9, 0.08, false, {}, 32, oos_cb, {});
+      const auto st_cln = opt_cln.step_from_subsample(ctx, d_p_cln.data(), d_gf.data(), d_Of.matrix_view(r, P),
+                                                      v32_final, B, -2.9, 0.08, false, {}, 32, oos_cln, {});
+      std::printf("  [EK-SPRING v2 OOS FD]  oos_fs_norm spike=%.4e clean=%.4e (ratio %.3f)\n",
+                  st_spk.oos_fs_norm, st_cln.oos_fs_norm,
+                  st_spk.oos_fs_norm / std::max(st_cln.oos_fs_norm, 1.0e-300));
+      REQUIRE_TRUE(std::isfinite(st_spk.oos_fs_norm) && st_cln.oos_fs_norm > 0.0,
+                   "GPU FP32 OOS FD norms must be finite and positive");
+      REQUIRE_TRUE(st_spk.oos_fs_norm < 4.0 * st_cln.oos_fs_norm,
+                   "Robust OOS FD winsorization must bound a 1000x single-walker spike");
+    }
+  }
 }
 
 // A few walkers with many parameters exercise the long dot products in the EK Gram matrix.

@@ -1033,6 +1033,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "system.relativistic.j0_projection") cfg.system.relativistic.j0_projection = raw_val;
   // MCMC & SMC:
   else if (key == "mcmc.burn_in") cfg.mcmc.burn_in = as_int();
+  else if (key == "mcmc.restore_burn_in") cfg.mcmc.restore_burn_in = as_int();
   else if (key == "mcmc.steps") cfg.mcmc.steps = as_int();
   else if (key == "mcmc.init_width") cfg.mcmc.init_width = as_dbl();
   else if (key == "mcmc.move_width") cfg.mcmc.move_width = as_dbl();
@@ -1160,6 +1161,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
   else if (key == "optim.ema_decay") cfg.optim.ema_decay = as_dbl();
   else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
+  else if (key == "optim.restore_warmup_steps") cfg.optim.restore_warmup_steps = as_int();
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
   else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
   else if (key == "optim.lr.delay") cfg.optim.lr.delay = as_dbl();
@@ -1200,6 +1202,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.damping_mode") cfg.optim.ekspring.damping.mode = parse_damping_mode(raw_val);
   else if (key == "optim.ekspring.cov_update_every") cfg.optim.ekspring.cov_update_every = as_int();
   else if (key == "optim.ekspring.eig_update_every") cfg.optim.ekspring.eig_update_every = as_int();
+  else if (key == "optim.ekspring.cov_warmup_steps") cfg.optim.ekspring.cov_warmup_steps = as_int();
   else if (key == "optim.ekspring.use_ekfac") cfg.optim.ekspring.use_ekfac = as_bool();
   else if (key == "optim.ekspring.ekfac_mode") cfg.optim.ekspring.ekfac_mode = parse_ekfac_mode(raw_val);
   else if (key == "optim.ekspring.use_pi_damping") cfg.optim.ekspring.use_pi_damping = as_bool();
@@ -1213,6 +1216,14 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.norm_constraint_min") cfg.optim.ekspring.norm_anneal.nc_min = as_dbl();
   else if (key == "optim.ekspring.norm_constraint_anneal_steps") cfg.optim.ekspring.norm_anneal.anneal_steps = as_i64();
   else if (key == "optim.ekspring.anti_windup_factor") cfg.optim.ekspring.anti_windup_factor = as_dbl();
+  else if (key == "optim.ekspring.momentum_gain_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "unit_ema" || m == "unitema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::UnitEma;
+    else if (m == "calibrated") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Calibrated;
+    else if (m == "ema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Ema;
+    else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
+  }
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
   else if (key == "optim.ekspring.geodesic_guard") {
     const bool en = as_bool();
@@ -1478,7 +1489,8 @@ std::string FermiNetConfig::to_json() const {
   o << "]\n  },\n";
 
   o << "  \"mcmc\": {\n";
-  o << "    \"burn_in\": " << mcmc.burn_in << ", \"steps\": " << mcmc.steps
+  o << "    \"burn_in\": " << mcmc.burn_in << ", \"restore_burn_in\": " << mcmc.restore_burn_in
+    << ", \"steps\": " << mcmc.steps
     << ", \"init_width\": " << mcmc.init_width << ", \"move_width\": " << mcmc.move_width
     << ", \"adapt_frequency\": " << mcmc.adapt_frequency << ", \"blocks\": " << mcmc.blocks
     << ", \"kernel\": " << json_escape(mcmc.kernel)
@@ -1586,7 +1598,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
     << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
     << ", \"ema_decay\": " << optim.ema_decay
-    << ", \"spin_energy\": " << optim.spin_energy << ",\n";
+    << ", \"spin_energy\": " << optim.spin_energy
+    << ", \"restore_warmup_steps\": " << optim.restore_warmup_steps << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
     << ", \"delay\": " << optim.lr.delay << "},\n";
   o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg
@@ -1625,9 +1638,20 @@ std::string FermiNetConfig::to_json() const {
     << ", \"oos_fs_scale\": " << optim.ekspring.oos_fs_scale
     << ", \"eig_update_every\": " << optim.ekspring.eig_update_every
     << ", \"cov_update_every\": " << optim.ekspring.cov_update_every
+    << ", \"cov_warmup_steps\": " << optim.ekspring.cov_warmup_steps
     << ", \"momentum\": " << optim.ekspring.momentum.mu
+    << ", \"momentum_init\": " << optim.ekspring.momentum.mu_init
+    << ", \"momentum_warmup\": " << optim.ekspring.momentum.warmup_steps
+    << ", \"momentum_gain_mode\": "
+    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
+                       ? "unit_ema"
+                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
+                              ? "calibrated"
+                              : "ema"))
+    << ", \"anti_windup_factor\": " << optim.ekspring.anti_windup_factor
     << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
     << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min
+    << ", \"norm_constraint_anneal_steps\": " << optim.ekspring.norm_anneal.anneal_steps
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
     << ", \"geodesic_guard\": "
     << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||

@@ -2761,6 +2761,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            }, py::arg("iterations") = -1)
       .def("burn_in", [](train::Trainer& t, int steps) { py::gil_scoped_release g; t.burn_in(steps); },
            py::arg("steps") = -1)
+      .def("warmup_curvature",
+           [](train::Trainer& t, int steps) { py::gil_scoped_release g; t.warmup_curvature(steps); },
+           py::arg("steps") = 10)
       .def("step", [](train::Trainer& t) {
         train::TrainStepStats s;
         { py::gil_scoped_release g; s = t.step(); }
@@ -3021,6 +3024,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            }, py::arg("iterations") = -1)
       .def("burn_in", [](cuda::CudaTrainerRunner& t, int steps) { py::gil_scoped_release g; t.burn_in(steps); },
            py::arg("steps") = -1)
+      .def("warmup_curvature",
+           [](cuda::CudaTrainerRunner& t, int steps) { py::gil_scoped_release g; t.warmup_curvature(steps); },
+           py::arg("steps") = 10)
       .def("step", [](cuda::CudaTrainerRunner& t) {
              train::TrainStepStats s;
              { py::gil_scoped_release g; s = t.step(); }

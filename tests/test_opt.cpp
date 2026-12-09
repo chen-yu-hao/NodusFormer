@@ -1061,6 +1061,83 @@ void test_ekspring_traps_and_sign_invariance() {
     const double oos_lim = std::sqrt(1.0e-4) * oos_cfg.oos_fs_scale;
     REQUIRE_TRUE(std::isfinite(oos_st.oos_fs_norm) && oos_st.oos_fs_norm <= oos_lim + 1.0e-12,
                  "EK-SPRING v2 OOS FS trust region must bound oos_fs_norm");
+
+    // Verify cold-start cov/eig warmup schedule, shock-proof adaptive damping, and binary
+    // geodesic guard (rejection keeps full 1.0 * delta1 and never throttles buffer_scale).
+    EkSpringConfig wcfg;
+    REQUIRE_TRUE(wcfg.should_update_cov(0) && wcfg.should_update_cov(1) && wcfg.should_update_cov(49),
+                 "EK-SPRING cov warmup updates every step for t < 50");
+    REQUIRE_TRUE(!wcfg.should_update_cov(51) && wcfg.should_update_cov(55),
+                 "EK-SPRING cov cadence returns to cov_update_every after warmup");
+    REQUIRE_TRUE(wcfg.should_update_eig(0) && !wcfg.should_update_eig(1) &&
+                 wcfg.should_update_eig(2) && wcfg.should_update_eig(4) &&
+                 wcfg.should_update_eig(8) && wcfg.should_update_eig(16) &&
+                 !wcfg.should_update_eig(17) && wcfg.should_update_eig(25),
+                 "EK-SPRING eig warmup refreshes at 0,2,4,8,16,25 without touching t=1");
+
+    AdaptiveVarState avs;
+    DampingConfig dcfg{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    (void)compute_damping(dcfg, 0, 0.0, 500.0, &avs);
+    double d_after_shock = 0.0;
+    for (int s = 1; s <= 15; ++s) {
+      d_after_shock = compute_damping(dcfg, s, 0.0, 40.0, &avs);
+    }
+    REQUIRE_NEAR(d_after_shock, 1.0e-3, 1.0e-12,
+                 "Adaptive damping must not collapse during <=20-step cold-start variance drop");
+    double d_high_var = 0.0;
+    for (int s = 16; s <= 60; ++s) {
+      d_high_var = compute_damping(dcfg, s, 0.0, 15.0, &avs);
+    }
+    REQUIRE_NEAR(d_high_var, 1.0e-3, 1.0e-12,
+                 "Adaptive damping must stay >= base damping while ema_energy_var > 5.0");
+
+    // Verify `MomentumGainMode::UnitEma` gives exact unit stationary gain G(0) = 1.0 on ker(A_r)!
+    {
+      EkSpringConfig ucfg = cfg;
+      ucfg.alpha.alpha = 0.2;
+      ucfg.use_ekfac = false;
+      ucfg.use_pi_damping = false;
+      ucfg.use_oos_trust_region = false;
+      ucfg.momentum = {0.9, 0.9, 0};
+      ucfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+      ucfg.trust_region_mode = TrustRegionMetric::None;
+      ucfg.use_geodesic = false;
+      ucfg.damping = {0.01, DampingMode::Fixed, 1e-5, 1e-1, 0.0, 10000.0, 1e-3, 0.95};
+      EkSpringOptimizer uopt(ucfg, wf_a.param_blocks(), P);
+      std::vector<double> th(P, 0.0), g_const(P, 0.25);
+      core::Tensor<double> O_zero({4, P}, true);
+      for (int it = 0; it < 200; ++it) {
+        uopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(),
+                                 core::ConstMatrixView{}, 16, it == 0, 0.0, 0.0);
+      }
+      // Stationary velocity on ker(A_r) (`O_sub == 0`): exact `M^{-1} g = 0.25 / 0.01 = 25.0`!
+      REQUIRE_NEAR(uopt.state().velocity[0], 25.0, 1.0e-7, "EK-SPRING UnitEma exact unit gain G(0)=1");
+    }
+
+    // Force geodesic guard rejection (tight max_defect) and verify delta1 is NOT shrunk!
+    EkSpringConfig rcfg = cfg;
+    rcfg.geodesic_warmup_steps = 1;
+    rcfg.geodesic_guard.max_defect = 1.0e-12;  // Guaranteed rejection
+    EkSpringConfig ncfg = rcfg;
+    ncfg.use_geodesic = false;
+    FiveBlockSyntheticWavefunction wf_rej(false, 4242), wf_nogeo(false, 4242);
+    EkSpringOptimizer opt_rej(rcfg, wf_rej.param_blocks(), P, p0.data());
+    EkSpringOptimizer opt_nogeo(ncfg, wf_nogeo.param_blocks(), P, p0.data());
+    opt_rej.step_wavefunction(wf_rej, pos.matrix_view(), el_re.data(), nullptr, 101, 2);
+    opt_nogeo.step_wavefunction(wf_nogeo, pos.matrix_view(), el_re.data(), nullptr, 101, 2);
+    const OptimizerStepStats st_rej =
+        opt_rej.step_wavefunction(wf_rej, pos.matrix_view(), el_re.data(), nullptr, 202, 2);
+    const OptimizerStepStats st_nogeo =
+        opt_nogeo.step_wavefunction(wf_nogeo, pos.matrix_view(), el_re.data(), nullptr, 202, 2);
+    REQUIRE_NEAR(st_rej.rnc.step_fraction, 1.0, 1.0e-15, "Binary geodesic rejection keeps step_fraction=1");
+    REQUIRE_NEAR(st_rej.rnc.accel_scale, 0.0, 1.0e-15, "Binary geodesic rejection zeroes accel_scale");
+    REQUIRE_NEAR(st_rej.buffer_scale, st_nogeo.buffer_scale, 1.0e-15,
+                 "Binary geodesic rejection must not throttle momentum buffer_scale");
+    std::vector<double> p_rej(P), p_nogeo(P);
+    wf_rej.get_params(p_rej.data());
+    wf_nogeo.get_params(p_nogeo.data());
+    REQUIRE_TRUE(max_abs_diff(p_rej.data(), p_nogeo.data(), P) < 1.0e-14,
+                 "Binary geodesic rejection must apply exact full first-order step delta1");
   }
 }
 
@@ -1160,6 +1237,7 @@ void test_config_checkpoint_and_stats() {
     pay.spins.fill(1.0);
     pay.params = {1.5, -2.5, 3.5, 4.5};
     pay.optimizer_type = "kfac";
+    pay.sampler_kernel = "rwmh";
     core::Tensor<double> vel({4}, false);
     for (int i = 0; i < 4; ++i) vel[i] = 0.1 * (i + 1);
     pay.opt_tensors["velocity"] = vel;
@@ -1170,19 +1248,44 @@ void test_config_checkpoint_and_stats() {
     const std::string found = resolve_restore_checkpoint(tmp_dir, "");
     REQUIRE_TRUE(found == ckpt_file, "find_last_checkpoint discovery");
 
-    // Same optimizer + batch_size=8 -> `opt_state_compatible == true`, `t_init == 43`:
-    const RestoreOutcome r_same = load_checkpoint_npz(found, 8, "kfac", 4);
-    REQUIRE_TRUE(r_same.restored && r_same.t_init == 43 && r_same.opt_state_compatible,
-                 "Checkpoint same-optimizer restore");
+    // Same optimizer + same sampler + batch_size=8 -> compatible == true, `t_init == 43`:
+    const RestoreOutcome r_same = load_checkpoint_npz(found, 8, "kfac", 4, "rwmh");
+    REQUIRE_TRUE(r_same.restored && r_same.t_init == 43 && r_same.opt_state_compatible &&
+                     r_same.sampler_compatible && r_same.payload.sampler_kernel == "rwmh",
+                 "Checkpoint same-optimizer same-sampler restore");
     REQUIRE_NEAR(r_same.payload.mcmc_width, 0.035, 1.0e-15, "Restored mcmc_width");
     REQUIRE_TRUE(max_abs_diff(r_same.payload.params.data(), pay.params.data(), 4) == 0.0,
                  "Restored params exact");
 
-    // Cross-optimizer (`kfac -> spring`) + walker tiling (`8 -> 12`):
-    const RestoreOutcome r_cross = load_checkpoint_npz(found, 12, "spring", 4);
+    // Cross-optimizer (`kfac -> spring`) + cross-sampler (`rwmh -> unr_ghmc`) + walker tiling (`8 -> 12`):
+    const RestoreOutcome r_cross = load_checkpoint_npz(found, 12, "spring", 4, "unr_ghmc");
     REQUIRE_TRUE(r_cross.restored && !r_cross.opt_state_compatible &&
-                     r_cross.payload.positions.dim(0) == 12,
-                 "Checkpoint cross-optimizer warmstart + batch tiling");
+                     !r_cross.sampler_compatible && r_cross.payload.positions.dim(0) == 12,
+                 "Checkpoint cross-optimizer + cross-sampler warmstart + batch tiling");
+
+    // Config keys for restore burn-in & curvature warmup round-trip via JSON:
+    FermiNetConfig rcfg = presets::make_ch4();
+    rcfg.apply_cli_override("mcmc.restore_burn_in=40");
+    rcfg.apply_cli_override("optim.restore_warmup_steps=12");
+    const auto rcfg2 = FermiNetConfig::from_json(rcfg.to_json());
+    REQUIRE_TRUE(rcfg2.mcmc.restore_burn_in == 40 && rcfg2.optim.restore_warmup_steps == 12,
+                 "restore_burn_in and restore_warmup_steps JSON round-trip");
+
+    // EK-SPRING v2 keys (momentum gain mode, anti-windup, cov warmup, momentum schedule) round-trip:
+    rcfg.apply_cli_override("optim.ekspring.momentum_gain_mode=calibrated");
+    rcfg.apply_cli_override("optim.ekspring.anti_windup_factor=0.75");
+    rcfg.apply_cli_override("optim.ekspring.cov_warmup_steps=17");
+    rcfg.apply_cli_override("optim.ekspring.momentum_init=0.35");
+    rcfg.apply_cli_override("optim.ekspring.momentum_warmup=123");
+    rcfg.apply_cli_override("optim.ekspring.norm_constraint_anneal_steps=4567");
+    const auto rcfg3 = FermiNetConfig::from_json(rcfg.to_json());
+    REQUIRE_TRUE(rcfg3.optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated &&
+                     rcfg3.optim.ekspring.anti_windup_factor == 0.75 &&
+                     rcfg3.optim.ekspring.cov_warmup_steps == 17 &&
+                     rcfg3.optim.ekspring.momentum.mu_init == 0.35 &&
+                     rcfg3.optim.ekspring.momentum.warmup_steps == 123 &&
+                     rcfg3.optim.ekspring.norm_anneal.anneal_steps == 4567,
+                 "EK-SPRING v2 momentum/cov-warmup keys JSON round-trip");
 
     // Streaming `.npy` appender +CsvStatsWriter:
     const std::string npy_stream = tmp_dir + "/energy_matrix.npy";

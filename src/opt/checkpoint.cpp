@@ -532,6 +532,13 @@ void save_checkpoint_npz(const std::string& npz_path, const CheckpointPayload& p
   if (!opt_chars.empty()) {
     add_arr("opt_meta/optimizer_type", opt_chars.data(), {opt_chars.size()});
   }
+  if (!payload.sampler_kernel.empty()) {
+    std::vector<double> sk_chars(payload.sampler_kernel.size(), 0.0);
+    for (std::size_t i = 0; i < payload.sampler_kernel.size(); ++i) {
+      sk_chars[i] = static_cast<double>(static_cast<unsigned char>(payload.sampler_kernel[i]));
+    }
+    add_arr("mcmc_meta/kernel", sk_chars.data(), {sk_chars.size()});
+  }
 
   for (const auto& kv : payload.opt_tensors) {
     if (!kv.second.empty()) {
@@ -550,7 +557,8 @@ void save_checkpoint_npz(const std::string& npz_path, const CheckpointPayload& p
 RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
                                    std::size_t target_batch_size,
                                    const std::string& expected_optimizer,
-                                   std::size_t expected_num_params) {
+                                   std::size_t expected_num_params,
+                                   const std::string& expected_sampler) {
   RestoreOutcome out;
   if (npz_path.empty() || !fs::exists(npz_path)) {
     return out;
@@ -597,22 +605,36 @@ RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
     out.payload.optimizer_type = std::move(s);
   }
 
+  const auto sk_arr = get_tensor("mcmc_meta/kernel");
+  if (!sk_arr.empty()) {
+    std::string sk;
+    sk.reserve(sk_arr.size());
+    for (std::size_t i = 0; i < sk_arr.size(); ++i) {
+      sk.push_back(static_cast<char>(static_cast<int>(std::llround(sk_arr[i]))));
+    }
+    out.payload.sampler_kernel = std::move(sk);
+  }
+
   for (const auto& kv : members) {
     if (kv.first.rfind("opt/", 0) == 0) {
       out.payload.opt_tensors[kv.first.substr(4)] =
           decode_npy_to_f64(kv.second.data(), kv.second.size());
     } else if (kv.first != "t" && kv.first != "mcmc_width" && kv.first != "positions" &&
                kv.first != "spins" && kv.first != "atoms" && kv.first != "charges" &&
-               kv.first != "params_flat" && kv.first != "opt_meta/optimizer_type") {
+               kv.first != "params_flat" && kv.first != "opt_meta/optimizer_type" &&
+               kv.first != "mcmc_meta/kernel") {
       out.payload.extra_tensors[kv.first] =
           decode_npy_to_f64(kv.second.data(), kv.second.size());
     }
   }
 
-  // Cross-optimizer compatibility check (`train.py` `_is_compatible_pytree`):
+  // Cross-optimizer & cross-sampler compatibility check:
   bool compat = !out.payload.opt_tensors.empty();
   if (!expected_optimizer.empty() && out.payload.optimizer_type != expected_optimizer) {
     compat = false;
+  }
+  if (!expected_sampler.empty() && out.payload.sampler_kernel != expected_sampler) {
+    out.sampler_compatible = false;
   }
   if (compat && expected_num_params > 0) {
     for (const auto& kv : out.payload.opt_tensors) {
