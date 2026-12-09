@@ -3311,11 +3311,16 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
   const std::size_t max_pairs_per_chunk =
       std::max<std::size_t>(1, max_ecp_quad_batch / static_cast<std::size_t>(std::max(1, max_rule_nq)));
 
-  // Download all `m_active + 1` quadrature prefix offsets in ONE single sync before the chunk loop:
-  std::size_t* h_offsets = ctx.staging_ptr<std::size_t>(m_active + 1);
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-      h_offsets, d_quad_offsets, (m_active + 1) * sizeof(std::size_t), cudaMemcpyDeviceToHost, ctx.stream()));
-  ctx.synchronize();
+  // Download all `m_active + 1` quadrature prefix offsets in ONE single sync before the chunk loop,
+  // copying out of `ctx.staging_ptr` so `log_psi_fn` callbacks cannot overwrite or reallocate it:
+  std::vector<std::size_t> h_offsets(m_active + 1, 0);
+  {
+    std::size_t* h_offsets_stg = ctx.staging_ptr<std::size_t>(m_active + 1);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+        h_offsets_stg, d_quad_offsets, (m_active + 1) * sizeof(std::size_t), cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    std::memcpy(h_offsets.data(), h_offsets_stg, (m_active + 1) * sizeof(std::size_t));
+  }
 
   for (std::size_t m0 = 0; m0 < m_active; m0 += max_pairs_per_chunk) {
     const std::size_t m1 = std::min(m0 + max_pairs_per_chunk, m_active);

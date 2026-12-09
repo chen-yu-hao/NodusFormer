@@ -523,7 +523,8 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   mutable LogPsiGraphBucket log_psi_buckets_[kNumLogPsiBuckets];
   mutable std::uint64_t log_psi_lru_tick_ = 0;
 
-  // Persistent zero-copy CUDA Graph cache for fixed-shape `eval_val_grad_chunk` (UNR-MALA / GHMC):
+  // Persistent multi-bucket zero-copy CUDA Graph cache for `eval_val_grad_chunk` (UNR-MALA / GHMC):
+  static constexpr int kNumValGradBuckets = 2;
   struct DirectValGradSlot {
     cudaGraphExec_t exec = nullptr;
     const T* r_ptr = nullptr;
@@ -531,13 +532,18 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
     T* l_ptr = nullptr;
     T* g_ptr = nullptr;
   };
-  mutable DirectValGradSlot val_grad_direct_slots_[kNumDirectSlots]{};
-  mutable cudaStream_t val_grad_graph_stream_ = nullptr;
-  mutable MatmulPrecision val_grad_graph_prec_ = MatmulPrecision::kPedanticFp32;
-  mutable std::size_t val_grad_graph_bc_ = 0;
-  mutable std::size_t val_grad_graph_state_ = 0;
-  mutable double val_grad_graph_scale_ = 0.0;
-  mutable DeviceArena val_grad_graph_arena_;
+  struct ValGradGraphBucket {
+    DirectValGradSlot direct_slots[kNumDirectSlots]{};
+    cudaStream_t stream = nullptr;
+    MatmulPrecision prec = MatmulPrecision::kPedanticFp32;
+    std::size_t bc = 0;
+    std::size_t state = 0;
+    double scale = 0.0;
+    std::uint64_t last_use = 0;
+    DeviceArena arena;
+  };
+  mutable ValGradGraphBucket val_grad_buckets_[kNumValGradBuckets];
+  mutable std::uint64_t val_grad_lru_tick_ = 0;
 };
 
 }  // namespace ferminet::cuda
