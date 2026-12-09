@@ -112,7 +112,14 @@ class NodusFormerWavefunction final : public Wavefunction {
                               core::Arena& arena,
                               KfacBlockAccumulator* kfac_acc = nullptr) const override;
 
-  bool supports_single_electron() const noexcept override { return false; }
+  bool supports_single_electron() const noexcept override { return num_states_ == 1; }
+
+  std::unique_ptr<SingleElectronState> init_single_electron(core::ConstMatrixView R,
+                                                            core::Arena& arena) const override;
+  PsiVal ratio_single_electron(const SingleElectronState& state, std::size_t electron,
+                               const double* position, core::Arena& arena) const override;
+  void accept_single_electron(SingleElectronState& state, std::size_t electron,
+                              const double* position, core::Arena& arena) const override;
 
   // Public parameter layout structs (shared with GpuNodusFormer<T>)
   struct LinearRef {
@@ -191,16 +198,22 @@ class NodusFormerWavefunction final : public Wavefunction {
   const Layout& layout() const noexcept { return lay_; }
 
  private:
+  struct ElectronState;
+  struct StreamUpdate;
+  PsiVal eval_trial(const ElectronState& state, std::size_t electron, const double* position,
+                    double* saved_rows, core::Arena& arena) const;
+  void eval_states_primal(core::ConstMatrixView R, PsiVal* states_out, core::Arena& arena,
+                          const StreamUpdate* update) const;
   void eval_backbone_primal(const RawCoordFeatures& raw,
                             core::MatrixView<double> g_out,
                             core::MatrixView<double> a_out,
-                            core::Arena& arena) const;
+                            core::Arena& arena, const StreamUpdate* update = nullptr) const;
 
   void eval_factors_primal(const RawCoordFeatures& raw,
                            core::MatrixView<double> g_out,
                            core::TensorView<double> a1e_k_n_n,
                            core::TensorView<double> plr_k_n_r,
-                           core::Arena& arena) const;
+                           core::Arena& arena, const StreamUpdate* update = nullptr) const;
 
   double eval_neural_jastrow_primal(const RawCoordFeatures& raw,
                                     core::ConstMatrixView g,

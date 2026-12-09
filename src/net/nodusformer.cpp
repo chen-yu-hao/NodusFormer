@@ -1179,10 +1179,20 @@ void NodusFormerWavefunction::set_params(const double* in) {
 // Primal Evaluation (`eval_orbitals`, `eval_log_psi`, `eval_states_log_psi`)
 // =============================================================================
 
+struct NodusFormerWavefunction::ElectronState : SingleElectronState {
+  std::vector<double> layers;  // [layer, electron, embed_dim]
+};
+
+struct NodusFormerWavefunction::StreamUpdate {
+  const double* base;  // Accepted layers for a trial, null during initialization.
+  std::size_t electron;
+  double* save;  // All rows during initialization, only the moved rows during acceptance.
+};
+
 void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
                                                    core::MatrixView<double> g_out,
                                                    core::MatrixView<double> a_out,
-                                                   core::Arena& arena) const {
+                                                   core::Arena& arena, const StreamUpdate* update) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t d_g = cfg_.embed_dim;
@@ -1201,10 +1211,14 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
     feat(i, lay_.feat_spec.d1_in) = spins_[i];
   }
 
-  // g0 = feat @ embed
-  core::MatrixView<double> g0 = core::make_arena_matrix<double>(arena, N, d_g, false);
-  core::linalg::gemm(feat, core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g), g0);
-  std::memcpy(g_out.data(), g0.data(), N * d_g * sizeof(double));
+  const bool trial = update && update->base;
+  const std::size_t first = trial ? update->electron : 0;
+  const std::size_t rows = trial ? 1 : N;
+  auto g_rows = core::MatrixView<double>(g_out.row_ptr(first), rows, d_g);
+  auto g0 = core::make_arena_matrix<double>(arena, rows, d_g, false);
+  core::linalg::gemm(core::ConstMatrixView(feat.row_ptr(first), rows, d_in),
+                     core::ConstMatrixView(theta_.data() + lay_.embed.off_w, d_in, d_g), g0);
+  std::copy_n(g0.data(), rows * d_g, g_rows.data());
 
   // Pair RBF features [N*N, 32]
   core::MatrixView<double> pair_f = core::make_arena_matrix<double>(arena, N * N, kPairFeatDim, true);
@@ -1229,30 +1243,40 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
   std::size_t d_idx = 0;
   for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
     // 1e MLP residual + g0 injection + RMSNorm
-    core::MatrixView<double> z = g_out;
+    core::MatrixView<double> z = g_rows;
     for (const LinearRef& mr : lay_.mlp[t]) {
-      core::MatrixView<double> zn = core::make_arena_matrix<double>(arena, N, mr.out_dim, false);
+      core::MatrixView<double> zn = core::make_arena_matrix<double>(arena, rows, mr.out_dim, false);
       core::linalg::gemm(z, core::ConstMatrixView(theta_.data() + mr.off_w, mr.in_dim, mr.out_dim), zn);
       const double* bv = theta_.data() + mr.off_b;
-      for (std::size_t i = 0; i < N; ++i) {
+      for (std::size_t i = 0; i < rows; ++i) {
         double* row = zn.row_ptr(i);
         for (std::size_t c = 0; c < mr.out_dim; ++c) row[c] = std::tanh(row[c] + bv[c]);
       }
       z = zn;
     }
     if (t == 0) {
-      for (std::size_t i = 0; i < N * d_g; ++i) g_out.data()[i] += z.data()[i];
+      for (std::size_t i = 0; i < rows * d_g; ++i) g_rows.data()[i] += z.data()[i];
     } else {
       const double* gs = theta_.data() + lay_.g0_scale[t - 1].off;
-      for (std::size_t i = 0; i < N; ++i) {
-        double* gr = g_out.row_ptr(i);
+      for (std::size_t i = 0; i < rows; ++i) {
+        double* gr = g_rows.row_ptr(i);
         const double* zr = z.row_ptr(i);
         const double* g0r = g0.row_ptr(i);
         for (std::size_t c = 0; c < d_g; ++c) gr[c] += zr[c] + gs[c] * g0r[c];
       }
     }
     if (cfg_.use_layer_norm) {
-      apply_rmsnorm_primal(g_out, theta_.data() + lay_.norm_g[t].off, g_out);
+      apply_rmsnorm_primal(g_rows, theta_.data() + lay_.norm_g[t].off, g_rows);
+    }
+
+    if (update && update->save) {
+      std::copy_n(g_rows.data(), rows * d_g, update->save + t * rows * d_g);
+    }
+    if (trial) {
+      const double* accepted = update->base + t * N * d_g;
+      std::copy_n(accepted, first * d_g, g_out.data());
+      const std::size_t after = (first + 1) * d_g;
+      std::copy_n(accepted + after, N * d_g - after, g_out.data() + after);
     }
 
     if (t == 0) {
@@ -1304,7 +1328,7 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
                                                   core::MatrixView<double> g_out,
                                                   core::TensorView<double> a1e_k_n_n,
                                                   core::TensorView<double> plr_k_n_r,
-                                                  core::Arena& arena) const {
+                                                  core::Arena& arena, const StreamUpdate* update) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t na = sys_.num_atoms();
@@ -1314,7 +1338,7 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
   const std::size_t d_a = lay_.many_body_dim;
 
   core::MatrixView<double> a_mat = core::make_arena_matrix<double>(arena, N, d_a, false);
-  eval_backbone_primal(raw, g_out, a_mat, arena);
+  eval_backbone_primal(raw, g_out, a_mat, arena, update);
 
   for (std::size_t ch = 0; ch < lay_.active_spin_counts.size(); ++ch) {
     const std::size_t ns = lay_.active_spin_counts[ch];
@@ -1453,6 +1477,11 @@ std::vector<core::Tensor<double>> NodusFormerWavefunction::eval_orbitals(
 void NodusFormerWavefunction::eval_states_log_psi(core::ConstMatrixView R,
                                                   PsiVal* states_out,
                                                   core::Arena& arena) const {
+  eval_states_primal(R, states_out, arena, nullptr);
+}
+
+void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal* states_out,
+                                                 core::Arena& arena, const StreamUpdate* update) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t k_tot = lay_.k_tot;
@@ -1463,7 +1492,7 @@ void NodusFormerWavefunction::eval_states_log_psi(core::ConstMatrixView R,
   core::MatrixView<double> g_mat = core::make_arena_matrix<double>(arena, N, cfg_.embed_dim, false);
   core::TensorView<double> a1e(arena.alloc<double>(k_tot * N * N), {k_tot, N, N});
   core::TensorView<double> plr(arena.alloc<double>(k_tot * N * rank), {k_tot, N, rank});
-  eval_factors_primal(raw, g_mat, a1e, plr, arena);
+  eval_factors_primal(raw, g_mat, a1e, plr, arena, update);
 
   const double* v_ptr = theta_.data() + lay_.off_lowrank_v;
   core::MatrixView<double> mat_k = core::make_arena_matrix<double>(arena, N, N, false);
@@ -1510,6 +1539,56 @@ void NodusFormerWavefunction::eval_states_log_psi(core::ConstMatrixView R,
     if (s < cfg_.state_scale.size()) log_out += cfg_.state_scale[s];
     states_out[s] = PsiVal{sign, log_out, false};
   }
+}
+
+std::unique_ptr<SingleElectronState> NodusFormerWavefunction::init_single_electron(
+    core::ConstMatrixView R, core::Arena& arena) const {
+  if (num_states_ != 1) throw std::logic_error("Single-electron state requires one wavefunction state");
+  auto state = std::make_unique<ElectronState>();
+  const auto ne = sys_.num_electrons();
+  state->positions.resize({ne, 3}, false);
+  for (std::size_t i = 0; i < R.rows(); ++i) {
+    std::copy_n(R.row_ptr(i), R.cols(), state->positions.data() + i * R.cols());
+  }
+  state->layers.resize(cfg_.num_layers * ne * cfg_.embed_dim);
+  const StreamUpdate update{nullptr, 0, state->layers.data()};
+  eval_states_primal(state->positions.matrix_view(), &state->current_psi, arena, &update);
+  return state;
+}
+
+PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state, std::size_t electron,
+                                           const double* position, double* saved_rows,
+                                           core::Arena& arena) const {
+  core::ArenaScope scope(arena);
+  auto trial = core::make_arena_matrix<double>(arena, sys_.num_electrons(), 3, false);
+  std::copy_n(state.positions.data(), trial.size(), trial.data());
+  std::copy_n(position, 3, trial.row_ptr(electron));
+  const StreamUpdate update{state.layers.data(), electron, saved_rows};
+  PsiVal psi;
+  eval_states_primal(trial, &psi, arena, &update);
+  return psi;
+}
+
+PsiVal NodusFormerWavefunction::ratio_single_electron(const SingleElectronState& state,
+                                                      std::size_t electron, const double* position,
+                                                      core::Arena& arena) const {
+  return PsiVal::ratio(eval_trial(static_cast<const ElectronState&>(state), electron, position,
+                                  nullptr, arena), state.current_psi);
+}
+
+void NodusFormerWavefunction::accept_single_electron(SingleElectronState& base, std::size_t electron,
+                                                     const double* position, core::Arena& arena) const {
+  auto& state = static_cast<ElectronState&>(base);
+  core::ArenaScope scope(arena);
+  const auto width = cfg_.embed_dim;
+  double* rows = arena.alloc<double>(cfg_.num_layers * width);
+  const PsiVal psi = eval_trial(state, electron, position, rows, arena);
+  for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
+    std::copy_n(rows + t * width, width,
+                state.layers.data() + (t * sys_.num_electrons() + electron) * width);
+  }
+  std::copy_n(position, 3, state.positions.matrix_view().row_ptr(electron));
+  state.current_psi = psi;
 }
 
 PsiVal NodusFormerWavefunction::eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const {
