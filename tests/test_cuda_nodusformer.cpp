@@ -831,6 +831,84 @@ int main() {
     verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32-rank16");
   }
 
+  // 4) Wide head-dim (`heads_dim > 16`: 24, 32, 48, 64, 96) cooperative Attention Jet parity
+  //    using `ne = 20 > kCoopJTile(16)` so multi-tile K/V cooperation and `grid.z` slabs are exercised.
+  {
+    SystemSpec ne2_20e;
+    ne2_20e.ndim = 3;
+    ne2_20e.atoms = {
+        Atom("Ne", 10, {0.0, 0.0, -1.5}),
+        Atom("Ne", 10, {0.0, 0.0, +1.5}),
+    };
+    ne2_20e.nspins = {10, 10};
+
+    auto check_wide_hd_impl = [&](auto tag_type, std::size_t qk, std::size_t hd, double tol,
+                                  const char* prec) {
+      using T = decltype(tag_type);
+      NodusFormerConfig cfg;
+      cfg.determinants = 4;
+      cfg.num_layers = 4;
+      cfg.embed_dim = 32;
+      cfg.num_heads = 2;
+      cfg.qk_dim = qk;
+      cfg.heads_dim = hd;
+      cfg.mlp_hidden_dims = {32};
+      cfg.dense_steps = {1, 3};
+      cfg.use_layer_norm = true;
+      cfg.lowrank_rank = 4;
+      cfg.use_neural_pair_jastrow = false;
+      cfg.jastrow = JastrowKind::kNone;
+
+      const std::size_t B = 4;
+      const std::size_t N = ne2_20e.num_electrons();
+      const std::size_t D = 3 * N;
+      core::Arena arena(32 * 1024 * 1024);
+
+      NodusFormerWavefunction cpu_wf(ne2_20e, cfg, 42);
+      std::vector<double> params(cpu_wf.params_data(),
+                                 cpu_wf.params_data() + cpu_wf.num_params());
+      std::vector<double> h_R = make_walkers(ne2_20e, B, 2026);
+      if constexpr (std::is_same_v<T, float>) {
+        quantize_to_fp32(params);
+        cpu_wf.set_params(params.data());
+        quantize_to_fp32(h_R);
+      }
+      GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+      const auto h_R_T = cast_vec<T>(h_R);
+      DeviceBuffer<T> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+      d_R.upload(h_R_T.data(), B * D, ctx.stream());
+      gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      const auto gl = download_as_double(ctx, d_l);
+      const auto gg = download_as_double(ctx, d_g);
+      const auto glap = download_as_double(ctx, d_lap);
+
+      std::vector<double> cl(B), cg(B * D), clap(B);
+      for (std::size_t b = 0; b < B; ++b) {
+        const JetEvalResult jr =
+            cpu_wf.eval_jet(core::ConstMatrixView(h_R.data() + b * D, N, 3), cg.data() + b * D,
+                            nullptr, arena);
+        cl[b] = jr.psi.log_abs;
+        clap[b] = jr.lap_log_abs;
+      }
+      const double el = max_rel_or_abs_diff(gl.data(), cl.data(), B);
+      const double eg = max_rel_or_abs_diff(gg.data(), cg.data(), B * D);
+      const double elap = max_rel_or_abs_diff(glap.data(), clap.data(), B);
+      std::printf("[GPU-WIDE %s qk=%zu hd=%3zu] log=%.2e grad=%.2e lap=%.2e\n",
+                  prec, qk, hd, el, eg, elap);
+      const std::string tag =
+          std::string("Wide-") + prec + "-qk" + std::to_string(qk) + "-hd" + std::to_string(hd);
+      CHECK_COND(el < tol, tag + " log");
+      CHECK_COND(eg < tol, tag + " grad");
+      CHECK_COND(elap < tol, tag + " lap");
+    };
+
+    for (const auto& [qk, hd] : std::vector<std::pair<std::size_t, std::size_t>>{
+             {6, 24}, {8, 32}, {8, 48}, {8, 64}, {8, 96}}) {
+      check_wide_hd_impl(double{}, qk, hd, 1e-10, "F64");
+      check_wide_hd_impl(float{}, qk, hd, 5e-3, "F32");
+    }
+  }
+
   if (g_failures > 0) {
     std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";
     return 1;
