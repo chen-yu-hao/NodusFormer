@@ -1153,6 +1153,23 @@ void verify_valgrad_fast_suite(CudaContext& ctx) {
     const std::size_t D = sys.coord_dim();
     std::vector<double> R = make_walkers(sys, B, 20260402ULL + ne_big);
     NodusFormerWavefunction cpu_wf(sys, cfg, 127);
+    // Randomize isotropic envelope pi/sigma so the ne_big x ne_big Slater matrices are full-rank
+    // and well-conditioned (default uniform pi=sigma=1 caps rank at 2*embed_dim + lowrank_rank).
+    {
+      std::vector<double> params(cpu_wf.params_data(), cpu_wf.params_data() + cpu_wf.num_params());
+      std::mt19937_64 prng(20260403ULL + ne_big);
+      std::uniform_real_distribution<double> u_pi(-1.5, 1.5);
+      std::uniform_real_distribution<double> u_sig(0.5, 1.8);
+      for (const auto& blk : cpu_wf.param_blocks()) {
+        if (blk.name.rfind("envelope_", 0) != 0) continue;
+        const bool is_sigma = (blk.name.size() >= 6 &&
+                               blk.name.compare(blk.name.size() - 6, 6, "/sigma") == 0);
+        for (std::size_t i = 0; i < blk.size; ++i) {
+          params[blk.offset + i] = is_sigma ? u_sig(prng) : u_pi(prng);
+        }
+      }
+      cpu_wf.set_params(params.data());
+    }
     GpuNodusFormer<double> wf64(ctx, cpu_wf);
 
     DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);

@@ -9527,7 +9527,8 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
     const bool use_fp64_large_rank16 =
         std::is_same_v<T, double> && ne > 108 && rank == 16;
     const bool spin_layout =
-        use_fp64_large_rank16 && lay_.active_spin_counts.size() == 2 && lr_iso_or_null;
+        use_fp64_large_rank16 && !use_token_major_a &&
+        lay_.active_spin_counts.size() == 2 && lr_iso_or_null;
     const std::size_t K_tile =
         (!lr_iso_or_null || ne <= 32 || use_fp64_large_rank16 || use_fused_olr_traces_fp32)
             ? k_tot
