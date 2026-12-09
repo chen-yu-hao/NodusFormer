@@ -6581,6 +6581,7 @@ GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefu
       d_params_(cpu_wf.num_params()),
       d_atoms_(cpu_wf.system().num_atoms() * 3),
       d_spins_(cpu_wf.system().num_electrons()) {
+  ctx.bind_device();
   upload_params(ctx, cpu_wf.params_data());
 
   const std::size_t na = sys_.num_atoms();
@@ -6630,24 +6631,20 @@ GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefu
   if (rank == 16) {
     constexpr int kEcPerWarp = std::is_same_v<T, float> ? 4 : 2;
     const std::size_t smem_r16_tm = (2 * ne * 16 + 2048) * sizeof(T);
-    if (smem_r16_tm > def_smem && smem_r16_tm <= max_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          nf_slater::detail::fused_tm_lowrank_traces_r16_v2_kernel<T, kEcPerWarp>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16_tm)));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          nf_slater::detail::fused_spin_ec_lowrank_traces_r16_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16_tm)));
+    if (smem_r16_tm + 256 > def_smem && smem_r16_tm + 256 <= max_smem) {
+      (void)nf_slater::detail::configure_slater_smem<2, T>(
+          ctx, nf_slater::detail::fused_tm_lowrank_traces_r16_v2_kernel<T, kEcPerWarp>,
+          smem_r16_tm);
+      (void)nf_slater::detail::configure_slater_smem<1, T>(
+          ctx, nf_slater::detail::fused_spin_ec_lowrank_traces_r16_kernel<T>,
+          smem_r16_tm);
     }
     if constexpr (std::is_same_v<T, float>) {
-      if (nf_slater::detail::kFusedOlrTracesSmemBytes > def_smem &&
-          nf_slater::detail::kFusedOlrTracesSmemBytes <= max_smem) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            nf_slater::detail::fused_olr_traces_r16_fp32_kernel,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(nf_slater::detail::kFusedOlrTracesSmemBytes)));
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            nf_slater::detail::fused_olr_traces_r16_fp32_kernel,
-            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+      if (nf_slater::detail::kFusedOlrTracesSmemBytes + 256 > def_smem &&
+          nf_slater::detail::kFusedOlrTracesSmemBytes + 256 <= max_smem) {
+        (void)nf_slater::detail::configure_slater_smem<3, float>(
+            ctx, nf_slater::detail::fused_olr_traces_r16_fp32_kernel,
+            nf_slater::detail::kFusedOlrTracesSmemBytes, true);
       }
     }
   }
@@ -7457,7 +7454,8 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
       fast_obc && env1_iso_or_null && envr_iso_or_null && n_ch >= 1 && n_ch <= 2 &&
       lay_.active_spin_offsets[0] == 0 && n_tiles_iso <= 65535 &&
       ((16 * na + 4 * k_tot * rank) * sizeof(T) <= def_smem);
-  const bool use_fast_coord_vjp = fast_obc && ((7 * ne) * sizeof(T) <= def_smem);
+  const bool use_fast_coord_vjp =
+      fast_obc && fast_iso_orb && ((7 * ne) * sizeof(T) + 256 <= def_smem);
   const bool fuse_simple_ee_in_coord =
       use_fast_coord_vjp && (lay_.jas_spec.kind == net::JastrowKind::kSimpleEE) &&
       !lay_.jas_spec.pbc_enabled;
@@ -7726,7 +7724,8 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
       const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
       const std::size_t pair_in = kPairFeatDim + 2 * d_u;
       const std::size_t nj_smem = (2 * d_h + 3 * ne) * sizeof(T);
-      const bool use_fast_nj = use_fast_coord_vjp && (nj_smem <= def_smem) && (B_c <= 65535);
+      const bool use_fast_nj =
+          use_fast_coord_vjp && (nj_smem + 256 <= def_smem) && (B_c <= 65535);
       const std::size_t du_smem = (2 * ne * d_u) * sizeof(T);
       const bool use_fast_du = (du_smem <= def_smem);
       const std::size_t pctx_smem = (ne * d_u) * sizeof(T);
@@ -8868,8 +8867,11 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       (lay_.env_lr_spec.cfg.kind == net::EnvelopeKind::kIsotropic ||
        lay_.env_lr_spec.cfg.kind == net::EnvelopeKind::kNull);
   const bool use_token_major_a = !coop_fp64_attn && lr_iso_or_null && (cfg_.num_layers > 0);
+  const std::size_t smem_r16_traces = (2 * ne * 16 + 2048) * sizeof(T);
+  const bool r16_traces_fit_smem = (smem_r16_traces + 256 <= max_smem);
   const bool zero_scatter_lr_tm =
-      use_token_major_a && (rank > 0) && ((ne <= 32) ? (rank <= 16) : (rank == 16));
+      use_token_major_a && (rank > 0) &&
+      ((ne <= 32) ? (rank <= 16) : (rank == 16 && (r16_traces_fit_smem || k_tot <= 8)));
   const bool use_tm_r16_slater = zero_scatter_lr_tm && (ne > 32);
   const std::size_t n_ch = lay_.active_spin_counts.size();
   const std::size_t ns0 = (n_ch >= 1) ? lay_.active_spin_counts[0] : 0;
@@ -8878,12 +8880,11 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       (n_ch == 1 && lay_.active_spin_offsets[0] == 0 && ns0 == ne) ||
       (n_ch == 2 && lay_.active_spin_offsets[0] == 0 && lay_.active_spin_offsets[1] == ns0 &&
        ns0 + ns1 == ne);
-  const std::size_t smem_r16_traces = (2 * ne * 16 + 2048) * sizeof(T);
   const bool use_spin_ec_lr =
-      use_tm_r16_slater && spin_partition_ok && (smem_r16_traces <= max_smem);
+      use_tm_r16_slater && spin_partition_ok && r16_traces_fit_smem;
   const bool use_fused_olr_traces_fp32 =
       std::is_same_v<T, float> && use_spin_ec_lr && (d_a == 64) && (rank == 16) &&
-      (nf_slater::detail::kFusedOlrTracesSmemBytes <= max_smem);
+      (nf_slater::detail::kFusedOlrTracesSmemBytes + 256 <= max_smem);
   const bool dense_steps_valid =
       (n_dense > 0) && (lay_.dense_steps[0] >= 1) &&
       (lay_.dense_steps[n_dense - 1] < cfg_.num_layers);

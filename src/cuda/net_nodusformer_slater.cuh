@@ -55,6 +55,61 @@ __device__ __forceinline__ T sl_ldg(const T* p) {
 #endif
 }
 
+template <int Tag, typename T, typename KernelFn>
+inline bool configure_slater_smem(CudaContext& ctx,
+                                  KernelFn kernel,
+                                  std::size_t smem_bytes,
+                                  bool set_max_carveout = false) {
+  ctx.bind_device();
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  const std::size_t dev_idx = static_cast<std::size_t>(std::max(ctx.device_id(), 0));
+
+  static std::mutex s_mu;
+  static std::vector<std::size_t> s_max_dyn;
+  static std::vector<std::size_t> s_static_smem;
+  static std::vector<bool> s_inited;
+  {
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (dev_idx < s_inited.size() && s_inited[dev_idx]) {
+      const std::size_t st = s_static_smem[dev_idx];
+      if (smem_bytes + st > max_smem) return false;
+      const std::size_t def_dyn = (def_smem > st) ? (def_smem - st) : 0;
+      if (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn[dev_idx]) return true;
+    }
+  }
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(ctx.stream(), &cap_st) != cudaSuccess ||
+      cap_st != cudaStreamCaptureStatusNone) {
+    return smem_bytes + 256 <= def_smem;
+  }
+  std::lock_guard<std::mutex> lk(s_mu);
+  if (dev_idx >= s_inited.size()) {
+    s_inited.resize(dev_idx + 1, false);
+    s_static_smem.resize(dev_idx + 1, 0);
+    s_max_dyn.resize(dev_idx + 1, 0);
+  }
+  if (!s_inited[dev_idx]) {
+    cudaFuncAttributes attr{};
+    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+    s_static_smem[dev_idx] = attr.sharedSizeBytes;
+    if (set_max_carveout) {
+      (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+    }
+    s_inited[dev_idx] = true;
+  }
+  const std::size_t st = s_static_smem[dev_idx];
+  if (smem_bytes + st > max_smem) return false;
+  const std::size_t def_dyn = (def_smem > st) ? (def_smem - st) : 0;
+  if (smem_bytes > def_dyn && smem_bytes > s_max_dyn[dev_idx]) {
+    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+    s_max_dyn[dev_idx] = smem_bytes;
+  }
+  return true;
+}
+
 inline void cublas_getrf_batched(CudaContext& ctx,
                                  int n,
                                  float* const* d_a_ptrs,
@@ -3136,18 +3191,10 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
     const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
     const std::size_t smem_r16 = (ne * 16 + 2048) * sizeof(T);
     auto can_use_r16_smem = [&]() -> bool {
-      if (rank != 16 || smem_r16 > max_smem) return false;
-      if (smem_r16 <= def_smem) return true;
-      static int s_cfg_r16 = 0;
-      if (static_cast<int>(smem_r16) <= s_cfg_r16) return true;
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-      if (cap_st != cudaStreamCaptureStatusNone) return false;
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail::fused_bt_smem_lowrank_traces_r16_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16)));
-      s_cfg_r16 = static_cast<int>(smem_r16);
-      return true;
+      if (rank != 16 || smem_r16 + 256 > max_smem) return false;
+      if (smem_r16 + 256 <= def_smem) return true;
+      return detail::configure_slater_smem<0, T>(
+          ctx, detail::fused_bt_smem_lowrank_traces_r16_kernel<T>, smem_r16);
     };
     if (can_use_r16_smem()) {
       const std::size_t num_ec_blks = (D + 31) / 32;
@@ -3229,24 +3276,9 @@ inline void launch_fused_olr_traces_r16_fp32(CudaContext& ctx,
   const std::size_t D = 3 * ne;
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   constexpr std::size_t smem_bytes = detail::kFusedOlrTracesSmemBytes;
-  if (smem_bytes > def_smem) {
-    static int s_cfg_olr_tr[16] = {};
-    const int dev = ctx.device_id();
-    const bool cached =
-        (dev >= 0 && dev < 16) && (static_cast<int>(smem_bytes) <= s_cfg_olr_tr[dev]);
-    if (!cached) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-      if (cap_st == cudaStreamCaptureStatusNone) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail::fused_olr_traces_r16_fp32_kernel,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail::fused_olr_traces_r16_fp32_kernel,
-            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
-        if (dev >= 0 && dev < 16) s_cfg_olr_tr[dev] = static_cast<int>(smem_bytes);
-      }
-    }
+  if (smem_bytes + 256 > def_smem) {
+    (void)detail::configure_slater_smem<3, float>(
+        ctx, detail::fused_olr_traces_r16_fp32_kernel, smem_bytes, true);
   }
   const std::size_t k_blks = (k_tot + 7) / 8;
   const std::size_t ec_tiles = (D + 3) / 4;
@@ -3314,21 +3346,9 @@ inline void launch_fused_spin_ec_lowrank_traces_r16(CudaContext& ctx,
   const std::size_t D = 3 * ne;
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t smem_r16 = (2 * ne * 16 + 2048) * sizeof(T);
-  if (smem_r16 > def_smem) {
-    static int s_cfg_spin_ec[16] = {};
-    const int dev = ctx.device_id();
-    const bool cached =
-        (dev >= 0 && dev < 16) && (static_cast<int>(smem_r16) <= s_cfg_spin_ec[dev]);
-    if (!cached) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-      if (cap_st == cudaStreamCaptureStatusNone) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail::fused_spin_ec_lowrank_traces_r16_kernel<T>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16)));
-        if (dev >= 0 && dev < 16) s_cfg_spin_ec[dev] = static_cast<int>(smem_r16);
-      }
-    }
+  if (smem_r16 + 256 > def_smem) {
+    (void)detail::configure_slater_smem<1, T>(
+        ctx, detail::fused_spin_ec_lowrank_traces_r16_kernel<T>, smem_r16);
   }
   const std::size_t num_ec_blks = (D + 31) / 32;
   DeviceArenaScope q_scope(arena);
@@ -3367,7 +3387,7 @@ inline void launch_fused_tm_lowrank_traces_r16(CudaContext& ctx,
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t smem_r16 = (2 * ne * 16 + 2048) * sizeof(T);
-  if (smem_r16 > max_smem && k_tot >= 1 && k_tot <= 8 && (M_wtile % k_tot == 0)) {
+  if (smem_r16 + 256 > max_smem && k_tot >= 1 && k_tot <= 8 && (M_wtile % k_tot == 0)) {
     constexpr int kETile = std::is_same_v<T, float> ? 4 : 2;
     const std::size_t W_tile = M_wtile / k_tot;
     const std::size_t num_ec_tiles = (D + static_cast<std::size_t>(kETile) - 1) / static_cast<std::size_t>(kETile);
@@ -3383,20 +3403,9 @@ inline void launch_fused_tm_lowrank_traces_r16(CudaContext& ctx,
             bk0, M_wtile, num_ec_tiles, signs_out, d_q_partials, llog_out);
     return;
   }
-  if (smem_r16 > def_smem) {
-    static int s_cfg_tm_r16[16] = {};
-    const int dev = ctx.device_id();
-    const bool cached = (dev >= 0 && dev < 16) && (static_cast<int>(smem_r16) <= s_cfg_tm_r16[dev]);
-    if (!cached) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-      if (cap_st == cudaStreamCaptureStatusNone) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail::fused_tm_lowrank_traces_r16_v2_kernel<T, kEcPerWarp>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_r16)));
-        if (dev >= 0 && dev < 16) s_cfg_tm_r16[dev] = static_cast<int>(smem_r16);
-      }
-    }
+  if (smem_r16 + 256 > def_smem) {
+    (void)detail::configure_slater_smem<2, T>(
+        ctx, detail::fused_tm_lowrank_traces_r16_v2_kernel<T, kEcPerWarp>, smem_r16);
   }
   const std::size_t ec_per_cta = 8 * static_cast<std::size_t>(kEcPerWarp);
   const std::size_t num_ec_blks = (D + ec_per_cta - 1) / ec_per_cta;

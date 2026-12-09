@@ -1794,6 +1794,7 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
       if (u_norm > max_global_drift_norm) {
         cap_scale = max_global_drift_norm / fmax(u_norm, 1.0e-30);
         for (int k = lane; k < D; k += 32) ds2[k] *= cap_scale;
+        __syncwarp();
       }
     }
 

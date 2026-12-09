@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -148,26 +149,57 @@ inline void configure_se_smem(int device_id,
                               std::size_t smem_bytes,
                               std::size_t default_smem,
                               cudaStream_t stream) {
-  static thread_local int last_dev = -1;
-  static thread_local std::size_t max_dyn_set = 0;
-  if (last_dev == device_id && (smem_bytes <= default_smem || smem_bytes <= max_dyn_set)) {
-    return;
+  int cur_dev = -1;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != device_id) {
+    FERMINET_CUDA_CHECK(cudaSetDevice(device_id));
   }
+
+  static std::mutex s_mu;
+  static std::vector<std::size_t> s_max_dyn_per_dev;
+  static std::vector<std::size_t> s_static_smem_per_dev;
+  static std::vector<bool> s_carveout_set;
+  const std::size_t dev_idx = static_cast<std::size_t>(std::max(device_id, 0));
+  {
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (dev_idx < s_carveout_set.size() && s_carveout_set[dev_idx]) {
+      const std::size_t def_dyn =
+          (default_smem > s_static_smem_per_dev[dev_idx])
+              ? (default_smem - s_static_smem_per_dev[dev_idx])
+              : 0;
+      if (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn_per_dev[dev_idx]) {
+        return;
+      }
+    }
+  }
+
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess ||
       cap != cudaStreamCaptureStatusNone) {
     return;
   }
-  if (last_dev != device_id) {
+
+  std::lock_guard<std::mutex> lk(s_mu);
+  if (dev_idx >= s_carveout_set.size()) {
+    s_carveout_set.resize(dev_idx + 1, false);
+    s_static_smem_per_dev.resize(dev_idx + 1, 0);
+    s_max_dyn_per_dev.resize(dev_idx + 1, 0);
+  }
+  if (!s_carveout_set[dev_idx]) {
+    cudaFuncAttributes attr{};
+    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+    s_static_smem_per_dev[dev_idx] = attr.sharedSizeBytes;
     (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
-    last_dev = device_id;
-    max_dyn_set = 0;
+    s_carveout_set[dev_idx] = true;
   }
-  if (smem_bytes > default_smem && smem_bytes > max_dyn_set) {
+  const std::size_t def_dyn =
+      (default_smem > s_static_smem_per_dev[dev_idx])
+          ? (default_smem - s_static_smem_per_dev[dev_idx])
+          : 0;
+  if (smem_bytes > def_dyn && smem_bytes > s_max_dyn_per_dev[dev_idx]) {
     FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    max_dyn_set = smem_bytes;
+    s_max_dyn_per_dev[dev_idx] = smem_bytes;
   }
 }
 
@@ -770,7 +802,7 @@ __global__ void se_base_a1e_and_m_f64_kernel(std::size_t B_c,
 // 2. Exact FP64 Base Matrix Inversion + Condition Guard
 // =============================================================================
 
-__global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
+static __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
                                                      std::size_t N,
                                                      const double* A_mats,
                                                      double cond_limit,
@@ -991,7 +1023,7 @@ __global__ void se_block_slogdet_inv_cond_f64_kernel(std::size_t M_mats,
 }
 
 // Large-matrix (`ne > 79`) cuBLAS FP64 LU + inverse helpers
-__global__ void se_transpose_f64_kernel(std::size_t n,
+static __global__ void se_transpose_f64_kernel(std::size_t n,
                                         const double* src,
                                         double* dst,
                                         const double* signs_opt) {
@@ -1016,7 +1048,7 @@ __global__ void se_transpose_f64_kernel(std::size_t n,
   }
 }
 
-__global__ void se_make_ptrs_kernel(std::size_t count,
+static __global__ void se_make_ptrs_kernel(std::size_t count,
                                     std::size_t stride,
                                     double* lu,
                                     double** lu_ptrs,
@@ -1028,7 +1060,7 @@ __global__ void se_make_ptrs_kernel(std::size_t count,
   inv_ptrs[m] = inv + m * stride;
 }
 
-__global__ void se_slogdet_from_cublas_lu_kernel(std::size_t count,
+static __global__ void se_slogdet_from_cublas_lu_kernel(std::size_t count,
                                                  int n,
                                                  const double* lu,
                                                  const int* pivots,
@@ -1055,7 +1087,7 @@ __global__ void se_slogdet_from_cublas_lu_kernel(std::size_t count,
   logs[m] = (sign == 0.0) ? -INFINITY : log_abs;
 }
 
-__global__ void se_make_inv_rhs_kernel(int n,
+static __global__ void se_make_inv_rhs_kernel(int n,
                                        const int* pivots,
                                        const double* signs,
                                        int* permutation,
@@ -1079,7 +1111,7 @@ __global__ void se_make_inv_rhs_kernel(int n,
   }
 }
 
-__global__ void se_check_cond_f64_kernel(std::size_t M_mats,
+static __global__ void se_check_cond_f64_kernel(std::size_t M_mats,
                                          std::size_t nn,
                                          const double* A_orig,
                                          const double* A_inv,
@@ -1144,7 +1176,7 @@ inline void launch_se_fp64_slogdet_inv_cond(CudaContext& ctx,
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t smem_need = 640 + 2 * ne * ne * sizeof(double);
-  if (ne <= 79 && smem_need <= max_smem) {
+  if (ne <= 79 && smem_need + 256 <= max_smem) {
     configure_se_smem<0, double>(ctx.device_id(), se_block_slogdet_inv_cond_f64_kernel,
                                  smem_need, def_smem, ctx.stream());
     se_block_slogdet_inv_cond_f64_kernel<<<static_cast<unsigned int>(M_mats), 256, smem_need,
@@ -1195,7 +1227,7 @@ inline void launch_se_fp64_slogdet_inv_cond(CudaContext& ctx,
       M_mats, nn, d_M_f64, d_Minv_f64, d_signs, d_logdets, cond_limit, d_det_bad);
 }
 
-__global__ void se_reduce_walker_fallback_kernel(std::size_t B_c,
+static __global__ void se_reduce_walker_fallback_kernel(std::size_t B_c,
                                                  std::size_t K,
                                                  const std::uint8_t* det_bad,
                                                  std::uint8_t* walker_fb_out) {
@@ -2813,6 +2845,8 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
     unsigned int* d_direct_cnt,
     int* d_direct_ql,
     int* d_direct_k,
+    std::uint8_t* d_move_fb,
+    unsigned int* d_move_fb_cnt,
     double* signs_q_out,
     double* logdets_q_out) {
   const std::size_t k = static_cast<std::size_t>(blockIdx.x);
@@ -3081,6 +3115,10 @@ __global__ __launch_bounds__(256, std::is_same_v<T, float> ? 4 : 3) void se_rank
         d_direct_ql[slot] = static_cast<int>(ql);
         d_direct_k[slot] = static_cast<int>(k);
       } else {
+        if (c_bad && d_move_fb != nullptr) {
+          d_move_fb[ql] = 1;
+          if (d_move_fb_cnt != nullptr) atomicAdd(d_move_fb_cnt, 1u);
+        }
         signs_q_out[ql * K + k] = sgn_base * sgn_c;
         logdets_q_out[ql * K + k] = (sgn_c == 0.0) ? -INFINITY : (ld_base + ld_c);
       }
@@ -3559,6 +3597,34 @@ __global__ void se_build_fallback_R_kernel(std::size_t n_fb,
 }
 
 template <typename T>
+__global__ void se_scatter_fallback_moves_kernel(std::size_t q_off,
+                                                 std::size_t n_fb,
+                                                 std::size_t ne,
+                                                 const int* d_group_walker,
+                                                 const int* d_group_elec,
+                                                 const int* d_move_group,
+                                                 const T* d_R_base,
+                                                 const T* d_move_pos_3,
+                                                 T* d_R_fb_out) {
+  const std::size_t D = 3 * ne;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n_fb * D) return;
+  const std::size_t fb = idx / D;
+  const std::size_t d = idx % D;
+  const std::size_t q = q_off + fb;
+  const int g = d_move_group[q];
+  const int w = d_group_walker[g];
+  const int e = d_group_elec[g];
+  const std::size_t i = d / 3;
+  const std::size_t c = d % 3;
+  if (static_cast<int>(i) == e) {
+    d_R_fb_out[idx] = d_move_pos_3[q * 3 + c];
+  } else {
+    d_R_fb_out[idx] = d_R_base[static_cast<std::size_t>(w) * D + d];
+  }
+}
+
+template <typename T>
 __global__ void se_scatter_fallback_out_kernel(std::size_t n_fb,
                                                const int* d_fb_move_idx,
                                                const T* d_s_fb,
@@ -3611,7 +3677,7 @@ inline void launch_se_dense_attn(CudaContext& ctx,
         align_up_se(8 * kRows * 8 * sizeof(T), 16) +
         align_up_se(8 * kRows * sizeof(T), 16) +
         align_up_se(8 * kRows * 64 * sizeof(T), 16);
-    if (smem_w <= max_smem) {
+    if (smem_w + 256 <= max_smem) {
       configure_se_smem<10, T>(ctx.device_id(), se_dense_attn_walker_8x16_kernel<T>,
                                smem_w, def_smem, ctx.stream());
       const dim3 grid(static_cast<unsigned int>(H), static_cast<unsigned int>(N_wtiles));
@@ -3630,7 +3696,7 @@ inline void launch_se_dense_attn(CudaContext& ctx,
       align_up_se(ne * v_dim * sizeof(T)) +
       align_up_se(4 * ne * sizeof(T));
   const std::size_t smem_with_b = smem_no_b + align_up_se(ne * ne * sizeof(T));
-  const bool use_smem_b = (smem_with_b <= max_smem);
+  const bool use_smem_b = (smem_with_b + 256 <= max_smem);
   const std::size_t smem_need = use_smem_b ? smem_with_b : smem_no_b;
   const dim3 grid(static_cast<unsigned int>(G_c), static_cast<unsigned int>(H));
 
@@ -3673,6 +3739,8 @@ inline void launch_se_dense_attn(CudaContext& ctx,
 inline bool supports_single_electron_batch(const SystemSpec& sys,
                                            const net::NodusFormerConfig& cfg,
                                            const net::NodusFormerWavefunction::Layout& lay) noexcept {
+  if (sys.ndim != 3) return false;
+  if (cfg.lowrank_rank == 0) return false;
   if (sys.pbc.enabled) return false;
   if (lay.feat_spec.cfg.kind != net::FeatureLayerKind::kStandard) return false;
   const bool env1_ok = (lay.env_1e_spec.cfg.kind == net::EnvelopeKind::kIsotropic ||
@@ -3714,6 +3782,7 @@ void eval_single_electron_batch_impl(
     T* d_log_abs_out) {
   using namespace detail_se;
   if (B == 0 || num_groups == 0 || total_moves == 0) return;
+  ctx.bind_device();
 
   const std::size_t ne = sys.num_electrons();
   const std::size_t na = sys.num_atoms();
@@ -3736,6 +3805,54 @@ void eval_single_electron_batch_impl(
   const bool use_lemma = (ne > rank + 1);
   const T inv_sqrt_qk = static_cast<T>(1.0 / std::sqrt(static_cast<double>(qk_dim)));
   const T* P = d_params;
+
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  const std::size_t smem_l0_base_req =
+      align_up_se(4 * d_a * sizeof(T)) +
+      align_up_se(4 * ne * sizeof(T)) +
+      align_up_se(4 * d_qk * sizeof(T)) +
+      align_up_se(4 * H * sizeof(T)) * 3 +
+      align_up_se(d_a * sizeof(T));
+  const std::size_t smem_dense_no_b_req =
+      align_up_se(ne * qk_dim * sizeof(T)) +
+      align_up_se(ne * qk_dim * sizeof(T)) +
+      align_up_se(ne * v_dim * sizeof(T)) +
+      align_up_se(4 * ne * sizeof(T));
+  const std::size_t dim_req = rank + 1;
+  const std::size_t smem_no_minv_req =
+      align_up_se(ne * rank * sizeof(T), 16) +
+      align_up_se(8 * ne * sizeof(T), 16) * 2 +
+      align_up_se(8 * dim_req * dim_req * sizeof(double), 16) +
+      align_up_se(8 * dim_req * sizeof(double), 16);
+  const std::size_t smem_small_req =
+      align_up_se(ne * ne * sizeof(double)) +
+      align_up_se(rank * ne * sizeof(double)) +
+      align_up_se(ne * rank * sizeof(T)) +
+      align_up_se(4 * ne * ne * sizeof(double)) +
+      align_up_se(4 * ne * sizeof(double));
+  const bool smem_fits =
+      (smem_l0_base_req + 256 <= max_smem) &&
+      (n_dense == 0 || smem_dense_no_b_req + 256 <= max_smem) &&
+      (use_lemma ? (smem_no_minv_req + 256 <= max_smem)
+                 : (ne <= 4 || smem_small_req + 256 <= max_smem));
+  if (!smem_fits) {
+    DeviceArena& fb_arena = ctx.arena();
+    constexpr std::size_t kFbChunk = 4096;
+    for (std::size_t off = 0; off < total_moves; off += kFbChunk) {
+      const std::size_t cnt = std::min(kFbChunk, total_moves - off);
+      DeviceArenaScope fb_scope(fb_arena);
+      T* d_R_fb = fb_arena.alloc<T>(cnt * D);
+      T* d_s_fb = (d_sign_out != nullptr) ? (d_sign_out + off) : fb_arena.alloc<T>(cnt);
+      T* d_la_fb = (d_log_abs_out != nullptr) ? (d_log_abs_out + off) : fb_arena.alloc<T>(cnt);
+      se_scatter_fallback_moves_kernel<T>
+          <<<static_cast<unsigned int>((cnt * D + 255) / 256), 256, 0, ctx.stream()>>>(
+              off, cnt, ne, d_group_walker, d_group_elec, d_move_group,
+              d_R_base, d_move_pos_3, d_R_fb);
+      eval_log_psi_fallback_fn(ctx, cnt, d_R_fb, d_s_fb, d_la_fb);
+    }
+    return;
+  }
 
   const std::size_t n_ch = lay.active_spin_counts.size();
   const std::size_t ns0 = lay.active_spin_counts[0];
@@ -3860,11 +3977,9 @@ void eval_single_electron_batch_impl(
   const std::size_t Q_chunk_max = std::max<std::size_t>(
       64, std::min<std::size_t>(32768, move_budget / std::max<std::size_t>(1, bytes_per_move)));
 
-  const std::size_t def_smem = ctx.props().shared_mem_per_block;
-  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t smem_direct_slater =
       640 + align_up_se(ne * ne * sizeof(T)) + align_up_se(ne * rank * sizeof(T)) * 2;
-  const bool can_direct_smem = use_lemma && (smem_direct_slater <= max_smem);
+  const bool can_direct_smem = use_lemma && (smem_direct_slater + 256 <= max_smem);
 
   // Iterate over active walker chunks `[w0, w1)` aligned to group boundaries
   std::size_t g_cursor = 0;
@@ -4076,7 +4191,7 @@ void eval_single_electron_batch_impl(
                 d_r_ae, d_P_base, v_active, d_a1e_base, d_M_base_f64);
 
         if (use_lemma) {
-          constexpr double kCondLimit = 1.0e5;
+          constexpr double kCondLimit = std::is_same_v<T, float> ? 1.0e3 : 1.0e5;
           launch_se_fp64_slogdet_inv_cond(
               ctx, arena, B_c * K, ne, d_M_base_f64, kCondLimit,
               d_signs_base, d_logdets_base, d_Minv_f64, d_det_bad);
@@ -4242,28 +4357,28 @@ void eval_single_electron_batch_impl(
       const std::size_t n1 = h_idx_ch1.size();
 
       DeviceArenaScope move_scope(arena);
-      // Pack all per-chunk host index arrays into ONE pinned HtoD upload (zero unpinned driver stalls!)
+      // Pack all per-chunk host index arrays into ONE pageable HtoD upload (avoids async staging DMA race).
       const std::size_t pack_ints = 3 * N_wtiles + Q_c + ((n0 > 0 && n1 > 0) ? (n0 + n1) : 0);
       int* d_pack_meta = arena.alloc<int>(pack_ints);
-      int* stg_pack = ctx.staging_ptr<int>(pack_ints);
+      std::vector<int> h_pack(pack_ints);
       std::size_t p_off = 0;
-      std::copy_n(h_wt_wloc.data(), N_wtiles, stg_pack + p_off);
+      std::copy_n(h_wt_wloc.data(), N_wtiles, h_pack.data() + p_off);
       int* d_wt_wloc = d_pack_meta + p_off; p_off += N_wtiles;
-      std::copy_n(h_wt_qstart.data(), N_wtiles, stg_pack + p_off);
+      std::copy_n(h_wt_qstart.data(), N_wtiles, h_pack.data() + p_off);
       int* d_wt_qstart = d_pack_meta + p_off; p_off += N_wtiles;
-      std::copy_n(h_wt_qend.data(), N_wtiles, stg_pack + p_off);
+      std::copy_n(h_wt_qend.data(), N_wtiles, h_pack.data() + p_off);
       int* d_wt_qend = d_pack_meta + p_off; p_off += N_wtiles;
-      std::copy_n(h_move_slot.data(), Q_c, stg_pack + p_off);
+      std::copy_n(h_move_slot.data(), Q_c, h_pack.data() + p_off);
       int* d_move_slot_chunk = d_pack_meta + p_off; p_off += Q_c;
       int* d_idx0_chunk = nullptr;
       int* d_idx1_chunk = nullptr;
       if (n0 > 0 && n1 > 0) {
-        std::copy_n(h_idx_ch0.data(), n0, stg_pack + p_off);
+        std::copy_n(h_idx_ch0.data(), n0, h_pack.data() + p_off);
         d_idx0_chunk = d_pack_meta + p_off; p_off += n0;
-        std::copy_n(h_idx_ch1.data(), n1, stg_pack + p_off);
+        std::copy_n(h_idx_ch1.data(), n1, h_pack.data() + p_off);
         d_idx1_chunk = d_pack_meta + p_off; p_off += n1;
       }
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_pack_meta, stg_pack, pack_ints * sizeof(int),
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_pack_meta, h_pack.data(), pack_ints * sizeof(int),
                                           cudaMemcpyHostToDevice, ctx.stream()));
 
       // -----------------------------------------------------------------------
@@ -4415,7 +4530,7 @@ void eval_single_electron_batch_impl(
                            align_up_se(4 * d_u * sizeof(T)))
                         : 0);
         const bool can_fuse_b2 =
-            (!nj_enabled || (d_u <= 32 && d_h <= 64)) && (smem_fused_b2 <= max_smem);
+            (!nj_enabled || (d_u <= 32 && d_h <= 64)) && (smem_fused_b2 + 256 <= max_smem);
         if (can_fuse_b2) {
           configure_se_smem<1, T>(ctx.device_id(), se_pair_rbf_bias_jastrow_fused_kernel<T>,
                                   smem_fused_b2, def_smem, ctx.stream());
@@ -4485,7 +4600,7 @@ void eval_single_electron_batch_impl(
         const std::size_t smem_l0_kv =
             smem_l0_base + align_up_se(ne * d_a * sizeof(T)) + align_up_se(ne * d_qk * sizeof(T));
         const T* norm_a0_ptr = cfg.use_layer_norm ? (P + lay.norm_a0.off) : nullptr;
-        if (smem_l0_kv <= max_smem) {
+        if (smem_l0_kv + 256 <= max_smem) {
           configure_se_smem<2, T>(ctx.device_id(), se_l0_incr_attn_rmsnorm_kernel<T, true>,
                                   smem_l0_kv, def_smem, ctx.stream());
           se_l0_incr_attn_rmsnorm_kernel<T, true>
@@ -4588,17 +4703,22 @@ void eval_single_electron_batch_impl(
               smem_no_minv +
               align_up_se(ne * ne_pad * sizeof(T), 16) +
               align_up_se(ne * rank * sizeof(T), 16) * 2;
-          const bool use_smem_minv = (smem_with_minv <= max_smem);
+          const bool use_smem_minv = (smem_with_minv + 256 <= max_smem);
           const std::size_t smem_lem = use_smem_minv ? smem_with_minv : smem_no_minv;
 
           unsigned int* d_direct_cnt = can_direct_smem ? arena.alloc<unsigned int>(1) : nullptr;
           int* d_direct_ql = can_direct_smem ? arena.alloc<int>(Q_c * K) : nullptr;
           int* d_direct_k = can_direct_smem ? arena.alloc<int>(Q_c * K) : nullptr;
+          std::uint8_t* d_move_fb = !can_direct_smem ? arena.alloc<std::uint8_t>(Q_c) : nullptr;
+          unsigned int* d_move_fb_cnt = !can_direct_smem ? arena.alloc<unsigned int>(1) : nullptr;
           if (can_direct_smem) {
             FERMINET_CUDA_CHECK(cudaMemsetAsync(d_direct_cnt, 0, sizeof(unsigned int), ctx.stream()));
+          } else {
+            FERMINET_CUDA_CHECK(cudaMemsetAsync(d_move_fb, 0, Q_c * sizeof(std::uint8_t), ctx.stream()));
+            FERMINET_CUDA_CHECK(cudaMemsetAsync(d_move_fb_cnt, 0, sizeof(unsigned int), ctx.stream()));
           }
-          constexpr double kMaxCLimit = 1.0e5;
-          constexpr double kMinPivRatio = 1.0e-7;
+          constexpr double kMaxCLimit = std::is_same_v<T, float> ? 1.0e3 : 1.0e5;
+          constexpr double kMinPivRatio = std::is_same_v<T, float> ? 1.0e-4 : 1.0e-7;
 
           const dim3 wt_grid(static_cast<unsigned int>(K), static_cast<unsigned int>(N_wtiles));
           auto launch_lemma = [&](auto rank_tag, auto smem_tag) {
@@ -4613,7 +4733,8 @@ void eval_single_electron_batch_impl(
                 can_direct_smem ? d_det_bad : nullptr,
                 d_Minv_f64, d_Bmat_f64, d_a1e_base, d_P_base, d_env_lr_base,
                 d_signs_base, d_logdets_base, d_da1e_q, d_env_lr_e_q, d_olr_spin,
-                d_direct_cnt, d_direct_ql, d_direct_k, d_signs_q, d_logdets_q);
+                d_direct_cnt, d_direct_ql, d_direct_k, d_move_fb, d_move_fb_cnt,
+                d_signs_q, d_logdets_q);
           };
           if (rank == 16) {
             if (use_smem_minv) launch_lemma(std::integral_constant<int, 16>{}, std::true_type{});
@@ -4638,6 +4759,27 @@ void eval_single_electron_batch_impl(
                       d_direct_ql, d_direct_k, d_group_walker, d_group_elec, d_move_group,
                       d_a1e_base, d_env_lr_base, v_active, d_da1e_q, d_env_lr_e_q, d_olr_spin,
                       d_signs_q, d_logdets_q);
+            }
+          } else {
+            unsigned int* stg_mfb_cnt = ctx.staging_ptr<unsigned int>(1);
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_mfb_cnt, d_move_fb_cnt, sizeof(unsigned int),
+                                                cudaMemcpyDeviceToHost, ctx.stream()));
+            ctx.synchronize();
+            if (stg_mfb_cnt[0] > 0) {
+              std::vector<std::uint8_t> h_move_fb(Q_c, 0);
+              std::uint8_t* stg_mfb = ctx.staging_ptr<std::uint8_t>(Q_c);
+              FERMINET_CUDA_CHECK(cudaMemcpyAsync(stg_mfb, d_move_fb, Q_c * sizeof(std::uint8_t),
+                                                  cudaMemcpyDeviceToHost, ctx.stream()));
+              ctx.synchronize();
+              std::copy_n(stg_mfb, Q_c, h_move_fb.data());
+              for (std::size_t g = g0; g < g1; ++g) {
+                const std::size_t wl = static_cast<std::size_t>(h_gw[g]) - w0;
+                if (any_walker_fb && h_walker_fb[wl] != 0) continue;
+                for (int q = h_gq[g]; q < h_gq[g + 1]; ++q) {
+                  const std::size_t ql = static_cast<std::size_t>(q) - q0;
+                  if (h_move_fb[ql] != 0) h_fb_moves.push_back(q);
+                }
+              }
             }
           }
         } else if (ne <= 4) {

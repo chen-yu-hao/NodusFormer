@@ -948,6 +948,130 @@ void verify_valgrad_fast_suite(CudaContext& ctx) {
     CHECK_COND(el < 1e-11, "40e state=1 log_abs parity");
     CHECK_COND(eg < 1e-10, "40e state=1 gradient parity");
   }
+
+  // 3) Stage 1 regression: diagonal envelope + simple_ee + NJ + non-power-of-2 embed_dim=48 val_grad parity.
+  {
+    SystemSpec c2h4;
+    c2h4.ndim = 3;
+    c2h4.nspins = {8, 8};
+    c2h4.atoms = {
+        Atom("C", 6, {0.0, 0.0, -1.26}),
+        Atom("C", 6, {0.0, 0.0, +1.26}),
+        Atom("H", 1, {0.0, +1.75, -2.32}),
+        Atom("H", 1, {0.0, -1.75, -2.32}),
+        Atom("H", 1, {0.0, +1.75, +2.32}),
+        Atom("H", 1, {0.0, -1.75, +2.32}),
+    };
+    NodusFormerConfig cfg;
+    cfg.determinants = 4;
+    cfg.num_layers = 4;
+    cfg.embed_dim = 48;  // exercises strided RMSNorm warp kernel (C != 64, 128, 256)
+    cfg.num_heads = 4;
+    cfg.heads_dim = 8;
+    cfg.qk_dim = 4;
+    cfg.mlp_hidden_dims = {48};
+    cfg.dense_steps = {1, 3};
+    cfg.use_layer_norm = true;
+    cfg.lowrank_rank = 4;
+    cfg.envelope.kind = EnvelopeKind::kDiagonal;
+    cfg.jastrow = JastrowKind::kSimpleEE;
+    cfg.use_neural_pair_jastrow = true;
+    cfg.pair_jastrow_ctx_dim = 8;
+    cfg.pair_jastrow_hidden_dim = 16;
+    cfg.feature_layer.rescale_inputs = true;
+
+    const std::size_t B = 4;
+    const std::size_t D = c2h4.coord_dim();
+    std::vector<double> R = make_walkers(c2h4, B, 20260401ULL);
+    NodusFormerWavefunction cpu_wf(c2h4, cfg, 113);
+    GpuNodusFormer<double> wf64(ctx, cpu_wf);
+    GpuNodusFormer<float> wf32(ctx, cpu_wf);
+
+    std::vector<double> s_cpu(B), l_cpu(B), g_cpu(B * D);
+    for (std::size_t b = 0; b < B; ++b) {
+      const auto vg = cpu_wf.eval_val_grad(R.data() + b * D);
+      s_cpu[b] = vg.psi.sign;
+      l_cpu[b] = vg.psi.log_abs;
+      std::copy(vg.grad.begin(), vg.grad.end(), g_cpu.begin() + static_cast<std::ptrdiff_t>(b * D));
+    }
+
+    DeviceBuffer<double> d_R64(B * D), d_s64(B), d_l64(B), d_g64(B * D);
+    d_R64.upload(R.data(), B * D, ctx.stream());
+    wf64.eval_val_grad_batch(ctx, B, d_R64.data(), d_s64.data(), d_l64.data(), d_g64.data());
+    const auto s_gpu64 = download_as_double(ctx, d_s64);
+    const auto l_gpu64 = download_as_double(ctx, d_l64);
+    const auto g_gpu64 = download_as_double(ctx, d_g64);
+    const double err_l64 = rel_err(l_gpu64, l_cpu);
+    const double err_g64 = rel_err(g_gpu64, g_cpu);
+    std::printf("[GPU-VG-DIAG C2H4-F64] log=%.2e grad=%.2e\n", err_l64, err_g64);
+    CHECK_COND(s_gpu64 == s_cpu, "C2H4 diagonal env + simple_ee + NJ FP64 sign parity");
+    CHECK_COND(err_l64 < 1e-11, "C2H4 diagonal env + simple_ee + NJ FP64 log_abs parity");
+    CHECK_COND(err_g64 < 1e-9, "C2H4 diagonal env + simple_ee + NJ FP64 grad parity");
+
+    std::vector<double> R_q = R;
+    quantize_to_fp32(R_q);
+    const auto R_f32 = cast_vec<float>(R_q);
+    DeviceBuffer<float> d_R32(B * D), d_s32(B), d_l32(B), d_g32(B * D);
+    d_R32.upload(R_f32.data(), B * D, ctx.stream());
+    wf32.eval_val_grad_batch(ctx, B, d_R32.data(), d_s32.data(), d_l32.data(), d_g32.data());
+    const double err_l32 = rel_err(download_as_double(ctx, d_l32), l_cpu);
+    const double err_g32 = rel_err(download_as_double(ctx, d_g32), g_cpu);
+    std::printf("[GPU-VG-DIAG C2H4-F32] log=%.2e grad=%.2e\n", err_l32, err_g32);
+    CHECK_COND(err_l32 < 1e-4, "C2H4 diagonal env + simple_ee + NJ FP32 log_abs parity");
+    CHECK_COND(err_g32 < 1e-2, "C2H4 diagonal env + simple_ee + NJ FP32 grad parity");
+  }
+
+  // 4) Stage 1 regression: ne=128 & ne=340 FP64 k=16 rank=16 Jet SMEM gating (T4/L4 safe).
+  for (std::size_t ne_big : {std::size_t{128}, std::size_t{340}}) {
+    SystemSpec sys;
+    sys.ndim = 3;
+    sys.nspins = {ne_big / 2, ne_big - ne_big / 2};
+    const std::size_t na_big = (ne_big + 9) / 10;
+    for (std::size_t a = 0; a < na_big; ++a) {
+      sys.atoms.emplace_back("Ne", 10, std::array<double, 3>{2.8 * static_cast<double>(a), 0.0, 0.0});
+    }
+    NodusFormerConfig cfg;
+    cfg.determinants = 16;
+    cfg.num_layers = (ne_big <= 128) ? 2 : 1;
+    cfg.embed_dim = 16;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 8;
+    cfg.qk_dim = 4;
+    cfg.mlp_hidden_dims = {16};
+    cfg.dense_steps = (ne_big <= 128) ? std::vector<std::size_t>{1} : std::vector<std::size_t>{};
+    cfg.use_layer_norm = true;
+    cfg.lowrank_rank = 16;
+    cfg.use_neural_pair_jastrow = false;
+    cfg.jastrow = JastrowKind::kNone;
+
+    const std::size_t B = 1;
+    const std::size_t D = sys.coord_dim();
+    std::vector<double> R = make_walkers(sys, B, 20260402ULL + ne_big);
+    NodusFormerWavefunction cpu_wf(sys, cfg, 127);
+    GpuNodusFormer<double> wf64(ctx, cpu_wf);
+
+    DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+    DeviceBuffer<double> d_sv(B), d_lv(B), d_gv(B * D);
+    d_R.upload(R.data(), B * D, ctx.stream());
+    wf64.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+    wf64.eval_val_grad_batch(ctx, B, d_R.data(), d_sv.data(), d_lv.data(), d_gv.data());
+
+    const auto s_jet = download_as_double(ctx, d_s);
+    const auto l_jet = download_as_double(ctx, d_l);
+    const auto g_jet = download_as_double(ctx, d_g);
+    const auto lap_jet = download_as_double(ctx, d_lap);
+    const auto s_vg = download_as_double(ctx, d_sv);
+    const auto l_vg = download_as_double(ctx, d_lv);
+    const auto g_vg = download_as_double(ctx, d_gv);
+    const double el = rel_err(l_jet, l_vg);
+    const double eg = rel_err(g_jet, g_vg);
+    std::printf("[GPU-JET-BIG ne=%3zu ] log=%.2e grad=%.2e lap=%.3e\n", ne_big, el, eg, lap_jet[0]);
+    CHECK_COND(std::isfinite(l_jet[0]) && std::isfinite(lap_jet[0]),
+               "ne=" + std::to_string(ne_big) + " FP64 k=16 r=16 Jet finite");
+    CHECK_COND(s_jet == s_vg, "ne=" + std::to_string(ne_big) + " FP64 k=16 r=16 Jet sign parity");
+    CHECK_COND(el < 1e-9, "ne=" + std::to_string(ne_big) + " FP64 k=16 r=16 Jet log_abs parity");
+    CHECK_COND(eg < 1e-8, "ne=" + std::to_string(ne_big) + " FP64 k=16 r=16 Jet grad parity");
+  }
 }
 
 }  // namespace
@@ -1220,6 +1344,20 @@ int main() {
     verify_single_electron_batch<float>(ctx, c12h12_60, cfg_60, 4, 6, 12, 1e-4, "c12h12-60e-r16-F32");
     verify_single_electron_batch<double>(ctx, c12h12_60, cfg_60, 3, 4, 8, 1e-11, "c12h12-60e-sing-F64", true);
     verify_single_electron_batch<float>(ctx, c12h12_60, cfg_60, 3, 4, 8, 1e-4, "c12h12-60e-sing-F32", true);
+
+    // 4f. Stage 1 regression: large lowrank_rank=40 SMEM pre-check fallback parity (L4/T4 safe!).
+    SystemSpec m44;
+    m44.ndim = 3;
+    for (int a = 0; a < 11; ++a) {
+      const double ang = 2.0 * 3.141592653589793 * a / 11.0;
+      m44.atoms.emplace_back("C", 4, std::array<double, 3>{4.2 * std::cos(ang), 4.2 * std::sin(ang), 0.0});
+    }
+    m44.nspins = {22, 22};
+    NodusFormerConfig cfg_r40 = cfg_20;
+    cfg_r40.determinants = 2;
+    cfg_r40.lowrank_rank = 40;
+    verify_single_electron_batch<double>(ctx, m44, cfg_r40, 2, 2, 4, 1e-11, "m44-rank40-fb-F64");
+    verify_single_electron_batch<float>(ctx, m44, cfg_r40, 2, 2, 4, 1e-4, "m44-rank40-fb-F32");
   }
 
   // 5) Track B1 fast eval_val_grad 60e parity, CUDA Graph replay, singular DGETRI & edge cases
