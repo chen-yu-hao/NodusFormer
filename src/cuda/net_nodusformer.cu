@@ -781,40 +781,6 @@ __global__ void rmsnorm_primal_warp_kernel(const T* X,
   }
 }
 
-// Ordered-pair RBF primal (`[B_c * ne * ne, 32]`, used by `eval_param_grad_chunk` for exact KFAC):
-// 1 warp (32 threads) per pair -> 100% coalesced writes!
-template <typename T>
-__global__ void build_pair_rbf_primal_kernel(std::size_t B_c,
-                                             std::size_t ne,
-                                             const T* d_ee,
-                                             const T* d_spins,
-                                             T* pair_f_out) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t npairs = ne * ne;
-  const std::size_t p_tot = idx >> 5;
-  if (p_tot >= B_c * npairs) return;
-  const int m = static_cast<int>(idx & 31);
-  const std::size_t p = p_tot % npairs;
-  const std::size_t i = p / ne;
-  const std::size_t j = p % ne;
-  if (i == j) {
-    pair_f_out[idx] = T(0);
-    return;
-  }
-  const bool same = (d_spins[i] * d_spins[j] > T(0));
-  const int off = same ? 0 : static_cast<int>(kNumRbfPerSpin);
-  const int k = m - off;
-  if (k < 0 || k >= static_cast<int>(kNumRbfPerSpin)) {
-    pair_f_out[idx] = T(0);
-    return;
-  }
-  const T* ee = d_ee + p_tot * 3;
-  const T u = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-  T val = T(0);
-  eval_rbf_single_dev<T>(k, u, val, nullptr, nullptr);
-  pair_f_out[idx] = val;
-}
-
 // Unordered-pair RBF primal (`0 <= i < j < ne`, `n_upairs = ne * (ne - 1) / 2`):
 // Cuts pair memory & compute by > 2x in `eval_log_psi_chunk` and `eval_val_grad_chunk`!
 template <typename T>
@@ -2264,40 +2230,6 @@ __global__ void combine_logsumexp_primal_vjp_warp_kernel(std::size_t B_c,
   }
 }
 
-// Coalesced ordered-pair Neural Jastrow context (`[B_c * npairs, 32 + 2*d_u]`, for KFAC VJP):
-template <typename T>
-__global__ void build_nj_pctx_primal_kernel(std::size_t B_c,
-                                            std::size_t ne,
-                                            std::size_t d_u,
-                                            const T* pair_f,
-                                            const T* u_ctx,
-                                            T* pctx_out) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t npairs = ne * ne;
-  const std::size_t pair_in = kPairFeatDim + 2 * d_u;
-  if (idx >= B_c * npairs * pair_in) return;
-  const std::size_t c = idx % pair_in;
-  const std::size_t p_tot = idx / pair_in;
-  const std::size_t b = p_tot / npairs;
-  const std::size_t p = p_tot % npairs;
-  const std::size_t i = p / ne;
-  const std::size_t j = p % ne;
-  if (i == j) {
-    pctx_out[idx] = T(0);
-    return;
-  }
-  if (c < kPairFeatDim) {
-    pctx_out[idx] = pair_f[p_tot * kPairFeatDim + c];
-  } else if (c < kPairFeatDim + d_u) {
-    const std::size_t u_c = c - kPairFeatDim;
-    pctx_out[idx] = T(0.5) * (u_ctx[(b * ne + i) * d_u + u_c] + u_ctx[(b * ne + j) * d_u + u_c]);
-  } else {
-    const std::size_t u_c = c - kPairFeatDim - d_u;
-    const T diff = u_ctx[(b * ne + i) * d_u + u_c] - u_ctx[(b * ne + j) * d_u + u_c];
-    pctx_out[idx] = T(0.5) * diff * diff;
-  }
-}
-
 // Coalesced unordered-pair Neural Jastrow context (`0 <= i < j < ne`, > 2x faster!):
 template <typename T>
 __global__ void build_nj_pctx_upair_primal_kernel(std::size_t B_c,
@@ -2328,48 +2260,6 @@ __global__ void build_nj_pctx_upair_primal_kernel(std::size_t B_c,
     const std::size_t u_c = c - kPairFeatDim - d_u;
     const T diff = u_ctx[(b * ne + i) * d_u + u_c] - u_ctx[(b * ne + j) * d_u + u_c];
     pctx_u_out[idx] = T(0.5) * diff * diff;
-  }
-}
-
-// Ordered-pair Neural Jastrow damped-tanh sum (used by `eval_param_grad_chunk`):
-template <typename T>
-__global__ void nj_damped_tanh_sum_primal_kernel(std::size_t B_c,
-                                                 std::size_t ne,
-                                                 T scale,
-                                                 T alpha,
-                                                 const T* d_ee,
-                                                 const T* z_mat,
-                                                 T* j_out,
-                                                 const T* walker_weights,
-                                                 T* dz_out) {
-  const std::size_t b = static_cast<std::size_t>(blockIdx.x);
-  if (b >= B_c) return;
-  const int tid = static_cast<int>(threadIdx.x);
-  const std::size_t npairs = ne * ne;
-  const T ww = walker_weights ? walker_weights[b] : T(1);
-
-  T sum = T(0);
-  for (std::size_t p = static_cast<std::size_t>(tid); p < npairs; p += 128) {
-    const std::size_t i = p / ne;
-    const std::size_t j = p % ne;
-    const std::size_t idx = b * npairs + p;
-    if (i == j) {
-      if (dz_out) dz_out[idx] = T(0);
-      continue;
-    }
-    const T* ee = d_ee + idx * 3;
-    const T u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-    const T gd = scale / (T(1) + alpha * u_sq);
-    const T tv = nf_tanh(z_mat[idx]);
-    sum = nf_fma(T(0.5) * gd, tv, sum);
-    if (dz_out) dz_out[idx] = T(0.5) * gd * (T(1) - tv * tv) * ww;
-  }
-  sum = warp_sum_nf<T>(sum);
-  __shared__ T s_w[4];
-  if ((tid & 31) == 0) s_w[tid >> 5] = sum;
-  __syncthreads();
-  if (tid == 0 && j_out) {
-    j_out[b] = s_w[0] + s_w[1] + s_w[2] + s_w[3];
   }
 }
 
