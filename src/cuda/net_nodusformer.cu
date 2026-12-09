@@ -781,7 +781,7 @@ __global__ void rmsnorm_primal_warp_kernel(const T* X,
   }
 }
 
-// Ordered-pair RBF primal (`[B_c * ne * ne, 32]`, used by `eval_param_grad_chunk` for exact KFAC):
+// Ordered-pair RBF primal (`[B_c * ne * ne, 32]`):
 // 1 warp (32 threads) per pair -> 100% coalesced writes!
 template <typename T>
 __global__ void build_pair_rbf_primal_kernel(std::size_t B_c,
@@ -2331,7 +2331,7 @@ __global__ void build_nj_pctx_upair_primal_kernel(std::size_t B_c,
   }
 }
 
-// Ordered-pair Neural Jastrow damped-tanh sum (used by `eval_param_grad_chunk`):
+// Ordered-pair Neural Jastrow damped-tanh sum:
 template <typename T>
 __global__ void nj_damped_tanh_sum_primal_kernel(std::size_t B_c,
                                                  std::size_t ne,
