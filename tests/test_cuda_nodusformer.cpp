@@ -1010,12 +1010,14 @@ void verify_valgrad_fast_suite(CudaContext& ctx) {
     GpuNodusFormer<double> wf64(ctx, cpu_wf);
     GpuNodusFormer<float> wf32(ctx, cpu_wf);
 
+    const std::size_t ne = c2h4.num_electrons();
+    core::Arena arena(64 * 1024 * 1024);
     std::vector<double> s_cpu(B), l_cpu(B), g_cpu(B * D);
     for (std::size_t b = 0; b < B; ++b) {
-      const auto vg = cpu_wf.eval_val_grad(R.data() + b * D);
-      s_cpu[b] = vg.psi.sign;
-      l_cpu[b] = vg.psi.log_abs;
-      std::copy(vg.grad.begin(), vg.grad.end(), g_cpu.begin() + static_cast<std::ptrdiff_t>(b * D));
+      core::ConstMatrixView Rb(R.data() + b * D, ne, 3);
+      const JetEvalResult jr = cpu_wf.eval_jet(Rb, g_cpu.data() + b * D, nullptr, arena);
+      s_cpu[b] = jr.psi.sign_or_phase;
+      l_cpu[b] = jr.psi.log_abs;
     }
 
     DeviceBuffer<double> d_R64(B * D), d_s64(B), d_l64(B), d_g64(B * D);
@@ -1048,7 +1050,7 @@ void verify_valgrad_fast_suite(CudaContext& ctx) {
   for (std::size_t ne_big : {std::size_t{128}, std::size_t{340}}) {
     SystemSpec sys;
     sys.ndim = 3;
-    sys.nspins = {ne_big / 2, ne_big - ne_big / 2};
+    sys.nspins = {static_cast<int>(ne_big / 2), static_cast<int>(ne_big - ne_big / 2)};
     const std::size_t na_big = (ne_big + 9) / 10;
     for (std::size_t a = 0; a < na_big; ++a) {
       sys.atoms.emplace_back("Ne", 10, std::array<double, 3>{2.8 * static_cast<double>(a), 0.0, 0.0});
