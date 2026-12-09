@@ -272,6 +272,33 @@ struct MaxMinAnchorConfig {
   int anchor_batch_size = 4096;
 };
 
+struct CoreHoleConfig {
+  bool enabled = false;
+  int atom = 0;                          ///< Target atom index `A` in `system.molecule`
+  int spin = 1;                          ///< Hole spin channel (`0 = alpha`, `1 = beta`)
+  double lam = 100.0;                    ///< Penalty strength `\lambda` (Ha)
+  double lam_init = 50.0;                ///< Initial `\lambda_0 = min(lam_init, lam)` for linear ramp
+  int ramp_steps = 2000;                 ///< Ramp steps (`0` = constant; forced `0` when `optimizer == "none"`)
+  int num_electrons = 3;                 ///< Top-`k` hole-channel electrons closest to atom `A`
+  std::string estimator = "quadrature";  ///< `"quadrature"|"importance"|"stratified"`
+  int num_samples = 16;                  ///< `M` r' samples per evaluated electron (`importance`)
+  bool antithetic = true;                ///< Symmetric pairs `(A + u, A - u)` (`importance`, even `M`)
+  int num_radial = 4;                    ///< Radial nodes / strata (`quadrature`, `stratified`)
+  int num_angular = 6;                   ///< Spherical design size (`6` octahedral or `12` icosahedral)
+  double quadrature_scale = 2.0;         ///< `\beta = quadrature_scale * 1.5 / <r>_\chi`
+  int sample_electrons = 1;              ///< `0` (sum top-`k`) or `1` (unbiased HT single-electron sampling)
+  double ht_eps = 0.01;                  ///< Defensive uniform floor in `[0, 1]` for HT sampling
+  bool eval_deterministic_electrons = true;  ///< Auto-switch `sample_electrons -> 0` when `optimizer == "none"`
+  double proposal_power = 2.0;           ///< Proposal fit exponent `q ~ <|\chi|^p>`
+  int proposal_components = 6;           ///< Number of NNLS components (excluding broad tail)
+  double proposal_broad_weight = 0.05;   ///< Broad safety component weight
+  double log_ratio_clip = 50.0;          ///< Clamp `ln|Psi(R')| - ln|Psi(R)|` (`<= 0` disables)
+  std::string chi_source = "delta_scf";  ///< `"delta_scf"|"neutral_hf"|"file"`
+  std::string chi_file;                  ///< Optional `.npz` orbital file path (for `chi_source == "file"`)
+  std::string basis = "cc-pCVTZ";        ///< GTO basis for `\chi` construction
+  bool pretrain_delta_scf = true;        ///< Pretrain on Delta-SCF core-hole determinant
+};
+
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
@@ -296,6 +323,7 @@ struct OptimConfig {
   SymmetrySubConfig symmetry{};
   BasisAnchorConfig basis_anchor{};
   MaxMinAnchorConfig maxmin_anchor{};
+  CoreHoleConfig core_hole{};
 };
 
 struct LogConfig {

@@ -35,6 +35,13 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_relat
   set_tests_properties(test_relativistic PROPERTIES TIMEOUT 1800)
 endif()
 
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_core_hole.cpp")
+  add_executable(test_core_hole tests/test_core_hole.cpp)
+  target_link_libraries(test_core_hole PRIVATE ferminet_train)
+  add_test(NAME test_core_hole COMMAND test_core_hole)
+  set_tests_properties(test_core_hole PROPERTIES TIMEOUT 600)
+endif()
+
 # ------------------------------------------------------------------------------
 # pybind11 extension (header-only pybind11 + target Python's headers)
 # ------------------------------------------------------------------------------

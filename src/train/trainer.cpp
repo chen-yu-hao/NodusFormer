@@ -206,6 +206,14 @@ void Trainer::set_fde_spec(const ham::FDEPotentialSpec& spec) {
   fde_spec_ = spec;
 }
 
+void Trainer::set_core_hole_spec(ham::CoreOrbitalSpec spec) {
+  if (initialized_) {
+    throw std::logic_error("Trainer::set_core_hole_spec must be called before initialize()");
+  }
+  spec.validate(false);
+  core_hole_spec_ = std::move(spec);
+}
+
 void Trainer::set_spinor_ghf_spec(ham::SpinorGhfSpec spec) {
   ghf_spec_ = std::move(spec);
   has_ghf_spec_ = true;
@@ -629,6 +637,45 @@ void Trainer::build_symmetry() {
       }
     }
   }
+
+  core_hole_eval_.reset();
+  if (cfg_.optim.core_hole.enabled) {
+    const auto& ch = cfg_.optim.core_hole;
+    const bool is_eval = (lower(cfg_.optim.optimizer) == "none");
+    ham::CoreOrbitalSpec orb;
+    if (core_hole_spec_.has_value()) {
+      orb = *core_hole_spec_;
+    } else {
+      const std::string b = lower(ch.basis);
+      if (b == "sto-3g" || b == "sto3g") {
+        orb = ham::build_sto3g_core_orbital(sys_, static_cast<std::size_t>(ch.atom), ch.spin);
+      } else {
+        throw std::invalid_argument(
+            "Trainer: optim.core_hole.enabled=true with basis '" + ch.basis +
+            "' requires supplying a CoreOrbitalSpec via set_core_hole_spec() "
+            "(or use basis='sto-3g' for standalone C++ construction)");
+      }
+    }
+    ham::CoreHoleOptions copts;
+    copts.hole_spin = ch.spin;
+    copts.num_electrons = ch.num_electrons;
+    copts.estimator = ham::parse_core_hole_estimator(ch.estimator);
+    copts.num_samples = ch.num_samples;
+    copts.antithetic = ch.antithetic;
+    copts.num_radial = ch.num_radial;
+    copts.num_angular = ch.num_angular;
+    copts.quadrature_scale = ch.quadrature_scale;
+    copts.sample_electrons = (is_eval && ch.eval_deterministic_electrons) ? 0 : ch.sample_electrons;
+    copts.ht_eps = ch.ht_eps;
+    copts.proposal_power = ch.proposal_power;
+    copts.proposal_components = ch.proposal_components;
+    copts.proposal_broad_weight = ch.proposal_broad_weight;
+    copts.log_ratio_clip = ch.log_ratio_clip;
+
+    const int eff_ramp = is_eval ? 0 : ch.ramp_steps;
+    core_hole_schedule_ = ham::LambdaSchedule(ch.lam, eff_ramp, ch.lam_init);
+    core_hole_eval_ = std::make_unique<ham::CoreHoleProjector>(sys_, std::move(orb), copts);
+  }
 }
 
 void Trainer::build_sampler() {
@@ -866,6 +913,9 @@ void Trainer::init_walkers() {
   el_eff_im_.assign(B, 0.0);
   symm_pen_re_.assign(B, 0.0);
   s2_vals_.assign(B, 0.0);
+  core_hole_n_re_.assign(B, 0.0);
+  core_hole_n_im_.assign(B, 0.0);
+  core_hole_excl_.assign(B, 0.0);
   s2_vals_valid_ = false;
   grad_r_re_cache_.assign(B * D, 0.0);
   grad_r_im_cache_.assign(B * D, 0.0);
@@ -956,6 +1006,7 @@ void Trainer::initialize() {
     schema.has_spin_orbit = cfg_.observables.spin_orbit;
     schema.has_bp_so_2e = cfg_.observables.bp_so_2e;
     schema.has_breit_pauli = cfg_.observables.breit_pauli;
+    schema.has_core_hole = (core_hole_eval_ != nullptr);
     csv_ = std::make_unique<opt::CsvStatsWriter>(save_dir_ + "/train_stats.csv", schema, t_ > 0);
     ckpt_ = std::make_unique<opt::PeriodicCheckpointer>(save_dir_, cfg_.log.save_frequency);
   } else if (!cfg_.log.restore_path.empty()) {
@@ -1452,6 +1503,9 @@ void Trainer::compute_local_energies(std::uint64_t step_idx, bool include_penalt
   }
   const ham::LocalEnergyEvaluator* h = ham_.get();
   const Wavefunction* base = wf_.get();
+  const ham::CoreHoleProjector* ch_eval = core_hole_eval_.get();
+  const double ch_lam = (ch_eval != nullptr) ? core_hole_schedule_.value(t_) : 0.0;
+  last_core_hole_lam_ = ch_lam;
   core::parallel_for_walkers(
       B, opts_.seed ^ 0xE1E1ULL, step_idx,
       [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
@@ -1462,6 +1516,7 @@ void Trainer::compute_local_energies(std::uint64_t step_idx, bool include_penalt
         el_re_[w] = br.total_re;
         el_im_[w] = br.total_im;
         double sp_re = 0.0, sp_im = 0.0, s2_v = 0.0;
+        double ch_re = 0.0, ch_im = 0.0, ch_ex = 0.0;
         if (spen != nullptr) {
           const auto p = spen->eval_single_state(*base, R, arena, &rng);
           sp_re = p.real();
@@ -1470,10 +1525,20 @@ void Trainer::compute_local_energies(std::uint64_t step_idx, bool include_penalt
         if (w_s2 != 0.0) {
           s2_v = ham::eval_s2_local(*base, R, arena);
         }
+        if (ch_eval != nullptr) {
+          core::PCG64 ch_rng = core::PCG64::for_walker(opts_.seed ^ 0x0C0EULL, step_idx, w);
+          const auto chr = ch_eval->eval_walker(*base, R, ch_rng, arena, &br.psi);
+          ch_re = chr.n_local.real();
+          ch_im = chr.n_local.imag();
+          ch_ex = chr.max_chi_excl;
+        }
         symm_pen_re_[w] = sp_re;
         s2_vals_[w] = s2_v;
-        el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v;
-        el_eff_im_[w] = el_im_[w] + sp_im;
+        core_hole_n_re_[w] = ch_re;
+        core_hole_n_im_[w] = ch_im;
+        core_hole_excl_[w] = ch_ex;
+        el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v + ((ch_lam != 0.0) ? (ch_lam * ch_re) : 0.0);
+        el_eff_im_[w] = el_im_[w] + sp_im + ((ch_lam != 0.0) ? (ch_lam * ch_im) : 0.0);
       },
       pool_, opts_.num_threads);
   grad_r_cached_ = cache_grad;
@@ -1503,6 +1568,9 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
   const auto t0 = Clock::now();
   const ham::LocalEnergyEvaluator* h = ham_.get();
   const Wavefunction* wf = wf_.get();
+  const ham::CoreHoleProjector* ch_eval = core_hole_eval_.get();
+  const double ch_lam = (ch_eval != nullptr) ? core_hole_schedule_.value(t_) : 0.0;
+  last_core_hole_lam_ = ch_lam;
   core::parallel_for_walkers(
       B, opts_.seed ^ 0xE1E1ULL, step_idx,
       [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
@@ -1525,6 +1593,7 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
           el_im_[w] = br.total_im;
           if (do_pen) {
             double sp_re = 0.0, sp_im = 0.0, s2_v = 0.0;
+            double ch_re = 0.0, ch_im = 0.0, ch_ex = 0.0;
             if (spen != nullptr) {
               const auto p = spen->eval_single_state(*wf, R, arena, &rng);
               sp_re = p.real();
@@ -1533,10 +1602,20 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
             if (w_s2 != 0.0) {
               s2_v = ham::eval_s2_local(*wf, R, arena);
             }
+            if (ch_eval != nullptr) {
+              core::PCG64 ch_rng = core::PCG64::for_walker(opts_.seed ^ 0x0C0EULL, step_idx, w);
+              const auto chr = ch_eval->eval_walker(*wf, R, ch_rng, arena, &br.psi);
+              ch_re = chr.n_local.real();
+              ch_im = chr.n_local.imag();
+              ch_ex = chr.max_chi_excl;
+            }
             symm_pen_re_[w] = sp_re;
             s2_vals_[w] = s2_v;
-            el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v;
-            el_eff_im_[w] = el_im_[w] + sp_im;
+            core_hole_n_re_[w] = ch_re;
+            core_hole_n_im_[w] = ch_im;
+            core_hole_excl_[w] = ch_ex;
+            el_eff_re_[w] = el_re_[w] + sp_re + w_s2 * s2_v + ((ch_lam != 0.0) ? (ch_lam * ch_re) : 0.0);
+            el_eff_im_[w] = el_im_[w] + sp_im + ((ch_lam != 0.0) ? (ch_lam * ch_im) : 0.0);
           }
           wf->eval_param_grad(R, score_matrix_.data() + w * P,
                               cmplx ? score_matrix_.data() + (B + w) * P : nullptr, arena, nullptr);
@@ -1551,6 +1630,18 @@ void Trainer::fused_spring_update(std::uint64_t step_idx, const double* smc_weig
     if (w_s2 != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
     st.symm_penalty = sp_mean;
     st.penalty = sp_mean + w_s2 * s2_mean;
+    if (ch_eval != nullptr) {
+      const auto chs = ham::summarize_core_hole_diagnostics(
+          el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), B, ch_lam);
+      st.has_core_hole = true;
+      st.core_hole_e_h = chs.e_h;
+      st.core_hole_n_chi = chs.n_chi;
+      st.core_hole_var_e_h = chs.var_e_h;
+      st.core_hole_var_lam_n = chs.var_lam_n;
+      st.core_hole_max_chi_excl = chs.max_chi_excl;
+      st.core_hole_lam = chs.lam;
+      st.penalty += chs.lam * chs.n_chi;
+    }
   }
 
   const auto t1 = Clock::now();
@@ -1722,6 +1813,18 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     if (cfg_.optim.spin_energy != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
     st.symm_penalty = sp_mean;
     st.penalty = sp_mean + cfg_.optim.spin_energy * s2_mean;
+    if (core_hole_eval_ != nullptr) {
+      const auto chs = ham::summarize_core_hole_diagnostics(
+          el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), B, last_core_hole_lam_);
+      st.has_core_hole = true;
+      st.core_hole_e_h = chs.e_h;
+      st.core_hole_n_chi = chs.n_chi;
+      st.core_hole_var_e_h = chs.var_e_h;
+      st.core_hole_var_lam_n = chs.var_lam_n;
+      st.core_hole_max_chi_excl = chs.max_chi_excl;
+      st.core_hole_lam = chs.lam;
+      st.penalty += chs.lam * chs.n_chi;
+    }
     st.energy_time_ms = ms_since(t0);
 
     const auto t1 = Clock::now();
@@ -1756,6 +1859,18 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     if (cfg_.optim.spin_energy != 0.0) mean_var(s2_vals_, s2_mean, s2_var);
     st.symm_penalty = sp_mean;
     st.penalty = sp_mean + cfg_.optim.spin_energy * s2_mean;
+    if (core_hole_eval_ != nullptr) {
+      const auto chs = ham::summarize_core_hole_diagnostics(
+          el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), B, last_core_hole_lam_);
+      st.has_core_hole = true;
+      st.core_hole_e_h = chs.e_h;
+      st.core_hole_n_chi = chs.n_chi;
+      st.core_hole_var_e_h = chs.var_e_h;
+      st.core_hole_var_lam_n = chs.var_lam_n;
+      st.core_hole_max_chi_excl = chs.max_chi_excl;
+      st.core_hole_lam = chs.lam;
+      st.penalty += chs.lam * chs.n_chi;
+    }
   }
   st.energy_time_ms = ms_since(t0);
   const auto t1 = Clock::now();
@@ -1932,7 +2047,7 @@ TrainStepStats Trainer::step() {
   st.spin_pmove = spin_pmove;
   st.mcmc_time_ms = mcmc_ms;
   st.mcmc_width = mcmc_width();
-  mean_var(el_re_, st.energy, st.variance);
+  mean_var(st.has_core_hole ? el_eff_re_ : el_re_, st.energy, st.variance);
   if (wf_->is_complex()) {
     double v_im = 0.0;
     mean_var(el_im_, st.energy_imag, v_im);
@@ -2044,6 +2159,16 @@ std::pair<double, double> Trainer::evaluate_energy() {
   return {m, v};
 }
 
+ham::CoreHoleBatchSummary Trainer::evaluate_core_hole() {
+  initialize();
+  if (!core_hole_eval_) {
+    throw std::logic_error("Trainer::evaluate_core_hole called when optim.core_hole.enabled == false");
+  }
+  compute_local_energies(static_cast<std::uint64_t>(t_) ^ 0xEEEEULL, /*include_penalties=*/true);
+  return ham::summarize_core_hole_diagnostics(
+      el_re_.data(), core_hole_n_re_.data(), core_hole_excl_.data(), walkers_.dim(0), last_core_hole_lam_);
+}
+
 void Trainer::log_step(const TrainStepStats& st) {
   if (csv_ && (cfg_.log.stats_frequency <= 1 || st.step % cfg_.log.stats_frequency == 0)) {
     opt::TrainStatsRow row;
@@ -2081,6 +2206,12 @@ void Trainer::log_step(const TrainStepStats& st) {
     row.bp_ssc = st.bp_ssc;
     row.bp_oo = st.bp_oo;
     row.bp_total = st.bp_total;
+    row.core_hole_e_h = st.core_hole_e_h;
+    row.core_hole_n_chi = st.core_hole_n_chi;
+    row.core_hole_var_e_h = st.core_hole_var_e_h;
+    row.core_hole_var_lam_n = st.core_hole_var_lam_n;
+    row.core_hole_max_chi_excl = st.core_hole_max_chi_excl;
+    row.core_hole_lam = st.core_hole_lam;
     csv_->write_row(row, false);
   }
   if (opts_.verbose && opts_.print_every > 0 && st.step % opts_.print_every == 0) {
@@ -2090,6 +2221,10 @@ void Trainer::log_step(const TrainStepStats& st) {
     if (symm_penalty_) std::printf(" | spen = %.3e", st.symm_penalty);
     if (symm_obs_) std::printf(" | serr = %.3e | svar = %.3e", st.symm_err, st.symm_var);
     if (cfg_.observables.s2) std::printf(" | S2 = %.4f", st.s2);
+    if (st.has_core_hole) {
+      std::printf(" | n_chi = %+.4e | lam = %.1f | excl = %.2e",
+                  st.core_hole_n_chi, st.core_hole_lam, st.core_hole_max_chi_excl);
+    }
     std::printf(" | %7.1f ms (mcmc %.1f, E_L %.1f, opt %.1f)\n", st.step_time_ms, st.mcmc_time_ms,
                 st.energy_time_ms, st.update_time_ms);
     std::fflush(stdout);
@@ -2129,7 +2264,7 @@ BenchmarkReport Trainer::benchmark(int iters) {
         },
         pool_, opts_.num_threads);
   });
-  rep.local_energy_ms = time_it([&] { compute_local_energies(static_cast<std::uint64_t>(t_)); });
+  rep.local_energy_ms = time_it([&] { compute_local_energies(static_cast<std::uint64_t>(t_), has_local_penalties()); });
 
   const std::size_t P = opt_wf_->num_params();
   const int nthr = rep.num_threads;

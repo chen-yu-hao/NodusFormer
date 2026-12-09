@@ -70,6 +70,13 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   set_tests_properties(test_cuda_relativistic PROPERTIES TIMEOUT 3600)
 endif()
 
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_core_hole.cpp")
+  add_executable(test_cuda_core_hole tests/test_cuda_core_hole.cpp)
+  target_link_libraries(test_cuda_core_hole PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_core_hole COMMAND test_cuda_core_hole)
+  set_tests_properties(test_cuda_core_hole PROPERTIES TIMEOUT 900)
+endif()
+
 if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
   add_test(NAME test_cuda_lapnet_jaqmc COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py" F32 F64)
@@ -80,4 +87,19 @@ if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_walker_chunks.py")
   set_tests_properties(test_cuda_walker_chunks PROPERTIES
     ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_core_hole_pyscf.py")
+    execute_process(
+      COMMAND "${FERMINET_PYTHON_EXECUTABLE}" -c "import pyscf"
+      RESULT_VARIABLE _ferminet_has_pyscf
+      OUTPUT_QUIET ERROR_QUIET
+    )
+    if(_ferminet_has_pyscf EQUAL 0)
+      add_test(NAME test_core_hole_pyscf COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_core_hole_pyscf.py")
+      set_tests_properties(test_core_hole_pyscf PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python:${CMAKE_CURRENT_SOURCE_DIR}/python;OMP_NUM_THREADS=2;MKL_NUM_THREADS=1"
+        TIMEOUT 600)
+    endif()
+  endif()
 endif()
