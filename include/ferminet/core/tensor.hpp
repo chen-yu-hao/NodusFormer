@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -311,7 +312,9 @@ class Tensor {
   }
 
   void resize(std::initializer_list<std::size_t> dims, bool zero_init = true) {
-    assert(dims.size() <= kMaxTensorRank);
+    if (dims.size() > kMaxTensorRank) {
+      throw std::invalid_argument("Tensor rank exceeds kMaxTensorRank (6)");
+    }
     std::array<std::size_t, kMaxTensorRank> tmp{};
     std::size_t idx = 0;
     for (std::size_t d : dims) {
@@ -321,7 +324,9 @@ class Tensor {
   }
 
   void resize(const std::size_t* dims, std::size_t rank, bool zero_init = true) {
-    assert(rank <= kMaxTensorRank);
+    if (rank > kMaxTensorRank) {
+      throw std::invalid_argument("Tensor rank exceeds kMaxTensorRank (6)");
+    }
     rank_ = rank;
     shape_.fill(0);
     strides_.fill(0);
@@ -335,7 +340,11 @@ class Tensor {
     std::size_t s = 1;
     for (std::size_t i = rank_; i > 0; --i) {
       strides_[i - 1] = s;
-      s *= shape_[i - 1];
+      const std::size_t d = shape_[i - 1];
+      if (d != 0 && s > std::numeric_limits<std::size_t>::max() / d) {
+        throw std::overflow_error("Tensor element count overflow");
+      }
+      s *= d;
     }
     size_ = s;
     if (size_ > capacity_) {

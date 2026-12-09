@@ -9,7 +9,12 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <limits>
 #include <stdexcept>
+#include <thread>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 #include "ferminet/opt/stats.hpp"
 
@@ -49,6 +54,11 @@ std::uint16_t read_u16(const std::uint8_t* p) noexcept {
          static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[1]) << 8U);
 }
 
+void push_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
+  push_u32(buf, static_cast<std::uint32_t>(v & 0xFFFFFFFFULL));
+  push_u32(buf, static_cast<std::uint32_t>((v >> 32U) & 0xFFFFFFFFULL));
+}
+
 std::uint32_t read_u32(const std::uint8_t* p) noexcept {
   return static_cast<std::uint32_t>(p[0]) |
          (static_cast<std::uint32_t>(p[1]) << 8U) |
@@ -56,92 +66,186 @@ std::uint32_t read_u32(const std::uint8_t* p) noexcept {
          (static_cast<std::uint32_t>(p[3]) << 24U);
 }
 
+std::uint64_t read_u64(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint64_t>(read_u32(p)) |
+         (static_cast<std::uint64_t>(read_u32(p + 4)) << 32U);
+}
+
 struct ZipEntry {
   std::string filename;
   std::vector<std::uint8_t> data;
   std::uint32_t crc32 = 0;
-  std::uint32_t local_header_offset = 0;
+  std::uint64_t local_header_offset = 0;
 };
 
 void write_zip_stored(const std::string& path, std::vector<ZipEntry>& entries) {
-  std::vector<std::uint8_t> archive;
-  archive.reserve(4096);
+  constexpr std::uint64_t kZip32Max = 0xFFFFFFFFULL;
+  constexpr std::size_t kZip16Max = 0xFFFFU;
 
-  for (auto& e : entries) {
-    e.crc32 = crc32_ieee(e.data.data(), e.data.size());
-    e.local_header_offset = static_cast<std::uint32_t>(archive.size());
-    const auto sz32 = static_cast<std::uint32_t>(e.data.size());
-    const auto fn_len = static_cast<std::uint16_t>(e.filename.size());
+#if defined(__unix__) || defined(__APPLE__)
+  const auto pid_tag = static_cast<unsigned long>(::getpid());
+#else
+  const unsigned long pid_tag = 0;
+#endif
+  const auto tid_tag = std::hash<std::thread::id>{}(std::this_thread::get_id());
+  const std::string tmp_path =
+      path + ".tmp." + std::to_string(pid_tag) + "_" + std::to_string(tid_tag);
 
-    // Local File Header (`0x04034b50`):
-    push_u32(archive, 0x04034B50U);
-    push_u16(archive, 20);      // version needed (2.0)
-    push_u16(archive, 0);       // flags
-    push_u16(archive, 0);       // compression = 0 (ZIP_STORED)
-    push_u16(archive, 0);       // mod time
-    push_u16(archive, 0);       // mod date
-    push_u32(archive, e.crc32);
-    push_u32(archive, sz32);    // compressed size
-    push_u32(archive, sz32);    // uncompressed size
-    push_u16(archive, fn_len);
-    push_u16(archive, 0);       // extra len
-    archive.insert(archive.end(), e.filename.begin(), e.filename.end());
-    archive.insert(archive.end(), e.data.begin(), e.data.end());
-  }
+  bool wrote_ok = false;
+  struct TempFileCleanup {
+    const std::string& p;
+    bool& ok;
+    ~TempFileCleanup() noexcept {
+      if (!ok) {
+        std::error_code ec;
+        fs::remove(p, ec);
+      }
+    }
+  } cleanup{tmp_path, wrote_ok};
 
-  const auto cd_offset = static_cast<std::uint32_t>(archive.size());
-  for (const auto& e : entries) {
-    const auto sz32 = static_cast<std::uint32_t>(e.data.size());
-    const auto fn_len = static_cast<std::uint16_t>(e.filename.size());
-
-    // Central Directory Header (`0x02014b50`):
-    push_u32(archive, 0x02014B50U);
-    push_u16(archive, 20);      // version made by
-    push_u16(archive, 20);      // version needed
-    push_u16(archive, 0);       // flags
-    push_u16(archive, 0);       // compression = 0 (ZIP_STORED)
-    push_u16(archive, 0);       // mod time
-    push_u16(archive, 0);       // mod date
-    push_u32(archive, e.crc32);
-    push_u32(archive, sz32);
-    push_u32(archive, sz32);
-    push_u16(archive, fn_len);
-    push_u16(archive, 0);       // extra len
-    push_u16(archive, 0);       // comment len
-    push_u16(archive, 0);       // disk number
-    push_u16(archive, 0);       // internal attr
-    push_u32(archive, 0);       // external attr
-    push_u32(archive, e.local_header_offset);
-    archive.insert(archive.end(), e.filename.begin(), e.filename.end());
-  }
-
-  const auto cd_size = static_cast<std::uint32_t>(archive.size()) - cd_offset;
-  const auto num_entries = static_cast<std::uint16_t>(entries.size());
-
-  // End of Central Directory Record (`0x06054b50`):
-  push_u32(archive, 0x06054B50U);
-  push_u16(archive, 0);
-  push_u16(archive, 0);
-  push_u16(archive, num_entries);
-  push_u16(archive, num_entries);
-  push_u32(archive, cd_size);
-  push_u32(archive, cd_offset);
-  push_u16(archive, 0);
-
-  const std::string tmp_path = path + ".tmp";
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
       throw std::runtime_error("Cannot open temporary checkpoint file: " + tmp_path);
     }
-    ofs.write(reinterpret_cast<const char*>(archive.data()),
-              static_cast<std::streamsize>(archive.size()));
+
+    std::uint64_t cursor = 0;
+    bool need_zip64_eocd = (entries.size() >= kZip16Max);
+    std::vector<std::uint8_t> hdr;
+    hdr.reserve(256);
+
+    for (auto& e : entries) {
+      if (e.filename.size() > kZip16Max) {
+        throw std::runtime_error("ZIP entry filename exceeds 65535 bytes");
+      }
+      e.crc32 = crc32_ieee(e.data.data(), e.data.size());
+      e.local_header_offset = cursor;
+      const std::uint64_t sz = e.data.size();
+      const bool entry_z64 = (sz >= kZip32Max);
+      if (entry_z64 || e.local_header_offset >= kZip32Max) need_zip64_eocd = true;
+      const auto fn_len = static_cast<std::uint16_t>(e.filename.size());
+
+      hdr.clear();
+      push_u32(hdr, 0x04034B50U);
+      push_u16(hdr, entry_z64 ? 45 : 20);
+      push_u16(hdr, 0);
+      push_u16(hdr, 0);  // ZIP_STORED
+      push_u16(hdr, 0);
+      push_u16(hdr, 0);
+      push_u32(hdr, e.crc32);
+      push_u32(hdr, entry_z64 ? 0xFFFFFFFFU : static_cast<std::uint32_t>(sz));
+      push_u32(hdr, entry_z64 ? 0xFFFFFFFFU : static_cast<std::uint32_t>(sz));
+      push_u16(hdr, fn_len);
+      push_u16(hdr, entry_z64 ? 20 : 0);
+      hdr.insert(hdr.end(), e.filename.begin(), e.filename.end());
+      if (entry_z64) {
+        push_u16(hdr, 0x0001U);  // ZIP64 extended information extra field
+        push_u16(hdr, 16);
+        push_u64(hdr, sz);
+        push_u64(hdr, sz);
+      }
+
+      ofs.write(reinterpret_cast<const char*>(hdr.data()),
+                static_cast<std::streamsize>(hdr.size()));
+      if (!e.data.empty()) {
+        ofs.write(reinterpret_cast<const char*>(e.data.data()),
+                  static_cast<std::streamsize>(e.data.size()));
+      }
+      cursor += hdr.size() + sz;
+    }
+
+    const std::uint64_t cd_offset = cursor;
+    if (cd_offset >= kZip32Max) need_zip64_eocd = true;
+
+    for (const auto& e : entries) {
+      const std::uint64_t sz = e.data.size();
+      const bool sz_z64 = (sz >= kZip32Max);
+      const bool off_z64 = (e.local_header_offset >= kZip32Max);
+      const std::uint16_t z64_payload =
+          static_cast<std::uint16_t>((sz_z64 ? 16 : 0) + (off_z64 ? 8 : 0));
+      const std::uint16_t extra_len = z64_payload > 0 ? static_cast<std::uint16_t>(4 + z64_payload) : 0;
+      const auto fn_len = static_cast<std::uint16_t>(e.filename.size());
+
+      hdr.clear();
+      push_u32(hdr, 0x02014B50U);
+      push_u16(hdr, extra_len > 0 ? 45 : 20);
+      push_u16(hdr, extra_len > 0 ? 45 : 20);
+      push_u16(hdr, 0);
+      push_u16(hdr, 0);
+      push_u16(hdr, 0);
+      push_u16(hdr, 0);
+      push_u32(hdr, e.crc32);
+      push_u32(hdr, sz_z64 ? 0xFFFFFFFFU : static_cast<std::uint32_t>(sz));
+      push_u32(hdr, sz_z64 ? 0xFFFFFFFFU : static_cast<std::uint32_t>(sz));
+      push_u16(hdr, fn_len);
+      push_u16(hdr, extra_len);
+      push_u16(hdr, 0);
+      push_u16(hdr, 0);
+      push_u16(hdr, 0);
+      push_u32(hdr, 0);
+      push_u32(hdr, off_z64 ? 0xFFFFFFFFU : static_cast<std::uint32_t>(e.local_header_offset));
+      hdr.insert(hdr.end(), e.filename.begin(), e.filename.end());
+      if (extra_len > 0) {
+        push_u16(hdr, 0x0001U);
+        push_u16(hdr, z64_payload);
+        if (sz_z64) {
+          push_u64(hdr, sz);
+          push_u64(hdr, sz);
+        }
+        if (off_z64) {
+          push_u64(hdr, e.local_header_offset);
+        }
+      }
+      ofs.write(reinterpret_cast<const char*>(hdr.data()),
+                static_cast<std::streamsize>(hdr.size()));
+      cursor += hdr.size();
+    }
+
+    const std::uint64_t cd_size = cursor - cd_offset;
+    if (cd_size >= kZip32Max) need_zip64_eocd = true;
+
+    hdr.clear();
+    if (need_zip64_eocd) {
+      const std::uint64_t z64_eocd_off = cursor;
+      // ZIP64 End of Central Directory Record (`0x06064b50`):
+      push_u32(hdr, 0x06064B50U);
+      push_u64(hdr, 44);
+      push_u16(hdr, 45);
+      push_u16(hdr, 45);
+      push_u32(hdr, 0);
+      push_u32(hdr, 0);
+      push_u64(hdr, entries.size());
+      push_u64(hdr, entries.size());
+      push_u64(hdr, cd_size);
+      push_u64(hdr, cd_offset);
+      // ZIP64 End of Central Directory Locator (`0x07064b50`):
+      push_u32(hdr, 0x07064B50U);
+      push_u32(hdr, 0);
+      push_u64(hdr, z64_eocd_off);
+      push_u32(hdr, 1);
+    }
+
+    // Standard End of Central Directory Record (`0x06054b50`):
+    const std::uint16_t eocd_entries =
+        entries.size() >= kZip16Max ? 0xFFFFU : static_cast<std::uint16_t>(entries.size());
+    push_u32(hdr, 0x06054B50U);
+    push_u16(hdr, 0);
+    push_u16(hdr, 0);
+    push_u16(hdr, eocd_entries);
+    push_u16(hdr, eocd_entries);
+    push_u32(hdr, cd_size >= kZip32Max ? 0xFFFFFFFFU : static_cast<std::uint32_t>(cd_size));
+    push_u32(hdr, cd_offset >= kZip32Max ? 0xFFFFFFFFU : static_cast<std::uint32_t>(cd_offset));
+    push_u16(hdr, 0);
+
+    ofs.write(reinterpret_cast<const char*>(hdr.data()),
+              static_cast<std::streamsize>(hdr.size()));
     ofs.flush();
     if (!ofs.good()) {
       throw std::runtime_error("Failed writing checkpoint archive: " + tmp_path);
     }
   }
   fs::rename(tmp_path, path);
+  wrote_ok = true;
 }
 
 std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::string& path) {
@@ -149,11 +253,18 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
   if (!ifs) {
     throw std::runtime_error("Cannot open .npz archive: " + path);
   }
-  const auto file_sz = static_cast<std::size_t>(ifs.tellg());
+  const auto tell_pos = ifs.tellg();
+  if (tell_pos < 0) {
+    throw std::runtime_error("Cannot determine .npz archive size: " + path);
+  }
+  const auto file_sz = static_cast<std::size_t>(tell_pos);
   ifs.seekg(0, std::ios::beg);
   std::vector<std::uint8_t> buf(file_sz);
   if (file_sz > 0) {
     ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(file_sz));
+    if (!ifs) {
+      throw std::runtime_error("Failed reading .npz archive: " + path);
+    }
   }
 
   // Locate End of Central Directory (`0x06054b50`) from the end of the file:
@@ -164,8 +275,11 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
   bool found_eocd = false;
   while (true) {
     if (read_u32(buf.data() + eocd_pos) == 0x06054B50U) {
-      found_eocd = true;
-      break;
+      const std::uint16_t eocd_comment_len = read_u16(buf.data() + eocd_pos + 20);
+      if (eocd_pos + 22ULL + eocd_comment_len == file_sz) {
+        found_eocd = true;
+        break;
+      }
     }
     if (eocd_pos == 0 || (file_sz - eocd_pos) > 65557) break;
     --eocd_pos;
@@ -174,12 +288,27 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
     throw std::runtime_error("Corrupt .npz archive (missing EOCD): " + path);
   }
 
-  const std::uint16_t num_entries = read_u16(buf.data() + eocd_pos + 10);
-  std::size_t cd_pos = read_u32(buf.data() + eocd_pos + 16);
+  std::uint64_t num_entries = read_u16(buf.data() + eocd_pos + 10);
+  std::uint64_t cd_pos_u64 = read_u32(buf.data() + eocd_pos + 16);
+
+  // Check optional ZIP64 EOCD Locator (`0x07064b50`) right before EOCD:
+  if (eocd_pos >= 20 && read_u32(buf.data() + eocd_pos - 20) == 0x07064B50U) {
+    const std::uint64_t z64_off = read_u64(buf.data() + eocd_pos - 12);
+    if (z64_off > file_sz || file_sz - z64_off < 56 ||
+        read_u32(buf.data() + z64_off) != 0x06064B50U) {
+      throw std::runtime_error("Corrupt ZIP64 EOCD record in .npz: " + path);
+    }
+    num_entries = read_u64(buf.data() + z64_off + 32);
+    cd_pos_u64 = read_u64(buf.data() + z64_off + 48);
+  }
+  if (cd_pos_u64 > file_sz) {
+    throw std::runtime_error("Corrupt .npz central directory offset");
+  }
+  std::size_t cd_pos = static_cast<std::size_t>(cd_pos_u64);
 
   std::map<std::string, std::vector<std::uint8_t>> files;
-  for (std::uint16_t i = 0; i < num_entries; ++i) {
-    if (cd_pos + 46 > file_sz || read_u32(buf.data() + cd_pos) != 0x02014B50U) {
+  for (std::uint64_t i = 0; i < num_entries; ++i) {
+    if (cd_pos > file_sz || file_sz - cd_pos < 46 || read_u32(buf.data() + cd_pos) != 0x02014B50U) {
       throw std::runtime_error("Corrupt .npz central directory entry");
     }
     const std::uint16_t method = read_u16(buf.data() + cd_pos + 10);
@@ -187,25 +316,71 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
       throw std::runtime_error("Compressed ZIP method != 0 in .npz (use uncompressed np.savez)");
     }
     const std::uint32_t expected_crc = read_u32(buf.data() + cd_pos + 16);
-    const std::uint32_t uncomp_sz = read_u32(buf.data() + cd_pos + 24);
+    std::uint64_t comp_sz = read_u32(buf.data() + cd_pos + 20);
+    std::uint64_t uncomp_sz = read_u32(buf.data() + cd_pos + 24);
     const std::uint16_t fn_len = read_u16(buf.data() + cd_pos + 28);
     const std::uint16_t extra_len = read_u16(buf.data() + cd_pos + 30);
     const std::uint16_t comment_len = read_u16(buf.data() + cd_pos + 32);
-    const std::uint32_t local_off = read_u32(buf.data() + cd_pos + 42);
+    std::uint64_t local_off = read_u32(buf.data() + cd_pos + 42);
+
+    const std::size_t cd_entry_bytes =
+        46ULL + static_cast<std::size_t>(fn_len) + static_cast<std::size_t>(extra_len) +
+        static_cast<std::size_t>(comment_len);
+    if (file_sz - cd_pos < cd_entry_bytes) {
+      throw std::runtime_error("Truncated .npz central directory variable fields");
+    }
 
     std::string fname(reinterpret_cast<const char*>(buf.data() + cd_pos + 46), fn_len);
-    cd_pos += 46 + fn_len + extra_len + comment_len;
 
-    if (local_off + 30 > file_sz || read_u32(buf.data() + local_off) != 0x04034B50U) {
+    // Parse optional ZIP64 extra field (`0x0001`) if 32-bit sentinel `0xFFFFFFFF` is present:
+    if (extra_len > 0 &&
+        (uncomp_sz == 0xFFFFFFFFULL || comp_sz == 0xFFFFFFFFULL || local_off == 0xFFFFFFFFULL)) {
+      const std::uint8_t* ex = buf.data() + cd_pos + 46 + fn_len;
+      std::size_t ep = 0;
+      while (ep + 4 <= extra_len) {
+        const std::uint16_t tag = read_u16(ex + ep);
+        const std::uint16_t sz = read_u16(ex + ep + 2);
+        ep += 4;
+        if (ep + sz > extra_len) break;
+        if (tag == 0x0001U) {
+          std::size_t cur = 0;
+          if (uncomp_sz == 0xFFFFFFFFULL && cur + 8 <= sz) {
+            uncomp_sz = read_u64(ex + ep + cur);
+            cur += 8;
+          }
+          if (comp_sz == 0xFFFFFFFFULL && cur + 8 <= sz) {
+            comp_sz = read_u64(ex + ep + cur);
+            cur += 8;
+          }
+          if (local_off == 0xFFFFFFFFULL && cur + 8 <= sz) {
+            local_off = read_u64(ex + ep + cur);
+            cur += 8;
+          }
+          break;
+        }
+        ep += sz;
+      }
+    }
+    cd_pos += cd_entry_bytes;
+
+    if (local_off > file_sz || file_sz - static_cast<std::size_t>(local_off) < 30 ||
+        read_u32(buf.data() + local_off) != 0x04034B50U) {
       throw std::runtime_error("Corrupt .npz local header for " + fname);
     }
-    const std::uint16_t l_fn_len = read_u16(buf.data() + local_off + 26);
-    const std::uint16_t l_ex_len = read_u16(buf.data() + local_off + 28);
-    const std::size_t data_off = local_off + 30 + l_fn_len + l_ex_len;
-    if (data_off + uncomp_sz > file_sz) {
+    const auto lo = static_cast<std::size_t>(local_off);
+    const std::uint16_t l_fn_len = read_u16(buf.data() + lo + 26);
+    const std::uint16_t l_ex_len = read_u16(buf.data() + lo + 28);
+    const std::size_t l_hdr_total =
+        30ULL + static_cast<std::size_t>(l_fn_len) + static_cast<std::size_t>(l_ex_len);
+    if (file_sz - lo < l_hdr_total) {
+      throw std::runtime_error("Truncated .npz local header variable fields for " + fname);
+    }
+    const std::size_t data_off = lo + l_hdr_total;
+    if (uncomp_sz > file_sz - data_off) {
       throw std::runtime_error("Truncated .npz member data for " + fname);
     }
-    const std::uint32_t actual_crc = crc32_ieee(buf.data() + data_off, uncomp_sz);
+    const auto uncomp_sz_st = static_cast<std::size_t>(uncomp_sz);
+    const std::uint32_t actual_crc = crc32_ieee(buf.data() + data_off, uncomp_sz_st);
     if (actual_crc != expected_crc) {
       throw std::runtime_error("CRC-32 mismatch in .npz member: " + fname);
     }
@@ -214,7 +389,7 @@ std::map<std::string, std::vector<std::uint8_t>> read_zip_stored(const std::stri
       fname.resize(fname.size() - 4);
     }
     files[fname] = std::vector<std::uint8_t>(buf.data() + data_off,
-                                             buf.data() + data_off + uncomp_sz);
+                                             buf.data() + data_off + uncomp_sz_st);
   }
   return files;
 }

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -42,20 +44,24 @@ class ThreadArenaPool {
   }
 
   void ensure_capacity(int nthreads, std::size_t per_thread_bytes = 8ULL * 1024ULL * 1024ULL) {
+    std::lock_guard<std::mutex> lk(mu_);
     const std::size_t n = static_cast<std::size_t>(nthreads > 0 ? nthreads : 1);
     if (arenas_.size() < n) {
       arenas_.resize(n);
       // First-touch initialize each thread's Arena slab on that OpenMP thread for NUMA locality!
 #ifdef FERMINET_HAS_OPENMP
+      if (!omp_in_parallel()) {
 #pragma omp parallel num_threads(nthreads)
-      {
-        const int tid = omp_get_thread_num();
-        if (!arenas_[tid]) {
-          arenas_[tid] = std::make_unique<Arena>(per_thread_bytes);
-          // Touch pages on the local NUMA socket:
-          volatile auto* p = arenas_[tid]->alloc_zero<std::uint8_t>(per_thread_bytes);
-          (void)p;
-          arenas_[tid]->reset();
+        {
+          const int tid = omp_get_thread_num();
+          if (static_cast<std::size_t>(tid) < n && !arenas_[static_cast<std::size_t>(tid)]) {
+            arenas_[static_cast<std::size_t>(tid)] = std::make_unique<Arena>(per_thread_bytes);
+            // Touch pages on the local NUMA socket:
+            volatile auto* p =
+                arenas_[static_cast<std::size_t>(tid)]->alloc_zero<std::uint8_t>(per_thread_bytes);
+            (void)p;
+            arenas_[static_cast<std::size_t>(tid)]->reset();
+          }
         }
       }
 #endif
@@ -72,14 +78,19 @@ class ThreadArenaPool {
   }
 
   void reset_all() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
     for (auto& a : arenas_) {
       if (a) a->reset();
     }
   }
 
-  std::size_t size() const noexcept { return arenas_.size(); }
+  std::size_t size() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return arenas_.size();
+  }
 
  private:
+  mutable std::mutex mu_;
   std::vector<std::unique_ptr<Arena>> arenas_;
 };
 
@@ -88,6 +99,23 @@ inline ThreadArenaPool& global_arena_pool() {
   static ThreadArenaPool pool(8ULL * 1024ULL * 1024ULL);
   return pool;
 }
+
+namespace detail {
+inline std::atomic<bool>& global_arena_pool_in_use() noexcept {
+  static std::atomic<bool> flag{false};
+  return flag;
+}
+
+inline ThreadArenaPool& thread_local_fallback_pool() {
+  static thread_local ThreadArenaPool tls_pool(8ULL * 1024ULL * 1024ULL, 1);
+  return tls_pool;
+}
+
+inline bool& thread_local_fallback_in_use() noexcept {
+  static thread_local bool in_use = false;
+  return in_use;
+}
+}  // namespace detail
 
 enum class WalkerSchedule {
   kStatic,   ///< Best for uniform walker workloads (FermiNet/Psiformer forward & MCMC).
@@ -109,8 +137,61 @@ void parallel_for_walkers(std::size_t num_walkers,
                           WalkerSchedule sched = WalkerSchedule::kStatic) {
   if (num_walkers == 0) return;
 
-  const int nthreads = requested_threads > 0 ? requested_threads : max_threads();
-  pool.ensure_capacity(nthreads);
+  int nthreads = requested_threads > 0 ? requested_threads : max_threads();
+#ifdef FERMINET_HAS_OPENMP
+  if (omp_in_parallel()) {
+    nthreads = 1;  // Prevent nested OpenMP teams from aliasing worker Arena slots
+  }
+#endif
+
+  // If multiple GIL-released Python threads (or nested callers) concurrently invoke
+  // `parallel_for_walkers` with the default `global_arena_pool()`, transparently isolate
+  // concurrent callers onto a private fallback pool so two threads never share an `Arena`.
+  bool claimed_global = false;
+  if (&pool == &global_arena_pool()) {
+    bool expected = false;
+    claimed_global = detail::global_arena_pool_in_use().compare_exchange_strong(
+        expected, true, std::memory_order_acquire);
+  }
+  struct GlobalPoolClaimGuard {
+    bool active;
+    ~GlobalPoolClaimGuard() noexcept {
+      if (active) {
+        detail::global_arena_pool_in_use().store(false, std::memory_order_release);
+      }
+    }
+  } claim_guard{claimed_global};
+
+  bool claimed_tls_fallback = false;
+  struct TlsPoolClaimGuard {
+    bool active;
+    ~TlsPoolClaimGuard() noexcept {
+      if (active) {
+        detail::thread_local_fallback_in_use() = false;
+      }
+    }
+  } tls_claim_guard{false};
+
+  std::unique_ptr<ThreadArenaPool> fallback_pool;
+  ThreadArenaPool* active_pool = &pool;
+  if (&pool == &global_arena_pool() && !claimed_global) {
+    if (!detail::thread_local_fallback_in_use()) {
+      detail::thread_local_fallback_in_use() = true;
+      claimed_tls_fallback = true;
+      tls_claim_guard.active = true;
+      active_pool = &detail::thread_local_fallback_pool();
+      active_pool->ensure_capacity(nthreads);
+    } else {
+      fallback_pool = std::make_unique<ThreadArenaPool>(1ULL * 1024ULL * 1024ULL, nthreads);
+      active_pool = fallback_pool.get();
+    }
+  } else {
+    active_pool->ensure_capacity(nthreads);
+  }
+  (void)claimed_tls_fallback;
+
+  // Outer guard forces process-global BLAS backends (e.g. OpenBLAS) to 1 thread across the full sweep.
+  linalg::ScopedBlasSingleThread outer_blas_guard;
 
   std::exception_ptr captured_exc = nullptr;
   std::mutex exc_mutex;
@@ -121,7 +202,7 @@ void parallel_for_walkers(std::size_t num_walkers,
 #pragma omp parallel num_threads(nthreads)
       {
         linalg::ScopedBlasSingleThread blas_guard;
-        Arena& thread_arena = pool.get(omp_get_thread_num());
+        Arena& thread_arena = active_pool->get(omp_get_thread_num());
 #pragma omp for schedule(static)
         for (std::size_t w = 0; w < num_walkers; ++w) {
           ArenaScope scope(thread_arena);
@@ -138,7 +219,7 @@ void parallel_for_walkers(std::size_t num_walkers,
 #pragma omp parallel num_threads(nthreads)
       {
         linalg::ScopedBlasSingleThread blas_guard;
-        Arena& thread_arena = pool.get(omp_get_thread_num());
+        Arena& thread_arena = active_pool->get(omp_get_thread_num());
 #pragma omp for schedule(guided)
         for (std::size_t w = 0; w < num_walkers; ++w) {
           ArenaScope scope(thread_arena);
@@ -156,7 +237,7 @@ void parallel_for_walkers(std::size_t num_walkers,
 #endif
   {
     linalg::ScopedBlasSingleThread blas_guard;
-    Arena& thread_arena = pool.get(0);
+    Arena& thread_arena = active_pool->get(0);
     for (std::size_t w = 0; w < num_walkers; ++w) {
       ArenaScope scope(thread_arena);
       PCG64 rng = PCG64::for_walker(base_seed, step, w);
