@@ -28,6 +28,7 @@
 #include "ferminet/ham/relativistic.hpp"
 #include "ferminet/ham/scf.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/fir_nodusformer.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/net/spinor.hpp"
@@ -287,6 +288,29 @@ net::JastrowKind parse_jastrow(const std::string& n) {
   throw std::invalid_argument("unknown jastrow: " + n);
 }
 
+std::string envelope_kind_str(net::EnvelopeKind k) {
+  switch (k) {
+    case net::EnvelopeKind::kIsotropic: return "isotropic";
+    case net::EnvelopeKind::kDiagonal: return "diagonal";
+    case net::EnvelopeKind::kFull: return "full";
+    case net::EnvelopeKind::kBottleneck: return "bottleneck";
+    case net::EnvelopeKind::kNull: return "null";
+    case net::EnvelopeKind::kSto: return "sto";
+    case net::EnvelopeKind::kStoPoly: return "sto_poly";
+    case net::EnvelopeKind::kPbcMultiwave: return "multiwave";
+  }
+  return "isotropic";
+}
+
+std::string jastrow_kind_str(net::JastrowKind k) {
+  switch (k) {
+    case net::JastrowKind::kNone: return "none";
+    case net::JastrowKind::kSimpleEE: return "simple_ee";
+    case net::JastrowKind::kSpatialEE: return "spatial_ee";
+  }
+  return "simple_ee";
+}
+
 /// Shared-ownership holder so Python-side evaluators keep their wavefunction/hamiltonian alive.
 struct LossHolder {
   std::shared_ptr<ham::LocalEnergyEvaluator> ham;
@@ -346,6 +370,9 @@ template <typename T>
 struct PyGpuNodusFormer final : PyGpuWavefunction<T> {};
 
 template <typename T>
+struct PyGpuFirNodusFormer final : PyGpuWavefunction<T> {};
+
+template <typename T>
 struct PyGpuSpinorWavefunction final : PyGpuWavefunction<T> {
   cuda::GpuSpinorWavefunction<T>* spinor = nullptr;
 };
@@ -398,6 +425,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
   const std::string fn_name = "GpuFermiNet" + sfx;
   const std::string ps_name = "GpuPsiformer" + sfx;
   const std::string nf_name = "GpuNodusFormer" + sfx;
+  const std::string fnf_name = "GpuFirNodusFormer" + sfx;
   const std::string ham_name = "GpuLocalEnergy" + sfx;
   const std::string samp_name = "GpuSampler" + sfx;
   const std::string spr_name = "GpuSpringOptimizer" + sfx;
@@ -653,6 +681,117 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("seed") = 42, py::arg("ctx") = nullptr,
+           py::arg("device_id") = 0);
+
+  py::class_<PyGpuFirNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuFirNodusFormer<T>>>(
+      m, fnf_name.c_str())
+      .def("set_spins", [](PyGpuFirNodusFormer<T>& w, std::vector<double> spins) {
+             static_cast<cuda::GpuFirNodusFormer<T>&>(*w.wf).set_spins(*w.ctx, std::move(spins));
+           }, py::arg("spins"))
+      .def_property_readonly("spins", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).spins();
+           })
+      .def_property_readonly("config", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).config();
+           })
+      .def_property_readonly("ee_neighbor_cap", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).ee_neighbor_cap();
+           })
+      .def_property_readonly("en_neighbor_cap", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).en_neighbor_cap();
+           })
+      .def_property_readonly("overflow_fallback_count", [](const PyGpuFirNodusFormer<T>& w) {
+             return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).overflow_fallback_count();
+           })
+      .def("reset_overflow_fallback_count", [](const PyGpuFirNodusFormer<T>& w) {
+             static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).reset_overflow_fallback_count();
+           })
+      .def(py::init([](const net::FirNodusFormerWavefunction& cpu_wf,
+                       std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuFirNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuFirNodusFormer<T>>(*h->ctx, cpu_wf);
+             return h;
+           }),
+           py::arg("cpu_wf"), py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+      .def(py::init([](const SystemSpec& sys, const net::FirNodusFormerConfig& cfg,
+                       std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             auto h = std::make_shared<PyGpuFirNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuFirNodusFormer<T>>(*h->ctx, sys, cfg, seed);
+             return h;
+           }),
+           py::arg("system"), py::arg("config"), py::arg("seed") = 42,
+           py::arg("ctx") = nullptr, py::arg("device_id") = 0)
+      .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
+                       int qk_dim, std::vector<int> mlp_hidden_dims,
+                       std::optional<std::vector<std::size_t>> dense_steps,
+                       bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
+                       int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
+                       double pair_jastrow_r0, double ee_cutoff, double en_cutoff,
+                       double envelope_cutoff, double jastrow_cutoff,
+                       int max_ee_neighbors, int max_en_neighbors,
+                       bool use_register_jastrow, int num_registers, int register_dim,
+                       int register_mlp_dim, int determinants, bool bias_orbitals,
+                       const std::string& envelope, const std::string& jastrow,
+                       bool rescale_inputs, bool zora_features, int states,
+                       std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+             if (max_ee_neighbors < 0 || max_en_neighbors < 0) {
+               throw std::invalid_argument("max_ee_neighbors and max_en_neighbors must be >= 0");
+             }
+             net::FirNodusFormerConfig c;
+             c.num_layers = static_cast<std::size_t>(num_layers);
+             c.embed_dim = static_cast<std::size_t>(embed_dim);
+             c.num_heads = static_cast<std::size_t>(num_heads);
+             c.heads_dim = static_cast<std::size_t>(heads_dim);
+             c.qk_dim = static_cast<std::size_t>(qk_dim);
+             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.dense_steps = std::move(dense_steps);
+             c.use_layer_norm = use_layer_norm;
+             c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
+             c.use_neural_pair_jastrow = use_neural_pair_jastrow;
+             c.pair_jastrow_ctx_dim = static_cast<std::size_t>(pair_jastrow_ctx_dim);
+             c.pair_jastrow_hidden_dim = static_cast<std::size_t>(pair_jastrow_hidden_dim);
+             c.pair_jastrow_scale = pair_jastrow_scale;
+             c.pair_jastrow_r0 = pair_jastrow_r0;
+             c.ee_cutoff = ee_cutoff;
+             c.en_cutoff = en_cutoff;
+             c.envelope_cutoff = envelope_cutoff;
+             c.jastrow_cutoff = jastrow_cutoff;
+             c.max_ee_neighbors = static_cast<std::size_t>(max_ee_neighbors);
+             c.max_en_neighbors = static_cast<std::size_t>(max_en_neighbors);
+             c.use_register_jastrow = use_register_jastrow;
+             c.num_registers = static_cast<std::size_t>(num_registers);
+             c.register_dim = static_cast<std::size_t>(register_dim);
+             c.register_mlp_dim = static_cast<std::size_t>(register_mlp_dim);
+             c.determinants = static_cast<std::size_t>(determinants);
+             c.bias_orbitals = bias_orbitals;
+             c.envelope.kind = parse_envelope(envelope);
+             c.jastrow = parse_jastrow(jastrow);
+             c.feature_layer.rescale_inputs = rescale_inputs;
+             c.feature_layer.zora_features = zora_features;
+             c.states = static_cast<std::size_t>(states);
+             auto h = std::make_shared<PyGpuFirNodusFormer<T>>();
+             h->ctx = ensure_ctx(std::move(ctx), device_id);
+             h->wf = std::make_unique<cuda::GpuFirNodusFormer<T>>(*h->ctx, sys, c, seed);
+             return h;
+           }),
+           py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("mlp_hidden_dims") = std::vector<int>{256},
+           py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
+           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
+           py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
+           py::arg("ee_cutoff") = 5.0, py::arg("en_cutoff") = 20.0,
+           py::arg("envelope_cutoff") = 0.0, py::arg("jastrow_cutoff") = 0.0,
+           py::arg("max_ee_neighbors") = 64, py::arg("max_en_neighbors") = 64,
+           py::arg("use_register_jastrow") = true, py::arg("num_registers") = 16,
+           py::arg("register_dim") = 16, py::arg("register_mlp_dim") = 128,
+           py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
+           py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
+           py::arg("rescale_inputs") = true, py::arg("zora_features") = false,
+           py::arg("states") = 0, py::arg("seed") = 42, py::arg("ctx") = nullptr,
            py::arg("device_id") = 0);
 
   py::class_<PyGpuLocalEnergy<T>, std::shared_ptr<PyGpuLocalEnergy<T>>>(m, ham_name.c_str())
@@ -1420,6 +1559,137 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42)
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
+        core::Arena arena(1 << 20);
+        std::vector<F64Array> out;
+        for (const auto& t : wf.eval_orbitals(as_matrix(R, 3), arena)) out.push_back(tensor_to_np(t));
+        return out;
+      });
+
+  py::class_<net::FirNodusFormerConfig>(m, "FirNodusFormerConfig")
+      .def(py::init<>())
+      .def_readwrite("determinants", &net::FirNodusFormerConfig::determinants)
+      .def_readwrite("states", &net::FirNodusFormerConfig::states)
+      .def_readwrite("bias_orbitals", &net::FirNodusFormerConfig::bias_orbitals)
+      .def_property(
+          "rescale_inputs",
+          [](const net::FirNodusFormerConfig& c) { return c.feature_layer.rescale_inputs; },
+          [](net::FirNodusFormerConfig& c, bool v) { c.feature_layer.rescale_inputs = v; })
+      .def_property(
+          "zora_features",
+          [](const net::FirNodusFormerConfig& c) { return c.feature_layer.zora_features; },
+          [](net::FirNodusFormerConfig& c, bool v) { c.feature_layer.zora_features = v; })
+      .def_property(
+          "envelope",
+          [](const net::FirNodusFormerConfig& c) { return envelope_kind_str(c.envelope.kind); },
+          [](net::FirNodusFormerConfig& c, const std::string& v) { c.envelope.kind = parse_envelope(v); })
+      .def_property(
+          "jastrow",
+          [](const net::FirNodusFormerConfig& c) { return jastrow_kind_str(c.jastrow); },
+          [](net::FirNodusFormerConfig& c, const std::string& v) { c.jastrow = parse_jastrow(v); })
+      .def_readwrite("num_layers", &net::FirNodusFormerConfig::num_layers)
+      .def_readwrite("embed_dim", &net::FirNodusFormerConfig::embed_dim)
+      .def_readwrite("num_heads", &net::FirNodusFormerConfig::num_heads)
+      .def_readwrite("heads_dim", &net::FirNodusFormerConfig::heads_dim)
+      .def_readwrite("qk_dim", &net::FirNodusFormerConfig::qk_dim)
+      .def_readwrite("mlp_hidden_dims", &net::FirNodusFormerConfig::mlp_hidden_dims)
+      .def_readwrite("dense_steps", &net::FirNodusFormerConfig::dense_steps)
+      .def_readwrite("use_layer_norm", &net::FirNodusFormerConfig::use_layer_norm)
+      .def_readwrite("lowrank_rank", &net::FirNodusFormerConfig::lowrank_rank)
+      .def_readwrite("use_neural_pair_jastrow", &net::FirNodusFormerConfig::use_neural_pair_jastrow)
+      .def_readwrite("pair_jastrow_ctx_dim", &net::FirNodusFormerConfig::pair_jastrow_ctx_dim)
+      .def_readwrite("pair_jastrow_hidden_dim", &net::FirNodusFormerConfig::pair_jastrow_hidden_dim)
+      .def_readwrite("pair_jastrow_scale", &net::FirNodusFormerConfig::pair_jastrow_scale)
+      .def_readwrite("pair_jastrow_r0", &net::FirNodusFormerConfig::pair_jastrow_r0)
+      .def_readwrite("ee_cutoff", &net::FirNodusFormerConfig::ee_cutoff)
+      .def_readwrite("en_cutoff", &net::FirNodusFormerConfig::en_cutoff)
+      .def_readwrite("envelope_cutoff", &net::FirNodusFormerConfig::envelope_cutoff)
+      .def_readwrite("jastrow_cutoff", &net::FirNodusFormerConfig::jastrow_cutoff)
+      .def_readwrite("max_ee_neighbors", &net::FirNodusFormerConfig::max_ee_neighbors)
+      .def_readwrite("max_en_neighbors", &net::FirNodusFormerConfig::max_en_neighbors)
+      .def_readwrite("use_register_jastrow", &net::FirNodusFormerConfig::use_register_jastrow)
+      .def_readwrite("num_registers", &net::FirNodusFormerConfig::num_registers)
+      .def_readwrite("register_dim", &net::FirNodusFormerConfig::register_dim)
+      .def_readwrite("register_mlp_dim", &net::FirNodusFormerConfig::register_mlp_dim)
+      .def_readwrite("state_scale", &net::FirNodusFormerConfig::state_scale);
+
+  py::class_<net::FirNodusFormerWavefunction, Wavefunction, std::shared_ptr<net::FirNodusFormerWavefunction>>(
+      m, "FirNodusFormerWavefunction")
+      .def("set_spins", &net::FirNodusFormerWavefunction::set_spins, py::arg("spins"))
+      .def_property_readonly("spins", &net::FirNodusFormerWavefunction::spins)
+      .def_property_readonly("config", &net::FirNodusFormerWavefunction::config,
+                             py::return_value_policy::copy)
+      .def_property_readonly("supports_single_electron",
+                             &net::FirNodusFormerWavefunction::supports_single_electron)
+      .def(py::init([](const SystemSpec& sys, const net::FirNodusFormerConfig& cfg, std::uint64_t seed) {
+             return std::make_shared<net::FirNodusFormerWavefunction>(sys, cfg, seed);
+           }),
+           py::arg("system"), py::arg("config"), py::arg("seed") = 42)
+      .def(py::init([](const SystemSpec& sys, int num_layers, int embed_dim, int num_heads, int heads_dim,
+                       int qk_dim, std::vector<int> mlp_hidden_dims,
+                       std::optional<std::vector<std::size_t>> dense_steps,
+                       bool use_layer_norm, int lowrank_rank, bool use_neural_pair_jastrow,
+                       int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
+                       double pair_jastrow_r0, double ee_cutoff, double en_cutoff,
+                       double envelope_cutoff, double jastrow_cutoff,
+                       int max_ee_neighbors, int max_en_neighbors,
+                       bool use_register_jastrow, int num_registers, int register_dim,
+                       int register_mlp_dim, int determinants, bool bias_orbitals,
+                       const std::string& envelope, const std::string& jastrow,
+                       bool rescale_inputs, bool zora_features, int states, std::uint64_t seed) {
+             if (max_ee_neighbors < 0 || max_en_neighbors < 0) {
+               throw std::invalid_argument("max_ee_neighbors and max_en_neighbors must be >= 0");
+             }
+             net::FirNodusFormerConfig c;
+             c.num_layers = static_cast<std::size_t>(num_layers);
+             c.embed_dim = static_cast<std::size_t>(embed_dim);
+             c.num_heads = static_cast<std::size_t>(num_heads);
+             c.heads_dim = static_cast<std::size_t>(heads_dim);
+             c.qk_dim = static_cast<std::size_t>(qk_dim);
+             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.dense_steps = std::move(dense_steps);
+             c.use_layer_norm = use_layer_norm;
+             c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
+             c.use_neural_pair_jastrow = use_neural_pair_jastrow;
+             c.pair_jastrow_ctx_dim = static_cast<std::size_t>(pair_jastrow_ctx_dim);
+             c.pair_jastrow_hidden_dim = static_cast<std::size_t>(pair_jastrow_hidden_dim);
+             c.pair_jastrow_scale = pair_jastrow_scale;
+             c.pair_jastrow_r0 = pair_jastrow_r0;
+             c.ee_cutoff = ee_cutoff;
+             c.en_cutoff = en_cutoff;
+             c.envelope_cutoff = envelope_cutoff;
+             c.jastrow_cutoff = jastrow_cutoff;
+             c.max_ee_neighbors = static_cast<std::size_t>(max_ee_neighbors);
+             c.max_en_neighbors = static_cast<std::size_t>(max_en_neighbors);
+             c.use_register_jastrow = use_register_jastrow;
+             c.num_registers = static_cast<std::size_t>(num_registers);
+             c.register_dim = static_cast<std::size_t>(register_dim);
+             c.register_mlp_dim = static_cast<std::size_t>(register_mlp_dim);
+             c.determinants = static_cast<std::size_t>(determinants);
+             c.bias_orbitals = bias_orbitals;
+             c.envelope.kind = parse_envelope(envelope);
+             c.jastrow = parse_jastrow(jastrow);
+             c.feature_layer.rescale_inputs = rescale_inputs;
+             c.feature_layer.zora_features = zora_features;
+             c.states = static_cast<std::size_t>(states);
+             return std::make_shared<net::FirNodusFormerWavefunction>(sys, c, seed);
+           }),
+           py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 16, py::arg("qk_dim") = 8,
+           py::arg("mlp_hidden_dims") = std::vector<int>{256},
+           py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
+           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
+           py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
+           py::arg("ee_cutoff") = 5.0, py::arg("en_cutoff") = 20.0,
+           py::arg("envelope_cutoff") = 0.0, py::arg("jastrow_cutoff") = 0.0,
+           py::arg("max_ee_neighbors") = 64, py::arg("max_en_neighbors") = 64,
+           py::arg("use_register_jastrow") = true, py::arg("num_registers") = 16,
+           py::arg("register_dim") = 16, py::arg("register_mlp_dim") = 128,
+           py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
+           py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
+           py::arg("rescale_inputs") = true, py::arg("zora_features") = false,
+           py::arg("states") = 0, py::arg("seed") = 42)
+      .def("orbitals", [](const net::FirNodusFormerWavefunction& wf, F64Array R) {
         core::Arena arena(1 << 20);
         std::vector<F64Array> out;
         for (const auto& t : wf.eval_orbitals(as_matrix(R, 3), arena)) out.push_back(tensor_to_np(t));

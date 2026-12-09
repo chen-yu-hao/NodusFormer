@@ -11,6 +11,7 @@
 
 #include "ferminet/ham/observables.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/fir_nodusformer.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/net/symmetry.hpp"
@@ -345,18 +346,20 @@ void Trainer::build_wavefunction() {
   const std::string ntype = lower(nc.network_type);
   const bool psiformer = (ntype == "psiformer");
   const bool nodusformer = (ntype == "nodusformer" || ntype == "fast_psiformer_lowrank");
-  if (use_spinor && nodusformer) {
+  const bool fir_nodusformer = (ntype == "fir_nodusformer" || ntype == "fire_nodusformer");
+  if (use_spinor && (nodusformer || fir_nodusformer)) {
     throw std::invalid_argument(
-        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not 'nodusformer'");
+        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not '" +
+        nc.network_type + "'");
   }
   net::JastrowKind jkind = net::JastrowKind::kNone;
   if (jas == "spatial_ee") {
-    if (nodusformer) {
+    if (nodusformer || fir_nodusformer) {
       throw std::invalid_argument(
-          "network.jastrow='spatial_ee' is not supported with NodusFormer; use 'simple_ee' or 'none'");
+          "network.jastrow='spatial_ee' is not supported with NodusFormer/FiR-NodusFormer; use 'simple_ee' or 'none'");
     }
     jkind = net::JastrowKind::kSpatialEE;
-  } else if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer))) {
+  } else if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer || fir_nodusformer))) {
     jkind = net::JastrowKind::kSimpleEE;
   }
 
@@ -473,6 +476,43 @@ void Trainer::build_wavefunction() {
     nf.pair_jastrow_scale = nc.nodusformer.pair_jastrow_scale;
     nf.pair_jastrow_r0 = nc.nodusformer.pair_jastrow_r0;
     base = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
+  } else if (fir_nodusformer) {
+    net::FirNodusFormerConfig fnf;
+    fnf.determinants = static_cast<std::size_t>(nc.determinants);
+    fnf.states = states;
+    fnf.bias_orbitals = nc.bias_orbitals;
+    fnf.feature_layer = feat;
+    fnf.envelope = env;
+    fnf.jastrow = jkind;
+    fnf.num_layers = static_cast<std::size_t>(nc.fir_nodusformer.num_layers);
+    fnf.embed_dim = static_cast<std::size_t>(nc.fir_nodusformer.embed_dim);
+    fnf.num_heads = static_cast<std::size_t>(nc.fir_nodusformer.num_heads);
+    fnf.heads_dim = static_cast<std::size_t>(nc.fir_nodusformer.heads_dim);
+    fnf.qk_dim = static_cast<std::size_t>(nc.fir_nodusformer.qk_dim);
+    fnf.mlp_hidden_dims.assign(nc.fir_nodusformer.mlp_hidden_dims.begin(),
+                               nc.fir_nodusformer.mlp_hidden_dims.end());
+    if (nc.fir_nodusformer.dense_steps) {
+      const auto& steps = *nc.fir_nodusformer.dense_steps;
+      fnf.dense_steps.emplace(steps.begin(), steps.end());
+    }
+    fnf.use_layer_norm = nc.fir_nodusformer.use_layer_norm;
+    fnf.lowrank_rank = static_cast<std::size_t>(nc.fir_nodusformer.lowrank_rank);
+    fnf.use_neural_pair_jastrow = nc.fir_nodusformer.use_neural_pair_jastrow;
+    fnf.pair_jastrow_ctx_dim = static_cast<std::size_t>(nc.fir_nodusformer.pair_jastrow_ctx_dim);
+    fnf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.fir_nodusformer.pair_jastrow_hidden_dim);
+    fnf.pair_jastrow_scale = nc.fir_nodusformer.pair_jastrow_scale;
+    fnf.pair_jastrow_r0 = nc.fir_nodusformer.pair_jastrow_r0;
+    fnf.ee_cutoff = nc.fir_nodusformer.ee_cutoff;
+    fnf.en_cutoff = nc.fir_nodusformer.en_cutoff;
+    fnf.envelope_cutoff = nc.fir_nodusformer.envelope_cutoff;
+    fnf.jastrow_cutoff = nc.fir_nodusformer.jastrow_cutoff;
+    fnf.max_ee_neighbors = static_cast<std::size_t>(nc.fir_nodusformer.max_ee_neighbors);
+    fnf.max_en_neighbors = static_cast<std::size_t>(nc.fir_nodusformer.max_en_neighbors);
+    fnf.use_register_jastrow = nc.fir_nodusformer.use_register_jastrow;
+    fnf.num_registers = static_cast<std::size_t>(nc.fir_nodusformer.num_registers);
+    fnf.register_dim = static_cast<std::size_t>(nc.fir_nodusformer.register_dim);
+    fnf.register_mlp_dim = static_cast<std::size_t>(nc.fir_nodusformer.register_mlp_dim);
+    base = std::make_shared<net::FirNodusFormerWavefunction>(sys_, fnf, opts_.seed);
   } else if (psiformer) {
     net::PsiformerConfig pc;
     pc.determinants = static_cast<std::size_t>(nc.determinants);
@@ -1153,12 +1193,14 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   const bool orbital_vjp = !inner_wf->is_complex() &&
                            (dynamic_cast<const net::FermiNetWavefunction*>(inner_wf) != nullptr ||
                             dynamic_cast<const net::PsiformerWavefunction*>(inner_wf) != nullptr ||
-                            dynamic_cast<const net::NodusFormerWavefunction*>(inner_wf) != nullptr);
+                            dynamic_cast<const net::NodusFormerWavefunction*>(inner_wf) != nullptr ||
+                            dynamic_cast<const net::FirNodusFormerWavefunction*>(inner_wf) != nullptr);
   if (orbital_vjp) {
     const std::size_t na = sys_.n_alpha(), nb = sys_.n_beta();
     const std::string nt_lc = lower(cfg_.network.network_type);
     const bool full_det = nt_lc == "psiformer" || nt_lc == "nodusformer" ||
-                          nt_lc == "fast_psiformer_lowrank" || cfg_.network.full_det;
+                          nt_lc == "fast_psiformer_lowrank" || nt_lc == "fir_nodusformer" ||
+                          nt_lc == "fire_nodusformer" || cfg_.network.full_det;
     const std::size_t ndet = static_cast<std::size_t>(cfg_.network.determinants);
     const ham::ScfWavefunction* scf = scf_wf_.get();
     const std::size_t kdet = scf->num_dets();
@@ -1218,6 +1260,8 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
         f->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       } else if (const auto* nf = dynamic_cast<const net::NodusFormerWavefunction*>(uw)) {
         nf->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
+      } else if (const auto* fnf = dynamic_cast<const net::FirNodusFormerWavefunction*>(uw)) {
+        fnf->eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       } else {
         dynamic_cast<const net::PsiformerWavefunction&>(*uw).eval_orbitals_vjp(R, orbs, net_mk, dtheta_acc, arena);
       }

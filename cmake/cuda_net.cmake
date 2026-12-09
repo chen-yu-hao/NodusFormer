@@ -6,6 +6,7 @@ add_library(ferminet_cuda_net STATIC
   src/cuda/net_envelopes_orbitals.cu
   src/cuda/net_ferminet.cu
   src/cuda/net_nodusformer.cu
+  src/cuda/net_fir_nodusformer.cu
   src/cuda/net_lapnet.cu
   src/cuda/net_psiformer.cu
   src/cuda/spinor.cu
@@ -42,4 +43,12 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
     FERMINET_GOLDEN_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/data"
   )
   add_test(NAME test_cuda_nodusformer COMMAND test_cuda_nodusformer)
+endif()
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_fir_nodusformer.cpp")
+  add_executable(test_cuda_fir_nodusformer tests/test_cuda_fir_nodusformer.cpp)
+  target_link_libraries(test_cuda_fir_nodusformer PRIVATE ferminet_cuda_net)
+  target_compile_definitions(test_cuda_fir_nodusformer PRIVATE
+    FERMINET_GOLDEN_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/data"
+  )
+  add_test(NAME test_cuda_fir_nodusformer COMMAND test_cuda_fir_nodusformer)
 endif()

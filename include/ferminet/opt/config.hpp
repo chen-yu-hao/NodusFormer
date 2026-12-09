@@ -214,8 +214,39 @@ struct NodusFormerArchConfig {
   double pair_jastrow_r0 = 3.5;
 };
 
+struct FirNodusFormerArchConfig {
+  int num_layers = 4;
+  int embed_dim = 256;
+  int num_heads = 4;
+  int heads_dim = 16;
+  int qk_dim = 8;
+  std::vector<int> mlp_hidden_dims{256};
+  std::optional<std::vector<int>> dense_steps;  ///< Unset (`nullopt`) derives schedule; `{}` -> 0 dense steps.
+  bool use_layer_norm = true;
+  int lowrank_rank = 16;
+  bool use_neural_pair_jastrow = true;
+  int pair_jastrow_ctx_dim = 16;
+  int pair_jastrow_hidden_dim = 48;
+  double pair_jastrow_scale = 0.2;
+  double pair_jastrow_r0 = 3.5;
+
+  // Finite-range smooth p=4 C^2 cutoffs & GPU graph neighbor-cap hints:
+  double ee_cutoff = 5.0;
+  double en_cutoff = 20.0;
+  double envelope_cutoff = 0.0;
+  double jastrow_cutoff = 0.0;
+  int max_ee_neighbors = 64;
+  int max_en_neighbors = 64;
+
+  // FiRE O(N) spin-separated global register cross-attention Jastrow:
+  bool use_register_jastrow = true;
+  int num_registers = 16;
+  int register_dim = 16;
+  int register_mlp_dim = 128;
+};
+
 struct NetworkConfig {
-  std::string network_type = "ferminet";  ///< `"ferminet"`, `"psiformer"`, or `"nodusformer"`
+  std::string network_type = "ferminet";  ///< `"ferminet"`, `"psiformer"`, `"lapnet"`, `"nodusformer"`, or `"fir_nodusformer"`
   bool complex_output = false;
   bool spinor = false;
   int determinants = 16;
@@ -231,6 +262,7 @@ struct NetworkConfig {
   PsiformerArchConfig psiformer{};
   LapNetArchConfig lapnet{};
   NodusFormerArchConfig nodusformer{};
+  FirNodusFormerArchConfig fir_nodusformer{};
   SymmetrySubConfig symmetry_projection{};
 };
 
@@ -391,6 +423,7 @@ FermiNetConfig make_li_wqmc();
 // Excited-state benchmark suite (`configs/excited/*`):
 void apply_psiformer_preset(FermiNetConfig& cfg);
 void apply_nodusformer_preset(FermiNetConfig& cfg);
+void apply_fir_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);
 void apply_ekspring_preset(FermiNetConfig& cfg);

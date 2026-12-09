@@ -10,6 +10,7 @@
 #define __extension__
 #endif
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/fir_nodusformer.hpp"
 #include "ferminet/net/lapnet.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
@@ -544,6 +545,235 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   };
   mutable ValGradGraphBucket val_grad_buckets_[kNumValGradBuckets];
   mutable std::uint64_t val_grad_lru_tick_ = 0;
+};
+
+/// High-performance CUDA GPU FiR-NodusFormer Wavefunction (`T = float` or `double`):
+/// - Smooth p=4 C^2 finite-range cutoffs (`en_cutoff`, `ee_cutoff`, optional `envelope_cutoff`, `jastrow_cutoff`),
+/// - Strictly 1-hop cutoff-sparse self-anchored Fast-Slow Loop Attention (`attn_l0` + `dense_steps`)
+///   with factored singularity-free quotient-rule Forward-Laplacian over active `(N_e + E)` Jacobian slots,
+/// - Sparse-row low-rank Slater determinant (`A = A_1e(g) + P(a) V`, reusing `nf_slater` FP64-rescued LU+inv),
+/// - Cutoff-sparse 8-plane neural pair Jastrow + FiRE O(N) spin-separated global register cross-attention Jastrow,
+/// - Zero-D2H-sync fixed-cap CUDA Graph caching for `eval_log_psi`/`eval_val_grad` (with exact-CSR overflow fallback)
+///   and exact compacted-edge cuBLAS GEMMs for `eval_jet`, `eval_param_grad`, and `eval_orbitals_mse_grad`.
+template <typename T>
+class GpuFirNodusFormer final : public GpuWavefunction<T> {
+ public:
+  GpuFirNodusFormer(CudaContext& ctx, const net::FirNodusFormerWavefunction& cpu_wf);
+
+  GpuFirNodusFormer(CudaContext& ctx,
+                    SystemSpec sys,
+                    net::FirNodusFormerConfig cfg = {},
+                    std::uint64_t init_seed = 42ULL);
+
+  ~GpuFirNodusFormer() override;
+
+  const SystemSpec& system() const noexcept override { return sys_; }
+  std::size_t num_states() const noexcept override { return lay_.num_states; }
+  bool is_complex() const noexcept override { return false; }
+  bool full_det() const noexcept override { return true; }
+  std::size_t determinants() const noexcept override { return cfg_.determinants; }
+
+  std::size_t num_params() const noexcept override { return num_params_; }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
+
+  T* d_params() noexcept override { return d_params_.data(); }
+  const T* d_params() const noexcept override { return d_params_.data(); }
+
+  void upload_params(CudaContext& ctx, const double* h_params) override;
+  void download_params(CudaContext& ctx, double* h_params) const override;
+
+  const net::FirNodusFormerConfig& config() const noexcept { return cfg_; }
+  const net::FirNodusFormerWavefunction::Layout& layout() const noexcept { return lay_; }
+  void set_spins(CudaContext& ctx, std::vector<double> spins);
+  const std::vector<double>& spins() const noexcept { return spins_; }
+  void set_state_scale(std::vector<double> scale) { cfg_.state_scale = std::move(scale); }
+
+  std::size_t ee_neighbor_cap() const noexcept { return ee_nbr_cap_; }
+  std::size_t en_neighbor_cap() const noexcept { return en_nbr_cap_; }
+  std::uint64_t overflow_fallback_count() const noexcept { return overflow_fallback_count_; }
+  void reset_overflow_fallback_count() const noexcept { overflow_fallback_count_ = 0; }
+
+  void eval_log_psi_batch(CudaContext& ctx,
+                          std::size_t B,
+                          const T* d_R,
+                          T* d_sign,
+                          T* d_log_abs) const override;
+
+  void eval_val_grad_batch(CudaContext& ctx,
+                           std::size_t B,
+                           const T* d_R,
+                           T* d_sign,
+                           T* d_log_abs,
+                           T* d_grad_r,
+                           const T* d_metric_chol_LT = nullptr) const override;
+
+  void eval_jet_batch(CudaContext& ctx,
+                      std::size_t B,
+                      const T* d_R,
+                      T* d_sign,
+                      T* d_log_abs,
+                      T* d_grad_r,
+                      T* d_lap_r,
+                      const T* d_metric_chol_LT = nullptr) const override;
+
+  void eval_param_grad_batch_view(CudaContext& ctx,
+                                  std::size_t B,
+                                  const T* d_R,
+                                  const T* d_walker_weights,
+                                  T* d_grad_params_out,
+                                  DeviceMatrixView<T> d_spring_O_out,
+                                  DeviceKfacStats<T>* kfac_stats = nullptr,
+                                  T* d_sign_out = nullptr,
+                                  T* d_log_abs_out = nullptr) const override;
+
+  double eval_orbitals_mse_grad_batch(CudaContext& ctx,
+                                      std::size_t B,
+                                      const T* d_R,
+                                      const T* d_target_alpha,
+                                      const T* d_target_beta,
+                                      T* d_grad_params_out) const override;
+
+ private:
+  void invalidate_graphs() const noexcept;
+
+  void eval_log_psi_chunk_impl(CudaContext& ctx,
+                               DeviceArena& arena,
+                               std::size_t B_c,
+                               const T* d_R_c,
+                               T* d_sign_c,
+                               T* d_log_abs_c) const;
+
+  void eval_log_psi_chunk_exact_csr(CudaContext& ctx,
+                                    DeviceArena& arena,
+                                    std::size_t B_c,
+                                    const T* d_R_c,
+                                    T* d_sign_c,
+                                    T* d_log_abs_c) const;
+
+  void eval_log_psi_chunk(CudaContext& ctx,
+                          std::size_t B_c,
+                          const T* d_R_c,
+                          T* d_sign_c,
+                          T* d_log_abs_c) const;
+
+  void eval_val_grad_chunk_impl(CudaContext& ctx,
+                                DeviceArena& arena,
+                                std::size_t B_c,
+                                const T* d_R_c,
+                                T* d_sign_c,
+                                T* d_log_abs_c,
+                                T* d_grad_c,
+                                const T* d_metric_c) const;
+
+  void eval_val_grad_chunk_exact_csr(CudaContext& ctx,
+                                     DeviceArena& arena,
+                                     std::size_t B_c,
+                                     const T* d_R_c,
+                                     T* d_sign_c,
+                                     T* d_log_abs_c,
+                                     T* d_grad_c,
+                                     const T* d_metric_c) const;
+
+  void eval_val_grad_chunk(CudaContext& ctx,
+                           std::size_t B_c,
+                           const T* d_R_c,
+                           T* d_sign_c,
+                           T* d_log_abs_c,
+                           T* d_grad_c,
+                           const T* d_metric_c) const;
+
+  void eval_jet_chunk(CudaContext& ctx,
+                      std::size_t B_c,
+                      const T* d_R_c,
+                      T* d_sign_c,
+                      T* d_log_abs_c,
+                      T* d_grad_c,
+                      T* d_lap_c,
+                      const T* d_metric_c) const;
+
+  void eval_param_grad_chunk(CudaContext& ctx,
+                             std::size_t B_c,
+                             std::size_t B_total,
+                             const T* d_R_c,
+                             const T* d_weights_c,
+                             T* d_grad_params_acc,
+                             bool first_chunk,
+                             DeviceMatrixView<T> d_spring_O_c,
+                             DeviceKfacStats<T>* kfac_stats,
+                             T* d_sign_c,
+                             T* d_log_abs_c) const;
+
+  double eval_orbitals_mse_grad_chunk(CudaContext& ctx,
+                                      std::size_t B_c,
+                                      std::size_t B_total,
+                                      const T* d_R_c,
+                                      const T* d_target_alpha_c,
+                                      const T* d_target_beta_c,
+                                      T* d_grad_params_acc) const;
+
+  SystemSpec sys_;
+  net::FirNodusFormerConfig cfg_;
+  net::FirNodusFormerWavefunction::Layout lay_;
+  std::vector<double> spins_;
+
+  std::size_t num_params_ = 0;
+  std::vector<ParamBlockMeta> blocks_;
+
+  std::size_t ee_nbr_cap_ = 0;
+  std::size_t en_nbr_cap_ = 0;
+  std::size_t ee_upair_cap_ = 0;
+  std::size_t jas_upair_cap_ = 0;
+  bool graph_can_overflow_ = false;
+
+  DeviceBuffer<T> d_params_;
+  DeviceBuffer<T> d_atoms_;
+  DeviceBuffer<T> d_spins_;
+  DeviceBuffer<T> d_z_scales_;
+  DeviceBuffer<int> d_overflow_flag_;
+  mutable int* h_overflow_flag_ = nullptr;
+  mutable std::uint64_t overflow_fallback_count_ = 0;
+
+  // Persistent multi-bucket zero-copy CUDA Graph cache for fixed-cap `eval_log_psi_chunk`:
+  static constexpr int kNumLogPsiBuckets = 4;
+  static constexpr int kNumDirectSlots = 17;
+  struct DirectLogPsiSlot {
+    cudaGraphExec_t exec = nullptr;
+    const T* r_ptr = nullptr;
+    T* s_ptr = nullptr;
+    T* l_ptr = nullptr;
+  };
+  struct LogPsiGraphBucket {
+    DirectLogPsiSlot direct_slots[kNumDirectSlots]{};
+    cudaGraphExec_t staging_exec = nullptr;
+    cudaStream_t stream = nullptr;
+    MatmulPrecision prec = MatmulPrecision::kPedanticFp32;
+    std::size_t bc = 0;
+    std::size_t state = 0;
+    double scale = 0.0;
+    std::uint64_t last_use = 0;
+    DeviceArena arena{64ULL << 20};
+    DeviceBuffer<T> staging_R;
+    DeviceBuffer<T> staging_sign;
+    DeviceBuffer<T> staging_log;
+  };
+  mutable LogPsiGraphBucket log_psi_buckets_[kNumLogPsiBuckets];
+  mutable std::uint64_t log_psi_lru_tick_ = 0;
+
+  // Persistent zero-copy CUDA Graph cache for fixed-cap `eval_val_grad_chunk` (UNR-MALA / GHMC):
+  struct DirectValGradSlot {
+    cudaGraphExec_t exec = nullptr;
+    const T* r_ptr = nullptr;
+    T* s_ptr = nullptr;
+    T* l_ptr = nullptr;
+    T* g_ptr = nullptr;
+  };
+  mutable DirectValGradSlot val_grad_direct_slots_[kNumDirectSlots]{};
+  mutable cudaStream_t val_grad_graph_stream_ = nullptr;
+  mutable MatmulPrecision val_grad_graph_prec_ = MatmulPrecision::kPedanticFp32;
+  mutable std::size_t val_grad_graph_bc_ = 0;
+  mutable std::size_t val_grad_graph_state_ = 0;
+  mutable double val_grad_graph_scale_ = 0.0;
+  mutable DeviceArena val_grad_graph_arena_;
 };
 
 }  // namespace ferminet::cuda

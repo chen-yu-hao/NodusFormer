@@ -1,10 +1,21 @@
-"""NodusFormer with native CUDA and C++ CPU execution."""
+"""NodusFormer and FiR-NodusFormer with native CUDA and C++ CPU execution."""
 
-from .native import make_nodusformer, make_nodusformer_local_energy
+from .native import (
+    make_fir_nodusformer,
+    make_fir_nodusformer_local_energy,
+    make_nodusformer,
+    make_nodusformer_local_energy,
+)
 
 make_fermi_net = make_nodusformer
 
-__all__ = ['make_fermi_net', 'make_nodusformer', 'make_nodusformer_local_energy']
+__all__ = [
+    'make_fermi_net',
+    'make_fir_nodusformer',
+    'make_fir_nodusformer_local_energy',
+    'make_nodusformer',
+    'make_nodusformer_local_energy',
+]
 
 
 def __getattr__(name):
