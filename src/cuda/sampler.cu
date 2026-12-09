@@ -1405,6 +1405,593 @@ __global__ void sampler_diagnostics_reduce_kernel(std::size_t B,
   }
 }
 
+// =============================================================================
+// High-Occupancy 1-Warp-Per-Walker UNR-MALA / UNR-GHMC & Diagnostics Kernels
+// (`4 warps = 128 threads/block`, 32x higher SM utilization on H200, bit-exact RNG!)
+// =============================================================================
+
+__device__ __forceinline__ void unr_damp_1e_dev(const double f[3],
+                                                double sig_i,
+                                                double unr_a,
+                                                bool is_barker,
+                                                double d[3]) {
+  const double tau = fmax(0.5 * sig_i * sig_i, 0.0);
+  if (unr_a <= 0.0) {
+    const double mult = is_barker ? 1.0 : tau;
+    d[0] = mult * f[0];
+    d[1] = mult * f[1];
+    d[2] = mult * f[2];
+    return;
+  }
+  const double f_max = fmax(fabs(f[0]), fmax(fabs(f[1]), fabs(f[2])));
+  if (!(f_max > 0.0)) {
+    d[0] = d[1] = d[2] = 0.0;
+    return;
+  }
+  const double sx = f[0] / f_max;
+  const double sy = f[1] / f_max;
+  const double sz = f[2] / f_max;
+  const double scaled_norm = sqrt(sx * sx + sy * sy + sz * sz);
+  const double f_norm = f_max * scaled_norm;
+  const double r = sqrt(2.0 * unr_a * tau) * f_norm;
+  if (r < 1.0e4) {
+    const double scale = (is_barker ? 2.0 : (2.0 * tau)) / (hypot(1.0, r) + 1.0);
+    d[0] = scale * f[0];
+    d[1] = scale * f[1];
+    d[2] = scale * f[2];
+  } else {
+    const double inv_r = (isfinite(r) && r > 1.0) ? (1.0 / r) : 0.0;
+    const double sat_ratio = 1.0 / (hypot(inv_r, 1.0) + inv_r);
+    const double mag = is_barker
+                           ? (sqrt(2.0 / (unr_a * fmax(tau, 1.0e-30))) * sat_ratio / scaled_norm)
+                           : (sqrt(2.0 * tau / unr_a) * sat_ratio / scaled_norm);
+    d[0] = mag * sx;
+    d[1] = mag * sy;
+    d[2] = mag * sz;
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
+    std::size_t B,
+    int ne,
+    int natoms,
+    double width,
+    bool use_nuclear_scale,
+    int scale_mode,
+    double c_core,
+    double s_min,
+    double s_max,
+    double softmin_beta,
+    double unr_a,
+    double max_global_drift_norm,
+    bool is_barker,
+    bool unr_metric_drift,
+    bool pbc_enabled,
+    const double* lat_9,
+    const double* inv_9,
+    const double* atom_coords_3a,
+    const double* atom_charges,
+    const T* R_curr,
+    const T* sign_curr,
+    const T* log_abs_curr,
+    const T* grad_r_curr,
+    double* lp_out,
+    std::uint8_t* state_ok_out,
+    double* s1_out,
+    double* sig1_out,
+    double* ds1_out) {
+  const std::size_t b = (static_cast<std::size_t>(blockIdx.x) << 2) + (threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  if (b >= B) return;
+
+  double lat[9] = {0.0}, inv[9] = {0.0};
+  if (pbc_enabled) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      lat[k] = lat_9[k];
+      inv[k] = inv_9[k];
+    }
+  }
+
+  const int D = 3 * ne;
+  const T* x1 = R_curr + b * static_cast<std::size_t>(D);
+  const T* g1 = grad_r_curr + b * static_cast<std::size_t>(D);
+  double* s1_b = s1_out + b * static_cast<std::size_t>(ne);
+  double* sig1 = sig1_out + b * static_cast<std::size_t>(ne);
+  double* ds1 = ds1_out + b * static_cast<std::size_t>(D);
+
+  const bool use_fp = use_nuclear_scale && natoms > 0 && unr_metric_drift && (!is_barker);
+  bool f1_ok_lane = true;
+  double u2_loc = 0.0;
+
+  for (int i = lane; i < ne; i += 32) {
+    const double r_e[3] = {
+        static_cast<double>(x1[3 * i + 0]),
+        static_cast<double>(x1[3 * i + 1]),
+        static_cast<double>(x1[3 * i + 2]),
+    };
+    double g_log_s[3] = {0.0, 0.0, 0.0};
+    const double s_i = local_scale_and_log_grad_1e_dev(
+        r_e, natoms, atom_coords_3a, atom_charges, use_nuclear_scale, scale_mode, c_core, s_min,
+        s_max, softmin_beta, pbc_enabled, lat, inv, use_fp, g_log_s);
+    const double sig_i = width * s_i;
+    s1_b[i] = s_i;
+    sig1[i] = sig_i;
+
+    double raw_f[3];
+    for (int k = 0; k < 3; ++k) {
+      const double fv = 2.0 * static_cast<double>(g1[3 * i + k]);
+      double f_safe = 0.0;
+      if (force_elem_is_safe_dev(fv)) {
+        f_safe = fv;
+      } else {
+        f1_ok_lane = false;
+      }
+      raw_f[k] = use_fp ? (f_safe + 2.0 * g_log_s[k]) : f_safe;
+    }
+
+    double d_i[3];
+    unr_damp_1e_dev(raw_f, sig_i, unr_a, is_barker, d_i);
+    ds1[3 * i + 0] = d_i[0];
+    ds1[3 * i + 1] = d_i[1];
+    ds1[3 * i + 2] = d_i[2];
+
+    if (max_global_drift_norm > 0.0) {
+      const double sq = d_i[0] * d_i[0] + d_i[1] * d_i[1] + d_i[2] * d_i[2];
+      const double two_tau = sig_i * sig_i;
+      if (is_barker) {
+        u2_loc += fmax(0.25 * two_tau, 0.0) * sq;
+      } else {
+        u2_loc += sq / fmax(two_tau, 1.0e-30);
+      }
+    }
+  }
+
+  const bool f1_ok = (__all_sync(0xffffffffu, f1_ok_lane) != 0);
+  if (max_global_drift_norm > 0.0) {
+    const double u_norm = sqrt(warp_sum_f64_smp(u2_loc));
+    if (u_norm > max_global_drift_norm) {
+      const double cap_scale = max_global_drift_norm / fmax(u_norm, 1.0e-30);
+      for (int k = lane; k < D; k += 32) ds1[k] *= cap_scale;
+    }
+  }
+
+  if (lane == 0) {
+    const double s_sign = static_cast<double>(sign_curr[b]);
+    const double la = static_cast<double>(log_abs_curr[b]);
+    const double lp = (s_sign == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (2.0 * la);
+    lp_out[b] = lp;
+    state_ok_out[b] = (lp_is_safe_dev(lp) && f1_ok) ? 1 : 0;
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(128) void propose_mala_substep_warp_kernel(
+    std::size_t B,
+    int ne,
+    bool use_ghmc,
+    double gamma,
+    double noise_scale,
+    const std::uint8_t* active_mask_ne,
+    bool pbc_enabled,
+    const double* lat_9,
+    const double* inv_9,
+    std::uint64_t seed,
+    std::uint64_t step_tag,
+    const T* R_curr,
+    const double* sig1_b_x_ne,
+    const double* ds1_b_x_d,
+    const double* mom_curr_b_x_d,
+    T* R_prop_out,
+    double* p_in_b_x_d_out,
+    double* p_half_b_x_d_out,
+    double* lq_fwd_out) {
+  const std::size_t b = (static_cast<std::size_t>(blockIdx.x) << 2) + (threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  if (b >= B) return;
+
+  double lat[9] = {0.0}, inv[9] = {0.0};
+  if (pbc_enabled) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      lat[k] = lat_9[k];
+      inv[k] = inv_9[k];
+    }
+  }
+
+  const int D = 3 * ne;
+  const T* x1 = R_curr + b * static_cast<std::size_t>(D);
+  const double* sig1 = sig1_b_x_ne + b * static_cast<std::size_t>(ne);
+  const double* ds1 = ds1_b_x_d + b * static_cast<std::size_t>(D);
+  const double* mom = use_ghmc ? (mom_curr_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
+  T* x2 = R_prop_out + b * static_cast<std::size_t>(D);
+  double* pin_b = p_in_b_x_d_out + b * static_cast<std::size_t>(D);
+  double* phalf_b = p_half_b_x_d_out + b * static_cast<std::size_t>(D);
+
+  DevPhiloxStream rng(seed, step_tag, b);
+  double lq_fwd_loc = 0.0;
+
+  for (int i = lane; i < ne; i += 32) {
+    const bool active = (active_mask_ne == nullptr) || (active_mask_ne[i] != 0);
+    const double sig = sig1[i];
+    const double inv_sig = 1.0 / fmax(sig, 1.0e-30);
+    const std::uint32_t d0 = static_cast<std::uint32_t>(3 * i);
+    double za0 = 0.0, za1 = 0.0, zb0 = 0.0, zb1 = 0.0;
+    rng.normal_pair_at(d0 >> 1, za0, za1);
+    rng.normal_pair_at((d0 >> 1) + 1u, zb0, zb1);
+    double eps[3];
+    if ((d0 & 1u) == 0u) {
+      eps[0] = za0;
+      eps[1] = za1;
+      eps[2] = zb0;
+    } else {
+      eps[0] = za1;
+      eps[1] = zb0;
+      eps[2] = zb1;
+    }
+
+    double r2[3] = {
+        static_cast<double>(x1[3 * i + 0]),
+        static_cast<double>(x1[3 * i + 1]),
+        static_cast<double>(x1[3 * i + 2]),
+    };
+    double pin_sq = 0.0;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      const double pin = use_ghmc ? (gamma * mom[3 * i + k] + noise_scale * eps[k]) : eps[k];
+      const double u1 = ds1[3 * i + k] * inv_sig;
+      const double phalf = pin + u1;
+      pin_b[3 * i + k] = pin;
+      phalf_b[3 * i + k] = phalf;
+      if (active) r2[k] += sig * phalf;
+      pin_sq += pin * pin;
+    }
+    if (pbc_enabled) wrap_point_to_cell_dev(r2, lat, inv);
+    if (active) lq_fwd_loc += -0.5 * pin_sq - 3.0 * log(sig);
+
+    x2[3 * i + 0] = static_cast<T>(r2[0]);
+    x2[3 * i + 1] = static_cast<T>(r2[1]);
+    x2[3 * i + 2] = static_cast<T>(r2[2]);
+  }
+
+  const double lq_fwd = warp_sum_f64_smp(lq_fwd_loc);
+  if (lane == 0) lq_fwd_out[b] = lq_fwd;
+}
+
+template <typename T>
+__global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
+    std::size_t B,
+    int ne,
+    int natoms,
+    double width,
+    bool use_nuclear_scale,
+    int scale_mode,
+    double c_core,
+    double s_min,
+    double s_max,
+    double softmin_beta,
+    double unr_a,
+    double max_global_drift_norm,
+    bool unr_metric_drift,
+    bool use_ghmc,
+    const std::uint8_t* active_mask_ne,
+    bool pbc_enabled,
+    const double* lat_9,
+    const double* inv_9,
+    const double* atom_coords_3a,
+    const double* atom_charges,
+    std::uint64_t seed,
+    std::uint64_t step_tag,
+    T* R_curr,
+    T* sign_curr,
+    T* log_abs_curr,
+    T* grad_r_curr,
+    double* lp_curr,
+    std::uint8_t* state_ok_curr,
+    double* s1_b_x_ne,
+    double* sig1_b_x_ne,
+    double* ds1_b_x_d,
+    double* mom_curr_b_x_d,
+    const T* R_prop,
+    const T* sign_prop,
+    const T* log_abs_prop,
+    const T* grad_r_prop,
+    const double* p_in_b_x_d,
+    const double* p_half_b_x_d,
+    const double* lq_fwd_in,
+    double* s2_b_x_ne_scr,
+    double* sig2_b_x_ne_scr,
+    double* ds2_b_x_d_scr,
+    double* p_out_b_x_d_scr,
+    std::uint64_t* accept_counter) {
+  const unsigned int wid = static_cast<unsigned int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const std::size_t b = (static_cast<std::size_t>(blockIdx.x) << 2) + wid;
+  __shared__ std::uint64_t s_acc[4];
+  if (lane == 0) s_acc[wid] = 0ULL;
+
+  if (b < B) {
+    double lat[9] = {0.0}, inv[9] = {0.0};
+    if (pbc_enabled) {
+#pragma unroll
+      for (int k = 0; k < 9; ++k) {
+        lat[k] = lat_9[k];
+        inv[k] = inv_9[k];
+      }
+    }
+
+    const int D = 3 * ne;
+    T* x1 = R_curr + b * static_cast<std::size_t>(D);
+    const T* x2 = R_prop + b * static_cast<std::size_t>(D);
+    const T* g2 = grad_r_prop + b * static_cast<std::size_t>(D);
+    double* s1 = s1_b_x_ne + b * static_cast<std::size_t>(ne);
+    double* sig1 = sig1_b_x_ne + b * static_cast<std::size_t>(ne);
+    double* ds1 = ds1_b_x_d + b * static_cast<std::size_t>(D);
+    double* mom = use_ghmc ? (mom_curr_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
+    const double* pin_b = p_in_b_x_d + b * static_cast<std::size_t>(D);
+    const double* phalf_b = p_half_b_x_d + b * static_cast<std::size_t>(D);
+    double* s2 = s2_b_x_ne_scr + b * static_cast<std::size_t>(ne);
+    double* sig2 = sig2_b_x_ne_scr + b * static_cast<std::size_t>(ne);
+    double* ds2 = ds2_b_x_d_scr + b * static_cast<std::size_t>(D);
+    double* p_out = use_ghmc ? (p_out_b_x_d_scr + b * static_cast<std::size_t>(D)) : nullptr;
+
+    const bool use_fp = use_nuclear_scale && natoms > 0 && unr_metric_drift;
+    bool force2_finite_lane = true;
+    double u2_loc = 0.0;
+
+    for (int i = lane; i < ne; i += 32) {
+      const double r2[3] = {
+          static_cast<double>(x2[3 * i + 0]),
+          static_cast<double>(x2[3 * i + 1]),
+          static_cast<double>(x2[3 * i + 2]),
+      };
+      double g_log_s[3] = {0.0, 0.0, 0.0};
+      const double s_i = (use_nuclear_scale && natoms > 0)
+                             ? local_scale_and_log_grad_1e_dev(
+                                   r2, natoms, atom_coords_3a, atom_charges, true, scale_mode,
+                                   c_core, s_min, s_max, softmin_beta, pbc_enabled, lat, inv,
+                                   use_fp, g_log_s)
+                             : 1.0;
+      const double sig_i = width * s_i;
+      s2[i] = s_i;
+      sig2[i] = sig_i;
+
+      double raw_f[3];
+      for (int k = 0; k < 3; ++k) {
+        const double fv = 2.0 * static_cast<double>(g2[3 * i + k]);
+        if (!force_elem_is_safe_dev(fv)) {
+          force2_finite_lane = false;
+          raw_f[k] = 0.0;
+        } else {
+          raw_f[k] = use_fp ? (fv + 2.0 * g_log_s[k]) : fv;
+        }
+      }
+
+      double d_i[3];
+      unr_damp_1e_dev(raw_f, sig_i, unr_a, false, d_i);
+      ds2[3 * i + 0] = d_i[0];
+      ds2[3 * i + 1] = d_i[1];
+      ds2[3 * i + 2] = d_i[2];
+
+      if (max_global_drift_norm > 0.0) {
+        const double sq = d_i[0] * d_i[0] + d_i[1] * d_i[1] + d_i[2] * d_i[2];
+        u2_loc += sq / fmax(sig_i * sig_i, 1.0e-30);
+      }
+    }
+
+    const bool force2_finite = (__all_sync(0xffffffffu, force2_finite_lane) != 0);
+    double cap_scale = 1.0;
+    if (max_global_drift_norm > 0.0) {
+      const double u_norm = sqrt(warp_sum_f64_smp(u2_loc));
+      if (u_norm > max_global_drift_norm) {
+        cap_scale = max_global_drift_norm / fmax(u_norm, 1.0e-30);
+        for (int k = lane; k < D; k += 32) ds2[k] *= cap_scale;
+      }
+    }
+
+    double lq_rev_loc = 0.0;
+    for (int i = lane; i < ne; i += 32) {
+      const bool active = (active_mask_ne == nullptr) || (active_mask_ne[i] != 0);
+      const double sig = sig2[i];
+      const double inv_sig2 = 1.0 / fmax(sig, 1.0e-30);
+      const double s_ratio = s1[i] / fmax(s2[i], 1.0e-30);
+      double pout_sq = 0.0;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const double u2 = ds2[3 * i + k] * inv_sig2;
+        const double po = s_ratio * phalf_b[3 * i + k] + u2;
+        if (p_out != nullptr) p_out[3 * i + k] = po;
+        pout_sq += po * po;
+      }
+      if (active) lq_rev_loc += -0.5 * pout_sq - 3.0 * log(sig);
+    }
+    const double lq_rev = warp_sum_f64_smp(lq_rev_loc);
+
+    int acc_int = 0;
+    int s1_ok_int = 0;
+    if (lane == 0) {
+      const double lp_1 = lp_curr[b];
+      const bool state_1_ok = (state_ok_curr[b] != 0);
+      const double s2_sign = static_cast<double>(sign_prop[b]);
+      const double la_2 = static_cast<double>(log_abs_prop[b]);
+      const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (2.0 * la_2);
+      const bool state_2_ok = lp_is_safe_dev(lp_2) && force2_finite;
+
+      const double lq_fwd = lq_fwd_in[b];
+      const double log_ratio = lp_2 + lq_rev - lp_1 - lq_fwd;
+      DevPhiloxStream rng_acc(seed ^ 0xABCDEF0123456789ULL, step_tag, b);
+      const double log_u = log(rng_acc.uniform_01());
+
+      const bool valid_2 = state_2_ok && isfinite(lq_fwd) && !isnan(lq_rev);
+      const bool accepted = state_1_ok
+                                ? (valid_2 && !isnan(log_ratio) && (log_ratio > log_u))
+                                : (valid_2 && isfinite(lq_rev));
+      acc_int = accepted ? 1 : 0;
+      s1_ok_int = state_1_ok ? 1 : 0;
+      if (accepted) {
+        sign_curr[b] = sign_prop[b];
+        log_abs_curr[b] = log_abs_prop[b];
+        lp_curr[b] = lp_2;
+        state_ok_curr[b] = state_2_ok ? 1 : 0;
+        s_acc[wid] = 1ULL;
+      }
+    }
+    const bool accepted = (__shfl_sync(0xffffffffu, acc_int, 0) != 0);
+    const bool state_1_ok = (__shfl_sync(0xffffffffu, s1_ok_int, 0) != 0);
+
+    if (use_ghmc) {
+      for (int i = lane; i < ne; i += 32) {
+        if (active_mask_ne != nullptr && active_mask_ne[i] == 0) continue;
+        for (int k = 0; k < 3; ++k) {
+          mom[3 * i + k] = accepted ? (state_1_ok ? p_out[3 * i + k] : pin_b[3 * i + k])
+                                    : (-pin_b[3 * i + k]);
+        }
+      }
+    }
+    if (accepted) {
+      T* g1 = grad_r_curr + b * static_cast<std::size_t>(D);
+      for (int d = lane; d < D; d += 32) {
+        x1[d] = x2[d];
+        g1[d] = g2[d];
+        ds1[d] = ds2[d];
+      }
+      for (int i = lane; i < ne; i += 32) {
+        s1[i] = s2[i];
+        sig1[i] = sig2[i];
+      }
+    }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const std::uint64_t tot = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3];
+    if (tot > 0ULL) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(accept_counter),
+                static_cast<unsigned long long>(tot));
+    }
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(128) void sampler_diagnostics_reduce_warp_kernel(
+    std::size_t B,
+    int ne,
+    int natoms,
+    bool has_heavy,
+    bool pbc_enabled,
+    const double* lat_9,
+    const double* inv_9,
+    const double* atom_coords_3a,
+    const double* atom_charges,
+    const T* pos_before,
+    const T* pos_after,
+    const double* lp_before,
+    const double* lp_after,
+    double* stats_12_out) {
+  const unsigned int wid = static_cast<unsigned int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const std::size_t b = (static_cast<std::size_t>(blockIdx.x) << 2) + wid;
+
+  __shared__ double s_vals[4][11];
+  double tot_sq = 0.0, core_sq = 0.0, val_sq = 0.0;
+  double core_cnt = 0.0, val_cnt = 0.0;
+
+  if (b < B) {
+    double lat[9] = {0.0}, inv[9] = {0.0};
+    if (pbc_enabled) {
+#pragma unroll
+      for (int k = 0; k < 9; ++k) {
+        lat[k] = lat_9[k];
+        inv[k] = inv_9[k];
+      }
+    }
+    const int D = 3 * ne;
+    const T* bef = pos_before + b * static_cast<std::size_t>(D);
+    const T* aft = pos_after + b * static_cast<std::size_t>(D);
+
+    for (int i = lane; i < ne; i += 32) {
+      const double rb[3] = {
+          static_cast<double>(bef[3 * i + 0]),
+          static_cast<double>(bef[3 * i + 1]),
+          static_cast<double>(bef[3 * i + 2]),
+      };
+      bool is_core = false;
+      for (int a = 0; a < natoms; ++a) {
+        const double z = atom_charges[a];
+        const double z_safe = fmax(z, 1.0);
+        const double cutoff = has_heavy ? ((z >= 3.0) ? (2.0 / z_safe) : -1.0) : (1.0 / z_safe);
+        if (cutoff <= 0.0) continue;
+        double da[3] = {
+            rb[0] - atom_coords_3a[3 * a + 0],
+            rb[1] - atom_coords_3a[3 * a + 1],
+            rb[2] - atom_coords_3a[3 * a + 2],
+        };
+        mic_disp_dev(da, pbc_enabled, lat, inv);
+        if (sqrt(da[0] * da[0] + da[1] * da[1] + da[2] * da[2] + 1.0e-12) < cutoff) {
+          is_core = true;
+          break;
+        }
+      }
+      double disp[3] = {
+          static_cast<double>(aft[3 * i + 0]) - rb[0],
+          static_cast<double>(aft[3 * i + 1]) - rb[1],
+          static_cast<double>(aft[3 * i + 2]) - rb[2],
+      };
+      mic_disp_dev(disp, pbc_enabled, lat, inv);
+      const double sq = disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2];
+      tot_sq += sq;
+      if (is_core) {
+        core_sq += sq;
+        core_cnt += 1.0;
+      } else {
+        val_sq += sq;
+        val_cnt += 1.0;
+      }
+    }
+  }
+
+  tot_sq = warp_sum_f64_smp(tot_sq);
+  core_sq = warp_sum_f64_smp(core_sq);
+  val_sq = warp_sum_f64_smp(val_sq);
+  core_cnt = warp_sum_f64_smp(core_cnt);
+  val_cnt = warp_sum_f64_smp(val_cnt);
+
+  if (lane == 0) {
+    s_vals[wid][0] = tot_sq;
+    s_vals[wid][1] = core_sq;
+    s_vals[wid][2] = val_sq;
+    s_vals[wid][3] = core_cnt;
+    s_vals[wid][4] = val_cnt;
+    double sx = 0.0, sy = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0, f_cnt = 0.0;
+    if (b < B) {
+      const double x = lp_before[b];
+      const double y = lp_after[b];
+      if (isfinite(x) && isfinite(y)) {
+        sx = x;
+        sy = y;
+        sxx = x * x;
+        syy = y * y;
+        sxy = x * y;
+        f_cnt = 1.0;
+      }
+    }
+    s_vals[wid][5] = sx;
+    s_vals[wid][6] = sy;
+    s_vals[wid][7] = sxx;
+    s_vals[wid][8] = syy;
+    s_vals[wid][9] = sxy;
+    s_vals[wid][10] = f_cnt;
+  }
+  __syncthreads();
+
+  if (threadIdx.x < 11) {
+    const int k = static_cast<int>(threadIdx.x);
+    const double sum = s_vals[0][k] + s_vals[1][k] + s_vals[2][k] + s_vals[3][k];
+    if (sum != 0.0) atomicAdd(stats_12_out + k, sum);
+  }
+}
+
 }  // namespace
 
 // =============================================================================
@@ -1741,7 +2328,8 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
       state.momentum_valid = true;
     }
 
-    init_mala_state_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+    const unsigned int warp_blocks = static_cast<unsigned int>((batch_size + 3) / 4);
+    init_mala_state_warp_kernel<T><<<warp_blocks, 128, 0, ctx.stream()>>>(
         batch_size, impl_->ne, impl_->natoms, width,
         eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
         eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
@@ -1758,30 +2346,57 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
               : nullptr;
       const std::uint64_t sub_tag = chain_tag * 1048576ULL + static_cast<std::uint64_t>(sub);
 
-      propose_mala_or_barker_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-          batch_size, impl_->ne, scfg.unr_use_barker, use_ghmc, gamma, noise_scale, d_mask,
-          impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
-          base_seed, sub_tag, d_walkers_b_x_d, d_sig1, d_ds1,
-          use_ghmc ? state.d_momentum.data() : nullptr,
-          d_R_prop, d_p_in, d_p_half, d_lq_fwd);
+      if (!scfg.unr_use_barker) {
+        propose_mala_substep_warp_kernel<T><<<warp_blocks, 128, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, use_ghmc, gamma, noise_scale, d_mask,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            base_seed, sub_tag, d_walkers_b_x_d, d_sig1, d_ds1,
+            use_ghmc ? state.d_momentum.data() : nullptr,
+            d_R_prop, d_p_in, d_p_half, d_lq_fwd);
+      } else {
+        propose_mala_or_barker_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, scfg.unr_use_barker, use_ghmc, gamma, noise_scale, d_mask,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            base_seed, sub_tag, d_walkers_b_x_d, d_sig1, d_ds1,
+            use_ghmc ? state.d_momentum.data() : nullptr,
+            d_R_prop, d_p_in, d_p_half, d_lq_fwd);
+      }
 
       vg_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop);
 
-      accept_mala_or_barker_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-          batch_size, impl_->ne, impl_->natoms, width,
-          eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
-          eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
-          scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker, eff_metric_drift_,
-          use_ghmc, d_mask,
-          impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
-          impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
-          base_seed, sub_tag,
-          d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), state.d_grad_r.data(),
-          d_lp_curr, d_state_ok, d_s1, d_sig1, d_ds1,
-          use_ghmc ? state.d_momentum.data() : nullptr,
-          d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, d_p_in, d_p_half, d_lq_fwd,
-          d_s2, d_sig2, d_ds2, d_p_out,
-          d_counter_dst);
+      if (!scfg.unr_use_barker) {
+        accept_mala_substep_warp_kernel<T><<<warp_blocks, 128, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, impl_->natoms, width,
+            eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
+            eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
+            scfg.unr_a, scfg.unr_max_global_drift_norm, eff_metric_drift_,
+            use_ghmc, d_mask,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+            base_seed, sub_tag,
+            d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), state.d_grad_r.data(),
+            d_lp_curr, d_state_ok, d_s1, d_sig1, d_ds1,
+            use_ghmc ? state.d_momentum.data() : nullptr,
+            d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, d_p_in, d_p_half, d_lq_fwd,
+            d_s2, d_sig2, d_ds2, d_p_out,
+            d_counter_dst);
+      } else {
+        accept_mala_or_barker_substep_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+            batch_size, impl_->ne, impl_->natoms, width,
+            eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
+            eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
+            scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker, eff_metric_drift_,
+            use_ghmc, d_mask,
+            impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
+            impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
+            base_seed, sub_tag,
+            d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), state.d_grad_r.data(),
+            d_lp_curr, d_state_ok, d_s1, d_sig1, d_ds1,
+            use_ghmc ? state.d_momentum.data() : nullptr,
+            d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, d_p_in, d_p_half, d_lq_fwd,
+            d_s2, d_sig2, d_ds2, d_p_out,
+            d_counter_dst);
+      }
     }
     state.grad_cache_valid = true;
     return total_sub;
@@ -1824,7 +2439,8 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
   state.has_prev_log_psi = true;
 
   if (scfg.compute_diagnostics) {
-    sampler_diagnostics_reduce_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+    const unsigned int diag_warp_blocks = static_cast<unsigned int>((batch_size + 3) / 4);
+    sampler_diagnostics_reduce_warp_kernel<T><<<diag_warp_blocks, 128, 0, ctx.stream()>>>(
         batch_size, impl_->ne, impl_->natoms, impl_->has_heavy,
         impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
         impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
@@ -1837,9 +2453,6 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
   auto* h_diag = reinterpret_cast<double*>(h_stage + 16);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(
       h_acc, d_acc_counts, 2 * sizeof(std::uint64_t), cudaMemcpyDeviceToHost, ctx.stream()));
-  save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, d_lp_curr, state.d_log_psi_prev.data());
-  state.has_prev_log_psi = true;
 
   if (scfg.compute_diagnostics) {
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(
@@ -1893,10 +2506,6 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
       (scfg.kernel == vmc::SamplerKernel::kHybrid)
           ? (scfg.hybrid_mala_steps + scfg.hybrid_secondary_steps)
           : scfg.steps);
-
-  save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, d_lp_curr, state.d_log_psi_prev.data());
-  state.has_prev_log_psi = true;
 
   if (scfg.compute_diagnostics) {
     const double tot_sq = h_diag[0];
