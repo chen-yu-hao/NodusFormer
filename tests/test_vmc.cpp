@@ -646,31 +646,43 @@ void test_all_samplers_detailed_balance_and_moments() {
     c.unr_metric_drift = true;
     check_h1s_kernel("kUnrGhmc(p=0.65, metric_drift)", c, 0.6);
   }
-  // Verify analytic grad log(s(r)) matches central FD across softmin/min/harmonic
+  // Verify analytic grad log(s(r)) matches central FD across softmin/min/harmonic (OBC, PBC & far-field r~50!)
   {
     SystemSpec diat;
     diat.nspins = {1, 0};
     diat.atoms = {Atom("O", 8, {0.0, 0.0, -0.8}), Atom("Li", 3, {0.0, 0.0, 0.8})};
-    double pos_arr[3] = {0.35, -0.45, 0.25};
-    for (ScaleMode sm : {ScaleMode::kSoftmin, ScaleMode::kMin, ScaleMode::kHarmonic}) {
-      LocalScaleConfig sc;
-      sc.use_nuclear_scale = true;
-      sc.scale_mode = sm;
-      double s_val = 0.0;
-      double g_ana[3]{};
-      compute_local_scale_and_log_grad(core::ConstMatrixView(pos_arr, 1, 3), diat, sc, &s_val,
-                                       core::MatrixView<double>(g_ana, 1, 3));
-      const double h = 1.0e-6;
-      for (int d = 0; d < 3; ++d) {
-        double rp[3] = {pos_arr[0], pos_arr[1], pos_arr[2]};
-        double rm[3] = {pos_arr[0], pos_arr[1], pos_arr[2]};
-        rp[d] += h;
-        rm[d] -= h;
-        double sp = 0.0, sm_v = 0.0;
-        compute_local_scale(core::ConstMatrixView(rp, 1, 3), diat, sc, &sp);
-        compute_local_scale(core::ConstMatrixView(rm, 1, 3), diat, sc, &sm_v);
-        const double g_fd = (std::log(sp) - std::log(sm_v)) / (2.0 * h);
-        CHECK_NEAR(g_ana[d], g_fd, 1.0e-7, "Analytic grad log(s) vs FD");
+    const double test_pts[2][3] = {
+        {0.35, -0.45, 0.25},
+        {32.5, -28.0, 24.0},  // far-field r~49 Bohr (tests r_ref-shifted softmin zero-underflow!)
+    };
+    const std::array<double, 9> pbc_lat = {5.5, 0.3, -0.2, 0.1, 5.7, 0.25, -0.15, 0.2, 5.9};
+    for (int pbc_flag = 0; pbc_flag < 2; ++pbc_flag) {
+      SystemSpec sys_t = diat;
+      if (pbc_flag == 1) sys_t.pbc = LatticeSpec::from_lattice(pbc_lat.data());
+      for (int pi = 0; pi < (pbc_flag == 1 ? 1 : 2); ++pi) {
+        const double* pos_arr = test_pts[pi];
+        for (ScaleMode sm : {ScaleMode::kSoftmin, ScaleMode::kMin, ScaleMode::kHarmonic}) {
+          LocalScaleConfig sc;
+          sc.use_nuclear_scale = true;
+          sc.scale_mode = sm;
+          double s_val = 0.0;
+          double g_ana[3]{};
+          compute_local_scale_and_log_grad(core::ConstMatrixView(pos_arr, 1, 3), sys_t, sc, &s_val,
+                                           core::MatrixView<double>(g_ana, 1, 3));
+          CHECK_TRUE(std::isfinite(s_val) && s_val > 0.0, "Local scale finite positive");
+          const double h = 1.0e-6;
+          for (int d = 0; d < 3; ++d) {
+            double rp[3] = {pos_arr[0], pos_arr[1], pos_arr[2]};
+            double rm[3] = {pos_arr[0], pos_arr[1], pos_arr[2]};
+            rp[d] += h;
+            rm[d] -= h;
+            double sp = 0.0, sm_v = 0.0;
+            compute_local_scale(core::ConstMatrixView(rp, 1, 3), sys_t, sc, &sp);
+            compute_local_scale(core::ConstMatrixView(rm, 1, 3), sys_t, sc, &sm_v);
+            const double g_fd = (std::log(sp) - std::log(sm_v)) / (2.0 * h);
+            CHECK_NEAR(g_ana[d], g_fd, 1.0e-7, "Analytic grad log(s) vs FD (OBC/PBC/far-field)");
+          }
+        }
       }
     }
   }
