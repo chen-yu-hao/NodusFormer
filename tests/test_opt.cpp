@@ -1060,6 +1060,83 @@ void test_ekspring_traps_and_sign_invariance() {
     const double oos_lim = std::sqrt(1.0e-4) * oos_cfg.oos_fs_scale;
     REQUIRE_TRUE(std::isfinite(oos_st.oos_fs_norm) && oos_st.oos_fs_norm <= oos_lim + 1.0e-12,
                  "EK-SPRING v2 OOS FS trust region must bound oos_fs_norm");
+
+    // Verify cold-start cov/eig warmup schedule, shock-proof adaptive damping, and binary
+    // geodesic guard (rejection keeps full 1.0 * delta1 and never throttles buffer_scale).
+    EkSpringConfig wcfg;
+    REQUIRE_TRUE(wcfg.should_update_cov(0) && wcfg.should_update_cov(1) && wcfg.should_update_cov(49),
+                 "EK-SPRING cov warmup updates every step for t < 50");
+    REQUIRE_TRUE(!wcfg.should_update_cov(51) && wcfg.should_update_cov(55),
+                 "EK-SPRING cov cadence returns to cov_update_every after warmup");
+    REQUIRE_TRUE(wcfg.should_update_eig(0) && !wcfg.should_update_eig(1) &&
+                 wcfg.should_update_eig(2) && wcfg.should_update_eig(4) &&
+                 wcfg.should_update_eig(8) && wcfg.should_update_eig(16) &&
+                 !wcfg.should_update_eig(17) && wcfg.should_update_eig(25),
+                 "EK-SPRING eig warmup refreshes at 0,2,4,8,16,25 without touching t=1");
+
+    AdaptiveVarState avs;
+    DampingConfig dcfg{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    (void)compute_damping(dcfg, 0, 0.0, 500.0, &avs);
+    double d_after_shock = 0.0;
+    for (int s = 1; s <= 15; ++s) {
+      d_after_shock = compute_damping(dcfg, s, 0.0, 40.0, &avs);
+    }
+    REQUIRE_NEAR(d_after_shock, 1.0e-3, 1.0e-12,
+                 "Adaptive damping must not collapse during <=20-step cold-start variance drop");
+    double d_high_var = 0.0;
+    for (int s = 16; s <= 60; ++s) {
+      d_high_var = compute_damping(dcfg, s, 0.0, 15.0, &avs);
+    }
+    REQUIRE_NEAR(d_high_var, 1.0e-3, 1.0e-12,
+                 "Adaptive damping must stay >= base damping while ema_energy_var > 5.0");
+
+    // Verify `MomentumGainMode::UnitEma` gives exact unit stationary gain G(0) = 1.0 on ker(A_r)!
+    {
+      EkSpringConfig ucfg = cfg;
+      ucfg.alpha.alpha = 0.2;
+      ucfg.use_ekfac = false;
+      ucfg.use_pi_damping = false;
+      ucfg.use_oos_trust_region = false;
+      ucfg.momentum = {0.9, 0.9, 0};
+      ucfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+      ucfg.trust_region_mode = TrustRegionMetric::None;
+      ucfg.use_geodesic = false;
+      ucfg.damping = {0.01, DampingMode::Fixed, 1e-5, 1e-1, 0.0, 10000.0, 1e-3, 0.95};
+      EkSpringOptimizer uopt(ucfg, wf_a.param_blocks(), P);
+      std::vector<double> th(P, 0.0), g_const(P, 0.25);
+      core::Tensor<double> O_zero({4, P}, true);
+      for (int it = 0; it < 200; ++it) {
+        uopt.step_from_subsample(th.data(), g_const.data(), O_zero.matrix_view(),
+                                 core::ConstMatrixView{}, 16, it == 0, 0.0, 0.0);
+      }
+      // Stationary velocity on ker(A_r) (`O_sub == 0`): exact `M^{-1} g = 0.25 / 0.01 = 25.0`!
+      REQUIRE_NEAR(uopt.state().velocity[0], 25.0, 1.0e-7, "EK-SPRING UnitEma exact unit gain G(0)=1");
+    }
+
+    // Force geodesic guard rejection (tight max_defect) and verify delta1 is NOT shrunk!
+    EkSpringConfig rcfg = cfg;
+    rcfg.geodesic_warmup_steps = 1;
+    rcfg.geodesic_guard.max_defect = 1.0e-12;  // Guaranteed rejection
+    EkSpringConfig ncfg = rcfg;
+    ncfg.use_geodesic = false;
+    FiveBlockSyntheticWavefunction wf_rej(false, 4242), wf_nogeo(false, 4242);
+    EkSpringOptimizer opt_rej(rcfg, wf_rej.param_blocks(), P, p0.data());
+    EkSpringOptimizer opt_nogeo(ncfg, wf_nogeo.param_blocks(), P, p0.data());
+    opt_rej.step_wavefunction(wf_rej, pos.matrix_view(), el_re.data(), nullptr, 101, 2);
+    opt_nogeo.step_wavefunction(wf_nogeo, pos.matrix_view(), el_re.data(), nullptr, 101, 2);
+    const OptimizerStepStats st_rej =
+        opt_rej.step_wavefunction(wf_rej, pos.matrix_view(), el_re.data(), nullptr, 202, 2);
+    const OptimizerStepStats st_nogeo =
+        opt_nogeo.step_wavefunction(wf_nogeo, pos.matrix_view(), el_re.data(), nullptr, 202, 2);
+    REQUIRE_NEAR(st_rej.rnc.step_fraction, 1.0, 1.0e-15, "Binary geodesic rejection keeps step_fraction=1");
+    REQUIRE_NEAR(st_rej.rnc.accel_scale, 0.0, 1.0e-15, "Binary geodesic rejection zeroes accel_scale");
+    REQUIRE_NEAR(st_rej.buffer_scale, st_nogeo.buffer_scale, 1.0e-15,
+                 "Binary geodesic rejection must not throttle momentum buffer_scale");
+    std::vector<double> p_rej(P), p_nogeo(P);
+    wf_rej.get_params(p_rej.data());
+    wf_nogeo.get_params(p_nogeo.data());
+    REQUIRE_TRUE(max_abs_diff(p_rej.data(), p_nogeo.data(), P) < 1.0e-14,
+                 "Binary geodesic rejection must apply exact full first-order step delta1");
   }
 }
 

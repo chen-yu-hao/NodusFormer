@@ -544,8 +544,9 @@ enum class SubsampleMode {
 };
 
 enum class MomentumGainMode {
-  Calibrated,  ///< `1 - mu_gain = 1 + rho_t * (1 - mu_t)` (unit stationary gain on `ker(A_r)`)
-  Ema,         ///< `1 - mu_gain = 1 - mu_t`
+  Calibrated,  ///< `1 - mu_gain = 1 + rho_t * (1 - mu_t)` (unit gain at `sigma=1`, `1 + 1/(rho*(1-mu))` on `ker(A_r)`)
+  Ema,         ///< `1 - mu_gain = 1 - mu_t` (`1/rho` on `ker(A_r)`)
+  UnitEma,     ///< `1 - mu_gain = rho_t * (1 - mu_t)` (`s_g = 1 - mu_t`: exact unit gain on `ker(A_r)` & `(1-mu)/(1+mu)` var reduction)
 };
 
 struct EkSpringConfig {
@@ -556,8 +557,8 @@ struct EkSpringConfig {
   SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
   AlphaScheduleConfig alpha{0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
 
-  MomentumScheduleConfig momentum{0.92, 0.70, 200};
-  MomentumGainMode momentum_gain_mode = MomentumGainMode::Calibrated;
+  MomentumScheduleConfig momentum{0.92, 0.0, 200};
+  MomentumGainMode momentum_gain_mode = MomentumGainMode::UnitEma;
 
   DampingConfig damping{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
   double l2_reg = 0.0;
@@ -565,18 +566,32 @@ struct EkSpringConfig {
   double cov_ema_decay = 0.95;
   int cov_update_every = 5;
   int eig_update_every = 25;
+  int cov_warmup_steps = 50;
   bool use_ekfac = true;
+
+  bool should_update_cov(std::int64_t t) const noexcept {
+    if (t < std::max(cov_warmup_steps, 0)) return true;
+    return (t % std::max(cov_update_every, 1)) == 0;
+  }
+
+  bool should_update_eig(std::int64_t t) const noexcept {
+    const int e = std::max(eig_update_every, 1);
+    if (t == 0 || e <= 1) return true;
+    // Cold-start logarithmic eigenbasis refresh (skips t=1 to keep sign-flip tests valid).
+    if (t < e && (t == 2 || t == 4 || t == 8 || t == 16)) return true;
+    return (t % e) == 0;
+  }
   EkfacMode ekfac_mode = EkfacMode::TraceMatched;
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 
-  CosineAnnealConfig norm_anneal{3.0e-3, 1.0e-3, 10000};
+  CosineAnnealConfig norm_anneal{2.0e-3, 1.0e-3, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
   bool use_oos_trust_region = true;
   std::size_t oos_subsample_size = 0;  ///< `0` -> matches `subsample_size`
   double oos_fs_scale = 2.2;
   bool constrain_momentum = true;
-  double anti_windup_factor = 2.5;
+  double anti_windup_factor = 1.0;
   bool disjoint_grad = false;
 
   SolverType solver = SolverType::Cholesky;

@@ -1013,6 +1013,14 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.norm_constraint_min") cfg.optim.ekspring.norm_anneal.nc_min = as_dbl();
   else if (key == "optim.ekspring.norm_constraint_anneal_steps") cfg.optim.ekspring.norm_anneal.anneal_steps = as_i64();
   else if (key == "optim.ekspring.anti_windup_factor") cfg.optim.ekspring.anti_windup_factor = as_dbl();
+  else if (key == "optim.ekspring.momentum_gain_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "unit_ema" || m == "unitema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::UnitEma;
+    else if (m == "calibrated") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Calibrated;
+    else if (m == "ema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Ema;
+    else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
+  }
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
   else if (key == "optim.ekspring.geodesic_guard") {
     const bool en = as_bool();
@@ -1402,6 +1410,13 @@ std::string FermiNetConfig::to_json() const {
     << ", \"eig_update_every\": " << optim.ekspring.eig_update_every
     << ", \"cov_update_every\": " << optim.ekspring.cov_update_every
     << ", \"momentum\": " << optim.ekspring.momentum.mu
+    << ", \"momentum_gain_mode\": "
+    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
+                       ? "unit_ema"
+                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
+                              ? "calibrated"
+                              : "ema"))
+    << ", \"anti_windup_factor\": " << optim.ekspring.anti_windup_factor
     << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
     << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")

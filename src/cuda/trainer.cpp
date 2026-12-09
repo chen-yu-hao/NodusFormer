@@ -2027,8 +2027,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
       sampler_state_.invalidate_cache();
     } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring") {
       const auto& ecfg = ekspring_->config();
-      const int cov_every = std::max(1, ecfg.cov_update_every);
-      const bool need_cov = (ekspring_->step_count() % cov_every == 0);
+      const bool need_cov = ecfg.should_update_cov(ekspring_->step_count());
       wf_->eval_param_grad_batch(ctx_, B, d_R_.data(), d_grad_weights_.data(), d_grad_.data(),
                                  nullptr, need_cov ? &kfac_stats_ : nullptr);
       const auto kfac_inputs =

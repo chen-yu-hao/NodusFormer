@@ -6070,6 +6070,40 @@ __global__ void vec_var_f64_kernel(const T* x, std::size_t n, double* var_out) {
 }
 
 template <typename T>
+__global__ void vec_var_f64_winsorized_kernel(const T* x,
+                                              std::size_t n,
+                                              double clip_tv_mult,
+                                              double* var_out) {
+  __shared__ double smem[8];
+  __shared__ double s_mean;
+  __shared__ double s_half_w;
+  double s = 0.0;
+  for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) s += static_cast<double>(x[i]);
+  const double tot = block_sum_f64(s, smem);
+  if (threadIdx.x == 0) s_mean = (n > 0) ? (tot / static_cast<double>(n)) : 0.0;
+  __syncthreads();
+  double tv = 0.0;
+  for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
+    tv += fabs(static_cast<double>(x[i]) - s_mean);
+  }
+  const double tv_tot = block_sum_f64(tv, smem);
+  if (threadIdx.x == 0) {
+    const double mean_tv = (n > 0) ? (tv_tot / static_cast<double>(n)) : 0.0;
+    s_half_w = (clip_tv_mult > 0.0 && mean_tv > 0.0) ? (clip_tv_mult * mean_tv) : 1.0e300;
+  }
+  __syncthreads();
+  double v = 0.0;
+  for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
+    double d = static_cast<double>(x[i]) - s_mean;
+    if (d > s_half_w) d = s_half_w;
+    if (d < -s_half_w) d = -s_half_w;
+    v = fma(d, d, v);
+  }
+  const double v_tot = block_sum_f64(v, smem);
+  if (threadIdx.x == 0) *var_out = (n > 0) ? (v_tot / static_cast<double>(n)) : 0.0;
+}
+
+template <typename T>
 __global__ void fd_centered_j_kernel(const T* lp_p, const T* lp_m, double scale, std::size_t n, T* j_out) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) {
@@ -6596,13 +6630,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       ferminet::opt::compute_damping(cfg_.damping, t, 0.0, clipped_variance, &adaptive_var_);
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
-  // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ 1D factor eigs & KFAC diag):
-  if (!kfac_inputs.empty() && full_batch_walkers > 0 &&
-      (t % std::max(cfg_.cov_update_every, 1) == 0)) {
+  // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup):
+  if (!kfac_inputs.empty() && full_batch_walkers > 0 && cfg_.should_update_cov(t)) {
     curv_.update_ema(ctx, kfac_inputs, cfg_.cov_ema_decay);
   }
-  if (!skip_eigen_refresh &&
-      (!curv_.eigenbases_ready() || t == 0 || (t % std::max(cfg_.eig_update_every, 1) == 0))) {
+  if (!skip_eigen_refresh && (!curv_.eigenbases_ready() || cfg_.should_update_eig(t))) {
     curv_.update_eigenbases(ctx);
     curv_.extract_kfac_diag(ctx, d_kfac_diag_.data());
   }
@@ -6694,9 +6726,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   }
 
   // Exact cancellation-free `r x r` whitened predictive-residual Woodbury solve:
-  const double c_gain = (cfg_.momentum_gain_mode == ferminet::opt::MomentumGainMode::Calibrated)
-                            ? (1.0 + rho_t * (1.0 - mu_t))
-                            : (1.0 - mu_t);
+  const double c_gain = (cfg_.momentum_gain_mode == ferminet::opt::MomentumGainMode::UnitEma)
+                            ? (rho_t * (1.0 - mu_t))
+                            : ((cfg_.momentum_gain_mode == ferminet::opt::MomentumGainMode::Calibrated)
+                                   ? (1.0 + rho_t * (1.0 - mu_t))
+                                   : (1.0 - mu_t));
   const double s_g = c_gain / rho_t;
 
   T* d_ar_g = ctx.arena().alloc<T>(r);
@@ -6763,8 +6797,21 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     } else if (oos_log_psi_fn && oos_eval_walkers > 0) {
       const double v_norm = std::sqrt(std::max(dot_fp64_to_host<T>(ctx, P, d_v_raw, nullptr, d_scalars_), 0.0));
       if (v_norm > 1.0e-30 && std::isfinite(v_norm)) {
-        const double h = std::is_same_v<T, float> ? 1.0e-4 : 1.0e-6;
-        const double step_dir = h / v_norm;
+        // Scale FD perturbation to the candidate step (|Delta log|psi|| ~ 1e-2) and above
+        // FP32 per-parameter ULP floor so 1M+ parameter networks never suffer FD underflow.
+        double s_pre = 1.0;
+        if (cfg_.trust_region_mode != ferminet::opt::TrustRegionMetric::None && nc_t > 0.0 && q_metric > 0.0) {
+          s_pre = std::min(1.0, std::sqrt(nc_t) / std::max(eff_lr * std::sqrt(q_metric), 1.0e-30));
+        }
+        const double step_cand = std::max(eff_lr * s_pre, 1.0e-12);
+        const double rms_v = v_norm / std::sqrt(static_cast<double>(std::max<std::size_t>(P, 1)));
+        const double step_floor =
+            (std::is_same_v<T, float> ? 1.0e-4 : 1.0e-7) / std::max(rms_v, 1.0e-30);
+        const double step_cap =
+            (std::is_same_v<T, float> ? 5.0e-2 : 1.0e-3) / std::max(rms_v, 1.0e-30);
+        const double step_dir =
+            std::min(std::max(0.25 * step_cand, step_floor), std::max(step_cap, step_floor));
+
         T* d_p_tmp = ctx.arena().alloc<T>(P);
         T* d_lp_p = ctx.arena().alloc<T>(oos_eval_walkers);
         T* d_lp_m = ctx.arena().alloc<T>(oos_eval_walkers);
@@ -6780,9 +6827,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
         const unsigned int o_blk =
             static_cast<unsigned int>((oos_eval_walkers + kBlockThreads - 1) / kBlockThreads);
         fd_centered_j_kernel<T><<<o_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_lp_p, d_lp_m, v_norm / (2.0 * h), oos_eval_walkers, d_j_oos);
-        vec_var_f64_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
-            d_j_oos, oos_eval_walkers, d_scalars_.data());
+            d_lp_p, d_lp_m, 1.0 / (2.0 * step_dir), oos_eval_walkers, d_j_oos);
+        // 10*TV (~8 sigma) winsorization leaves Gaussian batches exact while blocking
+        // single-walker nodal singularities from collapsing clip_scale.
+        vec_var_f64_winsorized_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+            d_j_oos, oos_eval_walkers, 10.0, d_scalars_.data());
         d_scalars_.download(&q_fs_oos, 1, ctx.stream());
         ctx.synchronize();
       }
@@ -6826,9 +6875,27 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
           std::sqrt(std::max(dot_fp64_to_host<T>(ctx, P, d_delta1, nullptr, d_scalars_), 0.0));
 
       if (v_bar_euc > 1.0e-30 && d1_euc > 1.0e-30) {
-        const double h = std::is_same_v<T, float> ? 1.0e-3 : 1.0e-5;
-        const double ca = (match_scale >= 0.0 ? +1.0 : -1.0) * (h / std::max(v_bar_euc / std::abs(match_scale), 1.0e-30));
-        const double cb = h / d1_euc;
+        double ca = 0.0, cb = 0.0, fd_scale = 0.0;
+        if constexpr (std::is_same_v<T, float>) {
+          // Calibrate 4-pt bilinear stencil to |Delta log|psi|| ~ 0.05 per axis so the
+          // second-order signal (~2.5e-3) stays far above FP32 log|psi| and param ULP floors.
+          double alpha_fd = std::clamp(0.05 / std::max(delta1_feff_norm, 1.0e-6), 0.5, 4.0);
+          const double sqrt_p = std::sqrt(static_cast<double>(std::max<std::size_t>(P, 1)));
+          const double min_rms = std::min(v_bar_euc, d1_euc) / sqrt_p;
+          if (min_rms > 1.0e-30 && alpha_fd * min_rms < 5.0e-4) {
+            const double alpha_max_fs = 0.15 / std::max(delta1_feff_norm, 1.0e-6);
+            alpha_fd = std::min(5.0e-4 / min_rms, std::max(alpha_fd, alpha_max_fs));
+          }
+          ca = alpha_fd * match_scale;
+          cb = alpha_fd;
+          fd_scale = 1.0 / (4.0 * alpha_fd * alpha_fd);
+        } else {
+          const double h = 1.0e-5;
+          ca = (match_scale >= 0.0 ? +1.0 : -1.0) *
+               (h / std::max(v_bar_euc / std::abs(match_scale), 1.0e-30));
+          cb = h / d1_euc;
+          fd_scale = (v_bar_euc * d1_euc) / (4.0 * h * h);
+        }
 
         T* d_p_tmp = ctx.arena().alloc<T>(P);
         T* d_lp_pp = ctx.arena().alloc<T>(r);
@@ -6852,7 +6919,6 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
             d_params_inout, 1.0, d_velocity_.data(), -ca, d_delta1, -cb, d_p_tmp, P);
         sub_log_psi_fn(ctx, d_p_tmp, d_lp_mm);
 
-        const double fd_scale = (v_bar_euc * d1_euc) / (4.0 * h * h);
         fd_4pt_bilinear_kernel<T><<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
             d_lp_pp, d_lp_pm, d_lp_mp, d_lp_mm, fd_scale, r, d_f2);
         const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
@@ -6885,70 +6951,73 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
         if (!geo_guard_enabled) {
           linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
               d_delta1, 1.0, d_delta2, 0.5, d_delta_theta, P);
+          geo_diag.step_fraction = 1.0;
+          geo_diag.ess = 1.0;
+          geo_diag.defect = 0.0;
+          geo_diag.backtracks = 0;
         } else {
-          // Lightweight `r`-walker geodesic ESS + quadratic defect guard (matches CPU `curve_search_backtrack`):
+          // Binary accept/reject geodesic guard (matches JAX PR #18): never backtrack/shrink
+          // first-order `d_delta1`; either accept `d_delta1 + 0.5 * d_delta2` or keep full `d_delta1`.
           T* d_lp0 = ctx.arena().alloc<T>(r);
           T* d_lp_try = ctx.arena().alloc<T>(r);
           sub_log_psi_fn(ctx, d_params_inout, d_lp0);
 
+          linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+              d_params_inout, 1.0, d_delta1, 1.0, d_delta2, 0.5, d_p_tmp, P);
+          sub_log_psi_fn(ctx, d_p_tmp, d_lp_try);
+
           std::vector<T> h_lp0(r), h_lp_try(r), h_w1(r);
           FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_lp0.data(), d_lp0, r * sizeof(T),
+                                              cudaMemcpyDeviceToHost, ctx.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_lp_try.data(), d_lp_try, r * sizeof(T),
                                               cudaMemcpyDeviceToHost, ctx.stream()));
           FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_w1.data(), d_w1, r * sizeof(T),
                                               cudaMemcpyDeviceToHost, ctx.stream()));
           ctx.synchronize();
 
-          double alpha_bt = 1.0;
-          bool accepted_geo = false;
-          const int max_bt = std::max(cfg_.geodesic_guard.max_backtracks, 0);
-          for (int bt = 0; bt <= max_bt; ++bt) {
-            linear_comb_3_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-                d_params_inout, 1.0, d_delta1, alpha_bt, d_delta2, 0.5 * alpha_bt * alpha_bt, d_p_tmp, P);
-            sub_log_psi_fn(ctx, d_p_tmp, d_lp_try);
-            FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_lp_try.data(), d_lp_try, r * sizeof(T),
-                                                cudaMemcpyDeviceToHost, ctx.stream()));
-            ctx.synchronize();
-
-            double mean_dl = 0.0;
-            bool ok_fin = true;
-            std::vector<double> dl(r, 0.0);
-            for (std::size_t i = 0; i < r; ++i) {
-              dl[i] = static_cast<double>(h_lp_try[i]) - static_cast<double>(h_lp0[i]);
-              if (!std::isfinite(dl[i])) ok_fin = false;
-              mean_dl += dl[i];
-            }
-            mean_dl /= static_cast<double>(std::max<std::size_t>(r, 1));
+          double mean_dl = 0.0;
+          bool ok_fin = true;
+          std::vector<double> dl(r, 0.0);
+          for (std::size_t i = 0; i < r; ++i) {
+            dl[i] = static_cast<double>(h_lp_try[i]) - static_cast<double>(h_lp0[i]);
+            if (!std::isfinite(dl[i])) ok_fin = false;
+            mean_dl += dl[i];
+          }
+          mean_dl /= static_cast<double>(std::max<std::size_t>(r, 1));
+          double ess = 0.0, defect = 1.0e30;
+          if (ok_fin) {
             double max_2dl = -1.0e300;
             for (std::size_t i = 0; i < r; ++i) max_2dl = std::max(max_2dl, 2.0 * (dl[i] - mean_dl));
-            double s1 = 0.0, s2 = 0.0;
-            double lin_sq = 0.0, def_sq = 0.0;
+            double s1 = 0.0, s2 = 0.0, lin_sq = 0.0, def_sq = 0.0;
+            const double sqrt_r = std::sqrt(static_cast<double>(r));
             for (std::size_t i = 0; i < r; ++i) {
-              const double u = std::exp(2.0 * (dl[i] - mean_dl) - max_2dl);
+              const double d_act = dl[i] - mean_dl;
+              const double u = std::exp(2.0 * d_act - max_2dl);
               s1 += u;
               s2 += u * u;
-              const double d_lin = alpha_bt * scale_1 * rho_t * static_cast<double>(h_w1[i]) * std::sqrt(static_cast<double>(r));
-              const double d_act = dl[i] - mean_dl;
+              const double d_lin = scale_1 * rho_t * static_cast<double>(h_w1[i]) * sqrt_r;
               lin_sq += d_lin * d_lin;
               def_sq += (d_act - d_lin) * (d_act - d_lin);
             }
-            const double ess = (s2 > 0.0) ? ((s1 * s1) / (static_cast<double>(r) * s2)) : 0.0;
-            const double defect = std::sqrt(def_sq) / std::max(std::sqrt(lin_sq), 1.0e-12);
-            geo_diag.ess = ess;
-            geo_diag.defect = defect;
-            geo_diag.backtracks = bt;
-            if (ok_fin && ess >= cfg_.geodesic_guard.min_ess &&
-                defect <= cfg_.geodesic_guard.max_defect) {
-              geo_diag.step_fraction = alpha_bt;
-              linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-                  d_delta1, alpha_bt, d_delta2, 0.5 * alpha_bt * alpha_bt, d_delta_theta, P);
-              accepted_geo = true;
-              break;
-            }
-            alpha_bt *= cfg_.geodesic_guard.backtrack_factor;
+            ess = (s2 > 0.0) ? ((s1 * s1) / (static_cast<double>(r) * s2)) : 0.0;
+            const double denom = std::max(
+                {std::sqrt(lin_sq), sqrt_r * oos_fs_norm, 0.25 * sqrt_r * delta1_feff_norm, 1.0e-12});
+            defect = std::sqrt(def_sq) / denom;
           }
-          if (!accepted_geo) {
-            geo_diag.step_fraction = 1.0;
+          const bool ess_ok =
+              (cfg_.geodesic_guard.min_ess <= 0.0) || (ess >= cfg_.geodesic_guard.min_ess);
+          const bool def_ok =
+              (cfg_.geodesic_guard.max_defect <= 0.0) || (defect <= cfg_.geodesic_guard.max_defect);
+          geo_diag.step_fraction = 1.0;
+          geo_diag.ess = ess;
+          geo_diag.defect = defect;
+          if (ok_fin && ess_ok && def_ok) {
+            linear_comb_2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                d_delta1, 1.0, d_delta2, 0.5, d_delta_theta, P);
+            geo_diag.backtracks = 0;
+          } else {
             geo_diag.accel_scale = 0.0;
+            geo_diag.backtracks = 1;
             FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_delta_theta, d_delta1, P * sizeof(T),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
           }
@@ -6960,7 +7029,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   // Decoupled anti-windup velocity write-back `s_buf = min(1, gamma_aw * s_k)`:
   const double s_buf = cfg_.constrain_momentum
                            ? ((cfg_.anti_windup_factor > 0.0)
-                                  ? std::min(1.0, cfg_.anti_windup_factor * s_k * geo_diag.step_fraction)
+                                  ? std::min(1.0, cfg_.anti_windup_factor * s_k)
                                   : 1.0)
                            : 1.0;
 

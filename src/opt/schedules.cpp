@@ -122,10 +122,21 @@ double compute_damping(const DampingConfig& cfg,
           adaptive_state->ema_energy_var =
               cfg.var_ema_decay * adaptive_state->ema_energy_var +
               (1.0 - cfg.var_ema_decay) * cur_var;
+          // Cold-start shock protection: let ref_energy_var settle downward over the
+          // first 20 steps so a transient step-0 variance spike does not prematurely
+          // collapse adaptive damping to damping_min while variance is still large.
+          if (step <= 20 && adaptive_state->ema_energy_var < adaptive_state->ref_energy_var) {
+            adaptive_state->ref_energy_var = adaptive_state->ema_energy_var;
+          }
         }
         ratio = clamp_val(adaptive_state->ema_energy_var /
                               std::max(adaptive_state->ref_energy_var, 1.0e-12),
                           1.0e-4, 1.0e4);
+        // Prevent adaptive damping from collapsing below cfg.damping while energy variance
+        // is still in the high-variance transient regime (> 5 Ha^2, e.g. early 24e O3).
+        if (adaptive_state->ema_energy_var > 5.0 && ratio < 1.0) {
+          ratio = 1.0;
+        }
       }
       return clamp_val(cfg.damping * std::sqrt(ratio) * decay_fac,
                        cfg.damping_min, cfg.damping_max);
