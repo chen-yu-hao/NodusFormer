@@ -242,7 +242,7 @@ void sparse_qk_bias_attention_jet_fast_coop_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride, T* saved_probs) {
   const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
   const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
   const int ne = static_cast<int>(ne_sz);
@@ -383,6 +383,7 @@ void sparse_qk_bias_attention_jet_fast_coop_kernel(
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
     for (int j = lane; j < ne; j += 32) {
       s_arr[j] *= inv_s;
+      if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
     }
   }
   __syncwarp();
@@ -676,7 +677,7 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride, T* saved_probs) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
@@ -736,7 +737,10 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
     sum_e += e;
   }
   const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+      s_arr[j] *= inv_s;
+      if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
+    }
   __syncwarp();
 
   T* out_v = out.val_ptr(b) + i * d_v + vh0;
@@ -862,7 +866,7 @@ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride, T* saved_probs) {
   const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
   const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
   const int ne = static_cast<int>(ne_sz);
@@ -985,7 +989,10 @@ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
       sum_e += e;
     }
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-    for (int j = lane; j < ne; j += 32) s_arr[j] *= inv_s;
+    for (int j = lane; j < ne; j += 32) {
+      s_arr[j] *= inv_s;
+      if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
+    }
   }
   __syncwarp();
 
@@ -1445,7 +1452,7 @@ __global__ void factored_dense_q_bias_attention_jet_fast_general_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride, T* saved_probs) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
@@ -1502,7 +1509,10 @@ __global__ void factored_dense_q_bias_attention_jet_fast_general_kernel(
     sum_e += e;
   }
   const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+      s_arr[j] *= inv_s;
+      if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
+    }
   __syncwarp();
 
   T* out_v = out.val_ptr(b) + i * d_v + vh0;
@@ -1696,7 +1706,7 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
                                                      const T* b_hm_all,
                                                      std::size_t h_tot,
                                                      std::size_t bias_col0,
-                                                     DeviceJetView<T> out) {
+                                                     DeviceJetView<T> out, T* saved_probs = nullptr) {
   if (B_c == 0 || ne == 0 || H == 0) return;
   const unsigned int i_blocks =
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -1722,7 +1732,7 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, true>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-                warp_stride);
+                warp_stride, saved_probs);
       }
     } else {
       detail_attn::configure_attn_kernel_smem<1, T>(
@@ -1734,7 +1744,7 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-                warp_stride);
+                warp_stride, saved_probs);
       }
     }
   } else {
@@ -1749,7 +1759,7 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
       detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>
           <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
               b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-              warp_stride);
+              warp_stride, saved_probs);
     }
   }
 }
@@ -1767,7 +1777,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
                                                             const T* b_hm_all,
                                                             std::size_t h_tot,
                                                             std::size_t bias_col0,
-                                                            DeviceJetView<T> out) {
+                                                            DeviceJetView<T> out, T* saved_probs = nullptr) {
   if (B_c == 0 || ne == 0 || H == 0) return;
   const unsigned int i_blocks =
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -1795,7 +1805,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, true>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                out, warp_stride);
+                out, warp_stride, saved_probs);
       }
     } else {
       detail_attn::configure_attn_kernel_smem<4, T>(
@@ -1807,7 +1817,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                out, warp_stride);
+                out, warp_stride, saved_probs);
       }
     }
   } else {
@@ -1823,7 +1833,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
       detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>
           <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
               b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-              warp_stride);
+              warp_stride, saved_probs);
     }
   }
 }

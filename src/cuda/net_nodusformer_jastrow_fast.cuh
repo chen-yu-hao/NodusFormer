@@ -458,7 +458,7 @@ __global__ void nj_tanh_w2_damped_jet_accum_tile_kernel(std::size_t b0,
                                                         T* __restrict__ grad_r_io,
                                                         T* __restrict__ lap_r_io,
                                                         bool use_smem,
-                                                        bool single_full_walker_cta) {
+                                                        bool single_full_walker_cta, T* saved_hidden, T* saved_dz) {
   const std::size_t b_loc = static_cast<std::size_t>(blockIdx.y);
   if (b_loc >= b_cur || u_cur == 0) return;
   const std::size_t b = b0 + b_loc;
@@ -512,6 +512,7 @@ __global__ void nj_tanh_w2_damped_jet_accum_tile_kernel(std::size_t b0,
         const std::size_t c = static_cast<std::size_t>(t * 16 + sub_lane);
         const T hv = hp[0 * d_h_ld + c] + b1_r[t];
         const T tv = jf_tanh(hv);
+        if (saved_hidden) saved_hidden[((b* (ne*(ne-1)/2) + up0 + u_loc)*d_h)+c] = tv;
         const T d1 = T(1) - tv * tv;
         const T d2 = T(-2) * tv * d1;
         const T w = w2_r[t];
@@ -537,6 +538,7 @@ __global__ void nj_tanh_w2_damped_jet_accum_tile_kernel(std::size_t b0,
       for (std::size_t c = static_cast<std::size_t>(sub_lane); c < d_h; c += 16) {
         const T hv = hp[0 * d_h_ld + c] + b1[c];
         const T tv = jf_tanh(hv);
+        if (saved_hidden) saved_hidden[((b* (ne*(ne-1)/2) + up0 + u_loc)*d_h)+c] = tv;
         const T d1 = T(1) - tv * tv;
         const T d2 = T(-2) * tv * d1;
         const T w = w2[c];
@@ -603,6 +605,7 @@ __global__ void nj_tanh_w2_damped_jet_accum_tile_kernel(std::size_t b0,
 
       const T tv = jf_tanh(zv);
       const T t1 = T(1) - tv * tv;
+      if (saved_dz) saved_dz[b*(ne*(ne-1)/2) + up] = gd * t1;
       const T t2 = T(-2) * tv * t1;
       const T zji[3] = {zg0, zg1, zg2};
       const T zjj[3] = {zg3, zg4, zg5};
@@ -1128,7 +1131,7 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                                            T alpha,
                                            T* d_log_abs_c,
                                            T* d_grad_c,
-                                           T* d_lap_c) {
+                                           T* d_lap_c, T* saved_input = nullptr, T* saved_hidden = nullptr, T* saved_dz = nullptr) {
   if (B_c == 0 || ne < 2 || n_upairs == 0 || d_h == 0) return;
 
   constexpr std::size_t kMtilePairs = 16384;
@@ -1190,6 +1193,12 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
       detail_jas::build_nj_pctx_8p_tile_kernel<T><<<build_blocks, 128, 0, ctx.stream()>>>(
           b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, d_metric_c, u_5p, pctx_tile);
 
+      if (saved_input) {
+        // Checkpoint-enabled warp Slaters fit the whole pair triangle in a tile.
+        assert(u_cur == n_upairs);
+        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(saved_input + b0*n_upairs*pair_in, pair_in*sizeof(T),
+            pctx_tile, 8*pair_in*sizeof(T), pair_in*sizeof(T), m_cur, cudaMemcpyDeviceToDevice, ctx.stream()));
+      }
       // Step B: Chunk-size-invariant per-walker `gemm_strided_batched` (`stride_w1 = 0`)!
       // Per batch: `[8 * u_cur, pair_in] x [pair_in, d_h_ld] -> [8 * u_cur, d_h_ld]`, `batchCount = b_cur`.
       const std::size_t rows_per_w = 8 * u_cur;
@@ -1209,12 +1218,12 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, alpha, d_R_c, d_metric_c, h_tile,
-                b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, single_full_walker_cta);
+                b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, single_full_walker_cta, saved_hidden, saved_dz);
       } else {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, alpha, d_R_c, d_metric_c, h_tile,
-                b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, single_full_walker_cta);
+                b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, single_full_walker_cta, saved_hidden, saved_dz);
       }
     }
   }

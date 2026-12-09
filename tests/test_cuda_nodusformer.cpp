@@ -259,6 +259,38 @@ void run_golden_case_gpu(CudaContext& ctx, const GoldenCase& tc) {
     const auto gpu_O = download_as_double(ctx, d_O_buf);
     const auto gpu_pgrad = download_as_double(ctx, d_pgrad);
 
+    const auto hit = gpu_wf.checkpoint_stats();
+    CHECK_COND(hit.reused_walkers == B && hit.replayed_backbones == 0 &&
+               hit.refactored_matrices == 0, tc.name + ": expected complete checkpoint hit");
+    GpuNodusFormer<double> fresh(ctx, cpu_wf);
+    DeviceBuffer<double> ref_grad(P), ref_O(B * P);
+    fresh.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), ref_grad.data(),
+                                ref_O.matrix_view(B, P));
+    const auto ref = download_as_double(ctx, ref_grad);
+    const auto ref_scores = download_as_double(ctx, ref_O);
+    const double grad_diff = max_rel_or_abs_diff(ref.data(), gpu_pgrad.data(), P);
+    const double score_diff = max_rel_or_abs_diff(ref_scores.data(), gpu_O.data(), B * P);
+    CHECK_COND(grad_diff < tc.tol_f64 && score_diff < tc.tol_f64, tc.name + ": checkpoint VJP parity");
+    auto mismatch_test = [&](bool change_params) {
+      const double changed = change_params ? g_params.data[0] + 0.125 : g_R.data[0] + 0.125;
+      double* ptr = change_params ? gpu_wf.d_params() : d_R.data();
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(ptr, &changed, sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
+      auto before = gpu_wf.checkpoint_stats();
+      gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pgrad.data());
+      auto after = gpu_wf.checkpoint_stats();
+      CHECK_COND(after.reused_walkers == before.reused_walkers &&
+                 after.replayed_backbones - before.replayed_backbones == B &&
+                 after.refactored_matrices - before.refactored_matrices == B * tc.cfg.determinants,
+                 tc.name + ": stale checkpoint consumed");
+      const double original = change_params ? g_params.data[0] : g_R.data[0];
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(ptr, &original, sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
+      ctx.synchronize();
+    };
+    mismatch_test(false);
+    mismatch_test(true);
+    std::printf("[checkpoint] %s B=%zu replay=%zu LU=%zu grad=%.3e scores=%.3e\n", tc.name.c_str(),
+                B, hit.replayed_backbones, hit.refactored_matrices, grad_diff, score_diff);
+
     std::size_t sign_err = 0;
     for (std::size_t b = 0; b < B; ++b) {
       if (sign_lp[b] != g_sign.data[b] || sign_j[b] != g_sign.data[b] ||
@@ -317,6 +349,21 @@ void run_golden_case_gpu(CudaContext& ctx, const GoldenCase& tc) {
     const auto grad_r = download_as_double(ctx, d_grad_r);
     const auto lap_r = download_as_double(ctx, d_lap_r);
     const auto gpu_O = download_as_double(ctx, d_O_buf);
+
+    // Exercise the weighted direct-VJP seed independently of the unit SPRING score path.
+    for (std::size_t b = 0; b < B; ++b) h_w[b] = (b % 2 ? -0.5f : 0.75f) / float(b + 1);
+    d_w.upload(h_w.data(), B, ctx.stream());
+    gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pgrad.data());
+    const auto weighted = download_as_double(ctx, d_pgrad);
+    GpuNodusFormer<float> fresh(ctx, cpu_wf);
+    fresh.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pgrad.data());
+    const auto reference = download_as_double(ctx, d_pgrad);
+    const double weighted_error = max_rel_or_abs_diff(weighted.data(), reference.data(), P);
+    const auto hit = gpu_wf.checkpoint_stats();
+    CHECK_COND(hit.reused_walkers == 2 * B && !hit.replayed_backbones &&
+               !hit.refactored_matrices && weighted_error < tc.tol_f32,
+               tc.name + ": weighted FP32 checkpoint parity");
+    std::printf("[checkpoint FP32] %s weighted grad=%.3e\n", tc.name.c_str(), weighted_error);
 
     std::size_t sign_err = 0;
     for (std::size_t b = 0; b < B; ++b) {
