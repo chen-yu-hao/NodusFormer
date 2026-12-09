@@ -9,16 +9,12 @@ if(FERMINET_ENABLE_CUDA)
   if(NOT DEFINED CMAKE_CUDA_COMPILER)
     if(DEFINED ENV{CUDACXX} AND EXISTS "$ENV{CUDACXX}")
       set(CMAKE_CUDA_COMPILER "$ENV{CUDACXX}" CACHE FILEPATH "CUDA nvcc compiler")
-    elseif(EXISTS "/home/xdy/software/cuda-11.8/bin/nvcc")
-      set(CMAKE_CUDA_COMPILER "/home/xdy/software/cuda-11.8/bin/nvcc" CACHE FILEPATH "CUDA nvcc compiler")
     elseif(DEFINED ENV{CUDA_HOME} AND EXISTS "$ENV{CUDA_HOME}/bin/nvcc")
       set(CMAKE_CUDA_COMPILER "$ENV{CUDA_HOME}/bin/nvcc" CACHE FILEPATH "CUDA nvcc compiler")
     elseif(DEFINED ENV{CUDA_PATH} AND EXISTS "$ENV{CUDA_PATH}/bin/nvcc")
       set(CMAKE_CUDA_COMPILER "$ENV{CUDA_PATH}/bin/nvcc" CACHE FILEPATH "CUDA nvcc compiler")
-    elseif(EXISTS "/usr/local/cuda/bin/nvcc")
-      set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc" CACHE FILEPATH "CUDA nvcc compiler")
     else()
-      find_program(_ferminet_nvcc NAMES nvcc PATHS "$ENV{CONDA_PREFIX}/bin")
+      find_program(_ferminet_nvcc NAMES nvcc PATHS "$ENV{CONDA_PREFIX}/bin" "/usr/local/cuda/bin")
       if(_ferminet_nvcc)
         set(CMAKE_CUDA_COMPILER "${_ferminet_nvcc}" CACHE FILEPATH "CUDA nvcc compiler")
       endif()
@@ -91,10 +87,8 @@ endif()
 set(MKL_SEARCH_LIB_DIRS
   "$ENV{MKLROOT}/lib/intel64"
   "$ENV{MKLROOT}/lib"
+  "$ENV{VIRTUAL_ENV}/lib"
   "$ENV{CONDA_PREFIX}/lib"
-  "/home/lyl/anaconda3/lib"
-  "/home/lyl/anaconda3/envs/pyscf/lib"
-  "/home/lyl/anaconda3/envs/pyscf-new/lib"
   "/opt/intel/oneapi/mkl/latest/lib/intel64"
   "/usr/lib/x86_64-linux-gnu"
   "/usr/lib64"
@@ -102,10 +96,8 @@ set(MKL_SEARCH_LIB_DIRS
 
 set(MKL_SEARCH_INC_DIRS
   "$ENV{MKLROOT}/include"
+  "$ENV{VIRTUAL_ENV}/include"
   "$ENV{CONDA_PREFIX}/include"
-  "/home/lyl/anaconda3/include"
-  "/home/lyl/anaconda3/envs/pyscf/include"
-  "/home/lyl/anaconda3/envs/pyscf-new/include"
   "/opt/intel/oneapi/mkl/latest/include"
   "/usr/include/mkl"
   "/usr/include"
@@ -164,11 +156,10 @@ endif()
 find_path(FERMINET_EIGEN3_INCLUDE_DIR
   NAMES Eigen/Dense
   PATHS
+    "$ENV{VIRTUAL_ENV}/include/eigen3"
     "$ENV{CONDA_PREFIX}/include/eigen3"
-    "/usr/include/eigen3"
     "/usr/local/include/eigen3"
-    "/home/lyl/anaconda3/include/eigen3"
-    "/home/lyl/anaconda3/pkgs/eigen-3.4.0-h54a6638_2/include/eigen3"
+    "/usr/include/eigen3"
 )
 if(FERMINET_EIGEN3_INCLUDE_DIR)
   message(STATUS "Found optional Eigen3 headers: ${FERMINET_EIGEN3_INCLUDE_DIR}")
@@ -177,13 +168,10 @@ endif()
 find_path(FERMINET_PYBIND11_INCLUDE_DIR
   NAMES pybind11/pybind11.h
   PATHS
+    "$ENV{VIRTUAL_ENV}/include"
     "$ENV{CONDA_PREFIX}/include"
-    "/usr/include"
     "/usr/local/include"
-    "/home/lyl/anaconda3/include"
-    "/home/lyl/anaconda3/envs/skala-cpu/include"
-    "/home/lyl/anaconda3/envs/pyscf-new/lib/python3.11/site-packages/pybind11/include"
-    "/home/lyl/anaconda3/pkgs/pybind11-global-2.13.6-pyh217bc35_3/include"
+    "/usr/include"
 )
 if(FERMINET_PYBIND11_INCLUDE_DIR)
   message(STATUS "Found optional pybind11 headers: ${FERMINET_PYBIND11_INCLUDE_DIR}")

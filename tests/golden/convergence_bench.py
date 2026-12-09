@@ -1,4 +1,4 @@
-#!/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3
+#!/usr/bin/env python3
 """Head-to-head VMC energy convergence vs wall-clock time: C++ vs JAX.
 
 Runs identical architecture (3-layer FermiNet ((64, 16), (64, 16), (64, 16)),
@@ -17,8 +17,9 @@ import sys
 import time
 from typing import Any, Dict, List
 
-FERMINET_ROOT = "/data2/lyl/VMC/ferminet"
-CPP_PY = "/data2/lyl/VMC/ferminet_cpp/build/python"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FERMINET_ROOT = os.environ.get("FERMINET_ROOT", "")
+CPP_PY = os.environ.get("FERMINET_CPP_PYTHON_DIR", str(REPO_ROOT / "build" / "python"))
 
 
 def loadavg() -> List[float]:
@@ -91,7 +92,8 @@ def run_cpp_conv(system: str, opt_name: str, steps: int, batch: int) -> Dict[str
 
 def run_jax_conv(system: str, opt_name: str, steps: int, batch: int) -> Dict[str, Any]:
   os.environ.setdefault("JAX_PLATFORMS", "cpu")
-  sys.path.insert(0, FERMINET_ROOT)
+  if FERMINET_ROOT:
+    sys.path.insert(0, FERMINET_ROOT)
   import jax
   jax.config.update("jax_enable_x64", True)
   import jax.numpy as jnp
@@ -279,7 +281,7 @@ def main() -> None:
   p.add_argument("--optimizer", choices=["spring", "adam", "kfac"], default="spring")
   p.add_argument("--steps", type=int, default=300)
   p.add_argument("--batch", type=int, default=512)
-  p.add_argument("--out", default="/data2/lyl/VMC/ferminet_cpp/tests/golden/data/convergence_results.jsonl")
+  p.add_argument("--out", default="tests/golden/data/convergence_results.jsonl")
   a = p.parse_args()
   la0 = loadavg()
   res = run_cpp_conv(a.system, a.optimizer, a.steps, a.batch) if a.side == "cpp" else run_jax_conv(

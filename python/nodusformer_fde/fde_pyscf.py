@@ -27,6 +27,7 @@ import dataclasses
 import logging
 import os
 import subprocess
+import sys
 import tempfile
 from typing import Any, Optional, Sequence
 
@@ -604,11 +605,13 @@ def run_gpu4pyscf_rks(
     xc_code: str = "PBE,PBE",
     level_shift: float = 0.0,
     gpu_id: Optional[int] = None,
-    gpu_python: str = "/home/chenyuhao/miniconda3/envs/gpu4pyscf/bin/python",
+    gpu_python: Optional[str] = None,
 ) -> dft.rks.RKS:
   """Runs density-fitted RKS via ``gpu4pyscf`` subprocess with CPU fallback."""
   if not getattr(mol, "_built", False):
     mol.build()
+  if not gpu_python:
+    gpu_python = os.environ.get("GPU4PYSCF_PYTHON") or sys.executable
 
   try:
     with tempfile.TemporaryDirectory() as tmpdir:
