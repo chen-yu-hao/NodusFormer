@@ -79,6 +79,13 @@ CudaDeviceProps query_device_props(int device_id) {
   return out;
 }
 
+void CudaContext::bind_device() const {
+  int cur_dev = -1;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != device_id_) {
+    FERMINET_CUDA_CHECK(cudaSetDevice(device_id_));
+  }
+}
+
 void CudaContext::project_walkers_fp32(ConstDeviceJetView<float> x, ConstDeviceMatrixView<float> w,
                                        DeviceJetView<float> y) {
   assert(x.batch_size() == y.batch_size() && x.coord_dim() == y.coord_dim());
@@ -86,6 +93,7 @@ void CudaContext::project_walkers_fp32(ConstDeviceJetView<float> x, ConstDeviceM
   assert(x.channels() == w.rows() && y.channels() == w.cols());
   assert(x.data() != y.data());
   if (x.empty() || y.empty()) return;
+  bind_device();
 
   const std::size_t rows = x.num_planes() * x.num_tokens();
   const std::size_t k = x.channels();
@@ -112,23 +120,39 @@ CudaContext::CudaContext(int device_id,
   FERMINET_CUDA_CHECK(cudaSetDevice(device_id_));
   props_ = query_device_props(device_id_);
 
-  FERMINET_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-  FERMINET_CUBLAS_CHECK(cublasCreate(&cublas_));
-  FERMINET_CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
-  precision_ = static_cast<MatmulPrecision>(-1);
-  set_matmul_precision(precision);
+  try {
+    FERMINET_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    FERMINET_CUBLAS_CHECK(cublasCreate(&cublas_));
+    FERMINET_CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
+    precision_ = static_cast<MatmulPrecision>(-1);
+    set_matmul_precision(precision);
 
-  FERMINET_CUSOLVER_CHECK(cusolverDnCreate(&cusolver_));
-  FERMINET_CUSOLVER_CHECK(cusolverDnSetStream(cusolver_, stream_));
+    FERMINET_CUSOLVER_CHECK(cusolverDnCreate(&cusolver_));
+    FERMINET_CUSOLVER_CHECK(cusolverDnSetStream(cusolver_, stream_));
 
-  if (initial_arena_bytes > 0) {
-    void* p = arena_.allocate_bytes(initial_arena_bytes);
-    (void)p;
-    arena_.reset();
+    if (initial_arena_bytes > 0) {
+      void* p = arena_.allocate_bytes(initial_arena_bytes);
+      (void)p;
+      arena_.reset();
+    }
+    staging_.resize(4096);
+    (void)ones_f32(524288);
+    (void)ones_f64(131072);
+  } catch (...) {
+    if (cusolver_ != nullptr) {
+      (void)cusolverDnDestroy(cusolver_);
+      cusolver_ = nullptr;
+    }
+    if (cublas_ != nullptr) {
+      (void)cublasDestroy(cublas_);
+      cublas_ = nullptr;
+    }
+    if (stream_ != nullptr) {
+      (void)cudaStreamDestroy(stream_);
+      stream_ = nullptr;
+    }
+    throw;
   }
-  staging_.resize(4096);
-  (void)ones_f32(524288);
-  (void)ones_f64(131072);
 }
 
 CudaContext::~CudaContext() {
@@ -145,6 +169,7 @@ CudaContext::~CudaContext() {
 
 void CudaContext::set_matmul_precision(MatmulPrecision mode) {
   if (precision_ == mode) return;
+  bind_device();
   precision_ = mode;
   cublasMath_t math_mode = CUBLAS_PEDANTIC_MATH;
   switch (mode) {
@@ -163,6 +188,7 @@ void CudaContext::set_matmul_precision(MatmulPrecision mode) {
 
 const float* CudaContext::ones_f32(std::size_t count) {
   if (count > ones_f32_.size()) {
+    bind_device();
     const std::size_t new_cap = std::max(count, std::max<std::size_t>(65536, ones_f32_.size() * 2));
     ones_f32_.resize(new_cap, false);
     fill_constant_kernel<float>
@@ -174,6 +200,7 @@ const float* CudaContext::ones_f32(std::size_t count) {
 
 const double* CudaContext::ones_f64(std::size_t count) {
   if (count > ones_f64_.size()) {
+    bind_device();
     const std::size_t new_cap = std::max(count, std::max<std::size_t>(16384, ones_f64_.size() * 2));
     ones_f64_.resize(new_cap, false);
     fill_constant_kernel<double>
@@ -184,11 +211,12 @@ const double* CudaContext::ones_f64(std::size_t count) {
 }
 
 void CudaContext::synchronize() const {
+  bind_device();
   FERMINET_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 std::pair<std::size_t, std::size_t> CudaContext::free_and_total_vram() const {
-  FERMINET_CUDA_CHECK(cudaSetDevice(device_id_));
+  bind_device();
   std::size_t free_b = 0;
   std::size_t total_b = 0;
   FERMINET_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));

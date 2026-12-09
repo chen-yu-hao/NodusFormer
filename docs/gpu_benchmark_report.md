@@ -72,7 +72,7 @@ Exact JAX `float64` weights (`determinants = 16`, 4-layer `FermiNet (256, 32)` o
 
 > [!TIP]
 > **Why NodusFormer `FP32` Is Up to `600×` Closer to Exact `FP64` Than JAX `FP32`:**
-> Even in `FP32` mode, `NodusFormer` promotes Warp-Slater LU factorization, `logsumexp`, and the Forward-Laplacian trace $\operatorname{tr}(A^{-1}H_A) - \operatorname{tr}((A^{-1}J_A)^2)$ to **`FP64` registers** (`src/cuda/slater.cu`), whereas JAX `FP32` (`x64=False`) inverts ill-conditioned Slater matrices near nodal surfaces in `float32` (`1.36e-1` relative `E_L` error on `CH4` vs **`2.27e-4`** in `NodusFormer`). Across all **28** (`14 FP64 + 14 FP32`) parity tests, nodal-sign mismatches are **`0 / 256`**.
+> Even in `FP32` mode, `NodusFormer` promotes Warp-Slater LU factorization, `logsumexp`, and the Forward-Laplacian trace $\operatorname{tr}(A^{-1}H_A) - \operatorname{tr}((A^{-1}J_A)^2)$ to **`FP64` registers** (`src/cuda/net_envelopes_orbitals.cu` and `src/cuda/net_nodusformer_slater.cuh`), whereas JAX `FP32` (`x64=False`) inverts ill-conditioned Slater matrices near nodal surfaces in `float32` (`1.36e-1` relative `E_L` error on `CH4` vs **`2.27e-4`** in `NodusFormer`). Across all **28** (`14 FP64 + 14 FP32`) parity tests, nodal-sign mismatches are **`0 / 256`**.
 
 ---
 

@@ -1,4 +1,4 @@
-#!/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3
+#!/usr/bin/env python3
 """Pinned head-to-head C++ (ferminet_cpp) vs JAX (ferminet) benchmark + parity.
 
 One process measures one side for one (system, arch, batch) configuration:
@@ -23,9 +23,10 @@ import sys
 import time
 from typing import Any, Callable, Dict, List
 
-FERMINET_ROOT = "/data2/lyl/VMC/ferminet"
-CPP_PY = "/data2/lyl/VMC/ferminet_cpp/build/python"
-CACHE = Path("/data2/lyl/VMC/ferminet_cpp/tests/golden/data/h2h_cache")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FERMINET_ROOT = os.environ.get("FERMINET_ROOT", "")
+CPP_PY = os.environ.get("FERMINET_CPP_PYTHON_DIR", str(REPO_ROOT / "build" / "python"))
+CACHE = REPO_ROOT / "tests" / "golden" / "data" / "h2h_cache"
 
 SYSTEMS: Dict[str, Dict[str, Any]] = {
     "He": dict(atoms=[[0.0, 0.0, 0.0]], z=[2], sym=["He"], nspins=(1, 1), pp=""),
@@ -84,7 +85,8 @@ def reps_for(stage: str, batch: int) -> int:
 # =============================================================================
 def run_jax(a: argparse.Namespace) -> List[Dict[str, Any]]:
   os.environ.setdefault("JAX_PLATFORMS", "cpu")
-  sys.path.insert(0, FERMINET_ROOT)
+  if FERMINET_ROOT:
+    sys.path.insert(0, FERMINET_ROOT)
   import jax
   jax.config.update("jax_enable_x64", True)
   import jax.numpy as jnp
@@ -379,7 +381,7 @@ def main() -> None:
   p.add_argument("--batch", type=int, default=256)
   p.add_argument("--stages", default="forward,energy,mcmc,train")
   p.add_argument("--optimizers", default="adam,kfac,spring")
-  p.add_argument("--out", default="/data2/lyl/VMC/ferminet_cpp/tests/golden/data/h2h_results.jsonl")
+  p.add_argument("--out", default="tests/golden/data/h2h_results.jsonl")
   a = p.parse_args()
   la0 = loadavg()
   t0 = time.time()

@@ -48,9 +48,9 @@ import nodusformer_fde as nfde
 
 
 def _try_import_fde_jax():
-  """Imports reference eval_v_emb_jax from /home/chenyuhao/ferminet if present, else pure-JAX ref."""
-  ferminet_repo = os.environ.get("FERMINET_ROOT", "/home/chenyuhao/ferminet")
-  if os.path.isdir(ferminet_repo) and ferminet_repo not in sys.path:
+  """Imports reference eval_v_emb_jax from FERMINET_ROOT if present, else pure-JAX ref."""
+  ferminet_repo = os.environ.get("FERMINET_ROOT", "")
+  if ferminet_repo and os.path.isdir(ferminet_repo) and ferminet_repo not in sys.path:
     sys.path.append(ferminet_repo)
   import jax
   import jax.numpy as jnp

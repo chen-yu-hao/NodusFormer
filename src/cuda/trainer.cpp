@@ -118,7 +118,8 @@ CudaPrecision parse_cuda_precision(const std::string& s) {
   if (n == "pedantic_fp32" || n == "strict_fp32") return CudaPrecision::kPedanticFp32;
   if (n == "fp64" || n == "float64" || n == "f64" || n == "double") return CudaPrecision::kFp64;
   if (n == "tf32" || n == "tensor32") return CudaPrecision::kTf32;
-  throw std::invalid_argument("Unknown CUDA precision '" + s + "' (expected fp32, fp64, or tf32)");
+  throw std::invalid_argument(
+      "Unknown CUDA precision '" + s + "' (expected fp32, pedantic_fp32, fp64, or tf32)");
 }
 
 const char* cuda_precision_name(CudaPrecision p) noexcept {

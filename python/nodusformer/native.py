@@ -34,9 +34,9 @@ def _seed(key):
         key = key_data(key)
     words = np.asarray(key)
     if words.ndim == 0:
-        return int(words)
+        return int(words) & 0xFFFFFFFFFFFFFFFF
     high, low = words.reshape(2)
-    return (int(high) << 32) | int(low)
+    return ((int(high) & 0xFFFFFFFF) << 32) | (int(low) & 0xFFFFFFFF)
 
 
 def _parameter_leaves(tree):

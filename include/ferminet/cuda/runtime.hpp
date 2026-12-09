@@ -60,6 +60,7 @@ class CudaContext {
   CudaContext& operator=(const CudaContext&) = delete;
 
   int device_id() const noexcept { return device_id_; }
+  void bind_device() const;
   const CudaDeviceProps& props() const noexcept { return props_; }
   cudaStream_t stream() const noexcept { return stream_; }
   cublasHandle_t cublas() const noexcept { return cublas_; }

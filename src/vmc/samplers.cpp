@@ -2437,15 +2437,17 @@ SamplerDiagnostics QmcSampler::step(const Wavefunction& wf,
     std::vector<double> safe_dlp(B, 0.0);
     std::vector<std::uint8_t> fin_dlp(B, 0);
     double sum_dlp = 0.0;
+    std::size_t valid_cnt = 0;
     for (std::size_t b = 0; b < B; ++b) {
       const double raw = log_psi_curr[b] - sampler_state.log_psi_prev[b];
       if (std::isfinite(raw)) {
         fin_dlp[b] = 1;
         safe_dlp[b] = raw;
         sum_dlp += raw;
+        ++valid_cnt;
       }
     }
-    const double mean_dlp = sum_dlp / static_cast<double>(B);
+    const double mean_dlp = (valid_cnt > 0) ? (sum_dlp / static_cast<double>(valid_cnt)) : 0.0;
     core::parallel_for_walkers(
         B, base_seed ^ 0x51C0FFEEULL, step_idx * 4ULL + 0ULL,
         [&](std::size_t b, core::Arena&, core::PCG64& rng) {

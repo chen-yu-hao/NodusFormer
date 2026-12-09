@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nodusformer"
+version = "0.1.0"
+description = "NodusFormer (ferminet_cpp) Python front-end, Frozen Density Embedding (FDE), and relativistic PySCF bridges"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "numpy>=1.22",
+]
+
+[project.optional-dependencies]
+fde = ["pyscf>=2.4"]
+relativistic = ["pyscf>=2.4", "scipy>=1.10"]
+jax = ["jax>=0.4.25", "folx", "kfac-jax"]
+dev = ["pytest>=7.0", "pybind11>=2.12"]
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["nodusformer*", "nodusformer_fde*", "nodusformer_relativistic*"]
+
+[tool.pytest.ini_options]
+testpaths = [
+    "python/nodusformer/tests",
+    "python/nodusformer_relativistic/tests",
+    "tests",
+]

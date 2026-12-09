@@ -1,4 +1,4 @@
-#!/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3
+#!/usr/bin/env python3
 """Generate IEEE-754 float64 golden reference test cases for NodusFormer C++/CUDA parity."""
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 os.environ.setdefault("JAX_ENABLE_X64", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for p in (str(REPO_ROOT / "python"), "/data2/lyl/VMC/ferminet"):
-  if p not in sys.path:
+for p in (str(REPO_ROOT / "python"), os.environ.get("FERMINET_ROOT", "")):
+  if p and p not in sys.path:
     sys.path.insert(0, p)
 
 import jax

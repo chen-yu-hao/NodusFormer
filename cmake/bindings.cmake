@@ -40,11 +40,8 @@ endif()
 # ------------------------------------------------------------------------------
 option(FERMINET_BUILD_PYTHON "Build the ferminet_cpp pybind11 Python extension" ON)
 if(NOT DEFINED FERMINET_PYTHON_EXECUTABLE)
-  if(EXISTS "/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3")
-    set(_default_py3 "/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3")
-  else()
-    find_program(_default_py3 NAMES python3 python PATHS "$ENV{CONDA_PREFIX}/bin")
-  endif()
+  find_program(_default_py3 NAMES python3 python
+               PATHS "$ENV{VIRTUAL_ENV}/bin" "$ENV{CONDA_PREFIX}/bin")
   set(FERMINET_PYTHON_EXECUTABLE "${_default_py3}"
       CACHE FILEPATH "Python interpreter whose ABI the extension targets")
 endif()
@@ -59,11 +56,11 @@ if(FERMINET_BUILD_PYTHON AND FERMINET_PYTHON_EXECUTABLE AND EXISTS "${FERMINET_P
     OUTPUT_VARIABLE _py_pb11_inc OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
   find_path(FERMINET_PYBIND11_DIR NAMES pybind11/pybind11.h
     PATHS "${_py_pb11_inc}"
+          "$ENV{VIRTUAL_ENV}/include"
           "$ENV{CONDA_PREFIX}/include"
-          "/home/lyl/anaconda3/pkgs/pybind11-global-2.13.6-pyh217bc35_3/include"
           "${FERMINET_PYBIND11_INCLUDE_DIR}"
-          "/usr/include"
           "/usr/local/include"
+          "/usr/include"
     NO_DEFAULT_PATH)
   if(_py_rc EQUAL 0 AND FERMINET_PYBIND11_DIR)
     string(REPLACE "\n" ";" _py_info "${_py_info}")
@@ -80,8 +77,11 @@ if(FERMINET_BUILD_PYTHON AND FERMINET_PYTHON_EXECUTABLE AND EXISTS "${FERMINET_P
       string(REGEX MATCH "#define PYBIND11_VERSION_MINOR ([0-9]+)" _ "${_pb11_common}")
       set(_pb_min "${CMAKE_MATCH_1}")
       if(_pb_maj EQUAL 2 AND _pb_min LESS 12)
+        set(_bad_pb11_dir "${FERMINET_PYBIND11_DIR}")
+        unset(FERMINET_PYBIND11_DIR CACHE)
+        unset(FERMINET_PYBIND11_INCLUDE_DIR CACHE)
         message(FATAL_ERROR
-          "NumPy ${_np_major}.x requires pybind11 >= 2.12 (found ${_pb_maj}.${_pb_min} in ${FERMINET_PYBIND11_DIR}). "
+          "NumPy ${_np_major}.x requires pybind11 >= 2.12 (found ${_pb_maj}.${_pb_min} in ${_bad_pb11_dir}). "
           "Install a compatible pybind11 in Python (`${FERMINET_PYTHON_EXECUTABLE} -m pip install 'pybind11>=2.12'`) "
           "or pass -DFERMINET_PYBIND11_DIR=/path/to/pybind11/include.")
       endif()

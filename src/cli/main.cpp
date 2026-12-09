@@ -35,7 +35,7 @@ void print_usage() {
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
       "  --gpu-workspace-mib=N  per-chunk scratch target (default: automatic from available VRAM)\n"
       "  --gpu=ID             CUDA device ordinal (default 0)\n"
-      "  --precision=PREC     fp32|fp64|tf32 for CUDA execution (default fp32)\n"
+      "  --precision=PREC     fp32|pedantic_fp32|fp64|tf32 for CUDA execution (default fp32)\n"
       "  --seed=N             master RNG seed (default 42)\n"
       "  --threads=N          OpenMP CPU walker threads (default: OMP_NUM_THREADS / all)\n"
       "  --steps=N            training steps (default: optim.iterations)\n"

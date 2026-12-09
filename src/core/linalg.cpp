@@ -6,8 +6,16 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <vector>
+
+#if defined(__linux__) && !defined(FERMINET_USE_MKL)
+#include <dlfcn.h>
+#endif
+#ifdef FERMINET_HAS_OPENMP
+#include <omp.h>
+#endif
 
 #if defined(FERMINET_HAS_MKL_H)
 #include <mkl_cblas.h>
@@ -99,14 +107,103 @@ inline void copy_from_contiguous(const double* src, MatrixView<double> dst) noex
 
 }  // namespace
 
+#if defined(__linux__) && !defined(FERMINET_USE_MKL)
+namespace {
+
+struct OpenBlasControl {
+  using GetFn = int (*)();
+  using SetFn = void (*)(int);
+  GetFn get_fn = nullptr;
+  SetFn set_fn = nullptr;
+  std::mutex mu;
+  int single_depth = 0;
+  int saved_threads = 1;
+
+  OpenBlasControl() noexcept {
+    get_fn = reinterpret_cast<GetFn>(dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
+    set_fn = reinterpret_cast<SetFn>(dlsym(RTLD_DEFAULT, "openblas_set_num_threads"));
+  }
+};
+
+OpenBlasControl& openblas_control() noexcept {
+  static OpenBlasControl ctrl;
+  return ctrl;
+}
+
+}  // namespace
+#endif
+
 int set_blas_threads_local(int num_threads) noexcept {
 #if defined(FERMINET_HAS_MKL_H)
   return mkl_set_num_threads_local(num_threads);
 #elif defined(FERMINET_USE_MKL)
   return MKL_Set_Num_Threads_Local(num_threads);
+#elif defined(__linux__)
+#ifdef FERMINET_HAS_OPENMP
+  if (omp_in_parallel()) {
+    return 1;  // Process-global OpenBLAS thread count is managed by the outer region guard
+  }
+#endif
+  auto& ctrl = openblas_control();
+  if (ctrl.get_fn != nullptr && ctrl.set_fn != nullptr && num_threads > 0) {
+    std::lock_guard<std::mutex> lk(ctrl.mu);
+    const int prev = ctrl.get_fn();
+    if (prev != num_threads) {
+      ctrl.set_fn(num_threads);
+    }
+    return prev > 0 ? prev : 1;
+  }
+  return 1;
 #else
   (void)num_threads;
   return 1;
+#endif
+}
+
+int acquire_blas_single_thread() noexcept {
+#if defined(FERMINET_HAS_MKL_H) || defined(FERMINET_USE_MKL)
+  return set_blas_threads_local(1);
+#elif defined(__linux__)
+#ifdef FERMINET_HAS_OPENMP
+  if (omp_in_parallel()) {
+    return 0;  // Managed by outer region guard; avoid toggling process-global OpenBLAS inside OMP
+  }
+#endif
+  auto& ctrl = openblas_control();
+  if (ctrl.get_fn == nullptr || ctrl.set_fn == nullptr) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lk(ctrl.mu);
+  if (ctrl.single_depth == 0) {
+    const int cur = ctrl.get_fn();
+    ctrl.saved_threads = (cur > 0) ? cur : 1;
+    if (ctrl.saved_threads != 1) {
+      ctrl.set_fn(1);
+    }
+  }
+  ++ctrl.single_depth;
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+void release_blas_single_thread(int token) noexcept {
+#if defined(FERMINET_HAS_MKL_H) || defined(FERMINET_USE_MKL)
+  (void)set_blas_threads_local(token);
+#elif defined(__linux__)
+  if (token <= 0) return;
+  auto& ctrl = openblas_control();
+  if (ctrl.set_fn == nullptr) return;
+  std::lock_guard<std::mutex> lk(ctrl.mu);
+  if (ctrl.single_depth > 0) {
+    --ctrl.single_depth;
+    if (ctrl.single_depth == 0 && ctrl.saved_threads > 1) {
+      ctrl.set_fn(ctrl.saved_threads);
+    }
+  }
+#else
+  (void)token;
 #endif
 }
 
@@ -253,6 +350,10 @@ SlogdetResult slogdet(ConstMatrixView A, Arena* scratch) {
     // Partial-pivoted 2x2 LU in registers (avoids det = a*d - b*c overflow/underflow!).
     double a00 = A(0, 0), a01 = A(0, 1);
     double a10 = A(1, 0), a11 = A(1, 1);
+    if (std::isnan(a00) || std::isnan(a01) || std::isnan(a10) || std::isnan(a11)) {
+      return SlogdetResult{std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::quiet_NaN(), -1};
+    }
     double sign = 1.0;
     if (std::abs(a10) > std::abs(a00)) {
       std::swap(a00, a10);
@@ -264,6 +365,10 @@ SlogdetResult slogdet(ConstMatrixView A, Arena* scratch) {
     }
     const double l10 = a10 / a00;
     const double u11 = std::fma(-l10, a01, a11);
+    if (std::isnan(u11)) {
+      return SlogdetResult{std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::quiet_NaN(), -1};
+    }
     if (u11 == 0.0) {
       return SlogdetResult{0.0, -std::numeric_limits<double>::infinity(), 2};
     }
@@ -316,6 +421,10 @@ SlogdetResult slogdet(ConstMatrixView A, Arena* scratch) {
       sign = -sign;
     }
     const double diag = buf[static_cast<std::size_t>(i) * N + static_cast<std::size_t>(i)];
+    if (std::isnan(diag)) {
+      return SlogdetResult{std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::quiet_NaN(), -1};
+    }
     if (diag == 0.0) {
       return SlogdetResult{0.0, -std::numeric_limits<double>::infinity(), i + 1};
     }
@@ -336,6 +445,11 @@ SlogdetResult slogdet_and_inv(ConstMatrixView A, MatrixView<double> A_inv, Arena
   }
   if (N == 1) {
     const double v = A(0, 0);
+    if (std::isnan(v)) {
+      A_inv(0, 0) = std::numeric_limits<double>::quiet_NaN();
+      return SlogdetResult{std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::quiet_NaN(), -1};
+    }
     if (v == 0.0) {
       A_inv(0, 0) = std::numeric_limits<double>::quiet_NaN();
       return SlogdetResult{0.0, -std::numeric_limits<double>::infinity(), 1};
@@ -346,6 +460,14 @@ SlogdetResult slogdet_and_inv(ConstMatrixView A, MatrixView<double> A_inv, Arena
   if (N == 2) {
     const double orig00 = A(0, 0), orig01 = A(0, 1);
     const double orig10 = A(1, 0), orig11 = A(1, 1);
+    if (std::isnan(orig00) || std::isnan(orig01) || std::isnan(orig10) || std::isnan(orig11)) {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      A_inv(0, 0) = qnan;
+      A_inv(0, 1) = qnan;
+      A_inv(1, 0) = qnan;
+      A_inv(1, 1) = qnan;
+      return SlogdetResult{qnan, qnan, -1};
+    }
     double a00 = orig00, a01 = orig01;
     double a10 = orig10, a11 = orig11;
     double sign = 1.0;
@@ -361,6 +483,14 @@ SlogdetResult slogdet_and_inv(ConstMatrixView A, MatrixView<double> A_inv, Arena
     }
     const double l10 = a10 / a00;
     const double u11 = std::fma(-l10, a01, a11);
+    if (std::isnan(u11)) {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      A_inv(0, 0) = qnan;
+      A_inv(0, 1) = qnan;
+      A_inv(1, 0) = qnan;
+      A_inv(1, 1) = qnan;
+      return SlogdetResult{qnan, qnan, -1};
+    }
     if (u11 == 0.0) {
       return SlogdetResult{0.0, -std::numeric_limits<double>::infinity(), 2};
     }
@@ -468,6 +598,10 @@ SlogdetResult slogdet_and_inv(ConstMatrixView A, MatrixView<double> A_inv, Arena
       sign = -sign;
     }
     const double diag = buf[static_cast<std::size_t>(i) * N + static_cast<std::size_t>(i)];
+    if (std::isnan(diag)) {
+      return SlogdetResult{std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::quiet_NaN(), -1};
+    }
     if (diag == 0.0) {
       return SlogdetResult{0.0, -std::numeric_limits<double>::infinity(), i + 1};
     }

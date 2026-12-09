@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
+#include <vector>
 
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/runtime.hpp"
@@ -1137,23 +1139,61 @@ template <typename T>
 bool can_use_panel_blocked_lu(CudaContext& ctx, std::size_t ne) {
   constexpr int kNB = std::is_same_v<T, float> ? 32 : 16;
   const std::size_t smem_need = ne * static_cast<std::size_t>(kNB + 1) * sizeof(T);
-  const std::size_t def_smem = ctx.props().shared_mem_per_block;
-  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  if (smem_need <= def_smem) return true;
-  if (smem_need > max_smem) return false;
+  ctx.bind_device();
 
-  static int s_configured_max = 0;
-  if (static_cast<int>(smem_need) <= s_configured_max) return true;
+  static std::mutex s_mu;
+  static std::vector<int> s_configured_per_dev;
+  static std::vector<std::size_t> s_static_smem_per_dev;
+  static std::vector<bool> s_probed_per_dev;
+
+  const std::size_t dev = static_cast<std::size_t>(std::max(ctx.device_id(), 0));
+  std::size_t static_smem = 1024;  // Safe conservative bound if already capturing before first probe
+  bool probed = false;
+  int configured_dyn = 0;
+  {
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (dev < s_probed_per_dev.size() && s_probed_per_dev[dev]) {
+      probed = true;
+      static_smem = s_static_smem_per_dev[dev];
+      configured_dyn = s_configured_per_dev[dev];
+    }
+  }
 
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
   FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-  if (cap_st != cudaStreamCaptureStatusNone) {
-    return false;
+
+  if (!probed && cap_st == cudaStreamCaptureStatusNone) {
+    cudaFuncAttributes attr{};
+    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, panel_lu_and_u12_smem_kernel<T, kNB>));
+    std::lock_guard<std::mutex> lk(s_mu);
+    if (dev >= s_probed_per_dev.size()) {
+      s_probed_per_dev.resize(dev + 1, false);
+      s_static_smem_per_dev.resize(dev + 1, 0);
+      s_configured_per_dev.resize(dev + 1, 0);
+    }
+    s_static_smem_per_dev[dev] = attr.sharedSizeBytes;
+    s_probed_per_dev[dev] = true;
+    static_smem = attr.sharedSizeBytes;
+    configured_dyn = s_configured_per_dev[dev];
   }
-  FERMINET_CUDA_CHECK(cudaFuncSetAttribute(panel_lu_and_u12_smem_kernel<T, kNB>,
-                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                           static_cast<int>(smem_need)));
-  s_configured_max = static_cast<int>(smem_need);
+
+  const std::size_t def_total = ctx.props().shared_mem_per_block;
+  const std::size_t max_total = std::max(def_total, ctx.props().shared_mem_per_block_optin);
+  const std::size_t def_dyn = (def_total > static_smem) ? (def_total - static_smem) : 0;
+  const std::size_t max_dyn = (max_total > static_smem) ? (max_total - static_smem) : 0;
+
+  if (smem_need <= def_dyn) return true;
+  if (smem_need > max_dyn) return false;
+  if (static_cast<int>(smem_need) <= configured_dyn) return true;
+  if (cap_st != cudaStreamCaptureStatusNone) return false;
+
+  std::lock_guard<std::mutex> lk(s_mu);
+  if (static_cast<int>(smem_need) > s_configured_per_dev[dev]) {
+    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(panel_lu_and_u12_smem_kernel<T, kNB>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             static_cast<int>(smem_need)));
+    s_configured_per_dev[dev] = static_cast<int>(smem_need);
+  }
   return true;
 }
 

@@ -347,7 +347,7 @@ def main() -> None:
   p.add_argument("--batch", type=int, default=1024)
   p.add_argument("--steps", type=int, default=0)
   p.add_argument("--pretrain", type=int, default=-1)
-  p.add_argument("--out", default="/data2/lyl/VMC/ferminet_cpp/tests/golden/data/gpu_convergence_rtx4090.jsonl")
+  p.add_argument("--out", default="tests/golden/data/gpu_convergence_rtx4090.jsonl")
   a = p.parse_args()
   res = run_cpp_conv(a) if a.side == "cpp" else run_jax_conv(a)
   print(json.dumps({k: v for k, v in res.items() if k != "trace"}), flush=True)

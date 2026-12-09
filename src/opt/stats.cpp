@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -360,10 +361,38 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
   std::string descr = "<f8";
   const std::size_t dpos = hdr_str.find("descr");
   if (dpos != std::string::npos) {
-    const std::size_t q1 = hdr_str.find_first_of("'\"", dpos + 6);
-    const std::size_t q2 = hdr_str.find_first_of("'\"", q1 + 1);
+    const std::size_t col = hdr_str.find(':', dpos + 5);
+    const std::size_t q1 =
+        (col != std::string::npos) ? hdr_str.find_first_of("'\"", col + 1) : std::string::npos;
+    const std::size_t q2 =
+        (q1 != std::string::npos) ? hdr_str.find_first_of("'\"", q1 + 1) : std::string::npos;
     if (q1 != std::string::npos && q2 != std::string::npos) {
       descr = hdr_str.substr(q1 + 1, q2 - q1 - 1);
+    }
+  }
+  if (!descr.empty() && descr[0] == '>') {
+    throw std::runtime_error("Big-endian .npy dtype descr is not supported: " + descr);
+  }
+  const std::string dtype_body =
+      (!descr.empty() && (descr[0] == '<' || descr[0] == '|' || descr[0] == '='))
+          ? descr.substr(1)
+          : descr;
+
+  // Parse `'fortran_order'`:
+  bool fortran_order = false;
+  const std::size_t fpos = hdr_str.find("fortran_order");
+  if (fpos != std::string::npos) {
+    const std::size_t col = hdr_str.find(':', fpos);
+    if (col != std::string::npos) {
+      std::size_t vpos = col + 1;
+      while (vpos < hdr_str.size() && std::isspace(static_cast<unsigned char>(hdr_str[vpos]))) {
+        ++vpos;
+      }
+      if (hdr_str.compare(vpos, 4, "True") == 0) {
+        fortran_order = true;
+      } else if (hdr_str.compare(vpos, 5, "False") != 0) {
+        throw std::runtime_error("Invalid fortran_order value in .npy header");
+      }
     }
   }
 
@@ -372,7 +401,7 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
   const std::size_t spos = hdr_str.find("shape");
   if (spos != std::string::npos) {
     const std::size_t lp = hdr_str.find('(', spos);
-    const std::size_t rp = hdr_str.find(')', lp);
+    const std::size_t rp = (lp != std::string::npos) ? hdr_str.find(')', lp) : std::string::npos;
     if (lp != std::string::npos && rp != std::string::npos) {
       const std::string tup = hdr_str.substr(lp + 1, rp - lp - 1);
       std::size_t idx = 0;
@@ -389,31 +418,70 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
   if (shape.empty()) {
     shape.push_back(1);  // Scalar 0D array -> `[1]`
   }
+  if (shape.size() > core::kMaxTensorRank) {
+    throw std::runtime_error("Unsupported .npy rank > 6 (" + std::to_string(shape.size()) + ")");
+  }
 
-  core::Tensor<double> out(shape, true);
-  const std::size_t count = out.size();
+  core::Tensor<double> raw_out(shape, true);
+  const std::size_t count = raw_out.size();
   const std::uint8_t* payload = bytes + hdr_offset + hdr_len;
   const std::size_t avail = num_bytes - (hdr_offset + hdr_len);
 
-  if (descr.find("f8") != std::string::npos) {
-    if (avail < count * sizeof(double)) throw std::runtime_error("Truncated <f8 .npy payload");
-    std::memcpy(out.data(), payload, count * sizeof(double));
-  } else if (descr.find("f4") != std::string::npos) {
-    if (avail < count * sizeof(float)) throw std::runtime_error("Truncated <f4 .npy payload");
-    const auto* fp = reinterpret_cast<const float*>(payload);
-    for (std::size_t i = 0; i < count; ++i) out[i] = static_cast<double>(fp[i]);
-  } else if (descr.find("i8") != std::string::npos) {
-    if (avail < count * sizeof(std::int64_t)) throw std::runtime_error("Truncated <i8 .npy payload");
-    const auto* ip = reinterpret_cast<const std::int64_t*>(payload);
-    for (std::size_t i = 0; i < count; ++i) out[i] = static_cast<double>(ip[i]);
-  } else if (descr.find("i4") != std::string::npos) {
-    if (avail < count * sizeof(std::int32_t)) throw std::runtime_error("Truncated <i4 .npy payload");
-    const auto* ip = reinterpret_cast<const std::int32_t*>(payload);
-    for (std::size_t i = 0; i < count; ++i) out[i] = static_cast<double>(ip[i]);
+  auto decode_elements = [&](auto type_tag, const char* err_msg) {
+    using SrcT = decltype(type_tag);
+    if (count > avail / sizeof(SrcT)) throw std::runtime_error(err_msg);
+    double* dst = raw_out.data();
+    for (std::size_t i = 0; i < count; ++i) {
+      SrcT v{};
+      std::memcpy(&v, payload + i * sizeof(SrcT), sizeof(SrcT));
+      dst[i] = static_cast<double>(v);
+    }
+  };
+
+  if (dtype_body == "f8") {
+    if (count > avail / sizeof(double)) throw std::runtime_error("Truncated <f8 .npy payload");
+    if (count > 0) std::memcpy(raw_out.data(), payload, count * sizeof(double));
+  } else if (dtype_body == "f4") {
+    decode_elements(float{}, "Truncated <f4 .npy payload");
+  } else if (dtype_body == "i8") {
+    decode_elements(std::int64_t{}, "Truncated <i8 .npy payload");
+  } else if (dtype_body == "u8") {
+    decode_elements(std::uint64_t{}, "Truncated <u8 .npy payload");
+  } else if (dtype_body == "i4") {
+    decode_elements(std::int32_t{}, "Truncated <i4 .npy payload");
+  } else if (dtype_body == "u4") {
+    decode_elements(std::uint32_t{}, "Truncated <u4 .npy payload");
+  } else if (dtype_body == "b1" || dtype_body == "u1") {
+    decode_elements(std::uint8_t{}, "Truncated byte/bool .npy payload");
   } else {
     throw std::runtime_error("Unsupported .npy dtype descr: " + descr);
   }
-  return out;
+
+  if (!fortran_order || shape.size() <= 1 || count == 0) {
+    return raw_out;
+  }
+
+  // Convert Fortran column-major payload to C row-major `Tensor<double>`:
+  const std::size_t rank = shape.size();
+  std::array<std::size_t, core::kMaxTensorRank> f_strides{};
+  f_strides[0] = 1;
+  for (std::size_t d = 1; d < rank; ++d) {
+    f_strides[d] = f_strides[d - 1] * shape[d - 1];
+  }
+  core::Tensor<double> c_out(shape, false);
+  const double* src = raw_out.data();
+  double* dst = c_out.data();
+  for (std::size_t c_idx = 0; c_idx < count; ++c_idx) {
+    std::size_t rem = c_idx;
+    std::size_t f_idx = 0;
+    for (std::size_t d = rank; d-- > 0;) {
+      const std::size_t coord = (shape[d] > 0) ? (rem % shape[d]) : 0;
+      rem = (shape[d] > 0) ? (rem / shape[d]) : 0;
+      f_idx += coord * f_strides[d];
+    }
+    dst[c_idx] = src[f_idx];
+  }
+  return c_out;
 }
 
 NpyStreamAppender::NpyStreamAppender(const std::string& path,
