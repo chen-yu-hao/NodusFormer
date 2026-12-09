@@ -1204,6 +1204,150 @@ void test_config_checkpoint_and_stats() {
   }
   REQUIRE_TRUE(rejected, "Validate mixed-case LapNet dimensions");
 
+  // 8b-2. FiR-NodusFormer preset, dense_steps null vs [], JSON round-trip & validation:
+  {
+    FermiNetConfig fir = presets::make_ch4();
+    presets::apply_fir_nodusformer_preset(fir);
+    REQUIRE_TRUE(fir.network.network_type == "fir_nodusformer" && fir.network.full_det &&
+                     fir.network.rescale_inputs && fir.network.jastrow == "simple_ee",
+                 "apply_fir_nodusformer_preset defaults");
+    fir.validate(1);
+
+    for (const std::string value : {"[]", "null", "[1, 3]"}) {
+      fir.apply_cli_override("network.fir_nodusformer.dense_steps=" + value);
+      const auto rt = FermiNetConfig::from_json(fir.to_json());
+      REQUIRE_TRUE(rt.network.fir_nodusformer.dense_steps == fir.network.fir_nodusformer.dense_steps,
+                   "FiR-NodusFormer dense_steps round-trip");
+      REQUIRE_TRUE(rt.network.fir_nodusformer.dense_steps.has_value() == (value != "null"),
+                   "FiR-NodusFormer auto (null) vs explicit ([]) dense_steps distinguishable");
+    }
+
+    fir.apply_cli_override("--config.network.fir_nodusformer.ee_cutoff=4.5");
+    fir.apply_cli_override("--config.network.fir_nodusformer.en_cutoff=15.0");
+    fir.apply_cli_override("--config.network.fir_nodusformer.envelope_cutoff=12.0");
+    fir.apply_cli_override("--config.network.fir_nodusformer.jastrow_cutoff=6.0");
+    fir.apply_cli_override("--config.network.fir_nodusformer.max_ee_neighbors=32");
+    fir.apply_cli_override("--config.network.fir_nodusformer.max_en_neighbors=16");
+    fir.apply_cli_override("--config.network.fir_nodusformer.use_register_jastrow=true");
+    fir.apply_cli_override("--config.network.fir_nodusformer.num_registers=8");
+    fir.apply_cli_override("--config.network.fir_nodusformer.register_dim=12");
+    fir.apply_cli_override("--config.network.fir_nodusformer.register_mlp_dim=64");
+    fir.apply_cli_override("--config.network.fir_nodusformer.mlp_hidden_dims=[128, 128]");
+    fir.validate(1);
+    const FermiNetConfig fir_rt = FermiNetConfig::from_json(fir.to_json());
+    REQUIRE_NEAR(fir_rt.network.fir_nodusformer.ee_cutoff, 4.5, 1e-12, "fir ee_cutoff round-trip");
+    REQUIRE_NEAR(fir_rt.network.fir_nodusformer.en_cutoff, 15.0, 1e-12, "fir en_cutoff round-trip");
+    REQUIRE_NEAR(fir_rt.network.fir_nodusformer.envelope_cutoff, 12.0, 1e-12, "fir envelope_cutoff round-trip");
+    REQUIRE_NEAR(fir_rt.network.fir_nodusformer.jastrow_cutoff, 6.0, 1e-12, "fir jastrow_cutoff round-trip");
+    REQUIRE_TRUE(fir_rt.network.fir_nodusformer.max_ee_neighbors == 32 &&
+                     fir_rt.network.fir_nodusformer.max_en_neighbors == 16 &&
+                     fir_rt.network.fir_nodusformer.use_register_jastrow &&
+                     fir_rt.network.fir_nodusformer.num_registers == 8 &&
+                     fir_rt.network.fir_nodusformer.register_dim == 12 &&
+                     fir_rt.network.fir_nodusformer.register_mlp_dim == 64 &&
+                     fir_rt.network.fir_nodusformer.mlp_hidden_dims == std::vector<int>({128, 128}),
+                 "FiR-NodusFormer fields JSON round-trip");
+
+    // Non-positive en/envelope/jastrow cutoffs disable/inherit cleanly, and 0 neighbor caps are valid:
+    {
+      FermiNetConfig ok = fir_rt;
+      ok.network.network_type = "FiR_NodusFormer";
+      ok.network.fir_nodusformer.en_cutoff = 0.0;
+      ok.network.fir_nodusformer.envelope_cutoff = -1.0;
+      ok.network.fir_nodusformer.jastrow_cutoff = 0.0;
+      ok.network.fir_nodusformer.max_ee_neighbors = 0;
+      ok.network.fir_nodusformer.max_en_neighbors = 0;
+      ok.network.fir_nodusformer.use_register_jastrow = false;
+      ok.network.fir_nodusformer.num_registers = 0;
+      ok.validate(1);
+      ok.network.network_type = "fire_nodusformer";
+      ok.validate(1);
+    }
+
+    auto expect_invalid = [&](const FermiNetConfig& bad, const char* msg) {
+      bool threw = false;
+      try {
+        bad.validate(1);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      REQUIRE_TRUE(threw, msg);
+    };
+
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.ee_cutoff = 0.0;
+      expect_invalid(bad, "FiR-NodusFormer must reject ee_cutoff == 0");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.ee_cutoff = -1.0;
+      expect_invalid(bad, "FiR-NodusFormer must reject ee_cutoff < 0");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.ee_cutoff = std::numeric_limits<double>::quiet_NaN();
+      expect_invalid(bad, "FiR-NodusFormer must reject NaN ee_cutoff");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.en_cutoff = std::numeric_limits<double>::infinity();
+      expect_invalid(bad, "FiR-NodusFormer must reject non-finite en_cutoff");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.max_ee_neighbors = -1;
+      expect_invalid(bad, "FiR-NodusFormer must reject negative max_ee_neighbors");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.dense_steps = std::vector<int>{0};
+      expect_invalid(bad, "FiR-NodusFormer must reject dense_steps == 0");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.dense_steps = std::vector<int>{bad.network.fir_nodusformer.num_layers};
+      expect_invalid(bad, "FiR-NodusFormer must reject dense_steps >= num_layers");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.fir_nodusformer.use_register_jastrow = true;
+      bad.network.fir_nodusformer.num_registers = 0;
+      expect_invalid(bad, "FiR-NodusFormer must reject num_registers == 0 when register Jastrow enabled");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.full_det = false;
+      expect_invalid(bad, "FiR-NodusFormer must reject full_det == false");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.complex_output = true;
+      expect_invalid(bad, "FiR-NodusFormer must reject complex_output == true");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.spinor = true;
+      expect_invalid(bad, "FiR-NodusFormer must reject spinor == true");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.jastrow = "spatial_ee";
+      expect_invalid(bad, "FiR-NodusFormer must reject spatial_ee jastrow");
+    }
+    {
+      FermiNetConfig bad = fir_rt;
+      bad.network.envelope = "sto";
+      expect_invalid(bad, "FiR-NodusFormer must reject pre-orbital STO envelope");
+    }
+    {
+      FermiNetConfig bad = presets::make_heg(2, 2, 1.0);
+      presets::apply_fir_nodusformer_preset(bad);
+      bad.network.envelope = "null";
+      expect_invalid(bad, "FiR-NodusFormer must reject PBC systems");
+    }
+  }
+
   // 8c. `init_electrons` Hund's-rule spin assignment + PBC wrapping:
   {
     core::PCG64 rng(42);

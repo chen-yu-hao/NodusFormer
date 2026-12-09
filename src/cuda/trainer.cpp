@@ -13,6 +13,7 @@
 #include "ferminet/core/rng.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/fir_nodusformer.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/opt/checkpoint.hpp"
@@ -232,6 +233,18 @@ GpuAnchorSpec<U> convert_cpu_ref_to_gpu_anchor(
         ctx, sys, fn, std::max<std::size_t>(n_cache, 64),
         seed + 1000ULL + idx, 256, 300, 10, 0.35, /*use_harmonic_nuclear_scale=*/true, "gpu_frozen_nodusformer");
     return GpuAnchorSpec<U>::from_frozen_nn(ctx, gnf, penalty_lambda, std::move(cache), nm);
+  }
+  if (const auto* fnfwf = dynamic_cast<const net::FirNodusFormerWavefunction*>(ref.get())) {
+    auto gfnf = std::make_shared<GpuFirNodusFormer<U>>(ctx, *fnfwf);
+    owners_out.push_back(gfnf);
+    const GpuWavefunction<U>* ptr = gfnf.get();
+    GpuLogPsiBatchFn<U> fn = [ptr](CudaContext& c, std::size_t B, const U* d_R, U* d_s, U* d_la) {
+      ptr->eval_log_psi_batch(c, B, d_R, d_s, d_la);
+    };
+    auto cache = sample_gpu_anchor_cache<U>(
+        ctx, sys, fn, std::max<std::size_t>(n_cache, 64),
+        seed + 1000ULL + idx, 256, 300, 10, 0.35, /*use_harmonic_nuclear_scale=*/true, "gpu_frozen_fir_nodusformer");
+    return GpuAnchorSpec<U>::from_frozen_nn(ctx, gfnf, penalty_lambda, std::move(cache), nm);
   }
   if (const auto* pwf = dynamic_cast<const net::PsiformerWavefunction*>(ref.get())) {
     auto gpsi = std::make_shared<GpuPsiformer<U>>(ctx, *pwf);
@@ -493,18 +506,20 @@ void GpuTrainer<T>::build_wavefunction() {
   const std::string ntype = lower(nc.network_type);
   const bool psiformer = (ntype == "psiformer");
   const bool nodusformer = (ntype == "nodusformer" || ntype == "fast_psiformer_lowrank");
+  const bool fir_nodusformer = (ntype == "fir_nodusformer" || ntype == "fire_nodusformer");
   net::JastrowKind jkind = net::JastrowKind::kNone;
-  if (use_spinor && nodusformer) {
+  if (use_spinor && (nodusformer || fir_nodusformer)) {
     throw std::invalid_argument(
-        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not 'nodusformer'");
+        "2-component spinor wavefunctions support 'psiformer' or 'ferminet' backbones, not '" +
+        nc.network_type + "'");
   }
   if (jas == "spatial_ee") {
-    if (nodusformer) {
+    if (nodusformer || fir_nodusformer) {
       throw std::invalid_argument(
-          "network.jastrow='spatial_ee' is not supported with NodusFormer; use 'simple_ee' or 'none'");
+          "network.jastrow='spatial_ee' is not supported with NodusFormer/FiR-NodusFormer; use 'simple_ee' or 'none'");
     }
     jkind = net::JastrowKind::kSpatialEE;
-  } else if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer))) {
+  } else if (jas == "simple_ee" || (jas == "default" && (psiformer || nodusformer || fir_nodusformer))) {
     jkind = net::JastrowKind::kSimpleEE;
   }
 
@@ -632,6 +647,45 @@ void GpuTrainer<T>::build_wavefunction() {
       auto cpu_nf = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
       cpu_wf_init_ = cpu_nf;
       base_wf_ = std::make_shared<GpuNodusFormer<T>>(ctx_, *cpu_nf);
+    } else if (fir_nodusformer) {
+      net::FirNodusFormerConfig fnf;
+      fnf.determinants = static_cast<std::size_t>(nc.determinants);
+      fnf.states = states_cfg;
+      fnf.bias_orbitals = nc.bias_orbitals;
+      fnf.feature_layer = feat;
+      fnf.envelope = env;
+      fnf.jastrow = jkind;
+      fnf.num_layers = static_cast<std::size_t>(nc.fir_nodusformer.num_layers);
+      fnf.embed_dim = static_cast<std::size_t>(nc.fir_nodusformer.embed_dim);
+      fnf.num_heads = static_cast<std::size_t>(nc.fir_nodusformer.num_heads);
+      fnf.heads_dim = static_cast<std::size_t>(nc.fir_nodusformer.heads_dim);
+      fnf.qk_dim = static_cast<std::size_t>(nc.fir_nodusformer.qk_dim);
+      fnf.mlp_hidden_dims.assign(nc.fir_nodusformer.mlp_hidden_dims.begin(),
+                                 nc.fir_nodusformer.mlp_hidden_dims.end());
+      if (nc.fir_nodusformer.dense_steps) {
+        const auto& steps = *nc.fir_nodusformer.dense_steps;
+        fnf.dense_steps.emplace(steps.begin(), steps.end());
+      }
+      fnf.use_layer_norm = nc.fir_nodusformer.use_layer_norm;
+      fnf.lowrank_rank = static_cast<std::size_t>(nc.fir_nodusformer.lowrank_rank);
+      fnf.use_neural_pair_jastrow = nc.fir_nodusformer.use_neural_pair_jastrow;
+      fnf.pair_jastrow_ctx_dim = static_cast<std::size_t>(nc.fir_nodusformer.pair_jastrow_ctx_dim);
+      fnf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.fir_nodusformer.pair_jastrow_hidden_dim);
+      fnf.pair_jastrow_scale = nc.fir_nodusformer.pair_jastrow_scale;
+      fnf.pair_jastrow_r0 = nc.fir_nodusformer.pair_jastrow_r0;
+      fnf.ee_cutoff = nc.fir_nodusformer.ee_cutoff;
+      fnf.en_cutoff = nc.fir_nodusformer.en_cutoff;
+      fnf.envelope_cutoff = nc.fir_nodusformer.envelope_cutoff;
+      fnf.jastrow_cutoff = nc.fir_nodusformer.jastrow_cutoff;
+      fnf.max_ee_neighbors = static_cast<std::size_t>(nc.fir_nodusformer.max_ee_neighbors);
+      fnf.max_en_neighbors = static_cast<std::size_t>(nc.fir_nodusformer.max_en_neighbors);
+      fnf.use_register_jastrow = nc.fir_nodusformer.use_register_jastrow;
+      fnf.num_registers = static_cast<std::size_t>(nc.fir_nodusformer.num_registers);
+      fnf.register_dim = static_cast<std::size_t>(nc.fir_nodusformer.register_dim);
+      fnf.register_mlp_dim = static_cast<std::size_t>(nc.fir_nodusformer.register_mlp_dim);
+      auto cpu_fnf = std::make_shared<net::FirNodusFormerWavefunction>(sys_, fnf, opts_.seed);
+      cpu_wf_init_ = cpu_fnf;
+      base_wf_ = std::make_shared<GpuFirNodusFormer<T>>(ctx_, *cpu_fnf);
     } else if (psiformer) {
       net::PsiformerConfig pc;
       pc.determinants = static_cast<std::size_t>(nc.determinants);
@@ -699,7 +753,7 @@ void GpuTrainer<T>::build_wavefunction() {
     std::size_t log_psi_chunk = 4096;
     std::size_t jet_chunk = (ne >= 14) ? 128 : 256;
     std::size_t vjp_chunk = (ne >= 14) ? 128 : 256;
-    if (nodusformer) {
+    if (nodusformer || fir_nodusformer) {
       log_psi_chunk = (ne >= 150) ? 512 : ((ne >= 80) ? 1024 : 4096);
       jet_chunk = (ne >= 150) ? 64 : ((ne >= 48) ? 128 : ((ne >= 24) ? 256 : ((ne >= 14) ? 512 : 1024)));
       vjp_chunk = (ne >= 150) ? 128 : ((ne >= 48) ? 256 : ((ne >= 24) ? 512 : 1024));
@@ -1112,7 +1166,9 @@ void GpuTrainer<T>::build_optimizer() {
       d_oos_R_.resize(r_oos * D, false, ctx_.stream());
       d_oos_idx_.resize(r_oos, false, ctx_.stream());
     }
-    if (base_wf_ == wf_ && dynamic_cast<GpuNodusFormer<double>*>(wf_.get()) != nullptr &&
+    if (base_wf_ == wf_ &&
+        (dynamic_cast<GpuNodusFormer<double>*>(wf_.get()) != nullptr ||
+         dynamic_cast<GpuFirNodusFormer<double>*>(wf_.get()) != nullptr) &&
         sys_.num_electrons() > 108) {
       // The drift graph, forward graph and training arena have independent lifetimes.
       // Reserve the optimizer's whitened score matrix before sizing their walker batches.
@@ -2294,7 +2350,9 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
       auto scores = d_sub_O_.matrix_view(r, P);
       DeviceMatrixView<T> reusable_scores;
-      if (base_wf_ == wf_ && dynamic_cast<GpuNodusFormer<double>*>(wf_.get()) != nullptr &&
+      if (base_wf_ == wf_ &&
+          (dynamic_cast<GpuNodusFormer<double>*>(wf_.get()) != nullptr ||
+           dynamic_cast<GpuFirNodusFormer<double>*>(wf_.get()) != nullptr) &&
           sys_.num_electrons() > 108) {
         reusable_scores = scores;
       }
@@ -2465,7 +2523,9 @@ GpuPostConvergenceReport GpuTrainer<T>::evaluate_excited_diagnostics(std::size_t
 
     // Stage-3 exact `fp32 -> fp64` promotion (`basis_anchored_vmc.py` parity):
     std::shared_ptr<GpuWavefunction<double>> wf_f64;
-    if (const auto* cnf = dynamic_cast<const net::NodusFormerWavefunction*>(cpu_wf_init_.get())) {
+    if (const auto* cfnf = dynamic_cast<const net::FirNodusFormerWavefunction*>(cpu_wf_init_.get())) {
+      wf_f64 = std::make_shared<GpuFirNodusFormer<double>>(ctx_, *cfnf);
+    } else if (const auto* cnf = dynamic_cast<const net::NodusFormerWavefunction*>(cpu_wf_init_.get())) {
       wf_f64 = std::make_shared<GpuNodusFormer<double>>(ctx_, *cnf);
     } else if (const auto* cp = dynamic_cast<const net::PsiformerWavefunction*>(cpu_wf_init_.get())) {
       wf_f64 = std::make_shared<GpuPsiformer<double>>(ctx_, *cp);

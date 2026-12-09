@@ -114,10 +114,49 @@ def check_ekspring_benchmark():
     print('EK-SPRING continuation passed')
 
 
+def check_fir_nodusformer_caps():
+    sys = fc.SystemSpec([fc.Atom("Ar", 18, [0, 0, 0]), fc.Atom("Ar", 18, [0, 0, 2.4])], [3, 2])
+    cfg = fc.FirNodusFormerConfig()
+    cfg.num_layers = 2
+    cfg.embed_dim = 16
+    cfg.num_heads = 2
+    cfg.heads_dim = 4
+    cfg.qk_dim = 3
+    cfg.mlp_hidden_dims = [16]
+    cfg.lowrank_rank = 3
+    cfg.determinants = 2
+    cfg.ee_cutoff = 6.0
+    cfg.en_cutoff = 6.0
+    cfg.max_ee_neighbors = 1
+    cfg.max_en_neighbors = 1
+    cfg.use_register_jastrow = True
+    cfg.num_registers = 4
+    cfg.register_dim = 4
+    cfg.register_mlp_dim = 16
+    cpu = fc.FirNodusFormerWavefunction(sys, cfg, seed=42)
+    assert cpu.supports_single_electron is True
+    assert cpu.config.ee_cutoff == 6.0
+    gpu = fc.GpuFirNodusFormerF64(cpu)
+    assert gpu.ee_neighbor_cap == 1
+    assert gpu.en_neighbor_cap == 1
+    gpu.reset_overflow_fallback_count()
+    # Tightly clustered electrons force degree > 1 within ee_cutoff=6.0 -> triggers exact-CSR fallback.
+    pos = np.random.default_rng(19).normal(scale=0.35, size=(4, 15))
+    s_ref, l_ref = cpu.log_psi(pos)
+    s_gpu, l_gpu = gpu.log_psi(pos)
+    np.testing.assert_array_equal(s_gpu, s_ref)
+    np.testing.assert_allclose(l_gpu, l_ref, rtol=2e-8, atol=2e-8)
+    assert gpu.overflow_fallback_count >= 1
+    gpu.reset_overflow_fallback_count()
+    assert gpu.overflow_fallback_count == 0
+    print('FiR-NodusFormer caps & overflow fallback passed')
+
+
 if __name__ == '__main__':
     check_large_nodusformer_slater()
     check_lapnet_fp32_energy()
     check_ekspring_benchmark()
+    check_fir_nodusformer_caps()
     for precision in ('F32', 'F64'):
         check('FermiNet', 33, dict(hidden_dims=[(48, 8)], determinants=2), precision)
         check('Psiformer', 33, dict(num_layers=1, num_heads=2, heads_dim=24, mlp_hidden_dims=[48],
@@ -125,3 +164,8 @@ if __name__ == '__main__':
         check('LapNet', 5, dict(num_layers=2, num_heads=2, heads_dim=4, determinants=2, use_layer_norm=True), precision)
         check('NodusFormer', 5, dict(num_layers=2, num_heads=2, heads_dim=4, qk_dim=3, embed_dim=16,
                                       mlp_hidden_dims=[16], lowrank_rank=3, determinants=2), precision)
+        check('FirNodusFormer', 5, dict(num_layers=2, num_heads=2, heads_dim=4, qk_dim=3, embed_dim=16,
+                                        mlp_hidden_dims=[16], lowrank_rank=3, determinants=2,
+                                        ee_cutoff=3.5, en_cutoff=6.0, max_ee_neighbors=2,
+                                        max_en_neighbors=1, use_register_jastrow=True,
+                                        num_registers=4, register_dim=4, register_mlp_dim=16), precision)

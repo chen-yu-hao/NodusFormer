@@ -1,4 +1,4 @@
-// ferminet_cli: standalone C++ FermiNet / Psiformer / NodusFormer VMC driver (CPU AVX-512 & CUDA GPU).
+// ferminet_cli: standalone C++ FermiNet / Psiformer / NodusFormer / FiR-NodusFormer VMC driver (CPU AVX-512 & CUDA GPU).
 //
 //   ferminet_cli --preset=he --device=cuda --precision=fp32 --config.batch_size=1024 --steps=500
 //   ferminet_cli --config=run.json --device=cpu --config.optim.optimizer=spring --threads=56
@@ -31,7 +31,7 @@ void print_usage() {
       "  --preset=NAME        he|li|be|c|n|o|ne|h2|lih|n2|ch4|h4|c_ccecp|atom|diatomic|...\n"
       "  --config=FILE        JSON config (partial overrides on top of defaults/preset)\n"
       "  --config.a.b=VALUE   dotted-key override (e.g. --config.optim.optimizer=spring)\n"
-      "  --network=NAME       select the wavefunction architecture (e.g. lapnet)\n"
+      "  --network=NAME       select the wavefunction architecture (ferminet|psiformer|lapnet|nodusformer|fir_nodusformer)\n"
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
       "  --gpu-workspace-mib=N  per-chunk scratch target (default: automatic from available VRAM)\n"
       "  --gpu=ID             CUDA device ordinal (default 0)\n"
