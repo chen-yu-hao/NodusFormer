@@ -1790,6 +1790,141 @@ int main() {
   // 6) Stage 3b Lean JetTape reuse across Track B2 HM/TM/tiled/noLN/cross-stream paths
   verify_checkpoint_reuse_suite(ctx);
 
+  // 7) Wide head-dim (`heads_dim > 16`: 24, 32, 48, 64, 96) cooperative Attention Jet parity
+  //    (Token-Major + Plane-Major + ne=1 + Lean JetTape reuse across `grid.z` slabs & `saved_out0`).
+  {
+    SystemSpec ne2_20e;
+    ne2_20e.ndim = 3;
+    ne2_20e.atoms = {
+        Atom("Ne", 10, {0.0, 0.0, -1.5}),
+        Atom("Ne", 10, {0.0, 0.0, +1.5}),
+    };
+    ne2_20e.nspins = {10, 10};
+
+    auto check_wide_hd_impl = [&](auto tag_type, const SystemSpec& sys_in, std::size_t qk,
+                                  std::size_t hd, EnvelopeKind env_kind, double tol,
+                                  const char* prec, const char* layout_tag) {
+      using T = decltype(tag_type);
+      NodusFormerConfig cfg;
+      cfg.determinants = 4;
+      cfg.num_layers = 4;
+      cfg.embed_dim = 32;
+      cfg.num_heads = 2;
+      cfg.qk_dim = qk;
+      cfg.heads_dim = hd;
+      cfg.mlp_hidden_dims = {32};
+      cfg.dense_steps = {1, 3};
+      cfg.use_layer_norm = true;
+      cfg.lowrank_rank = (sys_in.num_electrons() == 1) ? 1 : 4;
+      cfg.use_neural_pair_jastrow = false;
+      cfg.jastrow = JastrowKind::kNone;
+      cfg.envelope.kind = env_kind;
+
+      const std::size_t B = 4;
+      const std::size_t N = sys_in.num_electrons();
+      const std::size_t D = 3 * N;
+      core::Arena arena(32 * 1024 * 1024);
+
+      NodusFormerWavefunction cpu_wf(sys_in, cfg, 42);
+      std::vector<double> params(cpu_wf.params_data(),
+                                 cpu_wf.params_data() + cpu_wf.num_params());
+      std::vector<double> h_R = make_walkers(sys_in, B, 2026);
+      if constexpr (std::is_same_v<T, float>) {
+        quantize_to_fp32(params);
+        cpu_wf.set_params(params.data());
+        quantize_to_fp32(h_R);
+      }
+      GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+      const auto h_R_T = cast_vec<T>(h_R);
+      DeviceBuffer<T> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+      d_R.upload(h_R_T.data(), B * D, ctx.stream());
+      gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      const auto gl = download_as_double(ctx, d_l);
+      const auto gg = download_as_double(ctx, d_g);
+      const auto glap = download_as_double(ctx, d_lap);
+
+      std::vector<double> cl(B), cg(B * D), clap(B);
+      for (std::size_t b = 0; b < B; ++b) {
+        const JetEvalResult jr =
+            cpu_wf.eval_jet(core::ConstMatrixView(h_R.data() + b * D, N, 3), cg.data() + b * D,
+                            nullptr, arena);
+        cl[b] = jr.psi.log_abs;
+        clap[b] = jr.lap_log_abs;
+      }
+      const double el = max_rel_or_abs_diff(gl.data(), cl.data(), B);
+      const double eg = max_rel_or_abs_diff(gg.data(), cg.data(), B * D);
+      const double elap = max_rel_or_abs_diff(glap.data(), clap.data(), B);
+      std::printf("[GPU-WIDE %s %s qk=%zu hd=%3zu] log=%.2e grad=%.2e lap=%.2e\n",
+                  prec, layout_tag, qk, hd, el, eg, elap);
+      const std::string tag = std::string("Wide-") + prec + "-" + layout_tag + "-qk" +
+                              std::to_string(qk) + "-hd" + std::to_string(hd);
+      CHECK_COND(el < tol, tag + " log");
+      CHECK_COND(eg < tol, tag + " grad");
+      CHECK_COND(elap < tol, tag + " lap");
+    };
+
+    // Token-Major (`kIsotropic`) wide cooperative parity across all slab & remainder paths:
+    for (const auto& [qk, hd] : std::vector<std::pair<std::size_t, std::size_t>>{
+             {6, 24}, {8, 32}, {8, 48}, {8, 64}, {8, 96}}) {
+      check_wide_hd_impl(double{}, ne2_20e, qk, hd, EnvelopeKind::kIsotropic, 1e-10, "F64", "TM");
+      check_wide_hd_impl(float{}, ne2_20e, qk, hd, EnvelopeKind::kIsotropic, 5e-3, "F32", "TM");
+    }
+
+    // Plane-Major (`kDiagonal` envelope disables TM) wide cooperative parity including `grid.z > 1`:
+    for (const auto& [qk, hd] : std::vector<std::pair<std::size_t, std::size_t>>{
+             {8, 32}, {8, 96}}) {
+      check_wide_hd_impl(double{}, ne2_20e, qk, hd, EnvelopeKind::kDiagonal, 1e-10, "F64", "PM");
+      check_wide_hd_impl(float{}, ne2_20e, qk, hd, EnvelopeKind::kDiagonal, 5e-3, "F32", "PM");
+    }
+
+    // Edge case: `ne == 1` (`n_upairs == 0`, zero pair bias) on wide `hd = 32`:
+    {
+      SystemSpec h_1e;
+      h_1e.ndim = 3;
+      h_1e.atoms = {Atom("H", 1, {0.0, 0.0, 0.0})};
+      h_1e.nspins = {1, 0};
+      check_wide_hd_impl(double{}, h_1e, 8, 32, EnvelopeKind::kIsotropic, 1e-10, "F64", "1e-TM");
+      check_wide_hd_impl(float{}, h_1e, 8, 32, EnvelopeKind::kIsotropic, 5e-3, "F32", "1e-TM");
+    }
+
+    // Lean JetTape checkpoint reuse (`replay=0, LU=0`) on wide `hd = 32` (LN + noLN `saved_out0`)
+    // and `hd = 96` (`grid.z == 2`, verifying `blockIdx.z == 0` guard on `saved_probs` + multi-slab
+    // `saved_out0` and Plane-Major `saved_probs`):
+    {
+      NodusFormerConfig cfg_w;
+      cfg_w.determinants = 4;
+      cfg_w.num_layers = 4;
+      cfg_w.embed_dim = 32;
+      cfg_w.num_heads = 2;
+      cfg_w.qk_dim = 8;
+      cfg_w.heads_dim = 32;
+      cfg_w.mlp_hidden_dims = {32};
+      cfg_w.dense_steps = {1, 3};
+      cfg_w.use_layer_norm = true;
+      cfg_w.lowrank_rank = 4;
+      cfg_w.use_neural_pair_jastrow = false;
+      cfg_w.jastrow = JastrowKind::kNone;
+
+      verify_checkpoint_case<float>(ctx, ne2_20e, cfg_w, 4, 5e-3, "20e-wide-hd32-TM-F32");
+      verify_checkpoint_case<double>(ctx, ne2_20e, cfg_w, 4, 1e-10, "20e-wide-hd32-TM-F64");
+
+      NodusFormerConfig cfg_w_noln = cfg_w;
+      cfg_w_noln.use_layer_norm = false;
+      verify_checkpoint_case<float>(ctx, ne2_20e, cfg_w_noln, 4, 5e-3, "20e-wide-hd32-noLN-F32");
+      verify_checkpoint_case<double>(ctx, ne2_20e, cfg_w_noln, 4, 1e-10, "20e-wide-hd32-noLN-F64");
+
+      NodusFormerConfig cfg_w96 = cfg_w;
+      cfg_w96.heads_dim = 96;
+      cfg_w96.use_layer_norm = false;
+      verify_checkpoint_case<float>(ctx, ne2_20e, cfg_w96, 4, 5e-3, "20e-wide-hd96-gz2-F32");
+      verify_checkpoint_case<double>(ctx, ne2_20e, cfg_w96, 4, 1e-10, "20e-wide-hd96-gz2-F64");
+
+      NodusFormerConfig cfg_w96_pm = cfg_w96;
+      cfg_w96_pm.use_layer_norm = true;
+      cfg_w96_pm.envelope.kind = EnvelopeKind::kDiagonal;
+      verify_checkpoint_case<double>(ctx, ne2_20e, cfg_w96_pm, 4, 1e-10, "20e-wide-hd96-PM-F64");
+    }
+  }
   if (g_failures > 0) {
     std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";
     return 1;
