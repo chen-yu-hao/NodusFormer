@@ -31,7 +31,7 @@ if(FERMINET_BUILD_TESTS)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nodusformer.cpp")
     add_executable(test_nodusformer tests/test_nodusformer.cpp)
-    target_link_libraries(test_nodusformer PRIVATE ferminet_net)
+    target_link_libraries(test_nodusformer PRIVATE ferminet_net ferminet_ham)
     target_compile_definitions(test_nodusformer PRIVATE
       FERMINET_GOLDEN_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/data"
     )

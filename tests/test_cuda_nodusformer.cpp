@@ -400,6 +400,29 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   }
   cpu_kfac.scale_by_inv_b(B);
 
+  // CPU parameter VJP passes all N*N rows to the KFAC accumulator, including zero self pairs.
+  // Compare A independently of the output-gradient factor G and of the VJP error tolerances.
+  std::vector<std::size_t> pair_blocks{cpu_wf.layout().attn_l0.pair_w.blk_idx};
+  for (const auto& attention : cpu_wf.layout().dense_attn)
+    pair_blocks.push_back(attention.pair_w.blk_idx);
+  double max_pair_A_error = 0;
+  for (const auto block : pair_blocks) {
+    const auto& ordered = cpu_kfac.blocks()[block].kron[0].A;
+    for (const auto* stats : {&d_kfac, &d_kfac2}) {
+      const auto actual = download_as_double(ctx, (*stats)[block].kron[0].d_A);
+      CHECK_COND(actual.size() == ordered.size(), label + " pair input covariance shape");
+      for (std::size_t i = 0; i < std::min(actual.size(), ordered.size()); ++i) {
+        const double error = std::abs(actual[i] - ordered.data()[i]);
+        CHECK_COND(std::isfinite(error), label + " non-finite pair input covariance");
+        max_pair_A_error = std::max(max_pair_A_error, error);
+      }
+    }
+  }
+  CHECK_COND(max_pair_A_error < (std::is_same_v<T, double> ? 1e-12 : 1e-5),
+             label + " unordered vs ordered pair input covariance");
+  std::printf("[pair KFAC A] %s blocks=%zu max absolute error %.3e\n",
+              label.c_str(), pair_blocks.size(), max_pair_A_error);
+
   std::vector<double> gpu_O_packed(B * P);
   for (std::size_t b = 0; b < B; ++b) {
     std::memcpy(gpu_O_packed.data() + b * P, gpu_O_raw.data() + b * ld_O, P * sizeof(double));

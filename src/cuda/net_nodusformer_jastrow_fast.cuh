@@ -2115,9 +2115,8 @@ inline void launch_pair_rbf_upair_kfac_gram_fast(CudaContext& ctx,
         ctx.stream()));
     return;
   }
-  const double kfac_scale = static_cast<double>(B_c) / static_cast<double>(B_total);
-  const T two_inv_bp =
-      static_cast<T>((2.0 * kfac_scale) / static_cast<double>(B_c * ne * ne));
+  // Every off-diagonal input occurs twice in the ordered Gram; chunks share B_total.
+  const T two_inv_bp = static_cast<T>(2.0 / (static_cast<double>(B_total) * ne * ne));
   blas::gemm<T>(ctx, pair_f_u, pair_f_u, pair_f_gram_out, two_inv_bp, T(0),
                 blas::Transpose::kTrans, blas::Transpose::kNoTrans);
 }
