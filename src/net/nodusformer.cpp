@@ -214,7 +214,10 @@ void eval_biased_attention_primal(core::ConstMatrixView Q,
                                   core::MatrixView<double> out,
                                   bool accum_out,
                                   double* probs_h_n_n_out,
-                                  core::Arena& arena) noexcept {
+                                  core::Arena& arena,
+                                  const double* accepted_logits = nullptr,
+                                  double* saved_logits = nullptr,
+                                  std::size_t electron = 0) noexcept {
   core::ArenaScope scope(arena);
   const std::size_t N = Q.rows();
   const std::size_t d_v = H * v_dim;
@@ -227,14 +230,30 @@ void eval_biased_attention_primal(core::ConstMatrixView Q,
     const std::size_t vh0 = h * v_dim;
     for (std::size_t i = 0; i < N; ++i) {
       const double* qi = Q.row_ptr(i) + qh0;
-      double max_z = -1e300;
-      for (std::size_t j = 0; j < N; ++j) {
+      // A changed key affects every softmax row. Restore the unchanged logits, then
+      // replace the whole moved query row or just the moved key column.
+      const auto offset = (h * N + i) * N;
+      const bool column_only = accepted_logits && i != electron;
+      if (column_only) std::copy_n(accepted_logits + offset, N, logits);
+      const auto begin = column_only ? electron : 0;
+      const auto end = column_only ? electron + 1 : N;
+      for (std::size_t j = begin; j < end; ++j) {
         const double* kj = K.row_ptr(j) + qh0;
-        double dot = bias(i * N + j, h);
+        const auto pair = accepted_logits ? (column_only ? i : j) : i * N + j;
+        double dot = bias(pair, h);
         for (std::size_t m = 0; m < qk_dim; ++m) dot += qi[m] * kj[m];
         logits[j] = dot;
-        if (dot > max_z) max_z = dot;
       }
+      if (saved_logits) {
+        if (!accepted_logits) {
+          std::copy_n(logits, N, saved_logits + offset);
+        } else if (column_only) {
+          saved_logits[(2 * h + 1) * N + i] = logits[electron];
+        } else {
+          std::copy_n(logits, N, saved_logits + 2 * h * N);
+        }
+      }
+      const double max_z = *std::max_element(logits, logits + N);
       double sum_e = 0.0;
       for (std::size_t j = 0; j < N; ++j) {
         logits[j] = std::exp(logits[j] - max_z);
@@ -1195,6 +1214,7 @@ std::size_t pair_index(std::size_t i, std::size_t j) {
 struct NodusFormerWavefunction::ElectronState : SingleElectronState {
   std::vector<double> layers;  // [layer, electron, embed_dim]
   std::vector<ElectronPair> pairs;
+  std::vector<double> layer0_logits;  // [head, query, key] before softmax
   long double neural_sum = 0;
 };
 
@@ -1204,6 +1224,7 @@ struct NodusFormerWavefunction::StreamUpdate {
   double* save;  // All rows during initialization, only the moved rows during acceptance.
   ElectronPair* pairs;  // Full triangle during initialization, incident pairs during trial.
   long double& neural_sum;
+  double* save_logits;  // Full at initialization, one row and column per head on acceptance.
 };
 
 void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
@@ -1310,9 +1331,17 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
       core::linalg::scal(N * d_qk, inv_sqrt_qk, q_buf.data());
       core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + a0.k_w.off_w, d_g, d_qk), k_buf);
       core::linalg::gemm(g_out, core::ConstMatrixView(theta_.data() + a0.v_w.off_w, d_g, d_a), v_buf);
-      core::linalg::gemm(pair_f, core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads), b_buf);
-      eval_biased_attention_primal(q_buf, k_buf, v_buf, b_buf, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
-                                   a_out, /*accum_out=*/false, nullptr, arena);
+      // The pair bias is symmetric. One projection supplies both incident directions.
+      const auto pair_begin = trial ? first * N : 0;
+      const auto pair_count = trial ? N : N * N;
+      core::MatrixView<double> bias(b_buf.data(), pair_count, cfg_.num_heads);
+      core::linalg::gemm(core::ConstMatrixView(pair_f.row_ptr(pair_begin), pair_count, kPairFeatDim),
+                         core::ConstMatrixView(theta_.data() + a0.pair_w.off_w, kPairFeatDim, cfg_.num_heads),
+                         bias);
+      eval_biased_attention_primal(q_buf, k_buf, v_buf, bias, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
+                                   a_out, /*accum_out=*/false, nullptr, arena,
+                                   trial ? update->base->layer0_logits.data() : nullptr,
+                                   update ? update->save_logits : nullptr, first);
       if (cfg_.use_layer_norm) {
         apply_rmsnorm_primal(a_out, theta_.data() + lay_.norm_a0.off, a_out);
       }
@@ -1588,7 +1617,9 @@ std::unique_ptr<SingleElectronState> NodusFormerWavefunction::init_single_electr
   }
   state->layers.resize(cfg_.num_layers * ne * cfg_.embed_dim);
   state->pairs.resize(ne * (ne - 1) / 2);
-  const StreamUpdate update{nullptr, 0, state->layers.data(), state->pairs.data(), state->neural_sum};
+  state->layer0_logits.resize(cfg_.num_heads * ne * ne);
+  const StreamUpdate update{nullptr, 0, state->layers.data(), state->pairs.data(),
+                            state->neural_sum, state->layer0_logits.data()};
   eval_states_primal(state->positions.matrix_view(), &state->current_psi, arena, &update);
   return state;
 }
@@ -1605,7 +1636,8 @@ PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state, std::size
   auto* pairs = arena.alloc_zero<ElectronPair>(ne - 1);
   auto* rows = commit ? arena.alloc<double>(cfg_.num_layers * width) : nullptr;
   long double neural_sum = 0;
-  const StreamUpdate update{&state, electron, rows, pairs, neural_sum};
+  double* logits = commit ? arena.alloc<double>(cfg_.num_heads * 2 * ne) : nullptr;
+  const StreamUpdate update{&state, electron, rows, pairs, neural_sum, logits};
   PsiVal psi;
   eval_states_primal(trial, &psi, arena, &update);
   if (commit) {
@@ -1615,6 +1647,14 @@ PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state, std::size
     for (std::size_t row = 0; row + 1 < ne; ++row) {
       const auto other = row + (row >= electron);
       commit->pairs[pair_index(electron, other)] = pairs[row];
+    }
+    for (std::size_t h = 0; h < cfg_.num_heads; ++h) {
+      double* head = commit->layer0_logits.data() + h * ne * ne;
+      const double* row = logits + 2 * h * ne;
+      std::copy_n(row, ne, head + electron * ne);
+      for (std::size_t i = 0; i < ne; ++i) {
+        if (i != electron) head[i * ne + electron] = row[ne + i];
+      }
     }
     commit->neural_sum = neural_sum;
     std::copy_n(position, 3, commit->positions.matrix_view().row_ptr(electron));
