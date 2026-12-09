@@ -341,6 +341,7 @@ class KfacOptimizer {
   std::int64_t step_count() const noexcept { return step_; }
   const std::vector<double>& velocities() const noexcept { return velocities_; }
   std::vector<double>& velocities() noexcept { return velocities_; }
+  void reset_velocity() noexcept { std::fill(velocities_.begin(), velocities_.end(), 0.0); }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
 
  private:
@@ -434,6 +435,7 @@ class SpringOptimizer {
   const SpringConfig& config() const noexcept { return cfg_; }
   SpringState& state() noexcept { return state_; }
   const SpringState& state() const noexcept { return state_; }
+  void reset_velocity() noexcept { std::fill(state_.phi.begin(), state_.phi.end(), 0.0); }
 
  private:
   SpringConfig cfg_;
@@ -527,6 +529,7 @@ class KSpringOptimizer {
   const KSpringConfig& config() const noexcept { return cfg_; }
   KSpringState& state() noexcept { return state_; }
   const KSpringState& state() const noexcept { return state_; }
+  void reset_velocity() noexcept { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
 
  private:
   KSpringConfig cfg_;
@@ -589,7 +592,7 @@ struct EkSpringConfig {
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 
-  CosineAnnealConfig norm_anneal{2.0e-3, 1.0e-3, 10000};
+  CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
   bool use_oos_trust_region = true;
   std::size_t oos_subsample_size = 0;  ///< `0` -> matches `subsample_size`
@@ -665,6 +668,7 @@ class EkSpringOptimizer {
   const EkSpringConfig& config() const noexcept { return cfg_; }
   EkSpringState& state() noexcept { return state_; }
   const EkSpringState& state() const noexcept { return state_; }
+  void reset_velocity() noexcept { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
 
   /// Frozen-parameter curvature EMA warmup (finalizes accumulated KFAC stats & optionally refreshes
   /// eigenbases without modifying parameters or advancing `state_.step`).

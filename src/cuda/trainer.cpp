@@ -1709,6 +1709,51 @@ void GpuTrainer<T>::run_pending_restore_warmup() {
 }
 
 template <typename T>
+void GpuTrainer<T>::reset_optimizer_velocity() {
+  if (kfac_) kfac_->reset_velocity(ctx_);
+  if (spring_) spring_->reset_velocity(ctx_);
+  if (kspring_) kspring_->reset_velocity(ctx_);
+  if (ekspring_) ekspring_->reset_velocity(ctx_);
+}
+
+template <typename T>
+void GpuTrainer<T>::save_good_snapshot() {
+  const std::size_t P = wf_->num_params();
+  const std::size_t B = cfg_.batch_size;
+  if (P == 0 || B == 0) return;
+  if (d_last_good_params_.size() != P) d_last_good_params_.resize(P, false, ctx_.stream());
+  if (d_last_good_R_.size() != B * sample_coord_dim_) {
+    d_last_good_R_.resize(B * sample_coord_dim_, false, ctx_.stream());
+  }
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_last_good_params_.data(), wf_->d_params(), P * sizeof(T),
+                                      cudaMemcpyDeviceToDevice, ctx_.stream()));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_last_good_R_.data(), d_R_.data(),
+                                      B * sample_coord_dim_ * sizeof(T),
+                                      cudaMemcpyDeviceToDevice, ctx_.stream()));
+  has_good_snapshot_ = true;
+  last_good_step_ = t_;
+}
+
+template <typename T>
+void GpuTrainer<T>::rollback_to_good_snapshot(const char* reason) {
+  if (!has_good_snapshot_) return;
+  const std::size_t P = wf_->num_params();
+  const std::size_t B = cfg_.batch_size;
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf_->d_params(), d_last_good_params_.data(), P * sizeof(T),
+                                      cudaMemcpyDeviceToDevice, ctx_.stream()));
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), d_last_good_R_.data(),
+                                      B * sample_coord_dim_ * sizeof(T),
+                                      cudaMemcpyDeviceToDevice, ctx_.stream()));
+  reset_optimizer_velocity();
+  sampler_state_.invalidate_cache();
+  if (opts_.verbose) {
+    std::printf("[gpu_trainer] rollback at step %lld -> snapshot step %lld (%s; velocity reset)\n",
+                static_cast<long long>(t_), static_cast<long long>(last_good_step_), reason);
+    std::fflush(stdout);
+  }
+}
+
+template <typename T>
 void GpuTrainer<T>::evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
                                                           bool grad_cached,
                                                           train::TrainStepStats& st) {
@@ -1937,14 +1982,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
         cfg_.optim.reset_if_nan ||
         (active_symm_cfg_.has_value() && cfg_.optim.symmetry.rollback_interval > 0);
     if (use_rollback && !has_good_snapshot_ && P > 0) {
-      d_last_good_params_.resize(P, false, ctx_.stream());
-      d_last_good_R_.resize(B * sample_coord_dim_, false, ctx_.stream());
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_last_good_params_.data(), wf_->d_params(), P * sizeof(T),
-                                          cudaMemcpyDeviceToDevice, ctx_.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_last_good_R_.data(), d_R_.data(),
-                                          B * sample_coord_dim_ * sizeof(T),
-                                          cudaMemcpyDeviceToDevice, ctx_.stream()));
-      has_good_snapshot_ = true;
+      save_good_snapshot();
     }
 
     // ---- Special GPU Excited-State Evaluators (`vmc_overlap`, `basis_anchor`/`symmetry`, `maxmin`) ----
@@ -1987,23 +2025,13 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
         if ((bad_step && cfg_.optim.reset_if_nan && has_good_snapshot_) ||
             (symm_violated && has_good_snapshot_)) {
-          FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf_->d_params(), d_last_good_params_.data(), P * sizeof(T),
-                                              cudaMemcpyDeviceToDevice, ctx_.stream()));
-          FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), d_last_good_R_.data(),
-                                              B * sample_coord_dim_ * sizeof(T),
-                                              cudaMemcpyDeviceToDevice, ctx_.stream()));
-          sampler_state_.invalidate_cache();
+          rollback_to_good_snapshot(symm_violated ? "symmetry violation" : "non-finite excited loss");
           ctx_.synchronize();
         } else {
           if (use_rollback && !bad_step && P > 0 &&
               (cfg_.optim.symmetry.rollback_interval <= 0 ||
                (t_ % cfg_.optim.symmetry.rollback_interval == 0))) {
-            FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_last_good_params_.data(), wf_->d_params(), P * sizeof(T),
-                                                cudaMemcpyDeviceToDevice, ctx_.stream()));
-            FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_last_good_R_.data(), d_R_.data(),
-                                                B * sample_coord_dim_ * sizeof(T),
-                                                cudaMemcpyDeviceToDevice, ctx_.stream()));
-            has_good_snapshot_ = true;
+            save_good_snapshot();
           }
           apply_grad_step(aux.loss, aux.variance, need_kfac_cov, st);
           ctx_.synchronize();
@@ -2136,16 +2164,29 @@ train::TrainStepStats GpuTrainer<T>::step() {
     // 3B. Scalar VRAM Parameter VJP + Optimizer Update:
     const auto t_u0 = Clock::now();
     st.state_energies = std::move(ms_state_energies);
-    if (cfg_.optim.reset_if_nan &&
-        (!std::isfinite(lstats.energy_mean) || !std::isfinite(lstats.energy_var)) &&
-        has_good_snapshot_) {
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf_->d_params(), d_last_good_params_.data(), P * sizeof(T),
-                                          cudaMemcpyDeviceToDevice, ctx_.stream()));
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), d_last_good_R_.data(),
-                                          B * sample_coord_dim_ * sizeof(T),
-                                          cudaMemcpyDeviceToDevice, ctx_.stream()));
-      sampler_state_.invalidate_cache();
-    } else if (opt_type_ == "adam") {
+    const bool energy_bad = !std::isfinite(lstats.energy_mean) || !std::isfinite(lstats.energy_var);
+    bool rolled_back = false;
+    if (cfg_.optim.reset_if_nan && energy_bad && has_good_snapshot_) {
+      rollback_to_good_snapshot("non-finite local energy");
+      rolled_back = true;
+    } else {
+      if (cfg_.optim.reset_if_nan && !energy_bad && P > 0) {
+        const double cur_v =
+            (lstats.clipped_energy_var > 0.0 && std::isfinite(lstats.clipped_energy_var))
+                ? lstats.clipped_energy_var
+                : lstats.energy_var;
+        const bool healthy_var =
+            (good_var_ema_ <= 0.0) ||
+            (cur_v <= 25.0 * std::max(good_var_ema_, 1.0) &&
+             lstats.energy_var <= 1.0e4 * std::max(good_var_ema_, 1.0));
+        if (healthy_var) {
+          good_var_ema_ = (good_var_ema_ <= 0.0) ? cur_v : (0.95 * good_var_ema_ + 0.05 * cur_v);
+          if (!has_good_snapshot_ || (t_ - last_good_step_) >= 10) {
+            save_good_snapshot();
+          }
+        }
+      }
+      if (opt_type_ == "adam") {
       wf_->eval_param_grad_batch(ctx_, B, d_R_.data(), d_grad_weights_.data(), d_grad_.data());
       st.opt = adam_->step(ctx_, wf_->d_params(), d_grad_.data(), P, lstats.energy_mean,
                            lstats.energy_var);
@@ -2361,7 +2402,14 @@ train::TrainStepStats GpuTrainer<T>::step() {
           lstats.energy_mean, lstats.clipped_energy_var, /*skip_eigen_refresh=*/false,
           /*d_O_oos_r_x_p=*/{}, r_oos, oos_log_psi_fn, sub_log_psi_fn, reusable_scores);
       sampler_state_.invalidate_cache();
+      }
+      if (cfg_.optim.reset_if_nan && has_good_snapshot_ &&
+          (st.opt.nan_rolled_back || !std::isfinite(st.opt.step_norm))) {
+        rollback_to_good_snapshot("non-finite optimizer update");
+        rolled_back = true;
+      }
     }
+    (void)rolled_back;
     ctx_.synchronize();
     st.energy = ch_computed ? lstats.energy_mean : bare_stats.energy_mean;
     st.variance = ch_computed ? lstats.energy_var : bare_stats.energy_var;
@@ -3012,6 +3060,9 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   sampler_state_.legacy_width = p.mcmc_width;
   if (spinor_sampler_) spinor_sampler_->set_move_width(p.mcmc_width);
   sampler_state_.invalidate_cache();
+  has_good_snapshot_ = false;
+  last_good_step_ = -1;
+  good_var_ema_ = 0.0;
   t_ = r.t_init;
 
   if (r.opt_state_compatible) {

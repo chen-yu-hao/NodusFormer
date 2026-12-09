@@ -2155,6 +2155,14 @@ TrainStepStats Trainer::step() {
   const double pmove = run_mcmc(step_idx, smc_ptr, &spin_pmove);
   const double mcmc_ms = ms_since(tm);
 
+  if (cfg_.optim.reset_if_nan && !has_good_snapshot_ && wf_->num_params() > 0) {
+    last_good_params_.resize(wf_->num_params());
+    wf_->get_params(last_good_params_.data());
+    last_good_walkers_ = walkers_;
+    has_good_snapshot_ = true;
+    last_good_step_ = t_;
+  }
+
   TrainStepStats st = update_parameters(step_idx, smc_ptr);
   st.step = t_;
   st.pmove = pmove;
@@ -2166,7 +2174,37 @@ TrainStepStats Trainer::step() {
     double v_im = 0.0;
     mean_var(el_im_, st.energy_imag, v_im);
   }
-  st.finite = std::isfinite(st.energy) && std::isfinite(st.variance);
+  const bool opt_bad = st.opt.nan_rolled_back || !std::isfinite(st.opt.step_norm);
+  st.finite = std::isfinite(st.energy) && std::isfinite(st.variance) && !opt_bad;
+  if (cfg_.optim.reset_if_nan && has_good_snapshot_) {
+    if (!st.finite) {
+      wf_->set_params(last_good_params_.data());
+      walkers_ = last_good_walkers_;
+      if (optb_) {
+        if (optb_->kfac) optb_->kfac->reset_velocity();
+        if (optb_->spring) optb_->spring->reset_velocity();
+        if (optb_->kspring) optb_->kspring->reset_velocity();
+        if (optb_->ekspring) optb_->ekspring->reset_velocity();
+      }
+      if (opts_.verbose) {
+        std::printf("[trainer] rollback at step %lld -> snapshot step %lld (velocity reset)\n",
+                    static_cast<long long>(t_), static_cast<long long>(last_good_step_));
+      }
+    } else {
+      const double cur_v = st.variance;
+      const bool healthy_var =
+          (good_var_ema_ <= 0.0) || (cur_v <= 25.0 * std::max(good_var_ema_, 1.0));
+      if (healthy_var) {
+        good_var_ema_ = (good_var_ema_ <= 0.0) ? cur_v : (0.95 * good_var_ema_ + 0.05 * cur_v);
+        if ((t_ - last_good_step_) >= 10) {
+          last_good_params_.resize(wf_->num_params());
+          wf_->get_params(last_good_params_.data());
+          last_good_walkers_ = walkers_;
+          last_good_step_ = t_;
+        }
+      }
+    }
+  }
   if (st.finite) ew_.update(st.energy);
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
@@ -2517,6 +2555,9 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
   }
   legacy_width_ = p.mcmc_width;
   sampler_state_.width = p.mcmc_width;
+  has_good_snapshot_ = false;
+  last_good_step_ = -1;
+  good_var_ema_ = 0.0;
   t_ = r.t_init;
   if (r.opt_state_compatible) {
     auto get = [&p](const std::string& name, std::vector<double>& dst) {
