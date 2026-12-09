@@ -2975,7 +2975,7 @@ __global__ void sparse_qk_bias_attention_jet_upair_kernel(std::size_t B_c,
                                                           std::size_t bias_ld,
                                                           std::size_t bias_col0,
                                                           DeviceJetView<T> out,
-                                                          std::size_t scratch_stride) {
+                                                          std::size_t scratch_stride, T* saved_probs) {
   const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t idx =
@@ -3031,7 +3031,10 @@ __global__ void sparse_qk_bias_attention_jet_upair_kernel(std::size_t B_c,
     sum_e += e;
   }
   const T inv_s = T(1) / warp_sum_nf<T>(sum_e);
-  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    s_arr[j] *= inv_s;
+    if (saved_probs) saved_probs[idx * ne + j] = s_arr[j];
+  }
   __syncwarp();
 
   T* out_v = out.val_ptr(b) + i * d_v + vh0;
@@ -3216,7 +3219,7 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
     std::size_t bias_ld,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t scratch_stride) {
+    std::size_t scratch_stride, T* saved_probs) {
   const std::size_t qk_dim = DefaultHeadShape ? 8 : runtime_qk_dim;
   const std::size_t v_dim = DefaultHeadShape ? 16 : runtime_v_dim;
   const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
@@ -3277,7 +3280,10 @@ __global__ void factored_dense_q_bias_attention_jet_accum_upair_kernel(
       sum_e += e;
     }
     const T inv_s = T(1) / warp_sum_nf<T>(sum_e);
-    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+    for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+      s_arr[j] *= inv_s;
+      if (saved_probs) saved_probs[idx * ne + j] = s_arr[j];
+    }
     __syncwarp();
 
     T* out_v = out.val_ptr(b) + i * d_v + vh0;
@@ -4205,7 +4211,7 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
                                                  double* signs_out,
                                                  double* logdets_out,
                                                  double* dlog_out,
-                                                 double* llog_out) {
+                                                 double* llog_out, T* inverse_out) {
   const std::size_t rank = Rank16 ? 16 : runtime_rank;
   const std::size_t bk = static_cast<std::size_t>(blockIdx.x);
   if (bk >= B_c * k_tot) return;
@@ -4247,6 +4253,8 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
   double ld = 0.0;
   const bool singular = block_lu_factor_smem<T>(ne, lu, piv, s_max, s_idx, s_sign, s_sing, ld);
   if (singular) {
+    if (inverse_out)
+      for (std::size_t i = tid; i < nn; i += blockDim.x) inverse_out[bk * nn + i] = T(0);
     if (tid == 0) {
       signs_out[bk] = 0.0;
       logdets_out[bk] = -INFINITY;
@@ -4265,6 +4273,8 @@ __global__ void block_lowrank_slogdet_jet_kernel(std::size_t B_c,
   T* minv = lu;
   block_lu_invert_smem<T>(ne, lu, piv, minv_tmp, minv);
   __syncthreads();
+  if (inverse_out)
+    for (std::size_t i = tid; i < nn; i += blockDim.x) inverse_out[bk * nn + i] = minv[i];
 
   T* work2 = minv + nn;
   T* bmat_T = work2;
@@ -4689,7 +4699,7 @@ void launch_large_lowrank_jet(CudaContext& ctx, std::size_t batch, std::size_t k
                               const T* a1e_grad, const T* a1e_lap, const T* plr_val,
                               const T* plr_grad, const T* plr_lap, const T* v,
                               double* signs, double* logs, double* dlog, double* llog,
-                              std::size_t n_up) {
+                              std::size_t n_up, T* inverse_out) {
   DeviceArenaScope scope(ctx.arena());
   const std::size_t matrices = batch * k_tot;
   const std::size_t nn = ne * ne, nr = ne * rank;
@@ -4698,7 +4708,7 @@ void launch_large_lowrank_jet(CudaContext& ctx, std::size_t batch, std::size_t k
       assemble_lowrank_A_kernel<T><<<static_cast<unsigned int>((matrices * nn + 255) / 256),
                                      256, 0, ctx.stream()>>>(
           batch, k_tot, ne, rank, nullptr, plr_val, v, a1e_val);
-      double* inv = ctx.arena().alloc<double>(matrices * nn);
+      double* inv = inverse_out ? inverse_out : ctx.arena().alloc<double>(matrices * nn);
       large_fp64_slogdet_inverse(ctx, ctx.arena(), matrices, ne, a1e_val, signs, logs, inv, 0.0);
       double* bmat = ctx.arena().alloc<double>(matrices * nr);
       double* quadratic = ctx.arena().alloc<double>(matrices * 3 * ne);
@@ -7422,6 +7432,15 @@ void GpuNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
 // =============================================================================
 
 namespace {
+template <typename T>
+__global__ void copy_orbital_tile_values(DeviceJetView<T> jet, std::size_t pitch,
+                                         std::size_t column, T* output) {
+  const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= jet.batch_size() * jet.flat_dim()) return;
+  output[(i / jet.channels()) * pitch + column + i % jet.channels()] =
+      jet.val_ptr(i / jet.flat_dim())[i % jet.flat_dim()];
+}
+
 template<typename T>
 void save_plane(CudaContext& ctx, DeviceBuffer<T>& buffer, std::size_t offset, DeviceJetView<T> jet) {
   const auto width = jet.flat_dim();
@@ -7463,8 +7482,7 @@ bool GpuNodusFormer<T>::prepare_tape(CudaContext& ctx, std::size_t batch, const 
   const auto ne = sys_.num_electrons();
   cudaStreamCaptureStatus capture;
   FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
-  // Only the warp determinant kernel exports its inverse.
-  if (capture != cudaStreamCaptureStatusNone || ne > 32 || cfg_.lowrank_rank > 16) return false;
+  if (capture != cudaStreamCaptureStatusNone) return false;
   const auto g = ne * cfg_.embed_dim, a = ne * lay_.many_body_dim;
   const auto q = ne * cfg_.num_heads * cfg_.qk_dim, probs = ne * ne * cfg_.num_heads;
   const auto feature = ne * (lay_.feat_spec.d1_in + 1);
@@ -7812,7 +7830,8 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             sparse_qk_bias_attention_jet_upair_kernel<T>
                 <<<attn_warp_blks, 128, smem_attn, ctx.stream()>>>(
                     B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q_5p, k_5p, v_5p, b_8p_u_coop, h_tot,
-                    0, a_full, scr_stride);
+                    0, a_full, scr_stride,
+                    record ? tape_.attention[0].probabilities.data() + offset * H * ne * ne : nullptr);
           } else {
             nf_attn_fast::launch_sparse_qk_bias_attention_jet_fast<T>(
                 ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, 0,
@@ -7846,7 +7865,8 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             dense_jet_attention_kernel<T>(ne, cfg_.qk_dim, cfg_.heads_dim)
                 <<<static_cast<unsigned int>(B_c * H * ne), 128, smem_dense, ctx.stream()>>>(
                     B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q_full, k_5p, v_5p, b_8p_u_coop, h_tot,
-                    (1 + d_idx) * H, a_full, scr_stride);
+                    (1 + d_idx) * H, a_full, scr_stride,
+                    record ? tape_.attention[d_idx+1].probabilities.data() + offset * H * ne * ne : nullptr);
           } else {
             nf_attn_fast::launch_factored_dense_q_bias_attention_jet_fast<T>(
                 ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q_full, k_5p, v_5p, b_hm_all, h_tot,
@@ -7887,6 +7907,19 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
         (!lr_iso_or_null || ne <= 32 || use_fp64_large_rank16)
             ? k_tot
             : std::min<std::size_t>(4, k_tot);
+
+    // Scatter only the value plane of each [walker, electron, determinant tile] Jet.
+    auto save_orbitals = [&](DeviceBuffer<T>& dst, DeviceJetView<T> jet, std::size_t k0,
+                             std::size_t columns_per_det) {
+      const auto ns = jet.num_tokens();
+      const auto pitch = k_tot * columns_per_det;
+      if (jet.channels() == pitch) {
+        save_plane(ctx, dst, offset, jet);
+        return;
+      }
+      copy_orbital_tile_values<<<(B_c * jet.flat_dim() + 255) / 256, 256, 0, ctx.stream()>>>(
+          jet, pitch, k0 * columns_per_det, dst.data() + offset * ns * pitch);
+    };
 
     auto project_channel_strided = [&](const T* src_jet_data, std::size_t n_planes,
                                        std::size_t s0, std::size_t ns, std::size_t in_cols,
@@ -7950,7 +7983,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                 ConstDeviceMatrixView<T>(P + o1.off_w + k0 * ne, d_g, m1_tile, m1_full),
                 o1.has_bias ? (P + o1.off_b + k0 * ne) : nullptr, o1_5p);
 
-            if (record) save_plane(ctx, tape_.orbitals[ch], offset, o1_5p);
+            if (record) save_orbitals(tape_.orbitals[ch], o1_5p, k0, ne);
             const bool is_null_1e = (lay_.env_1e_spec.cfg.kind == net::EnvelopeKind::kNull);
             const auto& cm1 = lay_.env_1e_spec.channels[ch];
             fuse_iso_env_1e_5p_scatter_kernel<T>
@@ -7973,7 +8006,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                 ConstDeviceMatrixView<T>(P + olr.off_w + k0 * rank, d_a, mr_tile, mr_full),
                 nullptr, p_ch);
 
-            if (record) save_plane(ctx, tape_.lowrank[ch], offset, p_ch);
+            if (record) save_orbitals(tape_.lowrank[ch], p_ch, k0, rank);
             if (lr_iso_or_null) {
               const bool is_null_lr = (lay_.env_lr_spec.cfg.kind == net::EnvelopeKind::kNull);
               const auto& cmr = lay_.env_lr_spec.channels[ch];
@@ -7997,10 +8030,17 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
         }
       }
 
+      // Slater outputs are contiguous within a tile, but the tape uses full-K walker strides.
+      auto save_tile = [&](T* dst, const T* src, std::size_t matrix_size) {
+        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(dst + (offset * k_tot + k0) * matrix_size,
+            k_tot * matrix_size * sizeof(T), src, k_len * matrix_size * sizeof(T),
+            k_len * matrix_size * sizeof(T), B_c, cudaMemcpyDeviceToDevice, ctx.stream()));
+      };
+      T* saved_inv = nullptr;
       if (record) {
-        const auto stride = k_tot * ne * rank;
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(tape_.plr.data()+offset*stride, plr_val,
-                                            B_c*stride*sizeof(T),cudaMemcpyDeviceToDevice,ctx.stream()));
+        save_tile(tape_.plr.data(), plr_val, ne * rank);
+        saved_inv = k_len == k_tot ? tape_.inverse.data() + offset * k_tot * ne * ne
+                                   : ctx.arena().alloc<T>(M_tile * ne * ne);
       }
       double* signs_t = (k_len == k_tot) ? signs_k : ctx.arena().alloc<double>(M_tile);
       double* logdets_t = (k_len == k_tot) ? logdets_k : ctx.arena().alloc<double>(M_tile);
@@ -8009,7 +8049,6 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       const T* v_tile = P + lay_.off_lowrank_v + k0 * rank * ne;
 
       if (ne <= 32 && rank <= 16) {
-        T* saved_inv = record ? tape_.inverse.data() + offset * k_tot * ne * ne : nullptr;
         constexpr int kW32 = std::is_same_v<T, float> ? 4 : 2;
         if (ne <= 8) {
           nf_warp_lowrank_slogdet_jet_kernel<T, 8, 4>
@@ -8043,25 +8082,26 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
           block_lowrank_jet_kernel<T>(rank)
               <<<static_cast<unsigned int>(M_tile), 256, smem_jet, ctx.stream()>>>(
                   B_c, k_len, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,
-                  v_tile, signs_t, logdets_t, dlog_t, llog_t);
+                  v_tile, signs_t, logdets_t, dlog_t, llog_t, saved_inv);
         } else if constexpr (std::is_same_v<T, double>) {
           if (use_fp64_large_rank16) {
             launch_large_lowrank_jet(ctx, B_c, k_len, ne, rank, a1e_val, a1e_grad, a1e_lap,
                                      plr_val, plr_grad, plr_lap, v_tile, signs_t, logdets_t,
                                      dlog_t, llog_t,
-                                     spin_layout ? lay_.active_spin_counts[0] : 0);
+                                     spin_layout ? lay_.active_spin_counts[0] : 0, saved_inv);
           } else {
             nf_slater::launch_lowrank_slogdet_jet_gemm<T>(
                 ctx, ctx.arena(), B_c, k_len, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val,
-                plr_grad, plr_lap, v_tile, signs_t, logdets_t, dlog_t, llog_t);
+                plr_grad, plr_lap, v_tile, signs_t, logdets_t, dlog_t, llog_t, saved_inv);
           }
         } else {
           nf_slater::launch_lowrank_slogdet_jet_gemm<T>(
               ctx, ctx.arena(), B_c, k_len, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad,
-              plr_lap, v_tile, signs_t, logdets_t, dlog_t, llog_t);
+              plr_lap, v_tile, signs_t, logdets_t, dlog_t, llog_t, saved_inv);
         }
       }
 
+      if (record && k_len < k_tot) save_tile(tape_.inverse.data(), saved_inv, ne * ne);
       if (k_len < k_tot) {
         scatter_det_jet_tile_kernel
             <<<static_cast<unsigned int>((M_tile * (D + 3) + 255) / 256), 256, 0, ctx.stream()>>>(

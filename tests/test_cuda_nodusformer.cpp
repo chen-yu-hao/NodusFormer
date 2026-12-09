@@ -480,12 +480,27 @@ void verify_spring_kfac_pretrain_metric(CudaContext& ctx,
   d_O_buf.zero(ctx.stream());
   DeviceMatrixView<T> d_O_view(d_O_buf.data(), B, P, ld_O);
 
+  // Run the same weighted VJP before and after a Jet for exactly these walkers.
+  gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_grad.data());
+  const auto uncached = download_as_double(ctx, d_grad);
+  DeviceBuffer<T> checkpoint_lap(B);
+  gpu_wf.eval_jet_batch(ctx, B, d_R.data(), nullptr, nullptr, nullptr, checkpoint_lap.data());
+  const auto before = gpu_wf.checkpoint_stats();
   DeviceKfacStats<T> d_kfac, d_kfac2;
   gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_grad.data(), d_O_view, &d_kfac);
   gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_grad2.data(), nullptr, &d_kfac2);
 
   const auto gpu_grad = download_as_double(ctx, d_grad);
   const auto gpu_grad2 = download_as_double(ctx, d_grad2);
+  const auto after = gpu_wf.checkpoint_stats();
+  const double checkpoint_error = max_rel_or_abs_diff(gpu_grad.data(), uncached.data(), P);
+  CHECK_COND(checkpoint_error < tol && after.reused_walkers - before.reused_walkers == 2 * B &&
+             after.replayed_backbones == before.replayed_backbones &&
+             after.refactored_matrices == before.refactored_matrices, label + " cached training VJP");
+  std::printf("[training tape] %s reused=%zu replay=%zu LU=%zu grad=%.3e\n", label.c_str(),
+              after.reused_walkers - before.reused_walkers,
+              after.replayed_backbones - before.replayed_backbones,
+              after.refactored_matrices - before.refactored_matrices, checkpoint_error);
   const auto gpu_O_raw = download_as_double(ctx, d_O_buf);
 
   core::Arena arena(64 * 1024 * 1024);
@@ -750,6 +765,13 @@ void check_large_singular_slater(CudaContext& ctx) {
   check_sign_log();
   CHECK_COND(download_as_double(ctx, grad) == std::vector<double>(d, 0.), "singular Slater gradient");
   gpu.eval_jet_batch(ctx, 1, pos.data(), sign.data(), log_abs.data(), grad.data(), lap.data());
+  DeviceBuffer<double> param_grad(cpu.num_params());
+  gpu.eval_param_grad_batch(ctx, 1, pos.data(), nullptr, param_grad.data());
+  const auto stats = gpu.checkpoint_stats();
+  CHECK_COND(stats.reused_walkers == 1 && stats.replayed_backbones == 0 &&
+             stats.refactored_matrices == 0, "110e singular checkpoint hit");
+  CHECK_COND(download_as_double(ctx, param_grad) == std::vector<double>(cpu.num_params(), 0.0),
+             "110e singular checkpoint adjoint");
   check_sign_log();
   CHECK_COND(download_as_double(ctx, grad) == std::vector<double>(d, 0.), "singular Slater Jet gradient");
   CHECK_COND(download_as_double(ctx, lap)[0] == 0.0, "singular Slater Laplacian");
@@ -930,6 +952,8 @@ int main() {
 
     cfg.lowrank_rank = 16;
     verify_spring_kfac_pretrain_metric<float>(ctx, ar2_40e, cfg, 4, 5e-3, "Ca2-40e-F32-rank16");
+    cfg.determinants = 5;  // Exercise a four-determinant tile and a one-determinant tail.
+    verify_spring_kfac_pretrain_metric<double>(ctx, ar2_40e, cfg, 4, 1e-9, "Ca2-40e-F64-tiled");
   }
 
   if (g_failures > 0) {

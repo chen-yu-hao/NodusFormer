@@ -1194,9 +1194,8 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
           b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, d_metric_c, u_5p, pctx_tile);
 
       if (saved_input) {
-        // Checkpoint-enabled warp Slaters fit the whole pair triangle in a tile.
-        assert(u_cur == n_upairs);
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(saved_input + b0*n_upairs*pair_in, pair_in*sizeof(T),
+        // A partial pair tile contains one walker (b_step == 1).
+        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(saved_input + (b0*n_upairs + up0)*pair_in, pair_in*sizeof(T),
             pctx_tile, 8*pair_in*sizeof(T), pair_in*sizeof(T), m_cur, cudaMemcpyDeviceToDevice, ctx.stream()));
       }
       // Step B: Chunk-size-invariant per-walker `gemm_strided_batched` (`stride_w1 = 0`)!

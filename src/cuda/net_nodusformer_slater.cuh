@@ -1984,7 +1984,7 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
                                      double* signs_out,
                                      double* logdets_out,
                                      double* dlog_out,
-                                     double* llog_out) {
+                                     double* llog_out, T* inverse_out = nullptr) {
   static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
   if (B_c == 0 || k_tot == 0 || ne == 0) return;
 
@@ -2008,7 +2008,7 @@ void launch_lowrank_slogdet_jet_gemm(CudaContext& ctx,
 
     DeviceArenaScope w_scope(arena);
 
-    T* d_ainv = arena.alloc<T>(M_wtile * nn);
+    T* d_ainv = inverse_out ? inverse_out + bk0 * nn : arena.alloc<T>(M_wtile * nn);
     T* d_bt_wtile = (rank > 0) ? arena.alloc<T>(M_wtile * nr) : nullptr;
     const T** d_ainv_ptrs = (rank > 0) ? arena.alloc<const T*>(M_wtile) : nullptr;
     const T** d_v_ptrs = (rank > 0) ? arena.alloc<const T*>(M_wtile) : nullptr;
