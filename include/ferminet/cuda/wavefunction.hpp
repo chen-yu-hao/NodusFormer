@@ -376,8 +376,12 @@ class GpuWavefunction {
 
  protected:
   enum Phase : std::size_t { Forward, Jet, Vjp, Pretrain };
-  static unsigned vjp_mode(const DeviceKfacStats<T>* stats, DeviceMatrixView<T> scores, const T* gradient) {
-    return (stats ? 4u : 0u) | (scores.empty() ? 0u : 2u) | (gradient ? 1u : 0u);
+  static unsigned vjp_mode(const DeviceKfacStats<T>* stats,
+                           DeviceMatrixView<T> scores,
+                           const T* gradient,
+                           bool reuse = false) {
+    return (reuse ? 8u : 0u) | (stats ? 4u : 0u) | (scores.empty() ? 0u : 2u) |
+           (gradient ? 1u : 0u);
   }
   // Learn from a real walker, with the exact model, precision and derivative outputs in use.
   // The singleton contributes to the answer once. All later chunks retain global walker indices.
@@ -411,8 +415,8 @@ class GpuWavefunction {
     capture_chunks_[phase][mode] = largest;
   }
   std::size_t workspace_budget_ = 0;
-  mutable std::array<std::array<std::size_t, 8>, 4> walker_bytes_{};
-  mutable std::array<std::array<std::size_t, 8>, 4> capture_chunks_{};
+  mutable std::array<std::array<std::size_t, 16>, 4> walker_bytes_{};
+  mutable std::array<std::array<std::size_t, 16>, 4> capture_chunks_{};
   mutable std::array<std::size_t, 4> last_chunks_{};
   std::size_t log_psi_chunk_size_ = 4096;
   std::size_t jet_chunk_size_ = 256;

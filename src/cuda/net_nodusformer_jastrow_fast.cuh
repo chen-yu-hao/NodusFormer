@@ -2142,7 +2142,8 @@ inline void launch_pair_w_upair_vjp_kfac_fast(CudaContext& ctx,
                                               ConstDeviceMatrixView<T> shared_pair_f_gram,
                                               DeviceMatrixView<T> spring_buf,
                                               std::size_t off_w,
-                                              const T* linear_walker_weights) {
+                                              const T* linear_walker_weights,
+                                              ConstDeviceMatrixView<T> dB_sym_u_precomp = {}) {
   if (B_c == 0 || ne == 0 || H == 0) return;
   const std::size_t npairs = ne * ne;
   const T kfac_scale_chunk =
@@ -2165,13 +2166,17 @@ inline void launch_pair_w_upair_vjp_kfac_fast(CudaContext& ctx,
   if (n_upairs == 0 || (dW_out.empty() && spring_buf.empty())) return;
 
   DeviceArenaScope scope(arena);
-  DeviceMatrixView<T> dB_sym_u = make_device_arena_matrix<T>(arena, B_c * n_upairs, H);
-  detail_jas::pack_dbias_sym_upair_fast_kernel<T>
-      <<<static_cast<unsigned int>((B_c * n_upairs * H + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, ne, n_upairs, H, dB_ordered.data(), dB_sym_u.data());
+  ConstDeviceMatrixView<T> dB_sym_u_view = dB_sym_u_precomp;
+  if (dB_sym_u_view.empty()) {
+    DeviceMatrixView<T> dB_sym_u = make_device_arena_matrix<T>(arena, B_c * n_upairs, H);
+    detail_jas::pack_dbias_sym_upair_fast_kernel<T>
+        <<<static_cast<unsigned int>((B_c * n_upairs * H + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_c, ne, n_upairs, H, dB_ordered.data(), dB_sym_u.data());
+    dB_sym_u_view = dB_sym_u;
+  }
 
-  cuda_linear_vjp_batched<T>(ctx, pair_f_u, B_c, n_upairs, W_pair, dB_sym_u, {}, dW_out, nullptr,
-                             true, false, {}, {}, false, spring_buf, off_w, false, 0,
+  cuda_linear_vjp_batched<T>(ctx, pair_f_u, B_c, n_upairs, W_pair, dB_sym_u_view, {}, dW_out,
+                             nullptr, true, false, {}, {}, false, spring_buf, off_w, false, 0,
                              kfac_scale_chunk, linear_walker_weights);
 }
 
@@ -2325,15 +2330,23 @@ inline void launch_nj_upair_forward_for_vjp_fast(CudaContext& ctx,
                                                  DeviceMatrixView<T>& nj_pctx_u_out,
                                                  DeviceMatrixView<T>& nj_h_u_out,
                                                  T*& j_neural_out,
-                                                 T*& nj_dz_u_out) {
+                                                 T*& nj_dz_u_out,
+                                                 DeviceMatrixView<T> precomputed_nj_u = {},
+                                                 bool need_j_out = true) {
   if (B_c == 0) return;
   const std::size_t pair_in = detail_jas::kPairFeatDim + 2 * d_u;
-  nj_u_out = make_device_arena_matrix<T>(arena, B_c * ne, d_u);
-  blas::gemm<T>(ctx, g_cur, ConstDeviceMatrixView<T>(P + off_wu, d_g, d_u), nj_u_out);
+  if (!precomputed_nj_u.empty()) {
+    nj_u_out = precomputed_nj_u;
+  } else {
+    nj_u_out = make_device_arena_matrix<T>(arena, B_c * ne, d_u);
+    blas::gemm<T>(ctx, g_cur, ConstDeviceMatrixView<T>(P + off_wu, d_g, d_u), nj_u_out);
+  }
 
-  j_neural_out = arena.alloc<T>(B_c);
+  j_neural_out = need_j_out ? arena.alloc<T>(B_c) : nullptr;
   if (ne < 2 || n_upairs == 0) {
-    FERMINET_CUDA_CHECK(cudaMemsetAsync(j_neural_out, 0, B_c * sizeof(T), ctx.stream()));
+    if (j_neural_out != nullptr) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(j_neural_out, 0, B_c * sizeof(T), ctx.stream()));
+    }
     nj_pctx_u_out = DeviceMatrixView<T>{};
     nj_h_u_out = DeviceMatrixView<T>{};
     nj_dz_u_out = nullptr;

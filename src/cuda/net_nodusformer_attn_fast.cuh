@@ -519,7 +519,8 @@ void sparse_qk_bias_attention_jet_fast_coop_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride,
+    T* __restrict__ saved_probs = nullptr) {
   const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
   const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
   const int ne = static_cast<int>(ne_sz);
@@ -660,6 +661,10 @@ void sparse_qk_bias_attention_jet_fast_coop_kernel(
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
     for (int j = lane; j < ne; j += 32) {
       s_arr[j] *= inv_s;
+      if (saved_probs) {
+        saved_probs[((b * H_sz + static_cast<std::size_t>(h)) * ne_sz + static_cast<std::size_t>(i)) * ne_sz +
+                    static_cast<std::size_t>(j)] = s_arr[j];
+      }
     }
   }
   __syncwarp();
@@ -1002,7 +1007,8 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride,
+    T* __restrict__ saved_probs = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
@@ -1062,7 +1068,10 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
     sum_e += e;
   }
   const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    s_arr[j] *= inv_s;
+    if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
+  }
   __syncwarp();
 
   T* out_v = out.val_ptr(b) + i * d_v + vh0;
@@ -1188,7 +1197,8 @@ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride,
+    T* __restrict__ saved_probs = nullptr) {
   const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
   const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
   const int ne = static_cast<int>(ne_sz);
@@ -1311,7 +1321,13 @@ void factored_dense_q_bias_attention_jet_fast_coop_kernel(
       sum_e += e;
     }
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-    for (int j = lane; j < ne; j += 32) s_arr[j] *= inv_s;
+    for (int j = lane; j < ne; j += 32) {
+      s_arr[j] *= inv_s;
+      if (saved_probs) {
+        saved_probs[((b * H_sz + static_cast<std::size_t>(h)) * ne_sz + static_cast<std::size_t>(i)) * ne_sz +
+                    static_cast<std::size_t>(j)] = s_arr[j];
+      }
+    }
   }
   __syncwarp();
 
@@ -1771,7 +1787,8 @@ __global__ void factored_dense_q_bias_attention_jet_fast_general_kernel(
     std::size_t h_tot,
     std::size_t bias_col0,
     DeviceJetView<T> out,
-    std::size_t warp_stride) {
+    std::size_t warp_stride,
+    T* __restrict__ saved_probs = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
@@ -1828,7 +1845,10 @@ __global__ void factored_dense_q_bias_attention_jet_fast_general_kernel(
     sum_e += e;
   }
   const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    s_arr[j] *= inv_s;
+    if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
+  }
   __syncwarp();
 
   T* out_v = out.val_ptr(b) + i * d_v + vh0;
@@ -2057,7 +2077,8 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
                                                      const T* b_hm_all,
                                                      std::size_t h_tot,
                                                      std::size_t bias_col0,
-                                                     DeviceJetView<T> out) {
+                                                     DeviceJetView<T> out,
+                                                     T* saved_probs = nullptr) {
   if (B_c == 0 || ne == 0 || H == 0) return;
   const unsigned int i_blocks =
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -2083,7 +2104,7 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, true>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-                warp_stride);
+                warp_stride, saved_probs);
       }
     } else {
       detail_attn::configure_attn_kernel_smem<1, T>(
@@ -2095,7 +2116,7 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-                warp_stride);
+                warp_stride, saved_probs);
       }
     }
   } else {
@@ -2110,7 +2131,7 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
       detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>
           <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
               b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-              warp_stride);
+              warp_stride, saved_probs);
     }
   }
 }
@@ -2128,7 +2149,8 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
                                                             const T* b_hm_all,
                                                             std::size_t h_tot,
                                                             std::size_t bias_col0,
-                                                            DeviceJetView<T> out) {
+                                                            DeviceJetView<T> out,
+                                                            T* saved_probs = nullptr) {
   if (B_c == 0 || ne == 0 || H == 0) return;
   const unsigned int i_blocks =
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -2156,7 +2178,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, true>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                out, warp_stride);
+                out, warp_stride, saved_probs);
       }
     } else {
       detail_attn::configure_attn_kernel_smem<4, T>(
@@ -2168,7 +2190,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
         detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                out, warp_stride);
+                out, warp_stride, saved_probs);
       }
     }
   } else {
@@ -2184,7 +2206,7 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
       detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>
           <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
               b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-              warp_stride);
+              warp_stride, saved_probs);
     }
   }
 }
@@ -2222,7 +2244,9 @@ void sparse_qk_bias_attention_jet_tm_coop_kernel(std::size_t b_offset,
                                                  std::size_t h_tot,
                                                  std::size_t bias_col0,
                                                  T* __restrict__ a_tm,
-                                                 std::size_t warp_stride) {
+                                                 std::size_t warp_stride,
+                                                 T* __restrict__ saved_probs = nullptr,
+                                                 T* __restrict__ saved_out0 = nullptr) {
   const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
   const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
   const int ne = static_cast<int>(ne_sz);
@@ -2360,7 +2384,13 @@ void sparse_qk_bias_attention_jet_tm_coop_kernel(std::size_t b_offset,
       sum_e += e;
     }
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-    for (int j = lane; j < ne; j += 32) s_arr[j] *= inv_s;
+    for (int j = lane; j < ne; j += 32) {
+      s_arr[j] *= inv_s;
+      if (saved_probs) {
+        saved_probs[((b * H_sz + static_cast<std::size_t>(h)) * ne_sz + static_cast<std::size_t>(i)) * ne_sz +
+                    static_cast<std::size_t>(j)] = s_arr[j];
+      }
+    }
   }
   __syncwarp();
 
@@ -2434,6 +2464,10 @@ void sparse_qk_bias_attention_jet_tm_coop_kernel(std::size_t b_offset,
     k_bar_loc += __shfl_xor_sync(kFullMask, k_bar_loc, 16);
     if (sub_id == 0 && (ExactQk8V16 || sub_lane < v_dim)) {
       a_base[static_cast<std::size_t>(sub_lane)] = o_row_r;
+      if (saved_out0) {
+        saved_out0[(b * ne_sz + static_cast<std::size_t>(i)) * static_cast<std::size_t>(d_v) +
+                   static_cast<std::size_t>(vh0 + sub_lane)] = o_row_r;
+      }
     }
     if (sub_id == 0 && sub_lane < qk_dim) {
       k_bar[sub_lane] = k_bar_loc;
@@ -2796,7 +2830,9 @@ __global__ void sparse_qk_bias_attention_jet_tm_general_kernel(std::size_t b0,
                                                                std::size_t h_tot,
                                                                std::size_t bias_col0,
                                                                T* __restrict__ a_tm,
-                                                               std::size_t warp_stride) {
+                                                               std::size_t warp_stride,
+                                                               T* __restrict__ saved_probs = nullptr,
+                                                               T* __restrict__ saved_out0 = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
@@ -2857,7 +2893,10 @@ __global__ void sparse_qk_bias_attention_jet_tm_general_kernel(std::size_t b0,
     sum_e += e;
   }
   const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    s_arr[j] *= inv_s;
+    if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
+  }
   __syncwarp();
 
   T* a_base = a_tm + ((b * ne + i) * n_pl) * d_v + vh0;
@@ -2868,6 +2907,7 @@ __global__ void sparse_qk_bias_attention_jet_tm_general_kernel(std::size_t b0,
     }
     o_row[d] = acc;
     a_base[d] = acc;
+    if (saved_out0) saved_out0[(b * ne + i) * d_v + vh0 + d] = acc;
   }
   T* l_dst = a_base + (3 * ne + 1) * d_v;
   for (std::size_t d = static_cast<std::size_t>(lane); d < v_dim; d += 32) l_dst[d] = T(0);
@@ -2982,7 +3022,8 @@ void factored_dense_q_bias_attention_jet_tm_coop_kernel(std::size_t b_offset,
                                                         std::size_t h_tot,
                                                         std::size_t bias_col0,
                                                         T* __restrict__ a_tm,
-                                                        std::size_t warp_stride) {
+                                                        std::size_t warp_stride,
+                                                        T* __restrict__ saved_probs = nullptr) {
   const int qk_dim = ExactQk8V16 ? 8 : static_cast<int>(runtime_qk_dim);
   const int v_dim = ExactQk8V16 ? 16 : static_cast<int>(runtime_v_dim);
   const int ne = static_cast<int>(ne_sz);
@@ -3129,7 +3170,13 @@ void factored_dense_q_bias_attention_jet_tm_coop_kernel(std::size_t b_offset,
       sum_e += e;
     }
     const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-    for (int j = lane; j < ne; j += 32) s_arr[j] *= inv_s;
+    for (int j = lane; j < ne; j += 32) {
+      s_arr[j] *= inv_s;
+      if (saved_probs) {
+        saved_probs[((b * H_sz + static_cast<std::size_t>(h)) * ne_sz + static_cast<std::size_t>(i)) * ne_sz +
+                    static_cast<std::size_t>(j)] = s_arr[j];
+      }
+    }
   }
   __syncwarp();
 
@@ -3796,7 +3843,8 @@ __global__ void factored_dense_q_bias_attention_jet_tm_general_kernel(std::size_
                                                                       std::size_t h_tot,
                                                                       std::size_t bias_col0,
                                                                       T* __restrict__ a_tm,
-                                                                      std::size_t warp_stride) {
+                                                                      std::size_t warp_stride,
+                                                                      T* __restrict__ saved_probs = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
@@ -3856,7 +3904,10 @@ __global__ void factored_dense_q_bias_attention_jet_tm_general_kernel(std::size_
     sum_e += e;
   }
   const T inv_s = T(1) / warp_sum_af<T>(sum_e);
-  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) s_arr[j] *= inv_s;
+  for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
+    s_arr[j] *= inv_s;
+    if (saved_probs) saved_probs[((b * H + h) * ne + i) * ne + j] = s_arr[j];
+  }
   __syncwarp();
 
   for (std::size_t d = static_cast<std::size_t>(lane); d < v_dim; d += 32) {
@@ -4014,7 +4065,9 @@ __global__ void rmsnorm_jet_tm_kernel(std::size_t B_c,
                                       std::size_t D,
                                       std::size_t C,
                                       const T* __restrict__ scale,
-                                      T* __restrict__ a_tm) {
+                                      T* __restrict__ a_tm,
+                                      T* __restrict__ saved_pre = nullptr,
+                                      T* __restrict__ saved_post = nullptr) {
   const std::size_t warp_id =
       (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   if (warp_id >= B_c * ne) return;
@@ -4038,6 +4091,7 @@ __global__ void rmsnorm_jet_tm_kernel(std::size_t B_c,
       const std::size_t c = static_cast<std::size_t>(idx) * 32 + static_cast<std::size_t>(lane);
       if (c < C) {
         const T xv = x_ptr[c];
+        if (saved_pre) saved_pre[warp_id * C + c] = xv;
         yu_reg[idx] = xv;
         sc_reg[idx] = scale[c];
         ms = af_fma(xv, xv, ms);
@@ -4056,7 +4110,9 @@ __global__ void rmsnorm_jet_tm_kernel(std::size_t B_c,
         yu_reg[idx] *= s;
         const T lxc = lx_ptr[c];
         ly_reg[idx] = lxc;
-        x_ptr[c] = sc_reg[idx] * yu_reg[idx];
+        const T ox = sc_reg[idx] * yu_reg[idx];
+        x_ptr[c] = ox;
+        if (saved_post) saved_post[warp_id * C + c] = ox;
         beta_acc = af_fma(yu_reg[idx], lxc, beta_acc);
       } else {
         ly_reg[idx] = T(0);
@@ -4109,7 +4165,11 @@ __global__ void rmsnorm_jet_tm_kernel(std::size_t B_c,
     }
   } else {
     T ms = T(0);
-    for (std::size_t c = lane; c < C; c += 32) ms = af_fma(x_ptr[c], x_ptr[c], ms);
+    for (std::size_t c = lane; c < C; c += 32) {
+      const T xv = x_ptr[c];
+      if (saved_pre) saved_pre[warp_id * C + c] = xv;
+      ms = af_fma(xv, xv, ms);
+    }
     const T s = af_rsqrt(warp_sum_af<T>(ms) * inv_c + kEps);
     T beta_acc = T(0);
     for (std::size_t c = lane; c < C; c += 32) {
@@ -4145,7 +4205,9 @@ __global__ void rmsnorm_jet_tm_kernel(std::size_t B_c,
     }
     for (std::size_t c = lane; c < C; c += 32) {
       const T yu = x_ptr[c] * s;
-      x_ptr[c] = scale[c] * yu;
+      const T ox = scale[c] * yu;
+      x_ptr[c] = ox;
+      if (saved_post) saved_post[warp_id * C + c] = ox;
       lx_ptr[c] = scale[c] * af_fma(s2 * sum_quad, yu, lx_ptr[c]);
     }
   }
@@ -4163,7 +4225,11 @@ __global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel(std::size_t B_c,
                                                                 const T* __restrict__ bias_opt,
                                                                 const T* __restrict__ ha_tm,
                                                                 const T* __restrict__ norm_scale,
-                                                                T* __restrict__ a_tm) {
+                                                                T* __restrict__ a_tm,
+                                                                T* __restrict__ saved_attended = nullptr,
+                                                                T* __restrict__ saved_tanh = nullptr,
+                                                                T* __restrict__ saved_pre = nullptr,
+                                                                T* __restrict__ saved_post = nullptr) {
   const std::size_t warp_id =
       (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   if (warp_id >= B_c * ne) return;
@@ -4196,15 +4262,20 @@ __global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel(std::size_t B_c,
       const T zv = ha_base[c] + hg_5p.val_ptr(b)[hg_off + c] +
                    (bias_opt != nullptr ? bias_opt[c] : T(0));
       const T tv = af_tanh(zv);
+      if (saved_tanh) saved_tanh[warp_id * C + c] = tv;
       const T dt = T(1) - tv * tv;
       dt_reg[p] = dt;
       d2t_reg[p] = T(-2) * tv * dt;
-      const T anew = a_base[c] + tv;
+      const T av = a_base[c];
+      if (saved_attended) saved_attended[warp_id * C + c] = av;
+      const T anew = av + tv;
+      if (saved_pre) saved_pre[warp_id * C + c] = anew;
       yu_reg[p] = anew;
       if constexpr (UseNorm) {
         ms = af_fma(anew, anew, ms);
       } else {
         a_base[c] = anew;
+        if (saved_post) saved_post[warp_id * C + c] = anew;
       }
     } else {
       sc_reg[p] = T(0);
@@ -4222,7 +4293,11 @@ __global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel(std::size_t B_c,
     for (int p = 0; p < kPerLane; ++p) {
       const std::size_t c = static_cast<std::size_t>(p) * 32 + static_cast<std::size_t>(lane);
       yu_reg[p] *= s;
-      if (c < C) a_base[c] = sc_reg[p] * yu_reg[p];
+      if (c < C) {
+        const T ox = sc_reg[p] * yu_reg[p];
+        a_base[c] = ox;
+        if (saved_post) saved_post[warp_id * C + c] = ox;
+      }
     }
   }
 
@@ -4324,7 +4399,9 @@ __global__ void rmsnorm_jet_tm_c64_kernel(std::size_t B_c,
                                           std::size_t ne,
                                           std::size_t D,
                                           const T* __restrict__ scale,
-                                          T* __restrict__ a_tm) {
+                                          T* __restrict__ a_tm,
+                                          T* __restrict__ saved_pre = nullptr,
+                                          T* __restrict__ saved_post = nullptr) {
   using Vec2 = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
   const std::size_t warp_id =
       (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
@@ -4340,6 +4417,10 @@ __global__ void rmsnorm_jet_tm_c64_kernel(std::size_t B_c,
   const T sc1 = af_ldg(scale + c0 + 1);
 
   const Vec2 xv = base_v[lane];
+  if (saved_pre) {
+    saved_pre[warp_id * 64 + c0] = xv.x;
+    saved_pre[warp_id * 64 + c0 + 1] = xv.y;
+  }
   const T ms = af_fma(xv.x, xv.x, xv.y * xv.y);
   const T s = af_rsqrt(warp_sum_af<T>(ms) * kInvC + kEps);
   const T s2 = s * s;
@@ -4350,6 +4431,10 @@ __global__ void rmsnorm_jet_tm_c64_kernel(std::size_t B_c,
   out_x.x = sc0 * yu0;
   out_x.y = sc1 * yu1;
   base_v[lane] = out_x;
+  if (saved_post) {
+    saved_post[warp_id * 64 + c0] = out_x.x;
+    saved_post[warp_id * 64 + c0 + 1] = out_x.y;
+  }
 
   const Vec2 lxv = base_v[(D + 1) * 32 + lane];
   const T beta = warp_sum_af<T>(af_fma(yu0, lxv.x, yu1 * lxv.y)) * kInvC;
@@ -4415,16 +4500,21 @@ __global__ void rmsnorm_jet_tm_c64_kernel(std::size_t B_c,
 // tile in registers, and eliminates 100% of `ha_tm` HBM writes & re-reads (`~1.66x` faster than cuBLAS + norm)!
 template <bool UseNorm, bool WriteSpinEc = false>
 __global__ __launch_bounds__(128, 4)
-void fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel(std::size_t B_c,
-                                                             std::size_t ne,
-                                                             std::size_t D,
-                                                             const float* __restrict__ w_aa,
-                                                             ConstDeviceJetView<float> hg_5p,
-                                                             const float* __restrict__ bias_opt,
-                                                             const float* __restrict__ norm_scale,
-                                                             float* __restrict__ a_tm,
-                                                             float* __restrict__ a_spin_ec_out = nullptr,
-                                                             std::size_t ns0 = 0) {
+void fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t D,
+    const float* __restrict__ w_aa,
+    ConstDeviceJetView<float> hg_5p,
+    const float* __restrict__ bias_opt,
+    const float* __restrict__ norm_scale,
+    float* __restrict__ a_tm,
+    float* __restrict__ a_spin_ec_out = nullptr,
+    std::size_t ns0 = 0,
+    float* __restrict__ saved_attended = nullptr,
+    float* __restrict__ saved_tanh = nullptr,
+    float* __restrict__ saved_pre = nullptr,
+    float* __restrict__ saved_post = nullptr) {
   const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
   if (tok >= B_c * ne) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -4478,7 +4568,9 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel(std::size_t B_c,
   // Load `hg_5p` (`grad0..2`, `lap`) + `a_tm[tok, 0, 0..63]` into SMEM:
   if (tid < 64) {
     const std::size_t hg_off = i * 64 + static_cast<std::size_t>(tid);
-    s_A[tid] = a_tok[tid];
+    const float av = a_tok[tid];
+    s_A[tid] = av;
+    if (saved_attended) saved_attended[tok * 64 + static_cast<std::size_t>(tid)] = av;
     s_hg[0 * 64 + tid] = __ldg(hg_5p.grad_ptr(b, 0) + hg_off);
     s_hg[1 * 64 + tid] = __ldg(hg_5p.grad_ptr(b, 1) + hg_off);
     s_hg[2 * 64 + tid] = __ldg(hg_5p.grad_ptr(b, 2) + hg_off);
@@ -4496,11 +4588,13 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel(std::size_t B_c,
     const float b_v = (bias_opt != nullptr) ? __ldg(bias_opt + tid) : 0.0f;
     const float zv = ha0 + __ldg(hg_5p.val_ptr(b) + i * 64 + static_cast<std::size_t>(tid)) + b_v;
     const float tv = tanhf(zv);
+    if (saved_tanh) saved_tanh[tok * 64 + static_cast<std::size_t>(tid)] = tv;
     const float dt = 1.0f - tv * tv;
     const float d2t = -2.0f * tv * dt;
     s_dt[tid] = dt;
     s_d2t[tid] = d2t;
     const float yu = s_A[tid] + tv;
+    if (saved_pre) saved_pre[tok * 64 + static_cast<std::size_t>(tid)] = yu;
     s_yu[tid] = yu;
     if constexpr (UseNorm) {
       const float sc = (norm_scale != nullptr) ? __ldg(norm_scale + tid) : 1.0f;
@@ -4509,6 +4603,7 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel(std::size_t B_c,
       if (lane == 0) s_tmp2[wid] = ms_w;
     } else {
       dst_base[tid] = yu;
+      if (saved_post) saved_post[tok * 64 + static_cast<std::size_t>(tid)] = yu;
     }
   }
   __syncthreads();
@@ -4520,8 +4615,10 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel(std::size_t B_c,
     s2_val = s_val * s_val;
     if (tid < 64) {
       const float yu_n = s_yu[tid] * s_val;
+      const float ox = s_sc[tid] * yu_n;
       s_yu[tid] = yu_n;
-      dst_base[tid] = s_sc[tid] * yu_n;
+      dst_base[tid] = ox;
+      if (saved_post) saved_post[tok * 64 + static_cast<std::size_t>(tid)] = ox;
     }
     __syncthreads();
   }
@@ -4730,16 +4827,21 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel(std::size_t B_c,
 // When `WriteSpinEc == true`, writes final output directly in spin-separated `ec`-major layout
 // `a_spin_ec_out[ch][B_c, D+2, ns_ch, 64]` so Step 4 `orbital_lr` runs as a giant flat GEMM with ZERO transpose pass!
 template <typename T, bool UseNorm, bool WriteSpinEc = false>
-__global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel(std::size_t B_c,
-                                                                    std::size_t ne,
-                                                                    std::size_t D,
-                                                                    ConstDeviceJetView<T> hg_5p,
-                                                                    const T* __restrict__ bias_opt,
-                                                                    const T* __restrict__ ha_tm,
-                                                                    const T* __restrict__ norm_scale,
-                                                                    T* __restrict__ a_tm,
-                                                                    T* __restrict__ a_spin_ec_out = nullptr,
-                                                                    std::size_t ns0 = 0) {
+__global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t D,
+    ConstDeviceJetView<T> hg_5p,
+    const T* __restrict__ bias_opt,
+    const T* __restrict__ ha_tm,
+    const T* __restrict__ norm_scale,
+    T* __restrict__ a_tm,
+    T* __restrict__ a_spin_ec_out = nullptr,
+    std::size_t ns0 = 0,
+    T* __restrict__ saved_attended = nullptr,
+    T* __restrict__ saved_tanh = nullptr,
+    T* __restrict__ saved_pre = nullptr,
+    T* __restrict__ saved_post = nullptr) {
   using Vec2 = std::conditional_t<std::is_same_v<T, float>, float2, double2>;
   const std::size_t warp_id =
       (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
@@ -4773,10 +4875,18 @@ __global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel(std::size_t 
 
   const Vec2 hav0 = ha_v[lane];
   const Vec2 av0 = a_v[lane];
+  if (saved_attended) {
+    saved_attended[warp_id * 64 + c0] = av0.x;
+    saved_attended[warp_id * 64 + c0 + 1] = av0.y;
+  }
   const T zv0 = hav0.x + af_ldg(hg_5p.val_ptr(b) + hg_off) + b0;
   const T zv1 = hav0.y + af_ldg(hg_5p.val_ptr(b) + hg_off + 1) + b1;
   const T tv0 = af_tanh(zv0);
   const T tv1 = af_tanh(zv1);
+  if (saved_tanh) {
+    saved_tanh[warp_id * 64 + c0] = tv0;
+    saved_tanh[warp_id * 64 + c0 + 1] = tv1;
+  }
   const T dt0 = T(1) - tv0 * tv0;
   const T dt1 = T(1) - tv1 * tv1;
   const T d2t0 = T(-2) * tv0 * dt0;
@@ -4784,6 +4894,10 @@ __global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel(std::size_t 
 
   T yu0 = av0.x + tv0;
   T yu1 = av0.y + tv1;
+  if (saved_pre) {
+    saved_pre[warp_id * 64 + c0] = yu0;
+    saved_pre[warp_id * 64 + c0 + 1] = yu1;
+  }
   T s = T(1), s2 = T(1);
   if constexpr (UseNorm) {
     s = af_rsqrt(warp_sum_af<T>(af_fma(yu0, yu0, yu1 * yu1)) * kInvC + kEps);
@@ -4794,11 +4908,19 @@ __global__ void fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel(std::size_t 
     out_x.x = sc0 * yu0;
     out_x.y = sc1 * yu1;
     dst_v[lane] = out_x;
+    if (saved_post) {
+      saved_post[warp_id * 64 + c0] = out_x.x;
+      saved_post[warp_id * 64 + c0 + 1] = out_x.y;
+    }
   } else {
     Vec2 out_x;
     out_x.x = yu0;
     out_x.y = yu1;
     dst_v[lane] = out_x;
+    if (saved_post) {
+      saved_post[warp_id * 64 + c0] = out_x.x;
+      saved_post[warp_id * 64 + c0 + 1] = out_x.y;
+    }
   }
 
   const T* hg_g0p = hg_5p.grad_ptr(b, 0) + hg_off;
@@ -4932,7 +5054,11 @@ __global__ void fused_sparse_add_tanh_res_jet_tm_kernel(std::size_t B_c,
                                                         ConstDeviceJetView<T> hg_5p,
                                                         const T* __restrict__ bias_opt,
                                                         const T* __restrict__ ha_tm,
-                                                        T* __restrict__ a_tm) {
+                                                        T* __restrict__ a_tm,
+                                                        T* __restrict__ saved_attended = nullptr,
+                                                        T* __restrict__ saved_tanh = nullptr,
+                                                        T* __restrict__ saved_pre = nullptr,
+                                                        T* __restrict__ saved_post = nullptr) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= B_c * ne * C) return;
   const std::size_t c = idx % C;
@@ -4947,10 +5073,16 @@ __global__ void fused_sparse_add_tanh_res_jet_tm_kernel(std::size_t B_c,
   const T zv = ha_tm[base_off] + hg_5p.val_ptr(b)[hg_off] +
                (bias_opt != nullptr ? bias_opt[c] : T(0));
   const T tv = af_tanh(zv);
+  if (saved_tanh) saved_tanh[idx] = tv;
   const T dt = T(1) - tv * tv;
   const T d2t = T(-2) * tv * dt;
 
-  a_tm[base_off] += tv;
+  const T av = a_tm[base_off];
+  if (saved_attended) saved_attended[idx] = av;
+  const T anew = av + tv;
+  a_tm[base_off] = anew;
+  if (saved_pre) saved_pre[idx] = anew;
+  if (saved_post) saved_post[idx] = anew;
 
   const T hg_g0 = hg_5p.grad_ptr(b, 0)[hg_off];
   const T hg_g1 = hg_5p.grad_ptr(b, 1)[hg_off];
@@ -4978,7 +5110,8 @@ __global__ void sparse_dense_add_jet_tm_kernel(std::size_t B_c,
                                                std::size_t ne,
                                                std::size_t C,
                                                ConstDeviceJetView<T> s_5p,
-                                               T* __restrict__ d_tm) {
+                                               T* __restrict__ d_tm,
+                                               T* __restrict__ saved_q = nullptr) {
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= B_c * ne * C) return;
   const std::size_t c = idx % C;
@@ -4989,7 +5122,9 @@ __global__ void sparse_dense_add_jet_tm_kernel(std::size_t B_c,
   const std::size_t n_pl = 3 * ne + 2;
   T* dst = d_tm + (b * ne + i) * n_pl * C + c;
   const std::size_t src_off = i * C + c;
-  dst[0] += s_5p.val_ptr(b)[src_off];
+  const T qv = dst[0] + s_5p.val_ptr(b)[src_off];
+  dst[0] = qv;
+  if (saved_q) saved_q[idx] = qv;
   dst[(3 * ne + 1) * C] += s_5p.lap_ptr(b)[src_off];
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
@@ -5004,7 +5139,8 @@ __global__ void sparse_dense_add_jet_hm_fp32_kernel(std::size_t B_c,
                                                     std::size_t H,
                                                     std::size_t qk_dim,
                                                     ConstDeviceJetView<float> s_5p,
-                                                    float* __restrict__ d_hm) {
+                                                    float* __restrict__ d_hm,
+                                                    float* __restrict__ saved_q = nullptr) {
   const std::size_t d_qk = H * qk_dim;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= B_c * ne * d_qk) return;
@@ -5018,7 +5154,9 @@ __global__ void sparse_dense_add_jet_hm_fp32_kernel(std::size_t B_c,
   const std::size_t n_pl = 3 * ne + 2;
   float* dst = d_hm + (((b * ne + i) * H + h) * n_pl) * qk_dim + m;
   const std::size_t src_off = i * d_qk + c;
-  dst[0] += s_5p.val_ptr(b)[src_off];
+  const float qv = dst[0] + s_5p.val_ptr(b)[src_off];
+  dst[0] = qv;
+  if (saved_q) saved_q[idx] = qv;
   dst[(3 * ne + 1) * qk_dim] += s_5p.lap_ptr(b)[src_off];
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
@@ -5037,7 +5175,9 @@ void rmsnorm_qproj_jet_hm_c64_fp32_kernel(std::size_t B_c,
                                           const float* __restrict__ norm_scale,
                                           const float* __restrict__ qwa_sc,
                                           float* __restrict__ a_hm,
-                                          float* __restrict__ q_hm) {
+                                          float* __restrict__ q_hm,
+                                          float* __restrict__ saved_attended = nullptr,
+                                          float* __restrict__ saved_post = nullptr) {
   const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
   if (tok >= B_c * ne) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -5079,10 +5219,13 @@ void rmsnorm_qproj_jet_hm_c64_fp32_kernel(std::size_t B_c,
     const int cc = tid & 15;
     const float xv = a_tok[(static_cast<std::size_t>(hh) * n_pl) * 16 + cc];
     s_A[tid] = xv;
+    if (saved_attended) saved_attended[tok * 64 + static_cast<std::size_t>(tid)] = xv;
     if constexpr (UseNorm) {
       s_sc[tid] = (norm_scale != nullptr) ? __ldg(norm_scale + tid) : 1.0f;
       const float ms_w = warp_sum_af<float>(xv * xv);
       if (lane == 0) s_tmp2[wid] = ms_w;
+    } else {
+      if (saved_post) saved_post[tok * 64 + static_cast<std::size_t>(tid)] = xv;
     }
   }
   __syncthreads();
@@ -5100,6 +5243,7 @@ void rmsnorm_qproj_jet_hm_c64_fp32_kernel(std::size_t B_c,
       s_yu[tid] = yu;
       s_A[tid] = ox;
       a_tok[(static_cast<std::size_t>(hh) * n_pl) * 16 + cc] = ox;
+      if (saved_post) saved_post[tok * 64 + static_cast<std::size_t>(tid)] = ox;
     }
     __syncthreads();
   }
@@ -5280,18 +5424,23 @@ constexpr std::size_t kFusedWaaHmSmemWithQ = (4096 + 4352 + 1024 + 1024 + 2048) 
 
 template <bool UseNorm, bool WriteSpinEc, bool FuseQ>
 __global__ __launch_bounds__(128, 4)
-void fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel(std::size_t B_c,
-                                                             std::size_t ne,
-                                                             std::size_t D,
-                                                             const float* __restrict__ w_aa,
-                                                             const float* __restrict__ qwa_next,
-                                                             ConstDeviceJetView<float> hg_5p,
-                                                             const float* __restrict__ bias_opt,
-                                                             const float* __restrict__ norm_scale,
-                                                             float* __restrict__ a_hm,
-                                                             float* __restrict__ q_hm_out,
-                                                             float* __restrict__ a_spin_ec_out,
-                                                             std::size_t ns0) {
+void fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t D,
+    const float* __restrict__ w_aa,
+    const float* __restrict__ qwa_next,
+    ConstDeviceJetView<float> hg_5p,
+    const float* __restrict__ bias_opt,
+    const float* __restrict__ norm_scale,
+    float* __restrict__ a_hm,
+    float* __restrict__ q_hm_out,
+    float* __restrict__ a_spin_ec_out,
+    std::size_t ns0,
+    float* __restrict__ saved_attended = nullptr,
+    float* __restrict__ saved_tanh = nullptr,
+    float* __restrict__ saved_pre = nullptr,
+    float* __restrict__ saved_post = nullptr) {
   const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
   if (tok >= B_c * ne) return;
   const int tid = static_cast<int>(threadIdx.x);
@@ -5353,7 +5502,9 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel(std::size_t B_c,
   if (tid < 64) {
     const int hh = tid >> 4;
     const int cc = tid & 15;
-    s_A[tid] = a_tok[(static_cast<std::size_t>(hh) * n_pl) * 16 + cc];
+    const float av = a_tok[(static_cast<std::size_t>(hh) * n_pl) * 16 + cc];
+    s_A[tid] = av;
+    if (saved_attended) saved_attended[tok * 64 + static_cast<std::size_t>(tid)] = av;
     const std::size_t hg_off = i * 64 + static_cast<std::size_t>(tid);
     s_hg[0 * 64 + tid] = __ldg(hg_5p.grad_ptr(b, 0) + hg_off);
     s_hg[1 * 64 + tid] = __ldg(hg_5p.grad_ptr(b, 1) + hg_off);
@@ -5370,11 +5521,13 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel(std::size_t B_c,
     const float b_v = (bias_opt != nullptr) ? __ldg(bias_opt + tid) : 0.0f;
     const float zv = ha0 + __ldg(hg_5p.val_ptr(b) + i * 64 + static_cast<std::size_t>(tid)) + b_v;
     const float tv = tanhf(zv);
+    if (saved_tanh) saved_tanh[tok * 64 + static_cast<std::size_t>(tid)] = tv;
     const float dt = 1.0f - tv * tv;
     const float d2t = -2.0f * tv * dt;
     s_dt[tid] = dt;
     s_d2t[tid] = d2t;
     const float yu = s_A[tid] + tv;
+    if (saved_pre) saved_pre[tok * 64 + static_cast<std::size_t>(tid)] = yu;
     s_yu[tid] = yu;
     if constexpr (UseNorm) {
       s_sc[tid] = (norm_scale != nullptr) ? __ldg(norm_scale + tid) : 1.0f;
@@ -5386,6 +5539,7 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel(std::size_t B_c,
       } else {
         a_tok[(static_cast<std::size_t>(tid >> 4) * n_pl) * 16 + (tid & 15)] = yu;
       }
+      if (saved_post) saved_post[tok * 64 + static_cast<std::size_t>(tid)] = yu;
     }
   }
   __syncthreads();
@@ -5404,6 +5558,7 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel(std::size_t B_c,
       } else {
         a_tok[(static_cast<std::size_t>(tid >> 4) * n_pl) * 16 + (tid & 15)] = ox;
       }
+      if (saved_post) saved_post[tok * 64 + static_cast<std::size_t>(tid)] = ox;
       if constexpr (FuseQ) s_A[tid] = ox;
     }
     __syncthreads();
@@ -5726,7 +5881,9 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
                                                    std::size_t h_tot,
                                                    std::size_t bias_col0,
                                                    T* a_tm,
-                                                   bool head_major = false) {
+                                                   bool head_major = false,
+                                                   T* saved_probs = nullptr,
+                                                   T* saved_out0 = nullptr) {
   if (B_c == 0 || ne == 0 || H == 0) return;
   const unsigned int i_blocks =
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -5754,7 +5911,7 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
           detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<float, true, true>
               <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                  a_tm, warp_stride);
+                  a_tm, warp_stride, saved_probs, saved_out0);
         }
         return;
       }
@@ -5769,7 +5926,7 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
         detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<T, true, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                a_tm, warp_stride);
+                a_tm, warp_stride, saved_probs, saved_out0);
       }
     } else {
       detail_attn::configure_attn_kernel_smem<11, T>(
@@ -5781,7 +5938,7 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
         detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<T, false, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                a_tm, warp_stride);
+                a_tm, warp_stride, saved_probs, saved_out0);
       }
     }
   } else {
@@ -5796,7 +5953,7 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
       detail_attn::sparse_qk_bias_attention_jet_tm_general_kernel<T>
           <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
               b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, a_tm,
-              warp_stride);
+              warp_stride, saved_probs, saved_out0);
     }
   }
 }
@@ -5815,7 +5972,8 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                                                           std::size_t h_tot,
                                                           std::size_t bias_col0,
                                                           T* a_tm,
-                                                          bool head_major = false) {
+                                                          bool head_major = false,
+                                                          T* saved_probs = nullptr) {
   if (B_c == 0 || ne == 0 || H == 0) return;
   const unsigned int i_blocks =
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -5857,7 +6015,7 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                                                                           kHmJTile>
               <<<grid, detail_attn::kAttnThreads, sm32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                  a_tm, ws32);
+                  a_tm, ws32, saved_probs);
         }
         return;
       }
@@ -5873,7 +6031,7 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
         detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<T, true, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                a_tm, warp_stride);
+                a_tm, warp_stride, saved_probs);
       }
     } else {
       detail_attn::configure_attn_kernel_smem<15, T>(
@@ -5886,7 +6044,7 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
         detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<T, false, false>
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                a_tm, warp_stride);
+                a_tm, warp_stride, saved_probs);
       }
     }
   } else {
@@ -5902,7 +6060,7 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
       detail_attn::factored_dense_q_bias_attention_jet_tm_general_kernel<T>
           <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
               b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0, a_tm,
-              warp_stride);
+              warp_stride, saved_probs);
     }
   }
 }
@@ -5913,11 +6071,12 @@ inline void launch_sparse_dense_add_jet_hm_fp32(CudaContext& ctx,
                                                 std::size_t H,
                                                 std::size_t qk_dim,
                                                 ConstDeviceJetView<float> s_5p,
-                                                float* d_hm) {
+                                                float* d_hm,
+                                                float* saved_q = nullptr) {
   if (B_c == 0 || ne == 0 || H == 0 || qk_dim == 0) return;
   detail_attn::sparse_dense_add_jet_hm_fp32_kernel
       <<<static_cast<unsigned int>((B_c * ne * H * qk_dim + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, ne, H, qk_dim, s_5p, d_hm);
+          B_c, ne, H, qk_dim, s_5p, d_hm, saved_q);
 }
 
 inline void launch_rmsnorm_qproj_jet_hm_c64_fp32(CudaContext& ctx,
@@ -5927,17 +6086,19 @@ inline void launch_rmsnorm_qproj_jet_hm_c64_fp32(CudaContext& ctx,
                                                  const float* norm_scale_opt,
                                                  const float* qwa_sc,
                                                  float* a_hm,
-                                                 float* q_hm) {
+                                                 float* q_hm,
+                                                 float* saved_attended = nullptr,
+                                                 float* saved_post = nullptr) {
   const std::size_t toks = B_c * ne;
   if (toks == 0) return;
   if (norm_scale_opt != nullptr) {
     detail_attn::rmsnorm_qproj_jet_hm_c64_fp32_kernel<true>
-        <<<static_cast<unsigned int>(toks), 128, 0, ctx.stream()>>>(B_c, ne, D, norm_scale_opt,
-                                                                    qwa_sc, a_hm, q_hm);
+        <<<static_cast<unsigned int>(toks), 128, 0, ctx.stream()>>>(
+            B_c, ne, D, norm_scale_opt, qwa_sc, a_hm, q_hm, saved_attended, saved_post);
   } else {
     detail_attn::rmsnorm_qproj_jet_hm_c64_fp32_kernel<false>
-        <<<static_cast<unsigned int>(toks), 128, 0, ctx.stream()>>>(B_c, ne, D, nullptr, qwa_sc,
-                                                                    a_hm, q_hm);
+        <<<static_cast<unsigned int>(toks), 128, 0, ctx.stream()>>>(
+            B_c, ne, D, nullptr, qwa_sc, a_hm, q_hm, saved_attended, saved_post);
   }
 }
 
@@ -5954,7 +6115,11 @@ inline void launch_fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32(
     float* a_hm,
     float* q_hm_out,
     float* a_spin_ec_out,
-    std::size_t ns0) {
+    std::size_t ns0,
+    float* saved_attended = nullptr,
+    float* saved_tanh = nullptr,
+    float* saved_pre = nullptr,
+    float* saved_post = nullptr) {
   const std::size_t toks = B_c * ne;
   if (toks == 0) return;
   const bool use_norm = (norm_scale_opt != nullptr);
@@ -5964,24 +6129,24 @@ inline void launch_fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32(
       detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel<true, true, false>
           <<<blks, 128, detail_attn::kFusedWaaHmSmemNoQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, nullptr, hg_5p, bias_opt, norm_scale_opt, a_hm, nullptr,
-              a_spin_ec_out, ns0);
+              a_spin_ec_out, ns0, saved_attended, saved_tanh, saved_pre, saved_post);
     } else {
       detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel<false, true, false>
           <<<blks, 128, detail_attn::kFusedWaaHmSmemNoQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, nullptr, hg_5p, bias_opt, nullptr, a_hm, nullptr, a_spin_ec_out,
-              ns0);
+              ns0, saved_attended, saved_tanh, saved_pre, saved_post);
     }
   } else {
     if (use_norm) {
       detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel<true, false, true>
           <<<blks, 128, detail_attn::kFusedWaaHmSmemWithQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, qwa_next_opt, hg_5p, bias_opt, norm_scale_opt, a_hm, q_hm_out,
-              nullptr, ns0);
+              nullptr, ns0, saved_attended, saved_tanh, saved_pre, saved_post);
     } else {
       detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel<false, false, true>
           <<<blks, 128, detail_attn::kFusedWaaHmSmemWithQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, qwa_next_opt, hg_5p, bias_opt, nullptr, a_hm, q_hm_out, nullptr,
-              ns0);
+              ns0, saved_attended, saved_tanh, saved_pre, saved_post);
     }
   }
 }
@@ -5993,41 +6158,55 @@ inline void launch_rmsnorm_jet_tm(CudaContext& ctx,
                                   std::size_t D,
                                   std::size_t C,
                                   const T* scale,
-                                  T* a_tm) {
+                                  T* a_tm,
+                                  T* saved_pre = nullptr,
+                                  T* saved_post = nullptr) {
   const std::size_t warps = B_c * ne;
   if (warps == 0 || C == 0) return;
   const unsigned int blocks = static_cast<unsigned int>((warps * 32 + 127) / 128);
   if (C == 64 && (reinterpret_cast<std::uintptr_t>(a_tm) % (2 * sizeof(T)) == 0)) {
-    detail_attn::rmsnorm_jet_tm_c64_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, scale, a_tm);
+    detail_attn::rmsnorm_jet_tm_c64_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(
+        B_c, ne, D, scale, a_tm, saved_pre, saved_post);
   } else if (C <= 32) {
-    detail_attn::rmsnorm_jet_tm_kernel<T, 1><<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, scale, a_tm);
+    detail_attn::rmsnorm_jet_tm_kernel<T, 1><<<blocks, 128, 0, ctx.stream()>>>(
+        B_c, ne, D, C, scale, a_tm, saved_pre, saved_post);
   } else if (C <= 64) {
-    detail_attn::rmsnorm_jet_tm_kernel<T, 2><<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, scale, a_tm);
+    detail_attn::rmsnorm_jet_tm_kernel<T, 2><<<blocks, 128, 0, ctx.stream()>>>(
+        B_c, ne, D, C, scale, a_tm, saved_pre, saved_post);
   } else if (C <= 128) {
-    detail_attn::rmsnorm_jet_tm_kernel<T, 4><<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, scale, a_tm);
+    detail_attn::rmsnorm_jet_tm_kernel<T, 4><<<blocks, 128, 0, ctx.stream()>>>(
+        B_c, ne, D, C, scale, a_tm, saved_pre, saved_post);
   } else if (C <= 256) {
-    detail_attn::rmsnorm_jet_tm_kernel<T, 8><<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, scale, a_tm);
+    detail_attn::rmsnorm_jet_tm_kernel<T, 8><<<blocks, 128, 0, ctx.stream()>>>(
+        B_c, ne, D, C, scale, a_tm, saved_pre, saved_post);
   } else if (C <= 512) {
-    detail_attn::rmsnorm_jet_tm_kernel<T, 16><<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, scale, a_tm);
+    detail_attn::rmsnorm_jet_tm_kernel<T, 16><<<blocks, 128, 0, ctx.stream()>>>(
+        B_c, ne, D, C, scale, a_tm, saved_pre, saved_post);
   } else {
-    detail_attn::rmsnorm_jet_tm_kernel<T, 0><<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, scale, a_tm);
+    detail_attn::rmsnorm_jet_tm_kernel<T, 0><<<blocks, 128, 0, ctx.stream()>>>(
+        B_c, ne, D, C, scale, a_tm, saved_pre, saved_post);
   }
 }
 
 template <typename T>
-inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(CudaContext& ctx,
-                                                           std::size_t B_c,
-                                                           std::size_t ne,
-                                                           std::size_t D,
-                                                           std::size_t C,
-                                                           const T* w_aa,
-                                                           ConstDeviceJetView<T> hg_5p,
-                                                           const T* bias_opt,
-                                                           const T* norm_scale_opt,
-                                                           T* a_tm,
-                                                           T* ha_tm,
-                                                           T* a_spin_ec_out = nullptr,
-                                                           std::size_t ns0 = 0) {
+inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
+    CudaContext& ctx,
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t D,
+    std::size_t C,
+    const T* w_aa,
+    ConstDeviceJetView<T> hg_5p,
+    const T* bias_opt,
+    const T* norm_scale_opt,
+    T* a_tm,
+    T* ha_tm,
+    T* a_spin_ec_out = nullptr,
+    std::size_t ns0 = 0,
+    T* saved_attended = nullptr,
+    T* saved_tanh = nullptr,
+    T* saved_pre = nullptr,
+    T* saved_post = nullptr) {
   const std::size_t warps = B_c * ne;
   if (warps == 0 || C == 0) return (a_spin_ec_out != nullptr);
   const bool use_norm = (norm_scale_opt != nullptr);
@@ -6043,21 +6222,27 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(CudaContext& ctx,
         if (use_norm) {
           detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel<true, true>
               <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt,
-                                                   norm_scale_opt, a_tm, a_spin_ec_out, ns0);
+                                                   norm_scale_opt, a_tm, a_spin_ec_out, ns0,
+                                                   saved_attended, saved_tanh, saved_pre,
+                                                   saved_post);
         } else {
           detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel<false, true>
               <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt, nullptr, a_tm,
-                                                   a_spin_ec_out, ns0);
+                                                   a_spin_ec_out, ns0, saved_attended, saved_tanh,
+                                                   saved_pre, saved_post);
         }
         return true;
       }
       if (use_norm) {
         detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel<true, false>
             <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt, norm_scale_opt,
-                                                 a_tm);
+                                                 a_tm, nullptr, 0, saved_attended, saved_tanh,
+                                                 saved_pre, saved_post);
       } else {
         detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel<false, false>
-            <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt, nullptr, a_tm);
+            <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt, nullptr, a_tm,
+                                                 nullptr, 0, saved_attended, saved_tanh, saved_pre,
+                                                 saved_post);
       }
       return false;
     }
@@ -6098,52 +6283,68 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(CudaContext& ctx,
       if (use_norm) {
         detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel<T, true, true>
             <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, norm_scale_opt,
-                                               a_tm, a_spin_ec_out, ns0);
+                                               a_tm, a_spin_ec_out, ns0, saved_attended, saved_tanh,
+                                               saved_pre, saved_post);
       } else {
         detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel<T, false, true>
             <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
-                                               a_spin_ec_out, ns0);
+                                               a_spin_ec_out, ns0, saved_attended, saved_tanh,
+                                               saved_pre, saved_post);
       }
       return true;
     }
     if (use_norm) {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel<T, true, false>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, norm_scale_opt, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, norm_scale_opt,
+                                             a_tm, nullptr, 0, saved_attended, saved_tanh,
+                                             saved_pre, saved_post);
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel<T, false, false>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
+                                             nullptr, 0, saved_attended, saved_tanh, saved_pre,
+                                             saved_post);
     }
     return false;
   } else if (C <= 32) {
     if (use_norm) {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 1, true>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt,
+                                             a_tm, saved_attended, saved_tanh, saved_pre,
+                                             saved_post);
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 1, false>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
+                                             saved_attended, saved_tanh, saved_pre, saved_post);
     }
   } else if (C <= 64) {
     if (use_norm) {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 2, true>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt,
+                                             a_tm, saved_attended, saved_tanh, saved_pre,
+                                             saved_post);
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 2, false>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
+                                             saved_attended, saved_tanh, saved_pre, saved_post);
     }
   } else if (C <= 128) {
     if (use_norm) {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 4, true>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt,
+                                             a_tm, saved_attended, saved_tanh, saved_pre,
+                                             saved_post);
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 4, false>
-          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm);
+          <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
+                                             saved_attended, saved_tanh, saved_pre, saved_post);
     }
   } else {
     detail_attn::fused_sparse_add_tanh_res_jet_tm_kernel<T>
         <<<static_cast<unsigned int>((B_c * ne * C + 255) / 256), 256, 0, ctx.stream()>>>(
-            B_c, ne, D, C, hg_5p, bias_opt, ha_tm, a_tm);
+            B_c, ne, D, C, hg_5p, bias_opt, ha_tm, a_tm, saved_attended, saved_tanh, saved_pre,
+            use_norm ? nullptr : saved_post);
     if (use_norm) {
-      launch_rmsnorm_jet_tm<T>(ctx, B_c, ne, D, C, norm_scale_opt, a_tm);
+      launch_rmsnorm_jet_tm<T>(ctx, B_c, ne, D, C, norm_scale_opt, a_tm, nullptr, saved_post);
     }
   }
   return false;
@@ -6155,11 +6356,12 @@ inline void launch_sparse_dense_add_jet_tm(CudaContext& ctx,
                                            std::size_t ne,
                                            std::size_t C,
                                            ConstDeviceJetView<T> s_5p,
-                                           T* d_tm) {
+                                           T* d_tm,
+                                           T* saved_q = nullptr) {
   if (B_c == 0 || ne == 0 || C == 0) return;
   detail_attn::sparse_dense_add_jet_tm_kernel<T>
       <<<static_cast<unsigned int>((B_c * ne * C + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, ne, C, s_5p, d_tm);
+          B_c, ne, C, s_5p, d_tm, saved_q);
 }
 
 }  // namespace ferminet::cuda::nf_attn_fast

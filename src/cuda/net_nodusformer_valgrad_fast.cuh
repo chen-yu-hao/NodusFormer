@@ -450,7 +450,7 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
 
 // Zero-`sqrtf`, SMEM-cached unordered-pair RBF builder (`16` threads per pair = 100% active lanes!).
 // Replaces 32x redundant `unpack_upair_dev` `sqrtf` calls and 50% idle threads!
-template <typename T>
+template <typename T, bool WriteD1 = true>
 __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
     std::size_t B_c,
     unsigned int ne,
@@ -505,7 +505,9 @@ __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
       T* pf = pair_f_u_out + up_tot * kPairFeatDim;
       pf[same ? k : (k + 16u)] = val;
       pf[same ? (k + 16u) : k] = T(0);
-      pair_d1_u_out[up_tot * kNumRbfPerSpin + k] = d1;
+      if constexpr (WriteD1) {
+        pair_d1_u_out[up_tot * kNumRbfPerSpin + k] = d1;
+      }
     }
   }
 }
@@ -1126,7 +1128,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
     T* __restrict__ d_b_u_all,
     unsigned int bias_ld,
     unsigned int bias_col0,
-    bool bias_head_major) {
+    bool bias_head_major,
+    T* __restrict__ dB_ordered = nullptr) {
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
   if (bh >= B_c * H) return;
   const std::size_t b = bh / H;
@@ -1268,6 +1271,16 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_kernel(
         for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
           dbu_b[(row0 + (j - i - 1u)) * bias_ld] = s_P[i * LD + j] + s_P[j * LD + i];
         }
+      }
+    }
+  }
+  if (dB_ordered != nullptr) {
+    T* dbo_b = dB_ordered + (b * static_cast<std::size_t>(ne) * ne) * H + h;
+    for (unsigned int i = wid; i < ne; i += 8u) {
+      const T* dz_i = s_P + i * LD;
+      T* dbo_i = dbo_b + (static_cast<std::size_t>(i) * ne) * H;
+      for (unsigned int j = lane; j < ne; j += 32u) {
+        dbo_i[static_cast<std::size_t>(j) * H] = dz_i[j];
       }
     }
   }
@@ -1496,7 +1509,8 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
     T* __restrict__ d_b_u_all,
     unsigned int bias_ld,
     unsigned int bias_col0,
-    bool bias_head_major) {
+    bool bias_head_major,
+    T* __restrict__ dB_ordered = nullptr) {
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
   if (bh >= B_c * H) return;
   const std::size_t b = bh / H;
@@ -1647,6 +1661,16 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
       }
     }
   }
+  if (dB_ordered != nullptr) {
+    T* dbo_b = dB_ordered + (b * static_cast<std::size_t>(ne) * ne) * H + h;
+    for (unsigned int i = wid; i < ne; i += 8u) {
+      const T* dz_i = s_P + i * LD;
+      T* dbo_i = dbo_b + (static_cast<std::size_t>(i) * ne) * H;
+      for (unsigned int j = lane; j < ne; j += 32u) {
+        dbo_i[static_cast<std::size_t>(j) * H] = dz_i[j];
+      }
+    }
+  }
   __syncthreads();
 
   // 5. 2-channel register-tiled `dQ` & `dK` (`4 * 60 = 240` tasks -> 1 wave of 256!).
@@ -1778,7 +1802,8 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
                                  T* d_b_u_all,
                                  std::size_t bias_ld,
                                  std::size_t bias_col0,
-                                 bool bias_head_major = false) {
+                                 bool bias_head_major = false,
+                                 T* dB_ordered = nullptr) {
   const std::size_t LD = ne | std::size_t{1};
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
     const std::size_t smem = (ne * LD + 16 * LD + ne * 17) * sizeof(T);
@@ -1788,7 +1813,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
         static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
         static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
-        static_cast<unsigned int>(bias_col0), bias_head_major);
+        static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
     return;
   }
   const std::size_t buf_elems = std::max(2 * ne * v_dim, 2 * ne * qk_dim);
@@ -1800,7 +1825,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
       static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
       static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
       static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
-      static_cast<unsigned int>(bias_col0), bias_head_major);
+      static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
 }
 
 // =============================================================================

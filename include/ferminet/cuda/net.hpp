@@ -380,7 +380,10 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   const net::NodusFormerConfig& config() const noexcept { return cfg_; }
   void set_spins(CudaContext& ctx, std::vector<double> spins);
   const std::vector<double>& spins() const noexcept { return spins_; }
-  void set_state_scale(std::vector<double> scale) { cfg_.state_scale = std::move(scale); }
+  void set_state_scale(std::vector<double> scale) {
+    tape_.batch = 0;
+    cfg_.state_scale = std::move(scale);
+  }
 
   void eval_log_psi_batch(CudaContext& ctx,
                           std::size_t B,
@@ -437,7 +440,82 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                       const T* d_target_beta,
                                       T* d_grad_params_out) const override;
 
+  struct CheckpointStats {
+    std::size_t reused_walkers = 0;
+    std::size_t replayed_backbones = 0;
+    std::size_t refactored_matrices = 0;
+  };
+  CheckpointStats checkpoint_stats() const noexcept { return checkpoint_stats_; }
+
  private:
+  struct LayerTape {
+    DeviceBuffer<T> pre, post;
+    std::vector<DeviceBuffer<T>> mlp;
+  };
+  struct AttentionTape {
+    DeviceBuffer<T> q, k, v, probabilities, attended, tanh, pre, post;
+  };
+  struct JetTape {
+    std::size_t batch = 0, state = 0;
+    cudaStream_t stream = nullptr;
+    MatmulPrecision precision{};
+    DeviceBuffer<T> positions, params, features, g0, inverse, slater_sign, slater_log;
+    DeviceBuffer<T> plr, nj_u;
+    std::vector<DeviceBuffer<T>> orbitals, lowrank;
+    DeviceBuffer<double> weights;
+    DeviceBuffer<int> mismatch;
+    std::vector<LayerTape> layers;
+    std::vector<AttentionTape> attention;
+
+    template <typename U>
+    static std::size_t cap_bytes(const DeviceBuffer<U>& buf) noexcept {
+      return buf.capacity() * sizeof(U);
+    }
+
+    std::size_t reusable_bytes() const noexcept {
+      std::size_t total = cap_bytes(positions) + cap_bytes(params) + cap_bytes(features) +
+                          cap_bytes(g0) + cap_bytes(inverse) + cap_bytes(slater_sign) +
+                          cap_bytes(slater_log) + cap_bytes(plr) + cap_bytes(nj_u) +
+                          cap_bytes(weights) + cap_bytes(mismatch);
+      for (const auto& buf : orbitals) total += cap_bytes(buf);
+      for (const auto& buf : lowrank) total += cap_bytes(buf);
+      for (const auto& layer : layers) {
+        total += cap_bytes(layer.pre) + cap_bytes(layer.post);
+        for (const auto& m : layer.mlp) total += cap_bytes(m);
+      }
+      for (const auto& att : attention) {
+        total += cap_bytes(att.q) + cap_bytes(att.k) + cap_bytes(att.v) +
+                 cap_bytes(att.probabilities) + cap_bytes(att.attended) + cap_bytes(att.tanh) +
+                 cap_bytes(att.pre) + cap_bytes(att.post);
+      }
+      return total;
+    }
+
+    void release() noexcept {
+      batch = 0;
+      state = 0;
+      stream = nullptr;
+      positions = DeviceBuffer<T>{};
+      params = DeviceBuffer<T>{};
+      features = DeviceBuffer<T>{};
+      g0 = DeviceBuffer<T>{};
+      inverse = DeviceBuffer<T>{};
+      slater_sign = DeviceBuffer<T>{};
+      slater_log = DeviceBuffer<T>{};
+      plr = DeviceBuffer<T>{};
+      nj_u = DeviceBuffer<T>{};
+      weights = DeviceBuffer<double>{};
+      mismatch = DeviceBuffer<int>{};
+      orbitals.clear();
+      lowrank.clear();
+      layers.clear();
+      attention.clear();
+    }
+  };
+  mutable JetTape tape_;
+  mutable CheckpointStats checkpoint_stats_;
+  bool prepare_tape(CudaContext& ctx, std::size_t batch, const T* R) const;
+  bool matches_tape(CudaContext& ctx, std::size_t batch, const T* R) const;
   void invalidate_log_psi_graphs() const noexcept;
 
   void eval_log_psi_chunk_impl(CudaContext& ctx,
@@ -477,7 +555,9 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                       T* d_log_abs_c,
                       T* d_grad_c,
                       T* d_lap_c,
-                      const T* d_metric_c) const;
+                      const T* d_metric_c,
+                      bool record = false,
+                      std::size_t offset = 0) const;
 
   void eval_param_grad_chunk(CudaContext& ctx,
                              std::size_t B_c,
@@ -489,7 +569,9 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                              DeviceMatrixView<T> d_spring_O_c,
                              DeviceKfacStats<T>* kfac_stats,
                              T* d_sign_c,
-                             T* d_log_abs_c) const;
+                             T* d_log_abs_c,
+                             bool reuse = false,
+                             std::size_t offset = 0) const;
 
   double eval_orbitals_mse_grad_chunk(CudaContext& ctx,
                                       std::size_t B_c,
