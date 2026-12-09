@@ -94,10 +94,12 @@ void check_electron_moves(const NodusFormerWavefunction& wf, core::ConstMatrixVi
   std::vector<double> coordinates(initial.data(), initial.data() + initial.size());
   core::MatrixView<double> full(coordinates.data(), ne, 3);
   auto state = wf.init_single_electron(initial, arena);
-  for (std::size_t move = 0; move < 2 * ne; ++move) {
-    const auto e = move % ne;
+  for (std::size_t move = 0; move < 4 * ne; ++move) {
+    const auto e = (move / 4 + move % 4) % ne;
     const auto denominator = wf.eval_log_psi(full, arena);
     check_signed_value(state->current_psi, denominator);
+    double original[3];
+    std::copy_n(full.row_ptr(e), 3, original);
     double proposals[6];
     for (int c = 0; c < 3; ++c) {
       proposals[c] = full(e, c) + 0.11 * (1 + c);
@@ -113,9 +115,14 @@ void check_electron_moves(const NodusFormerWavefunction& wf, core::ConstMatrixVi
       std::copy_n(proposals + 3 * q, 3, full.row_ptr(e));
       check_signed_value(ratios[q], PsiVal::ratio(wf.eval_log_psi(full, arena), denominator));
     }
-    // Reject the second trial and commit the first, after both have been evaluated.
-    std::copy_n(proposals, 3, full.row_ptr(e));
-    wf.accept_single_electron(*state, e, proposals, arena);
+    // Two rejections followed by two acceptances, choosing both candidate slots.
+    if (move % 4 < 2) {
+      std::copy_n(original, 3, full.row_ptr(e));
+    } else {
+      const double* chosen = proposals + 3 * (move % 2);
+      std::copy_n(chosen, 3, full.row_ptr(e));
+      wf.accept_single_electron(*state, e, chosen, arena);
+    }
     check_signed_value(state->current_psi, wf.eval_log_psi(full, arena));
   }
 }
@@ -474,6 +481,18 @@ int main() {
 
   // 5. Anisotropic Cholesky metric_chol_LT finite-difference test
   test_metric_chol_fd();
+  {
+    SystemSpec hydrogen;
+    hydrogen.atoms = {Atom{"H", 1, {0., 0., 0.}}};
+    hydrogen.nspins = {1, 0};
+    NodusFormerConfig cfg;
+    cfg.embed_dim = 16;
+    cfg.mlp_hidden_dims = {16};
+    NodusFormerWavefunction wf(hydrogen, cfg, 42);
+    double position[] = {.3, -.5, .2};
+    core::Arena arena(1ULL << 20);
+    check_electron_moves(wf, {position, 1, 3}, arena);
+  }
   check_carbon_ecp();
 
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");

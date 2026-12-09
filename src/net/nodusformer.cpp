@@ -1179,14 +1179,31 @@ void NodusFormerWavefunction::set_params(const double* in) {
 // Primal Evaluation (`eval_orbitals`, `eval_log_psi`, `eval_states_log_psi`)
 // =============================================================================
 
+namespace {
+struct ElectronPair {
+  double rbf[kNumRbfPerSpin];
+  double neural_jastrow;
+};
+
+// Column-major upper triangle, excluding the diagonal.
+std::size_t pair_index(std::size_t i, std::size_t j) {
+  if (i > j) std::swap(i, j);
+  return j * (j - 1) / 2 + i;
+}
+}  // namespace
+
 struct NodusFormerWavefunction::ElectronState : SingleElectronState {
   std::vector<double> layers;  // [layer, electron, embed_dim]
+  std::vector<ElectronPair> pairs;
+  long double neural_sum = 0;
 };
 
 struct NodusFormerWavefunction::StreamUpdate {
-  const double* base;  // Accepted layers for a trial, null during initialization.
+  const ElectronState* base;
   std::size_t electron;
   double* save;  // All rows during initialization, only the moved rows during acceptance.
+  ElectronPair* pairs;  // Full triangle during initialization, incident pairs during trial.
+  long double& neural_sum;
 };
 
 void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
@@ -1222,15 +1239,23 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
 
   // Pair RBF features [N*N, 32]
   core::MatrixView<double> pair_f = core::make_arena_matrix<double>(arena, N * N, kPairFeatDim, true);
-  double rbf16[kNumRbfPerSpin];
-  for (std::size_t i = 0; i < N; ++i) {
-    for (std::size_t j = 0; j < N; ++j) {
-      if (i == j) continue;
-      const double* ee = &raw.ee(i, j, 0);
-      const double u = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-      eval_rbf_16(u, rbf16);
-      const std::size_t off = (spins_[i] * spins_[j] > 0.0) ? 0 : kNumRbfPerSpin;
-      std::memcpy(pair_f.row_ptr(i * N + j) + off, rbf16, kNumRbfPerSpin * sizeof(double));
+  for (std::size_t j = 1; j < N; ++j) {
+    for (std::size_t i = 0; i < j; ++i) {
+      const auto p = pair_index(i, j);
+      const bool incident = trial && (i == first || j == first);
+      double* dst = pair_f.row_ptr(i * N + j) +
+                    (spins_[i] * spins_[j] > 0.0 ? 0 : kNumRbfPerSpin);
+      if (trial && !incident) {
+        std::copy_n(update->base->pairs[p].rbf, kNumRbfPerSpin, dst);
+      } else {
+        const double* ee = &raw.ee(i, j, 0);
+        eval_rbf_16(ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2], dst);
+        if (update) {
+          const auto row = trial ? (first == i ? j - 1 : i) : p;
+          std::copy_n(dst, kNumRbfPerSpin, update->pairs[row].rbf);
+        }
+      }
+      std::copy_n(pair_f.row_ptr(i * N + j), kPairFeatDim, pair_f.row_ptr(j * N + i));
     }
   }
 
@@ -1273,7 +1298,7 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
       std::copy_n(g_rows.data(), rows * d_g, update->save + t * rows * d_g);
     }
     if (trial) {
-      const double* accepted = update->base + t * N * d_g;
+      const double* accepted = update->base->layers.data() + t * N * d_g;
       std::copy_n(accepted, first * d_g, g_out.data());
       const std::size_t after = (first + 1) * d_g;
       std::copy_n(accepted + after, N * d_g - after, g_out.data() + after);
@@ -1389,7 +1414,7 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
 
 double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeatures& raw,
                                                            core::ConstMatrixView g,
-                                                           core::Arena& arena) const {
+                                                           core::Arena& arena, const StreamUpdate* update) const {
   if (!lay_.nj.enabled) return 0.0;
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
@@ -1399,52 +1424,63 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
   const std::size_t pair_in = kPairFeatDim + 2 * d_u;
   const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
 
+  if (N < 2) return 0.0;
+  const bool trial = update && update->base;
+  const std::size_t count = trial ? N - 1 : N * (N - 1) / 2;
+  // The two passes use identical compact rows for the MLP input and its damped output.
+  auto for_each_pair = [&](auto&& visit) {
+    if (trial) {
+      for (std::size_t row = 0; row < count; ++row) {
+        visit(row, update->electron, row + (row >= update->electron));
+      }
+    } else {
+      for (std::size_t j = 1; j < N; ++j)
+        for (std::size_t i = 0; i < j; ++i) visit(pair_index(i, j), i, j);
+    }
+  };
   core::MatrixView<double> u_ctx = core::make_arena_matrix<double>(arena, N, d_u, false);
   core::linalg::gemm(g, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u), u_ctx);
 
-  core::MatrixView<double> pctx = core::make_arena_matrix<double>(arena, N * N, pair_in, true);
-  double rbf16[kNumRbfPerSpin];
-  for (std::size_t i = 0; i < N; ++i) {
-    const double* ui = u_ctx.row_ptr(i);
-    for (std::size_t j = 0; j < N; ++j) {
-      if (i == j) continue;
+  auto pctx = core::make_arena_matrix<double>(arena, count, pair_in, true);
+  for_each_pair([&](std::size_t row, std::size_t i, std::size_t j) {
+    double* dst = pctx.row_ptr(row);
+    const auto off = spins_[i] * spins_[j] > 0.0 ? 0 : kNumRbfPerSpin;
+    if (update) {
+      std::copy_n(update->pairs[row].rbf, kNumRbfPerSpin, dst + off);
+    } else {
       const double* ee = &raw.ee(i, j, 0);
-      const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-      eval_rbf_16(u_sq, rbf16);
-      double* dst = pctx.row_ptr(i * N + j);
-      const std::size_t off = (spins_[i] * spins_[j] > 0.0) ? 0 : kNumRbfPerSpin;
-      std::memcpy(dst + off, rbf16, kNumRbfPerSpin * sizeof(double));
-      const double* uj = u_ctx.row_ptr(j);
-      for (std::size_t c = 0; c < d_u; ++c) {
-        dst[kPairFeatDim + c] = 0.5 * (ui[c] + uj[c]);
-        const double diff = ui[c] - uj[c];
-        dst[kPairFeatDim + d_u + c] = 0.5 * diff * diff;
-      }
+      eval_rbf_16(ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2], dst + off);
     }
-  }
+    for (std::size_t c = 0; c < d_u; ++c) {
+      dst[kPairFeatDim + c] = 0.5 * (u_ctx(i, c) + u_ctx(j, c));
+      const double diff = u_ctx(i, c) - u_ctx(j, c);
+      dst[kPairFeatDim + d_u + c] = 0.5 * diff * diff;
+    }
+  });
 
-  core::MatrixView<double> h_mat = core::make_arena_matrix<double>(arena, N * N, d_h, false);
+  core::MatrixView<double> h_mat = core::make_arena_matrix<double>(arena, count, d_h, false);
   core::linalg::gemm(pctx, core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h), h_mat);
   const double* b1 = theta_.data() + lay_.nj.off_b1;
-  for (std::size_t p = 0; p < N * N; ++p) {
+  for (std::size_t p = 0; p < count; ++p) {
     double* hr = h_mat.row_ptr(p);
     for (std::size_t c = 0; c < d_h; ++c) hr[c] = std::tanh(hr[c] + b1[c]);
   }
 
-  core::MatrixView<double> z_mat = core::make_arena_matrix<double>(arena, N * N, 1, false);
+  core::MatrixView<double> z_mat = core::make_arena_matrix<double>(arena, count, 1, false);
   core::linalg::gemm(h_mat, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1), z_mat);
 
-  double sum = 0.0;
-  for (std::size_t i = 0; i < N; ++i) {
-    for (std::size_t j = 0; j < N; ++j) {
-      if (i == j) continue;
-      const double* ee = &raw.ee(i, j, 0);
-      const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-      const double g_damp = cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq);
-      sum += g_damp * std::tanh(z_mat(i * N + j, 0));
-    }
-  }
-  return 0.5 * sum;
+  long double sum = trial ? update->base->neural_sum : 0;
+  for_each_pair([&](std::size_t row, std::size_t i, std::size_t j) {
+    const double* ee = &raw.ee(i, j, 0);
+    const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
+    const double contribution = cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq) *
+                                std::tanh(z_mat(row, 0));
+    if (trial) sum -= update->base->pairs[pair_index(i, j)].neural_jastrow;
+    sum += contribution;
+    if (update) update->pairs[row].neural_jastrow = contribution;
+  });
+  if (update) update->neural_sum = sum;
+  return static_cast<double>(sum);
 }
 
 std::vector<core::Tensor<double>> NodusFormerWavefunction::eval_orbitals(
@@ -1516,7 +1552,7 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
     j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
   }
   if (lay_.nj.enabled) {
-    j_total += eval_neural_jastrow_primal(raw, g_mat, arena);
+    j_total += eval_neural_jastrow_primal(raw, g_mat, arena, update);
   }
 
   const std::size_t K = cfg_.determinants;
@@ -1551,21 +1587,39 @@ std::unique_ptr<SingleElectronState> NodusFormerWavefunction::init_single_electr
     std::copy_n(R.row_ptr(i), R.cols(), state->positions.data() + i * R.cols());
   }
   state->layers.resize(cfg_.num_layers * ne * cfg_.embed_dim);
-  const StreamUpdate update{nullptr, 0, state->layers.data()};
+  state->pairs.resize(ne * (ne - 1) / 2);
+  const StreamUpdate update{nullptr, 0, state->layers.data(), state->pairs.data(), state->neural_sum};
   eval_states_primal(state->positions.matrix_view(), &state->current_psi, arena, &update);
   return state;
 }
 
 PsiVal NodusFormerWavefunction::eval_trial(const ElectronState& state, std::size_t electron,
-                                           const double* position, double* saved_rows,
+                                           const double* position, ElectronState* commit,
                                            core::Arena& arena) const {
   core::ArenaScope scope(arena);
   auto trial = core::make_arena_matrix<double>(arena, sys_.num_electrons(), 3, false);
   std::copy_n(state.positions.data(), trial.size(), trial.data());
   std::copy_n(position, 3, trial.row_ptr(electron));
-  const StreamUpdate update{state.layers.data(), electron, saved_rows};
+  const auto ne = sys_.num_electrons();
+  const auto width = cfg_.embed_dim;
+  auto* pairs = arena.alloc_zero<ElectronPair>(ne - 1);
+  auto* rows = commit ? arena.alloc<double>(cfg_.num_layers * width) : nullptr;
+  long double neural_sum = 0;
+  const StreamUpdate update{&state, electron, rows, pairs, neural_sum};
   PsiVal psi;
   eval_states_primal(trial, &psi, arena, &update);
+  if (commit) {
+    for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
+      std::copy_n(rows + t * width, width, commit->layers.data() + (t * ne + electron) * width);
+    }
+    for (std::size_t row = 0; row + 1 < ne; ++row) {
+      const auto other = row + (row >= electron);
+      commit->pairs[pair_index(electron, other)] = pairs[row];
+    }
+    commit->neural_sum = neural_sum;
+    std::copy_n(position, 3, commit->positions.matrix_view().row_ptr(electron));
+    commit->current_psi = psi;
+  }
   return psi;
 }
 
@@ -1579,16 +1633,7 @@ PsiVal NodusFormerWavefunction::ratio_single_electron(const SingleElectronState&
 void NodusFormerWavefunction::accept_single_electron(SingleElectronState& base, std::size_t electron,
                                                      const double* position, core::Arena& arena) const {
   auto& state = static_cast<ElectronState&>(base);
-  core::ArenaScope scope(arena);
-  const auto width = cfg_.embed_dim;
-  double* rows = arena.alloc<double>(cfg_.num_layers * width);
-  const PsiVal psi = eval_trial(state, electron, position, rows, arena);
-  for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
-    std::copy_n(rows + t * width, width,
-                state.layers.data() + (t * sys_.num_electrons() + electron) * width);
-  }
-  std::copy_n(position, 3, state.positions.matrix_view().row_ptr(electron));
-  state.current_psi = psi;
+  eval_trial(state, electron, position, &state, arena);
 }
 
 PsiVal NodusFormerWavefunction::eval_log_psi(core::ConstMatrixView R, core::Arena& arena) const {

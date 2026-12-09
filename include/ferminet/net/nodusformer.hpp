@@ -201,7 +201,7 @@ class NodusFormerWavefunction final : public Wavefunction {
   struct ElectronState;
   struct StreamUpdate;
   PsiVal eval_trial(const ElectronState& state, std::size_t electron, const double* position,
-                    double* saved_rows, core::Arena& arena) const;
+                    ElectronState* commit, core::Arena& arena) const;
   void eval_states_primal(core::ConstMatrixView R, PsiVal* states_out, core::Arena& arena,
                           const StreamUpdate* update) const;
   void eval_backbone_primal(const RawCoordFeatures& raw,
@@ -216,8 +216,8 @@ class NodusFormerWavefunction final : public Wavefunction {
                            core::Arena& arena, const StreamUpdate* update = nullptr) const;
 
   double eval_neural_jastrow_primal(const RawCoordFeatures& raw,
-                                    core::ConstMatrixView g,
-                                    core::Arena& arena) const;
+                                    core::ConstMatrixView g, core::Arena& arena,
+                                    const StreamUpdate* update) const;
 
   void run_vjp_impl(
       core::ConstMatrixView R,
