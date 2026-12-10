@@ -2055,6 +2055,7 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
       const int t_cl = valid_t ? t_sg : 0;
       const int jc = __shfl_sync(fir_math::kFullMask, j_t, t_cl);
       const T bc = __shfl_sync(fir_math::kFullMask, b_t, t_cl);
+      const T cc = __shfl_sync(fir_math::kFullMask, c_t, t_cl);
       T dot = T(0);
       if (valid_t && (ExactQk8 || sr < d_qk)) {
         const T* kj = K + (b_ne + static_cast<std::size_t>(jc)) * d_qk_all + h_dqk;
@@ -2063,7 +2064,7 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
       dot = detail::subwarp8_sum<T>(dot);
       if (sr == 0 && valid_t) {
         const T ell = dot + bc;
-        if (ell > max_loc) max_loc = ell;
+        if (cc > T(0) && ell > max_loc) max_loc = ell;
         const int s_cur = s0 + t_sg;
         if (s_cur < n_cached) s_a[s_cur] = ell;
       }
@@ -2078,8 +2079,9 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
   const bool save_edivz = (edivz_edge_out != nullptr);
 
   for (int s = lane; s < n_cached; s += 32) {
-    const T e_s = detail::fast_exp_t<T>(s_a[s] - m_i);
-    const T w_s = s_c[s] * e_s;
+    const T c_s = s_c[s];
+    const T e_s = (c_s > T(0)) ? detail::fast_exp_t<T>(s_a[s] - m_i) : T(0);
+    const T w_s = c_s * e_s;
     s_a[s] = w_s;
     if (save_edivz) s_c[s] = e_s;
     z_loc += w_s;
@@ -2113,7 +2115,7 @@ void fir_attn_primal_fast_kernel(std::size_t B_c,
       if (sr == 0 && valid_s) {
         const T bij = valid_u ? detail::ldg_t(B_u + ug * B_stride + B_col0 + h) : T(0);
         const T cij = valid_u ? detail::ldg_t(c_val_u + ug) : T(0);
-        z_loc += cij * detail::fast_exp_t<T>((dot + bij) - m_i);
+        if (cij > T(0)) z_loc += cij * detail::fast_exp_t<T>((dot + bij) - m_i);
       }
     }
   }
@@ -2354,7 +2356,7 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
       const T bij = valid_u ? detail::ldg_t(B_u + ug * B_stride + B_col0 + h) : T(0);
       const T cij = valid_u ? detail::ldg_t(c_val_u + ug) : T(0);
       const T ell = dot + bij;
-      if (ell > max_loc) max_loc = ell;
+      if (cij > T(0) && ell > max_loc) max_loc = ell;
       if (s < n_cached) {
         s_a[s] = ell;
         s_c[s] = cij;
@@ -2368,8 +2370,9 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
   T z_loc = (lane == 0) ? w_self : T(0);
   const bool save_edivz = (edivz_edge_out != nullptr);
   for (int s = lane; s < n_cached; s += 32) {
-    const T e_s = fir_math::exp_t(s_a[s] - m_i);
-    const T w_s = s_c[s] * e_s;
+    const T c_s = s_c[s];
+    const T e_s = (c_s > T(0)) ? fir_math::exp_t(s_a[s] - m_i) : T(0);
+    const T w_s = c_s * e_s;
     s_a[s] = w_s;
     if (save_edivz) s_c[s] = e_s;
     z_loc += w_s;
@@ -2398,7 +2401,7 @@ __global__ void fir_attn_primal_general_kernel(std::size_t B_c,
     if (lane == 0) {
       const T bij = valid_u ? detail::ldg_t(B_u + ug * B_stride + B_col0 + h) : T(0);
       const T cij = valid_u ? detail::ldg_t(c_val_u + ug) : T(0);
-      z_loc += cij * fir_math::exp_t((dot + bij) - m_i);
+      if (cij > T(0)) z_loc += cij * fir_math::exp_t((dot + bij) - m_i);
     }
   }
   const T inv_Z = T(1) / fir_math::warp_sum<T>(z_loc);

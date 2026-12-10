@@ -782,6 +782,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
   };
   struct FirJetTape {
     std::size_t batch = 0;
+    std::size_t allocated_batch = 0;
     std::size_t state = 0;
     TapeLevel level = TapeLevel::kNone;
     bool inv_is_transposed = false;
@@ -834,6 +835,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
 
     void release() noexcept {
       batch = 0;
+      allocated_batch = 0;
       state = 0;
       level = TapeLevel::kNone;
       inv_is_transposed = false;

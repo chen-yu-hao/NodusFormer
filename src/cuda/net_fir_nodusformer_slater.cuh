@@ -466,7 +466,9 @@ __global__ __launch_bounds__(256) void equilibrate_and_prepare_lu_kernel(
       }
       if (tid == 0) {
         log2_sum_out[m] = 0;
-        state_out[m] = 2;
+        // Row equilibration was finite and non-zero, so a zeroed column may be FP32 underflow;
+        // enqueue FP64 rescue instead of hard-failing as singular.
+        state_out[m] = 1;
       }
       return;
     }
@@ -582,7 +584,7 @@ __global__ __launch_bounds__(256) void panel_lu_and_u12_smem_kernel(
     for (int off = 16; off > 0; off >>= 1) {
       const double ov = __shfl_xor_sync(kFullWarpMask, best_v, off);
       const int orow = __shfl_xor_sync(kFullWarpMask, best_r, off);
-      if (ov > best_v || (ov == best_v && orow < best_r)) {
+      if (isnan(ov) || (!isnan(best_v) && (ov > best_v || (ov == best_v && orow < best_r)))) {
         best_v = ov;
         best_r = orow;
       }
@@ -597,12 +599,13 @@ __global__ __launch_bounds__(256) void panel_lu_and_u12_smem_kernel(
       double gmax = s_max[0];
       int grow = s_idx[0];
       for (int w = 1; w < 8; ++w) {
-        if (s_max[w] > gmax || (s_max[w] == gmax && s_idx[w] < grow)) {
+        if (isnan(s_max[w]) ||
+            (!isnan(gmax) && (s_max[w] > gmax || (s_max[w] == gmax && s_idx[w] < grow)))) {
           gmax = s_max[w];
           grow = s_idx[w];
         }
       }
-      if (!(gmax >= kAbsThresh)) {
+      if (!(gmax >= kAbsThresh) || !isfinite(gmax)) {
         s_sing = 1;
         sing_inout[m] = 1;
         s_rel_piv[j] = static_cast<int>(j);
@@ -786,7 +789,7 @@ __global__ __launch_bounds__(256) void extract_blocked_slogdet_and_init_perm_rhs
     if constexpr (std::is_same_v<T, float>) ld_tot += static_cast<double>(log2_sum[m]) * kLn2;
     constexpr double kRelThresh = std::is_same_v<T, float> ? 5.0e-7 : 1.0e-13;
     constexpr double kAbsThresh = std::is_same_v<T, float> ? 1.0e-30 : 1.0e-300;
-    const bool need_fp64 = (sing_in[m] != 0) || !isfinite(ld_tot) ||
+    const bool need_fp64 = (s_st == 1) || (sing_in[m] != 0) || !isfinite(ld_tot) ||
                            !(g_min >= kRelThresh * g_max) || !(g_min >= kAbsThresh);
     if (need_fp64) {
       state_inout[m] = 1;
@@ -1147,7 +1150,7 @@ __global__ __launch_bounds__(256) void cooperative_fp64_rescue_kernel(
       for (int off = 16; off > 0; off >>= 1) {
         const double ov = __shfl_xor_sync(kFullWarpMask, best_v, off);
         const int orow = __shfl_xor_sync(kFullWarpMask, best_r, off);
-        if (ov > best_v || (ov == best_v && orow < best_r)) {
+        if (isnan(ov) || (!isnan(best_v) && (ov > best_v || (ov == best_v && orow < best_r)))) {
           best_v = ov;
           best_r = orow;
         }
@@ -1162,7 +1165,8 @@ __global__ __launch_bounds__(256) void cooperative_fp64_rescue_kernel(
         double gmax = s_max[0];
         int grow = s_idx[0];
         for (int w = 1; w < 8; ++w) {
-          if (s_max[w] > gmax || (s_max[w] == gmax && s_idx[w] < grow)) {
+          if (isnan(s_max[w]) ||
+              (!isnan(gmax) && (s_max[w] > gmax || (s_max[w] == gmax && s_idx[w] < grow)))) {
             gmax = s_max[w];
             grow = s_idx[w];
           }
@@ -1461,7 +1465,7 @@ __global__ __launch_bounds__(256) void fir_block_slogdet_only_kernel(
         for (int off = 16; off > 0; off >>= 1) {
           const T ov = __shfl_xor_sync(kFullWarpMask, best_v, off);
           const int orow = __shfl_xor_sync(kFullWarpMask, best_r, off);
-          if (ov > best_v || (ov == best_v && orow < best_r)) {
+          if (isnan(ov) || (!isnan(best_v) && (ov > best_v || (ov == best_v && orow < best_r)))) {
             best_v = ov;
             best_r = orow;
           }
@@ -1810,8 +1814,8 @@ __global__ __launch_bounds__(256) void fir_block_slogdet_only_kernel(
     }
     if (lane == 0u) {
       if constexpr (std::is_same_v<T, float>) {
-        const bool need_fp64 =
-            !isfinite(ld_loc) || !(u_min >= 5.0e-7 * u_max) || !(u_min >= 1.0e-30);
+        const bool need_fp64 = !isfinite(ld_loc) || !(u_min >= 5.0e-7 * u_max) ||
+                               !(u_min >= 1.0e-30) || (u_max > 1.0e35);
         if (need_fp64 && fp64_count != nullptr) {
           const int slot = atomicAdd(fp64_count, 1);
           fp64_list[slot] = static_cast<int>(m);
@@ -1920,7 +1924,7 @@ __global__ __launch_bounds__(256) void fir_block_slogdet_inv_dgetri_kernel(
         for (int off = 16; off > 0; off >>= 1) {
           const T ov = __shfl_xor_sync(kFullWarpMask, best_v, off);
           const int orow = __shfl_xor_sync(kFullWarpMask, best_r, off);
-          if (ov > best_v || (ov == best_v && orow < best_r)) {
+          if (isnan(ov) || (!isnan(best_v) && (ov > best_v || (ov == best_v && orow < best_r)))) {
             best_v = ov;
             best_r = orow;
           }
@@ -2271,8 +2275,8 @@ __global__ __launch_bounds__(256) void fir_block_slogdet_inv_dgetri_kernel(
     }
     if (lane == 0u) {
       if constexpr (std::is_same_v<T, float>) {
-        const bool need_fp64 =
-            !isfinite(ld_loc) || !(u_min >= 5.0e-7 * u_max) || !(u_min >= 1.0e-30);
+        const bool need_fp64 = !isfinite(ld_loc) || !(u_min >= 5.0e-7 * u_max) ||
+                               !(u_min >= 1.0e-30) || (u_max > 1.0e35);
         if (need_fp64 && fp64_count != nullptr) {
           s_meta[2] = 2;
           const int slot = atomicAdd(fp64_count, 1);
@@ -3110,11 +3114,13 @@ __global__ __launch_bounds__(kBlockThreads) void fir_subwarp_lu_only_kernel(
     for (int off = kSub / 2; off > 0; off >>= 1) {
       const T oa = __shfl_xor_sync(fir_math::kFullMask, my_abs, off);
       const int orow = __shfl_xor_sync(fir_math::kFullMask, my_row, off);
-      if (oa > my_abs || (oa == my_abs && orow < my_row)) {
+      if (isnan(oa) || (!isnan(my_abs) && (oa > my_abs || (oa == my_abs && orow < my_row)))) {
         my_abs = oa;
         my_row = orow;
       }
     }
+    my_abs = __shfl_sync(fir_math::kFullMask, my_abs, sub_root);
+    my_row = __shfl_sync(fir_math::kFullMask, my_row, sub_root);
     if (live) {
       const double mv = static_cast<double>(my_abs);
       if (!(mv >= kMinPivot) || !isfinite(mv)) {
@@ -3164,8 +3170,8 @@ __global__ __launch_bounds__(kBlockThreads) void fir_subwarp_lu_only_kernel(
       return;
     }
     if constexpr (std::is_same_v<T, float>) {
-      const bool need_fp64 =
-          singular || !isfinite(logabs) || !(u_min >= 5.0e-7 * u_max) || !(u_min >= 1.0e-30);
+      const bool need_fp64 = singular || !isfinite(logabs) || !(u_min >= 5.0e-7 * u_max) ||
+                             !(u_min >= 1.0e-30) || (u_max > 1.0e35);
       if (need_fp64 && fp64_count != nullptr) {
         const int slot = atomicAdd(fp64_count, 1);
         fp64_list[slot] = static_cast<int>(m);
@@ -3254,11 +3260,13 @@ __global__ __launch_bounds__(kBlockThreads) void fir_subwarp_lu_inv_kernel(
     for (int off = kSub / 2; off > 0; off >>= 1) {
       const T oa = __shfl_xor_sync(fir_math::kFullMask, my_abs, off);
       const int orow = __shfl_xor_sync(fir_math::kFullMask, my_row, off);
-      if (oa > my_abs || (oa == my_abs && orow < my_row)) {
+      if (isnan(oa) || (!isnan(my_abs) && (oa > my_abs || (oa == my_abs && orow < my_row)))) {
         my_abs = oa;
         my_row = orow;
       }
     }
+    my_abs = __shfl_sync(fir_math::kFullMask, my_abs, sub_root);
+    my_row = __shfl_sync(fir_math::kFullMask, my_row, sub_root);
     if (live) {
       const double mv = static_cast<double>(my_abs);
       if (!(mv >= kMinPivot) || !isfinite(mv)) {
@@ -3311,8 +3319,8 @@ __global__ __launch_bounds__(kBlockThreads) void fir_subwarp_lu_inv_kernel(
     if (any_bad_in) {
       flag_0 = 1;
     } else if constexpr (std::is_same_v<T, float>) {
-      const bool need_fp64 =
-          singular || !isfinite(logabs) || !(u_min >= 5.0e-7 * u_max) || !(u_min >= 1.0e-30);
+      const bool need_fp64 = singular || !isfinite(logabs) || !(u_min >= 5.0e-7 * u_max) ||
+                             !(u_min >= 1.0e-30) || (u_max > 1.0e35);
       if (need_fp64) flag_0 = (fp64_count != nullptr) ? 2 : 1;
     } else {
       if (singular || !isfinite(logabs)) flag_0 = 1;

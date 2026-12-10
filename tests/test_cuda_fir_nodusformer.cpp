@@ -1735,6 +1735,141 @@ void test_reg_jastrow_large_ne_tiled_vjac(CudaContext& ctx) {
   verify_full_parity<float>(ctx, sys, cfg, 2, 1e-3, "regjas_ne44_F32", 0.37, false, {}, true);
 }
 
+void test_review_inplace_params_and_external_capture(CudaContext& ctx) {
+  // 17a. In-place GPU `d_params()` mutation (simulating GPU optimizer update without upload_params)
+  //      must invalidate JetTape and reflect new folded `k_reg` / `W_gq` / `reg_scale`.
+  const auto sys = make_h2o_system();
+  FirNodusFormerConfig cfg = make_small_fir_cfg();
+  cfg.determinants = 4;
+  cfg.num_layers = 2;
+  cfg.embed_dim = 64;
+  cfg.num_heads = 2;
+  cfg.heads_dim = 32;
+  cfg.qk_dim = 8;
+  cfg.mlp_hidden_dims = {64};
+  cfg.dense_steps = std::vector<std::size_t>{1};
+  cfg.lowrank_rank = 8;
+  cfg.ee_cutoff = 4.0;
+  cfg.en_cutoff = 5.0;
+
+  FirNodusFormerWavefunction cpu_wf(sys, cfg, 271);
+  const std::size_t P = cpu_wf.num_params();
+  std::vector<double> params(cpu_wf.params_data(), cpu_wf.params_data() + P);
+  const auto& rl = cpu_wf.layout().reg;
+  params[rl.reg_scale.off] = 0.35;
+  cpu_wf.set_params(params.data());
+
+  GpuFirNodusFormer<double> gpu_wf(ctx, cpu_wf);
+  const std::size_t B = 4;
+  const std::size_t N = sys.num_electrons();
+  const std::size_t D = 3 * N;
+  const std::vector<double> h_R = make_walkers(sys, B, 701);
+  const std::vector<double> h_w(B, 1.0);
+  DeviceBuffer<double> d_R(B * D), d_w(B), d_s(B), d_l(B), d_g(B * D), d_lap(B), d_pg(P);
+  d_R.upload(h_R.data(), B * D, ctx.stream());
+  d_w.upload(h_w.data(), B, ctx.stream());
+
+  // Warm up jet + tape + primal + val_grad
+  gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_l.data());
+  gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data());
+  gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+  gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pg.data());
+
+  // Mutate d_params() IN PLACE on GPU (no upload_params!)
+  params[rl.reg_scale.off] = -0.55;
+  for (std::size_t i = 0; i < rl.num_registers * rl.register_dim; ++i) {
+    params[rl.off_k_reg + i] += 0.21 * std::cos(0.37 * static_cast<double>(i + 1));
+  }
+  cpu_wf.set_params(params.data());
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(gpu_wf.d_params(), params.data(), P * sizeof(double),
+                                      cudaMemcpyHostToDevice, ctx.stream()));
+  ctx.synchronize();
+
+  gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_l.data());
+  const auto lp_gpu = download_as_double(ctx, d_l);
+  gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data());
+  const auto vg_gpu = download_as_double(ctx, d_g);
+  gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pg.data());
+  const auto pg_gpu = download_as_double(ctx, d_pg);
+
+  core::Arena arena(32 * 1024 * 1024);
+  std::vector<double> cpu_l(B), cpu_g(B * D), cpu_pg(P, 0.0), tmp_pg(P, 0.0);
+  for (std::size_t b = 0; b < B; ++b) {
+    core::ConstMatrixView Rb(h_R.data() + b * D, N, 3);
+    const JetEvalResult jr = cpu_wf.eval_jet(Rb, cpu_g.data() + b * D, nullptr, arena);
+    cpu_l[b] = jr.psi.log_abs;
+    std::fill(tmp_pg.begin(), tmp_pg.end(), 0.0);
+    cpu_wf.eval_param_grad(Rb, tmp_pg.data(), nullptr, arena, nullptr);
+    core::linalg::axpy(P, 1.0, tmp_pg.data(), cpu_pg.data());
+  }
+  const double e_lp = max_rel_or_abs_diff(lp_gpu.data(), cpu_l.data(), B);
+  const double e_vg = max_rel_or_abs_diff(vg_gpu.data(), cpu_g.data(), B * D);
+  const double e_pg = max_rel_or_abs_diff(pg_gpu.data(), cpu_pg.data(), P);
+  std::printf("[INPLACE D_PARAMS] lp=%.2e vg=%.2e pg=%.2e\n", e_lp, e_vg, e_pg);
+  CHECK_COND(e_lp < 1e-10, "in-place d_params log_psi parity");
+  CHECK_COND(e_vg < 1e-10, "in-place d_params val_grad parity");
+  CHECK_COND(e_pg < 1e-9, "in-place d_params param_grad parity");
+
+  // 17b. External CUDA Graph capture on a smaller/tail batch after sparse warmup shrinks runtime
+  //      caps must NOT bypass run_with_capture_safe_caps and drop edges on dense replay.
+  FirNodusFormerWavefunction cpu_wf2(sys, cfg, 313);
+  GpuFirNodusFormer<double> gpu_wf2(ctx, cpu_wf2);
+  const std::size_t B_big = 8, B_sub = 3;
+  // Sparse walkers far apart -> shrinks runtime caps during warmup
+  std::vector<double> h_sparse(B_big * D, 0.0);
+  for (std::size_t b = 0; b < B_big; ++b) {
+    for (std::size_t i = 0; i < N; ++i) {
+      h_sparse[(b * N + i) * 3 + 0] = 20.0 * static_cast<double>(i);
+      h_sparse[(b * N + i) * 3 + 1] = 0.3 * static_cast<double>(b);
+    }
+  }
+  // Dense walkers clustered within ee_cutoff -> every electron sees all N-1 neighbors
+  std::vector<double> h_dense = make_walkers(sys, B_sub, 709);
+  for (double& x : h_dense) x *= 0.25;
+
+  DeviceBuffer<double> d_Rbig(B_big * D), d_sbig(B_big), d_lbig(B_big), d_gbig(B_big * D);
+  DeviceBuffer<double> d_Rsub(B_sub * D), d_ssub(B_sub), d_lsub(B_sub), d_gsub(B_sub * D);
+  d_Rbig.upload(h_sparse.data(), B_big * D, ctx.stream());
+  d_Rsub.upload(h_sparse.data(), B_sub * D, ctx.stream());
+  // Calibrate & shrink runtime caps on B_big sparse walkers
+  gpu_wf2.eval_log_psi_batch(ctx, B_big, d_Rbig.data(), d_sbig.data(), d_lbig.data());
+  gpu_wf2.eval_log_psi_batch(ctx, B_big, d_Rbig.data(), d_sbig.data(), d_lbig.data());
+  gpu_wf2.eval_val_grad_batch(ctx, B_big, d_Rbig.data(), d_sbig.data(), d_lbig.data(), d_gbig.data());
+  gpu_wf2.eval_val_grad_batch(ctx, B_big, d_Rbig.data(), d_sbig.data(), d_lbig.data(), d_gbig.data());
+  // Reserve arena slab before capture
+  gpu_wf2.eval_val_grad_batch(ctx, B_sub, d_Rsub.data(), d_ssub.data(), d_lsub.data(), d_gsub.data());
+  ctx.synchronize();
+
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  FERMINET_CUDA_CHECK(cudaStreamBeginCapture(ctx.stream(), cudaStreamCaptureModeThreadLocal));
+  gpu_wf2.eval_log_psi_batch(ctx, B_sub, d_Rsub.data(), d_ssub.data(), d_lsub.data());
+  gpu_wf2.eval_val_grad_batch(ctx, B_sub, d_Rsub.data(), d_ssub.data(), d_lsub.data(), d_gsub.data());
+  FERMINET_CUDA_CHECK(cudaStreamEndCapture(ctx.stream(), &graph));
+  FERMINET_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+  FERMINET_CUDA_CHECK(cudaGraphDestroy(graph));
+
+  // Replay captured graph with DENSE clustered walkers!
+  d_Rsub.upload(h_dense.data(), B_sub * D, ctx.stream());
+  FERMINET_CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream()));
+  ctx.synchronize();
+  FERMINET_CUDA_CHECK(cudaGraphExecDestroy(exec));
+
+  const auto cap_l = download_as_double(ctx, d_lsub);
+  const auto cap_g = download_as_double(ctx, d_gsub);
+  std::vector<double> ref_l(B_sub), ref_g(B_sub * D);
+  for (std::size_t b = 0; b < B_sub; ++b) {
+    core::ConstMatrixView Rb(h_dense.data() + b * D, N, 3);
+    const JetEvalResult jr = cpu_wf2.eval_jet(Rb, ref_g.data() + b * D, nullptr, arena);
+    ref_l[b] = jr.psi.log_abs;
+  }
+  const double e_cap_l = max_rel_or_abs_diff(cap_l.data(), ref_l.data(), B_sub);
+  const double e_cap_g = max_rel_or_abs_diff(cap_g.data(), ref_g.data(), B_sub * D);
+  std::printf("[EXT CAPTURE DENSE REPLAY] lp=%.2e vg=%.2e\n", e_cap_l, e_cap_g);
+  CHECK_COND(e_cap_l < 1e-10, "external capture tail log_psi parity");
+  CHECK_COND(e_cap_g < 1e-10, "external capture tail val_grad parity");
+}
+
 }  // namespace
 
 int main() {
@@ -1833,6 +1968,9 @@ int main() {
 
   // 16. Register Jastrow ne > 40 tiled v_jac_tile jet parity (D_reg=256, reg_scale != 0, FP64 & FP32)
   test_reg_jastrow_large_ne_tiled_vjac(ctx);
+
+  // 17. Review regressions: in-place d_params() invalidation + external capture tail cap safety
+  test_review_inplace_params_and_external_capture(ctx);
 
   if (g_failures > 0) {
     std::cerr << "\n[SUMMARY] " << g_failures << " failure(s) in test_cuda_fir_nodusformer!\n";

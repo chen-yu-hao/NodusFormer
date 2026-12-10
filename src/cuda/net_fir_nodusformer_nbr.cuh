@@ -131,7 +131,9 @@ __device__ __forceinline__ double exp_fp64_tbl256(double x, const double* __rest
   const int idx = ki & 255;
   const int q = ki >> 8;
   const double tv = s_tbl[idx];
-  const double t_scaled = __hiloint2double(__double2hiint(tv) + (q << 20), __double2loint(tv));
+  const int hi_scaled = static_cast<int>(
+      static_cast<unsigned int>(__double2hiint(tv)) + (static_cast<unsigned int>(q) << 20));
+  const double t_scaled = __hiloint2double(hi_scaled, __double2loint(tv));
   const double res = fma(t_scaled, poly, t_scaled);
   return under ? 0.0 : (over ? INFINITY : res);
 }
@@ -5733,12 +5735,12 @@ __global__ __launch_bounds__(256) void fir_iso_env_vjp_fused_grad_kfac_4atom_ker
     __syncthreads();
   }
 
-  T w_pi[4]{T(0), T(0), T(0), T(0)};
-  T w_sig[4]{T(0), T(0), T(0), T(0)};
-  T sq_pi[DoKfac ? 4 : 1]{};
-  T s_pi[DoKfac ? 4 : 1]{};
-  T sq_sig[DoKfac ? 4 : 1]{};
-  T s_sig[DoKfac ? 4 : 1]{};
+  double w_pi[4]{0.0, 0.0, 0.0, 0.0};
+  double w_sig[4]{0.0, 0.0, 0.0, 0.0};
+  double sq_pi[DoKfac ? 4 : 1]{};
+  double s_pi[DoKfac ? 4 : 1]{};
+  double sq_sig[DoKfac ? 4 : 1]{};
+  double s_sig[DoKfac ? 4 : 1]{};
 
   if (valid_m) {
     T ns_sc[4]{T(0), T(0), T(0), T(0)};
@@ -5795,19 +5797,20 @@ __global__ __launch_bounds__(256) void fir_iso_env_vjp_fused_grad_kfac_4atom_ker
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         if (k < n_act) {
-          const T gp = g_pi[k];
-          const T gs = g_sig[k];  // -pi_v[k] factored into epilogue!
+          const double gp = static_cast<double>(g_pi[k]);
+          const double gs = static_cast<double>(g_sig[k]);  // -pi_v[k] factored into epilogue!
           if (has_grad) {
-            w_pi[k] = fir_math::fma_t(wb, gp, w_pi[k]);
-            w_sig[k] = fir_math::fma_t(wb, gs, w_sig[k]);
+            const double wbd = static_cast<double>(wb);
+            w_pi[k] = fma(wbd, gp, w_pi[k]);
+            w_sig[k] = fma(wbd, gs, w_sig[k]);
           }
           if constexpr (DoKfac) {
             if (has_kpi) {
-              sq_pi[k] = fir_math::fma_t(gp, gp, sq_pi[k]);
+              sq_pi[k] = fma(gp, gp, sq_pi[k]);
               s_pi[k] += gp;
             }
             if (has_ksig) {
-              sq_sig[k] = fir_math::fma_t(gs, gs, sq_sig[k]);
+              sq_sig[k] = fma(gs, gs, sq_sig[k]);
               s_sig[k] += gs;
             }
           }
@@ -5884,8 +5887,9 @@ __global__ __launch_bounds__(256) void fir_iso_env_vjp_fused_grad_kfac_4atom_ker
             tsq += sh.red.a[w][tx];
             tsm += sh.red.b[w][tx];
           }
-          const double d_add = (2.0 * inv_b_total) * (neg_pi * neg_pi) * tsq;
-          const double s_add = inv_b_total * neg_pi * tsm;
+          const double d_add =
+              (neg_pi == 0.0) ? 0.0 : ((2.0 * inv_b_total) * (neg_pi * neg_pi) * tsq);
+          const double s_add = (neg_pi == 0.0) ? 0.0 : (inv_b_total * neg_pi * tsm);
           if constexpr (UseAtomic) {
             fir_math::atomic_add_t<T>(&kfac_sig_diag[pm], static_cast<T>(d_add));
             if (kfac_sig_sum != nullptr) {

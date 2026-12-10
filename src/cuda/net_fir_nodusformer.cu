@@ -3668,7 +3668,8 @@ void GpuFirNodusFormer<T>::eval_log_psi_batch(CudaContext& ctx,
   this->walker_chunks(ctx, B, chunk, this->Forward, 0, [&](std::size_t b0, std::size_t B_c) {
     T* s_c = (d_sign != nullptr) ? (d_sign + b0) : nullptr;
     T* l_c = (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr;
-    if (calibrating || B_c < this->last_chunks_[this->Forward]) {
+    if (capture == cudaStreamCaptureStatusNone &&
+        (calibrating || B_c < this->last_chunks_[this->Forward])) {
       DeviceArenaScope tail_scope(ctx.arena());
       eval_log_psi_chunk_impl(ctx, ctx.arena(), B_c, d_R + b0 * D, s_c, l_c);
     } else {
@@ -5207,7 +5208,8 @@ void GpuFirNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
     T* l_c = (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr;
     T* g_c = d_grad_r + b0 * D;
     const T* m_c = d_metric_chol_LT ? (d_metric_chol_LT + b0 * ne * 9) : nullptr;
-    if (calibrating || B_c < this->last_chunks_[this->Jet]) {
+    if (capture == cudaStreamCaptureStatusNone &&
+        (calibrating || B_c < this->last_chunks_[this->Jet])) {
       DeviceArenaScope tail_scope(ctx.arena());
       eval_val_grad_chunk_impl(ctx, ctx.arena(), B_c, d_R + b0 * D, s_c, l_c, g_c, m_c);
     } else {
@@ -5301,6 +5303,7 @@ typename GpuFirNodusFormer<T>::TapeLevel GpuFirNodusFormer<T>::prepare_tape(
   // Steady-state fast reuse: keep the already-allocated tier across steps with ZERO `cudaMalloc`
   // and ZERO step-2 tier upgrades/oscillations as long as capacity fits and >= reuse_floor is free.
   if (prev_level != TapeLevel::kNone && ne > 0 &&
+      batch <= tape.allocated_batch &&
       tape.positions.capacity() >= batch * 3 * ne &&
       tape.params.capacity() >= num_params_ &&
       free_vram >= reuse_floor) {
@@ -5438,7 +5441,8 @@ typename GpuFirNodusFormer<T>::TapeLevel GpuFirNodusFormer<T>::prepare_tape(
   if (!want_env_lr) tape.env_lr.clear();
 
   if (tape.reusable_bytes() > 0 && non_csr_need > ctx.free_and_total_vram().first &&
-      (tape.level != chosen || tape.positions.capacity() < batch * 3 * ne)) {
+      (prev_level != chosen || batch > tape.allocated_batch ||
+       tape.positions.capacity() < batch * 3 * ne)) {
     tape.release();
   }
 
@@ -5528,6 +5532,7 @@ typename GpuFirNodusFormer<T>::TapeLevel GpuFirNodusFormer<T>::prepare_tape(
   tape.stream = ctx.stream();
   tape.precision = ctx.matmul_precision();
   tape.state = this->active_state();
+  tape.allocated_batch = batch;
   tape.level = chosen;
   tape.inv_is_transposed = true;
   return chosen;
@@ -5698,6 +5703,8 @@ void GpuFirNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
     } else {
       tape_.has_csr = false;
       tape_.csr_chunks.clear();
+      tape_.csr_arena.reset();
+      tape_.csr_used_bytes = 0;
     }
   }
 
@@ -6143,7 +6150,7 @@ void GpuFirNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
   }
 
   const bool need_sep_jas = lay_.nj.enabled && !lay_.share_ee_jastrow_graph;
-  const unsigned vjp_m = this->vjp_mode(kfac_stats, d_spring_O_c, d_grad_params_acc);
+  const unsigned vjp_m = this->vjp_mode(kfac_stats, d_spring_O_c, d_grad_params_acc, reuse_bb);
   const bool probe_wc = (this->walker_bytes_[this->Vjp][vjp_m] == 0 && B_c == 1);
   fir_nbr::ExactCsrGraphs g{};
   if (cached_csr != nullptr) {
@@ -7222,6 +7229,20 @@ void GpuFirNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
                                                       T* d_sign_out,
                                                       T* d_log_abs_out) const {
   ctx.bind_device();
+  if (B == 0) {
+    if (d_grad_params_out != nullptr && num_params_ > 0) {
+      FERMINET_CUDA_CHECK(
+          cudaMemsetAsync(d_grad_params_out, 0, num_params_ * sizeof(T), ctx.stream()));
+    }
+    if (kfac_stats != nullptr) {
+      if (kfac_stats->empty()) kfac_stats->init(blocks_);
+      kfac_stats->zero_async(ctx);
+    }
+    return;
+  }
+
+  maybe_release_idle_caches(ctx, 4ULL << 30);
+  const TapeLevel reuse_level = matches_tape(ctx, B, d_R);
   if (d_grad_params_out != nullptr && num_params_ > 0) {
     FERMINET_CUDA_CHECK(
         cudaMemsetAsync(d_grad_params_out, 0, num_params_ * sizeof(T), ctx.stream()));
@@ -7230,14 +7251,11 @@ void GpuFirNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
     if (kfac_stats->empty()) kfac_stats->init(blocks_);
     kfac_stats->zero_async(ctx);
   }
-  if (B == 0) return;
-
-  maybe_release_idle_caches(ctx, 4ULL << 30);
-  const TapeLevel reuse_level = matches_tape(ctx, B, d_R);
 
   const std::size_t D = sys_.coord_dim();
   const std::size_t ne = sys_.num_electrons();
-  const unsigned mode = this->vjp_mode(kfac_stats, d_spring_O_out, d_grad_params_out);
+  const bool reuse_bb = (reuse_level == TapeLevel::kBackbone || reuse_level == TapeLevel::kFull);
+  const unsigned mode = this->vjp_mode(kfac_stats, d_spring_O_out, d_grad_params_out, reuse_bb);
 
   const std::size_t base_cap = (this->vjp_chunk_size() > 0) ? this->vjp_chunk_size() : 256;
   const std::size_t auto_cap =
