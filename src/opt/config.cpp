@@ -392,13 +392,27 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (optim.objective == "wqmc" &&
       (optim.optimizer == "spring" || optim.optimizer == "kspring" ||
-       optim.optimizer == "ekspring" || optim.optimizer == "proximal_ekspring")) {
+       optim.optimizer == "ekspring" || optim.optimizer == "proximal_ekspring" ||
+       optim.optimizer == "adam_ekspring")) {
     throw std::invalid_argument("SPRING family optimizers cannot be combined with objective='wqmc'");
   }
   if (optim.optimizer != "none" && optim.optimizer != "adam" && optim.optimizer != "lamb" &&
       optim.optimizer != "kfac" && optim.optimizer != "spring" && optim.optimizer != "kspring" &&
-      optim.optimizer != "ekspring" && optim.optimizer != "proximal_ekspring") {
+      optim.optimizer != "ekspring" && optim.optimizer != "proximal_ekspring" &&
+      optim.optimizer != "adam_ekspring") {
     throw std::invalid_argument("Unrecognized optim.optimizer: " + optim.optimizer);
+  }
+  if (optim.optimizer == "adam_ekspring") {
+    const auto& ac = optim.adam_ekspring;
+    if (ac.b1 < 0.0 || ac.b1 >= 1.0 || ac.b2 < 0.0 || ac.b2 >= 1.0) {
+      throw std::invalid_argument("optim.adam_ekspring.{b1,b2} must be in [0, 1)");
+    }
+    if (ac.q_max < 0.0 || ac.q_max > 0.5) {
+      throw std::invalid_argument("optim.adam_ekspring.q_max must be in [0, 0.5]");
+    }
+    if (ac.eps_rel <= 0.0 || ac.fs_scale <= 0.0) {
+      throw std::invalid_argument("optim.adam_ekspring.{eps_rel,fs_scale} must be > 0");
+    }
   }
   if (optim.spring.gram.mode == GramMode::Nystrom && optim.spring.rnc.order > 1) {
     throw std::invalid_argument("spring.gram.mode='nystrom' cannot be combined with rnc.order > 1");
@@ -630,7 +644,7 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (use_spinor_cfg &&
       (optim.optimizer == "kspring" || optim.optimizer == "ekspring" ||
-       optim.optimizer == "proximal_ekspring")) {
+       optim.optimizer == "proximal_ekspring" || optim.optimizer == "adam_ekspring")) {
     throw std::invalid_argument(
         "2-component complex spinor wavefunctions support optim.optimizer in {'kfac', 'spring', 'adam', 'lamb', 'none'}");
   }
@@ -1400,6 +1414,16 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
     cfg.optim.ekspring.geodesic_guard.min_ess = en ? 0.85 : 0.0;
     cfg.optim.ekspring.geodesic_guard.max_defect = en ? 0.5 : 0.0;
   }
+  else if (key == "optim.adam_ekspring.b1") cfg.optim.adam_ekspring.b1 = as_dbl();
+  else if (key == "optim.adam_ekspring.b2") cfg.optim.adam_ekspring.b2 = as_dbl();
+  else if (key == "optim.adam_ekspring.eps_rel") cfg.optim.adam_ekspring.eps_rel = as_dbl();
+  else if (key == "optim.adam_ekspring.q_max") cfg.optim.adam_ekspring.q_max = as_dbl();
+  else if (key == "optim.adam_ekspring.rho_0") cfg.optim.adam_ekspring.rho_0 = as_dbl();
+  else if (key == "optim.adam_ekspring.rho_ema_decay") cfg.optim.adam_ekspring.rho_ema_decay = as_dbl();
+  else if (key == "optim.adam_ekspring.adam_damping") cfg.optim.adam_ekspring.adam_damping = as_dbl();
+  else if (key == "optim.adam_ekspring.fs_scale") cfg.optim.adam_ekspring.fs_scale = as_dbl();
+  else if (key == "optim.adam_ekspring.oos_fs_scale_adam") cfg.optim.adam_ekspring.oos_fs_scale_adam = as_dbl();
+  else if (key == "optim.adam_ekspring.progressive") cfg.optim.adam_ekspring.progressive = as_bool();
   else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
   else if (key == "optim.basis_anchor.target_state") cfg.optim.basis_anchor.target_state = as_int();
   else if (key == "optim.basis_anchor.basis") cfg.optim.basis_anchor.basis = raw_val;
@@ -1873,6 +1897,16 @@ std::string FermiNetConfig::to_json() const {
     << ", \"geodesic_guard\": "
     << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
          optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false") << "},\n";
+  o << "    \"adam_ekspring\": {\"b1\": " << optim.adam_ekspring.b1
+    << ", \"b2\": " << optim.adam_ekspring.b2
+    << ", \"eps_rel\": " << optim.adam_ekspring.eps_rel
+    << ", \"q_max\": " << optim.adam_ekspring.q_max
+    << ", \"rho_0\": " << optim.adam_ekspring.rho_0
+    << ", \"rho_ema_decay\": " << optim.adam_ekspring.rho_ema_decay
+    << ", \"adam_damping\": " << optim.adam_ekspring.adam_damping
+    << ", \"fs_scale\": " << optim.adam_ekspring.fs_scale
+    << ", \"oos_fs_scale_adam\": " << optim.adam_ekspring.oos_fs_scale_adam
+    << ", \"progressive\": " << (optim.adam_ekspring.progressive ? "true" : "false") << "},\n";
   o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false")
     << ", \"target_state\": " << optim.basis_anchor.target_state
     << ", \"anchor_batch_size\": " << optim.basis_anchor.anchor_batch_size

@@ -335,7 +335,7 @@ struct CoreHoleConfig {
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
-  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"`
+  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"`
   int max_vmap_batch_size = 0;
   double clip_local_energy = 5.0;
   bool clip_median = false;
@@ -352,6 +352,7 @@ struct OptimConfig {
   SpringConfig spring{};
   KSpringConfig kspring{};
   EkSpringConfig ekspring{};
+  AdamEkSpringConfig adam_ekspring{};
   WqmcConfig wqmc{};
   VmcOverlapConfig vmc_overlap{};
   SymmetrySubConfig symmetry{};

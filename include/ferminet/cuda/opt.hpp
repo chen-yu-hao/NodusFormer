@@ -802,6 +802,28 @@ class GpuEkSpringOptimizer {
                         const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
                         bool refresh_eigenbases);
 
+  /// Universal Progressive Fubini-Study-Matched `Adam-EK-SPRING` step (`optim.optimizer = "adam_ekspring"`):
+  /// automatically blends from exact EK-SPRING v2 Kaczmarz natural gradient in early high-SNR descent
+  /// (`w_t -> 0`) to scale-invariant, FS-radius-matched Adam-EK-SPRING in mid/late plateaus (`w_t -> 1`).
+  ferminet::opt::OptimizerStepStats step_progressive_adam(
+      CudaContext& ctx,
+      T* d_params_inout,
+      const T* d_grad_all,
+      ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+      const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
+      std::size_t full_batch_walkers,
+      double loss_re,
+      double clipped_variance,
+      const ferminet::opt::AdamEkSpringConfig& adam_cfg,
+      bool skip_eigen_refresh = false,
+      std::size_t oos_eval_walkers = 0,
+      const GpuLogPsiAtParamsFn<T>& oos_log_psi_fn = {},
+      const EkSpringStepHooks<T>& hooks = {});
+
+  void reset_progressive_adam(CudaContext& ctx);
+  void upload_progressive_adam_state(CudaContext& ctx, const ferminet::opt::AdamEkSpringState& st);
+  ferminet::opt::AdamEkSpringState download_progressive_adam_state(CudaContext& ctx) const;
+
  private:
   ferminet::opt::EkSpringConfig cfg_;
   std::vector<ParamBlockMeta> blocks_;
@@ -825,6 +847,13 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<double> d_gw_sym_;
   DeviceBuffer<double> d_gw_factor_;
   DeviceBuffer<double> d_gw_eigs_;
+
+  // Universal Progressive FS-Matched Adam-EK-SPRING state (`optim.optimizer = "adam_ekspring"`):
+  std::int64_t prog_adam_step_ = 0;
+  double nat_fs_ratio_ema_ = -1.0;
+  double last_prog_w_ = 0.0;
+  DeviceBuffer<double> d_prog_adam_mu_;
+  DeviceBuffer<double> d_prog_adam_nu_;
 };
 
 }  // namespace ferminet::cuda::opt
