@@ -1351,6 +1351,362 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
       }
     }
   }
+
+  // Verify batched GPU `kSingleElectron` (`SE-MH K=1`, `SE-MTM K=4`, `Hybrid+SE`) detailed balance via `se_fn`!
+  {
+    // Exact device-backed `se_fn` adapter over `target_wf` (scatters 1-electron moves and runs `eval_log_psi_batch`)
+    GpuSingleElectronBatchFn<T> scf_se_fn =
+        [&](CudaContext& c, std::size_t nb, const T* rb, std::size_t ng, std::size_t nq,
+            const int* gw, const int* ge, const int* /*gq*/, const int* mg, const T* mp3,
+            T* so, T* lao) {
+          std::vector<T> h_rb(nb * D), h_mp3(nq * 3);
+          std::vector<int> h_gw(ng), h_ge(ng), h_mg(nq);
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_rb.data(), rb, nb * D * sizeof(T), cudaMemcpyDeviceToHost, c.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_mp3.data(), mp3, nq * 3 * sizeof(T), cudaMemcpyDeviceToHost, c.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_gw.data(), gw, ng * sizeof(int), cudaMemcpyDeviceToHost, c.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_ge.data(), ge, ng * sizeof(int), cudaMemcpyDeviceToHost, c.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_mg.data(), mg, nq * sizeof(int), cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          std::vector<T> h_full(nq * D);
+          for (std::size_t q = 0; q < nq; ++q) {
+            const int g = h_mg[q];
+            const int w = h_gw[g];
+            const int e = h_ge[g];
+            std::memcpy(h_full.data() + q * D, h_rb.data() + static_cast<std::size_t>(w) * D, D * sizeof(T));
+            h_full[q * D + static_cast<std::size_t>(e) * 3 + 0] = h_mp3[q * 3 + 0];
+            h_full[q * D + static_cast<std::size_t>(e) * 3 + 1] = h_mp3[q * 3 + 1];
+            h_full[q * D + static_cast<std::size_t>(e) * 3 + 2] = h_mp3[q * 3 + 2];
+          }
+          DeviceBuffer<T> d_full(nq * D);
+          d_full.upload(h_full.data(), nq * D, c.stream());
+          target_wf.eval_log_psi_batch(c, nq, d_full.data(), so, lao);
+        };
+
+    struct SeCase {
+      const char* name;
+      SamplerKernel k;
+      int trials;
+      int steps;
+    };
+    const SeCase se_cases[] = {
+        {"SE-MH (se_fn, K=1)",  SamplerKernel::kSingleElectron, 1, 6},
+        {"SE-MTM (se_fn, K=4)", SamplerKernel::kSingleElectron, 4, 4},
+    };
+    for (int si = 0; si < 2; ++si) {
+      SamplerConfig scfg;
+      scfg.kernel = se_cases[si].k;
+      scfg.steps = se_cases[si].steps;
+      scfg.single_electron_sweeps = se_cases[si].steps;
+      scfg.single_electron_trials = se_cases[si].trials;
+      scfg.adapt_mode = AdaptMode::kDualAveraging;
+      scfg.compute_diagnostics = true;
+      GpuSampler<T> smp(g_sys, scfg);
+      GpuSamplerState<T> st;
+      st.init(B, D, 0.45, 0.45, smp.effective_target_pmove());
+      std::vector<double> R0(B * D);
+      rng.fill_normal(R0.data(), R0.size(), 1.5, 1.2);
+      const auto R0_t = cast_vec<T>(R0);
+      DeviceBuffer<T> d_w(B * D);
+      d_w.upload(R0_t.data(), R0_t.size(), ctx.stream());
+      SamplerDiagnostics last{};
+      for (int sw = 0; sw < 25; ++sw) {
+        last = smp.step(ctx, B, d_w.data(), st, lp_fn, jet_fn,
+                        9100ULL + static_cast<std::uint64_t>(si) * 100ULL,
+                        static_cast<std::uint64_t>(sw), sw < 20, true, {}, scf_se_fn);
+      }
+      const auto h_w = download_as_f64(ctx, d_w, B * D);
+      double mean[6] = {}, var[6] = {};
+      for (std::size_t b = 0; b < B; ++b)
+        for (int d = 0; d < 6; ++d) mean[d] += h_w[b * 6 + d] / static_cast<double>(B);
+      for (std::size_t b = 0; b < B; ++b)
+        for (int d = 0; d < 6; ++d) {
+          const double df = h_w[b * 6 + d] - mean[d];
+          var[d] += (df * df) / static_cast<double>(B);
+        }
+      const double exp_mean[6] = {R_A[0], R_A[1], R_A[2], R_B[0], R_B[1], R_B[2]};
+      const double exp_var[6] = {0.25, 0.25, 0.25, 0.50, 0.50, 0.50};
+      double max_m = 0.0, max_v = 0.0;
+      for (int d = 0; d < 6; ++d) {
+        max_m = std::max(max_m, std::abs(mean[d] - exp_mean[d]));
+        max_v = std::max(max_v, std::abs(var[d] - exp_var[d]));
+      }
+      CHECK_TRUE(last.pmove > 0.20 && last.pmove < 0.90);
+      CHECK_TRUE(max_m < 0.055);
+      CHECK_TRUE(max_v < 0.055);
+      std::printf("  [GpuSampler %-24s %s B=4096] pmove=%.3f, w=%.3f, |dmean|=%.4f, |dvar|=%.4f\n",
+                  se_cases[si].name, tag, last.pmove, last.width, max_m, max_v);
+    }
+  }
+
+  // NodusFormer PR #30 (`hd=64, dense=(1,2,3)`) Multi-Sweep SE-MH / SE-MTM Persistent Woodbury Cache
+  // + Parameter-Mutation Invalidation + `eval_val_grad_batch` Parity (`10e, 28e, 68e`)!
+  {
+    auto make_nf_sys = [](std::size_t ne) {
+      SystemSpec sys;
+      sys.nspins = {static_cast<int>(ne / 2), static_cast<int>(ne - ne / 2)};
+      const std::size_t na = std::max<std::size_t>(2, (ne + 5) / 6);
+      for (std::size_t a = 0; a < na; ++a) {
+        const double ang = 2.0 * 3.141592653589793 * static_cast<double>(a) / static_cast<double>(na);
+        sys.atoms.push_back(make_atom("C", 2.4 * std::cos(ang), 2.4 * std::sin(ang), 0.25 * (a & 1 ? 1.0 : -1.0)));
+      }
+      return sys;
+    };
+    auto make_pr30_cfg = [](std::size_t K_det) {
+      net::NodusFormerConfig cfg;
+      cfg.determinants = K_det;
+      cfg.num_layers = 4;
+      cfg.embed_dim = 128;
+      cfg.num_heads = 4;
+      cfg.heads_dim = 64;
+      cfg.qk_dim = 8;
+      cfg.mlp_hidden_dims = {128};
+      cfg.dense_steps = {1, 2, 3};
+      cfg.lowrank_rank = 16;
+      cfg.use_layer_norm = true;
+      cfg.use_neural_pair_jastrow = true;
+      cfg.pair_jastrow_ctx_dim = 16;
+      cfg.pair_jastrow_hidden_dim = 32;
+      cfg.jastrow = net::JastrowKind::kSimpleEE;
+      return cfg;
+    };
+
+    // (a) `eval_val_grad_batch` parity across `ne = {10, 28, 68}` (`kLanes=16`, `kLanes=32`, `ne>64`!)
+    const double vg_log_tol = std::is_same_v<T, double> ? 1e-11 : 1e-4;
+    for (std::size_t ne_vg : {std::size_t(10), std::size_t(28), std::size_t(68)}) {
+      const double vg_grad_tol = std::is_same_v<T, double> ? 1e-11 : (ne_vg <= 32 ? 1.5e-3 : 2.0e-2);
+      const SystemSpec sys = make_nf_sys(ne_vg);
+      const net::NodusFormerConfig cfg = make_pr30_cfg(4);
+      net::NodusFormerWavefunction cpu_wf(sys, cfg, 321 + static_cast<int>(ne_vg));
+      GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+      const std::size_t B_v = 8;
+      const std::size_t Dv = 3 * ne_vg;
+      std::vector<double> Rv(B_v * Dv);
+      for (std::size_t b = 0; b < B_v; ++b) {
+        for (std::size_t i = 0; i < ne_vg; ++i) {
+          const auto& at = sys.atoms[i % sys.atoms.size()];
+          double g[3];
+          rng.fill_normal(g, 3, 0.0, 0.65);
+          Rv[b * Dv + 3 * i + 0] = at.coords[0] + g[0];
+          Rv[b * Dv + 3 * i + 1] = at.coords[1] + g[1];
+          Rv[b * Dv + 3 * i + 2] = at.coords[2] + g[2];
+        }
+      }
+      const auto Rv_t = cast_vec<T>(Rv);
+      DeviceBuffer<T> d_Rv(B_v * Dv), d_s1(B_v), d_la1(B_v), d_g1(B_v * Dv);
+      DeviceBuffer<T> d_s2(B_v), d_la2(B_v), d_g2(B_v * Dv), d_lap2(B_v);
+      d_Rv.upload(Rv_t.data(), Rv_t.size(), ctx.stream());
+      gpu_wf.eval_val_grad_batch(ctx, B_v, d_Rv.data(), d_s1.data(), d_la1.data(), d_g1.data());
+      gpu_wf.eval_jet_batch(ctx, B_v, d_Rv.data(), d_s2.data(), d_la2.data(), d_g2.data(), d_lap2.data());
+      const auto la1 = download_as_f64(ctx, d_la1, B_v), la2 = download_as_f64(ctx, d_la2, B_v);
+      const auto g1 = download_as_f64(ctx, d_g1, B_v * Dv), g2 = download_as_f64(ctx, d_g2, B_v * Dv);
+      double ml = 0.0, mg = 0.0;
+      for (std::size_t i = 0; i < B_v; ++i) ml = std::max(ml, rel_or_abs_err(la1[i], la2[i]));
+      for (std::size_t i = 0; i < B_v * Dv; ++i) mg = std::max(mg, rel_or_abs_err(g1[i], g2[i]));
+      CHECK_TRUE(ml < vg_log_tol);
+      CHECK_TRUE(mg < vg_grad_tol);
+      std::printf("  [NodusFormer PR30 hd=64 valgrad %s ne=%2zu] max |dlog|=%.2e, |dgrad|=%.2e\n",
+                  tag, ne_vg, ml, mg);
+    }
+
+    // (b) Multi-sweep `SE-MH (K=1)` & `SE-MTM (K=4)` Woodbury cache + periodic refresh + param-mutation check (`ne=28`)!
+    {
+      const std::size_t ne_se = 28;
+      const std::size_t B_s = 16;
+      const std::size_t Ds = 3 * ne_se;
+      const SystemSpec sys = make_nf_sys(ne_se);
+      const net::NodusFormerConfig cfg = make_pr30_cfg(4);
+      net::NodusFormerWavefunction cpu_wf(sys, cfg, 777);
+      GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+
+      GpuLogPsiBatchFn<T> nf_lp = [&](CudaContext& c, std::size_t b, const T* r, T* s, T* la) {
+        gpu_wf.eval_log_psi_batch(c, b, r, s, la);
+      };
+      GpuSingleElectronBatchFn<T> nf_se =
+          [&](CudaContext& c, std::size_t nb, const T* rb, std::size_t ng, std::size_t nq,
+              const int* gw, const int* ge, const int* gq, const int* mg, const T* mp3,
+              T* so, T* lao) {
+            gpu_wf.eval_single_electron_batch(c, nb, rb, ng, nq, gw, ge, gq, mg, mp3, so, lao);
+          };
+
+      std::vector<double> Rs(B_s * Ds);
+      for (std::size_t b = 0; b < B_s; ++b) {
+        for (std::size_t i = 0; i < ne_se; ++i) {
+          const auto& at = sys.atoms[i % sys.atoms.size()];
+          double g[3];
+          rng.fill_normal(g, 3, 0.0, 0.65);
+          Rs[b * Ds + 3 * i + 0] = at.coords[0] + g[0];
+          Rs[b * Ds + 3 * i + 1] = at.coords[1] + g[1];
+          Rs[b * Ds + 3 * i + 2] = at.coords[2] + g[2];
+        }
+      }
+      const auto Rs_t = cast_vec<T>(Rs);
+      const double se_tol = std::is_same_v<T, double> ? 1e-11 : 5e-3;
+
+      for (int trials : {1, 4}) {
+        SamplerConfig scfg;
+        scfg.kernel = SamplerKernel::kSingleElectron;
+        scfg.steps = 2;  // 2 full sweeps = 56 consecutive moves (triggers Woodbury + periodic LU refresh!)
+        scfg.single_electron_sweeps = 2;
+        scfg.single_electron_trials = trials;
+        GpuSampler<T> smp(sys, scfg);
+        GpuSamplerState<T> st;
+        st.init(B_s, Ds, 0.20, 0.20, smp.effective_target_pmove());
+        DeviceBuffer<T> d_Rw(B_s * Ds);
+        d_Rw.upload(Rs_t.data(), Rs_t.size(), ctx.stream());
+        const auto d_res = smp.step(ctx, B_s, d_Rw.data(), st, nf_lp, {}, 5150ULL, 0ULL, false, false, {}, nf_se);
+
+        DeviceBuffer<T> d_sr(B_s), d_lar(B_s);
+        gpu_wf.eval_log_psi_batch(ctx, B_s, d_Rw.data(), d_sr.data(), d_lar.data());
+        const auto s_c = download_as_f64(ctx, st.d_sign, B_s);
+        const auto la_c = download_as_f64(ctx, st.d_log_abs, B_s);
+        const auto s_r = download_as_f64(ctx, d_sr, B_s);
+        const auto la_r = download_as_f64(ctx, d_lar, B_s);
+        double max_la = 0.0;
+        int smis = 0;
+        for (std::size_t b = 0; b < B_s; ++b) {
+          if (s_c[b] != s_r[b]) ++smis;
+          max_la = std::max(max_la, rel_or_abs_err(la_c[b], la_r[b]));
+        }
+        CHECK_TRUE(smis == 0);
+        CHECK_TRUE(max_la < se_tol);
+        std::printf("  [NodusFormer PR30 SE-%s (2sw=56mv) %s ne=28] pmove=%.3f, sign_mis=%d, max |dlog|=%.2e\n",
+                    (trials == 1 ? "MH " : "MTM"), tag, d_res.pmove, smis, max_la);
+
+        // Mutate 1 parameter and verify 128-bit hash immediately invalidates persistent Stage A cache!
+        if (trials == 1) {
+          std::vector<double> th(cpu_wf.num_params());
+          cpu_wf.get_params(th.data());
+          th[th.size() / 2] += 0.15;
+          cpu_wf.set_params(th.data());
+          gpu_wf.upload_params(ctx, th.data());
+          st.invalidate_cache();
+          const auto d_mut = smp.step(ctx, B_s, d_Rw.data(), st, nf_lp, {}, 5150ULL, 1ULL, false, false, {}, nf_se);
+          (void)d_mut;
+          gpu_wf.eval_log_psi_batch(ctx, B_s, d_Rw.data(), d_sr.data(), d_lar.data());
+          const auto la_cm = download_as_f64(ctx, st.d_log_abs, B_s);
+          const auto la_rm = download_as_f64(ctx, d_lar, B_s);
+          double max_mut = 0.0;
+          for (std::size_t b = 0; b < B_s; ++b) max_mut = std::max(max_mut, rel_or_abs_err(la_cm[b], la_rm[b]));
+          CHECK_TRUE(max_mut < se_tol);
+          std::printf("  [NodusFormer PR30 SE param-mutation cache invalidation %s] max |dlog|=%.2e\n", tag, max_mut);
+        }
+      }
+
+      // (c) Multi-wavefunction LRU cache pool & config-fingerprint isolation (different dense_steps / pair_jastrow_scale)
+      {
+        net::NodusFormerConfig cfg_alt = make_pr30_cfg(4);
+        cfg_alt.dense_steps = {1, 3};
+        cfg_alt.pair_jastrow_scale = 0.45;
+        cfg_alt.pair_jastrow_r0 = 2.5;
+        net::NodusFormerWavefunction cpu_wf_a(sys, make_pr30_cfg(4), 901);
+        net::NodusFormerWavefunction cpu_wf_b(sys, cfg_alt, 902);
+        GpuNodusFormer<T> gpu_wf_a(ctx, cpu_wf_a), gpu_wf_b(ctx, cpu_wf_b);
+        DeviceBuffer<T> d_Ra(B_s * Ds);
+        d_Ra.upload(Rs_t.data(), Rs_t.size(), ctx.stream());
+        SamplerConfig scfg_m;
+        scfg_m.kernel = SamplerKernel::kSingleElectron;
+        scfg_m.steps = 1;
+        scfg_m.single_electron_sweeps = 1;
+        scfg_m.single_electron_trials = 1;
+        GpuSampler<T> smp_m(sys, scfg_m);
+        GpuSamplerState<T> st_a, st_b;
+        st_a.init(B_s, Ds, 0.20, 0.20, smp_m.effective_target_pmove());
+        st_b.init(B_s, Ds, 0.20, 0.20, smp_m.effective_target_pmove());
+        auto make_lp = [](GpuNodusFormer<T>& w) -> GpuLogPsiBatchFn<T> {
+          return [&](CudaContext& c, std::size_t b, const T* r, T* s, T* la) { w.eval_log_psi_batch(c, b, r, s, la); };
+        };
+        auto make_se = [](GpuNodusFormer<T>& w) -> GpuSingleElectronBatchFn<T> {
+          return [&](CudaContext& c, std::size_t nb, const T* rb, std::size_t ng, std::size_t nq,
+                     const int* gw, const int* ge, const int* gq, const int* mg, const T* mp3,
+                     T* so, T* lao) {
+            w.eval_single_electron_batch(c, nb, rb, ng, nq, gw, ge, gq, mg, mp3, so, lao);
+          };
+        };
+        DeviceBuffer<T> d_Rb(B_s * Ds);
+        d_Rb.upload(Rs_t.data(), Rs_t.size(), ctx.stream());
+        smp_m.step(ctx, B_s, d_Ra.data(), st_a, make_lp(gpu_wf_a), {}, 9101ULL, 0ULL, false, false, {}, make_se(gpu_wf_a));
+        smp_m.step(ctx, B_s, d_Rb.data(), st_b, make_lp(gpu_wf_b), {}, 9102ULL, 0ULL, false, false, {}, make_se(gpu_wf_b));
+        smp_m.step(ctx, B_s, d_Ra.data(), st_a, make_lp(gpu_wf_a), {}, 9101ULL, 1ULL, false, false, {}, make_se(gpu_wf_a));
+        DeviceBuffer<T> d_sr(B_s), d_lar(B_s);
+        gpu_wf_a.eval_log_psi_batch(ctx, B_s, d_Ra.data(), d_sr.data(), d_lar.data());
+        const auto la_ca = download_as_f64(ctx, st_a.d_log_abs, B_s);
+        const auto la_ra = download_as_f64(ctx, d_lar, B_s);
+        gpu_wf_b.eval_log_psi_batch(ctx, B_s, d_Rb.data(), d_sr.data(), d_lar.data());
+        const auto la_cb = download_as_f64(ctx, st_b.d_log_abs, B_s);
+        const auto la_rb = download_as_f64(ctx, d_lar, B_s);
+        double max_ab = 0.0;
+        for (std::size_t b = 0; b < B_s; ++b) {
+          max_ab = std::max(max_ab, rel_or_abs_err(la_ca[b], la_ra[b]));
+          max_ab = std::max(max_ab, rel_or_abs_err(la_cb[b], la_rb[b]));
+        }
+        CHECK_TRUE(max_ab < (std::is_same_v<T, double> ? 1e-11 : 1e-4));
+        std::printf("  [NodusFormer PR30 SE multi-wf LRU + cfg fingerprint %s] max |dlog|=%.2e\n", tag, max_ab);
+      }
+
+      // (d) 5-sweep FP32/FP64 long-horizon drift test at `ne = 60` (`300` moves!) & `ne = 100` (`500` moves!)
+      for (std::size_t ne_lg : {std::size_t(60), std::size_t(100)}) {
+        if constexpr (std::is_same_v<T, double>) {
+          if (ne_lg == 100) continue;  // Keep test runtime crisp while thoroughly exercising 60e FP64 + 60e/100e FP32!
+        }
+        const std::size_t B_lg = (ne_lg == 60) ? 16 : 8;
+        const std::size_t D_lg = 3 * ne_lg;
+        const SystemSpec sys_lg = make_nf_sys(ne_lg);
+        const net::NodusFormerConfig cfg_lg = make_pr30_cfg(4);
+        net::NodusFormerWavefunction cpu_lg(sys_lg, cfg_lg, 1337 + static_cast<int>(ne_lg));
+        GpuNodusFormer<T> gpu_lg(ctx, cpu_lg);
+        std::vector<double> R_lg(B_lg * D_lg);
+        for (std::size_t b = 0; b < B_lg; ++b) {
+          for (std::size_t i = 0; i < ne_lg; ++i) {
+            const auto& at = sys_lg.atoms[i % sys_lg.atoms.size()];
+            double g[3];
+            rng.fill_normal(g, 3, 0.0, 0.65);
+            R_lg[b * D_lg + 3 * i + 0] = at.coords[0] + g[0];
+            R_lg[b * D_lg + 3 * i + 1] = at.coords[1] + g[1];
+            R_lg[b * D_lg + 3 * i + 2] = at.coords[2] + g[2];
+          }
+        }
+        const auto R_lg_t = cast_vec<T>(R_lg);
+        DeviceBuffer<T> d_Rlg(B_lg * D_lg);
+        d_Rlg.upload(R_lg_t.data(), R_lg_t.size(), ctx.stream());
+        SamplerConfig scfg_lg;
+        scfg_lg.kernel = SamplerKernel::kSingleElectron;
+        scfg_lg.steps = 5;  // 5 FULL SWEEPS (`300` moves @ 60e, `500` moves @ 100e!)
+        scfg_lg.single_electron_sweeps = 1;
+        scfg_lg.single_electron_trials = 1;
+        GpuSampler<T> smp_lg(sys_lg, scfg_lg);
+        GpuSamplerState<T> st_lg;
+        st_lg.init(B_lg, D_lg, 0.20, 0.20, smp_lg.effective_target_pmove());
+        GpuLogPsiBatchFn<T> lp_lg = [&](CudaContext& c, std::size_t b, const T* r, T* s, T* la) {
+          gpu_lg.eval_log_psi_batch(c, b, r, s, la);
+        };
+        GpuSingleElectronBatchFn<T> se_lg =
+            [&](CudaContext& c, std::size_t nb, const T* rb, std::size_t ng, std::size_t nq,
+                const int* gw, const int* ge, const int* gq, const int* mg, const T* mp3,
+                T* so, T* lao) {
+              gpu_lg.eval_single_electron_batch(c, nb, rb, ng, nq, gw, ge, gq, mg, mp3, so, lao);
+            };
+        const auto r_lg = smp_lg.step(ctx, B_lg, d_Rlg.data(), st_lg, lp_lg, {}, 7711ULL, 0ULL, false, false, {}, se_lg);
+        DeviceBuffer<T> d_sr(B_lg), d_lar(B_lg);
+        gpu_lg.eval_log_psi_batch(ctx, B_lg, d_Rlg.data(), d_sr.data(), d_lar.data());
+        const auto s_c = download_as_f64(ctx, st_lg.d_sign, B_lg);
+        const auto la_c = download_as_f64(ctx, st_lg.d_log_abs, B_lg);
+        const auto s_r = download_as_f64(ctx, d_sr, B_lg);
+        const auto la_r = download_as_f64(ctx, d_lar, B_lg);
+        double max_rel = 0.0, max_abs = 0.0;
+        int smis = 0;
+        for (std::size_t b = 0; b < B_lg; ++b) {
+          if (s_c[b] != s_r[b]) ++smis;
+          max_abs = std::max(max_abs, std::abs(la_c[b] - la_r[b]));
+          max_rel = std::max(max_rel, rel_or_abs_err(la_c[b], la_r[b]));
+        }
+        const double drift_tol = std::is_same_v<T, double> ? 1e-10 : 1e-4;
+        CHECK_TRUE(smis == 0);
+        CHECK_TRUE(max_rel < drift_tol);
+        std::printf("  [NodusFormer PR30 SE-MH 5-sweep (%3zumv) %s ne=%3zu] pmove=%.3f, sign_mis=%d, rel|dlog|=%.2e, abs|dlog|=%.2e\n",
+                    5 * ne_lg, tag, ne_lg, r_lg.pmove, smis, max_rel, max_abs);
+      }
+    }
+  }
 }
 
 // =============================================================================

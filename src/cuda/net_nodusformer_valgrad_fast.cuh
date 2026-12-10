@@ -1713,14 +1713,718 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
   }
 }
 
+// Zero-Spill, Zero-Bank-Conflict Tiled Specialized Attention Forward (`ne <= 128, qk=8, v=64`).
+// Reuses dead `s_Q/s_K_T` SMEM for padded `s_V_tile[ne * (kVTile + 1)]` + 4x4 register-tiled `P @ V`!
+template <typename T, unsigned int kVTile, bool kSmallNe>
+__global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_q8v64_kernel(
+    std::size_t B_c,
+    unsigned int ne,
+    unsigned int H,
+    const T* __restrict__ Q,
+    const T* __restrict__ K,
+    const T* __restrict__ V,
+    unsigned int q_stride,
+    unsigned int k_stride,
+    unsigned int v_stride,
+    const T* __restrict__ b_u_all,
+    unsigned int bias_ld,
+    unsigned int bias_col0,
+    bool bias_head_major,
+    T* __restrict__ out,
+    bool accum_out,
+    T* __restrict__ probs_out) {
+  const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
+  if (bh >= B_c * H) return;
+  const std::size_t b = bh / H;
+  const unsigned int h = static_cast<unsigned int>(bh % H);
+  const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
+  const unsigned int wid = tid >> 5;
+  const unsigned int lane = tid & 31u;
+
+  const unsigned int LD = ne | 1u;
+  constexpr unsigned int kVLd = kVTile + 1u;
+  const unsigned int n_upairs = (ne * (ne - 1u)) >> 1;
+  const unsigned int h_col = bias_col0 + h;
+  const unsigned int d_v = H * 64u;
+
+  extern __shared__ unsigned char smem_raw[];
+  T* s_P = reinterpret_cast<T*>(smem_raw);       // [ne * LD]
+  T* s_buf = s_P + ne * LD;                      // Phase 1: s_Q[ne*8] + s_K_T[8*LD]; Phase 2: s_V[ne*kVLd]
+  T* s_Q = s_buf;
+  T* s_K_T = s_Q + ne * 8u;
+
+  const T* Q_b = Q + (b * ne) * q_stride + h * 8u;
+  const T* K_b = K + (b * ne) * k_stride + h * 8u;
+  const T* V_b = V + (b * ne) * v_stride + h * 64u;
+
+  for (unsigned int idx = tid; idx < ne * 8u; idx += 256u) {
+    const unsigned int i = idx >> 3;
+    const unsigned int m = idx & 7u;
+    s_Q[idx] = Q_b[i * q_stride + m];
+    s_K_T[m * LD + i] = K_b[i * k_stride + m];
+  }
+
+  if (b_u_all != nullptr && n_upairs > 0u) {
+    for (unsigned int i = tid; i < ne; i += 256u) s_P[i * LD + i] = T(0);
+    if (bias_head_major) {
+      const T* bu_b = b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
+      for (unsigned int iter = 0u;; ++iter) {
+        const unsigned int base_i = iter * 8u;
+        if (base_i + 1u >= ne) break;
+        const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
+        if (i + 1u >= ne) continue;
+        const unsigned int row0 = upair_row_start_u32(i, ne);
+        for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
+          const T bv = bu_b[row0 + (j - i - 1u)];
+          s_P[i * LD + j] = bv;
+          s_P[j * LD + i] = bv;
+        }
+      }
+    } else {
+      const T* bu_b = b_u_all + (b * n_upairs) * bias_ld + h_col;
+      for (unsigned int i = wid; i + 1u < ne; i += 8u) {
+        const unsigned int row0 = upair_row_start_u32(i, ne);
+        for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
+          const T bv = bu_b[(row0 + (j - i - 1u)) * bias_ld];
+          s_P[i * LD + j] = bv;
+          s_P[j * LD + i] = bv;
+        }
+      }
+    }
+  } else {
+    for (unsigned int idx = tid; idx < ne * LD; idx += 256u) s_P[idx] = T(0);
+  }
+  __syncthreads();
+
+  // Phase 1: Softmax over rows `i` (`kSmallNe`: `ne <= 64` -> 2 reg lanes; else 4 reg lanes `ne <= 128`).
+  T* p_bh = probs_out + bh * (static_cast<std::size_t>(ne) * ne);
+  const unsigned int j0 = lane;
+  const unsigned int j1 = lane + 32u;
+  const bool hj0 = (j0 < ne);
+  const bool hj1 = (j1 < ne);
+
+  for (unsigned int i = wid; i < ne; i += 8u) {
+    const T* qi = s_Q + i * 8u;
+    const T q0 = qi[0], q1 = qi[1], q2 = qi[2], q3 = qi[3];
+    const T q4 = qi[4], q5 = qi[5], q6 = qi[6], q7 = qi[7];
+
+    T* p_sm = s_P + i * LD;
+    T z0 = static_cast<T>(-INFINITY), z1 = static_cast<T>(-INFINITY);
+    if (hj0) {
+      z0 = p_sm[j0];
+      z0 = vg_fma(q0, s_K_T[0u * LD + j0], z0); z0 = vg_fma(q1, s_K_T[1u * LD + j0], z0);
+      z0 = vg_fma(q2, s_K_T[2u * LD + j0], z0); z0 = vg_fma(q3, s_K_T[3u * LD + j0], z0);
+      z0 = vg_fma(q4, s_K_T[4u * LD + j0], z0); z0 = vg_fma(q5, s_K_T[5u * LD + j0], z0);
+      z0 = vg_fma(q6, s_K_T[6u * LD + j0], z0); z0 = vg_fma(q7, s_K_T[7u * LD + j0], z0);
+    }
+    if (hj1) {
+      z1 = p_sm[j1];
+      z1 = vg_fma(q0, s_K_T[0u * LD + j1], z1); z1 = vg_fma(q1, s_K_T[1u * LD + j1], z1);
+      z1 = vg_fma(q2, s_K_T[2u * LD + j1], z1); z1 = vg_fma(q3, s_K_T[3u * LD + j1], z1);
+      z1 = vg_fma(q4, s_K_T[4u * LD + j1], z1); z1 = vg_fma(q5, s_K_T[5u * LD + j1], z1);
+      z1 = vg_fma(q6, s_K_T[6u * LD + j1], z1); z1 = vg_fma(q7, s_K_T[7u * LD + j1], z1);
+    }
+    if constexpr (kSmallNe) {
+      const T max_z = vg_warp_max<T>((z0 > z1) ? z0 : z1);
+      const T e0 = hj0 ? vg_exp(z0 - max_z) : T(0);
+      const T e1 = hj1 ? vg_exp(z1 - max_z) : T(0);
+      const T inv_s = T(1) / vg_warp_sum<T>(e0 + e1);
+      T* p_row = p_bh + i * ne;
+      if (hj0) { const T p = e0 * inv_s; p_sm[j0] = p; if (probs_out != nullptr) vg_stcs(p_row + j0, p); }
+      if (hj1) { const T p = e1 * inv_s; p_sm[j1] = p; if (probs_out != nullptr) vg_stcs(p_row + j1, p); }
+    } else {
+      const unsigned int j2 = lane + 64u, j3 = lane + 96u;
+      const bool hj2 = (j2 < ne), hj3 = (j3 < ne);
+      T z2 = static_cast<T>(-INFINITY), z3 = static_cast<T>(-INFINITY);
+      if (hj2) {
+        z2 = p_sm[j2];
+        z2 = vg_fma(q0, s_K_T[0u * LD + j2], z2); z2 = vg_fma(q1, s_K_T[1u * LD + j2], z2);
+        z2 = vg_fma(q2, s_K_T[2u * LD + j2], z2); z2 = vg_fma(q3, s_K_T[3u * LD + j2], z2);
+        z2 = vg_fma(q4, s_K_T[4u * LD + j2], z2); z2 = vg_fma(q5, s_K_T[5u * LD + j2], z2);
+        z2 = vg_fma(q6, s_K_T[6u * LD + j2], z2); z2 = vg_fma(q7, s_K_T[7u * LD + j2], z2);
+      }
+      if (hj3) {
+        z3 = p_sm[j3];
+        z3 = vg_fma(q0, s_K_T[0u * LD + j3], z3); z3 = vg_fma(q1, s_K_T[1u * LD + j3], z3);
+        z3 = vg_fma(q2, s_K_T[2u * LD + j3], z3); z3 = vg_fma(q3, s_K_T[3u * LD + j3], z3);
+        z3 = vg_fma(q4, s_K_T[4u * LD + j3], z3); z3 = vg_fma(q5, s_K_T[5u * LD + j3], z3);
+        z3 = vg_fma(q6, s_K_T[6u * LD + j3], z3); z3 = vg_fma(q7, s_K_T[7u * LD + j3], z3);
+      }
+      T lm = (z0 > z1) ? z0 : z1;
+      if (z2 > lm) lm = z2;
+      if (z3 > lm) lm = z3;
+      const T max_z = vg_warp_max<T>(lm);
+      const T e0 = hj0 ? vg_exp(z0 - max_z) : T(0);
+      const T e1 = hj1 ? vg_exp(z1 - max_z) : T(0);
+      const T e2 = hj2 ? vg_exp(z2 - max_z) : T(0);
+      const T e3 = hj3 ? vg_exp(z3 - max_z) : T(0);
+      const T inv_s = T(1) / vg_warp_sum<T>((e0 + e1) + (e2 + e3));
+      T* p_row = p_bh + i * ne;
+      if (hj0) { const T p = e0 * inv_s; p_sm[j0] = p; if (probs_out != nullptr) vg_stcs(p_row + j0, p); }
+      if (hj1) { const T p = e1 * inv_s; p_sm[j1] = p; if (probs_out != nullptr) vg_stcs(p_row + j1, p); }
+      if (hj2) { const T p = e2 * inv_s; p_sm[j2] = p; if (probs_out != nullptr) vg_stcs(p_row + j2, p); }
+      if (hj3) { const T p = e3 * inv_s; p_sm[j3] = p; if (probs_out != nullptr) vg_stcs(p_row + j3, p); }
+    }
+  }
+  __syncthreads();
+
+  // Phase 2: Reuse dead `s_Q/s_K_T` SMEM for tiled `s_V[ne * kVLd]` + 4x4 (FP32) / 2x4 (FP64) `Out = P @ V`!
+  T* s_V = s_buf;
+  T* out_b = out + (b * ne) * d_v + h * 64u;
+  constexpr unsigned int kC4 = kVTile >> 2;
+  constexpr unsigned int kRStep = std::is_same_v<T, float> ? 4u : 2u;
+  const unsigned int n_rt = (ne + kRStep - 1u) / kRStep;
+  const unsigned int n_tasks = n_rt * kC4;
+
+  auto store4 = [&](T* dst, T c0, T c1, T c2, T c3) {
+    if constexpr (std::is_same_v<T, float>) {
+      if ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) {
+        if (accum_out) {
+          float4 cur = *reinterpret_cast<const float4*>(dst);
+          cur.x += c0; cur.y += c1; cur.z += c2; cur.w += c3;
+          *reinterpret_cast<float4*>(dst) = cur;
+        } else {
+          *reinterpret_cast<float4*>(dst) = make_float4(c0, c1, c2, c3);
+        }
+        return;
+      }
+    } else {
+      if ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) {
+        if (accum_out) {
+          double2 cur0 = reinterpret_cast<const double2*>(dst)[0];
+          double2 cur1 = reinterpret_cast<const double2*>(dst)[1];
+          cur0.x += c0; cur0.y += c1; cur1.x += c2; cur1.y += c3;
+          reinterpret_cast<double2*>(dst)[0] = cur0;
+          reinterpret_cast<double2*>(dst)[1] = cur1;
+        } else {
+          reinterpret_cast<double2*>(dst)[0] = make_double2(c0, c1);
+          reinterpret_cast<double2*>(dst)[1] = make_double2(c2, c3);
+        }
+        return;
+      }
+    }
+    if (accum_out) {
+      dst[0] += c0; dst[1] += c1; dst[2] += c2; dst[3] += c3;
+    } else {
+      dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = c3;
+    }
+  };
+
+  for (unsigned int v0 = 0u; v0 < 64u; v0 += kVTile) {
+    for (unsigned int idx = tid; idx < ne * kVTile; idx += 256u) {
+      const unsigned int j = idx / kVTile;
+      const unsigned int d = idx % kVTile;
+      s_V[j * kVLd + d] = V_b[j * v_stride + v0 + d];
+    }
+    __syncthreads();
+
+    if (ne <= 32u) {
+      const unsigned int n_t1 = ne * kC4;
+      for (unsigned int t = tid; t < n_t1; t += 256u) {
+        const unsigned int i0 = t / kC4;
+        const unsigned int d0 = (t % kC4) << 2;
+        const T* p0 = s_P + i0 * LD;
+        T a0 = T(0), a1 = T(0), a2 = T(0), a3 = T(0);
+        for (unsigned int j = 0u; j < ne; ++j) {
+          const T w0 = p0[j];
+          const T* vj = s_V + j * kVLd + d0;
+          a0 = vg_fma(w0, vj[0], a0); a1 = vg_fma(w0, vj[1], a1);
+          a2 = vg_fma(w0, vj[2], a2); a3 = vg_fma(w0, vj[3], a3);
+        }
+        store4(out_b + i0 * d_v + v0 + d0, a0, a1, a2, a3);
+      }
+    } else {
+    for (unsigned int t = tid; t < n_tasks; t += 256u) {
+      const unsigned int i0 = (t / kC4) * kRStep;
+      const unsigned int d0 = (t % kC4) << 2;
+      if constexpr (kRStep == 4u) {
+        const bool h1 = (i0 + 1u < ne), h2 = (i0 + 2u < ne), h3 = (i0 + 3u < ne);
+        const T* p0 = s_P + i0 * LD;
+        const T* p1 = h1 ? (p0 + LD) : p0;
+        const T* p2 = h2 ? (p0 + 2u * LD) : p0;
+        const T* p3 = h3 ? (p0 + 3u * LD) : p0;
+        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+        T a20 = T(0), a21 = T(0), a22 = T(0), a23 = T(0);
+        T a30 = T(0), a31 = T(0), a32 = T(0), a33 = T(0);
+        for (unsigned int j = 0u; j < ne; ++j) {
+          const T w0 = p0[j], w1 = p1[j], w2 = p2[j], w3 = p3[j];
+          const T* vj = s_V + j * kVLd + d0;
+          const T v0v = vj[0], v1v = vj[1], v2v = vj[2], v3v = vj[3];
+          a00 = vg_fma(w0, v0v, a00); a01 = vg_fma(w0, v1v, a01); a02 = vg_fma(w0, v2v, a02); a03 = vg_fma(w0, v3v, a03);
+          a10 = vg_fma(w1, v0v, a10); a11 = vg_fma(w1, v1v, a11); a12 = vg_fma(w1, v2v, a12); a13 = vg_fma(w1, v3v, a13);
+          a20 = vg_fma(w2, v0v, a20); a21 = vg_fma(w2, v1v, a21); a22 = vg_fma(w2, v2v, a22); a23 = vg_fma(w2, v3v, a23);
+          a30 = vg_fma(w3, v0v, a30); a31 = vg_fma(w3, v1v, a31); a32 = vg_fma(w3, v2v, a32); a33 = vg_fma(w3, v3v, a33);
+        }
+        store4(out_b + i0 * d_v + v0 + d0, a00, a01, a02, a03);
+        if (h1) store4(out_b + (i0 + 1u) * d_v + v0 + d0, a10, a11, a12, a13);
+        if (h2) store4(out_b + (i0 + 2u) * d_v + v0 + d0, a20, a21, a22, a23);
+        if (h3) store4(out_b + (i0 + 3u) * d_v + v0 + d0, a30, a31, a32, a33);
+      } else {
+        const bool h1 = (i0 + 1u < ne);
+        const T* p0 = s_P + i0 * LD;
+        const T* p1 = h1 ? (p0 + LD) : p0;
+        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+        for (unsigned int j = 0u; j < ne; ++j) {
+          const T w0 = p0[j], w1 = p1[j];
+          const T* vj = s_V + j * kVLd + d0;
+          const T v0v = vj[0], v1v = vj[1], v2v = vj[2], v3v = vj[3];
+          a00 = vg_fma(w0, v0v, a00); a01 = vg_fma(w0, v1v, a01); a02 = vg_fma(w0, v2v, a02); a03 = vg_fma(w0, v3v, a03);
+          a10 = vg_fma(w1, v0v, a10); a11 = vg_fma(w1, v1v, a11); a12 = vg_fma(w1, v2v, a12); a13 = vg_fma(w1, v3v, a13);
+        }
+        store4(out_b + i0 * d_v + v0 + d0, a00, a01, a02, a03);
+        if (h1) store4(out_b + (i0 + 1u) * d_v + v0 + d0, a10, a11, a12, a13);
+      }
+    }
+    }
+    if constexpr (kVTile < 64u) {
+      if (v0 + kVTile < 64u) __syncthreads();
+    }
+  }
+}
+
+// Zero-Spill, Zero-Bank-Conflict Tiled Specialized Attention Backward (`ne <= 128, qk=8, v=64`).
+// ZERO `s_dP` SMEM! Reuses `s_buf` across Phase 1 (`dV`), Phase 2 (`s_V_T` + `s_dO_row` -> `s_dZ`
+// in-place over `s_P`), and Phase 3 (`s_Q/s_K` -> `d_b_u_all`, `dQ`, `dK`)!
+template <typename T, bool kFullVT, bool kSmallNe>
+__global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v64_kernel(
+    std::size_t B_c,
+    unsigned int ne,
+    unsigned int H,
+    const T* __restrict__ Q,
+    const T* __restrict__ K,
+    const T* __restrict__ V,
+    unsigned int q_stride,
+    unsigned int k_stride,
+    unsigned int v_stride,
+    const T* __restrict__ P_probs,
+    const T* __restrict__ dOut,
+    T dq_scale,
+    T* __restrict__ dQ_out,
+    T* __restrict__ dK_out,
+    T* __restrict__ dV_out,
+    unsigned int dq_stride,
+    unsigned int dk_stride,
+    unsigned int dv_stride,
+    T* __restrict__ d_b_u_all,
+    unsigned int bias_ld,
+    unsigned int bias_col0,
+    bool bias_head_major,
+    T* __restrict__ dB_ordered = nullptr) {
+  const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
+  if (bh >= B_c * H) return;
+  const std::size_t b = bh / H;
+  const unsigned int h = static_cast<unsigned int>(bh % H);
+  const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
+  const unsigned int wid = tid >> 5;
+  const unsigned int lane = tid & 31u;
+
+  const unsigned int LD = ne | 1u;
+  const unsigned int n_upairs = (ne * (ne - 1u)) >> 1;
+  const unsigned int d_v = H * 64u;
+
+  extern __shared__ unsigned char smem_raw[];
+  T* s_P = reinterpret_cast<T*>(smem_raw);       // [ne * LD]
+  T* s_buf = s_P + ne * LD;
+
+  // 1. Load `s_P` once.
+  const T* p_bh = P_probs + bh * (static_cast<std::size_t>(ne) * ne);
+  for (unsigned int i = wid; i < ne; i += 8u) {
+    const T* p_row = p_bh + i * ne;
+    T* sm_row = s_P + i * LD;
+    if (lane < ne) sm_row[lane] = vg_ldcs(p_row + lane);
+    if (lane + 32u < ne) sm_row[lane + 32u] = vg_ldcs(p_row + lane + 32u);
+    if constexpr (!kSmallNe) {
+      if (lane + 64u < ne) sm_row[lane + 64u] = vg_ldcs(p_row + lane + 64u);
+      if (lane + 96u < ne) sm_row[lane + 96u] = vg_ldcs(p_row + lane + 96u);
+    }
+  }
+
+  // 2. Phase 1: `dV = s_P^T @ s_dO` tiled (`4x4` FP32 / `2x4` FP64 register-tiled!).
+  constexpr unsigned int kDVTile = kFullVT ? 64u : 16u;
+  constexpr unsigned int kDVLd = kDVTile + 1u;
+  constexpr unsigned int kC4 = kDVTile >> 2;
+  constexpr unsigned int kJStep = std::is_same_v<T, float> ? 4u : 2u;
+  const T* dO_b = dOut + (b * ne) * d_v + h * 64u;
+  T* dV_b = dV_out + (b * ne) * dv_stride + h * 64u;
+  const unsigned int n_jt = (ne + kJStep - 1u) / kJStep;
+  const unsigned int n_dv_tasks = n_jt * kC4;
+
+  auto store_dv4 = [&](T* dst, T c0, T c1, T c2, T c3) {
+    if constexpr (std::is_same_v<T, float>) {
+      if ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) {
+        *reinterpret_cast<float4*>(dst) = make_float4(c0, c1, c2, c3);
+        return;
+      }
+    } else {
+      if ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) {
+        reinterpret_cast<double2*>(dst)[0] = make_double2(c0, c1);
+        reinterpret_cast<double2*>(dst)[1] = make_double2(c2, c3);
+        return;
+      }
+    }
+    dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = c3;
+  };
+
+  for (unsigned int v0 = 0u; v0 < 64u; v0 += kDVTile) {
+    for (unsigned int idx = tid; idx < ne * kDVTile; idx += 256u) {
+      const unsigned int i = idx / kDVTile;
+      const unsigned int d = idx % kDVTile;
+      s_buf[i * kDVLd + d] = dO_b[i * d_v + v0 + d];
+    }
+    __syncthreads();
+
+    if (ne <= 32u) {
+      const unsigned int n_dv1 = ne * kC4;
+      for (unsigned int t = tid; t < n_dv1; t += 256u) {
+        const unsigned int j0 = t / kC4;
+        const unsigned int d0 = (t % kC4) << 2;
+        T a0 = T(0), a1 = T(0), a2 = T(0), a3 = T(0);
+        for (unsigned int i = 0u; i < ne; ++i) {
+          const T p0 = s_P[i * LD + j0];
+          const T* doi = s_buf + i * kDVLd + d0;
+          a0 = vg_fma(p0, doi[0], a0); a1 = vg_fma(p0, doi[1], a1);
+          a2 = vg_fma(p0, doi[2], a2); a3 = vg_fma(p0, doi[3], a3);
+        }
+        store_dv4(dV_b + j0 * dv_stride + v0 + d0, a0, a1, a2, a3);
+      }
+    } else {
+    for (unsigned int t = tid; t < n_dv_tasks; t += 256u) {
+      const unsigned int j0 = (t / kC4) * kJStep;
+      const unsigned int d0 = (t % kC4) << 2;
+      if constexpr (kJStep == 4u) {
+        const bool h1 = (j0 + 1u < ne), h2 = (j0 + 2u < ne), h3 = (j0 + 3u < ne);
+        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+        T a20 = T(0), a21 = T(0), a22 = T(0), a23 = T(0);
+        T a30 = T(0), a31 = T(0), a32 = T(0), a33 = T(0);
+        for (unsigned int i = 0u; i < ne; ++i) {
+          const T* pi = s_P + i * LD + j0;
+          const T p0 = pi[0];
+          const T p1 = h1 ? pi[1] : T(0);
+          const T p2 = h2 ? pi[2] : T(0);
+          const T p3 = h3 ? pi[3] : T(0);
+          const T* doi = s_buf + i * kDVLd + d0;
+          const T o0 = doi[0], o1 = doi[1], o2 = doi[2], o3 = doi[3];
+          a00 = vg_fma(p0, o0, a00); a01 = vg_fma(p0, o1, a01); a02 = vg_fma(p0, o2, a02); a03 = vg_fma(p0, o3, a03);
+          a10 = vg_fma(p1, o0, a10); a11 = vg_fma(p1, o1, a11); a12 = vg_fma(p1, o2, a12); a13 = vg_fma(p1, o3, a13);
+          a20 = vg_fma(p2, o0, a20); a21 = vg_fma(p2, o1, a21); a22 = vg_fma(p2, o2, a22); a23 = vg_fma(p2, o3, a23);
+          a30 = vg_fma(p3, o0, a30); a31 = vg_fma(p3, o1, a31); a32 = vg_fma(p3, o2, a32); a33 = vg_fma(p3, o3, a33);
+        }
+        store_dv4(dV_b + j0 * dv_stride + v0 + d0, a00, a01, a02, a03);
+        if (h1) store_dv4(dV_b + (j0 + 1u) * dv_stride + v0 + d0, a10, a11, a12, a13);
+        if (h2) store_dv4(dV_b + (j0 + 2u) * dv_stride + v0 + d0, a20, a21, a22, a23);
+        if (h3) store_dv4(dV_b + (j0 + 3u) * dv_stride + v0 + d0, a30, a31, a32, a33);
+      } else {
+        const bool h1 = (j0 + 1u < ne);
+        T a00 = T(0), a01 = T(0), a02 = T(0), a03 = T(0);
+        T a10 = T(0), a11 = T(0), a12 = T(0), a13 = T(0);
+        for (unsigned int i = 0u; i < ne; ++i) {
+          const T p0 = s_P[i * LD + j0];
+          const T p1 = h1 ? s_P[i * LD + j0 + 1u] : T(0);
+          const T* doi = s_buf + i * kDVLd + d0;
+          const T o0 = doi[0], o1 = doi[1], o2 = doi[2], o3 = doi[3];
+          a00 = vg_fma(p0, o0, a00); a01 = vg_fma(p0, o1, a01); a02 = vg_fma(p0, o2, a02); a03 = vg_fma(p0, o3, a03);
+          a10 = vg_fma(p1, o0, a10); a11 = vg_fma(p1, o1, a11); a12 = vg_fma(p1, o2, a12); a13 = vg_fma(p1, o3, a13);
+        }
+        store_dv4(dV_b + j0 * dv_stride + v0 + d0, a00, a01, a02, a03);
+        if (h1) store_dv4(dV_b + (j0 + 1u) * dv_stride + v0 + d0, a10, a11, a12, a13);
+      }
+    }
+    }
+    __syncthreads();
+  }
+
+  // 3. Phase 2: Compute `s_dZ` IN-PLACE over `s_P` with ZERO bank conflicts!
+  const T* V_b = V + (b * ne) * v_stride + h * 64u;
+  const unsigned int j0 = lane;
+  const unsigned int j1 = lane + 32u;
+  const bool hj0 = (j0 < ne);
+  const bool hj1 = (j1 < ne);
+
+  if constexpr (kFullVT) {
+    T* s_V_T = s_buf;
+    T* s_dO_row = s_V_T + 64u * LD;
+    for (unsigned int idx = tid; idx < ne * 64u; idx += 256u) {
+      const unsigned int j = idx >> 6;
+      const unsigned int d = idx & 63u;
+      s_V_T[d * LD + j] = V_b[j * v_stride + d];
+    }
+    __syncthreads();
+
+    T* my_do = s_dO_row + wid * 65u;
+    for (unsigned int i = wid; i < ne; i += 8u) {
+      const T* doi_g = dO_b + i * d_v;
+      my_do[lane] = doi_g[lane];
+      my_do[lane + 32u] = doi_g[lane + 32u];
+      __syncwarp();
+
+      if constexpr (kSmallNe) {
+        T dp0 = T(0), dp1 = T(0);
+#pragma unroll 4
+        for (unsigned int d0 = 0u; d0 < 64u; d0 += 8u) {
+          const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
+          const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
+          if (hj0) {
+            dp0 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j0], dp0); dp0 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j0], dp0);
+            dp0 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j0], dp0); dp0 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j0], dp0);
+            dp0 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j0], dp0); dp0 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j0], dp0);
+            dp0 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j0], dp0); dp0 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j0], dp0);
+          }
+          if (hj1) {
+            dp1 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j1], dp1); dp1 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j1], dp1);
+            dp1 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j1], dp1); dp1 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j1], dp1);
+            dp1 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j1], dp1); dp1 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j1], dp1);
+            dp1 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j1], dp1); dp1 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j1], dp1);
+          }
+        }
+        T* p_sm = s_P + i * LD;
+        T p0 = T(0), p1 = T(0), dot_p = T(0);
+        if (hj0) { p0 = p_sm[j0]; dot_p = vg_fma(p0, dp0, dot_p); }
+        if (hj1) { p1 = p_sm[j1]; dot_p = vg_fma(p1, dp1, dot_p); }
+        dot_p = vg_warp_sum<T>(dot_p);
+        if (hj0) p_sm[j0] = p0 * (dp0 - dot_p);
+        if (hj1) p_sm[j1] = p1 * (dp1 - dot_p);
+      } else {
+        const unsigned int j2 = lane + 64u, j3 = lane + 96u;
+        const bool hj2 = (j2 < ne), hj3 = (j3 < ne);
+        T dp0 = T(0), dp1 = T(0), dp2 = T(0), dp3 = T(0);
+        for (unsigned int d0 = 0u; d0 < 64u; d0 += 8u) {
+          const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
+          const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
+          if (hj0) {
+            dp0 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j0], dp0); dp0 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j0], dp0);
+            dp0 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j0], dp0); dp0 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j0], dp0);
+            dp0 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j0], dp0); dp0 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j0], dp0);
+            dp0 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j0], dp0); dp0 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j0], dp0);
+          }
+          if (hj1) {
+            dp1 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j1], dp1); dp1 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j1], dp1);
+            dp1 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j1], dp1); dp1 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j1], dp1);
+            dp1 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j1], dp1); dp1 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j1], dp1);
+            dp1 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j1], dp1); dp1 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j1], dp1);
+          }
+          if (hj2) {
+            dp2 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j2], dp2); dp2 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j2], dp2);
+            dp2 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j2], dp2); dp2 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j2], dp2);
+            dp2 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j2], dp2); dp2 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j2], dp2);
+            dp2 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j2], dp2); dp2 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j2], dp2);
+          }
+          if (hj3) {
+            dp3 = vg_fma(w0, s_V_T[(d0 + 0u) * LD + j3], dp3); dp3 = vg_fma(w1, s_V_T[(d0 + 1u) * LD + j3], dp3);
+            dp3 = vg_fma(w2, s_V_T[(d0 + 2u) * LD + j3], dp3); dp3 = vg_fma(w3, s_V_T[(d0 + 3u) * LD + j3], dp3);
+            dp3 = vg_fma(w4, s_V_T[(d0 + 4u) * LD + j3], dp3); dp3 = vg_fma(w5, s_V_T[(d0 + 5u) * LD + j3], dp3);
+            dp3 = vg_fma(w6, s_V_T[(d0 + 6u) * LD + j3], dp3); dp3 = vg_fma(w7, s_V_T[(d0 + 7u) * LD + j3], dp3);
+          }
+        }
+        T* p_sm = s_P + i * LD;
+        T p0 = T(0), p1 = T(0), p2 = T(0), p3 = T(0), dot_p = T(0);
+        if (hj0) { p0 = p_sm[j0]; dot_p = vg_fma(p0, dp0, dot_p); }
+        if (hj1) { p1 = p_sm[j1]; dot_p = vg_fma(p1, dp1, dot_p); }
+        if (hj2) { p2 = p_sm[j2]; dot_p = vg_fma(p2, dp2, dot_p); }
+        if (hj3) { p3 = p_sm[j3]; dot_p = vg_fma(p3, dp3, dot_p); }
+        dot_p = vg_warp_sum<T>(dot_p);
+        if (hj0) p_sm[j0] = p0 * (dp0 - dot_p);
+        if (hj1) p_sm[j1] = p1 * (dp1 - dot_p);
+        if (hj2) p_sm[j2] = p2 * (dp2 - dot_p);
+        if (hj3) p_sm[j3] = p3 * (dp3 - dot_p);
+      }
+    }
+  } else {
+    const unsigned int j2 = lane + 64u, j3 = lane + 96u;
+    const bool hj2 = (j2 < ne), hj3 = (j3 < ne);
+    T* s_V_tile = s_buf;
+    T* s_dO_row = s_V_tile + 16u * LD;
+    T* my_do = s_dO_row + wid * 17u;
+    for (unsigned int i_base = 0u; i_base < ne; i_base += 8u) {
+      const unsigned int i = i_base + wid;
+      const bool active = (i < ne);
+      T dp0 = T(0), dp1 = T(0), dp2 = T(0), dp3 = T(0);
+      for (unsigned int v0 = 0u; v0 < 64u; v0 += 16u) {
+        for (unsigned int idx = tid; idx < ne * 16u; idx += 256u) {
+          const unsigned int j = idx >> 4;
+          const unsigned int d = idx & 15u;
+          s_V_tile[d * LD + j] = V_b[j * v_stride + v0 + d];
+        }
+        if (active && lane < 16u) my_do[lane] = dO_b[i * d_v + v0 + lane];
+        __syncthreads();
+        if (active) {
+          for (unsigned int d0 = 0u; d0 < 16u; d0 += 8u) {
+            const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
+            const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
+            if (hj0) {
+              dp0 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j0], dp0); dp0 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j0], dp0);
+              dp0 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j0], dp0); dp0 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j0], dp0);
+              dp0 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j0], dp0); dp0 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j0], dp0);
+              dp0 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j0], dp0); dp0 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j0], dp0);
+            }
+            if (hj1) {
+              dp1 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j1], dp1); dp1 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j1], dp1);
+              dp1 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j1], dp1); dp1 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j1], dp1);
+              dp1 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j1], dp1); dp1 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j1], dp1);
+              dp1 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j1], dp1); dp1 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j1], dp1);
+            }
+            if (hj2) {
+              dp2 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j2], dp2); dp2 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j2], dp2);
+              dp2 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j2], dp2); dp2 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j2], dp2);
+              dp2 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j2], dp2); dp2 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j2], dp2);
+              dp2 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j2], dp2); dp2 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j2], dp2);
+            }
+            if (hj3) {
+              dp3 = vg_fma(w0, s_V_tile[(d0 + 0u) * LD + j3], dp3); dp3 = vg_fma(w1, s_V_tile[(d0 + 1u) * LD + j3], dp3);
+              dp3 = vg_fma(w2, s_V_tile[(d0 + 2u) * LD + j3], dp3); dp3 = vg_fma(w3, s_V_tile[(d0 + 3u) * LD + j3], dp3);
+              dp3 = vg_fma(w4, s_V_tile[(d0 + 4u) * LD + j3], dp3); dp3 = vg_fma(w5, s_V_tile[(d0 + 5u) * LD + j3], dp3);
+              dp3 = vg_fma(w6, s_V_tile[(d0 + 6u) * LD + j3], dp3); dp3 = vg_fma(w7, s_V_tile[(d0 + 7u) * LD + j3], dp3);
+            }
+          }
+        }
+        __syncthreads();
+      }
+      if (active) {
+        T* p_sm = s_P + i * LD;
+        T p0 = T(0), p1 = T(0), p2 = T(0), p3 = T(0), dot_p = T(0);
+        if (hj0) { p0 = p_sm[j0]; dot_p = vg_fma(p0, dp0, dot_p); }
+        if (hj1) { p1 = p_sm[j1]; dot_p = vg_fma(p1, dp1, dot_p); }
+        if (hj2) { p2 = p_sm[j2]; dot_p = vg_fma(p2, dp2, dot_p); }
+        if (hj3) { p3 = p_sm[j3]; dot_p = vg_fma(p3, dp3, dot_p); }
+        dot_p = vg_warp_sum<T>(dot_p);
+        if (hj0) p_sm[j0] = p0 * (dp0 - dot_p);
+        if (hj1) p_sm[j1] = p1 * (dp1 - dot_p);
+        if (hj2) p_sm[j2] = p2 * (dp2 - dot_p);
+        if (hj3) p_sm[j3] = p3 * (dp3 - dot_p);
+      }
+    }
+  }
+  __syncthreads();
+
+  // 4. Phase 3: Load `s_Q` & `s_K` into dead `s_buf` + emit `d_b_u_all` + compute `dQ, dK`!
+  T* s_Q = s_buf;
+  T* s_K = s_Q + ne * 8u;
+  const T* Q_b = Q + (b * ne) * q_stride + h * 8u;
+  const T* K_b = K + (b * ne) * k_stride + h * 8u;
+  for (unsigned int idx = tid; idx < ne * 8u; idx += 256u) {
+    const unsigned int i = idx >> 3;
+    const unsigned int m = idx & 7u;
+    s_Q[idx] = Q_b[i * q_stride + m];
+    s_K[idx] = K_b[i * k_stride + m];
+  }
+  if (d_b_u_all != nullptr && n_upairs > 0u) {
+    const unsigned int h_col = bias_col0 + h;
+    if (bias_head_major) {
+      T* dbu_b = d_b_u_all + (b * bias_ld + h_col) * static_cast<std::size_t>(n_upairs);
+      for (unsigned int iter = 0u;; ++iter) {
+        const unsigned int base_i = iter * 8u;
+        if (base_i + 1u >= ne) break;
+        const unsigned int i = (iter & 1u) ? (base_i + (7u - wid)) : (base_i + wid);
+        if (i + 1u >= ne) continue;
+        const unsigned int row0 = upair_row_start_u32(i, ne);
+        for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
+          dbu_b[row0 + (j - i - 1u)] = s_P[i * LD + j] + s_P[j * LD + i];
+        }
+      }
+    } else {
+      T* dbu_b = d_b_u_all + (b * n_upairs) * bias_ld + h_col;
+      for (unsigned int i = wid; i + 1u < ne; i += 8u) {
+        const unsigned int row0 = upair_row_start_u32(i, ne);
+        for (unsigned int j = i + 1u + lane; j < ne; j += 32u) {
+          dbu_b[(row0 + (j - i - 1u)) * bias_ld] = s_P[i * LD + j] + s_P[j * LD + i];
+        }
+      }
+    }
+  }
+  if (dB_ordered != nullptr) {
+    T* dbo_b = dB_ordered + (b * static_cast<std::size_t>(ne) * ne) * H + h;
+    for (unsigned int i = wid; i < ne; i += 8u) {
+      const T* dz_i = s_P + i * LD;
+      T* dbo_i = dbo_b + (static_cast<std::size_t>(i) * ne) * H;
+      for (unsigned int j = lane; j < ne; j += 32u) {
+        dbo_i[static_cast<std::size_t>(j) * H] = dz_i[j];
+      }
+    }
+  }
+  __syncthreads();
+
+  T* dQ_b = dQ_out + (b * ne) * dq_stride + h * 8u;
+  T* dK_b = dK_out + (b * ne) * dk_stride + h * 8u;
+  for (unsigned int idx = tid; idx < ne * 4u; idx += 256u) {
+    const unsigned int i = idx >> 2;
+    const unsigned int m0 = (idx & 3u) << 1;
+    const T* dz_i = s_P + i * LD;
+    T q0 = T(0), q1 = T(0), k0 = T(0), k1 = T(0);
+    for (unsigned int j = 0u; j < ne; ++j) {
+      const T dz_ij = dz_i[j];
+      const T* kj = s_K + j * 8u + m0;
+      q0 = vg_fma(dz_ij, kj[0], q0);
+      q1 = vg_fma(dz_ij, kj[1], q1);
+      const T dz_ji = s_P[j * LD + i];
+      const T* qj = s_Q + j * 8u + m0;
+      k0 = vg_fma(dz_ji, qj[0], k0);
+      k1 = vg_fma(dz_ji, qj[1], k1);
+    }
+    T* dq_dst = dQ_b + i * dq_stride + m0;
+    T* dk_dst = dK_b + i * dk_stride + m0;
+    if constexpr (std::is_same_v<T, double>) {
+      if ((reinterpret_cast<std::uintptr_t>(dq_dst) & 15u) == 0u) {
+        *reinterpret_cast<double2*>(dq_dst) = make_double2(q0 * dq_scale, q1 * dq_scale);
+      } else {
+        dq_dst[0] = q0 * dq_scale; dq_dst[1] = q1 * dq_scale;
+      }
+      if ((reinterpret_cast<std::uintptr_t>(dk_dst) & 15u) == 0u) {
+        *reinterpret_cast<double2*>(dk_dst) = make_double2(k0, k1);
+      } else {
+        dk_dst[0] = k0; dk_dst[1] = k1;
+      }
+    } else {
+      dq_dst[0] = q0 * dq_scale; dq_dst[1] = q1 * dq_scale;
+      dk_dst[0] = k0; dk_dst[1] = k1;
+    }
+  }
+}
+
+template <typename T>
+inline unsigned int pick_attn_fwd_q8v64_vtile(CudaContext& ctx, std::size_t ne) {
+  const std::size_t LD = ne | std::size_t{1};
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t smem64 = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 65)) * sizeof(T);
+  if (smem64 + 256 <= def_smem) return 64u;
+  const std::size_t smem32 = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 33)) * sizeof(T);
+  if (smem32 + 256 <= def_smem) return 32u;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  if (smem64 + 256 <= max_smem && std::is_same_v<T, float>) return 64u;
+  if (smem32 + 256 <= max_smem) return 32u;
+  const std::size_t smem16 = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 17)) * sizeof(T);
+  if (smem16 + 256 <= max_smem) return 16u;
+  return 0u;
+}
+
 template <typename T>
 inline bool can_use_attn_fwd_smem(CudaContext& ctx, std::size_t ne, std::size_t qk_dim, std::size_t v_dim) {
-  if (ne == 0 || ne > 96 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 32) return false;
+  if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128) return false;
   const std::size_t LD = ne | std::size_t{1};
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
     const std::size_t smem = (ne * 8 + 8 * LD + ne * 17 + ne * LD) * sizeof(T);
     return configure_vg_smem<111, T>(ctx, valgrad_attn_fwd_smem_q8v16_kernel<T>, smem);
   }
+  if (qk_dim == 8 && v_dim == 64) {
+    const unsigned int vt = pick_attn_fwd_q8v64_vtile<T>(ctx, ne);
+    const bool small = (ne <= 64);
+    if (vt == 64u) {
+      const std::size_t smem = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 65)) * sizeof(T);
+      return small ? configure_vg_smem<121, T>(ctx, valgrad_attn_fwd_smem_q8v64_kernel<T, 64u, true>, smem)
+                   : configure_vg_smem<131, T>(ctx, valgrad_attn_fwd_smem_q8v64_kernel<T, 64u, false>, smem);
+    } else if (vt == 32u) {
+      const std::size_t smem = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 33)) * sizeof(T);
+      return small ? configure_vg_smem<122, T>(ctx, valgrad_attn_fwd_smem_q8v64_kernel<T, 32u, true>, smem)
+                   : configure_vg_smem<132, T>(ctx, valgrad_attn_fwd_smem_q8v64_kernel<T, 32u, false>, smem);
+    } else if (vt == 16u) {
+      const std::size_t smem = (ne * LD + std::max(ne * 8 + 8 * LD, ne * 17)) * sizeof(T);
+      return small ? configure_vg_smem<123, T>(ctx, valgrad_attn_fwd_smem_q8v64_kernel<T, 16u, true>, smem)
+                   : configure_vg_smem<133, T>(ctx, valgrad_attn_fwd_smem_q8v64_kernel<T, 16u, false>, smem);
+    }
+    return false;
+  }
+  if (ne > 96 || v_dim > 32) return false;
   const std::size_t smem = (2 * ne * qk_dim + ne * v_dim + ne * LD) * sizeof(T);
   return configure_vg_smem<101, T>(ctx, valgrad_attn_fwd_smem_kernel<T>, smem);
 }
@@ -1755,6 +2459,31 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
     return;
   }
+  if (qk_dim == 8 && v_dim == 64) {
+    const unsigned int vt = pick_attn_fwd_q8v64_vtile<T>(ctx, ne);
+    const bool small = (ne <= 64);
+    auto run_fwd = [&](auto vt_tag, auto sm_tag) {
+      constexpr unsigned int kVT = decltype(vt_tag)::value;
+      constexpr bool kSm = decltype(sm_tag)::value;
+      const std::size_t smem = (ne * LD + std::max<std::size_t>(ne * 8 + 8 * LD, ne * (kVT + 1))) * sizeof(T);
+      valgrad_attn_fwd_smem_q8v64_kernel<T, kVT, kSm><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
+          B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+          static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+          static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
+          static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+    };
+    if (vt == 64u) {
+      if (small) run_fwd(std::integral_constant<unsigned int, 64u>{}, std::true_type{});
+      else run_fwd(std::integral_constant<unsigned int, 64u>{}, std::false_type{});
+    } else if (vt == 32u) {
+      if (small) run_fwd(std::integral_constant<unsigned int, 32u>{}, std::true_type{});
+      else run_fwd(std::integral_constant<unsigned int, 32u>{}, std::false_type{});
+    } else {
+      if (small) run_fwd(std::integral_constant<unsigned int, 16u>{}, std::true_type{});
+      else run_fwd(std::integral_constant<unsigned int, 16u>{}, std::false_type{});
+    }
+    return;
+  }
   const std::size_t smem = (2 * ne * qk_dim + ne * v_dim + ne * LD) * sizeof(T);
   valgrad_attn_fwd_smem_kernel<T><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
       B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H),
@@ -1765,13 +2494,42 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
 }
 
 template <typename T>
+inline int pick_attn_bwd_q8v64_mode(CudaContext& ctx, std::size_t ne) {
+  const std::size_t LD = ne | std::size_t{1};
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  const std::size_t full_buf = std::max<std::size_t>(ne * 65, 64 * LD + 8 * 65);
+  const std::size_t smem_full = (ne * LD + full_buf) * sizeof(T);
+  if (smem_full + 256 <= max_smem) return 2;  // kFullVT = true
+  const std::size_t low_buf = std::max<std::size_t>(ne * 17, 16 * LD + 8 * 17);
+  const std::size_t smem_low = (ne * LD + low_buf) * sizeof(T);
+  if (smem_low + 256 <= max_smem) return 1;  // kFullVT = false
+  return 0;
+}
+
+template <typename T>
 inline bool can_use_attn_bwd_smem(CudaContext& ctx, std::size_t ne, std::size_t qk_dim, std::size_t v_dim) {
-  if (ne == 0 || ne > 96 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 32) return false;
+  if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128) return false;
   const std::size_t LD = ne | std::size_t{1};
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
     const std::size_t smem = (ne * LD + 16 * LD + ne * 17) * sizeof(T);
     return configure_vg_smem<112, T>(ctx, valgrad_attn_bwd_smem_q8v16_kernel<T>, smem);
   }
+  if (qk_dim == 8 && v_dim == 64) {
+    const int mode = pick_attn_bwd_q8v64_mode<T>(ctx, ne);
+    const bool small = (ne <= 64);
+    if (mode == 2) {
+      const std::size_t smem = (ne * LD + std::max<std::size_t>(ne * 65, 64 * LD + 8 * 65)) * sizeof(T);
+      return small ? configure_vg_smem<124, T>(ctx, valgrad_attn_bwd_smem_q8v64_kernel<T, true, true>, smem)
+                   : configure_vg_smem<134, T>(ctx, valgrad_attn_bwd_smem_q8v64_kernel<T, true, false>, smem);
+    } else if (mode == 1) {
+      const std::size_t smem = (ne * LD + std::max<std::size_t>(ne * 17, 16 * LD + 8 * 17)) * sizeof(T);
+      return small ? configure_vg_smem<125, T>(ctx, valgrad_attn_bwd_smem_q8v64_kernel<T, false, true>, smem)
+                   : configure_vg_smem<135, T>(ctx, valgrad_attn_bwd_smem_q8v64_kernel<T, false, false>, smem);
+    }
+    return false;
+  }
+  if (ne > 96 || v_dim > 32) return false;
   const std::size_t buf_elems = std::max(2 * ne * v_dim, 2 * ne * qk_dim);
   const std::size_t smem = (ne * LD + buf_elems) * sizeof(T);
   return configure_vg_smem<102, T>(ctx, valgrad_attn_bwd_smem_kernel<T>, smem);
@@ -1816,6 +2574,32 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
     return;
   }
+  if (qk_dim == 8 && v_dim == 64) {
+    const int mode = pick_attn_bwd_q8v64_mode<T>(ctx, ne);
+    const bool small = (ne <= 64);
+    auto run_bwd = [&](auto full_tag, auto sm_tag) {
+      constexpr bool kFull = decltype(full_tag)::value;
+      constexpr bool kSm = decltype(sm_tag)::value;
+      const std::size_t smem = kFull
+          ? (ne * LD + std::max<std::size_t>(ne * 65, 64 * LD + 8 * 65)) * sizeof(T)
+          : (ne * LD + std::max<std::size_t>(ne * 17, 16 * LD + 8 * 17)) * sizeof(T);
+      valgrad_attn_bwd_smem_q8v64_kernel<T, kFull, kSm><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
+          B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+          static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+          static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
+          static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+          static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
+          static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+    };
+    if (mode == 2) {
+      if (small) run_bwd(std::true_type{}, std::true_type{});
+      else run_bwd(std::true_type{}, std::false_type{});
+    } else {
+      if (small) run_bwd(std::false_type{}, std::true_type{});
+      else run_bwd(std::false_type{}, std::false_type{});
+    }
+    return;
+  }
   const std::size_t buf_elems = std::max(2 * ne * v_dim, 2 * ne * qk_dim);
   const std::size_t smem = (ne * LD + buf_elems) * sizeof(T);
   valgrad_attn_bwd_smem_kernel<T><<<static_cast<unsigned int>(B_c * H), 256, smem, ctx.stream()>>>(
@@ -1857,11 +2641,11 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
   constexpr unsigned int kPanelLD = 9u;
 
   extern __shared__ unsigned char smem_raw[];
-  int* s_piv = reinterpret_cast<int*>(smem_raw);                    // [96]
-  int* s_inv_piv = s_piv + 96;                                      // [96]
-  int* s_meta = s_inv_piv + 96;                                     // [0]=piv_r,[1]=sgn,[2]=sing
-  T* s_inv_diag = reinterpret_cast<T*>(smem_raw + 896);             // [1]
-  T* lu = reinterpret_cast<T*>(smem_raw + 1024);                    // [N * LD]
+  int* s_piv = reinterpret_cast<int*>(smem_raw);                    // [128]
+  int* s_inv_piv = s_piv + 128;                                     // [128]
+  int* s_meta = s_inv_piv + 128;                                    // [0]=piv_r,[1]=sgn,[2]=sing
+  T* s_inv_diag = reinterpret_cast<T*>(smem_raw + 1056);            // [1]
+  T* lu = reinterpret_cast<T*>(smem_raw + 1152);                    // [N * LD]
   T* s_panel = lu + N * LD;                                         // [N * 9]
 
   T* mat = full_A_inout + m * static_cast<std::size_t>(nn);
@@ -2273,11 +3057,184 @@ __global__ __launch_bounds__(128) void valgrad_block_slogdet_invT_dgetri_kernel(
   }
 }
 
+// Ultra-Fast Sub-Warp (`N <= 16`, 8 matrices/CTA!) & Warp (`16 < N <= 32`, 4 matrices/CTA)
+// In-Place LU + DGETRI with parallel warp `log` reduction (ZERO serial FP64 `log`!).
+template <typename T, unsigned int kLanes>
+__global__ __launch_bounds__(128) void valgrad_warp_slogdet_invT_inplace_kernel(
+    std::size_t M_mats,
+    unsigned int N,
+    T* __restrict__ full_A_inout,
+    double* __restrict__ signs_out,
+    double* __restrict__ logdets_out) {
+  constexpr unsigned int kSubPerCta = 128u / kLanes;
+  const unsigned int tid = static_cast<unsigned int>(threadIdx.x);
+  const unsigned int sid = tid / kLanes;
+  const unsigned int sl = tid & (kLanes - 1u);
+  const unsigned int sub_mask = (kLanes == 32u) ? kFullMask : (((tid & 31u) < 16u) ? 0x0000ffffu : 0xffff0000u);
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x) * kSubPerCta + sid;
+  if (m >= M_mats) return;
+
+  const unsigned int nn = N * N;
+  const unsigned int LD = N | 1u;
+  const std::size_t s_stride = static_cast<std::size_t>(N * LD + kLanes);
+
+  extern __shared__ unsigned char smem_raw[];
+  int* s_piv_all = reinterpret_cast<int*>(smem_raw);
+  int* s_piv = s_piv_all + sid * (2u * kLanes);
+  int* s_inv_piv = s_piv + kLanes;
+  T* s_t_base = reinterpret_cast<T*>(smem_raw + 1024u);
+  T* lu = s_t_base + sid * s_stride;
+  T* s_fac = lu + N * LD;
+
+  T* mat = full_A_inout + m * static_cast<std::size_t>(nn);
+  bool bad_input = false;
+  for (unsigned int r = 0u; r < N; ++r) {
+    if (sl < N) {
+      const T v = mat[r * N + sl];
+      if (!isfinite(v)) bad_input = true;
+      lu[r * LD + sl] = v;
+    }
+  }
+  if (sl < N) s_piv[sl] = static_cast<int>(sl);
+  if (__any_sync(sub_mask, bad_input)) {
+    if (sl == 0u) {
+      signs_out[m] = 0.0;
+      logdets_out[m] = -INFINITY;
+    }
+    for (unsigned int idx = sl; idx < nn; idx += kLanes) mat[idx] = T(0);
+    return;
+  }
+
+  constexpr T kMinPivot = std::is_same_v<T, float> ? static_cast<T>(1.0e-30f) : static_cast<T>(1.0e-300);
+  int sgn = 1;
+
+  // Phase 1: Sub-Warp Partial-Pivoted LU (native `T` pivot, ZERO serial `log`!)
+  for (unsigned int k = 0u; k < N; ++k) {
+    T best_v = (sl >= k && sl < N) ? vg_fabs(lu[sl * LD + k]) : T(-1);
+    int best_r = static_cast<int>(sl);
+#pragma unroll
+    for (int off = static_cast<int>(kLanes >> 1); off > 0; off >>= 1) {
+      const T ov = __shfl_xor_sync(sub_mask, best_v, off);
+      const int orow = __shfl_xor_sync(sub_mask, best_r, off);
+      if (ov > best_v || (ov == best_v && orow < best_r)) {
+        best_v = ov;
+        best_r = orow;
+      }
+    }
+    if (!(best_v >= kMinPivot) || !isfinite(best_v)) {
+      if (sl == 0u) {
+        signs_out[m] = 0.0;
+        logdets_out[m] = -INFINITY;
+      }
+      for (unsigned int idx = sl; idx < nn; idx += kLanes) mat[idx] = T(0);
+      return;
+    }
+    const unsigned int p_row = static_cast<unsigned int>(best_r);
+    if (p_row != k) {
+      sgn = -sgn;
+      if (sl < N) {
+        const T tmp = lu[k * LD + sl];
+        lu[k * LD + sl] = lu[p_row * LD + sl];
+        lu[p_row * LD + sl] = tmp;
+      }
+      if (sl == 0u) {
+        const int tp = s_piv[k];
+        s_piv[k] = s_piv[p_row];
+        s_piv[p_row] = tp;
+      }
+      __syncwarp(sub_mask);
+    }
+    const T diag = lu[k * LD + k];
+    if (diag < T(0)) sgn = -sgn;
+    const T inv_d = T(1) / diag;
+
+    if (sl > k && sl < N) {
+      const T f = lu[sl * LD + k] * inv_d;
+      lu[sl * LD + k] = f;
+      s_fac[sl] = f;
+    }
+    __syncwarp(sub_mask);
+
+    if (sl > k && sl < N) {
+      const T uk_c = lu[k * LD + sl];
+      for (unsigned int r = k + 1u; r < N; ++r) {
+        lu[r * LD + sl] = vg_fma(-s_fac[r], uk_c, lu[r * LD + sl]);
+      }
+    }
+    __syncwarp(sub_mask);
+  }
+
+  // Parallel logdet reduction across all `N` lanes simultaneously!
+  double ld_loc = (sl < N) ? log(fabs(static_cast<double>(lu[sl * LD + sl]))) : 0.0;
+#pragma unroll
+  for (int off = static_cast<int>(kLanes >> 1); off > 0; off >>= 1) {
+    ld_loc += __shfl_xor_sync(sub_mask, ld_loc, off);
+  }
+  if (sl == 0u) {
+    signs_out[m] = static_cast<double>(sgn);
+    logdets_out[m] = ld_loc;
+  }
+  if (sl < N) s_inv_piv[s_piv[sl]] = static_cast<int>(sl);
+
+  // Phase 2: In-Place `U <- U^{-1}`
+  if (sl < N) lu[sl * LD + sl] = T(1) / lu[sl * LD + sl];
+  __syncwarp(sub_mask);
+  for (unsigned int j = 1u; j < N; ++j) {
+    T new_v = T(0);
+    if (sl < j) {
+      const T* ui = lu + sl * LD;
+      T sum = T(0);
+      for (unsigned int q = sl; q < j; ++q) {
+        sum = vg_fma(ui[q], lu[q * LD + j], sum);
+      }
+      new_v = -lu[j * LD + j] * sum;
+    }
+    __syncwarp(sub_mask);
+    if (sl < j) lu[sl * LD + j] = new_v;
+    __syncwarp(sub_mask);
+  }
+
+  // Phase 3: In-Place Right-to-Left `X L = U^{-1}`
+  for (unsigned int j = N; j-- > 0u;) {
+    if (sl > j && sl < N) {
+      s_fac[sl] = lu[sl * LD + j];
+      lu[sl * LD + j] = T(0);
+    }
+    __syncwarp(sub_mask);
+    T acc = (sl < N) ? lu[sl * LD + j] : T(0);
+    if (sl < N) {
+      const T* lr = lu + sl * LD;
+      for (unsigned int k = j + 1u; k < N; ++k) {
+        acc = vg_fma(-lr[k], s_fac[k], acc);
+      }
+    }
+    __syncwarp(sub_mask);
+    if (sl < N) lu[sl * LD + j] = acc;
+    __syncwarp(sub_mask);
+  }
+
+  // Phase 4: Direct Coalesced Write of `(A^{-1})^T`
+  for (unsigned int row = 0u; row < N; ++row) {
+    const unsigned int inv_p = static_cast<unsigned int>(s_inv_piv[row]);
+    if (sl < N) {
+      mat[row * N + sl] = lu[sl * LD + inv_p];
+    }
+  }
+}
+
 template <typename T>
 inline bool can_use_block_slogdet_invT_inplace(CudaContext& ctx, std::size_t ne) {
-  if (ne <= 32 || ne > 79) return false;
+  if (ne == 0 || ne > 128) return false;
   const std::size_t LD = ne | std::size_t{1};
-  const std::size_t smem = 1024 + (ne * LD + ne * 9) * sizeof(T);
+  if (ne <= 16) {
+    const std::size_t smem = 1024 + 8 * (ne * LD + 16) * sizeof(T);
+    return configure_vg_smem<105, T>(ctx, valgrad_warp_slogdet_invT_inplace_kernel<T, 16u>, smem);
+  }
+  if (ne <= 32) {
+    const std::size_t smem = 1024 + 4 * (ne * LD + 32) * sizeof(T);
+    return configure_vg_smem<104, T>(ctx, valgrad_warp_slogdet_invT_inplace_kernel<T, 32u>, smem);
+  }
+  const std::size_t smem = 1152 + (ne * LD + ne * 9) * sizeof(T);
   return configure_vg_smem<103, T>(ctx, valgrad_block_slogdet_invT_dgetri_kernel<T>, smem);
 }
 
@@ -2289,7 +3246,21 @@ inline void launch_block_slogdet_invT_inplace(CudaContext& ctx,
                                               double* signs_k,
                                               double* logdets_k) {
   const std::size_t LD = ne | std::size_t{1};
-  const std::size_t smem = 1024 + (ne * LD + ne * 9) * sizeof(T);
+  if (ne <= 16) {
+    const std::size_t smem = 1024 + 8 * (ne * LD + 16) * sizeof(T);
+    valgrad_warp_slogdet_invT_inplace_kernel<T, 16u>
+        <<<static_cast<unsigned int>((M_mats + 7) / 8), 128, smem, ctx.stream()>>>(
+            M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
+    return;
+  }
+  if (ne <= 32) {
+    const std::size_t smem = 1024 + 4 * (ne * LD + 32) * sizeof(T);
+    valgrad_warp_slogdet_invT_inplace_kernel<T, 32u>
+        <<<static_cast<unsigned int>((M_mats + 3) / 4), 128, smem, ctx.stream()>>>(
+            M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
+    return;
+  }
+  const std::size_t smem = 1152 + (ne * LD + ne * 9) * sizeof(T);
   valgrad_block_slogdet_invT_dgetri_kernel<T>
       <<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
           M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
