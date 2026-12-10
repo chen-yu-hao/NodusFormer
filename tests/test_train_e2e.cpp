@@ -192,6 +192,33 @@ void test_checkpoint_continuity() {
   CHECK(cross_s.finite && cross.current_step() == 6,
         "cross-restore warmup step failed (step=%lld, E=%.6f)",
         static_cast<long long>(cross.current_step()), cross_s.energy);
+
+  // Verify `reset_if_nan` refreshes healthy snapshots beyond step 0 (does not rewind to step 0!):
+  auto c4 = small_config("he", 64, "ekspring");
+  c4.optim.reset_if_nan = true;
+  c4.optim.ekspring.subsample_size = 32;
+  c4.sync_subconfigs();
+  train::Trainer rb(c4, quiet_opts(23));
+  rb.burn_in(10);
+  std::vector<double> p_step0(rb.wavefunction().num_params());
+  rb.wavefunction().get_params(p_step0.data());
+  rb.run(12);
+  std::vector<double> p_step12(rb.wavefunction().num_params());
+  rb.wavefunction().get_params(p_step12.data());
+  std::vector<double> p_nan = p_step12;
+  p_nan[0] = std::numeric_limits<double>::quiet_NaN();
+  rb.wavefunction().set_params(p_nan.data());
+  (void)rb.step();
+  std::vector<double> p_rec(rb.wavefunction().num_params());
+  rb.wavefunction().get_params(p_rec.data());
+  double diff_step0 = 0.0;
+  bool all_fin = true;
+  for (std::size_t i = 0; i < p_rec.size(); ++i) {
+    if (!std::isfinite(p_rec[i])) all_fin = false;
+    diff_step0 = std::max(diff_step0, std::abs(p_rec[i] - p_step0[i]));
+  }
+  CHECK(all_fin, "reset_if_nan failed to restore finite params");
+  CHECK(diff_step0 > 1e-6, "reset_if_nan rewound all the way to step 0 (diff=%.3e)", diff_step0);
   std::filesystem::remove_all(dir);
 }
 

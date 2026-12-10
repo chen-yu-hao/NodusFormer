@@ -870,6 +870,12 @@ void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
   REQUIRE_TRUE(ek_flip_err < 1.0e-13, "GPU EK-SPRING v2 +/-1 eigenvector sign-flip invariance violated");
   REQUIRE_TRUE(ek_err32 < 1.0e-4, "GPU FP32 EK-SPRING v2 error >= 1e-4");
 
+  ek_gpu64.reset_velocity(ctx);
+  const auto ek_st_reset = ek_gpu64.download_state(ctx);
+  double max_vel_after_reset = 0.0;
+  for (double v : ek_st_reset.velocity) max_vel_after_reset = std::max(max_vel_after_reset, std::abs(v));
+  REQUIRE_TRUE(max_vel_after_reset == 0.0, "GPU EK-SPRING reset_velocity failed to zero velocity buffer");
+
   // 5c. GPU FP32 binary geodesic rejection must preserve exact delta1 & buffer_scale,
   //     and winsorized FD OOS trust region must resist single-walker nodal outliers.
   {

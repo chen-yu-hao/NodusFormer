@@ -3544,6 +3544,14 @@ void GpuKfacOptimizer<T>::upload_velocities(CudaContext& ctx, const double* host
   }
 }
 
+template <typename T>
+void GpuKfacOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_velocities_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(
+        cudaMemsetAsync(d_velocities_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
+  }
+}
+
 namespace {
 
 // -----------------------------------------------------------------------------
@@ -5869,6 +5877,13 @@ ferminet::opt::OptimizerStepStats GpuSpringOptimizer<T>::step_complex(
 }
 
 template <typename T>
+void GpuSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_phi_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_phi_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
+  }
+}
+
+template <typename T>
 void GpuSpringOptimizer<T>::upload_state(CudaContext& ctx,
                                          const ferminet::opt::SpringState& host_state) {
   const std::size_t P = host_state.phi.size();
@@ -6481,6 +6496,14 @@ ferminet::opt::OptimizerStepStats GpuKSpringOptimizer<T>::step_from_subsample(
   (void)r_blk;
   ++step_;
   return st;
+}
+
+template <typename T>
+void GpuKSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_velocity_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(
+        cudaMemsetAsync(d_velocity_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
+  }
 }
 
 template <typename T>
@@ -7132,6 +7155,14 @@ void GpuEkSpringOptimizer<T>::warmup_curvature(CudaContext& ctx,
   if (refresh_eigenbases) {
     curv_.update_eigenbases(ctx);
     curv_.extract_kfac_diag(ctx, d_kfac_diag_.data());
+  }
+}
+
+template <typename T>
+void GpuEkSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_velocity_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(
+        cudaMemsetAsync(d_velocity_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
   }
 }
 
