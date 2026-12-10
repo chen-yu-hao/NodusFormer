@@ -8,6 +8,7 @@
 #include <vector>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <type_traits>
 
 namespace ferminet::cuda::nf_attn_fast {
@@ -7926,6 +7927,18 @@ inline void launch_rmsnorm_jet_tm(CudaContext& ctx,
 }
 
 template <typename T>
+inline bool linear_tc(CudaContext& ctx,
+                      std::size_t M,
+                      std::size_t N,
+                      std::size_t K,
+                      const T* A,
+                      std::size_t ldA,
+                      const T* W,
+                      std::size_t ldW,
+                      T* C,
+                      std::size_t ldC);
+
+template <typename T>
 inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
     CudaContext& ctx,
     std::size_t B_c,
@@ -7985,9 +7998,9 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
     }
   }
 
-  // 1. Peak-throughput cuBLAS SIMT/DMMA GEMM `ha_tm = a_tm @ W_aa` (aligning `w_aa` for FP32 align4!):
+  // 1. Exact TC (`3x-FP16` / `Ozaki-II`) or cuBLAS SIMT/DMMA GEMM `ha_tm = a_tm @ W_aa`:
   const std::size_t rows = B_c * ne * (D + 2);
-  {
+  if (!linear_tc<T>(ctx, rows, C, C, a_tm, C, w_aa, C, ha_tm, C)) {
     DeviceArenaScope w_scope(ctx.arena());
     const T* w_use = w_aa;
     std::size_t w_ld = C;
@@ -10198,7 +10211,8 @@ __device__ __forceinline__ int oz_max_exp_f64_checked(double mx, bool any_bad) {
   return e;
 }
 
-__device__ __forceinline__ double oz_u64_to_f64(uint64_t u, int ea, int eb) {
+__device__ __forceinline__ double oz_u64_to_f64(
+    uint64_t u, int ea, int eb, int scale_bits = kOzScaleBits) {
   if (ea == kOzNanExp || eb == kOzNanExp) return NAN;
   if (ea == kOzZeroExp || eb == kOzZeroExp) return 0.0;
   const int64_t f = static_cast<int64_t>(u);
@@ -10206,7 +10220,7 @@ __device__ __forceinline__ double oz_u64_to_f64(uint64_t u, int ea, int eb) {
   const double fhi = static_cast<double>(f_hi_i);
   const double flo = static_cast<double>(f - f_hi_i);
   const double sv = fma(fhi, kOzMHi, fma(flo, kOzMHi, fhi * kOzMLo));
-  return ldexp(sv, ea + eb - 2 * kOzScaleBits - 64);
+  return ldexp(sv, ea + eb - 2 * scale_bits - 64);
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -10290,6 +10304,7 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const vo
 
 __global__ __launch_bounds__(128) void split_weights_3xfp16_kernel(
     int K,
+    int K_pad,
     int N,
     const float* __restrict__ W,
     int ldW,
@@ -10312,14 +10327,56 @@ __global__ __launch_bounds__(128) void split_weights_3xfp16_kernel(
   float sc, inv_sc;
   exact_pow2_scale_f32_checked(mx, any_bad, sc, inv_sc);
   if (lane == 0) scaleB[j] = sc;
-  __half* bh = B_hi_T + static_cast<std::size_t>(j) * K;
-  __half* bl = B_lo_T + static_cast<std::size_t>(j) * K;
-  for (int k = lane; k < K; k += 32) {
-    __half h, l;
-    const float v = any_bad ? 0.0f : detail_attn::af_ldg(W + static_cast<std::size_t>(k) * ldW + j);
-    split_f32_to_2xf16(v, inv_sc, h, l);
+  __half* bh = B_hi_T + static_cast<std::size_t>(j) * K_pad;
+  __half* bl = B_lo_T + static_cast<std::size_t>(j) * K_pad;
+  const __half z = __float2half(0.0f);
+  for (int k = lane; k < K_pad; k += 32) {
+    __half h = z, l = z;
+    if (k < K && !any_bad) {
+      const float v = detail_attn::af_ldg(W + static_cast<std::size_t>(k) * ldW + j);
+      split_f32_to_2xf16(v, inv_sc, h, l);
+    }
     bh[k] = h;
     bl[k] = l;
+  }
+}
+
+__global__ __launch_bounds__(256) void split_activations_3xfp16_kernel(
+    std::size_t M,
+    int K,
+    int K_pad,
+    const float* __restrict__ A,
+    int ldA,
+    __half* __restrict__ A_hi,
+    __half* __restrict__ A_lo,
+    float* __restrict__ scaleA) {
+  const std::size_t row = static_cast<std::size_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  if (row >= M) return;
+  const float* a_row = A + row * static_cast<std::size_t>(ldA);
+  float mx = 0.0f;
+  bool bad = false;
+  for (int k = lane; k < K; k += 32) {
+    const float v = detail_attn::af_ldg(a_row + k);
+    if (!isfinite(v)) bad = true;
+    else mx = fmaxf(mx, fabsf(v));
+  }
+  const bool any_bad = (__any_sync(detail_attn::kFullMask, bad) != 0);
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(detail_attn::kFullMask, mx, d));
+  float sc, inv_sc;
+  exact_pow2_scale_f32_checked(mx, any_bad, sc, inv_sc);
+  if (lane == 0) scaleA[row] = sc;
+  __half* ah = A_hi + row * static_cast<std::size_t>(K_pad);
+  __half* al = A_lo + row * static_cast<std::size_t>(K_pad);
+  const __half z = __float2half(0.0f);
+  for (int k = lane; k < K_pad; k += 32) {
+    __half h = z, l = z;
+    if (k < K && !any_bad) {
+      split_f32_to_2xf16(detail_attn::af_ldg(a_row + k), inv_sc, h, l);
+    }
+    ah[k] = h;
+    al[k] = l;
   }
 }
 
@@ -10365,11 +10422,13 @@ __global__ __launch_bounds__(256) void split_activations_3xfp16_c256_kernel(
 
 __global__ __launch_bounds__(128) void preencode_b_t_ozaki_kernel(
     int K,
+    int K_pad,
     int N,
     const double* __restrict__ W,
     int ldW,
     int8_t* __restrict__ B_mod_T,
-    int* __restrict__ expB) {
+    int* __restrict__ expB,
+    int scale_bits = kOzScaleBits) {
   const int j = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
   if (j >= N) return;
@@ -10386,13 +10445,54 @@ __global__ __launch_bounds__(128) void preencode_b_t_ozaki_kernel(
   const int eb = oz_max_exp_f64_checked(mx, any_bad);
   if (lane == 0) expB[j] = eb;
   const bool skip = (eb == kOzZeroExp || eb == kOzNanExp);
-  const double sc = skip ? 0.0 : ldexp(1.0, kOzScaleBits - eb);
-  for (int k = lane; k < K; k += 32) {
+  const double sc = skip ? 0.0 : ldexp(1.0, scale_bits - eb);
+  for (int k = lane; k < K_pad; k += 32) {
+    const bool valid = (k < K) && !skip;
     const int64_t iv =
-        skip ? 0LL : llrint(detail_attn::af_ldg(W + static_cast<std::size_t>(k) * ldW + j) * sc);
+        valid ? llrint(detail_attn::af_ldg(W + static_cast<std::size_t>(k) * ldW + j) * sc) : 0LL;
 #pragma unroll
     for (int s = 0; s < kOzNumMod; ++s) {
-      B_mod_T[(static_cast<std::size_t>(s) * N + j) * K + k] = oz_i64_to_centered_mod(iv, s);
+      B_mod_T[(static_cast<std::size_t>(s) * N + j) * K_pad + k] =
+          valid ? oz_i64_to_centered_mod(iv, s) : int8_t(0);
+    }
+  }
+}
+
+__global__ __launch_bounds__(128) void encode_a_ozaki_kernel(
+    std::size_t M,
+    int K,
+    int K_pad,
+    const double* __restrict__ A,
+    int ldA,
+    int8_t* __restrict__ A_mod,
+    int* __restrict__ expA,
+    int scale_bits) {
+  const std::size_t row = static_cast<std::size_t>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  if (row >= M) return;
+  const double* a_row = A + row * static_cast<std::size_t>(ldA);
+  double mx = 0.0;
+  bool bad = false;
+  for (int k = lane; k < K; k += 32) {
+    const double v = detail_attn::af_ldg(a_row + k);
+    if (!isfinite(v)) bad = true;
+    else mx = fmax(mx, fabs(v));
+  }
+  const bool any_bad = (__any_sync(detail_attn::kFullMask, bad) != 0);
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) mx = fmax(mx, __shfl_xor_sync(detail_attn::kFullMask, mx, d));
+  const int ea = oz_max_exp_f64_checked(mx, any_bad);
+  if (lane == 0) expA[row] = ea;
+  const bool skip = (ea == kOzZeroExp || ea == kOzNanExp);
+  const double sc = skip ? 0.0 : ldexp(1.0, scale_bits - ea);
+  const std::size_t stride_s = M * static_cast<std::size_t>(K_pad);
+  for (int k = lane; k < K_pad; k += 32) {
+    const bool valid = (k < K) && !skip;
+    const int64_t iv = valid ? llrint(detail_attn::af_ldg(a_row + k) * sc) : 0LL;
+#pragma unroll
+    for (int s = 0; s < kOzNumMod; ++s) {
+      A_mod[static_cast<std::size_t>(s) * stride_s + row * static_cast<std::size_t>(K_pad) + k] =
+          valid ? oz_i64_to_centered_mod(iv, s) : int8_t(0);
     }
   }
 }
@@ -10441,18 +10541,20 @@ __global__ __launch_bounds__(128) void encode_a_ozaki_c256_kernel(
   }
 }
 
-// --- General Exact GEMM Kernels (`K = 256`, any `N > 0`, 3-stage `cp.async`!) ---
+// --- General Exact GEMM Kernels (arbitrary `K_pad`, any `N > 0`, 3-stage `cp.async`!) ---
 
-__global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_c256_kernel(
+__global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_kernel(
     std::size_t M,
     int N,
+    int K_pad,
     const __half* __restrict__ A_hi,
     const __half* __restrict__ A_lo,
     const float* __restrict__ scaleA,
     const __half* __restrict__ B_hi_T,
     const __half* __restrict__ B_lo_T,
     const float* __restrict__ scaleB,
-    float* __restrict__ C) {
+    float* __restrict__ C,
+    int ldC) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const std::size_t bm = static_cast<std::size_t>(blockIdx.x) * 64;
   const int bn = static_cast<int>(blockIdx.y) * 128;
@@ -10492,24 +10594,29 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_c256_kernel(
   const int b_swz = (bc ^ ((br >> 2) & 1)) << 3;
   const bool b_ok = (bn + br < N);
 
+  const std::size_t k_stride = static_cast<std::size_t>(K_pad);
+  const int ks_tot = K_pad >> 4;
+
   auto load_stage = [&](int ks, int st) {
     const int k0 = ks * 16;
     if (a_is_lo == 0) {
-      const __half* src = a_ok ? (A_hi + (bm + ar) * 256 + k0 + (ac << 3)) : A_hi;
+      const __half* src = a_ok ? (A_hi + (bm + ar) * k_stride + k0 + (ac << 3)) : A_hi;
       cp_async_cg_16_z(&s_Ahi[st][ar][a_swz], src, a_ok);
     } else {
-      const __half* src = a_ok ? (A_lo + (bm + ar) * 256 + k0 + (ac << 3)) : A_lo;
+      const __half* src = a_ok ? (A_lo + (bm + ar) * k_stride + k0 + (ac << 3)) : A_lo;
       cp_async_cg_16_z(&s_Alo[st][ar][a_swz], src, a_ok);
     }
-    const __half* src_bh = b_ok ? (B_hi_T + static_cast<std::size_t>(bn + br) * 256 + k0 + (bc << 3)) : B_hi_T;
-    const __half* src_bl = b_ok ? (B_lo_T + static_cast<std::size_t>(bn + br) * 256 + k0 + (bc << 3)) : B_lo_T;
+    const __half* src_bh =
+        b_ok ? (B_hi_T + static_cast<std::size_t>(bn + br) * k_stride + k0 + (bc << 3)) : B_hi_T;
+    const __half* src_bl =
+        b_ok ? (B_lo_T + static_cast<std::size_t>(bn + br) * k_stride + k0 + (bc << 3)) : B_lo_T;
     cp_async_cg_16_z(&s_Bhi[st][br][b_swz], src_bh, b_ok);
     cp_async_cg_16_z(&s_Blo[st][br][b_swz], src_bl, b_ok);
     cp_async_commit();
   };
 
   load_stage(0, 0);
-  load_stage(1, 1);
+  if (ks_tot > 1) load_stage(1, 1);
 
   const int ldm_a_row = wm * 16 + (lane & 15);
   const int ldm_a_c = (lane >> 4);
@@ -10519,12 +10626,12 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_c256_kernel(
   const int ldm_b_t = (lane >> 4) & 1;
 
 #pragma unroll 1
-  for (int ks = 0; ks < 16; ++ks) {
+  for (int ks = 0; ks < ks_tot; ++ks) {
     const int st = ks % 3;
-    if (ks < 15) cp_async_wait<1>();
+    if (ks + 1 < ks_tot) cp_async_wait<1>();
     else cp_async_wait<0>();
     __syncthreads();
-    if (ks + 2 < 16) load_stage(ks + 2, (ks + 2) % 3);
+    if (ks + 2 < ks_tot) load_stage(ks + 2, (ks + 2) % 3);
 
     uint32_t ah0, ah1, ah2, ah3, al0, al1, al2, al3;
     ldmatrix_x4(ah0, ah1, ah2, ah3, &s_Ahi[st][ldm_a_row][ldm_a_swz]);
@@ -10556,6 +10663,8 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_c256_kernel(
   const int tidg = lane & 3;
   const std::size_t r0 = bm + wm * 16 + gid;
   const std::size_t r1 = r0 + 8;
+  const std::size_t c_stride = static_cast<std::size_t>(ldC);
+  const bool vec2_c = ((ldC & 1) == 0) && ((reinterpret_cast<std::uintptr_t>(C) & 7u) == 0u);
   const float sa0 = (r0 < M) ? __ldg(scaleA + r0) : 0.0f;
   const float sa1 = (r1 < M) ? __ldg(scaleA + r1) : 0.0f;
   constexpr float kInv2048 = 1.0f / 2048.0f;
@@ -10570,46 +10679,49 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_c256_kernel(
         const float v0 = fmaf(clo[j][0], kInv2048, chi[j][0]) * (sa0 * sb0);
         if (c1_ok) {
           const float v1 = fmaf(clo[j][1], kInv2048, chi[j][1]) * (sa0 * sb1);
-          if ((N & 1) == 0) {
-            *reinterpret_cast<float2*>(C + r0 * N + c0) = make_float2(v0, v1);
+          if (vec2_c) {
+            *reinterpret_cast<float2*>(C + r0 * c_stride + c0) = make_float2(v0, v1);
           } else {
-            C[r0 * N + c0] = v0;
-            C[r0 * N + c0 + 1] = v1;
+            C[r0 * c_stride + c0] = v0;
+            C[r0 * c_stride + c0 + 1] = v1;
           }
         } else {
-          C[r0 * N + c0] = v0;
+          C[r0 * c_stride + c0] = v0;
         }
       }
       if (r1 < M) {
         const float v0 = fmaf(clo[j][2], kInv2048, chi[j][2]) * (sa1 * sb0);
         if (c1_ok) {
           const float v1 = fmaf(clo[j][3], kInv2048, chi[j][3]) * (sa1 * sb1);
-          if ((N & 1) == 0) {
-            *reinterpret_cast<float2*>(C + r1 * N + c0) = make_float2(v0, v1);
+          if (vec2_c) {
+            *reinterpret_cast<float2*>(C + r1 * c_stride + c0) = make_float2(v0, v1);
           } else {
-            C[r1 * N + c0] = v0;
-            C[r1 * N + c0 + 1] = v1;
+            C[r1 * c_stride + c0] = v0;
+            C[r1 * c_stride + c0 + 1] = v1;
           }
         } else {
-          C[r1 * N + c0] = v0;
+          C[r1 * c_stride + c0] = v0;
         }
       }
     }
   }
 #else
-  (void)M; (void)N; (void)A_hi; (void)A_lo; (void)scaleA;
-  (void)B_hi_T; (void)B_lo_T; (void)scaleB; (void)C;
+  (void)M; (void)N; (void)K_pad; (void)A_hi; (void)A_lo; (void)scaleA;
+  (void)B_hi_T; (void)B_lo_T; (void)scaleB; (void)C; (void)ldC;
 #endif
 }
 
-__global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_c256_kernel(
+__global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_kernel(
     std::size_t M,
     int N,
+    int K_pad,
+    int scale_bits,
     const int8_t* __restrict__ A_mod,
     const int* __restrict__ expA,
     const int8_t* __restrict__ B_mod_T,
     const int* __restrict__ expB,
-    double* __restrict__ C) {
+    double* __restrict__ C,
+    int ldC) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const std::size_t bm = static_cast<std::size_t>(blockIdx.x) * 64;
   const int bn = static_cast<int>(blockIdx.y) * 128;
@@ -10646,10 +10758,11 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_c256_kernel(
   const int ldm_b_sub = lane & 7;
   const int ldm_b_k16 = (lane >> 3) & 1;
   const int ldm_b_t = (lane >> 4) & 1;
+  const std::size_t k_stride = static_cast<std::size_t>(K_pad);
 
   for (int s = 0; s < kOzNumMod; ++s) {
-    const int8_t* As = A_mod + static_cast<std::size_t>(s) * M * 256;
-    const int8_t* Bs = B_mod_T + static_cast<std::size_t>(s) * N * 256;
+    const int8_t* As = A_mod + static_cast<std::size_t>(s) * M * k_stride;
+    const int8_t* Bs = B_mod_T + static_cast<std::size_t>(s) * N * k_stride;
     int32_t acc[4][4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -10657,21 +10770,23 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_c256_kernel(
       for (int t = 0; t < 4; ++t) acc[j][t] = 0;
     }
 
-    int4 ra = a_ok ? __ldg(reinterpret_cast<const int4*>(As + (bm + ar) * 256 + ac16))
+    int4 ra = a_ok ? __ldg(reinterpret_cast<const int4*>(As + (bm + ar) * k_stride + ac16))
                    : make_int4(0, 0, 0, 0);
     int4 rb = b_ok ? __ldg(reinterpret_cast<const int4*>(
-                         Bs + static_cast<std::size_t>(bn + br) * 256 + ac16))
+                         Bs + static_cast<std::size_t>(bn + br) * k_stride + ac16))
                    : make_int4(0, 0, 0, 0);
     if (tid < 256) *reinterpret_cast<int4*>(&s_A8[ar][swz_ac]) = ra;
     *reinterpret_cast<int4*>(&s_B8[br][swz_bc]) = rb;
     __syncthreads();
 
-    for (int k0 = 0; k0 < 256; k0 += 64) {
-      if (k0 + 64 < 256) {
-        if (a_ok) ra = __ldg(reinterpret_cast<const int4*>(As + (bm + ar) * 256 + k0 + 64 + ac16));
+    for (int k0 = 0; k0 < K_pad; k0 += 64) {
+      if (k0 + 64 < K_pad) {
+        if (a_ok) {
+          ra = __ldg(reinterpret_cast<const int4*>(As + (bm + ar) * k_stride + k0 + 64 + ac16));
+        }
         if (b_ok) {
           rb = __ldg(reinterpret_cast<const int4*>(
-              Bs + static_cast<std::size_t>(bn + br) * 256 + k0 + 64 + ac16));
+              Bs + static_cast<std::size_t>(bn + br) * k_stride + k0 + 64 + ac16));
         }
       }
 #pragma unroll
@@ -10692,7 +10807,7 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_c256_kernel(
                               b3, acc[j1][0], acc[j1][1], acc[j1][2], acc[j1][3]);
         }
       }
-      if (k0 + 64 < 256) {
+      if (k0 + 64 < K_pad) {
         __syncthreads();
         if (tid < 256) *reinterpret_cast<int4*>(&s_A8[ar][swz_ac]) = ra;
         *reinterpret_cast<int4*>(&s_B8[br][swz_bc]) = rb;
@@ -10713,7 +10828,8 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_c256_kernel(
         if (s == 0) {
           w = (qs * (v & 255)) & 255;
         } else {
-          const uint32_t uv = static_cast<uint32_t>(v + (m_val << 15));
+          // `m_val << 17` guarantees `uv >= 0` for all `K <= 2048` (`2048 * 125^2 < 251 << 17`).
+          const uint32_t uv = static_cast<uint32_t>(v + (m_val << 17));
           const int32_t rem = oz_fast_mod_u32(uv, m_val, mu);
           w = oz_fast_mod_u32(static_cast<uint32_t>(qs) * static_cast<uint32_t>(rem), m_val, mu);
         }
@@ -10727,6 +10843,7 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_c256_kernel(
   const int tidg = lane & 3;
   const std::size_t r0 = bm + wm * 16 + gid;
   const std::size_t r1 = r0 + 8;
+  const std::size_t c_stride = static_cast<std::size_t>(ldC);
   const int ea0 = (r0 < M) ? __ldg(expA + r0) : kOzZeroExp;
   const int ea1 = (r1 < M) ? __ldg(expA + r1) : kOzZeroExp;
 #pragma unroll
@@ -10737,17 +10854,18 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_c256_kernel(
       const bool c1_ok = (c0 + 1 < N);
       const int eb1 = c1_ok ? __ldg(expB + c0 + 1) : kOzZeroExp;
       if (r0 < M) {
-        C[r0 * N + c0] = oz_u64_to_f64(u_q64[j][0], ea0, eb0);
-        if (c1_ok) C[r0 * N + c0 + 1] = oz_u64_to_f64(u_q64[j][1], ea0, eb1);
+        C[r0 * c_stride + c0] = oz_u64_to_f64(u_q64[j][0], ea0, eb0, scale_bits);
+        if (c1_ok) C[r0 * c_stride + c0 + 1] = oz_u64_to_f64(u_q64[j][1], ea0, eb1, scale_bits);
       }
       if (r1 < M) {
-        C[r1 * N + c0] = oz_u64_to_f64(u_q64[j][2], ea1, eb0);
-        if (c1_ok) C[r1 * N + c0 + 1] = oz_u64_to_f64(u_q64[j][3], ea1, eb1);
+        C[r1 * c_stride + c0] = oz_u64_to_f64(u_q64[j][2], ea1, eb0, scale_bits);
+        if (c1_ok) C[r1 * c_stride + c0 + 1] = oz_u64_to_f64(u_q64[j][3], ea1, eb1, scale_bits);
       }
     }
   }
 #else
-  (void)M; (void)N; (void)A_mod; (void)expA; (void)B_mod_T; (void)expB; (void)C;
+  (void)M; (void)N; (void)K_pad; (void)scale_bits;
+  (void)A_mod; (void)expA; (void)B_mod_T; (void)expB; (void)C; (void)ldC;
 #endif
 }
 
@@ -12586,14 +12704,107 @@ inline bool is_non_dmma_sm80_plus(const CudaContext& ctx) {
 }
 
 template <typename T>
-inline bool can_use_exact_tc_c256(const CudaContext& ctx) {
+inline bool can_use_exact_tc(const CudaContext& ctx) {
   if (ctx.props().major < 8) return false;
   if constexpr (std::is_same_v<T, float>) {
-    return true;  // Exact `3x-FP16` m16n8k16 on sm_80+ (L4, A100, H100)
+    return true;  // Exact `3x-FP16` m16n8k16 on sm_80+ (RTX 4090, L4, A100, H100)
   } else {
-    // Exact 16-mod Ozaki-II INT8 TC wins hugely on non-DMMA sm_86/sm_89 (L4: 2.25x over 0.40 TF DGEMM),
+    // Exact 16-mod Ozaki-II INT8 TC wins hugely on non-DMMA sm_86/sm_89 (RTX 4090 / L4),
     // while DMMA datacenter GPUs (A100 sm_80, H100 sm_90) use native IEEE-FP64 DMMA (19.5/67 TFLOP/s)!
     return is_non_dmma_sm80_plus<double>(ctx);
+  }
+}
+
+template <typename T>
+inline bool can_use_exact_tc_c256(const CudaContext& ctx) {
+  return can_use_exact_tc<T>(ctx);
+}
+
+template <typename T>
+inline bool linear_tc(CudaContext& ctx,
+                      std::size_t M,
+                      std::size_t N,
+                      std::size_t K,
+                      const T* A,
+                      std::size_t ldA,
+                      const T* W,
+                      std::size_t ldW,
+                      T* C,
+                      std::size_t ldC) {
+  if (!can_use_exact_tc<T>(ctx) || M == 0 || N == 0 || K == 0) return false;
+  if (ldA < K || ldW < N || ldC < N) return false;
+  const std::size_t max_int = static_cast<std::size_t>(std::numeric_limits<int>::max());
+  if (N > std::size_t(65535) * 128u || K > (std::size_t(1) << 20) || ldA > max_int ||
+      ldW > max_int || ldC > max_int) {
+    return false;
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    // 3-stage `cp.async` `64x128` exact `3x-FP16` TC beats cuBLAS SGEMM on sm_80+ once compute
+    // dominates quantizer traffic (`K * N >= 4096`, `K >= 32`, `N >= 32`, `M >= 512`).
+    if (M < 512 || N < 32 || K < 32 || K * N < 4096) return false;
+    const std::size_t K_pad = (K + 15u) & ~std::size_t(15u);
+    DeviceArenaScope sc(ctx.arena());
+    __half* A_hi = ctx.arena().alloc<__half>(M * K_pad);
+    __half* A_lo = ctx.arena().alloc<__half>(M * K_pad);
+    float* scA = ctx.arena().alloc<float>(M);
+    __half* B_hi = ctx.arena().alloc<__half>(N * K_pad);
+    __half* B_lo = ctx.arena().alloc<__half>(N * K_pad);
+    float* scB = ctx.arena().alloc<float>(N);
+    if (K == 256 && ldA == 256 && (reinterpret_cast<std::uintptr_t>(A) % 16u == 0u)) {
+      detail_tc::split_activations_3xfp16_c256_kernel<<<static_cast<unsigned int>((M + 7) / 8), 256,
+                                                        0, ctx.stream()>>>(M, A, A_hi, A_lo, scA);
+    } else {
+      detail_tc::split_activations_3xfp16_kernel<<<static_cast<unsigned int>((M + 7) / 8), 256, 0,
+                                                   ctx.stream()>>>(
+          M, static_cast<int>(K), static_cast<int>(K_pad), A, static_cast<int>(ldA), A_hi, A_lo,
+          scA);
+    }
+    detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((N + 3) / 4), 128, 0,
+                                             ctx.stream()>>>(
+        static_cast<int>(K), static_cast<int>(K_pad), static_cast<int>(N), W, static_cast<int>(ldW),
+        B_hi, B_lo, scB);
+    const dim3 grid(static_cast<unsigned int>((M + 63) / 64),
+                    static_cast<unsigned int>((N + 127) / 128));
+    detail_tc::gemm_3xfp16_sm80_64x128_kernel<<<grid, 256, 0, ctx.stream()>>>(
+        M, static_cast<int>(N), static_cast<int>(K_pad), A_hi, A_lo, scA, B_hi, B_lo, scB, C,
+        static_cast<int>(ldC));
+    return true;
+  } else {
+    if (!is_non_dmma_sm80_plus<T>(ctx)) return false;
+    // Exact 16-mod Ozaki-II INT8 TC on non-DMMA sm_86/sm_89:
+    // `scale_bits = 57` is CRT-exact for `K <= 512`; `56` extends exactness up to `K <= 2048`.
+    if (M < 128 || N < 16 || K < 32 || K > 2048) return false;
+    const std::size_t K_pad = (K + 63u) & ~std::size_t(63u);
+    const int scale_bits =
+        (K <= 512) ? detail_tc::kOzScaleBits : (detail_tc::kOzScaleBits - 1);
+    DeviceArenaScope sc(ctx.arena());
+    int8_t* A_mod =
+        ctx.arena().alloc<int8_t>(static_cast<std::size_t>(detail_tc::kOzNumMod) * M * K_pad);
+    int* expA = ctx.arena().alloc<int>(M);
+    int8_t* B_mod =
+        ctx.arena().alloc<int8_t>(static_cast<std::size_t>(detail_tc::kOzNumMod) * N * K_pad);
+    int* expB = ctx.arena().alloc<int>(N);
+    if (K == 256 && ldA == 256 && scale_bits == detail_tc::kOzScaleBits &&
+        (reinterpret_cast<std::uintptr_t>(A) % 16u == 0u)) {
+      detail_tc::encode_a_ozaki_c256_kernel<<<static_cast<unsigned int>((M + 3) / 4), 128, 0,
+                                              ctx.stream()>>>(M, A, A_mod, expA);
+    } else {
+      detail_tc::encode_a_ozaki_kernel<<<static_cast<unsigned int>((M + 3) / 4), 128, 0,
+                                         ctx.stream()>>>(M, static_cast<int>(K),
+                                                         static_cast<int>(K_pad), A,
+                                                         static_cast<int>(ldA), A_mod, expA,
+                                                         scale_bits);
+    }
+    detail_tc::preencode_b_t_ozaki_kernel<<<static_cast<unsigned int>((N + 3) / 4), 128, 0,
+                                            ctx.stream()>>>(
+        static_cast<int>(K), static_cast<int>(K_pad), static_cast<int>(N), W, static_cast<int>(ldW),
+        B_mod, expB, scale_bits);
+    const dim3 grid(static_cast<unsigned int>((M + 63) / 64),
+                    static_cast<unsigned int>((N + 127) / 128));
+    detail_tc::gemm_ozaki_sm80_64x128_kernel<<<grid, 512, 0, ctx.stream()>>>(
+        M, static_cast<int>(N), static_cast<int>(K_pad), scale_bits, A_mod, expA, B_mod, expB, C,
+        static_cast<int>(ldC));
+    return true;
   }
 }
 
@@ -12605,48 +12816,7 @@ inline bool linear_tc_c256(CudaContext& ctx,
                            const T* W,
                            std::size_t ldW,
                            T* C) {
-  if (!can_use_exact_tc_c256<T>(ctx) || M == 0 || N == 0) return false;
-  if constexpr (std::is_same_v<T, float>) {
-    // 3-stage `cp.async` `64x128` exact `3x-FP16` TC beats cuBLAS SGEMM on BOTH L4 (1.34x @M=2560,
-    // 17.7 TF peak) AND A100/H100 (16:1 FP16/FP32 -> ~3-5x)!
-    if (M < 512 || N < 32) return false;
-    DeviceArenaScope sc(ctx.arena());
-    __half* A_hi = ctx.arena().alloc<__half>(M * 256);
-    __half* A_lo = ctx.arena().alloc<__half>(M * 256);
-    float* scA = ctx.arena().alloc<float>(M);
-    __half* B_hi = ctx.arena().alloc<__half>(N * 256);
-    __half* B_lo = ctx.arena().alloc<__half>(N * 256);
-    float* scB = ctx.arena().alloc<float>(N);
-    detail_tc::split_activations_3xfp16_c256_kernel<<<static_cast<unsigned int>((M + 7) / 8), 256,
-                                                      0, ctx.stream()>>>(M, A, A_hi, A_lo, scA);
-    detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((N + 3) / 4), 128, 0,
-                                             ctx.stream()>>>(256, static_cast<int>(N), W,
-                                                             static_cast<int>(ldW), B_hi, B_lo, scB);
-    const dim3 grid(static_cast<unsigned int>((M + 63) / 64),
-                    static_cast<unsigned int>((N + 127) / 128));
-    detail_tc::gemm_3xfp16_sm80_64x128_c256_kernel<<<grid, 256, 0, ctx.stream()>>>(
-        M, static_cast<int>(N), A_hi, A_lo, scA, B_hi, B_lo, scB, C);
-    return true;
-  } else {
-    if (!is_non_dmma_sm80_plus<T>(ctx)) return false;
-    // On non-DMMA sm_86/sm_89 (0.40 TF FP64), Ozaki-II wins even for `M >= 128, N >= 16` (`W_qa`, `o1`, `waa_vl`!).
-    if (M < 128 || N < 16) return false;
-    DeviceArenaScope sc(ctx.arena());
-    int8_t* A_mod = ctx.arena().alloc<int8_t>(static_cast<std::size_t>(detail_tc::kOzNumMod) * M * 256);
-    int* expA = ctx.arena().alloc<int>(M);
-    int8_t* B_mod = ctx.arena().alloc<int8_t>(static_cast<std::size_t>(detail_tc::kOzNumMod) * N * 256);
-    int* expB = ctx.arena().alloc<int>(N);
-    detail_tc::encode_a_ozaki_c256_kernel<<<static_cast<unsigned int>((M + 3) / 4), 128, 0,
-                                            ctx.stream()>>>(M, A, A_mod, expA);
-    detail_tc::preencode_b_t_ozaki_kernel<<<static_cast<unsigned int>((N + 3) / 4), 128, 0,
-                                            ctx.stream()>>>(256, static_cast<int>(N), W,
-                                                            static_cast<int>(ldW), B_mod, expB);
-    const dim3 grid(static_cast<unsigned int>((M + 63) / 64),
-                    static_cast<unsigned int>((N + 127) / 128));
-    detail_tc::gemm_ozaki_sm80_64x128_c256_kernel<<<grid, 512, 0, ctx.stream()>>>(
-        M, static_cast<int>(N), A_mod, expA, B_mod, expB, C);
-    return true;
-  }
+  return linear_tc<T>(ctx, M, N, 256, A, 256, W, ldW, C, N);
 }
 
 // Reconstruct `a_tm = a_prev + o_d` in-place (val + grad + lap) for DMMA GPUs (`A100/H100 FP64`)
@@ -12787,7 +12957,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
     float* scB = ctx.arena().alloc<float>(256);
 
     detail_tc::split_weights_3xfp16_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
-        256, 256, w_aa, 256, B_hi, B_lo, scB);
+        256, 256, 256, w_aa, 256, B_hi, B_lo, scB);
 
     __half *W0_hi = nullptr, *W0_lo = nullptr, *W1_hi = nullptr, *W1_lo = nullptr;
     float *scW0 = nullptr, *scW1 = nullptr;
@@ -12801,14 +12971,14 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
       scW0 = ctx.arena().alloc<float>(n_olr);
       detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((n_olr + 3) / 4), 128, 0,
                                                ctx.stream()>>>(
-          256, ep_cols, w_olr0_opt, ep_cols, W0_hi, W0_lo, scW0);
+          256, 256, ep_cols, w_olr0_opt, ep_cols, W0_hi, W0_lo, scW0);
       if (ns_eff1 > 0 && w_olr1_opt != nullptr) {
         W1_hi = ctx.arena().alloc<__half>(n_olr * 256);
         W1_lo = ctx.arena().alloc<__half>(n_olr * 256);
         scW1 = ctx.arena().alloc<float>(n_olr);
         detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((n_olr + 3) / 4), 128, 0,
                                                  ctx.stream()>>>(
-            256, ep_cols, w_olr1_opt, ep_cols, W1_hi, W1_lo, scW1);
+            256, 256, ep_cols, w_olr1_opt, ep_cols, W1_hi, W1_lo, scW1);
       }
     } else if (fuse_wqa) {
       ep_cols = 32;
@@ -12817,7 +12987,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
       W0_lo = ctx.arena().alloc<__half>(32 * 256);
       scW0 = ctx.arena().alloc<float>(32);
       detail_tc::split_weights_3xfp16_kernel<<<32 / 4, 128, 0, ctx.stream()>>>(
-          256, 32, w_qa_next_opt, 32, W0_hi, W0_lo, scW0);
+          256, 256, 32, w_qa_next_opt, 32, W0_hi, W0_lo, scW0);
     }
 
     if (from_l0) {
@@ -12875,7 +13045,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
         static_cast<std::size_t>(detail_tc::kOzNumMod) * 256 * 256);
     int* expB = ctx.arena().alloc<int>(256);
     detail_tc::preencode_b_t_ozaki_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
-        256, 256, w_aa, 256, B_mod, expB);
+        256, 256, 256, w_aa, 256, B_mod, expB, detail_tc::kOzScaleBits);
     if (from_l0) {
       detail_tc::reconstruct_grad_and_encode_c256_kernel<double, true>
           <<<recon_grid, 128, 0, ctx.stream()>>>(

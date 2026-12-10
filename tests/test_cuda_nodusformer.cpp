@@ -2293,6 +2293,113 @@ int main() {
       std::printf("[REVIEW-JETGRAPH-SCALE F64] log=%.2e\n", esc);
       CHECK_COND(esc < 1e-11, "ReviewJetGraphScale-F64 log");
     }
+
+    // 11) General `linear_tc` non-c256 shapes (FP32 `3x-FP16` & FP64 `Ozaki-II`):
+    //     aligned `d_a=128`, unaligned/padded `d_a=66, d_g=70`, and wide `K>512` (`d_a=576`).
+    {
+      auto check_general_tc_shape = [&](std::size_t H, std::size_t qk_dim, std::size_t heads_dim,
+                                        std::size_t embed_dim, std::size_t det, std::size_t rank,
+                                        std::size_t B, const char* label) {
+        NodusFormerConfig cfg_tc;
+        cfg_tc.determinants = det;
+        cfg_tc.num_layers = 2;
+        cfg_tc.embed_dim = embed_dim;
+        cfg_tc.num_heads = H;
+        cfg_tc.qk_dim = qk_dim;
+        cfg_tc.heads_dim = heads_dim;
+        cfg_tc.mlp_hidden_dims = {embed_dim};
+        cfg_tc.dense_steps = {1};
+        cfg_tc.use_layer_norm = true;
+        cfg_tc.lowrank_rank = rank;
+        cfg_tc.use_neural_pair_jastrow = false;
+        cfg_tc.jastrow = JastrowKind::kNone;
+        const std::size_t N = c2h4_16e.num_electrons(), D = 3 * N;
+        core::Arena arena(128 * 1024 * 1024);
+        NodusFormerWavefunction cpu_wf(c2h4_16e, cfg_tc, 613);
+        const std::vector<double> h_R = make_walkers(c2h4_16e, B, 20261211ULL);
+        std::vector<double> cl(B), cg(B * D), clap(B);
+        for (std::size_t b = 0; b < B; ++b) {
+          const JetEvalResult jr = cpu_wf.eval_jet(
+              core::ConstMatrixView(h_R.data() + b * D, N, 3), cg.data() + b * D, nullptr, arena);
+          cl[b] = jr.psi.log_abs;
+          clap[b] = jr.lap_log_abs;
+        }
+        // FP64 parity + NaN propagation
+        {
+          GpuNodusFormer<double> wf64(ctx, cpu_wf);
+          DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+          d_R.upload(h_R.data(), B * D, ctx.stream());
+          wf64.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+          const auto gl = download_as_double(ctx, d_l);
+          const auto gg = download_as_double(ctx, d_g);
+          const auto glap = download_as_double(ctx, d_lap);
+          const double el = max_rel_or_abs_diff(gl.data(), cl.data(), B);
+          const double eg = max_rel_or_abs_diff(gg.data(), cg.data(), B * D);
+          const double elap = max_rel_or_abs_diff(glap.data(), clap.data(), B);
+          std::printf("[GENERAL-TC F64 %-12s] log=%.2e grad=%.2e lap=%.2e\n", label, el, eg, elap);
+          CHECK_COND(el < 1e-11, std::string("GeneralTC-F64-") + label + " log");
+          CHECK_COND(eg < 1e-10, std::string("GeneralTC-F64-") + label + " grad");
+          CHECK_COND(elap < 1e-10, std::string("GeneralTC-F64-") + label + " lap");
+
+          std::vector<double> r_nan = h_R;
+          r_nan[0] = std::numeric_limits<double>::quiet_NaN();
+          d_R.upload(r_nan.data(), B * D, ctx.stream());
+          wf64.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+          const auto nl = download_as_double(ctx, d_l);
+          const auto nlap = download_as_double(ctx, d_lap);
+          CHECK_COND(std::isnan(nl[0]) && std::isnan(nlap[0]),
+                     std::string("GeneralTC-F64-") + label + " NaN propagation");
+          CHECK_COND(std::isfinite(nl[1]) && std::isfinite(nlap[1]),
+                     std::string("GeneralTC-F64-") + label + " finite walker unaffected");
+        }
+        // FP32 parity + NaN propagation
+        {
+          NodusFormerWavefunction cpu_q = cpu_wf;
+          std::vector<double> pq(cpu_q.params_data(), cpu_q.params_data() + cpu_q.num_params());
+          quantize_to_fp32(pq);
+          cpu_q.set_params(pq.data());
+          std::vector<double> rq = h_R;
+          quantize_to_fp32(rq);
+          std::vector<double> clq(B), cgq(B * D), clapq(B);
+          for (std::size_t b = 0; b < B; ++b) {
+            const JetEvalResult jr = cpu_q.eval_jet(
+                core::ConstMatrixView(rq.data() + b * D, N, 3), cgq.data() + b * D, nullptr,
+                arena);
+            clq[b] = jr.psi.log_abs;
+            clapq[b] = jr.lap_log_abs;
+          }
+          GpuNodusFormer<float> wf32(ctx, cpu_q);
+          const auto rq_f = cast_vec<float>(rq);
+          DeviceBuffer<float> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+          d_R.upload(rq_f.data(), B * D, ctx.stream());
+          wf32.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+          const auto gl = download_as_double(ctx, d_l);
+          const auto gg = download_as_double(ctx, d_g);
+          const auto glap = download_as_double(ctx, d_lap);
+          const double el = max_rel_or_abs_diff(gl.data(), clq.data(), B);
+          const double eg = max_rel_or_abs_diff(gg.data(), cgq.data(), B * D);
+          const double elap = max_rel_or_abs_diff(glap.data(), clapq.data(), B);
+          std::printf("[GENERAL-TC F32 %-12s] log=%.2e grad=%.2e lap=%.2e\n", label, el, eg, elap);
+          CHECK_COND(el < 5e-4, std::string("GeneralTC-F32-") + label + " log");
+          CHECK_COND(eg < 5e-3, std::string("GeneralTC-F32-") + label + " grad");
+          CHECK_COND(elap < 5e-3, std::string("GeneralTC-F32-") + label + " lap");
+
+          std::vector<float> rq_nan = rq_f;
+          rq_nan[0] = std::numeric_limits<float>::quiet_NaN();
+          d_R.upload(rq_nan.data(), B * D, ctx.stream());
+          wf32.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+          const auto nl = download_as_double(ctx, d_l);
+          const auto nlap = download_as_double(ctx, d_lap);
+          CHECK_COND(std::isnan(nl[0]) && std::isnan(nlap[0]),
+                     std::string("GeneralTC-F32-") + label + " NaN propagation");
+          CHECK_COND(std::isfinite(nl[1]) && std::isfinite(nlap[1]),
+                     std::string("GeneralTC-F32-") + label + " finite walker unaffected");
+        }
+      };
+      check_general_tc_shape(4, 8, 32, 128, 8, 16, 4, "H4-hd32-d128");
+      check_general_tc_shape(3, 6, 22, 70, 4, 16, 4, "H3-hd22-d66");
+      check_general_tc_shape(8, 8, 72, 576, 4, 8, 2, "H8-hd72-d576");
+    }
   }
   if (g_failures > 0) {
     std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";
