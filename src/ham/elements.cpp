@@ -49,6 +49,8 @@ std::string canonical_element_symbol(const std::string& raw_symbol) {
   for (unsigned char ch : raw_symbol) {
     if (std::isalpha(ch)) {
       letters.push_back(static_cast<char>(ch));
+    } else if (!letters.empty()) {
+      break;
     }
   }
   if (letters.empty()) {

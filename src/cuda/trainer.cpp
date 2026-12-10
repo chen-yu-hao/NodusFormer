@@ -341,10 +341,46 @@ void GpuTrainer<T>::set_scf_spec(ham::ScfSpec spec) {
 template <typename T>
 void GpuTrainer<T>::set_fde_spec(const ham::FDEPotentialSpec& spec) {
   if (initialized_) {
-    throw std::logic_error("GpuTrainer::set_fde_spec must be called before initialize()");
+    throw std::logic_error("GpuTrainer::set_fde_spec must be called before initialize(); use update_fde() after initialize()");
   }
   spec.validate();
   fde_spec_ = spec;
+}
+
+template <typename T>
+void GpuTrainer<T>::update_fde(const ham::FDEPotentialSpec& spec) {
+  spec.validate();
+  fde_spec_ = spec;
+  if (initialized_) {
+    if (cpu_ham_) cpu_ham_->update_fde(spec);
+    if (ham_) ham_->update_fde(ctx_, spec);
+  }
+}
+
+template <typename T>
+void GpuTrainer<T>::set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec) {
+  if (initialized_) {
+    throw std::logic_error("GpuTrainer::set_custom_ecp must be called before initialize()");
+  }
+  custom_ecp_specs_[symbol] = spec;
+}
+
+template <typename T>
+void GpuTrainer<T>::set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs) {
+  if (initialized_) {
+    throw std::logic_error("GpuTrainer::set_custom_ecps must be called before initialize()");
+  }
+  for (auto& kv : specs) {
+    custom_ecp_specs_[kv.first] = std::move(kv.second);
+  }
+}
+
+template <typename T>
+void GpuTrainer<T>::set_pp_per_element(std::unordered_map<std::string, std::string> pp_map) {
+  if (initialized_) {
+    throw std::logic_error("GpuTrainer::set_pp_per_element must be called before initialize()");
+  }
+  pp_per_element_ = std::move(pp_map);
 }
 
 template <typename T>
@@ -430,6 +466,8 @@ void GpuTrainer<T>::build_system_and_hamiltonian() {
   std::string quad = cfg_.system.ecp_quadrature_id;
   std::replace(quad.begin(), quad.end(), '_', '-');
   if (!quad.empty()) hopts.pp_options.quad_rule = quad;
+  hopts.custom_ecp_specs = custom_ecp_specs_;
+  hopts.pp_per_element = pp_per_element_;
 
   if (rh == "zora") {
     hopts.relativistic = rc.spin_orbit ? ham::RelativisticHamiltonianKind::kZoraSo
@@ -458,7 +496,8 @@ void GpuTrainer<T>::build_system_and_hamiltonian() {
     hopts.pp_type.clear();
   }
 
-  if (!hopts.pp_type.empty() || hopts.relativistic == ham::RelativisticHamiltonianKind::kSoEcp) {
+  if (!hopts.pp_type.empty() || !hopts.custom_ecp_specs.empty() || !hopts.pp_per_element.empty() ||
+      hopts.relativistic == ham::RelativisticHamiltonianKind::kSoEcp) {
     const ham::LocalEnergyEvaluator probe(full, hopts);
     int core_total = 0;
     int z_total = 0;
@@ -1247,7 +1286,8 @@ void GpuTrainer<T>::initialize() {
   const bool is_so_ecp = (lower(cfg_.system.relativistic.hamiltonian) == "so_ecp");
   if (lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
       cfg_.system.ecp.empty() && !cfg_.system.gen_ecp.enabled &&
-      !cfg_.system.pseudo_hamiltonian.enabled && !is_so_ecp) {
+      !cfg_.system.pseudo_hamiltonian.enabled && !is_so_ecp &&
+      custom_ecp_specs_.empty() && pp_per_element_.empty()) {
     if (spinor_wf_ && !has_ghf_spec_) {
       try {
         const ham::AOBasis basis = ham::AOBasis::sto3g(sys_);
@@ -3398,6 +3438,26 @@ void CudaTrainerRunner::set_scf_spec(ham::ScfSpec spec) {
 void CudaTrainerRunner::set_fde_spec(const ham::FDEPotentialSpec& spec) {
   if (f64_) f64_->set_fde_spec(spec);
   else f32_->set_fde_spec(spec);
+}
+
+void CudaTrainerRunner::update_fde(const ham::FDEPotentialSpec& spec) {
+  if (f64_) f64_->update_fde(spec);
+  else f32_->update_fde(spec);
+}
+
+void CudaTrainerRunner::set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec) {
+  if (f64_) f64_->set_custom_ecp(symbol, spec);
+  else f32_->set_custom_ecp(symbol, spec);
+}
+
+void CudaTrainerRunner::set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs) {
+  if (f64_) f64_->set_custom_ecps(std::move(specs));
+  else f32_->set_custom_ecps(std::move(specs));
+}
+
+void CudaTrainerRunner::set_pp_per_element(std::unordered_map<std::string, std::string> pp_map) {
+  if (f64_) f64_->set_pp_per_element(std::move(pp_map));
+  else f32_->set_pp_per_element(std::move(pp_map));
 }
 
 void CudaTrainerRunner::set_core_hole_spec(ham::CoreOrbitalSpec spec) {

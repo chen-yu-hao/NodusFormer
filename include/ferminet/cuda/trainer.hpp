@@ -124,6 +124,10 @@ class GpuTrainer {
 
   void set_scf_spec(ham::ScfSpec spec);
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+  void update_fde(const ham::FDEPotentialSpec& spec);
+  void set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec);
+  void set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs);
+  void set_pp_per_element(std::unordered_map<std::string, std::string> pp_map);
   void set_core_hole_spec(ham::CoreOrbitalSpec spec);
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
                              std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);
@@ -242,6 +246,8 @@ class GpuTrainer {
   ham::ScfSpec scf_spec_;
   std::unique_ptr<GpuScfTarget<T>> scf_target_;
   std::optional<ham::FDEPotentialSpec> fde_spec_;
+  std::unordered_map<std::string, ham::ECPAtomSpec> custom_ecp_specs_;
+  std::unordered_map<std::string, std::string> pp_per_element_;
   bool has_ghf_spec_ = false;
   ham::SpinorGhfSpec ghf_spec_;
   std::unordered_map<std::string, ham::SOECPAtomSpec> custom_so_ecp_specs_;
@@ -343,6 +349,10 @@ class CudaTrainerRunner {
 
   void set_scf_spec(ham::ScfSpec spec);
   void set_fde_spec(const ham::FDEPotentialSpec& spec);
+  void update_fde(const ham::FDEPotentialSpec& spec);
+  void set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec);
+  void set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs);
+  void set_pp_per_element(std::unordered_map<std::string, std::string> pp_map);
   void set_core_hole_spec(ham::CoreOrbitalSpec spec);
   void set_anchor_references(std::vector<std::shared_ptr<const Wavefunction>> refs,
                              std::shared_ptr<const Wavefunction> pretrain_target_ref = nullptr);

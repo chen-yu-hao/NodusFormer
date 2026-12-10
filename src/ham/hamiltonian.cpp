@@ -277,7 +277,7 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
       throw std::invalid_argument(
           "LocalEnergyEvaluator: FDE embedding potential is only supported for OBC (!pbc.enabled)");
     }
-    fde_eval_ = FDEEvaluator(*opts_.fde);
+    fde_eval_ = FDEEvaluator(*opts_.fde, eff_sys_);
   }
 
   if (opts_.relativistic == RelativisticHamiltonianKind::kZora ||
@@ -309,6 +309,16 @@ LocalEnergyEvaluator::LocalEnergyEvaluator(const SystemSpec& sys, const Hamilton
   } else {
     v_ii_obc_ = potential_nuclear_nuclear_obc(eff_sys_);
   }
+}
+
+void LocalEnergyEvaluator::update_fde(const FDEPotentialSpec& spec) {
+  if (eff_sys_.pbc.enabled && spec.enabled()) {
+    throw std::invalid_argument(
+        "LocalEnergyEvaluator::update_fde: FDE embedding potential is only supported for OBC (!pbc.enabled)");
+  }
+  spec.validate();
+  opts_.fde = spec;
+  fde_eval_ = FDEEvaluator(spec, eff_sys_);
 }
 
 void LocalEnergyEvaluator::eval_local_potentials(core::ConstMatrixView R,

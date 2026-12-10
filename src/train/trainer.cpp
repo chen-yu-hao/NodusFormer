@@ -201,10 +201,42 @@ void Trainer::set_scf_spec(ham::ScfSpec spec) {
 
 void Trainer::set_fde_spec(const ham::FDEPotentialSpec& spec) {
   if (initialized_) {
-    throw std::logic_error("Trainer::set_fde_spec must be called before initialize()");
+    throw std::logic_error("Trainer::set_fde_spec must be called before initialize(); use update_fde() after initialize()");
   }
   spec.validate();
   fde_spec_ = spec;
+}
+
+void Trainer::update_fde(const ham::FDEPotentialSpec& spec) {
+  spec.validate();
+  fde_spec_ = spec;
+  if (initialized_) {
+    if (ham_) ham_->update_fde(spec);
+    if (ham_state_specific_) ham_state_specific_->update_fde(spec);
+  }
+}
+
+void Trainer::set_custom_ecp(const std::string& symbol, const ham::ECPAtomSpec& spec) {
+  if (initialized_) {
+    throw std::logic_error("Trainer::set_custom_ecp must be called before initialize()");
+  }
+  custom_ecp_specs_[symbol] = spec;
+}
+
+void Trainer::set_custom_ecps(std::unordered_map<std::string, ham::ECPAtomSpec> specs) {
+  if (initialized_) {
+    throw std::logic_error("Trainer::set_custom_ecps must be called before initialize()");
+  }
+  for (auto& kv : specs) {
+    custom_ecp_specs_[kv.first] = std::move(kv.second);
+  }
+}
+
+void Trainer::set_pp_per_element(std::unordered_map<std::string, std::string> pp_map) {
+  if (initialized_) {
+    throw std::logic_error("Trainer::set_pp_per_element must be called before initialize()");
+  }
+  pp_per_element_ = std::move(pp_map);
 }
 
 void Trainer::set_core_hole_spec(ham::CoreOrbitalSpec spec) {
@@ -254,6 +286,8 @@ void Trainer::build_system_and_hamiltonian() {
   std::string quad = cfg_.system.ecp_quadrature_id;
   std::replace(quad.begin(), quad.end(), '_', '-');
   if (!quad.empty()) hopts.pp_options.quad_rule = quad;
+  hopts.custom_ecp_specs = custom_ecp_specs_;
+  hopts.pp_per_element = pp_per_element_;
 
   const auto& rc = cfg_.system.relativistic;
   const std::string rh = lower(rc.hamiltonian);
@@ -285,7 +319,8 @@ void Trainer::build_system_and_hamiltonian() {
   }
 
   // Discover stripped core electrons, then rebuild the evaluator on the valence system.
-  if (!hopts.pp_type.empty() || hopts.relativistic == ham::RelativisticHamiltonianKind::kSoEcp) {
+  if (!hopts.pp_type.empty() || !hopts.custom_ecp_specs.empty() || !hopts.pp_per_element.empty() ||
+      hopts.relativistic == ham::RelativisticHamiltonianKind::kSoEcp) {
     const ham::LocalEnergyEvaluator probe(full, hopts);
     int core_total = 0;
     int z_total = 0;
@@ -972,7 +1007,8 @@ void Trainer::initialize() {
   const bool is_so_ecp = (lower(cfg_.system.relativistic.hamiltonian) == "so_ecp");
   if (lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
       cfg_.system.ecp.empty() && !cfg_.system.gen_ecp.enabled &&
-      !cfg_.system.pseudo_hamiltonian.enabled && !is_so_ecp) {
+      !cfg_.system.pseudo_hamiltonian.enabled && !is_so_ecp &&
+      custom_ecp_specs_.empty() && pp_per_element_.empty()) {
     if (spinor_wf_ && !has_ghf_spec_) {
       try {
         const ham::AOBasis basis = ham::AOBasis::sto3g(sys_);

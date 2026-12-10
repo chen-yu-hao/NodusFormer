@@ -786,28 +786,143 @@ __global__ void obc_local_potentials_cta_smem_kernel(std::size_t B,
   }
 }
 
+template <typename G>
+struct DevFDESmoothParams {
+  int n_alpha;
+  int nx, ny, nz;
+  double ox, oy, oz;
+  double inv_sx, inv_sy, inv_sz;
+  G inv_tap_x, inv_tap_y, inv_tap_z;
+  bool has_taper;
+  const G* __restrict__ bspline_alpha;
+  const G* __restrict__ bspline_beta;
+
+  int n_near_B;
+  G omega;
+  const G* __restrict__ near_rq4;
+  const G* __restrict__ near_zrc4;
+  const G* __restrict__ near_mu4;
+  int u_sr_knots;
+  const G* __restrict__ u_sr_padded;
+
+  int mx, my, mz;
+  double m_ox, m_oy, m_oz;
+  double m_inv_sx, m_inv_sy, m_inv_sz;
+  const G* __restrict__ macro_v;
+
+  double const_energy;
+};
+
+struct DevFDEPolParams {
+  int n_pol;
+  double thole_a;
+  double cp_factor;
+  double self_energy;
+  const double* __restrict__ coords;
+  const double* __restrict__ alpha;
+  const double* __restrict__ mu_ind;
+  const double* __restrict__ E_mean;
+  const double* __restrict__ E_nuc;
+};
+
+template <typename G>
+__device__ __forceinline__ G quintic_s5_dev(G s) {
+  if constexpr (std::is_same_v<G, float>) {
+    s = fminf(fmaxf(s, 0.0f), 1.0f);
+    return (s * s * s) * fmaf(s, fmaf(s, 6.0f, -15.0f), 10.0f);
+  } else {
+    s = fmin(fmax(s, 0.0), 1.0);
+    return (s * s * s) * fma(s, fma(s, 6.0, -15.0), 10.0);
+  }
+}
+
+template <typename G>
+__device__ __forceinline__ void load_vec4_fde_dev(
+    const G* __restrict__ base, int idx, G& x, G& y, G& z, G& w) {
+  if constexpr (std::is_same_v<G, float>) {
+    const float4 v = __ldg(reinterpret_cast<const float4*>(base) + idx);
+    x = v.x;
+    y = v.y;
+    z = v.z;
+    w = v.w;
+  } else {
+    const double2 v0 = __ldg(reinterpret_cast<const double2*>(base) + 2 * idx + 0);
+    const double2 v1 = __ldg(reinterpret_cast<const double2*>(base) + 2 * idx + 1);
+    x = v0.x;
+    y = v0.y;
+    z = v1.x;
+    w = v1.y;
+  }
+}
+
 template <typename T>
-__global__ void fde_local_potential_kernel(std::size_t B,
-                                           int ne,
-                                           const T* __restrict__ R_b_x_d,
-                                           int nx,
-                                           int ny,
-                                           int nz,
-                                           double ox,
-                                           double oy,
-                                           double oz,
-                                           double sx,
-                                           double sy,
-                                           double sz,
-                                           const double* __restrict__ v_emb_3d,
-                                           int n_atoms_B,
-                                           const double* __restrict__ r_atoms_B,
-                                           const double* __restrict__ q_eff_B,
-                                           double const_energy,
-                                           bool accumulate,
-                                           double* __restrict__ v_f64_inout,
-                                           T* __restrict__ v_t_inout,
-                                           T* __restrict__ v_ei_t_inout) {
+__device__ __forceinline__ void write_or_accum_fde_dev(
+    std::size_t warp_id,
+    double v_fde,
+    bool accumulate,
+    double* __restrict__ v_f64_inout,
+    T* __restrict__ v_t_inout,
+    T* __restrict__ v_ei_t_inout) {
+  if (accumulate) {
+    double tot_after = v_fde;
+    if (v_f64_inout != nullptr) {
+      tot_after = v_f64_inout[warp_id] + v_fde;
+      v_f64_inout[warp_id] = tot_after;
+    }
+    if (v_t_inout != nullptr) {
+      if (v_f64_inout != nullptr) {
+        v_t_inout[warp_id] = static_cast<T>(tot_after);
+      } else {
+        v_t_inout[warp_id] = static_cast<T>(static_cast<double>(v_t_inout[warp_id]) + v_fde);
+      }
+    }
+    if (v_ei_t_inout != nullptr) {
+      v_ei_t_inout[warp_id] = static_cast<T>(static_cast<double>(v_ei_t_inout[warp_id]) + v_fde);
+    }
+  } else {
+    if (v_f64_inout != nullptr) v_f64_inout[warp_id] = v_fde;
+    if (v_t_inout != nullptr) v_t_inout[warp_id] = static_cast<T>(v_fde);
+    if (v_ei_t_inout != nullptr) v_ei_t_inout[warp_id] = static_cast<T>(v_fde);
+  }
+}
+
+template <typename T>
+__global__ void fde_const_only_kernel(std::size_t B,
+                                      double const_energy,
+                                      bool accumulate,
+                                      double* __restrict__ v_f64_inout,
+                                      T* __restrict__ v_t_inout,
+                                      T* __restrict__ v_ei_t_inout) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  write_or_accum_fde_dev(b, const_energy, accumulate, v_f64_inout, v_t_inout, v_ei_t_inout);
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 4) void fde_local_potential_kernel(
+    std::size_t B,
+    int ne,
+    int n_alpha,
+    const T* __restrict__ R_b_x_d,
+    int nx,
+    int ny,
+    int nz,
+    double ox,
+    double oy,
+    double oz,
+    double sx,
+    double sy,
+    double sz,
+    const double* __restrict__ v_emb_3d,
+    const double* __restrict__ v_emb_beta_3d,
+    int n_atoms_B,
+    const double* __restrict__ r_atoms_B,
+    const double* __restrict__ q_eff_B,
+    double const_energy,
+    bool accumulate,
+    double* __restrict__ v_f64_inout,
+    T* __restrict__ v_t_inout,
+    T* __restrict__ v_ei_t_inout) {
   const std::size_t global_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t warp_id = global_tid >> 5;
   const int lane = static_cast<int>(threadIdx.x & 31);
@@ -849,6 +964,8 @@ __global__ void fde_local_potential_kernel(std::size_t B,
       const double ty = iy_f - static_cast<double>(j0);
       const double tz = iz_f - static_cast<double>(k0);
 
+      const double* grid_ptr =
+          (v_emb_beta_3d != nullptr && ie >= n_alpha) ? v_emb_beta_3d : v_emb_3d;
       const std::size_t off00 = static_cast<std::size_t>(i0) * stride_x +
                                 static_cast<std::size_t>(j0) * stride_y +
                                 static_cast<std::size_t>(k0);
@@ -856,10 +973,10 @@ __global__ void fde_local_potential_kernel(std::size_t B,
       const std::size_t off10 = off00 + stride_x;
       const std::size_t off11 = off10 + stride_y;
 
-      const double c00 = (1.0 - tz) * __ldg(v_emb_3d + off00) + tz * __ldg(v_emb_3d + off00 + 1);
-      const double c01 = (1.0 - tz) * __ldg(v_emb_3d + off01) + tz * __ldg(v_emb_3d + off01 + 1);
-      const double c10 = (1.0 - tz) * __ldg(v_emb_3d + off10) + tz * __ldg(v_emb_3d + off10 + 1);
-      const double c11 = (1.0 - tz) * __ldg(v_emb_3d + off11) + tz * __ldg(v_emb_3d + off11 + 1);
+      const double c00 = (1.0 - tz) * __ldg(grid_ptr + off00) + tz * __ldg(grid_ptr + off00 + 1);
+      const double c01 = (1.0 - tz) * __ldg(grid_ptr + off01) + tz * __ldg(grid_ptr + off01 + 1);
+      const double c10 = (1.0 - tz) * __ldg(grid_ptr + off10) + tz * __ldg(grid_ptr + off10 + 1);
+      const double c11 = (1.0 - tz) * __ldg(grid_ptr + off11) + tz * __ldg(grid_ptr + off11 + 1);
 
       const double y0 = (1.0 - ty) * c00 + ty * c01;
       const double y1 = (1.0 - ty) * c10 + ty * c11;
@@ -879,28 +996,392 @@ __global__ void fde_local_potential_kernel(std::size_t B,
 
   const double v_elec = warp_sum_f64(v_lane);
   if (lane == 0) {
-    const double v_fde = v_elec + const_energy;
-    if (accumulate) {
-      double tot_after = v_fde;
-      if (v_f64_inout != nullptr) {
-        tot_after = v_f64_inout[warp_id] + v_fde;
-        v_f64_inout[warp_id] = tot_after;
-      }
-      if (v_t_inout != nullptr) {
-        if (v_f64_inout != nullptr) {
-          v_t_inout[warp_id] = static_cast<T>(tot_after);
-        } else {
-          v_t_inout[warp_id] = static_cast<T>(static_cast<double>(v_t_inout[warp_id]) + v_fde);
-        }
-      }
-      if (v_ei_t_inout != nullptr) {
-        v_ei_t_inout[warp_id] = static_cast<T>(static_cast<double>(v_ei_t_inout[warp_id]) + v_fde);
+    write_or_accum_fde_dev(warp_id, v_elec + const_energy, accumulate,
+                           v_f64_inout, v_t_inout, v_ei_t_inout);
+  }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 4) void fde_smooth_bspline_kernel(
+    std::size_t B,
+    int ne,
+    bool use_smem,
+    const T* __restrict__ R_b_x_d,
+    DevFDESmoothParams<T> p,
+    bool accumulate,
+    double* __restrict__ v_f64_inout,
+    T* __restrict__ v_t_inout,
+    T* __restrict__ v_ei_t_inout) {
+  extern __shared__ char fde_smem_raw[];
+  const std::size_t global_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t warp_id = global_tid >> 5;
+  const int warp_in_block = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  if (warp_id >= B) return;
+
+  const T* Rw = R_b_x_d + warp_id * static_cast<std::size_t>(3 * ne);
+  const T* s_R = Rw;
+  if (use_smem) {
+    T* sm_w = reinterpret_cast<T*>(fde_smem_raw) + warp_in_block * (3 * ne);
+    for (int k = lane; k < 3 * ne; k += 32) {
+      sm_w[k] = Rw[k];
+    }
+    __syncwarp();
+    s_R = sm_w;
+  }
+
+  constexpr T kInvSqrtPiG = static_cast<T>(0.564189583547756286948079451560772586);
+  double v_lane = 0.0;
+
+  // 1. All 32 warp lanes cooperatively evaluate (ne * n_near_B) near-atom pairs:
+  const int total_pairs = ne * p.n_near_B;
+  for (int idx = lane; idx < total_pairs; idx += 32) {
+    const int ib = idx / ne;
+    const int ie = idx % ne;
+
+    T rbx, rby, rbz, q_b;
+    T z_b, r_cut, inv_dr, row_off_a;
+    load_vec4_fde_dev(p.near_rq4, ib, rbx, rby, rbz, q_b);
+    load_vec4_fde_dev(p.near_zrc4, ib, z_b, r_cut, inv_dr, row_off_a);
+
+    const T dx = s_R[3 * ie + 0] - rbx;
+    const T dy = s_R[3 * ie + 1] - rby;
+    const T dz = s_R[3 * ie + 2] - rbz;
+    const T r2 = dx * dx + dy * dy + dz * dz;
+
+    T dist, x, ec_val = T(1);
+    if constexpr (std::is_same_v<T, float>) {
+      dist = sqrtf(r2);
+      x = p.omega * dist;
+      if (x >= 0.05f) {
+        ec_val = erfcf(x);
       }
     } else {
-      if (v_f64_inout != nullptr) v_f64_inout[warp_id] = v_fde;
-      if (v_t_inout != nullptr) v_t_inout[warp_id] = static_cast<T>(v_fde);
-      if (v_ei_t_inout != nullptr) v_ei_t_inout[warp_id] = static_cast<T>(v_fde);
+      dist = sqrt(r2);
+      x = p.omega * dist;
+      if (x >= 0.05) {
+        ec_val = erfc(x);
+      }
     }
+
+    T v_pair = T(0);
+    if (x >= T(0.05)) {
+      v_pair = -(q_b + (z_b - q_b) * ec_val) / dist;
+    } else {
+      const T u = x * x;
+      if (z_b != T(0)) {
+        const T r_min = std::is_same_v<T, float> ? T(1e-12f) : T(1e-12);
+        v_pair -= z_b / (dist > r_min ? dist : r_min);
+      }
+      if constexpr (std::is_same_v<T, float>) {
+        float poly = fmaf(u, -1.0f / 42.0f, 1.0f / 10.0f);
+        poly = fmaf(u, poly, -1.0f / 3.0f);
+        poly = fmaf(u, poly, 1.0f);
+        v_pair += (z_b - q_b) * (2.0f * p.omega * kInvSqrtPiG) * poly;
+      } else {
+        double poly = fma(u, -1.0 / 1320.0, 1.0 / 216.0);
+        poly = fma(u, poly, -1.0 / 42.0);
+        poly = fma(u, poly, 1.0 / 10.0);
+        poly = fma(u, poly, -1.0 / 3.0);
+        poly = fma(u, poly, 1.0);
+        v_pair += (z_b - q_b) * (2.0 * p.omega * kInvSqrtPiG) * poly;
+      }
+    }
+
+    int usr_base_off = static_cast<int>(row_off_a);
+    if (p.near_mu4 != nullptr) {
+      T mux, muy, muz, row_off_b;
+      load_vec4_fde_dev(p.near_mu4, ib, mux, muy, muz, row_off_b);
+      if (ie >= p.n_alpha && static_cast<int>(row_off_b) >= 0) {
+        usr_base_off = static_cast<int>(row_off_b);
+      }
+      const T dot = dx * mux + dy * muy + dz * muz;
+      if (dot != T(0)) {
+        const T u = x * x;
+        T gdip;
+        if (u < T(0.36)) {
+          if constexpr (std::is_same_v<T, float>) {
+            float poly = fmaf(u, 1.0f / 10800.0f, -1.0f / 1560.0f);
+            poly = fmaf(u, poly, 1.0f / 264.0f);
+            poly = fmaf(u, poly, -1.0f / 54.0f);
+            poly = fmaf(u, poly, 1.0f / 14.0f);
+            poly = fmaf(u, poly, -1.0f / 5.0f);
+            poly = fmaf(u, poly, 1.0f / 3.0f);
+            gdip = (4.0f * p.omega * p.omega * p.omega * kInvSqrtPiG) * poly;
+          } else {
+            constexpr double c[11] = {
+                1.0 / 3.0, -1.0 / 5.0, 1.0 / 14.0, -1.0 / 54.0, 1.0 / 264.0,
+                -1.0 / 1560.0, 1.0 / 10800.0, -1.0 / 85680.0, 1.0 / 766080.0,
+                -1.0 / 7620480.0, 1.0 / 83160000.0};
+            double poly = c[10];
+#pragma unroll
+            for (int k = 9; k >= 0; --k) poly = fma(poly, u, c[k]);
+            gdip = (4.0 * p.omega * p.omega * p.omega * kInvSqrtPiG) * poly;
+          }
+        } else {
+          if constexpr (std::is_same_v<T, float>) {
+            gdip = ((1.0f - ec_val) - 2.0f * kInvSqrtPiG * x * expf(-u)) / (dist * r2);
+          } else {
+            gdip = ((1.0 - ec_val) - 2.0 * kInvSqrtPiG * x * exp(-u)) / (dist * r2);
+          }
+        }
+        v_pair -= dot * gdip;
+      }
+    }
+
+    if (p.u_sr_padded != nullptr && usr_base_off >= 0 && dist < r_cut) {
+      const T max_u = static_cast<T>(p.u_sr_knots - 1) -
+                      (std::is_same_v<T, float> ? T(1e-5f) : T(1e-9));
+      T u = dist * inv_dr;
+      if (u < T(0)) u = T(0);
+      if (u > max_u) u = max_u;
+      const int ir = static_cast<int>(u);
+      const T t = u - static_cast<T>(ir);
+      const T* row = p.u_sr_padded + usr_base_off + ir;
+      const T p0 = __ldg(row + 0);
+      const T p1 = __ldg(row + 1);
+      const T p2 = __ldg(row + 2);
+      const T p3 = __ldg(row + 3);
+      const T c1 = T(0.5) * (p2 - p0);
+      const T c2 = p0 - T(2.5) * p1 + T(2.0) * p2 - T(0.5) * p3;
+      const T c3 = T(0.5) * (p3 - p0) + T(1.5) * (p1 - p2);
+      v_pair += ((c3 * t + c2) * t + c1) * t + p1;
+    }
+
+    v_lane += static_cast<double>(v_pair);
+  }
+
+  // 2. Outer O(1) far-environment macro-grid (trilinear):
+  if (p.macro_v != nullptr) {
+    const int m_sy = p.mz;
+    const int m_sx = p.my * p.mz;
+    const double hi_mx = static_cast<double>(p.mx - 1);
+    const double hi_my = static_cast<double>(p.my - 1);
+    const double hi_mz = static_cast<double>(p.mz - 1);
+    for (int ie = lane; ie < ne; ie += 32) {
+      double uxd = (static_cast<double>(s_R[3 * ie + 0]) - p.m_ox) * p.m_inv_sx;
+      double uyd = (static_cast<double>(s_R[3 * ie + 1]) - p.m_oy) * p.m_inv_sy;
+      double uzd = (static_cast<double>(s_R[3 * ie + 2]) - p.m_oz) * p.m_inv_sz;
+      uxd = uxd < 0.0 ? 0.0 : (uxd > hi_mx ? hi_mx : uxd);
+      uyd = uyd < 0.0 ? 0.0 : (uyd > hi_my ? hi_my : uyd);
+      uzd = uzd < 0.0 ? 0.0 : (uzd > hi_mz ? hi_mz : uzd);
+      int i0 = static_cast<int>(uxd);
+      int j0 = static_cast<int>(uyd);
+      int k0 = static_cast<int>(uzd);
+      if (i0 > p.mx - 2) i0 = p.mx - 2;
+      if (j0 > p.my - 2) j0 = p.my - 2;
+      if (k0 > p.mz - 2) k0 = p.mz - 2;
+      const T tx = static_cast<T>(uxd - static_cast<double>(i0));
+      const T ty = static_cast<T>(uyd - static_cast<double>(j0));
+      const T tz = static_cast<T>(uzd - static_cast<double>(k0));
+      const int off = i0 * m_sx + j0 * m_sy + k0;
+      const T v000 = __ldg(p.macro_v + off);
+      const T v001 = __ldg(p.macro_v + off + 1);
+      const T v010 = __ldg(p.macro_v + off + m_sy);
+      const T v011 = __ldg(p.macro_v + off + m_sy + 1);
+      const T v100 = __ldg(p.macro_v + off + m_sx);
+      const T v101 = __ldg(p.macro_v + off + m_sx + 1);
+      const T v110 = __ldg(p.macro_v + off + m_sx + m_sy);
+      const T v111 = __ldg(p.macro_v + off + m_sx + m_sy + 1);
+      const T c00 = v000 + tz * (v001 - v000);
+      const T c01 = v010 + tz * (v011 - v010);
+      const T c10 = v100 + tz * (v101 - v100);
+      const T c11 = v110 + tz * (v111 - v110);
+      const T y0 = c00 + ty * (c01 - c00);
+      const T y1 = c10 + ty * (c11 - c10);
+      v_lane += static_cast<double>(y0 + tx * (y1 - y0));
+    }
+  }
+
+  // 3. C^2 quintic box taper * 64-tap Tricubic B-spline residual:
+  if (p.bspline_alpha != nullptr) {
+    const int sy = p.nz;
+    const int sx = p.ny * p.nz;
+    const double up_x = static_cast<double>(p.nx - 2);
+    const double up_y = static_cast<double>(p.ny - 2);
+    const double up_z = static_cast<double>(p.nz - 2);
+
+    for (int ie = lane; ie < ne; ie += 32) {
+      const double uxd = (static_cast<double>(s_R[3 * ie + 0]) - p.ox) * p.inv_sx;
+      const double uyd = (static_cast<double>(s_R[3 * ie + 1]) - p.oy) * p.inv_sy;
+      const double uzd = (static_cast<double>(s_R[3 * ie + 2]) - p.oz) * p.inv_sz;
+
+      T w_box = T(0);
+      if (p.has_taper) {
+        const T dx_m = static_cast<T>((uxd - 1.0 < up_x - uxd) ? (uxd - 1.0) : (up_x - uxd));
+        const T dy_m = static_cast<T>((uyd - 1.0 < up_y - uyd) ? (uyd - 1.0) : (up_y - uyd));
+        const T dz_m = static_cast<T>((uzd - 1.0 < up_z - uzd) ? (uzd - 1.0) : (up_z - uzd));
+        w_box = quintic_s5_dev(dx_m * p.inv_tap_x) *
+                quintic_s5_dev(dy_m * p.inv_tap_y) *
+                quintic_s5_dev(dz_m * p.inv_tap_z);
+      } else if (uxd >= 1.0 && uxd <= up_x && uyd >= 1.0 && uyd <= up_y && uzd >= 1.0 &&
+                 uzd <= up_z) {
+        w_box = T(1);
+      }
+
+      if (w_box > T(0)) {
+        int ix = static_cast<int>(floor(uxd));
+        int iy = static_cast<int>(floor(uyd));
+        int iz = static_cast<int>(floor(uzd));
+        if (ix < 1) ix = 1;
+        if (ix > p.nx - 3) ix = p.nx - 3;
+        if (iy < 1) iy = 1;
+        if (iy > p.ny - 3) iy = p.ny - 3;
+        if (iz < 1) iz = 1;
+        if (iz > p.nz - 3) iz = p.nz - 3;
+
+        auto bw = [](T t, T w[4]) {
+          if (t < T(0)) t = T(0);
+          if (t > T(1)) t = T(1);
+          const T om = T(1) - t;
+          constexpr T kSixth = static_cast<T>(1.0 / 6.0);
+          if constexpr (std::is_same_v<T, float>) {
+            w[0] = (om * om * om) * kSixth;
+            w[1] = fmaf(t * t, fmaf(3.0f, t, -6.0f), 4.0f) * kSixth;
+            w[2] = fmaf(t, fmaf(t, fmaf(-3.0f, t, 3.0f), 3.0f), 1.0f) * kSixth;
+            w[3] = (t * t * t) * kSixth;
+          } else {
+            const T t2 = t * t;
+            const T t3 = t2 * t;
+            w[0] = (om * om * om) * kSixth;
+            w[1] = (T(3) * t3 - T(6) * t2 + T(4)) * kSixth;
+            w[2] = (T(-3) * t3 + T(3) * t2 + T(3) * t + T(1)) * kSixth;
+            w[3] = t3 * kSixth;
+          }
+        };
+
+        T bx[4], by[4], bz[4];
+        bw(static_cast<T>(uxd - static_cast<double>(ix)), bx);
+        bw(static_cast<T>(uyd - static_cast<double>(iy)), by);
+        bw(static_cast<T>(uzd - static_cast<double>(iz)), bz);
+
+        const T* coeffs =
+            (p.bspline_beta != nullptr && ie >= p.n_alpha) ? p.bspline_beta : p.bspline_alpha;
+
+        T dv = T(0);
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+          T acc_y = T(0);
+          const int base_x = (ix - 1 + a) * sx;
+#pragma unroll
+          for (int b = 0; b < 4; ++b) {
+            const T* ptr = coeffs + base_x + (iy - 1 + b) * sy + (iz - 1);
+            if constexpr (std::is_same_v<T, float>) {
+              const float acc_z =
+                  fmaf(bz[3], __ldg(ptr + 3),
+                       fmaf(bz[2], __ldg(ptr + 2),
+                            fmaf(bz[1], __ldg(ptr + 1), bz[0] * __ldg(ptr + 0))));
+              acc_y = fmaf(by[b], acc_z, acc_y);
+            } else {
+              const T acc_z = bz[0] * __ldg(ptr + 0) + bz[1] * __ldg(ptr + 1) +
+                              bz[2] * __ldg(ptr + 2) + bz[3] * __ldg(ptr + 3);
+              acc_y += by[b] * acc_z;
+            }
+          }
+          if constexpr (std::is_same_v<T, float>) {
+            dv = fmaf(bx[a], acc_y, dv);
+          } else {
+            dv += bx[a] * acc_y;
+          }
+        }
+        v_lane += static_cast<double>(w_box * dv);
+      }
+    }
+  }
+
+  const double v_elec = warp_sum_f64(v_lane);
+  if (lane == 0) {
+    write_or_accum_fde_dev(warp_id, v_elec + p.const_energy, accumulate,
+                           v_f64_inout, v_t_inout, v_ei_t_inout);
+  }
+}
+
+__device__ __forceinline__ double damped_field_scale_f64_dev(double r2, double a_damp) {
+  if (a_damp <= 0.0) {
+    const double r = fmax(sqrt(r2), 1e-4);
+    return 1.0 / (r * r * r);
+  }
+  const double r = sqrt(r2);
+  const double u = a_damp * r;
+  if (u < 0.5) {
+    constexpr double c[13] = {
+        1.0 / 6.0, -1.0 / 8.0, 1.0 / 20.0, -1.0 / 72.0, 1.0 / 336.0,
+        -1.0 / 1920.0, 1.0 / 12960.0, -1.0 / 100800.0, 1.0 / 887040.0,
+        -1.0 / 8709120.0, 1.0 / 94348800.0, -1.0 / 1117670400.0, 1.0 / 14370048000.0};
+    double poly = c[12];
+#pragma unroll
+    for (int k = 11; k >= 0; --k) poly = fma(poly, u, c[k]);
+    return (a_damp * a_damp * a_damp) * poly;
+  }
+  const double fd = 1.0 - exp(-u) * (1.0 + u + 0.5 * u * u);
+  return fd / (r * r2);
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 4) void fde_polarizable_potential_kernel(
+    std::size_t B,
+    int ne,
+    bool use_smem,
+    const T* __restrict__ R_b_x_d,
+    DevFDEPolParams p,
+    bool accumulate,
+    double* __restrict__ v_f64_inout,
+    T* __restrict__ v_t_inout,
+    T* __restrict__ v_ei_t_inout) {
+  extern __shared__ char fde_smem_raw[];
+  const std::size_t global_tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t warp_id = global_tid >> 5;
+  const int warp_in_block = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  if (warp_id >= B) return;
+
+  const T* Rw = R_b_x_d + warp_id * static_cast<std::size_t>(3 * ne);
+  const T* s_R = Rw;
+  if (use_smem) {
+    T* sm_w = reinterpret_cast<T*>(fde_smem_raw) + warp_in_block * (3 * ne);
+    for (int k = lane; k < 3 * ne; k += 32) sm_w[k] = Rw[k];
+    __syncwarp();
+    s_R = sm_w;
+  }
+
+  double v_lane = 0.0;
+  for (int b = lane; b < p.n_pol; b += 32) {
+    const double rbx = __ldg(p.coords + 3 * b + 0);
+    const double rby = __ldg(p.coords + 3 * b + 1);
+    const double rbz = __ldg(p.coords + 3 * b + 2);
+    double ex = (p.E_nuc != nullptr) ? __ldg(p.E_nuc + 3 * b + 0) : 0.0;
+    double ey = (p.E_nuc != nullptr) ? __ldg(p.E_nuc + 3 * b + 1) : 0.0;
+    double ez = (p.E_nuc != nullptr) ? __ldg(p.E_nuc + 3 * b + 2) : 0.0;
+
+    for (int ie = 0; ie < ne; ++ie) {
+      const double dx = rbx - static_cast<double>(s_R[3 * ie + 0]);
+      const double dy = rby - static_cast<double>(s_R[3 * ie + 1]);
+      const double dz = rbz - static_cast<double>(s_R[3 * ie + 2]);
+      const double sc = damped_field_scale_f64_dev(dx * dx + dy * dy + dz * dz, p.thole_a);
+      ex -= dx * sc;
+      ey -= dy * sc;
+      ez -= dz * sc;
+    }
+
+    const double mux = __ldg(p.mu_ind + 3 * b + 0);
+    const double muy = __ldg(p.mu_ind + 3 * b + 1);
+    const double muz = __ldg(p.mu_ind + 3 * b + 2);
+    v_lane -= (mux * ex + muy * ey + muz * ez);
+
+    if (p.cp_factor != 0.0) {
+      const double emx = (p.E_mean != nullptr) ? __ldg(p.E_mean + 3 * b + 0) : 0.0;
+      const double emy = (p.E_mean != nullptr) ? __ldg(p.E_mean + 3 * b + 1) : 0.0;
+      const double emz = (p.E_mean != nullptr) ? __ldg(p.E_mean + 3 * b + 2) : 0.0;
+      const double dex = ex - emx;
+      const double dey = ey - emy;
+      const double dez = ez - emz;
+      v_lane -= 0.5 * p.cp_factor * __ldg(p.alpha + b) * (dex * dex + dey * dey + dez * dez);
+    }
+  }
+
+  const double v_pol = warp_sum_f64(v_lane) + p.self_energy;
+  if (lane == 0) {
+    write_or_accum_fde_dev(warp_id, v_pol, accumulate, v_f64_inout, v_t_inout, v_ei_t_inout);
   }
 }
 
@@ -2720,13 +3201,7 @@ struct ExtractedHamTables {
   std::vector<double> nl_shifts;
 
   bool fde_enabled = false;
-  std::array<int, 3> fde_grid_shape{0, 0, 0};
-  std::array<double, 3> fde_box_origin{0.0, 0.0, 0.0};
-  std::array<double, 3> fde_spacings{1.0, 1.0, 1.0};
-  double fde_const_energy = 0.0;
-  std::vector<double> fde_v_emb_3d;
-  std::vector<double> fde_r_atoms_B;
-  std::vector<double> fde_q_eff_B;
+  ham::FDEPotentialSpec fde_spec{};
 
   bool zora_active = false;
   int zora_potential_kind = 0;
@@ -2746,8 +3221,357 @@ ExtractedHamTables* make_extracted_from_pp(const SystemSpec& sys,
                                            const std::vector<std::string>& pp_symbols);
 ExtractedHamTables* make_extracted_from_eval(const ham::LocalEnergyEvaluator& cpu_eval);
 void free_extracted_tables(ExtractedHamTables* p) noexcept;
+void update_erased_cpu_eval_fde(std::shared_ptr<void>& cpu_eval_erased,
+                                const ham::FDEPotentialSpec& spec);
 
 }  // namespace detail
+
+namespace {
+
+template <typename T>
+struct DevFDEState {
+  bool enabled = false;
+  bool smooth_enabled = false;
+  bool has_grid = false;
+  bool has_spin = false;
+  bool has_macro = false;
+  bool has_pol = false;
+  int default_n_alpha = -1;
+  double const_energy = 0.0;
+
+  std::array<int, 3> grid_shape{0, 0, 0};
+  std::array<double, 3> box_origin{0.0, 0.0, 0.0};
+  std::array<double, 3> spacings{1.0, 1.0, 1.0};
+  double taper_margin_bohr = 0.85;
+  double omega_split = 1.2;
+
+  // Legacy trilinear + far-field buffers
+  int n_atoms_B = 0;
+  DeviceBuffer<double> d_v_emb_alpha;
+  DeviceBuffer<double> d_v_emb_beta;
+  DeviceBuffer<double> d_r_atoms_B;
+  DeviceBuffer<double> d_q_eff_B;
+
+  // Smooth B-spline + near-atom + macro-grid buffers (type T: float in FP32 -> 449 KB L2!)
+  DeviceBuffer<T> d_bspline_alpha;
+  DeviceBuffer<T> d_bspline_beta;
+  int n_near_B = 0;
+  bool has_near_mu_or_beta_usr = false;
+  DeviceBuffer<T> d_near_rq4;
+  DeviceBuffer<T> d_near_zrc4;
+  DeviceBuffer<T> d_near_mu4;
+  int u_sr_knots = 0;
+  DeviceBuffer<T> d_u_sr_padded;
+
+  std::array<int, 3> macro_shape{0, 0, 0};
+  std::array<double, 3> macro_origin{0.0, 0.0, 0.0};
+  std::array<double, 3> macro_spacings{1.0, 1.0, 1.0};
+  DeviceBuffer<T> d_macro_v;
+
+  // Mutual Polarizable Embedding + Casimir-Polder buffers
+  int n_pol = 0;
+  bool has_pol_e_mean = false;
+  double pol_thole_a = 2.10;
+  double pol_cp_factor = 0.0;
+  double pol_self_energy = 0.0;
+  DeviceBuffer<double> d_pol_coords;
+  DeviceBuffer<double> d_pol_alpha;
+  DeviceBuffer<double> d_pol_mu_ind;
+  DeviceBuffer<double> d_pol_E_mean;
+  DeviceBuffer<double> d_pol_E_nuc;
+
+  static void upload_vec_as_t(const std::vector<double>& src,
+                              DeviceBuffer<T>& dst,
+                              cudaStream_t stream) {
+    if (src.empty()) return;
+    if constexpr (std::is_same_v<T, double>) {
+      dst.upload(src.data(), src.size(), stream);
+    } else {
+      std::vector<float> tmp(src.size());
+      for (std::size_t i = 0; i < src.size(); ++i) {
+        tmp[i] = static_cast<float>(src[i]);
+      }
+      dst.upload(tmp.data(), tmp.size(), stream);
+    }
+  }
+
+  void upload(const ham::FDEPotentialSpec& spec,
+              const SystemSpec* sys_A,
+              cudaStream_t stream = nullptr) {
+    const ham::FDEEvaluator host_eval =
+        (sys_A != nullptr) ? ham::FDEEvaluator(spec, *sys_A) : ham::FDEEvaluator(spec);
+    if (!host_eval.active()) {
+      enabled = false;
+      return;
+    }
+
+    enabled = true;
+    smooth_enabled = spec.smooth_enabled;
+    has_spin = spec.has_spin_potential();
+    default_n_alpha = (spec.n_alpha >= 0) ? spec.n_alpha : (sys_A != nullptr ? sys_A->nspins[0] : -1);
+    const_energy = spec.const_energy;
+    grid_shape = spec.grid_shape;
+    box_origin = spec.box_origin;
+    spacings = spec.spacings;
+    taper_margin_bohr = spec.taper_margin_bohr;
+    omega_split = spec.omega_split;
+
+    if (smooth_enabled) {
+      has_grid = !spec.bspline_coeffs_3d.empty();
+      if (has_grid) {
+        upload_vec_as_t(spec.bspline_coeffs_3d, d_bspline_alpha, stream);
+        if (!spec.bspline_coeffs_beta_3d.empty()) {
+          upload_vec_as_t(spec.bspline_coeffs_beta_3d, d_bspline_beta, stream);
+        }
+      }
+
+      n_near_B = static_cast<int>(spec.near_Z_B.size());
+      const auto& pad_a = host_eval.u_sr_padded_alpha();
+      const auto& pad_b = host_eval.u_sr_padded_beta();
+      const auto& inv_drs = host_eval.u_sr_inv_dr();
+      const auto& sp_idx = host_eval.resolved_species_idx();
+      u_sr_knots = spec.u_sr_n_knots;
+      const int pad_cols = (u_sr_knots >= 2) ? (u_sr_knots + 3) : 0;
+
+      if (!pad_a.empty()) {
+        std::vector<double> combined_usr = pad_a;
+        if (!pad_b.empty()) {
+          combined_usr.insert(combined_usr.end(), pad_b.begin(), pad_b.end());
+        }
+        upload_vec_as_t(combined_usr, d_u_sr_padded, stream);
+      }
+
+      has_near_mu_or_beta_usr = !spec.near_mu_cons.empty() || !pad_b.empty();
+      if (n_near_B > 0) {
+        std::vector<T> h_rq4(static_cast<std::size_t>(4 * n_near_B), T(0));
+        std::vector<T> h_zrc4(static_cast<std::size_t>(4 * n_near_B), T(0));
+        std::vector<T> h_mu4;
+        if (has_near_mu_or_beta_usr) {
+          h_mu4.assign(static_cast<std::size_t>(4 * n_near_B), T(0));
+        }
+
+        const int beta_base_off = static_cast<int>(pad_a.size());
+        for (int b = 0; b < n_near_B; ++b) {
+          h_rq4[4 * b + 0] = static_cast<T>(spec.near_r_B[3 * b + 0]);
+          h_rq4[4 * b + 1] = static_cast<T>(spec.near_r_B[3 * b + 1]);
+          h_rq4[4 * b + 2] = static_cast<T>(spec.near_r_B[3 * b + 2]);
+          h_rq4[4 * b + 3] = static_cast<T>(spec.near_q_cons[b]);
+
+          const int sp = (b < static_cast<int>(sp_idx.size())) ? sp_idx[b] : -1;
+          double rc = 0.0;
+          double idr = 0.0;
+          int off_a = -1;
+          int off_b = -1;
+          if (sp >= 0 && !pad_a.empty() && pad_cols > 0) {
+            rc = spec.u_sr_r_cut[static_cast<std::size_t>(sp)];
+            idr = inv_drs[static_cast<std::size_t>(sp)];
+            off_a = sp * pad_cols;
+            if (!pad_b.empty()) {
+              off_b = beta_base_off + sp * pad_cols;
+            }
+          }
+          h_zrc4[4 * b + 0] = static_cast<T>(spec.near_Z_B[b]);
+          h_zrc4[4 * b + 1] = static_cast<T>(rc);
+          h_zrc4[4 * b + 2] = static_cast<T>(idr);
+          h_zrc4[4 * b + 3] = static_cast<T>(off_a);
+
+          if (has_near_mu_or_beta_usr) {
+            if (!spec.near_mu_cons.empty()) {
+              h_mu4[4 * b + 0] = static_cast<T>(spec.near_mu_cons[3 * b + 0]);
+              h_mu4[4 * b + 1] = static_cast<T>(spec.near_mu_cons[3 * b + 1]);
+              h_mu4[4 * b + 2] = static_cast<T>(spec.near_mu_cons[3 * b + 2]);
+            }
+            h_mu4[4 * b + 3] = static_cast<T>(off_b);
+          }
+        }
+        d_near_rq4.upload(h_rq4.data(), h_rq4.size(), stream);
+        d_near_zrc4.upload(h_zrc4.data(), h_zrc4.size(), stream);
+        if (has_near_mu_or_beta_usr) {
+          d_near_mu4.upload(h_mu4.data(), h_mu4.size(), stream);
+        }
+      }
+
+      has_macro = spec.has_macro_grid();
+      macro_shape = spec.macro_grid_shape;
+      macro_origin = spec.macro_origin;
+      macro_spacings = spec.macro_spacings;
+      if (has_macro) {
+        upload_vec_as_t(spec.macro_v_3d, d_macro_v, stream);
+      }
+    } else {
+      has_grid = !spec.v_emb_3d.empty();
+      n_atoms_B = static_cast<int>(spec.q_eff_B.size());
+      if (has_grid) {
+        d_v_emb_alpha.upload(spec.v_emb_3d.data(), spec.v_emb_3d.size(), stream);
+        if (!spec.v_emb_beta_3d.empty()) {
+          d_v_emb_beta.upload(spec.v_emb_beta_3d.data(), spec.v_emb_beta_3d.size(), stream);
+        }
+      }
+      if (n_atoms_B > 0) {
+        d_r_atoms_B.upload(spec.r_atoms_B.data(), spec.r_atoms_B.size(), stream);
+        d_q_eff_B.upload(spec.q_eff_B.data(), spec.q_eff_B.size(), stream);
+      }
+    }
+
+    has_pol = spec.has_polarizable();
+    if (has_pol) {
+      n_pol = static_cast<int>(spec.pol_alpha.size());
+      has_pol_e_mean = !spec.pol_E_mean.empty();
+      pol_thole_a = spec.pol_thole_a;
+      pol_cp_factor = spec.pol_cp_factor;
+      pol_self_energy = spec.pol_self_energy;
+      d_pol_coords.upload(spec.pol_coords.data(), spec.pol_coords.size(), stream);
+      d_pol_alpha.upload(spec.pol_alpha.data(), spec.pol_alpha.size(), stream);
+      d_pol_mu_ind.upload(spec.pol_mu_induced_mean.data(), spec.pol_mu_induced_mean.size(), stream);
+      if (has_pol_e_mean) {
+        d_pol_E_mean.upload(spec.pol_E_mean.data(), spec.pol_E_mean.size(), stream);
+      }
+      const auto& enuc = host_eval.pol_E_nuc();
+      if (!enuc.empty()) {
+        d_pol_E_nuc.upload(enuc.data(), enuc.size(), stream);
+      }
+    } else {
+      n_pol = 0;
+    }
+  }
+
+  void eval(CudaContext& ctx,
+            std::size_t B,
+            int ne,
+            const T* d_R_b_x_d,
+            bool include_const_energy,
+            bool accumulate,
+            double* d_v_f64_inout,
+            T* d_v_t_inout,
+            T* d_v_ei_t_inout,
+            int n_alpha_override = -1) const {
+    if (B == 0) return;
+    if (!enabled) {
+      if (!accumulate) {
+        if (d_v_f64_inout != nullptr) {
+          FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_f64_inout, 0, B * sizeof(double), ctx.stream()));
+        }
+        if (d_v_t_inout != nullptr) {
+          FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_t_inout, 0, B * sizeof(T), ctx.stream()));
+        }
+        if (d_v_ei_t_inout != nullptr) {
+          FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_ei_t_inout, 0, B * sizeof(T), ctx.stream()));
+        }
+      }
+      return;
+    }
+
+    int na_eff = ne;
+    if (has_spin) {
+      if (n_alpha_override >= 0) {
+        na_eff = n_alpha_override;
+      } else if (default_n_alpha >= 0) {
+        na_eff = default_n_alpha;
+      } else {
+        na_eff = ne / 2;
+      }
+    }
+
+    DeviceArenaScope scope(ctx.arena());
+    double* v64_ptr = d_v_f64_inout;
+    if (has_pol && v64_ptr == nullptr && d_v_t_inout != nullptr && !accumulate) {
+      v64_ptr = ctx.arena().alloc<double>(B);
+    }
+
+    constexpr unsigned int kThreads = 256;
+    const unsigned int blocks = static_cast<unsigned int>((B * 32ULL + kThreads - 1) / kThreads);
+    const bool use_smem = (ne > 0 && ne <= 96);
+    const std::size_t smem_bytes =
+        use_smem ? (8ULL * 3ULL * static_cast<std::size_t>(ne) * sizeof(T)) : 0ULL;
+    const double c_e = include_const_energy ? const_energy : 0.0;
+
+    if (smooth_enabled) {
+      DevFDESmoothParams<T> p{};
+      p.n_alpha = na_eff;
+      p.nx = grid_shape[0];
+      p.ny = grid_shape[1];
+      p.nz = grid_shape[2];
+      p.ox = box_origin[0];
+      p.oy = box_origin[1];
+      p.oz = box_origin[2];
+      p.inv_sx = has_grid ? (1.0 / spacings[0]) : 1.0;
+      p.inv_sy = has_grid ? (1.0 / spacings[1]) : 1.0;
+      p.inv_sz = has_grid ? (1.0 / spacings[2]) : 1.0;
+      p.has_taper = (taper_margin_bohr > 0.0);
+      p.inv_tap_x = p.has_taper ? static_cast<T>(spacings[0] / taper_margin_bohr) : T(0);
+      p.inv_tap_y = p.has_taper ? static_cast<T>(spacings[1] / taper_margin_bohr) : T(0);
+      p.inv_tap_z = p.has_taper ? static_cast<T>(spacings[2] / taper_margin_bohr) : T(0);
+      p.bspline_alpha = has_grid ? d_bspline_alpha.data() : nullptr;
+      p.bspline_beta =
+          (has_grid && !spec_empty_buf(d_bspline_beta)) ? d_bspline_beta.data() : nullptr;
+
+      p.n_near_B = n_near_B;
+      p.omega = static_cast<T>(omega_split);
+      p.near_rq4 = (n_near_B > 0) ? d_near_rq4.data() : nullptr;
+      p.near_zrc4 = (n_near_B > 0) ? d_near_zrc4.data() : nullptr;
+      p.near_mu4 = (n_near_B > 0 && has_near_mu_or_beta_usr) ? d_near_mu4.data() : nullptr;
+      p.u_sr_knots = u_sr_knots;
+      p.u_sr_padded = !spec_empty_buf(d_u_sr_padded) ? d_u_sr_padded.data() : nullptr;
+
+      p.mx = macro_shape[0];
+      p.my = macro_shape[1];
+      p.mz = macro_shape[2];
+      p.m_ox = macro_origin[0];
+      p.m_oy = macro_origin[1];
+      p.m_oz = macro_origin[2];
+      p.m_inv_sx = has_macro ? (1.0 / macro_spacings[0]) : 1.0;
+      p.m_inv_sy = has_macro ? (1.0 / macro_spacings[1]) : 1.0;
+      p.m_inv_sz = has_macro ? (1.0 / macro_spacings[2]) : 1.0;
+      p.macro_v = has_macro ? d_macro_v.data() : nullptr;
+      p.const_energy = c_e;
+
+      fde_smooth_bspline_kernel<T><<<blocks, kThreads, smem_bytes, ctx.stream()>>>(
+          B, ne, use_smem, d_R_b_x_d, p, accumulate, v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+    } else if (has_grid || n_atoms_B > 0) {
+      const double* beta_ptr = !spec_empty_buf(d_v_emb_beta) ? d_v_emb_beta.data() : nullptr;
+      fde_local_potential_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
+          B, ne, na_eff, d_R_b_x_d,
+          grid_shape[0], grid_shape[1], grid_shape[2],
+          box_origin[0], box_origin[1], box_origin[2],
+          spacings[0], spacings[1], spacings[2],
+          has_grid ? d_v_emb_alpha.data() : nullptr,
+          has_grid ? beta_ptr : nullptr,
+          n_atoms_B,
+          (n_atoms_B > 0) ? d_r_atoms_B.data() : nullptr,
+          (n_atoms_B > 0) ? d_q_eff_B.data() : nullptr,
+          c_e, accumulate, v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+    } else {
+      const unsigned int c_blocks = static_cast<unsigned int>((B + kThreads - 1) / kThreads);
+      fde_const_only_kernel<T><<<c_blocks, kThreads, 0, ctx.stream()>>>(
+          B, c_e, accumulate, v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+    }
+
+    if (has_pol && n_pol > 0) {
+      DevFDEPolParams pp{};
+      pp.n_pol = n_pol;
+      pp.thole_a = pol_thole_a;
+      pp.cp_factor = pol_cp_factor;
+      pp.self_energy = pol_self_energy;
+      pp.coords = d_pol_coords.data();
+      pp.alpha = d_pol_alpha.data();
+      pp.mu_ind = d_pol_mu_ind.data();
+      pp.E_mean = has_pol_e_mean ? d_pol_E_mean.data() : nullptr;
+      pp.E_nuc = !spec_empty_buf(d_pol_E_nuc) ? d_pol_E_nuc.data() : nullptr;
+
+      fde_polarizable_potential_kernel<T><<<blocks, kThreads, smem_bytes, ctx.stream()>>>(
+          B, ne, use_smem, d_R_b_x_d, pp, /*accumulate=*/true,
+          v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+    }
+  }
+
+ private:
+  template <typename U>
+  static bool spec_empty_buf(const DeviceBuffer<U>& b) noexcept {
+    return b.size() == 0;
+  }
+};
+
+}  // namespace
 
 // =============================================================================
 // `GpuLocalEnergy<T>` Implementation
@@ -2829,15 +3653,7 @@ struct GpuLocalEnergy<T>::Impl {
   DeviceBuffer<double> d_nl_shifts;
 
   // Frozen Density Embedding (FDE)
-  bool fde_enabled = false;
-  std::array<int, 3> fde_grid_shape{0, 0, 0};
-  std::array<double, 3> fde_box_origin{0.0, 0.0, 0.0};
-  std::array<double, 3> fde_spacings{1.0, 1.0, 1.0};
-  double fde_const_energy = 0.0;
-  int fde_n_atoms_B = 0;
-  DeviceBuffer<double> d_fde_v_emb_;
-  DeviceBuffer<double> d_fde_r_atoms_B_;
-  DeviceBuffer<double> d_fde_q_eff_B_;
+  DevFDEState<T> fde;
 
   // Relativistic ZORA
   bool zora_active = false;
@@ -2934,7 +3750,7 @@ bool GpuLocalEnergy<T>::has_nonlocal_ecp() const noexcept {
 
 template <typename T>
 bool GpuLocalEnergy<T>::has_fde() const noexcept {
-  return impl_->fde_enabled;
+  return impl_->fde.enabled;
 }
 
 template <typename T>
@@ -3072,20 +3888,8 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
   if (!ex.quad_weights.empty()) impl_->d_quad_weights.upload(ex.quad_weights.data(), ex.quad_weights.size());
   if (!ex.nl_shifts.empty()) impl_->d_nl_shifts.upload(ex.nl_shifts.data(), ex.nl_shifts.size());
 
-  impl_->fde_enabled = ex.fde_enabled;
-  impl_->fde_grid_shape = ex.fde_grid_shape;
-  impl_->fde_box_origin = ex.fde_box_origin;
-  impl_->fde_spacings = ex.fde_spacings;
-  impl_->fde_const_energy = ex.fde_const_energy;
-  impl_->fde_n_atoms_B = static_cast<int>(ex.fde_q_eff_B.size());
-  if (!ex.fde_v_emb_3d.empty()) {
-    impl_->d_fde_v_emb_.upload(ex.fde_v_emb_3d.data(), ex.fde_v_emb_3d.size());
-  }
-  if (!ex.fde_r_atoms_B.empty()) {
-    impl_->d_fde_r_atoms_B_.upload(ex.fde_r_atoms_B.data(), ex.fde_r_atoms_B.size());
-  }
-  if (!ex.fde_q_eff_B.empty()) {
-    impl_->d_fde_q_eff_B_.upload(ex.fde_q_eff_B.data(), ex.fde_q_eff_B.size());
+  if (ex.fde_enabled) {
+    impl_->fde.upload(ex.fde_spec, &impl_->eff_sys);
   }
 
   impl_->zora_active = ex.zora_active;
@@ -3102,6 +3906,26 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
 }
 
 template <typename T>
+void GpuLocalEnergy<T>::update_fde(CudaContext& ctx, const ham::FDEPotentialSpec& spec) {
+  if (impl_->pbc_enabled && spec.enabled()) {
+    throw std::invalid_argument(
+        "GpuLocalEnergy::update_fde: FDE embedding potential is only supported for OBC (!pbc.enabled)");
+  }
+  detail::update_erased_cpu_eval_fde(impl_->cpu_eval_erased, spec);
+  impl_->fde.upload(spec, &impl_->eff_sys, ctx.stream());
+}
+
+template <typename T>
+void GpuLocalEnergy<T>::update_fde(const ham::FDEPotentialSpec& spec) {
+  if (impl_->pbc_enabled && spec.enabled()) {
+    throw std::invalid_argument(
+        "GpuLocalEnergy::update_fde: FDE embedding potential is only supported for OBC (!pbc.enabled)");
+  }
+  detail::update_erased_cpu_eval_fde(impl_->cpu_eval_erased, spec);
+  impl_->fde.upload(spec, &impl_->eff_sys, nullptr);
+}
+
+template <typename T>
 void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
                                                     std::size_t batch_size,
                                                     const T* d_R_b_x_d,
@@ -3115,7 +3939,7 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
   if (!impl_->pbc_enabled) {
     DeviceArenaScope scope(ctx.arena());
     double* d_v_tot_f64 =
-        (impl_->fde_enabled && d_v_local_total_out != nullptr) ? ctx.arena().alloc<double>(batch_size) : nullptr;
+        (impl_->fde.enabled && d_v_local_total_out != nullptr) ? ctx.arena().alloc<double>(batch_size) : nullptr;
     const std::size_t smem_need =
         4 * static_cast<std::size_t>(std::max(impl_->na, 0)) * sizeof(double) +
         3 * static_cast<std::size_t>(std::max(impl_->ne, 0)) * sizeof(T);
@@ -3151,16 +3975,10 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
           impl_->v_ii_obc, d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
     }
-    if (impl_->fde_enabled) {
-      fde_local_potential_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
-          batch_size, impl_->ne, d_R_b_x_d,
-          impl_->fde_grid_shape[0], impl_->fde_grid_shape[1], impl_->fde_grid_shape[2],
-          impl_->fde_box_origin[0], impl_->fde_box_origin[1], impl_->fde_box_origin[2],
-          impl_->fde_spacings[0], impl_->fde_spacings[1], impl_->fde_spacings[2],
-          impl_->d_fde_v_emb_.data(), impl_->fde_n_atoms_B,
-          impl_->d_fde_r_atoms_B_.data(), impl_->d_fde_q_eff_B_.data(),
-          impl_->fde_const_energy, /*accumulate=*/true,
-          d_v_tot_f64, d_v_local_total_out, d_v_ei_out);
+    if (impl_->fde.enabled) {
+      impl_->fde.eval(ctx, batch_size, impl_->ne, d_R_b_x_d,
+                      /*include_const_energy=*/true, /*accumulate=*/true,
+                      d_v_tot_f64, d_v_local_total_out, d_v_ei_out);
     }
   } else {
     pbc_ewald_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
@@ -3185,23 +4003,12 @@ void GpuLocalEnergy<T>::eval_fde_batch(CudaContext& ctx,
                                        std::size_t batch_size,
                                        const T* d_R_b_x_d,
                                        T* d_v_fde_out,
-                                       bool include_const_energy) const {
+                                       bool include_const_energy,
+                                       int n_alpha_override) const {
   if (batch_size == 0 || d_v_fde_out == nullptr) return;
-  if (!impl_->fde_enabled) {
-    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_v_fde_out, 0, batch_size * sizeof(T), ctx.stream()));
-    return;
-  }
-  const unsigned int threads = 256;
-  const unsigned int blocks = static_cast<unsigned int>((batch_size * 32ULL + threads - 1) / threads);
-  const double c_e = include_const_energy ? impl_->fde_const_energy : 0.0;
-  fde_local_potential_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
-      batch_size, impl_->ne, d_R_b_x_d,
-      impl_->fde_grid_shape[0], impl_->fde_grid_shape[1], impl_->fde_grid_shape[2],
-      impl_->fde_box_origin[0], impl_->fde_box_origin[1], impl_->fde_box_origin[2],
-      impl_->fde_spacings[0], impl_->fde_spacings[1], impl_->fde_spacings[2],
-      impl_->d_fde_v_emb_.data(), impl_->fde_n_atoms_B,
-      impl_->d_fde_r_atoms_B_.data(), impl_->d_fde_q_eff_B_.data(),
-      c_e, /*accumulate=*/false, nullptr, d_v_fde_out, nullptr);
+  impl_->fde.eval(ctx, batch_size, impl_->ne, d_R_b_x_d,
+                  include_const_energy, /*accumulate=*/false,
+                  nullptr, d_v_fde_out, nullptr, n_alpha_override);
 }
 
 template <typename T>
@@ -3591,16 +4398,10 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
           impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
           impl_->v_ii_obc, d_v_loc_f64, nullptr, nullptr, nullptr);
-      if (impl_->fde_enabled) {
-        fde_local_potential_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
-            batch_size, impl_->ne, d_R_b_x_d,
-            impl_->fde_grid_shape[0], impl_->fde_grid_shape[1], impl_->fde_grid_shape[2],
-            impl_->fde_box_origin[0], impl_->fde_box_origin[1], impl_->fde_box_origin[2],
-            impl_->fde_spacings[0], impl_->fde_spacings[1], impl_->fde_spacings[2],
-            impl_->d_fde_v_emb_.data(), impl_->fde_n_atoms_B,
-            impl_->d_fde_r_atoms_B_.data(), impl_->d_fde_q_eff_B_.data(),
-            impl_->fde_const_energy, /*accumulate=*/true,
-            d_v_loc_f64, nullptr, nullptr);
+      if (impl_->fde.enabled) {
+        impl_->fde.eval(ctx, batch_size, impl_->ne, d_R_b_x_d,
+                        /*include_const_energy=*/true, /*accumulate=*/true,
+                        d_v_loc_f64, nullptr, nullptr);
       }
     } else {
       pbc_ewald_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
@@ -4072,7 +4873,8 @@ void eval_fde_electrons_batch_cuda(CudaContext& ctx,
                                    const T* d_R_b_x_d,
                                    const ham::FDEPotentialSpec& spec,
                                    T* d_v_fde_out,
-                                   bool include_const_energy) {
+                                   bool include_const_energy,
+                                   int n_alpha_override) {
   if (batch_size == 0 || d_v_fde_out == nullptr) return;
   spec.validate();
   if (!spec.enabled()) {
@@ -4080,36 +4882,12 @@ void eval_fde_electrons_batch_cuda(CudaContext& ctx,
     return;
   }
 
-  DeviceArenaScope scope(ctx.arena());
-  double* d_v_emb = ctx.arena().alloc<double>(spec.v_emb_3d.size());
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-      d_v_emb, spec.v_emb_3d.data(), spec.v_emb_3d.size() * sizeof(double),
-      cudaMemcpyHostToDevice, ctx.stream()));
-
-  const int n_b = static_cast<int>(spec.q_eff_B.size());
-  double* d_r_b = nullptr;
-  double* d_q_b = nullptr;
-  if (n_b > 0) {
-    d_r_b = ctx.arena().alloc<double>(spec.r_atoms_B.size());
-    d_q_b = ctx.arena().alloc<double>(spec.q_eff_B.size());
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-        d_r_b, spec.r_atoms_B.data(), spec.r_atoms_B.size() * sizeof(double),
-        cudaMemcpyHostToDevice, ctx.stream()));
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
-        d_q_b, spec.q_eff_B.data(), spec.q_eff_B.size() * sizeof(double),
-        cudaMemcpyHostToDevice, ctx.stream()));
-  }
-
-  const unsigned int threads = 256;
-  const unsigned int blocks = static_cast<unsigned int>((batch_size * 32ULL + threads - 1) / threads);
-  const double c_e = include_const_energy ? spec.const_energy : 0.0;
-  fde_local_potential_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
-      batch_size, static_cast<int>(num_electrons), d_R_b_x_d,
-      spec.grid_shape[0], spec.grid_shape[1], spec.grid_shape[2],
-      spec.box_origin[0], spec.box_origin[1], spec.box_origin[2],
-      spec.spacings[0], spec.spacings[1], spec.spacings[2],
-      d_v_emb, n_b, d_r_b, d_q_b,
-      c_e, /*accumulate=*/false, nullptr, d_v_fde_out, nullptr);
+  DevFDEState<T> tmp_state;
+  tmp_state.upload(spec, nullptr, ctx.stream());
+  tmp_state.eval(ctx, batch_size, static_cast<int>(num_electrons), d_R_b_x_d,
+                 include_const_energy, /*accumulate=*/false,
+                 nullptr, d_v_fde_out, nullptr, n_alpha_override);
+  ctx.synchronize();
 }
 
 // Explicit template instantiations (`float` & `double`)
@@ -4118,8 +4896,8 @@ template class GpuLocalEnergy<double>;
 template class GpuScfTarget<float>;
 template class GpuScfTarget<double>;
 template void eval_fde_electrons_batch_cuda<float>(
-    CudaContext&, std::size_t, std::size_t, const float*, const ham::FDEPotentialSpec&, float*, bool);
+    CudaContext&, std::size_t, std::size_t, const float*, const ham::FDEPotentialSpec&, float*, bool, int);
 template void eval_fde_electrons_batch_cuda<double>(
-    CudaContext&, std::size_t, std::size_t, const double*, const ham::FDEPotentialSpec&, double*, bool);
+    CudaContext&, std::size_t, std::size_t, const double*, const ham::FDEPotentialSpec&, double*, bool, int);
 
 }  // namespace ferminet::cuda

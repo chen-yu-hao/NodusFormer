@@ -115,8 +115,25 @@ const ElementInfo& element_by_z(int z) {
 }
 
 const ElementInfo& element_by_symbol(const std::string& symbol) {
+  std::string canon;
+  canon.reserve(symbol.size());
+  for (unsigned char ch : symbol) {
+    if (std::isalpha(ch)) {
+      canon.push_back(static_cast<char>(ch));
+    } else if (!canon.empty()) {
+      break;
+    }
+  }
+  if (!canon.empty()) {
+    canon[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(canon[0])));
+    for (std::size_t i = 1; i < canon.size(); ++i) {
+      canon[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(canon[i])));
+    }
+  } else {
+    canon = symbol;
+  }
   for (const auto& el : kElements) {
-    if (symbol == el.symbol) return el;
+    if (canon == el.symbol) return el;
   }
   throw std::invalid_argument("Unknown chemical element symbol: " + symbol);
 }
@@ -234,8 +251,14 @@ core::Tensor<double> init_electrons(const SystemSpec& sys,
       const ElementInfo& el = atom.atomic_number > 0
                                   ? element_by_z(atom.atomic_number)
                                   : element_by_symbol(atom.symbol);
-      const int core_half = atom.core_electrons / 2;
-      atom_spins.push_back({el.nalpha() - core_half, el.nbeta() - core_half});
+      const int val_z = static_cast<int>(std::llround(atom.charge));
+      int na_a = el.nalpha() - (atom.core_electrons / 2);
+      int nb_a = el.nbeta() - (atom.core_electrons - atom.core_electrons / 2);
+      if (na_a < 0 || nb_a < 0 || (na_a + nb_a) != val_z) {
+        na_a = (val_z + 1) / 2;
+        nb_a = val_z - na_a;
+      }
+      atom_spins.push_back({na_a, nb_a});
     }
 
     auto sum_spins = [&]() {

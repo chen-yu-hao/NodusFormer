@@ -827,12 +827,16 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
       .def(py::init([](const SystemSpec& sys, const std::string& pp_type, const std::string& quad_rule,
                        std::shared_ptr<cuda::CudaContext> ctx, int device_id,
                        const std::vector<std::string>& pp_symbols,
-                       std::optional<ham::FDEPotentialSpec> fde) {
+                       std::optional<ham::FDEPotentialSpec> fde,
+                       std::optional<std::unordered_map<std::string, ham::ECPAtomSpec>> custom_ecps,
+                       std::optional<std::unordered_map<std::string, std::string>> pp_per_element) {
              ham::HamiltonianOptions o;
              o.pp_type = pp_type;
              o.pp_symbols = pp_symbols;
              if (!quad_rule.empty()) o.pp_options.quad_rule = quad_rule;
              if (fde.has_value()) o.fde = std::move(fde);
+             if (custom_ecps.has_value()) o.custom_ecp_specs = std::move(*custom_ecps);
+             if (pp_per_element.has_value()) o.pp_per_element = std::move(*pp_per_element);
              auto h = std::make_shared<PyGpuLocalEnergy<T>>();
              h->ctx = ensure_ctx(std::move(ctx), device_id);
              h->ham = std::make_unique<cuda::GpuLocalEnergy<T>>(sys, o);
@@ -841,7 +845,9 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("system"), py::arg("pp_type") = "", py::arg("quad_rule") = "",
            py::arg("ctx") = nullptr, py::arg("device_id") = 0,
            py::arg("pp_symbols") = std::vector<std::string>{},
-           py::arg("fde") = std::nullopt)
+           py::arg("fde") = std::nullopt,
+           py::arg("custom_ecps") = std::nullopt,
+           py::arg("pp_per_element") = std::nullopt)
       .def(py::init([](const ham::LocalEnergyEvaluator& cpu_ham,
                        std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
              auto h = std::make_shared<PyGpuLocalEnergy<T>>();
@@ -855,6 +861,25 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
       .def_property_readonly("has_nonlocal_ecp", [](const PyGpuLocalEnergy<T>& h) { return h.ham->has_nonlocal_ecp(); })
       .def_property_readonly("has_metric_mass", [](const PyGpuLocalEnergy<T>& h) { return h.ham->has_metric_mass(); })
       .def_property_readonly("has_fde", [](const PyGpuLocalEnergy<T>& h) { return h.ham->has_fde(); })
+      .def("update_fde", [](PyGpuLocalEnergy<T>& h, const ham::FDEPotentialSpec& fde) {
+             py::gil_scoped_release nogil;
+             h.ham->update_fde(*h.ctx, fde);
+           }, py::arg("fde_spec"))
+      .def("eval_fde", [](const PyGpuLocalEnergy<T>& h, F64Array pos,
+                          bool include_const_energy, int n_alpha) {
+             const std::size_t D = h.ham->coord_dim();
+             const core::ConstMatrixView X = as_matrix(pos, D);
+             const std::size_t B = X.rows();
+             F64Array out(static_cast<py::ssize_t>(B));
+             if (B > 0) {
+               py::gil_scoped_release nogil;
+               cuda::DeviceBuffer<T> d_R(B * D), d_v(B);
+               upload_from_f64(*h.ctx, X.data(), B * D, d_R);
+               h.ham->eval_fde_batch(*h.ctx, B, d_R.data(), d_v.data(), include_const_energy, n_alpha);
+               download_to_f64(*h.ctx, d_v, B, out.mutable_data());
+             }
+             return out;
+           }, py::arg("positions"), py::arg("include_const_energy") = false, py::arg("n_alpha") = -1)
       .def("local_energy", [](const PyGpuLocalEnergy<T>& h, const PyGpuWavefunction<T>& w, F64Array pos,
                               std::uint64_t seed, std::uint64_t step) {
              const std::size_t D = h.ham->coord_dim();
@@ -1957,7 +1982,267 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            "Slater determinant on an arbitrary PySCF AOBasis (supports supermolecule nao_super > nao_A for FDE pretraining)")
       .def_property_readonly("basis", &ham::ScfWavefunction::basis, py::return_value_policy::copy);
 
+  // --------------------------------------------------------------------------- Custom ECPs & Link-Atom Pseudopotentials
+  py::class_<ham::ECPGaussianTerm>(m, "ECPGaussianTerm")
+      .def(py::init([](int l, int n, double alpha, double coeff) {
+             return ham::ECPGaussianTerm{l, n, alpha, coeff};
+           }),
+           py::arg("l") = -1, py::arg("n") = 2, py::arg("alpha") = 1.0, py::arg("coeff") = 0.0,
+           "Gaussian primitive coeff * r^(n - 2) * exp(-alpha * r^2) (l = -1 for local ul, l >= 0 for channel l)")
+      .def_readwrite("l", &ham::ECPGaussianTerm::l)
+      .def_readwrite("n", &ham::ECPGaussianTerm::n)
+      .def_readwrite("alpha", &ham::ECPGaussianTerm::alpha)
+      .def_readwrite("coeff", &ham::ECPGaussianTerm::coeff);
+
+  py::class_<ham::ECPAtomSpec>(m, "ECPAtomSpec")
+      .def(py::init([](const std::string& symbol, int core_electrons, std::vector<ham::ECPGaussianTerm> terms) {
+             return ham::ECPAtomSpec{symbol, core_electrons, std::move(terms)};
+           }),
+           py::arg("symbol") = "", py::arg("core_electrons") = 0,
+           py::arg("terms") = std::vector<ham::ECPGaussianTerm>{})
+      .def_readwrite("symbol", &ham::ECPAtomSpec::symbol)
+      .def_readwrite("core_electrons", &ham::ECPAtomSpec::core_electrons)
+      .def_readwrite("terms", &ham::ECPAtomSpec::terms)
+      .def("add_term", [](ham::ECPAtomSpec& s, int l, int n, double alpha, double coeff) {
+             s.terms.push_back(ham::ECPGaussianTerm{l, n, alpha, coeff});
+           }, py::arg("l"), py::arg("n"), py::arg("alpha"), py::arg("coeff"))
+      .def_static("from_nwchem", [](const std::string& nwchem_text, const std::string& symbol) {
+             return ham::load_ecp_spec(nwchem_text, symbol);
+           }, py::arg("nwchem_text"), py::arg("symbol") = "",
+           "Parse an NWChem/PySCF ECP text block for `symbol`")
+      .def_static("builtin", &ham::load_ecp_spec, py::arg("ecp_name"), py::arg("symbol"),
+           "Load built-in 'ccecp' or 'bfd' ECP spec for `symbol`")
+      .def_static("make_link_atom_c_cap",
+                  [](const std::string& symbol, int core_electrons,
+                     int ul_n, double ul_alpha, double ul_coeff,
+                     int s_n, double s_alpha, double s_coeff) {
+                    ham::ECPAtomSpec sp;
+                    sp.symbol = symbol;
+                    sp.core_electrons = core_electrons;
+                    if (ul_coeff != 0.0) {
+                      sp.terms.push_back(ham::ECPGaussianTerm{-1, ul_n, ul_alpha, ul_coeff});
+                    }
+                    if (s_coeff != 0.0) {
+                      sp.terms.push_back(ham::ECPGaussianTerm{0, s_n, s_alpha, s_coeff});
+                    }
+                    return sp;
+                  },
+                  py::arg("symbol") = "C_cap", py::arg("core_electrons") = 2,
+                  py::arg("ul_n") = 2, py::arg("ul_alpha") = 1.55, py::arg("ul_coeff") = -0.92,
+                  py::arg("s_n") = 2, py::arg("s_alpha") = 2.75, py::arg("s_coeff") = 11.80,
+                  "Construct 1-valence-electron pseudized covalent link-atom ECP (`C_cap`, Z_eff = 1)");
+
   // --------------------------------------------------------------------------- FDE Potential
+  m.def("prefilter_cubic_bspline_3d",
+        [](F64Array values_3d) {
+          if (values_3d.ndim() != 3) {
+            throw std::invalid_argument("prefilter_cubic_bspline_3d: values_3d must be 3D (Nx, Ny, Nz)");
+          }
+          const std::array<int, 3> sh{
+              static_cast<int>(values_3d.shape(0)),
+              static_cast<int>(values_3d.shape(1)),
+              static_cast<int>(values_3d.shape(2)),
+          };
+          std::vector<double> coeffs;
+          {
+            py::gil_scoped_release nogil;
+            coeffs = ham::prefilter_cubic_bspline_3d(values_3d.data(), sh);
+          }
+          F64Array out({static_cast<py::ssize_t>(sh[0]),
+                        static_cast<py::ssize_t>(sh[1]),
+                        static_cast<py::ssize_t>(sh[2])});
+          std::copy(coeffs.begin(), coeffs.end(), out.mutable_data());
+          return out;
+        },
+        py::arg("values_3d"),
+        "Compute exact C^2 3D cardinal cubic B-spline coefficients on (Nx, Ny, Nz) (Nx, Ny, Nz >= 4)");
+
+  auto configure_smooth_spec = [](ham::FDEPotentialSpec& spec,
+                                  py::object bspline_coeffs_3d,
+                                  F64Array box_origin,
+                                  F64Array spacings,
+                                  py::object near_r_B,
+                                  py::object near_Z_B,
+                                  py::object near_q_cons,
+                                  py::object near_mu_cons,
+                                  double omega_split,
+                                  double taper_margin_bohr,
+                                  py::object near_species_idx,
+                                  py::object u_sr_table,
+                                  py::object u_sr_r_cut,
+                                  py::object u_sr_table_beta,
+                                  py::object macro_v_3d,
+                                  py::object macro_origin,
+                                  py::object macro_spacings,
+                                  py::object bspline_coeffs_beta_3d,
+                                  int n_alpha,
+                                  double const_energy) {
+    spec.smooth_enabled = true;
+    spec.omega_split = omega_split;
+    spec.taper_margin_bohr = taper_margin_bohr;
+    spec.n_alpha = n_alpha;
+    spec.const_energy = const_energy;
+
+    if (box_origin.size() != 3 || spacings.size() != 3) {
+      throw std::invalid_argument("FDEPotentialSpec.set_smooth: box_origin and spacings must have length 3");
+    }
+    spec.box_origin = {box_origin.data()[0], box_origin.data()[1], box_origin.data()[2]};
+    spec.spacings = {spacings.data()[0], spacings.data()[1], spacings.data()[2]};
+
+    if (!bspline_coeffs_3d.is_none()) {
+      F64Array bs = bspline_coeffs_3d.cast<F64Array>();
+      if (bs.ndim() != 3) {
+        throw std::invalid_argument("bspline_coeffs_3d must be 3D (Nx, Ny, Nz)");
+      }
+      spec.grid_shape = {
+          static_cast<int>(bs.shape(0)),
+          static_cast<int>(bs.shape(1)),
+          static_cast<int>(bs.shape(2)),
+      };
+      spec.bspline_coeffs_3d.assign(bs.data(), bs.data() + bs.size());
+    } else {
+      spec.grid_shape = {0, 0, 0};
+      spec.bspline_coeffs_3d.clear();
+    }
+
+    if (!bspline_coeffs_beta_3d.is_none()) {
+      F64Array bsb = bspline_coeffs_beta_3d.cast<F64Array>();
+      if (bsb.ndim() != 3) {
+        throw std::invalid_argument("bspline_coeffs_beta_3d must be 3D (Nx, Ny, Nz)");
+      }
+      spec.bspline_coeffs_beta_3d.assign(bsb.data(), bsb.data() + bsb.size());
+    } else {
+      spec.bspline_coeffs_beta_3d.clear();
+    }
+
+    if (!near_Z_B.is_none()) {
+      F64Array zb = near_Z_B.cast<F64Array>();
+      if (zb.ndim() != 1) throw std::invalid_argument("near_Z_B must be 1D");
+      const std::size_t nn = static_cast<std::size_t>(zb.size());
+      spec.near_Z_B.assign(zb.data(), zb.data() + nn);
+      if (nn == 0) {
+        spec.near_r_B.clear();
+        spec.near_q_cons.clear();
+      } else {
+        if (near_r_B.is_none() || near_q_cons.is_none()) {
+          throw std::invalid_argument("near_r_B and near_q_cons required when near_Z_B is non-empty");
+        }
+        F64Array rb = near_r_B.cast<F64Array>();
+        F64Array qb = near_q_cons.cast<F64Array>();
+        if (rb.ndim() != 2 || static_cast<std::size_t>(rb.shape(0)) != nn || rb.shape(1) != 3) {
+          throw std::invalid_argument("near_r_B must have shape (N_near, 3)");
+        }
+        if (qb.ndim() != 1 || static_cast<std::size_t>(qb.size()) != nn) {
+          throw std::invalid_argument("near_q_cons must have shape (N_near,)");
+        }
+        spec.near_r_B.assign(rb.data(), rb.data() + rb.size());
+        spec.near_q_cons.assign(qb.data(), qb.data() + qb.size());
+      }
+    } else {
+      spec.near_r_B.clear();
+      spec.near_Z_B.clear();
+      spec.near_q_cons.clear();
+    }
+
+    if (!near_mu_cons.is_none()) {
+      F64Array mu = near_mu_cons.cast<F64Array>();
+      if (mu.size() == 0) {
+        spec.near_mu_cons.clear();
+      } else {
+        if (mu.ndim() != 2 || mu.shape(1) != 3) {
+          throw std::invalid_argument("near_mu_cons must have shape (N_near, 3)");
+        }
+        spec.near_mu_cons.assign(mu.data(), mu.data() + mu.size());
+      }
+    } else {
+      spec.near_mu_cons.clear();
+    }
+
+    if (!near_species_idx.is_none()) {
+      py::array_t<int, py::array::c_style | py::array::forcecast> sp_arr = near_species_idx.cast<py::array_t<int, py::array::c_style | py::array::forcecast>>();
+      spec.near_species_idx.assign(sp_arr.data(), sp_arr.data() + sp_arr.size());
+    } else {
+      spec.near_species_idx.clear();
+    }
+
+    if (!u_sr_table.is_none()) {
+      F64Array ut = u_sr_table.cast<F64Array>();
+      if (ut.size() == 0) {
+        spec.u_sr_n_species = 0;
+        spec.u_sr_n_knots = 0;
+        spec.u_sr_table.clear();
+        spec.u_sr_r_cut.clear();
+      } else {
+        if (ut.ndim() == 1) {
+          spec.u_sr_n_species = 1;
+          spec.u_sr_n_knots = static_cast<int>(ut.shape(0));
+        } else if (ut.ndim() == 2) {
+          spec.u_sr_n_species = static_cast<int>(ut.shape(0));
+          spec.u_sr_n_knots = static_cast<int>(ut.shape(1));
+        } else {
+          throw std::invalid_argument("u_sr_table must have shape (N_species, N_knots) or (N_knots,)");
+        }
+        spec.u_sr_table.assign(ut.data(), ut.data() + ut.size());
+        if (u_sr_r_cut.is_none()) {
+          throw std::invalid_argument("u_sr_r_cut required when u_sr_table is provided");
+        }
+        if (py::isinstance<py::float_>(u_sr_r_cut) || py::isinstance<py::int_>(u_sr_r_cut)) {
+          spec.u_sr_r_cut.assign(static_cast<std::size_t>(spec.u_sr_n_species), u_sr_r_cut.cast<double>());
+        } else {
+          F64Array rc_arr = u_sr_r_cut.cast<F64Array>();
+          if (rc_arr.size() == 1 && spec.u_sr_n_species > 1) {
+            spec.u_sr_r_cut.assign(static_cast<std::size_t>(spec.u_sr_n_species), rc_arr.data()[0]);
+          } else {
+            spec.u_sr_r_cut.assign(rc_arr.data(), rc_arr.data() + rc_arr.size());
+          }
+        }
+      }
+    } else {
+      spec.u_sr_n_species = 0;
+      spec.u_sr_n_knots = 0;
+      spec.u_sr_table.clear();
+      spec.u_sr_r_cut.clear();
+    }
+
+    if (!u_sr_table_beta.is_none()) {
+      F64Array utb = u_sr_table_beta.cast<F64Array>();
+      spec.u_sr_table_beta.assign(utb.data(), utb.data() + utb.size());
+    } else {
+      spec.u_sr_table_beta.clear();
+    }
+
+    if (!macro_v_3d.is_none()) {
+      F64Array mv = macro_v_3d.cast<F64Array>();
+      if (mv.size() == 0) {
+        spec.macro_grid_shape = {0, 0, 0};
+        spec.macro_v_3d.clear();
+      } else {
+        if (mv.ndim() != 3) throw std::invalid_argument("macro_v_3d must be 3D (Mx, My, Mz)");
+        if (macro_origin.is_none() || macro_spacings.is_none()) {
+          throw std::invalid_argument("macro_origin and macro_spacings required when macro_v_3d is set");
+        }
+        F64Array mo = macro_origin.cast<F64Array>();
+        F64Array ms = macro_spacings.cast<F64Array>();
+        if (mo.size() != 3 || ms.size() != 3) {
+          throw std::invalid_argument("macro_origin and macro_spacings must have length 3");
+        }
+        spec.macro_grid_shape = {
+            static_cast<int>(mv.shape(0)),
+            static_cast<int>(mv.shape(1)),
+            static_cast<int>(mv.shape(2)),
+        };
+        spec.macro_origin = {mo.data()[0], mo.data()[1], mo.data()[2]};
+        spec.macro_spacings = {ms.data()[0], ms.data()[1], ms.data()[2]};
+        spec.macro_v_3d.assign(mv.data(), mv.data() + mv.size());
+      }
+    } else {
+      spec.macro_grid_shape = {0, 0, 0};
+      spec.macro_v_3d.clear();
+    }
+
+    spec.validate();
+  };
+
   py::class_<ham::FDEPotentialSpec>(m, "FDEPotentialSpec")
       .def(py::init<>())
       .def(py::init([](F64Array v_emb_3d,
@@ -1965,7 +2250,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                        F64Array spacings,
                        F64Array r_atoms_B,
                        F64Array q_eff_B,
-                       double const_energy) {
+                       double const_energy,
+                       py::object v_emb_beta_3d,
+                       int n_alpha) {
              if (v_emb_3d.ndim() != 3) {
                throw std::invalid_argument("FDEPotentialSpec: v_emb_3d must have 3 dimensions (Nx, Ny, Nz)");
              }
@@ -1996,11 +2283,17 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                  static_cast<int>(v_emb_3d.shape(2)),
              };
              spec.v_emb_3d.assign(v_emb_3d.data(), v_emb_3d.data() + v_emb_3d.size());
+             if (!v_emb_beta_3d.is_none()) {
+               F64Array vb = v_emb_beta_3d.cast<F64Array>();
+               if (vb.ndim() != 3) throw std::invalid_argument("v_emb_beta_3d must be 3D");
+               spec.v_emb_beta_3d.assign(vb.data(), vb.data() + vb.size());
+             }
              spec.box_origin = {box_origin.data()[0], box_origin.data()[1], box_origin.data()[2]};
              spec.spacings = {spacings.data()[0], spacings.data()[1], spacings.data()[2]};
              spec.r_atoms_B.assign(r_atoms_B.data(), r_atoms_B.data() + r_atoms_B.size());
              spec.q_eff_B.assign(q_eff_B.data(), q_eff_B.data() + q_eff_B.size());
              spec.const_energy = const_energy;
+             spec.n_alpha = n_alpha;
              spec.validate();
              return spec;
            }),
@@ -2009,12 +2302,222 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("spacings"),
            py::arg("r_atoms_B"),
            py::arg("q_eff_B"),
+           py::arg("const_energy") = 0.0,
+           py::arg("v_emb_beta_3d") = py::none(),
+           py::arg("n_alpha") = -1)
+      .def_static("from_smooth",
+                  [configure_smooth_spec](py::object bspline_coeffs_3d,
+                                          F64Array box_origin,
+                                          F64Array spacings,
+                                          py::object near_r_B,
+                                          py::object near_Z_B,
+                                          py::object near_q_cons,
+                                          py::object near_mu_cons,
+                                          double omega_split,
+                                          double taper_margin_bohr,
+                                          py::object near_species_idx,
+                                          py::object u_sr_table,
+                                          py::object u_sr_r_cut,
+                                          py::object u_sr_table_beta,
+                                          py::object macro_v_3d,
+                                          py::object macro_origin,
+                                          py::object macro_spacings,
+                                          py::object bspline_coeffs_beta_3d,
+                                          int n_alpha,
+                                          double const_energy) {
+                    ham::FDEPotentialSpec spec;
+                    configure_smooth_spec(
+                        spec, bspline_coeffs_3d, box_origin, spacings,
+                        near_r_B, near_Z_B, near_q_cons, near_mu_cons,
+                        omega_split, taper_margin_bohr, near_species_idx,
+                        u_sr_table, u_sr_r_cut, u_sr_table_beta,
+                        macro_v_3d, macro_origin, macro_spacings,
+                        bspline_coeffs_beta_3d, n_alpha, const_energy);
+                    return spec;
+                  },
+                  py::arg("bspline_coeffs_3d"),
+                  py::arg("box_origin"),
+                  py::arg("spacings"),
+                  py::arg("near_r_B") = py::none(),
+                  py::arg("near_Z_B") = py::none(),
+                  py::arg("near_q_cons") = py::none(),
+                  py::arg("near_mu_cons") = py::none(),
+                  py::arg("omega_split") = 1.2,
+                  py::arg("taper_margin_bohr") = 0.85,
+                  py::arg("near_species_idx") = py::none(),
+                  py::arg("u_sr_table") = py::none(),
+                  py::arg("u_sr_r_cut") = py::none(),
+                  py::arg("u_sr_table_beta") = py::none(),
+                  py::arg("macro_v_3d") = py::none(),
+                  py::arg("macro_origin") = py::none(),
+                  py::arg("macro_spacings") = py::none(),
+                  py::arg("bspline_coeffs_beta_3d") = py::none(),
+                  py::arg("n_alpha") = -1,
+                  py::arg("const_energy") = 0.0)
+      .def("set_smooth",
+           [configure_smooth_spec](ham::FDEPotentialSpec& spec,
+                                   py::object bspline_coeffs_3d,
+                                   F64Array box_origin,
+                                   F64Array spacings,
+                                   py::object near_r_B,
+                                   py::object near_Z_B,
+                                   py::object near_q_cons,
+                                   py::object near_mu_cons,
+                                   double omega_split,
+                                   double taper_margin_bohr,
+                                   py::object near_species_idx,
+                                   py::object u_sr_table,
+                                   py::object u_sr_r_cut,
+                                   py::object u_sr_table_beta,
+                                   py::object macro_v_3d,
+                                   py::object macro_origin,
+                                   py::object macro_spacings,
+                                   py::object bspline_coeffs_beta_3d,
+                                   int n_alpha,
+                                   double const_energy) {
+             configure_smooth_spec(
+                 spec, bspline_coeffs_3d, box_origin, spacings,
+                 near_r_B, near_Z_B, near_q_cons, near_mu_cons,
+                 omega_split, taper_margin_bohr, near_species_idx,
+                 u_sr_table, u_sr_r_cut, u_sr_table_beta,
+                 macro_v_3d, macro_origin, macro_spacings,
+                 bspline_coeffs_beta_3d, n_alpha, const_energy);
+           },
+           py::arg("bspline_coeffs_3d"),
+           py::arg("box_origin"),
+           py::arg("spacings"),
+           py::arg("near_r_B") = py::none(),
+           py::arg("near_Z_B") = py::none(),
+           py::arg("near_q_cons") = py::none(),
+           py::arg("near_mu_cons") = py::none(),
+           py::arg("omega_split") = 1.2,
+           py::arg("taper_margin_bohr") = 0.85,
+           py::arg("near_species_idx") = py::none(),
+           py::arg("u_sr_table") = py::none(),
+           py::arg("u_sr_r_cut") = py::none(),
+           py::arg("u_sr_table_beta") = py::none(),
+           py::arg("macro_v_3d") = py::none(),
+           py::arg("macro_origin") = py::none(),
+           py::arg("macro_spacings") = py::none(),
+           py::arg("bspline_coeffs_beta_3d") = py::none(),
+           py::arg("n_alpha") = -1,
            py::arg("const_energy") = 0.0)
+      .def("set_spin_potential",
+           [](ham::FDEPotentialSpec& spec,
+              py::object v_emb_beta_3d,
+              py::object bspline_coeffs_beta_3d,
+              int n_alpha,
+              py::object u_sr_table_beta) {
+             spec.n_alpha = n_alpha;
+             if (!v_emb_beta_3d.is_none()) {
+               F64Array vb = v_emb_beta_3d.cast<F64Array>();
+               spec.v_emb_beta_3d.assign(vb.data(), vb.data() + vb.size());
+             }
+             if (!bspline_coeffs_beta_3d.is_none()) {
+               F64Array bsb = bspline_coeffs_beta_3d.cast<F64Array>();
+               spec.bspline_coeffs_beta_3d.assign(bsb.data(), bsb.data() + bsb.size());
+             }
+             if (!u_sr_table_beta.is_none()) {
+               F64Array utb = u_sr_table_beta.cast<F64Array>();
+               spec.u_sr_table_beta.assign(utb.data(), utb.data() + utb.size());
+             }
+             spec.validate();
+           },
+           py::arg("v_emb_beta_3d") = py::none(),
+           py::arg("bspline_coeffs_beta_3d") = py::none(),
+           py::arg("n_alpha") = -1,
+           py::arg("u_sr_table_beta") = py::none())
+      .def("set_polarizable",
+           [](ham::FDEPotentialSpec& spec,
+              F64Array pol_coords,
+              F64Array pol_alpha,
+              F64Array pol_mu_induced_mean,
+              py::object pol_E_mean,
+              double pol_thole_a,
+              double pol_cp_factor,
+              double pol_self_energy,
+              py::object r_atoms_A,
+              py::object z_atoms_A) {
+             if (pol_alpha.ndim() != 1) throw std::invalid_argument("pol_alpha must be 1D (N_pol,)");
+             const std::size_t np = static_cast<std::size_t>(pol_alpha.size());
+             if (np == 0) {
+               spec.pol_coords.clear();
+               spec.pol_alpha.clear();
+               spec.pol_mu_induced_mean.clear();
+               spec.pol_E_mean.clear();
+               spec.pol_r_atoms_A.clear();
+               spec.pol_z_atoms_A.clear();
+               spec.pol_self_energy = 0.0;
+               spec.pol_cp_factor = 0.0;
+               return;
+             }
+             if (pol_coords.ndim() != 2 || static_cast<std::size_t>(pol_coords.shape(0)) != np || pol_coords.shape(1) != 3) {
+               throw std::invalid_argument("pol_coords must have shape (N_pol, 3)");
+             }
+             if (pol_mu_induced_mean.ndim() != 2 || static_cast<std::size_t>(pol_mu_induced_mean.shape(0)) != np || pol_mu_induced_mean.shape(1) != 3) {
+               throw std::invalid_argument("pol_mu_induced_mean must have shape (N_pol, 3)");
+             }
+             spec.pol_coords.assign(pol_coords.data(), pol_coords.data() + pol_coords.size());
+             spec.pol_alpha.assign(pol_alpha.data(), pol_alpha.data() + pol_alpha.size());
+             spec.pol_mu_induced_mean.assign(pol_mu_induced_mean.data(), pol_mu_induced_mean.data() + pol_mu_induced_mean.size());
+             if (!pol_E_mean.is_none()) {
+               F64Array em = pol_E_mean.cast<F64Array>();
+               if (em.ndim() != 2 || static_cast<std::size_t>(em.shape(0)) != np || em.shape(1) != 3) {
+                 throw std::invalid_argument("pol_E_mean must have shape (N_pol, 3)");
+               }
+               spec.pol_E_mean.assign(em.data(), em.data() + em.size());
+             } else {
+               spec.pol_E_mean.clear();
+             }
+             if (!r_atoms_A.is_none() && !z_atoms_A.is_none()) {
+               F64Array ra = r_atoms_A.cast<F64Array>();
+               F64Array za = z_atoms_A.cast<F64Array>();
+               if (za.ndim() != 1) throw std::invalid_argument("z_atoms_A must be 1D");
+               if (ra.size() != 3 * za.size()) throw std::invalid_argument("r_atoms_A must have shape (N_A_atoms, 3)");
+               spec.pol_r_atoms_A.assign(ra.data(), ra.data() + ra.size());
+               spec.pol_z_atoms_A.assign(za.data(), za.data() + za.size());
+             }
+             spec.pol_thole_a = pol_thole_a;
+             spec.pol_cp_factor = pol_cp_factor;
+             spec.pol_self_energy = pol_self_energy;
+             spec.validate();
+           },
+           py::arg("pol_coords"),
+           py::arg("pol_alpha"),
+           py::arg("pol_mu_induced_mean"),
+           py::arg("pol_E_mean") = py::none(),
+           py::arg("pol_thole_a") = 2.10,
+           py::arg("pol_cp_factor") = 0.0,
+           py::arg("pol_self_energy") = 0.0,
+           py::arg("r_atoms_A") = py::none(),
+           py::arg("z_atoms_A") = py::none())
+      .def("clear_polarizable", [](ham::FDEPotentialSpec& spec) {
+             spec.pol_coords.clear();
+             spec.pol_alpha.clear();
+             spec.pol_mu_induced_mean.clear();
+             spec.pol_E_mean.clear();
+             spec.pol_r_atoms_A.clear();
+             spec.pol_z_atoms_A.clear();
+             spec.pol_cp_factor = 0.0;
+             spec.pol_self_energy = 0.0;
+           })
       .def_readwrite("const_energy", &ham::FDEPotentialSpec::const_energy)
+      .def_readwrite("n_alpha", &ham::FDEPotentialSpec::n_alpha)
+      .def_readwrite("smooth_enabled", &ham::FDEPotentialSpec::smooth_enabled)
+      .def_readwrite("taper_margin_bohr", &ham::FDEPotentialSpec::taper_margin_bohr)
+      .def_readwrite("omega_split", &ham::FDEPotentialSpec::omega_split)
       .def_readwrite("grid_shape", &ham::FDEPotentialSpec::grid_shape)
       .def_readwrite("box_origin", &ham::FDEPotentialSpec::box_origin)
       .def_readwrite("spacings", &ham::FDEPotentialSpec::spacings)
+      .def_readwrite("macro_grid_shape", &ham::FDEPotentialSpec::macro_grid_shape)
+      .def_readwrite("macro_origin", &ham::FDEPotentialSpec::macro_origin)
+      .def_readwrite("macro_spacings", &ham::FDEPotentialSpec::macro_spacings)
+      .def_readwrite("pol_thole_a", &ham::FDEPotentialSpec::pol_thole_a)
+      .def_readwrite("pol_cp_factor", &ham::FDEPotentialSpec::pol_cp_factor)
+      .def_readwrite("pol_self_energy", &ham::FDEPotentialSpec::pol_self_energy)
       .def_property_readonly("n_atoms_B", &ham::FDEPotentialSpec::num_atoms_B)
+      .def_property_readonly("n_near_atoms_B", &ham::FDEPotentialSpec::num_near_atoms_B)
+      .def_property_readonly("n_pol_sites", &ham::FDEPotentialSpec::num_pol_sites)
       .def_property(
           "v_emb_3d",
           [](const ham::FDEPotentialSpec& s) {
@@ -2030,6 +2533,71 @@ PYBIND11_MODULE(ferminet_cpp, m) {
             if (v.ndim() != 3) throw std::invalid_argument("v_emb_3d must be 3D");
             s.grid_shape = {static_cast<int>(v.shape(0)), static_cast<int>(v.shape(1)), static_cast<int>(v.shape(2))};
             s.v_emb_3d.assign(v.data(), v.data() + v.size());
+          })
+      .def_property(
+          "v_emb_beta_3d",
+          [](const ham::FDEPotentialSpec& s) -> py::object {
+            if (s.v_emb_beta_3d.empty()) return py::none();
+            F64Array out({static_cast<py::ssize_t>(s.grid_shape[0]),
+                          static_cast<py::ssize_t>(s.grid_shape[1]),
+                          static_cast<py::ssize_t>(s.grid_shape[2])});
+            std::copy(s.v_emb_beta_3d.begin(), s.v_emb_beta_3d.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, py::object v) {
+            if (v.is_none()) { s.v_emb_beta_3d.clear(); return; }
+            F64Array arr = v.cast<F64Array>();
+            if (arr.ndim() != 3) throw std::invalid_argument("v_emb_beta_3d must be 3D");
+            s.v_emb_beta_3d.assign(arr.data(), arr.data() + arr.size());
+          })
+      .def_property(
+          "bspline_coeffs_3d",
+          [](const ham::FDEPotentialSpec& s) {
+            F64Array out({static_cast<py::ssize_t>(s.grid_shape[0]),
+                          static_cast<py::ssize_t>(s.grid_shape[1]),
+                          static_cast<py::ssize_t>(s.grid_shape[2])});
+            if (!s.bspline_coeffs_3d.empty()) {
+              std::copy(s.bspline_coeffs_3d.begin(), s.bspline_coeffs_3d.end(), out.mutable_data());
+            }
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, F64Array v) {
+            if (v.ndim() != 3) throw std::invalid_argument("bspline_coeffs_3d must be 3D");
+            s.grid_shape = {static_cast<int>(v.shape(0)), static_cast<int>(v.shape(1)), static_cast<int>(v.shape(2))};
+            s.bspline_coeffs_3d.assign(v.data(), v.data() + v.size());
+          })
+      .def_property(
+          "bspline_coeffs_beta_3d",
+          [](const ham::FDEPotentialSpec& s) -> py::object {
+            if (s.bspline_coeffs_beta_3d.empty()) return py::none();
+            F64Array out({static_cast<py::ssize_t>(s.grid_shape[0]),
+                          static_cast<py::ssize_t>(s.grid_shape[1]),
+                          static_cast<py::ssize_t>(s.grid_shape[2])});
+            std::copy(s.bspline_coeffs_beta_3d.begin(), s.bspline_coeffs_beta_3d.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, py::object v) {
+            if (v.is_none()) { s.bspline_coeffs_beta_3d.clear(); return; }
+            F64Array arr = v.cast<F64Array>();
+            if (arr.ndim() != 3) throw std::invalid_argument("bspline_coeffs_beta_3d must be 3D");
+            s.bspline_coeffs_beta_3d.assign(arr.data(), arr.data() + arr.size());
+          })
+      .def_property(
+          "macro_v_3d",
+          [](const ham::FDEPotentialSpec& s) -> py::object {
+            if (s.macro_v_3d.empty()) return py::none();
+            F64Array out({static_cast<py::ssize_t>(s.macro_grid_shape[0]),
+                          static_cast<py::ssize_t>(s.macro_grid_shape[1]),
+                          static_cast<py::ssize_t>(s.macro_grid_shape[2])});
+            std::copy(s.macro_v_3d.begin(), s.macro_v_3d.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, py::object v) {
+            if (v.is_none()) { s.macro_grid_shape = {0, 0, 0}; s.macro_v_3d.clear(); return; }
+            F64Array arr = v.cast<F64Array>();
+            if (arr.ndim() != 3) throw std::invalid_argument("macro_v_3d must be 3D");
+            s.macro_grid_shape = {static_cast<int>(arr.shape(0)), static_cast<int>(arr.shape(1)), static_cast<int>(arr.shape(2))};
+            s.macro_v_3d.assign(arr.data(), arr.data() + arr.size());
           })
       .def_property(
           "r_atoms_B",
@@ -2056,12 +2624,107 @@ PYBIND11_MODULE(ferminet_cpp, m) {
             if (q.ndim() != 1) throw std::invalid_argument("q_eff_B must be 1D");
             s.q_eff_B.assign(q.data(), q.data() + q.size());
           })
+      .def_property(
+          "near_r_B",
+          [](const ham::FDEPotentialSpec& s) {
+            const py::ssize_t nb = static_cast<py::ssize_t>(s.near_Z_B.size());
+            F64Array out({nb, static_cast<py::ssize_t>(3)});
+            if (!s.near_r_B.empty()) std::copy(s.near_r_B.begin(), s.near_r_B.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, F64Array r) {
+            if (r.size() == 0) { s.near_r_B.clear(); return; }
+            if (r.ndim() != 2 || r.shape(1) != 3) throw std::invalid_argument("near_r_B must have shape (N_near, 3)");
+            s.near_r_B.assign(r.data(), r.data() + r.size());
+          })
+      .def_property(
+          "near_Z_B",
+          [](const ham::FDEPotentialSpec& s) { return vec_to_np(s.near_Z_B); },
+          [](ham::FDEPotentialSpec& s, F64Array z) {
+            if (z.ndim() != 1) throw std::invalid_argument("near_Z_B must be 1D");
+            s.near_Z_B.assign(z.data(), z.data() + z.size());
+          })
+      .def_property(
+          "near_q_cons",
+          [](const ham::FDEPotentialSpec& s) { return vec_to_np(s.near_q_cons); },
+          [](ham::FDEPotentialSpec& s, F64Array q) {
+            if (q.ndim() != 1) throw std::invalid_argument("near_q_cons must be 1D");
+            s.near_q_cons.assign(q.data(), q.data() + q.size());
+          })
+      .def_property(
+          "near_mu_cons",
+          [](const ham::FDEPotentialSpec& s) -> py::object {
+            if (s.near_mu_cons.empty()) return py::none();
+            const py::ssize_t nb = static_cast<py::ssize_t>(s.near_mu_cons.size() / 3);
+            F64Array out({nb, static_cast<py::ssize_t>(3)});
+            std::copy(s.near_mu_cons.begin(), s.near_mu_cons.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, py::object mu) {
+            if (mu.is_none()) { s.near_mu_cons.clear(); return; }
+            F64Array arr = mu.cast<F64Array>();
+            if (arr.size() == 0) { s.near_mu_cons.clear(); return; }
+            if (arr.ndim() != 2 || arr.shape(1) != 3) throw std::invalid_argument("near_mu_cons must have shape (N_near, 3)");
+            s.near_mu_cons.assign(arr.data(), arr.data() + arr.size());
+          })
+      .def_property(
+          "pol_coords",
+          [](const ham::FDEPotentialSpec& s) {
+            const py::ssize_t np = static_cast<py::ssize_t>(s.pol_alpha.size());
+            F64Array out({np, static_cast<py::ssize_t>(3)});
+            if (!s.pol_coords.empty()) std::copy(s.pol_coords.begin(), s.pol_coords.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, F64Array c) {
+            if (c.size() == 0) { s.pol_coords.clear(); return; }
+            if (c.ndim() != 2 || c.shape(1) != 3) throw std::invalid_argument("pol_coords must have shape (N_pol, 3)");
+            s.pol_coords.assign(c.data(), c.data() + c.size());
+          })
+      .def_property(
+          "pol_alpha",
+          [](const ham::FDEPotentialSpec& s) { return vec_to_np(s.pol_alpha); },
+          [](ham::FDEPotentialSpec& s, F64Array a) {
+            if (a.ndim() != 1) throw std::invalid_argument("pol_alpha must be 1D");
+            s.pol_alpha.assign(a.data(), a.data() + a.size());
+          })
+      .def_property(
+          "pol_mu_induced_mean",
+          [](const ham::FDEPotentialSpec& s) {
+            const py::ssize_t np = static_cast<py::ssize_t>(s.pol_mu_induced_mean.size() / 3);
+            F64Array out({np, static_cast<py::ssize_t>(3)});
+            if (!s.pol_mu_induced_mean.empty()) std::copy(s.pol_mu_induced_mean.begin(), s.pol_mu_induced_mean.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, F64Array m) {
+            if (m.size() == 0) { s.pol_mu_induced_mean.clear(); return; }
+            if (m.ndim() != 2 || m.shape(1) != 3) throw std::invalid_argument("pol_mu_induced_mean must have shape (N_pol, 3)");
+            s.pol_mu_induced_mean.assign(m.data(), m.data() + m.size());
+          })
+      .def_property(
+          "pol_E_mean",
+          [](const ham::FDEPotentialSpec& s) -> py::object {
+            if (s.pol_E_mean.empty()) return py::none();
+            const py::ssize_t np = static_cast<py::ssize_t>(s.pol_E_mean.size() / 3);
+            F64Array out({np, static_cast<py::ssize_t>(3)});
+            std::copy(s.pol_E_mean.begin(), s.pol_E_mean.end(), out.mutable_data());
+            return out;
+          },
+          [](ham::FDEPotentialSpec& s, py::object e) {
+            if (e.is_none()) { s.pol_E_mean.clear(); return; }
+            F64Array arr = e.cast<F64Array>();
+            if (arr.size() == 0) { s.pol_E_mean.clear(); return; }
+            if (arr.ndim() != 2 || arr.shape(1) != 3) throw std::invalid_argument("pol_E_mean must have shape (N_pol, 3)");
+            s.pol_E_mean.assign(arr.data(), arr.data() + arr.size());
+          })
       .def("enabled", &ham::FDEPotentialSpec::enabled)
+      .def("has_spin_potential", &ham::FDEPotentialSpec::has_spin_potential)
+      .def("has_polarizable", &ham::FDEPotentialSpec::has_polarizable)
+      .def("has_macro_grid", &ham::FDEPotentialSpec::has_macro_grid)
       .def("validate", &ham::FDEPotentialSpec::validate);
 
   m.def("eval_v_emb_cpu",
         [](F64Array positions, const ham::FDEPotentialSpec& fde_spec,
-           bool include_const_energy, py::object batch_override) -> py::object {
+           bool include_const_energy, py::object batch_override, int n_alpha) -> py::object {
           bool is_batch = false;
           std::size_t B = 1;
           std::size_t ne = 0;
@@ -2111,7 +2774,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
             {
               py::gil_scoped_release nogil;
               const core::ConstMatrixView R(positions.data(), ne, 3);
-              val = include_const_energy ? eval.eval_total(R) : eval.eval_electrons_only(R);
+              val = include_const_energy ? eval.eval_total(R, n_alpha)
+                                         : eval.eval_electrons_only(R, n_alpha);
             }
             return py::float_(val);
           }
@@ -2120,7 +2784,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
           if (B > 0) {
             py::gil_scoped_release nogil;
             eval.eval_batch(core::ConstMatrixView(positions.data(), B, 3 * ne),
-                            out.mutable_data(), include_const_energy);
+                            out.mutable_data(), include_const_energy, 0, n_alpha);
           }
           return out;
         },
@@ -2128,6 +2792,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
         py::arg("fde_spec"),
         py::arg("include_const_energy") = false,
         py::arg("batch") = py::none(),
+        py::arg("n_alpha") = -1,
         "Evaluate FDE embedding potential sum_i v_emb(r_i) on CPU (scalar for (N_A, 3)/(3*N_A,), (B,) array for batch)");
 
   // --------------------------------------------------------------------------- Excited-State Reference & Symmetry
@@ -2456,12 +3121,16 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                         const std::string& relativistic, const std::string& zora_potential,
                         double speed_of_light, bool spin_orbit, const std::string& so_screening,
                         int marginal_spin_max_electrons, int so_ecp_quad_points,
-                        std::unordered_map<std::string, ham::SOECPAtomSpec> custom_so_ecp) {
+                        std::unordered_map<std::string, ham::SOECPAtomSpec> custom_so_ecp,
+                        std::optional<std::unordered_map<std::string, ham::ECPAtomSpec>> custom_ecps,
+                        std::optional<std::unordered_map<std::string, std::string>> pp_per_element) {
              ham::HamiltonianOptions o;
              o.pp_type = pp_type;
              o.pp_symbols = pp_symbols;
              if (!quad_rule.empty()) o.pp_options.quad_rule = quad_rule;
              if (fde.has_value()) o.fde = std::move(fde);
+             if (custom_ecps.has_value()) o.custom_ecp_specs = std::move(*custom_ecps);
+             if (pp_per_element.has_value()) o.pp_per_element = std::move(*pp_per_element);
              if (relativistic == "zora") {
                o.relativistic = spin_orbit ? ham::RelativisticHamiltonianKind::kZoraSo
                                            : ham::RelativisticHamiltonianKind::kZora;
@@ -2489,12 +3158,18 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("speed_of_light") = ham::kSpeedOfLight, py::arg("spin_orbit") = false,
            py::arg("so_screening") = "none", py::arg("marginal_spin_max_electrons") = 8,
            py::arg("so_ecp_quad_points") = 26,
-           py::arg("custom_so_ecp") = std::unordered_map<std::string, ham::SOECPAtomSpec>{})
+           py::arg("custom_so_ecp") = std::unordered_map<std::string, ham::SOECPAtomSpec>{},
+           py::arg("custom_ecps") = std::nullopt,
+           py::arg("pp_per_element") = std::nullopt)
       .def_property_readonly("effective_system", &ham::LocalEnergyEvaluator::effective_system, py::return_value_policy::copy)
       .def_property_readonly("nuclear_repulsion", &ham::LocalEnergyEvaluator::nuclear_repulsion)
       .def_property_readonly("has_nonlocal_ecp", &ham::LocalEnergyEvaluator::has_nonlocal_ecp)
       .def_property_readonly("has_metric_mass", &ham::LocalEnergyEvaluator::has_metric_mass)
       .def_property_readonly("has_fde", &ham::LocalEnergyEvaluator::has_fde)
+      .def("update_fde", [](ham::LocalEnergyEvaluator& h, const ham::FDEPotentialSpec& fde) {
+             py::gil_scoped_release nogil;
+             h.update_fde(fde);
+           }, py::arg("fde_spec"))
       .def("local_energy_spinor", [](const ham::LocalEnergyEvaluator& h, const net::SpinorWavefunction& wf,
                                      F64Array pos, F64Array spins, std::uint64_t seed, std::uint64_t step) {
              const std::size_t D = wf.system().coord_dim();
@@ -3016,6 +3691,19 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("scf_wavefunction"))
       .def("set_fde", [](train::Trainer& t, const ham::FDEPotentialSpec& fde) { t.set_fde_spec(fde); },
            py::arg("fde_spec"))
+      .def("update_fde", [](train::Trainer& t, const ham::FDEPotentialSpec& fde) {
+             py::gil_scoped_release g;
+             t.update_fde(fde);
+           }, py::arg("fde_spec"))
+      .def("set_custom_ecp", [](train::Trainer& t, const std::string& sym, const ham::ECPAtomSpec& spec) {
+             t.set_custom_ecp(sym, spec);
+           }, py::arg("symbol"), py::arg("ecp_spec"))
+      .def("set_custom_ecps", [](train::Trainer& t, std::unordered_map<std::string, ham::ECPAtomSpec> specs) {
+             t.set_custom_ecps(std::move(specs));
+           }, py::arg("custom_ecps"))
+      .def("set_pp_per_element", [](train::Trainer& t, std::unordered_map<std::string, std::string> pp_map) {
+             t.set_pp_per_element(std::move(pp_map));
+           }, py::arg("pp_per_element"))
       .def("set_core_hole", [](train::Trainer& t, const ham::CoreOrbitalSpec& orb) { t.set_core_hole_spec(orb); },
            py::arg("orbital"))
       .def_property_readonly("has_core_hole", &train::Trainer::has_core_hole)
@@ -3158,7 +3846,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
         [parse_cuda_fde_batch_dims](std::shared_ptr<cuda::CudaContext> ctx,
                                     F64Array positions,
                                     const ham::FDEPotentialSpec& fde_spec,
-                                    bool include_const_energy) {
+                                    bool include_const_energy,
+                                    int n_alpha) {
           std::size_t B = 0, ne = 0;
           parse_cuda_fde_batch_dims(positions, B, ne);
           auto c = ensure_ctx(std::move(ctx), 0);
@@ -3170,7 +3859,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
               upload_from_f64<double>(*c, positions.data(), B * 3 * ne, d_R);
             }
             cuda::eval_fde_electrons_batch_cuda<double>(
-                *c, B, ne, d_R.data(), fde_spec, d_v.data(), include_const_energy);
+                *c, B, ne, d_R.data(), fde_spec, d_v.data(), include_const_energy, n_alpha);
             download_to_f64<double>(*c, d_v, B, out.mutable_data());
           }
           return out;
@@ -3179,13 +3868,15 @@ PYBIND11_MODULE(ferminet_cpp, m) {
         py::arg("positions"),
         py::arg("fde_spec"),
         py::arg("include_const_energy") = false,
+        py::arg("n_alpha") = -1,
         "Evaluate FDE embedding potential on CUDA in FP64 for batch positions (B, 3*N_A) or (B, N_A, 3) -> (B,)");
 
   m.def("eval_v_emb_cuda_f32",
         [parse_cuda_fde_batch_dims](std::shared_ptr<cuda::CudaContext> ctx,
                                     F64Array positions,
                                     const ham::FDEPotentialSpec& fde_spec,
-                                    bool include_const_energy) {
+                                    bool include_const_energy,
+                                    int n_alpha) {
           std::size_t B = 0, ne = 0;
           parse_cuda_fde_batch_dims(positions, B, ne);
           auto c = ensure_ctx(std::move(ctx), 0);
@@ -3197,7 +3888,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
               upload_from_f64<float>(*c, positions.data(), B * 3 * ne, d_R);
             }
             cuda::eval_fde_electrons_batch_cuda<float>(
-                *c, B, ne, d_R.data(), fde_spec, d_v.data(), include_const_energy);
+                *c, B, ne, d_R.data(), fde_spec, d_v.data(), include_const_energy, n_alpha);
             download_to_f64<float>(*c, d_v, B, out.mutable_data());
           }
           return out;
@@ -3206,6 +3897,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
         py::arg("positions"),
         py::arg("fde_spec"),
         py::arg("include_const_energy") = false,
+        py::arg("n_alpha") = -1,
         "Evaluate FDE embedding potential on CUDA in FP32 for batch positions (B, 3*N_A) or (B, N_A, 3) -> (B,)");
 
   py::class_<cuda::CudaTrainerRunner>(m, "GpuTrainer")
@@ -3232,6 +3924,19 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       .def("set_fde", [](cuda::CudaTrainerRunner& t, const ham::FDEPotentialSpec& fde) {
              t.set_fde_spec(fde);
            }, py::arg("fde_spec"))
+      .def("update_fde", [](cuda::CudaTrainerRunner& t, const ham::FDEPotentialSpec& fde) {
+             py::gil_scoped_release g;
+             t.update_fde(fde);
+           }, py::arg("fde_spec"))
+      .def("set_custom_ecp", [](cuda::CudaTrainerRunner& t, const std::string& sym, const ham::ECPAtomSpec& spec) {
+             t.set_custom_ecp(sym, spec);
+           }, py::arg("symbol"), py::arg("ecp_spec"))
+      .def("set_custom_ecps", [](cuda::CudaTrainerRunner& t, std::unordered_map<std::string, ham::ECPAtomSpec> specs) {
+             t.set_custom_ecps(std::move(specs));
+           }, py::arg("custom_ecps"))
+      .def("set_pp_per_element", [](cuda::CudaTrainerRunner& t, std::unordered_map<std::string, std::string> pp_map) {
+             t.set_pp_per_element(std::move(pp_map));
+           }, py::arg("pp_per_element"))
       .def("set_core_hole", [](cuda::CudaTrainerRunner& t, const ham::CoreOrbitalSpec& orb) {
              t.set_core_hole_spec(orb);
            }, py::arg("orbital"))

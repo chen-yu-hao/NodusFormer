@@ -134,7 +134,10 @@ def test_zero_jax_import_dependency():
       [
           sys.executable,
           "-c",
-          "import sys, nodusformer_fde; print('jax' in sys.modules)",
+          (
+              "import sys, nodusformer_fde, nodusformer_fde.fde_smooth, "
+              "nodusformer_fde.fde_advanced; print('jax' in sys.modules)"
+          ),
       ],
       env=env,
       text=True,
@@ -494,7 +497,7 @@ def test_ablation_modes_subblock_pop_and_validation():
 
 
 def test_linearized_const_energy_supermolecule_reconstruction_and_stationarity():
-  """Verifies supermolecule RKS energy reconstruction (< 5e-5 Ha) and O(eps^2) stationarity."""
+  """Verifies non-double-counted supermolecule RKS reconstruction and Becke O(eps^2) stationarity."""
   mol = gto.M(
       atom=[("He", (0.0, 0.0, 0.0)), ("He", (0.0, 0.0, 2.6))],
       basis="6-31g",
@@ -502,7 +505,7 @@ def test_linearized_const_energy_supermolecule_reconstruction_and_stationarity()
       verbose=0,
   )
   box_origin, box_lengths = fde_pyscf.compute_auto_box(mol, [0], padding=5.2)
-  grid_shape = (49, 49, 57)
+  grid_shape = (33, 33, 37)
   (
       mo_A,
       v_emb_3d,
@@ -538,47 +541,37 @@ def test_linearized_const_energy_supermolecule_reconstruction_and_stationarity()
       atol=1e-14,
   )
 
+  # 1. Exact non-double-counted supermolecule RKS reconstruction when solving
+  #    embedded RKS on subsystem A (ZERO manual -e_nad_ke fudge needed!):
   ni = numint.NumInt()
-  dv = float(np.prod(spacings_np))
-  axes = [
-      origin_np[d] + np.arange(grid_shape[d], dtype=np.float64) * spacings_np[d]
-      for d in range(3)
-  ]
-  gx, gy, gz = np.meshgrid(*axes, indexing="ij")
-  coords = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=-1)
-  ao_box = ni.eval_ao(mol, coords, deriv=1)
-  rho_A0_4d = ni.eval_rho(mol, ao_box, meta0.dm_A, xctype="GGA")
-  rho_B_4d = ni.eval_rho(mol, ao_box, meta0.dm_B, xctype="GGA")
-  v_nad_0 = (meta0.v_nad_xc_3d + meta0.v_nad_ke_3d).ravel()
-  exp_vnad_0 = float(np.sum(rho_A0_4d[0] * v_nad_0) * dv)
-
-  # Exact supermolecule RKS energy reconstruction:
-  mol_A_nuc = mol.copy()
-  mol_A_nuc._atm = mol._atm.copy()
-  mol_A_nuc._atm[1, gto.CHARGE_OF] = 0
-  v_nuc_AA_ao = mol_A_nuc.intor_symmetric("int1e_nuc")
-  v_nuc_B_ao = mol.intor_symmetric("int1e_nuc") - v_nuc_AA_ao
-  t_A = float(np.einsum("ij,ji->", mol.intor_symmetric("int1e_kin"), meta0.dm_A))
-  v_nuc_AA = float(np.einsum("ij,ji->", v_nuc_AA_ao, meta0.dm_A))
-  vj_A, _ = scf.hf.get_jk(mol, meta0.dm_A, with_j=True, with_k=False)
-  vj_B, _ = scf.hf.get_jk(mol, meta0.dm_B, with_j=True, with_k=False)
-  e_h_A = 0.5 * float(np.einsum("ij,ji->", vj_A, meta0.dm_A))
   grids_check = dft.gen_grid.Grids(mol)
   grids_check.level = 4
   grids_check.build()
-  e_xc_A = float(ni.nr_rks(mol, grids_check, "PBE,PBE", meta0.dm_A)[1])
-  e_ks_A = t_A + v_nuc_AA + e_h_A + e_xc_A
-  e_es_elec_A = float(np.einsum("ij,ji->", v_nuc_B_ao + vj_B, meta0.dm_A))
-  e_reconstructed = (
-      e_ks_A
-      + e_es_elec_A
-      + exp_vnad_0
-      + terms0["const_energy_with_env"]
-      - terms0["e_nad_ke"]
-  )
-  np.testing.assert_allclose(e_reconstructed, meta0.e_tot_dft, atol=2e-5)
+  mol_B_nuc = mol.copy()
+  mol_B_nuc._atm = mol._atm.copy()
+  mol_B_nuc._atm[0, gto.CHARGE_OF] = 0
+  v_nuc_B_ao = mol_B_nuc.intor_symmetric("int1e_nuc")
+  v_nuc_A_ao = mol.intor_symmetric("int1e_nuc") - v_nuc_B_ao
+  vj_B, _ = scf.hf.get_jk(mol, meta0.dm_B, with_j=True, with_k=False)
+  _, _, v_xc_tot = ni.nr_rks(mol, grids_check, "PBE,PBE", meta0.dm_A + meta0.dm_B)
+  _, _, v_xc_A0 = ni.nr_rks(mol, grids_check, "PBE,PBE", meta0.dm_A)
+  _, _, v_ke_tot = ni.nr_rks(mol, grids_check, "GGA_K_REVAPBE,", meta0.dm_A + meta0.dm_B)
+  _, _, v_ke_A0 = ni.nr_rks(mol, grids_check, "GGA_K_REVAPBE,", meta0.dm_A)
+  v_nad_ao_0 = (v_xc_tot - v_xc_A0) + (v_ke_tot - v_ke_A0)
+  v_emb_ao_0 = v_nuc_B_ao + vj_B + v_nad_ao_0
 
-  # First-order O(eps^2) stationarity wrt reference density rotation rho_A^{(0)}(eps)
+  mol_emb = fde_pyscf._make_ghost_B_submol(mol, [0], 2)
+  mf_emb = dft.RKS(mol_emb, xc="PBE,PBE")
+  mf_emb.chkfile = False
+  mf_emb.grids = grids_check
+  h_core_emb = mol.intor_symmetric("int1e_kin") + v_nuc_A_ao + v_emb_ao_0
+  mf_emb.get_hcore = lambda *args: h_core_emb
+  mf_emb.kernel(meta0.dm_A)
+  e_dft_in_dft = float(mf_emb.e_tot) + terms0["const_energy_with_env"]
+  np.testing.assert_allclose(e_dft_in_dft, meta0.e_tot_dft, atol=5e-5)
+
+  # 2. First-order O(eps^2) stationarity wrt reference density rotation rho_A^{(0)}(eps)
+  #    on the consistent Becke grid (exact to < 1e-6!)
   ovlp = mol.intor_symmetric("int1e_ovlp")
   phi0 = mo_A[:, 0]
   v_cand = np.zeros(mol.nao_nr(), dtype=np.float64)
@@ -589,29 +582,17 @@ def test_linearized_const_energy_supermolecule_reconstruction_and_stationarity()
   def eval_at_eps(eps: float) -> tuple[float, float]:
     phi_eps = np.cos(eps) * phi0 + np.sin(eps) * phi_virt
     dm_A_eps = 2.0 * np.outer(phi_eps, phi_eps)
-    rho_A_eps = ni.eval_rho(mol, ao_box, dm_A_eps, xctype="GGA")
-    rho_tot_eps = rho_A_eps + rho_B_4d
-    v_xc_eps = (
-        fde_pyscf.gga_pointwise_potential(ni, "PBE,PBE", rho_tot_eps, grid_shape, spacings_np)
-        - fde_pyscf.gga_pointwise_potential(ni, "PBE,PBE", rho_A_eps, grid_shape, spacings_np)
-    ).reshape(grid_shape)
-    v_ke_eps = (
-        fde_pyscf.gga_pointwise_potential(ni, "GGA_K_REVAPBE,", rho_tot_eps, grid_shape, spacings_np)
-        - fde_pyscf.gga_pointwise_potential(ni, "GGA_K_REVAPBE,", rho_A_eps, grid_shape, spacings_np)
-    ).reshape(grid_shape)
-    meta_eps = dataclasses.replace(
-        meta0,
-        mo_A=phi_eps[:, None],
-        dm_A=dm_A_eps,
-        v_nad_xc_3d=v_xc_eps,
-        v_nad_ke_3d=v_ke_eps,
-    )
+    _, _, vxc_t_e = ni.nr_rks(mol, grids_check, "PBE,PBE", dm_A_eps + meta0.dm_B)
+    _, _, vxc_a_e = ni.nr_rks(mol, grids_check, "PBE,PBE", dm_A_eps)
+    _, _, vke_t_e = ni.nr_rks(mol, grids_check, "GGA_K_REVAPBE,", dm_A_eps + meta0.dm_B)
+    _, _, vke_a_e = ni.nr_rks(mol, grids_check, "GGA_K_REVAPBE,", dm_A_eps)
+    vnad_ao_eps = (vxc_t_e - vxc_a_e) + (vke_t_e - vke_a_e)
+
+    meta_eps = dataclasses.replace(meta0, mo_A=phi_eps[:, None], dm_A=dm_A_eps)
     t_eps = fde_pyscf.compute_linearized_fde_const_energy(
-        mol, meta_eps, fde_data0, grid_level=4
+        mol, meta_eps, fde_data0, grid_level=4, eliminate_orth_ke_double_count=False
     )
-    int_rho0_vnad_eps = float(
-        np.sum(rho_A0_4d[0] * (v_xc_eps + v_ke_eps).ravel()) * dv
-    )
+    int_rho0_vnad_eps = float(np.einsum("ij,ji->", meta0.dm_A, vnad_ao_eps))
     e_lin = int_rho0_vnad_eps + t_eps["const_energy_fixed_env"]
     e_naive = (
         int_rho0_vnad_eps
@@ -627,8 +608,52 @@ def test_linearized_const_energy_supermolecule_reconstruction_and_stationarity()
   e_lin_m, e_naive_m = eval_at_eps(-eps)
   slope_stationary = abs(e_lin_p - e_lin_m) / (2.0 * eps)
   slope_naive = abs(e_naive_p - e_naive_m) / (2.0 * eps)
-  assert slope_stationary < 5e-4
-  assert slope_naive > 50.0 * max(slope_stationary, 1e-8)
+  assert slope_stationary < 1e-6
+  assert slope_naive > 500.0 * max(slope_stationary, 1e-10)
+
+
+def test_mixed_basis_bsse_charge_dipole_conservation_and_hybrid_xc_scf():
+  """Verifies q+mu conservation on mixed aug-cc-pVDZ/6-31G* and hybrid xc_scf != xc_nad."""
+  mol = gto.Mole()
+  mol.atom = [
+      ("F1", (0.0, 0.0, 0.0)),
+      ("O", (0.0, 0.0, 2.62)),
+      ("H", (0.0, 0.0, 1.65)),
+      ("H", (0.0, 0.90, 2.95)),
+  ]
+  mol.basis = {
+      "F1": gto.basis.load("aug-cc-pvdz", "F"),
+      "O": gto.basis.load("6-31g*", "O"),
+      "H": gto.basis.load("6-31g*", "H"),
+  }
+  mol.charge = -1
+  mol.unit = "Angstrom"
+  mol.verbose = 0
+  mol.build()
+
+  bo, bl = fde_pyscf.compute_auto_box(mol, [0], padding=4.0)
+  _, _, _, _, r_B, q_cons_B, meta = fde_pyscf.build_fde_grid_from_pyscf(
+      mol,
+      [0],
+      bo,
+      bl,
+      grid_shape=(16, 16, 18),
+      xc_scf="PBE0",
+      xc_nad="PBE,PBE",
+      return_metadata=True,
+  )
+  assert meta.xc_scf == "PBE0"
+  assert meta.xc_nad == "PBE,PBE"
+  assert meta.divergence_method == "analytical"
+
+  # Raw Mulliken has substantial BSSE charge leak (> 0.03e) onto diffuse F1 AOs,
+  # whereas conserved q_cons_B sums to exact 0.000000000000000e!
+  assert abs(float(np.sum(meta.q_b_raw))) > 0.02
+  np.testing.assert_allclose(np.sum(q_cons_B), 0.0, atol=1e-13)
+
+  mp = fde_pyscf.compute_conserved_multipoles_B(mol, meta.dm_B, [0], [1, 2, 3])
+  dip_reconstructed = np.einsum("b,bx->x", mp["q_b_cons"], r_B) + np.sum(mp["mu_b_cons"], axis=0)
+  np.testing.assert_allclose(dip_reconstructed, mp["dipole_B_exact"], atol=1e-13)
 
 
 def test_es_method_df_aux_vs_int1e_grids_and_monomer_hcore():

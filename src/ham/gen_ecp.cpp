@@ -480,30 +480,36 @@ GenECPElementSpec parse_gen_ecp_json(const std::string& json_text_or_path,
   const std::string canon = canonical_element_symbol(symbol);
   MiniJsonParser parser(content);
   const MiniJsonVal root = parser.parse();
-  if (const auto* elems = root.find("elements")) {
-    if (const auto* sub = elems->find(canon)) {
-      return spec_from_json_obj(*sub, canon);
-    }
+  const auto* elems = root.find("elements");
+  const auto* vars = root.find("variants");
+  if (elems != nullptr) {
     if (const auto* sub = elems->find(symbol)) {
       return spec_from_json_obj(*sub, symbol);
     }
   }
-  if (const auto* vars = root.find("variants")) {
+  if (vars != nullptr) {
     if (const auto* sub = vars->find(symbol)) {
       return spec_from_json_obj(*sub, symbol);
     }
+  }
+  if (elems != nullptr) {
+    if (const auto* sub = elems->find(canon)) {
+      return spec_from_json_obj(*sub, canon);
+    }
+  }
+  if (vars != nullptr) {
     if (const auto* sub = vars->find(canon)) {
       return spec_from_json_obj(*sub, canon);
     }
   }
-  if (root.find("elements") != nullptr) {
+  if (elems != nullptr) {
     throw std::invalid_argument("Element " + symbol + " not found in GenECP JSON");
-  }
-  if (const auto* sub = root.find(canon)) {
-    return spec_from_json_obj(*sub, canon);
   }
   if (const auto* sub = root.find(symbol)) {
     return spec_from_json_obj(*sub, symbol);
+  }
+  if (const auto* sub = root.find(canon)) {
+    return spec_from_json_obj(*sub, canon);
   }
   return spec_from_json_obj(root, canon);
 }
