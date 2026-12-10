@@ -1018,6 +1018,498 @@ void test_wide_ekspring_update(CudaContext& ctx) {
 }
 
 // =============================================================================
+// 5d. EK-SPRING v2 Hooks (`EkSpringStepHooks`), Modes, NaN Rollback & TC Parity
+// =============================================================================
+
+void test_ekspring_v2_hooks_and_tc_parity(CudaContext& ctx) {
+  // Part A: `EkSpringStepHooks` (`d_log_abs_sub0`, `oos_multi_fn`, `sub_multi_fn`),
+  //         all EKFAC modes (`Raw`, `FloorKfac`, `TraceMatched`), `SolverType::Eigh`,
+  //         and bit-exact ping-pong `NaN` EMA rollback!
+  {
+    const std::size_t P = 64 * 64 + 64 + 32;  // 1 DenseKronecker + bias + 1 Diagonal
+    const std::size_t r = 16;
+    std::vector<ParamBlockMeta> blocks(2);
+    blocks[0].name = "dense_0";
+    blocks[0].kfac_type = ParamBlockType::DenseKronecker;
+    blocks[0].offset = 0;
+    blocks[0].in_dim = 64;
+    blocks[0].out_dim = 64;
+    blocks[0].has_bias = true;
+    blocks[0].bias_offset = 64 * 64;
+    blocks[0].size = 64 * 64 + 64;
+    blocks[0].weight_decay = true;
+
+    blocks[1].name = "diag_1";
+    blocks[1].kfac_type = ParamBlockType::Diagonal;
+    blocks[1].offset = 64 * 64 + 64;
+    blocks[1].size = 32;
+
+    std::vector<double> h_init(P), h_grad(P), h_O(r * P);
+    for (std::size_t j = 0; j < P; ++j) {
+      h_init[j] = 0.08 * std::sin(0.037 * static_cast<double>(j + 1));
+      h_grad[j] = 0.02 * std::cos(0.053 * static_cast<double>(j + 1));
+    }
+    for (std::size_t i = 0; i < r * P; ++i) {
+      h_O[i] = 0.12 * std::sin(0.019 * static_cast<double>(i + 1) + 0.07 * static_cast<double>(i % 29));
+    }
+
+    GpuKfacStats<double> kstats(ctx, blocks, P);
+    {
+      auto vA = kstats.dense_A_view(0);
+      auto vG = kstats.dense_G_view(0);
+      DeviceBuffer<double> rA(64 * 65), rG(64 * 64);
+      cuda_rng_normal<double>(ctx, rA.data(), rA.size(), 701, 0, 0, 0.0, 0.25);
+      cuda_rng_normal<double>(ctx, rG.data(), rG.size(), 702, 0, 0, 0.0, 0.25);
+      blas::syrk<double>(ctx, blas::Transpose::kTrans, 65, 64, 1.0 / 64.0, rA.data(), 65, 0.0,
+                         vA.data(), vA.ld());
+      blas::syrk<double>(ctx, blas::Transpose::kTrans, 64, 64, 1.0 / 64.0, rG.data(), 64, 0.0,
+                         vG.data(), vG.ld());
+      cuda_rng_uniform<double>(ctx, kstats.diag_ptr(1), 32, 703, 0);
+    }
+    const auto kv = kstats.views(1.0);
+
+    DeviceBuffer<double> d_g, d_O;
+    d_g.upload(h_grad.data(), P, ctx.stream());
+    d_O.upload(h_O.data(), r * P, ctx.stream());
+
+    // Exact quadratic synthetic log_psi evaluator:
+    auto eval_quad = [P](CudaContext& c, const double* d_p, double* d_out, std::size_t nw) {
+      std::vector<double> hp(P), ho(nw, 0.0);
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(hp.data(), d_p, P * sizeof(double), cudaMemcpyDeviceToHost, c.stream()));
+      c.synchronize();
+      double s1 = 0.0, s2 = 0.0;
+      for (std::size_t j = 0; j < P; ++j) {
+        s1 += hp[j] * (1.0 + 0.015 * static_cast<double>(j % 11));
+        s2 += hp[j] * hp[j];
+      }
+      for (std::size_t i = 0; i < nw; ++i) {
+        const double w = 0.4 + 0.07 * static_cast<double>(i);
+        ho[i] = -50.0 + w * s1 + 0.05 * w * s2;
+      }
+      FERMINET_CUDA_CHECK(
+          cudaMemcpyAsync(d_out, ho.data(), nw * sizeof(double), cudaMemcpyHostToDevice, c.stream()));
+      c.synchronize();
+    };
+
+    EkSpringConfig cfg;
+    cfg.lr = {0.03, 0.0, 1000.0};
+    cfg.damping.damping = 1.0e-3;
+    cfg.cov_update_every = 1;
+    cfg.eig_update_every = 1;
+    cfg.use_ekfac = true;
+    cfg.ekfac_mode = EkfacMode::TraceMatched;
+    cfg.use_pi_damping = true;
+    cfg.use_oos_trust_region = true;
+    cfg.use_geodesic = true;
+    cfg.geodesic_warmup_steps = 1;
+    cfg.geodesic_guard.max_defect = 1.0e6;  // allow geodesic acceptance!
+
+    DeviceBuffer<double> d_p_ref, d_p_hook;
+    d_p_ref.upload(h_init.data(), P, ctx.stream());
+    d_p_hook.upload(h_init.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_ref(cfg, blocks, P, &ctx, d_p_ref.data());
+    GpuEkSpringOptimizer<double> opt_hook(cfg, blocks, P, &ctx, d_p_hook.data());
+
+    const std::size_t nw_oos = 24;
+    int sub_single_calls = 0;
+    int oos_multi_calls = 0;
+    int sub_multi_calls = 0;
+    auto oos_single = [&](CudaContext& c, const double* dp, double* dout) { eval_quad(c, dp, dout, nw_oos); };
+    auto sub_single = [&](CudaContext& c, const double* dp, double* dout) {
+      ++sub_single_calls;
+      eval_quad(c, dp, dout, r);
+    };
+    auto oos_multi = [&](CudaContext& c, std::size_t n_evals, const double* const* dps, double* const* douts) {
+      ++oos_multi_calls;
+      for (std::size_t e = 0; e < n_evals; ++e) eval_quad(c, dps[e], douts[e], nw_oos);
+    };
+    auto sub_multi = [&](CudaContext& c, std::size_t n_evals, const double* const* dps, double* const* douts) {
+      ++sub_multi_calls;
+      for (std::size_t e = 0; e < n_evals; ++e) eval_quad(c, dps[e], douts[e], r);
+    };
+
+    DeviceBuffer<double> d_lp0(r);
+    for (int step = 0; step < 3; ++step) {
+      opt_ref.step_from_subsample(ctx, d_p_ref.data(), d_g.data(), d_O.matrix_view(r, P), kv, 64,
+                                  -10.0, 0.1, false, {}, nw_oos, oos_single,
+                                  [&](CudaContext& c, const double* dp, double* dout) {
+                                    eval_quad(c, dp, dout, r);
+                                  });
+      // Precompute baseline `log|psi(theta_0)|` once on `d_p_hook` and wire batched multi hooks:
+      eval_quad(ctx, d_p_hook.data(), d_lp0.data(), r);
+      EkSpringStepHooks<double> hooks;
+      hooks.d_log_abs_sub0 = d_lp0.data();
+      hooks.oos_multi_fn = oos_multi;
+      hooks.sub_multi_fn = sub_multi;
+      opt_hook.step_from_subsample(ctx, d_p_hook.data(), d_g.data(), d_O.matrix_view(r, P), kv, 64,
+                                   -10.0, 0.1, false, {}, nw_oos, oos_single, sub_single, hooks);
+    }
+    const auto out_ref = download_as_f64(ctx, d_p_ref);
+    const auto out_hook = download_as_f64(ctx, d_p_hook);
+    const double hook_err = max_abs_diff(out_ref.data(), out_hook.data(), P);
+    if (hook_err >= 1.0e-13) {
+      std::printf("  [DEBUG] hook_err=%.3e\n", hook_err);
+    }
+    REQUIRE_TRUE(sub_single_calls == 0, "EkSpringStepHooks sub_multi_fn + d_log_abs_sub0 must skip single sub_cb");
+    REQUIRE_TRUE(oos_multi_calls == 3, "EkSpringStepHooks oos_multi_fn must be called once per step");
+    REQUIRE_TRUE(sub_multi_calls >= 2, "EkSpringStepHooks sub_multi_fn must handle geodesic 4-pt + guard");
+    REQUIRE_TRUE(hook_err < 1.0e-13, "EkSpringStepHooks FP64 parity violated");
+
+    // Verify NaN rollback restores ping-pong `d_ekfac_diag_ema_` bit-for-bit:
+    EkSpringConfig rb_cfg = cfg;
+    rb_cfg.use_geodesic = false;
+    rb_cfg.use_oos_trust_region = false;
+    rb_cfg.solver = SolverType::Eigh;
+    DeviceBuffer<double> d_p_clean, d_p_nan;
+    d_p_clean.upload(h_init.data(), P, ctx.stream());
+    d_p_nan.upload(h_init.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_clean(rb_cfg, blocks, P, &ctx, d_p_clean.data());
+    GpuEkSpringOptimizer<double> opt_nan(rb_cfg, blocks, P, &ctx, d_p_nan.data());
+    // Step 0 identical:
+    opt_clean.step_from_subsample(ctx, d_p_clean.data(), d_g.data(), d_O.matrix_view(r, P), kv, 64, -10.0, 0.1);
+    opt_nan.step_from_subsample(ctx, d_p_nan.data(), d_g.data(), d_O.matrix_view(r, P), kv, 64, -10.0, 0.1);
+    // Inject NaN loss step on opt_nan -> must roll back params, velocity, AND ping-pong EMA!
+    const auto st_nan = opt_nan.step_from_subsample(
+        ctx, d_p_nan.data(), d_g.data(), d_O.matrix_view(r, P), kv, 64,
+        std::numeric_limits<double>::quiet_NaN(), 0.1);
+    REQUIRE_TRUE(st_nan.nan_rolled_back, "NaN loss must trigger rollback");
+    // Reset step count to match opt_clean's schedule, then run next valid step on both:
+    opt_nan.set_step_count(opt_clean.step_count());
+    opt_clean.step_from_subsample(ctx, d_p_clean.data(), d_g.data(), d_O.matrix_view(r, P), kv, 64, -10.0, 0.1);
+    opt_nan.step_from_subsample(ctx, d_p_nan.data(), d_g.data(), d_O.matrix_view(r, P), kv, 64, -10.0, 0.1);
+    const auto pc = download_as_f64(ctx, d_p_clean);
+    const auto pn = download_as_f64(ctx, d_p_nan);
+    const double rb_err = max_abs_diff(pc.data(), pn.data(), P);
+    REQUIRE_TRUE(rb_err < 1.0e-13, "Ping-pong EKFAC EMA rollback mismatch after NaN step");
+
+    // Verify EkfacMode::Raw & FloorKfac + pi-damping off execute cleanly:
+    for (EkfacMode em : {EkfacMode::Raw, EkfacMode::FloorKfac}) {
+      EkSpringConfig mcfg = rb_cfg;
+      mcfg.ekfac_mode = em;
+      mcfg.use_pi_damping = false;
+      mcfg.solver = SolverType::Cholesky;
+      DeviceBuffer<double> d_pm;
+      d_pm.upload(h_init.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<double> opt_m(mcfg, blocks, P, &ctx, d_pm.data());
+      const auto st = opt_m.step_from_subsample(ctx, d_pm.data(), d_g.data(), d_O.matrix_view(r, P),
+                                                kv, 64, -10.0, 0.1);
+      REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm), "EKFAC Raw/FloorKfac finite");
+    }
+
+    std::printf("  [EK-SPRING v2 Hooks/RB] hook_err=%.3e (sub_calls=%d, oos_m=%d, sub_m=%d) | nan_rb_err=%.3e\n",
+                hook_err, sub_single_calls, oos_multi_calls, sub_multi_calls, rb_err);
+  }
+
+  // Part B: Realistic NodusFormer-sized block (`d_a=257, d_g=256`, `r=128`, `P=131840`)
+  //         verifying exact Tensor-Core parity (Ozaki-II INT8 / DMMA in FP64, 3x-FP16 + 2x-FP16 in FP32)
+  //         against forced-cuBLAS reference (`FERMINET_OZAKI_FP64=0`, `FERMINET_FP16X3_KRON=0`, `FERMINET_FP16X2_GRAM=0`)!
+  {
+    const std::size_t P = 2 * (256 * 256 + 256) + 256;  // 131,840
+    const std::size_t r = 128;
+    std::vector<ParamBlockMeta> blocks(3);
+    for (int bi = 0; bi < 2; ++bi) {
+      blocks[bi].name = "nf_dense_" + std::to_string(bi);
+      blocks[bi].kfac_type = ParamBlockType::DenseKronecker;
+      blocks[bi].offset = static_cast<std::size_t>(bi) * (256 * 256 + 256);
+      blocks[bi].in_dim = 256;
+      blocks[bi].out_dim = 256;
+      blocks[bi].has_bias = true;
+      blocks[bi].bias_offset = blocks[bi].offset + 256 * 256;
+      blocks[bi].size = 256 * 256 + 256;
+      blocks[bi].weight_decay = true;
+    }
+    blocks[2].name = "nf_diag";
+    blocks[2].kfac_type = ParamBlockType::Diagonal;
+    blocks[2].offset = 2 * (256 * 256 + 256);
+    blocks[2].size = 256;
+
+    DeviceBuffer<double> d_init64(P), d_g64(P), d_O64(r * P);
+    cuda_rng_normal<double>(ctx, d_init64.data(), P, 801, 0, 0, 0.0, 0.08);
+    cuda_rng_normal<double>(ctx, d_g64.data(), P, 802, 0, 0, 0.0, 0.01);
+    cuda_rng_normal<double>(ctx, d_O64.data(), r * P, 803, 0, 0, 0.0, 0.05);
+
+    GpuKfacStats<double> ks64(ctx, blocks, P);
+    GpuKfacStats<float> ks32(ctx, blocks, P);
+    for (int bi = 0; bi < 2; ++bi) {
+      DeviceBuffer<double> rA(512 * 257), rG(512 * 256);
+      cuda_rng_normal<double>(ctx, rA.data(), rA.size(), 810 + bi, 0, 0, 0.0, 0.15);
+      cuda_rng_normal<double>(ctx, rG.data(), rG.size(), 820 + bi, 0, 0, 0.0, 0.15);
+      auto vA = ks64.dense_A_view(bi);
+      auto vG = ks64.dense_G_view(bi);
+      blas::syrk<double>(ctx, blas::Transpose::kTrans, 257, 512, 1.0 / 512.0, rA.data(), 257, 0.0,
+                         vA.data(), vA.ld());
+      blas::syrk<double>(ctx, blas::Transpose::kTrans, 256, 512, 1.0 / 512.0, rG.data(), 256, 0.0,
+                         vG.data(), vG.ld());
+      // Mirror exact same stats to FP32:
+      std::vector<double> hA(257 * 257), hG(256 * 256);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hA.data(), vA.data(), hA.size() * 8, cudaMemcpyDeviceToHost, ctx.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hG.data(), vG.data(), hG.size() * 8, cudaMemcpyDeviceToHost, ctx.stream()));
+      ctx.synchronize();
+      const auto fA = to_vec_T<float>(hA), fG = to_vec_T<float>(hG);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.dense_A_view(bi).data(), fA.data(), fA.size() * 4, cudaMemcpyHostToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.dense_G_view(bi).data(), fG.data(), fG.size() * 4, cudaMemcpyHostToDevice, ctx.stream()));
+    }
+    cuda_rng_uniform<double>(ctx, ks64.diag_ptr(2), 256, 830, 0);
+    {
+      std::vector<double> hd(256);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hd.data(), ks64.diag_ptr(2), 256 * 8, cudaMemcpyDeviceToHost, ctx.stream()));
+      ctx.synchronize();
+      const auto fd = to_vec_T<float>(hd);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.diag_ptr(2), fd.data(), 256 * 4, cudaMemcpyHostToDevice, ctx.stream()));
+    }
+    const auto kv64 = ks64.views(1.0);
+    const auto kv32 = ks32.views(1.0);
+
+    EkSpringConfig cfg;
+    cfg.lr = {0.05, 0.0, 1000.0};
+    cfg.damping.damping = 1.0e-3;
+    cfg.cov_update_every = 1;
+    cfg.eig_update_every = 25;
+    cfg.use_ekfac = true;
+    cfg.ekfac_mode = EkfacMode::TraceMatched;
+    cfg.use_pi_damping = true;
+    cfg.use_oos_trust_region = false;
+    cfg.use_geodesic = false;
+
+    const auto h_init64 = download_as_f64(ctx, d_init64);
+    const auto h_g64 = download_as_f64(ctx, d_g64);
+    const auto h_O64 = download_as_f64(ctx, d_O64);
+
+    // 1) Reference FP64 (cuBLAS Dgemm, Ozaki disabled):
+    ::setenv("FERMINET_OZAKI_FP64", "0", 1);
+    DeviceBuffer<double> d_p64_ref;
+    d_p64_ref.upload(h_init64.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt64_ref(cfg, blocks, P, &ctx, d_p64_ref.data());
+    for (int s = 0; s < 2; ++s) {
+      opt64_ref.step_from_subsample(ctx, d_p64_ref.data(), d_g64.data(), d_O64.matrix_view(r, P),
+                                    kv64, 512, -20.0, 0.2);
+    }
+    const auto out64_ref = download_as_f64(ctx, d_p64_ref);
+
+    // 2) Accelerated FP64 (Ozaki-II INT8 TC on non-DMMA / DMMA on A100/H100):
+    ::unsetenv("FERMINET_OZAKI_FP64");
+    DeviceBuffer<double> d_p64_tc;
+    d_p64_tc.upload(h_init64.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt64_tc(cfg, blocks, P, &ctx, d_p64_tc.data());
+    for (int s = 0; s < 2; ++s) {
+      opt64_tc.step_from_subsample(ctx, d_p64_tc.data(), d_g64.data(), d_O64.matrix_view(r, P),
+                                   kv64, 512, -20.0, 0.2);
+    }
+    const auto out64_tc = download_as_f64(ctx, d_p64_tc);
+
+    // 3) Reference FP32 (cuBLAS Sgemm, FP16 TC disabled) vs Accelerated FP32 (3x-FP16 + 2x-FP16 TC):
+    const auto h_init32 = to_vec_T<float>(h_init64);
+    const auto h_g32 = to_vec_T<float>(h_g64);
+    const auto h_O32 = to_vec_T<float>(h_O64);
+    DeviceBuffer<float> d_p32_ref, d_p32_tc, d_g32, d_O32;
+    d_p32_ref.upload(h_init32.data(), P, ctx.stream());
+    d_p32_tc.upload(h_init32.data(), P, ctx.stream());
+    d_g32.upload(h_g32.data(), P, ctx.stream());
+    d_O32.upload(h_O32.data(), r * P, ctx.stream());
+    ::setenv("FERMINET_FP16X3_KRON", "0", 1);
+    ::setenv("FERMINET_FP16X2_GRAM", "0", 1);
+    GpuEkSpringOptimizer<float> opt32_ref(cfg, blocks, P, &ctx, d_p32_ref.data());
+    for (int s = 0; s < 2; ++s) {
+      opt32_ref.step_from_subsample(ctx, d_p32_ref.data(), d_g32.data(), d_O32.matrix_view(r, P),
+                                    kv32, 512, -20.0, 0.2);
+    }
+    const auto out32_ref = download_as_f64(ctx, d_p32_ref);
+    ::unsetenv("FERMINET_FP16X3_KRON");
+    ::unsetenv("FERMINET_FP16X2_GRAM");
+    GpuEkSpringOptimizer<float> opt32_tc(cfg, blocks, P, &ctx, d_p32_tc.data());
+    for (int s = 0; s < 2; ++s) {
+      opt32_tc.step_from_subsample(ctx, d_p32_tc.data(), d_g32.data(), d_O32.matrix_view(r, P),
+                                   kv32, 512, -20.0, 0.2);
+    }
+    const auto out32_tc = download_as_f64(ctx, d_p32_tc);
+
+    auto rel_l2_delta = [&](const std::vector<double>& a, const std::vector<double>& b) {
+      double d2 = 0.0, r2 = 0.0;
+      for (std::size_t j = 0; j < P; ++j) {
+        const double da = a[j] - h_init64[j];
+        const double db = b[j] - h_init64[j];
+        const double diff = da - db;
+        d2 += diff * diff;
+        r2 += db * db;
+      }
+      return std::sqrt(d2 / std::max(r2, 1.0e-30));
+    };
+    const double fp64_tc_rel = rel_l2_delta(out64_tc, out64_ref);
+    const double fp64_tc_abs = max_abs_diff(out64_tc.data(), out64_ref.data(), P);
+    const double fp32_tc_vs_f32_rel = rel_l2_delta(out32_tc, out32_ref);
+    const double fp32_tc_vs_f32_abs = max_abs_diff(out32_tc.data(), out32_ref.data(), P);
+    const double fp32_tc_vs_f64_rel = rel_l2_delta(out32_tc, out64_ref);
+    const double fp32_tc_vs_f64_abs = max_abs_diff(out32_tc.data(), out64_ref.data(), P);
+
+    std::printf(
+        "  [EK-SPRING v2 TC 257x256 r=128] FP64 TC(rel=%.3e, abs=%.3e) | FP32 TC vs F32(rel=%.3e, abs=%.3e) | vs F64(rel=%.3e, abs=%.3e)\n",
+        fp64_tc_rel, fp64_tc_abs, fp32_tc_vs_f32_rel, fp32_tc_vs_f32_abs,
+        fp32_tc_vs_f64_rel, fp32_tc_vs_f64_abs);
+    REQUIRE_TRUE(fp64_tc_rel < 1.0e-12 && fp64_tc_abs < 1.0e-12,
+                 "EK-SPRING v2 FP64 Tensor-Core parity >= 1e-12");
+    REQUIRE_TRUE(fp32_tc_vs_f32_rel < 1.0e-5 && fp32_tc_vs_f32_abs < 1.0e-5,
+                 "EK-SPRING v2 FP32 Tensor-Core parity vs FP32 cuBLAS >= 1e-5");
+    REQUIRE_TRUE(fp32_tc_vs_f64_rel < 1.0e-4 && fp32_tc_vs_f64_abs < 1.0e-4,
+                 "EK-SPRING v2 FP32 Tensor-Core parity vs FP64 >= 1e-4");
+  }
+
+  // Part C: Ill-conditioned KFAC/EK-SPRING v2 FP32 parity (`cond >= 1e9`, mimicking real NodusFormer
+  //         KFAC blocks where FP32 `XsyevBatched` corrupts tail eigenvalues & rotates eigenbases!).
+  //         With `CUDA_R_64F` batched `update_eigenbases`, FP32 `dtheta` must match FP64 to `< 1e-4`!
+  {
+    const std::size_t d_in = 128, d_out = 128, d_a = d_in + 1, d_g = d_out;
+    const std::size_t P = d_in * d_out + d_out + 64;
+    const std::size_t r = 64;
+    std::vector<ParamBlockMeta> blocks(2);
+    blocks[0].name = "illcond_dense";
+    blocks[0].kfac_type = ParamBlockType::DenseKronecker;
+    blocks[0].offset = 0;
+    blocks[0].in_dim = d_in;
+    blocks[0].out_dim = d_out;
+    blocks[0].has_bias = true;
+    blocks[0].bias_offset = d_in * d_out;
+    blocks[0].size = d_in * d_out + d_out;
+    blocks[0].weight_decay = true;
+
+    blocks[1].name = "illcond_diag";
+    blocks[1].kfac_type = ParamBlockType::Diagonal;
+    blocks[1].offset = blocks[0].size;
+    blocks[1].size = 64;
+
+    // Build exact symmetric ill-conditioned `A` (`d_a x d_a`) & `G` (`d_g x d_g`) with `cond >= 1e9`
+    // via multi-scale diagonal scaling `M = D * (Q diag(0.5..2.0) Q^T) * D` (`D_i = 10^(-4.5*i/n)`):
+    // just like real NodusFormer KFAC blocks, every entry stays exact in FP32 while `cond(M) >= 1e9`,
+    // so FP32 `XsyevBatched` swamps the `1e-9` modes whereas `CUDA_R_64F` resolves all of them!
+    auto make_illcond_spd = [](std::size_t n, double log10_cond, std::uint64_t seed) {
+      core::PCG64 rng(seed);
+      std::vector<double> Q(n * n, 0.0);
+      rng.fill_normal(Q.data(), Q.size(), 0.0, 1.0);
+      for (std::size_t c = 0; c < n; ++c) {
+        for (std::size_t prev = 0; prev < c; ++prev) {
+          double dot = 0.0;
+          for (std::size_t i = 0; i < n; ++i) dot += Q[i * n + prev] * Q[i * n + c];
+          for (std::size_t i = 0; i < n; ++i) Q[i * n + c] -= dot * Q[i * n + prev];
+        }
+        double nrm = 0.0;
+        for (std::size_t i = 0; i < n; ++i) nrm += Q[i * n + c] * Q[i * n + c];
+        const double inv = 1.0 / std::sqrt(std::max(nrm, 1.0e-30));
+        for (std::size_t i = 0; i < n; ++i) Q[i * n + c] *= inv;
+      }
+      std::vector<double> d_scale(n), eigs(n);
+      for (std::size_t c = 0; c < n; ++c) {
+        const double frac = (n > 1) ? static_cast<double>(c) / static_cast<double>(n - 1) : 0.0;
+        d_scale[c] = std::pow(10.0, -0.5 * log10_cond * frac);
+        eigs[c] = 0.5 + 1.5 * frac;
+      }
+      std::vector<double> M(n * n, 0.0);
+      for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < n; ++j) {
+          double s = 0.0;
+          for (std::size_t c = 0; c < n; ++c) s += Q[i * n + c] * eigs[c] * Q[j * n + c];
+          M[i * n + j] = d_scale[i] * s * d_scale[j];
+        }
+      }
+      return M;
+    };
+
+    const auto hA64 = make_illcond_spd(d_a, 9.0, 901);
+    const auto hG64 = make_illcond_spd(d_g, 9.0, 902);
+    // Keep exact FP32-representable inputs so `d_ema` starts identically in FP32 and FP64:
+    const auto hA32 = to_vec_T<float>(hA64);
+    const auto hG32 = to_vec_T<float>(hG64);
+    std::vector<double> hA64_eq(hA32.begin(), hA32.end());
+    std::vector<double> hG64_eq(hG32.begin(), hG32.end());
+
+    GpuKfacStats<double> ks64(ctx, blocks, P);
+    GpuKfacStats<float> ks32(ctx, blocks, P);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks64.dense_A_view(0).data(), hA64_eq.data(),
+                                        hA64_eq.size() * sizeof(double), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks64.dense_G_view(0).data(), hG64_eq.data(),
+                                        hG64_eq.size() * sizeof(double), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.dense_A_view(0).data(), hA32.data(),
+                                        hA32.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.dense_G_view(0).data(), hG32.data(),
+                                        hG32.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    std::vector<float> hD32(64);
+    for (std::size_t i = 0; i < 64; ++i) hD32[i] = static_cast<float>(std::pow(10.0, -9.0 * i / 63.0));
+    std::vector<double> hD64(hD32.begin(), hD32.end());
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks64.diag_ptr(1), hD64.data(), 64 * sizeof(double),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(ks32.diag_ptr(1), hD32.data(), 64 * sizeof(float),
+                                        cudaMemcpyHostToDevice, ctx.stream()));
+    const auto kv64 = ks64.views(1.0);
+    const auto kv32 = ks32.views(1.0);
+
+    core::PCG64 rng(903);
+    std::vector<double> h_init(P), h_grad(P), h_O(r * P);
+    rng.fill_normal(h_init.data(), P, 0.0, 0.08);
+    rng.fill_normal(h_grad.data(), P, 0.0, 0.02);
+    rng.fill_normal(h_O.data(), r * P, 0.0, 0.05);
+    const auto h_init32 = to_vec_T<float>(h_init);
+    const auto h_grad32 = to_vec_T<float>(h_grad);
+    const auto h_O32 = to_vec_T<float>(h_O);
+    std::vector<double> h_init64_eq(h_init32.begin(), h_init32.end());
+    std::vector<double> h_grad64_eq(h_grad32.begin(), h_grad32.end());
+    std::vector<double> h_O64_eq(h_O32.begin(), h_O32.end());
+
+    DeviceBuffer<double> d_p64, d_g64, d_O64;
+    DeviceBuffer<float> d_p32, d_g32, d_O32;
+    d_p64.upload(h_init64_eq.data(), P, ctx.stream());
+    d_g64.upload(h_grad64_eq.data(), P, ctx.stream());
+    d_O64.upload(h_O64_eq.data(), r * P, ctx.stream());
+    d_p32.upload(h_init32.data(), P, ctx.stream());
+    d_g32.upload(h_grad32.data(), P, ctx.stream());
+    d_O32.upload(h_O32.data(), r * P, ctx.stream());
+
+    EkSpringConfig cfg;
+    cfg.lr = {0.04, 0.0, 1000.0};
+    cfg.damping.damping = 1.0e-5;  // small damping so tail eigenvalues matter!
+    cfg.cov_update_every = 1;
+    cfg.eig_update_every = 1;
+    cfg.use_ekfac = true;
+    cfg.ekfac_mode = EkfacMode::TraceMatched;
+    cfg.use_pi_damping = true;
+    cfg.use_oos_trust_region = false;
+    cfg.use_geodesic = false;
+
+    GpuEkSpringOptimizer<double> opt64(cfg, blocks, P, &ctx, d_p64.data());
+    GpuEkSpringOptimizer<float> opt32(cfg, blocks, P, &ctx, d_p32.data());
+    for (int s = 0; s < 2; ++s) {
+      opt64.step_from_subsample(ctx, d_p64.data(), d_g64.data(), d_O64.matrix_view(r, P), kv64, 512,
+                                -10.0, 0.1);
+      opt32.step_from_subsample(ctx, d_p32.data(), d_g32.data(), d_O32.matrix_view(r, P), kv32, 512,
+                                -10.0, 0.1);
+    }
+    const auto out64 = download_as_f64(ctx, d_p64);
+    const auto out32 = download_as_f64(ctx, d_p32);
+    const auto st64 = opt64.download_state(ctx);
+    const auto st32 = opt32.download_state(ctx);
+
+    double d2 = 0.0, r2 = 0.0, ed2 = 0.0, er2 = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      const double da = out32[j] - h_init64_eq[j];
+      const double db = out64[j] - h_init64_eq[j];
+      d2 += (da - db) * (da - db);
+      r2 += db * db;
+      const double ed = st32.ekfac_diag_ema[j] - st64.ekfac_diag_ema[j];
+      ed2 += ed * ed;
+      er2 += st64.ekfac_diag_ema[j] * st64.ekfac_diag_ema[j];
+    }
+    const double dtheta_rel = std::sqrt(d2 / std::max(r2, 1.0e-30));
+    const double ema_rel = std::sqrt(ed2 / std::max(er2, 1.0e-30));
+    std::printf("  [EK-SPRING v2 IllCond 1e9] FP32 vs FP64: dtheta_rel=%.3e | ema_rel=%.3e\n",
+                dtheta_rel, ema_rel);
+    REQUIRE_TRUE(dtheta_rel < 1.0e-4, "Ill-conditioned (cond=1e9) FP32 dtheta parity >= 1e-4");
+    REQUIRE_TRUE(ema_rel < 1.0e-4, "Ill-conditioned (cond=1e9) FP32 ekfac_diag_ema parity >= 1e-4");
+  }
+}
+
+// =============================================================================
 // Benchmark Suite on RTX 4090 (`B = 256, 1024, 4096` x `P = 664k, 1.70M`)
 // =============================================================================
 
@@ -1245,7 +1737,8 @@ int main() {
 
   test_kspring_and_ekspring_v2_gpu(ctx);
   test_wide_ekspring_update(ctx);
-  std::printf("[PASS] 5. Multi-step GPU K-SPRING & EK-SPRING v2 (EK_tm+pi+OOS+sign-flip, FP64 & FP32)\n");
+  test_ekspring_v2_hooks_and_tc_parity(ctx);
+  std::printf("[PASS] 5. Multi-step GPU K-SPRING & EK-SPRING v2 (EK_tm+pi+OOS+sign-flip+hooks+TC, FP64 & FP32)\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");
