@@ -8225,6 +8225,8 @@ void eval_single_electron_batch_impl(
             if (rank == 16) launch_single(std::integral_constant<int, 16>{});
             else launch_single(std::integral_constant<int, 0>{});
           } else {
+            const double walker_max_c = std::is_same_v<T, float> ? 1.0e2 : kMaxCLimit;
+            const double walker_min_piv = std::is_same_v<T, float> ? 1.0e-3 : kMinPivRatio;
             const dim3 wt_grid(static_cast<unsigned int>(K), static_cast<unsigned int>(N_wtiles));
             auto launch_lemma = [&](auto rank_tag, auto smem_tag) {
               constexpr int kR = decltype(rank_tag)::value;
@@ -8234,7 +8236,7 @@ void eval_single_electron_batch_impl(
                 configure_se_smem<170 + kR * 2 + (kM ? 1 : 0), T>(
                     ctx.device_id(), kernel, smem_lem, def_smem, ctx.stream());
                 kernel<<<wt_grid, 256, smem_lem, ctx.stream()>>>(
-                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, kMaxCLimit, kMinPivRatio,
+                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, walker_max_c, walker_min_piv,
                     d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
                     can_direct_smem ? d_det_bad : nullptr,
                     d_Minv_df64, d_Bmat_df64, d_a1e_base, d_P_base, d_env_lr_base,
@@ -8246,7 +8248,7 @@ void eval_single_electron_batch_impl(
                 configure_se_smem<100 + kR * 2 + (kM ? 1 : 0), T>(
                     ctx.device_id(), kernel, smem_lem, def_smem, ctx.stream());
                 kernel<<<wt_grid, 256, smem_lem, ctx.stream()>>>(
-                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, kMaxCLimit, kMinPivRatio,
+                    N_wtiles, q0, Q_c, ne, ns0, s1, ns1, K, rank, walker_max_c, walker_min_piv,
                     d_wt_wloc, d_wt_qstart, d_wt_qend, d_group_elec, d_move_group,
                     can_direct_smem ? d_det_bad : nullptr,
                     d_Minv_f64, d_Bmat_f64, d_a1e_base, d_P_base, d_env_lr_base,

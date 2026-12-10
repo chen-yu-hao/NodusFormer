@@ -186,6 +186,7 @@ void build_spherical_isotropy_target(const double* params,
 
 #ifdef FERMINET_HAS_OPENMP
   if (tasks.size() >= 4 && num_params >= 16384) {
+    core::linalg::ScopedBlasSingleThread outer_guard;
 #pragma omp parallel
     {
       core::linalg::ScopedBlasSingleThread guard;

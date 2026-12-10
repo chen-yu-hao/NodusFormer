@@ -199,6 +199,9 @@ class GpuTrainer {
                        double* spin_pmove_out = nullptr);
   void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
   void run_pending_restore_warmup();
+  void reset_optimizer_velocity();
+  void save_good_snapshot();
+  void rollback_to_good_snapshot(const char* reason);
   void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
                                              bool grad_cached,
                                              train::TrainStepStats& st);
@@ -309,7 +312,11 @@ class GpuTrainer {
   DeviceBuffer<T> d_grad_rem_;          ///< `[P]` complement parameter gradient (split VJP)
   DeviceBuffer<T> d_last_good_params_;///< `[P]` NaN / symmetry rollback snapshot
   DeviceBuffer<T> d_last_good_R_;     ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
+  DeviceBuffer<double> d_last_good_ema_params_; ///< `[P]` NaN rollback snapshot of FP64 EMA
   bool has_good_snapshot_ = false;
+  bool has_good_ema_snapshot_ = false;
+  std::int64_t last_good_step_ = -1;
+  double good_var_ema_ = 0.0;
   DeviceBuffer<double> d_ema_params_;   ///< `[P]` VRAM-resident FP64 parameter EMA
   mutable std::vector<double> ema_params_;
   bool ema_initialized_ = false;

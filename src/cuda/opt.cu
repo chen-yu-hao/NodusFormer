@@ -4675,6 +4675,14 @@ void GpuKfacOptimizer<T>::upload_velocities(CudaContext& ctx, const double* host
   }
 }
 
+template <typename T>
+void GpuKfacOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_velocities_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(
+        cudaMemsetAsync(d_velocities_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
+  }
+}
+
 namespace {
 
 // -----------------------------------------------------------------------------
@@ -5081,6 +5089,7 @@ __global__ void eig_1x1_batched_kernel(const Eig1x1Item<T>* items, std::size_t c
   it.mean_out[0] = clamped;
 }
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
 /// Compute per-matrix FP64 scale `max(mean_pos_diag, max_abs_diag, 1e-30)` for overflow-safe FP32
 /// syev and bucket-padded negative sentinel diagonal separation.
 __global__ void compute_eig_scales_batched_f64_kernel(const double* const* ema_ptrs,
@@ -5144,6 +5153,7 @@ __global__ void symmetrize_pack_batched_f64_kernel(const double* const* ema_ptrs
     packed_out[b * nn + idx] = 0.0;
   }
 }
+#endif
 
 template <typename SrcT, typename DstT>
 __global__ void unpack_eig_q_batched_kernel(const SrcT* packed_cm,
@@ -5186,10 +5196,16 @@ __global__ void unpack_eig_s_and_means_batched_kernel(const SrcW* packed_w,
   const double sc = rescale_by_scale ? scales[b] : 1.0;
   if (threadIdx.x == 0) {
     int bad = (infos != nullptr && infos[b] != 0) ? 1 : 0;
-    // Verify padded sentinel eigenvalues stayed strictly negative & separated:
+    // Verify padded sentinel eigenvalues (-10 * scale) stayed strictly bracketed and separated:
     if (bad == 0 && pad > 0) {
-      const double sent_thresh = rescale_by_scale ? -1.0 : (-1.0 * scales[b]);
-      if (static_cast<double>(w_all[pad - 1]) >= sent_thresh) bad = 1;
+      const double s = rescale_by_scale ? 1.0 : scales[b];
+      const double w0 = static_cast<double>(w_all[0]);
+      const double wp_last = static_cast<double>(w_all[pad - 1]);
+      const double wr_first = (n > 0) ? static_cast<double>(w_src[0]) : 0.0;
+      if (!isfinite(w0) || !isfinite(wp_last) || !isfinite(wr_first) ||
+          w0 < -15.0 * s || wp_last >= -5.0 * s || (n > 0 && wr_first <= -5.0 * s)) {
+        bad = 1;
+      }
     }
     // For tiny rank-deficient matrices (e.g. `n <= 32` with >=2 degenerate zero eigenvalues),
     // fall back to `syevd_device<double>` to match LAPACK Householder/D&C nullspace basis!
@@ -5207,7 +5223,7 @@ __global__ void unpack_eig_s_and_means_batched_kernel(const SrcW* packed_w,
   for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
     const double raw = static_cast<double>(w_src[i]) * sc;
     if (!isfinite(raw)) {
-      s_bad = 1;
+      atomicOr(&s_bad, 1);
       s_dst[i] = 0.0;
     } else {
       const double v = (raw > 0.0) ? raw : 0.0;
@@ -8036,6 +8052,13 @@ ferminet::opt::OptimizerStepStats GpuSpringOptimizer<T>::step_complex(
 }
 
 template <typename T>
+void GpuSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_phi_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_phi_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
+  }
+}
+
+template <typename T>
 void GpuSpringOptimizer<T>::upload_state(CudaContext& ctx,
                                          const ferminet::opt::SpringState& host_state) {
   const std::size_t P = host_state.phi.size();
@@ -9725,6 +9748,14 @@ ferminet::opt::OptimizerStepStats GpuKSpringOptimizer<T>::step_from_subsample(
 }
 
 template <typename T>
+void GpuKSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_velocity_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(
+        cudaMemsetAsync(d_velocity_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
+  }
+}
+
+template <typename T>
 void GpuKSpringOptimizer<T>::upload_state(CudaContext& ctx,
                                           const ferminet::opt::KSpringState& host_state) {
   const std::size_t P = host_state.velocity.size();
@@ -10839,6 +10870,14 @@ void GpuEkSpringOptimizer<T>::warmup_curvature(CudaContext& ctx,
   if (refresh_eigenbases) {
     curv_.update_eigenbases(ctx);
     curv_.extract_kfac_diag(ctx, d_kfac_diag_.data());
+  }
+}
+
+template <typename T>
+void GpuEkSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
+  if (num_params_ > 0 && d_velocity_.size() == num_params_) {
+    FERMINET_CUDA_CHECK(
+        cudaMemsetAsync(d_velocity_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
   }
 }
 

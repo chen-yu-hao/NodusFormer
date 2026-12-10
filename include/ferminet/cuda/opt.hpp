@@ -298,6 +298,7 @@ class GpuKfacOptimizer {
   GpuKfacOptimizer clone(CudaContext& ctx) const;
   void download_velocities(CudaContext& ctx, double* host_vel_out) const;
   void upload_velocities(CudaContext& ctx, const double* host_vel_in);
+  void reset_velocity(CudaContext& ctx);
 
   // Internal flat POD device descriptors (public for NVCC `__global__` template instantiation):
   struct KronSubDesc {
@@ -537,6 +538,7 @@ class GpuSpringOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::SpringState& host_state);
   ferminet::opt::SpringState download_state(CudaContext& ctx) const;
+  void reset_velocity(CudaContext& ctx);
 
  private:
   void clip_local_energy_on_device(CudaContext& ctx,
@@ -660,6 +662,7 @@ class GpuKSpringOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::KSpringState& host_state);
   ferminet::opt::KSpringState download_state(CudaContext& ctx) const;
+  void reset_velocity(CudaContext& ctx);
 
  private:
   ferminet::opt::KSpringConfig cfg_;
@@ -791,6 +794,7 @@ class GpuEkSpringOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
+  void reset_velocity(CudaContext& ctx);
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
   /// without touching parameters or advancing `step_`).

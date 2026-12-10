@@ -1075,6 +1075,11 @@ void test_ekspring_traps_and_sign_invariance() {
                  !wcfg.should_update_eig(17) && wcfg.should_update_eig(25),
                  "EK-SPRING eig warmup refreshes at 0,2,4,8,16,25 without touching t=1");
 
+    REQUIRE_NEAR(wcfg.norm_anneal.nc_init, 1.0e-3, 1.0e-12,
+                 "EK-SPRING default norm_anneal.nc_init must be universal 1e-3");
+    REQUIRE_NEAR(wcfg.norm_anneal.nc_min, 1.0e-3, 1.0e-12,
+                 "EK-SPRING default norm_anneal.nc_min must be 1e-3");
+
     AdaptiveVarState avs;
     DampingConfig dcfg{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
     (void)compute_damping(dcfg, 0, 0.0, 500.0, &avs);
@@ -1083,13 +1088,28 @@ void test_ekspring_traps_and_sign_invariance() {
       d_after_shock = compute_damping(dcfg, s, 0.0, 40.0, &avs);
     }
     REQUIRE_NEAR(d_after_shock, 1.0e-3, 1.0e-12,
-                 "Adaptive damping must not collapse during <=20-step cold-start variance drop");
-    double d_high_var = 0.0;
-    for (int s = 16; s <= 60; ++s) {
-      d_high_var = compute_damping(dcfg, s, 0.0, 15.0, &avs);
+                 "Adaptive damping must not collapse during cold-start variance drop");
+    double d_low_var = 0.0;
+    for (int s = 16; s <= 220; ++s) {
+      d_low_var = compute_damping(dcfg, s, 0.0, 1.5, &avs);
     }
-    REQUIRE_NEAR(d_high_var, 1.0e-3, 1.0e-12,
-                 "Adaptive damping must stay >= base damping while ema_energy_var > 5.0");
+    REQUIRE_NEAR(d_low_var, 1.0e-3, 1.0e-12,
+                 "Adaptive damping must track lower envelope and stay at cfg.damping even when var < 5");
+    double d_rebound = 0.0;
+    for (int s = 221; s <= 320; ++s) {
+      d_rebound = compute_damping(dcfg, s, 0.0, 6.0, &avs);
+    }
+    REQUIRE_TRUE(d_rebound > 1.9e-3 && d_rebound < 2.05e-3,
+                 "Adaptive damping must brake by ~sqrt(ema/ref) on variance rebound (1.5 -> 6.0)");
+
+    // Scale invariance: 150x smaller system variance (0.01 -> 0.04) must produce identical braking!
+    AdaptiveVarState avs_small;
+    (void)compute_damping(dcfg, 0, 0.0, 1.0, &avs_small);
+    for (int s = 1; s <= 220; ++s) (void)compute_damping(dcfg, s, 0.0, 0.01, &avs_small);
+    double d_small_rebound = 0.0;
+    for (int s = 221; s <= 320; ++s) d_small_rebound = compute_damping(dcfg, s, 0.0, 0.04, &avs_small);
+    REQUIRE_NEAR(d_small_rebound, d_rebound, 2.0e-5,
+                 "Adaptive lower-envelope braking must be scale-invariant across system sizes");
 
     // Verify `MomentumGainMode::UnitEma` gives exact unit stationary gain G(0) = 1.0 on ker(A_r)!
     {

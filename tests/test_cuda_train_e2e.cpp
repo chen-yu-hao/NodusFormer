@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -519,6 +520,122 @@ void test_nodusformer_ekspring_semh_and_ema() {
   }
 }
 
+void test_fir_nodusformer_ekspring_and_rollback_ema() {
+  std::printf("\n[10] FiR-NodusFormer + EK-SPRING v2 (r<B split-VJP & r==B single-pass) + GPU EMA + NaN rollback\n");
+  for (auto prec : {cuda::CudaPrecision::kFp32, cuda::CudaPrecision::kFp64}) {
+    for (int variant = 0; variant < 2; ++variant) {
+      opt::FermiNetConfig c = opt::presets::make_atom("Be");
+      opt::presets::apply_fir_nodusformer_preset(c);
+      c.batch_size = (variant == 0) ? 64 : 32;
+      c.network.determinants = 4;
+      c.network.fir_nodusformer.num_layers = 2;
+      c.network.fir_nodusformer.embed_dim = 64;
+      c.network.fir_nodusformer.num_heads = 2;
+      c.network.fir_nodusformer.heads_dim = 32;
+      c.network.fir_nodusformer.qk_dim = 8;
+      c.network.fir_nodusformer.mlp_hidden_dims = {64};
+      c.network.fir_nodusformer.dense_steps = std::vector<int>{1};
+      c.network.fir_nodusformer.lowrank_rank = 8;
+      c.network.fir_nodusformer.ee_cutoff = 4.0;
+      c.network.fir_nodusformer.en_cutoff = 5.0;
+      c.pretrain.method = "none";
+      c.mcmc.kernel = "unr_ghmc";
+      c.mcmc.steps = 3;
+      c.mcmc.burn_in = 0;
+      c.optim.optimizer = "ekspring";
+      c.optim.iterations = 6;
+      c.optim.ema_decay = 0.9;
+      c.optim.reset_if_nan = true;
+      c.optim.lr = {0.02, 1.0, 1000.0};
+      c.optim.ekspring.subsample_size = 32;
+      c.optim.ekspring.use_ekfac = true;
+      c.optim.ekspring.ekfac_mode = opt::EkfacMode::TraceMatched;
+      c.optim.ekspring.use_pi_damping = true;
+      c.optim.ekspring.use_oos_trust_region = true;
+      c.optim.ekspring.use_geodesic = true;
+      c.optim.ekspring.geodesic_warmup_steps = 1;
+      c.optim.ekspring.eig_update_every = 3;
+      c.sync_subconfigs();
+
+      cuda::CudaTrainerRunner tr(c, make_gpu_opts(prec, 201 + variant));
+      const auto hist = tr.run(6);
+      CHECK(hist.size() == 6 && hist.back().finite,
+            "FiR-NodusFormer EK-SPRING v2 variant=%d [%s] non-finite",
+            variant, cuda::cuda_precision_name(prec));
+      const auto& ema = tr.ema_params();
+      CHECK(ema.size() == tr.num_params(), "FiR GPU EMA param size mismatch");
+      bool ema_fin = true;
+      for (double v : ema) {
+        if (!std::isfinite(v)) {
+          ema_fin = false;
+          break;
+        }
+      }
+      CHECK(ema_fin, "FiR GPU EMA params contain non-finite entries");
+      std::printf("  Be FiR-NodusFormer EK-SPRING v2 (%s) [%s]: E=%.5f Ha, pmove=%.3f, ema=%zu\n",
+                  (variant == 0) ? "r<B split-VJP" : "r==B single-pass",
+                  cuda::cuda_precision_name(prec), hist.back().energy, hist.back().pmove,
+                  ema.size());
+    }
+  }
+
+  // Verify rollback_to_good_snapshot protects GPU EMA and recovers UNR-GHMC after NaN injection
+  {
+    opt::FermiNetConfig c = opt::presets::make_atom("Be");
+    opt::presets::apply_nodusformer_preset(c);
+    c.batch_size = 32;
+    c.network.determinants = 4;
+    c.network.nodusformer.num_layers = 2;
+    c.network.nodusformer.embed_dim = 64;
+    c.network.nodusformer.num_heads = 2;
+    c.network.nodusformer.heads_dim = 16;
+    c.network.nodusformer.qk_dim = 8;
+    c.network.nodusformer.mlp_hidden_dims = {64};
+    c.network.nodusformer.dense_steps = {1};
+    c.network.nodusformer.lowrank_rank = 4;
+    c.pretrain.method = "none";
+    c.mcmc.kernel = "unr_ghmc";
+    c.mcmc.steps = 3;
+    c.mcmc.burn_in = 0;
+    c.optim.optimizer = "ekspring";
+    c.optim.iterations = 4;
+    c.optim.ema_decay = 0.9;
+    c.optim.reset_if_nan = true;
+    c.optim.ekspring.subsample_size = 16;
+    c.sync_subconfigs();
+
+    cuda::GpuTrainer<double> tr(c, make_gpu_opts(cuda::CudaPrecision::kFp64, 303));
+    tr.initialize();
+    for (int i = 0; i < 3; ++i) {
+      const auto s = tr.step();
+      CHECK(s.finite, "pre-NaN step %d not finite", i);
+    }
+    const auto ema_good = tr.ema_params();
+    CHECK(ema_good.size() == tr.num_params(), "pre-NaN EMA missing");
+
+    // Inject NaN into walkers to force energy_bad -> rollback_to_good_snapshot
+    std::vector<double> bad_R(c.batch_size * tr.system().coord_dim(),
+                              std::numeric_limits<double>::quiet_NaN());
+    tr.upload_walkers(bad_R.data(), bad_R.size());
+    const auto s_rb = tr.step();
+    CHECK(!s_rb.finite, "NaN-injected rollback step must report finite=false");
+    const auto s_rec = tr.step();
+    CHECK(s_rec.finite, "post-rollback UNR-GHMC recovery step must be finite (E=%.5f)",
+          s_rec.energy);
+    const auto ema_after = tr.ema_params();
+    bool ema_after_fin = (ema_after.size() == tr.num_params());
+    for (double v : ema_after) {
+      if (!std::isfinite(v)) {
+        ema_after_fin = false;
+        break;
+      }
+    }
+    CHECK(ema_after_fin, "GPU EMA must remain finite after NaN rollback and recovery");
+    std::printf("  Rollback EMA + GHMC recovery [fp64]: rb_finite=%d, rec_finite=%d, E=%.5f Ha\n",
+                static_cast<int>(s_rb.finite), static_cast<int>(s_rec.finite), s_rec.energy);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -537,6 +654,7 @@ int main() {
     test_he_ekspring_kspring_and_ghmc();
     test_nodusformer_gpu_kfac_and_spring();
     test_nodusformer_ekspring_semh_and_ema();
+    test_fir_nodusformer_ekspring_and_rollback_ema();
 
     if (g_fail == 0) {
       std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");

@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -6866,6 +6868,7 @@ struct JetGraphKey {
   std::size_t B = 0;
   std::size_t chunk = 0;
   std::size_t active_state = 0;
+  std::uint64_t state_scale_bits = 0;
   int matmul_prec = 0;
   bool record = false;
   const void* d_R = nullptr;
@@ -6875,7 +6878,7 @@ struct JetGraphKey {
   const void* d_lap_r = nullptr;
   const void* d_metric = nullptr;
   const void* d_params = nullptr;
-  const void* tape_feat = nullptr;
+  std::uint64_t tape_ptr_hash = 0;
   const void* ctx_obj = nullptr;
   const void* stream_ptr = nullptr;
   const void* arena_obj = nullptr;
@@ -6885,12 +6888,14 @@ struct JetGraphKey {
 
   bool operator==(const JetGraphKey& o) const noexcept {
     return B == o.B && chunk == o.chunk && active_state == o.active_state &&
-           matmul_prec == o.matmul_prec && record == o.record && d_R == o.d_R &&
-           d_sign == o.d_sign && d_log_abs == o.d_log_abs && d_grad_r == o.d_grad_r &&
-           d_lap_r == o.d_lap_r && d_metric == o.d_metric && d_params == o.d_params &&
-           tape_feat == o.tape_feat && ctx_obj == o.ctx_obj && stream_ptr == o.stream_ptr &&
-           arena_obj == o.arena_obj && arena_probe == o.arena_probe &&
-           arena_slab == o.arena_slab && arena_off == o.arena_off;
+           state_scale_bits == o.state_scale_bits && matmul_prec == o.matmul_prec &&
+           record == o.record && d_R == o.d_R && d_sign == o.d_sign &&
+           d_log_abs == o.d_log_abs && d_grad_r == o.d_grad_r && d_lap_r == o.d_lap_r &&
+           d_metric == o.d_metric && d_params == o.d_params &&
+           tape_ptr_hash == o.tape_ptr_hash && ctx_obj == o.ctx_obj &&
+           stream_ptr == o.stream_ptr && arena_obj == o.arena_obj &&
+           arena_probe == o.arena_probe && arena_slab == o.arena_slab &&
+           arena_off == o.arena_off;
   }
 };
 
@@ -10561,6 +10566,14 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
     key.B = B;
     key.chunk = chunk;
     key.active_state = this->active_state();
+    {
+      const std::size_t s_idx =
+          (this->active_state() < lay_.num_states) ? this->active_state() : 0;
+      const double s_sc = (s_idx < cfg_.state_scale.size()) ? cfg_.state_scale[s_idx] : 0.0;
+      std::uint64_t sc_bits = 0;
+      std::memcpy(&sc_bits, &s_sc, sizeof(sc_bits));
+      key.state_scale_bits = sc_bits;
+    }
     key.matmul_prec = static_cast<int>(ctx.matmul_precision());
     key.record = record;
     key.d_R = d_R;
@@ -10570,7 +10583,40 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
     key.d_lap_r = d_lap_r;
     key.d_metric = d_metric_chol_LT;
     key.d_params = d_params_.data();
-    key.tape_feat = record ? tape_.features.data() : nullptr;
+    if (record) {
+      std::uint64_t h = 14695981039346656037ULL;
+      auto mix_ptr = [&](const void* p) noexcept {
+        std::uint64_t v = reinterpret_cast<std::uintptr_t>(p);
+        h ^= v;
+        h *= 1099511628211ULL;
+      };
+      mix_ptr(tape_.features.data());
+      mix_ptr(tape_.g0.data());
+      mix_ptr(tape_.inverse.data());
+      mix_ptr(tape_.weights.data());
+      mix_ptr(tape_.slater_sign.data());
+      mix_ptr(tape_.slater_log.data());
+      mix_ptr(tape_.plr.data());
+      mix_ptr(tape_.nj_u.data());
+      for (const auto& b : tape_.orbitals) mix_ptr(b.data());
+      for (const auto& b : tape_.lowrank) mix_ptr(b.data());
+      for (const auto& l : tape_.layers) {
+        mix_ptr(l.pre.data());
+        mix_ptr(l.post.data());
+        for (const auto& m : l.mlp) mix_ptr(m.data());
+      }
+      for (const auto& a : tape_.attention) {
+        mix_ptr(a.q.data());
+        mix_ptr(a.k.data());
+        mix_ptr(a.v.data());
+        mix_ptr(a.probabilities.data());
+        mix_ptr(a.attended.data());
+        mix_ptr(a.tanh.data());
+        mix_ptr(a.pre.data());
+        mix_ptr(a.post.data());
+      }
+      key.tape_ptr_hash = h;
+    }
     key.ctx_obj = &ctx;
     key.stream_ptr = reinterpret_cast<const void*>(ctx.stream());
     key.arena_obj = &ctx.arena();

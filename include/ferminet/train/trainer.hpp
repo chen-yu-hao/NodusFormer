@@ -291,6 +291,11 @@ class Trainer {
   bool grad_r_cached_ = false;
   std::vector<double> grad_r_re_cache_, grad_r_im_cache_;
   std::vector<double> theta_, grad_;
+  std::vector<double> last_good_params_;
+  core::Tensor<double> last_good_walkers_;
+  bool has_good_snapshot_ = false;
+  std::int64_t last_good_step_ = -1;
+  double good_var_ema_ = 0.0;
   std::vector<double> ema_params_;
   bool ema_initialized_ = false;
   core::Tensor<double> score_matrix_;  ///< Fused SPRING `[B, P]` (reused, zero per-step allocation)

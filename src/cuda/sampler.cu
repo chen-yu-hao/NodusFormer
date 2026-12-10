@@ -961,8 +961,12 @@ __global__ __launch_bounds__(128) void ghmc_shock_apply_warp_kernel(
   for (int p = lane; p < half_d; p += 32) {
     double z0 = 0.0, z1 = 0.0;
     rng.normal_pair_at(static_cast<std::uint32_t>(p), z0, z1);
-    m[2 * p] = c_w * m[2 * p] + noise * z0;
-    if (2 * p + 1 < D) m[2 * p + 1] = c_w * m[2 * p + 1] + noise * z1;
+    const double m0 = m[2 * p];
+    m[2 * p] = (c_w == 0.0 || !isfinite(m0)) ? (noise * z0) : (c_w * m0 + noise * z0);
+    if (2 * p + 1 < D) {
+      const double m1 = m[2 * p + 1];
+      m[2 * p + 1] = (c_w == 0.0 || !isfinite(m1)) ? (noise * z1) : (c_w * m1 + noise * z1);
+    }
   }
 }
 

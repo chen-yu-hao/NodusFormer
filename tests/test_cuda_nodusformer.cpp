@@ -2196,6 +2196,103 @@ int main() {
     check_v2_features(c2h4_16e, false, "C2H4-def16");
     check_v2_features(c2h4_16e, true, "C2H4-def16-bias");
     check_v2_features(c_4e, false, "C4e-def16");
+
+    // 10) Review regressions:
+    //  10a) Wide attention backward (`heads_dim=64, qk_dim=16, ne=16`) exercises `attn_bwd_wide_c64`
+    //       with `tile_n * qk_dim = 256 > 128` threads/CTA (verifies stride loop over sh_k/sh_q).
+    {
+      NodusFormerConfig cfg_q16;
+      cfg_q16.determinants = 4;
+      cfg_q16.num_layers = 2;
+      cfg_q16.embed_dim = 64;
+      cfg_q16.num_heads = 2;
+      cfg_q16.qk_dim = 16;
+      cfg_q16.heads_dim = 64;
+      cfg_q16.mlp_hidden_dims = {64};
+      cfg_q16.dense_steps = {1};
+      cfg_q16.use_layer_norm = true;
+      cfg_q16.lowrank_rank = 8;
+      cfg_q16.use_neural_pair_jastrow = false;
+      cfg_q16.jastrow = JastrowKind::kNone;
+      const std::size_t B = 4, N = c2h4_16e.num_electrons(), D = 3 * N;
+      core::Arena arena(64 * 1024 * 1024);
+      auto check_q16_vjp = [&](auto tag_t, double tol, const char* lbl) {
+        using T = decltype(tag_t);
+        NodusFormerWavefunction cpu_wf(c2h4_16e, cfg_q16, 409);
+        std::vector<double> p(cpu_wf.params_data(), cpu_wf.params_data() + cpu_wf.num_params());
+        std::vector<double> r = make_walkers(c2h4_16e, B, 919);
+        if constexpr (std::is_same_v<T, float>) {
+          quantize_to_fp32(p);
+          cpu_wf.set_params(p.data());
+          quantize_to_fp32(r);
+        }
+        GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
+        const std::size_t P = cpu_wf.num_params();
+        const auto r_t = cast_vec<T>(r);
+        const std::vector<T> w_t(B, T(1));
+        DeviceBuffer<T> d_R(B * D), d_w(B), d_g(P);
+        d_R.upload(r_t.data(), B * D, ctx.stream());
+        d_w.upload(w_t.data(), B, ctx.stream());
+        gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_g.data());
+        const auto g_gpu = download_as_double(ctx, d_g);
+        std::vector<double> g_cpu(P, 0.0), tmp(P, 0.0);
+        for (std::size_t b = 0; b < B; ++b) {
+          std::fill(tmp.begin(), tmp.end(), 0.0);
+          cpu_wf.eval_param_grad(core::ConstMatrixView(r.data() + b * D, N, 3), tmp.data(),
+                                 nullptr, arena, nullptr);
+          core::linalg::axpy(P, 1.0, tmp.data(), g_cpu.data());
+        }
+        const double err = max_rel_or_abs_diff(g_gpu.data(), g_cpu.data(), P);
+        std::printf("[REVIEW-WIDE-QK16 %s] param_grad=%.2e\n", lbl, err);
+        CHECK_COND(err < tol, std::string("ReviewWideQk16-") + lbl + " param_grad");
+      };
+      check_q16_vjp(double{}, 1e-10, "F64");
+      check_q16_vjp(float{}, 5e-3, "F32");
+    }
+
+    //  10b) JetGraphOwnerCache must invalidate/re-key when `set_state_scale()` changes!
+    {
+      NodusFormerConfig cfg_sc;
+      cfg_sc.determinants = 4;
+      cfg_sc.num_layers = 2;
+      cfg_sc.embed_dim = 64;
+      cfg_sc.num_heads = 2;
+      cfg_sc.qk_dim = 8;
+      cfg_sc.heads_dim = 64;
+      cfg_sc.mlp_hidden_dims = {64};
+      cfg_sc.dense_steps = {1};
+      cfg_sc.use_layer_norm = true;
+      cfg_sc.lowrank_rank = 8;
+      cfg_sc.states = 1;
+      cfg_sc.state_scale = {0.0};
+      const std::size_t B = 4, N = c2h4_16e.num_electrons(), D = 3 * N;
+      core::Arena arena(64 * 1024 * 1024);
+      NodusFormerWavefunction cpu_wf(c2h4_16e, cfg_sc, 503);
+      std::vector<double> r = make_walkers(c2h4_16e, B, 929);
+      GpuNodusFormer<double> gpu_wf(ctx, cpu_wf);
+      DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+      d_R.upload(r.data(), B * D, ctx.stream());
+      // Warm & capture CUDA Graph with state_scale = 0.0
+      for (int it = 0; it < 3; ++it) {
+        gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      }
+      // Change state_scale and verify graph cache immediately picks up the new scale
+      cfg_sc.state_scale = {0.75};
+      NodusFormerWavefunction cpu_ref(c2h4_16e, cfg_sc, 503);
+      cpu_ref.set_params(cpu_wf.params_data());
+      gpu_wf.set_state_scale({0.75});
+      gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      const auto gl = download_as_double(ctx, d_l);
+      std::vector<double> cl(B), cg(B * D);
+      for (std::size_t b = 0; b < B; ++b) {
+        const JetEvalResult jr = cpu_ref.eval_jet(
+            core::ConstMatrixView(r.data() + b * D, N, 3), cg.data() + b * D, nullptr, arena);
+        cl[b] = jr.psi.log_abs;
+      }
+      const double esc = max_rel_or_abs_diff(gl.data(), cl.data(), B);
+      std::printf("[REVIEW-JETGRAPH-SCALE F64] log=%.2e\n", esc);
+      CHECK_COND(esc < 1e-11, "ReviewJetGraphScale-F64 log");
+    }
   }
   if (g_failures > 0) {
     std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";

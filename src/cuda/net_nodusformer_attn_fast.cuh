@@ -12454,9 +12454,9 @@ __global__ __launch_bounds__(128) void attn_bwd_wide_c64_p1_kernel(
   T dq_acc = T(0);
   for (int j0 = 0; j0 < ne; j0 += kTileJ) {
     const int tile_n = (j0 + kTileJ <= ne) ? kTileJ : (ne - j0);
-    if (tid < tile_n * static_cast<int>(qk_dim)) {
-      const int jl = tid / static_cast<int>(qk_dim);
-      const int m = tid - jl * static_cast<int>(qk_dim);
+    for (int idx = tid; idx < tile_n * static_cast<int>(qk_dim); idx += 128) {
+      const int jl = idx / static_cast<int>(qk_dim);
+      const int m = idx - jl * static_cast<int>(qk_dim);
       sh_k[jl][m] = detail_attn::af_ldg(K_bh + static_cast<std::size_t>(j0 + jl) * d_qk + m);
     }
     __syncthreads();
@@ -12526,9 +12526,9 @@ __global__ __launch_bounds__(128) void attn_bwd_wide_c64_p2_kernel(
   T dv0 = T(0), dv1 = T(0);
   for (int i0 = 0; i0 < ne; i0 += kTileI) {
     const int tile_n = (i0 + kTileI <= ne) ? kTileI : (ne - i0);
-    if (tid < tile_n * static_cast<int>(qk_dim)) {
-      const int il = tid / static_cast<int>(qk_dim);
-      const int m = tid - il * static_cast<int>(qk_dim);
+    for (int idx = tid; idx < tile_n * static_cast<int>(qk_dim); idx += 128) {
+      const int il = idx / static_cast<int>(qk_dim);
+      const int m = idx - il * static_cast<int>(qk_dim);
       sh_q[il][m] = detail_attn::af_ldg(Q_bh + static_cast<std::size_t>(i0 + il) * d_qk + m);
     }
 #pragma unroll
@@ -12554,9 +12554,10 @@ __global__ __launch_bounds__(128) void attn_bwd_wide_c64_p2_kernel(
     __syncthreads();
   }
 
+  (void)inv_sqrt_qk;  // Q is already pre-scaled by inv_sqrt_qk at all eval_param_grad_chunk call sites.
   if (active) {
     if (lane < static_cast<int>(qk_dim)) {
-      dK[(b * ne_sz + j) * d_qk + h * qk_dim + lane] = dk_acc * inv_sqrt_qk;
+      dK[(b * ne_sz + j) * d_qk + h * qk_dim + lane] = dk_acc;
     }
     dV[(b * ne_sz + j) * d_v + h * 64 + lane] = dv0;
     dV[(b * ne_sz + j) * d_v + h * 64 + lane + 32] = dv1;
