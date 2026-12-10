@@ -85,6 +85,24 @@ void mean_f64_columns_cuda(CudaContext& ctx,
                            std::size_t cols,
                            const double* d_mat_b_x_cols,
                            double* h_means_out);
+
+/// Device-side FP64 EMA parameter update: `ema = init ? p : decay * ema + (1 - decay) * p`.
+template <typename T>
+void update_ema_params_f64_cuda(CudaContext& ctx,
+                                std::size_t n,
+                                double decay,
+                                const T* d_params,
+                                double* d_ema_f64_inout,
+                                bool initialize);
+
+/// Device-side exact linear combination `out = w_a * a + w_b * b` of two `DeviceKfacStats<T>`.
+template <typename T>
+void combine_kfac_stats_cuda(CudaContext& ctx,
+                             double w_a,
+                             const DeviceKfacStats<T>& a,
+                             double w_b,
+                             const DeviceKfacStats<T>& b,
+                             DeviceKfacStats<T>& out);
 }  // namespace detail
 
 #if !defined(__CUDACC__)
@@ -160,7 +178,7 @@ class GpuTrainer {
 
   std::vector<double> download_params();
   void upload_params(const double* h_params, std::size_t count);
-  const std::vector<double>& ema_params() const noexcept { return ema_params_; }
+  const std::vector<double>& ema_params() const noexcept;
 
   std::vector<double> download_local_energies();
 
@@ -189,6 +207,7 @@ class GpuTrainer {
                                              train::TrainStepStats& st);
   ferminet::opt::CheckpointPayload make_checkpoint_payload();
   void log_step(const train::TrainStepStats& st);
+  void sync_ema_params_to_host() const noexcept;
 
   ferminet::opt::FermiNetConfig cfg_;
   GpuTrainerOptions opts_;
@@ -210,6 +229,7 @@ class GpuTrainer {
   GpuLogPsiBatchFn<T> log_psi_fn_;
   GpuJetBatchFn<T> jet_fn_;
   GpuValGradBatchFn<T> val_grad_fn_;
+  GpuSingleElectronBatchFn<T> se_fn_;
 
   std::unique_ptr<GpuSymmetryPenalty<T>> symm_penalty_;
   std::unique_ptr<GpuSymmetryObservable<T>> symm_obs_;
@@ -249,6 +269,8 @@ class GpuTrainer {
   std::unique_ptr<opt::GpuLambOptimizer<T>> lamb_;
   std::unique_ptr<opt::GpuKfacOptimizer<T>> kfac_;
   DeviceKfacStats<T> kfac_stats_;
+  DeviceKfacStats<T> kfac_stats_sub_;
+  DeviceKfacStats<T> kfac_stats_rem_;
   std::unique_ptr<opt::GpuSpringOptimizer<T>> spring_;
   std::unique_ptr<opt::GpuKSpringOptimizer<T>> kspring_;
   std::unique_ptr<opt::GpuEkSpringOptimizer<T>> ekspring_;
@@ -282,13 +304,23 @@ class GpuTrainer {
   DeviceBuffer<T> d_sub_O_;           ///< `[r * P]` compact subsample score matrix (ZERO `[B, P]` VRAM!)
   DeviceBuffer<std::size_t> d_sub_idx_; ///< `[r]` device subsample walker indices
   DeviceBuffer<std::size_t> d_oos_idx_; ///< `[r_oos]` device disjoint OOS walker indices
+  DeviceBuffer<std::size_t> d_rem_idx_; ///< `[B - r]` device complement walker indices (split VJP)
+  PinnedHostBuffer<std::size_t> h_idx_pinned_; ///< Dedicated pinned staging for async index uploads (never aliases ctx_.staging_ptr)
+  DeviceBuffer<T> d_rem_R_;             ///< `[(B - r) * D]` complement walkers (split VJP)
+  DeviceBuffer<T> d_sub_w_;             ///< `[r]` subsample walker weights (split VJP)
+  DeviceBuffer<T> d_rem_w_;             ///< `[B - r]` complement walker weights (split VJP)
+  DeviceBuffer<T> d_grad_rem_;          ///< `[P]` complement parameter gradient (split VJP)
   DeviceBuffer<T> d_last_good_params_;///< `[P]` NaN / symmetry rollback snapshot
   DeviceBuffer<T> d_last_good_R_;     ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
+  DeviceBuffer<double> d_last_good_ema_params_; ///< `[P]` NaN rollback snapshot of FP64 EMA
   bool has_good_snapshot_ = false;
+  bool has_good_ema_snapshot_ = false;
   std::int64_t last_good_step_ = -1;
   double good_var_ema_ = 0.0;
-  std::vector<double> ema_params_;
+  DeviceBuffer<double> d_ema_params_;   ///< `[P]` VRAM-resident FP64 parameter EMA
+  mutable std::vector<double> ema_params_;
   bool ema_initialized_ = false;
+  mutable bool ema_host_dirty_ = false;
 
   std::int64_t t_ = 0;
   int pending_restore_burn_in_ = 0;

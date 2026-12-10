@@ -49,7 +49,8 @@ void apply_spherical_2d(const double* W,
                         std::size_t n,
                         double* out,
                         std::vector<double>& gram_buf,
-                        std::vector<double>& y_buf) {
+                        std::vector<double>& y_buf,
+                        std::vector<double>& w_ns_buf) {
   const std::size_t sz = m * n;
   if (sz == 0) return;
 
@@ -68,39 +69,42 @@ void apply_spherical_2d(const double* W,
   }
 
   // 1-step cubic Newton-Schulz: Y = 1.5 * W_hat - 0.5 * W_hat * (W_hat^T * W_hat)
-  std::vector<double> w_ns(sz, 0.0);
+  w_ns_buf.resize(sz);
   if (m >= n) {
-    gram_buf.assign(n * n, 0.0);
+    gram_buf.resize(n * n);
     // gram = W_hat^T * W_hat ([n, n])
     core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans,
                        n, n, m, 1.0, y_buf.data(), n, y_buf.data(), n, 0.0, gram_buf.data(), n);
-    std::memcpy(w_ns.data(), y_buf.data(), sz * sizeof(double));
+    std::memcpy(w_ns_buf.data(), y_buf.data(), sz * sizeof(double));
     // w_ns = -0.5 * W_hat * gram + 1.5 * W_hat
     core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                       m, n, n, -0.5, y_buf.data(), n, gram_buf.data(), n, 1.5, w_ns.data(), n);
+                       m, n, n, -0.5, y_buf.data(), n, gram_buf.data(), n, 1.5, w_ns_buf.data(), n);
   } else {
-    gram_buf.assign(m * m, 0.0);
+    gram_buf.resize(m * m);
     // gram = W_hat * W_hat^T ([m, m])
     core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans,
                        m, m, n, 1.0, y_buf.data(), n, y_buf.data(), n, 0.0, gram_buf.data(), m);
-    std::memcpy(w_ns.data(), y_buf.data(), sz * sizeof(double));
+    std::memcpy(w_ns_buf.data(), y_buf.data(), sz * sizeof(double));
     // w_ns = -0.5 * gram * W_hat + 1.5 * W_hat
     core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                       m, n, m, -0.5, gram_buf.data(), m, y_buf.data(), n, 1.5, w_ns.data(), n);
+                       m, n, m, -0.5, gram_buf.data(), m, y_buf.data(), n, 1.5, w_ns_buf.data(), n);
   }
 
-  const double y_norm_sq = core::linalg::dot(sz, w_ns.data(), w_ns.data());
+  const double y_norm_sq = core::linalg::dot(sz, w_ns_buf.data(), w_ns_buf.data());
   const double y_norm = std::sqrt(std::max(y_norm_sq, 1.0e-24));
   const double scale = w_norm / y_norm;
+  double dot_ns_w = 0.0;
   for (std::size_t i = 0; i < sz; ++i) {
-    w_ns[i] *= scale;
+    const double v = w_ns_buf[i] * scale;
+    w_ns_buf[i] = v;
+    dot_ns_w += v * W[i];
   }
 
   // Tangent projection onto constant-Frobenius-norm sphere:
   // g_sph = (<W_ns, W> / ||W||_F^2) * W - W_ns  =>  <g_sph, W> == 0 identically!
-  const double proj = core::linalg::dot(sz, w_ns.data(), W) / w_norm_sq;
+  const double proj = dot_ns_w / w_norm_sq;
   for (std::size_t i = 0; i < sz; ++i) {
-    out[i] = proj * W[i] - w_ns[i];
+    out[i] = proj * W[i] - w_ns_buf[i];
   }
 }
 
@@ -150,16 +154,20 @@ void build_spherical_isotropy_target(const double* params,
   if (num_params == 0) return;
   std::memset(g_sph_out, 0, num_params * sizeof(double));
 
-  std::vector<double> gram_buf;
-  std::vector<double> y_buf;
-
+  struct SphTask {
+    std::size_t offset;
+    std::size_t m;
+    std::size_t n;
+  };
+  std::vector<SphTask> tasks;
+  tasks.reserve(blocks.size());
   for (const auto& blk : blocks) {
     if (path_excludes_wd(blk.name)) {
       continue;
     }
     std::size_t m = 0;
     std::size_t n = 0;
-    std::size_t w_offset = blk.offset;
+    const std::size_t w_offset = blk.offset;
     if (blk.has_bias && blk.in_dim > 0 && blk.out_dim > 0) {
       m = blk.in_dim;
       n = blk.out_dim;
@@ -172,8 +180,34 @@ void build_spherical_isotropy_target(const double* params,
     }
     if (m >= 1 && n >= 1 && (m * n > 1) && (w_offset + m * n <= num_params) &&
         (blk.weight_decay || blk.shape.size() >= 2 || (blk.in_dim > 1 && blk.out_dim > 1))) {
-      apply_spherical_2d(params + w_offset, m, n, g_sph_out + w_offset, gram_buf, y_buf);
+      tasks.push_back(SphTask{w_offset, m, n});
     }
+  }
+
+#ifdef FERMINET_HAS_OPENMP
+  if (tasks.size() >= 4 && num_params >= 16384) {
+    core::linalg::ScopedBlasSingleThread outer_guard;
+#pragma omp parallel
+    {
+      core::linalg::ScopedBlasSingleThread guard;
+      std::vector<double> gram_buf;
+      std::vector<double> y_buf;
+      std::vector<double> w_ns_buf;
+#pragma omp for schedule(dynamic, 1)
+      for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
+        apply_spherical_2d(params + tasks[ti].offset, tasks[ti].m, tasks[ti].n,
+                           g_sph_out + tasks[ti].offset, gram_buf, y_buf, w_ns_buf);
+      }
+    }
+    return;
+  }
+#endif
+  std::vector<double> gram_buf;
+  std::vector<double> y_buf;
+  std::vector<double> w_ns_buf;
+  for (const auto& t : tasks) {
+    apply_spherical_2d(params + t.offset, t.m, t.n, g_sph_out + t.offset, gram_buf, y_buf,
+                       w_ns_buf);
   }
 }
 
@@ -185,9 +219,9 @@ void update_and_compute_diag_preconditioner_into(
     std::size_t num_params,
     DiagPrecondVectors& out,
     const std::vector<ParamBlockMeta>* blocks) {
-  out.d.assign(num_params, 1.0);
-  out.d_inv.assign(num_params, 1.0);
-  out.d_inv_sqrt.assign(num_params, 1.0);
+  out.d.resize(num_params);
+  out.d_inv.resize(num_params);
+  out.d_inv_sqrt.resize(num_params);
   if (num_params == 0) {
     return;
   }
@@ -200,10 +234,25 @@ void update_and_compute_diag_preconditioner_into(
 
   out.f_eff_scratch.resize(num_params);
   double* f_eff = out.f_eff_scratch.data();
+  double f_sum = 0.0;
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : f_sum) if (num_params >= 32768)
+#endif
   for (std::size_t j = 0; j < num_params; ++j) {
-    ema_state[j] = gamma_f * ema_state[j] + one_minus * batch_diag[j];
-    const double f_hat = ema_state[j] * inv_bias;
-    f_eff[j] = f_hat > 0.0 ? f_hat : 0.0;
+    const double e = gamma_f * ema_state[j] + one_minus * batch_diag[j];
+    ema_state[j] = e;
+    const double f_hat = e * inv_bias;
+    const double fe = f_hat > 0.0 ? f_hat : 0.0;
+    f_eff[j] = fe;
+    f_sum += fe;
+  }
+
+  // Fast path: beta == 0 -> exact isotropic SPRING (`D = I`)
+  if (cfg.beta == 0.0) {
+    std::fill(out.d.begin(), out.d.end(), 1.0);
+    std::fill(out.d_inv.begin(), out.d_inv.end(), 1.0);
+    std::fill(out.d_inv_sqrt.begin(), out.d_inv_sqrt.end(), 1.0);
+    return;
   }
 
   if (cfg.per_leaf_rms && blocks != nullptr) {
@@ -229,45 +278,64 @@ void update_and_compute_diag_preconditioner_into(
         for (std::size_t j = 0; j < blk.size; ++j) f_eff[blk.offset + j] = avg;
       }
     }
+    if (cfg.normalize) {
+      f_sum = 0.0;
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : f_sum) if (num_params >= 32768)
+#endif
+      for (std::size_t j = 0; j < num_params; ++j) f_sum += f_eff[j];
+    }
   }
 
-  // Fast path: beta == 0 -> exact isotropic SPRING (`D = I`)
-  if (cfg.beta == 0.0) {
-    return;
-  }
+  const bool beta_quarter = (cfg.beta == 0.25);
+  const bool beta_half = (cfg.beta == 0.5);
+  auto fast_pow = [beta_quarter, beta_half, beta = cfg.beta](double x) noexcept -> double {
+    if (beta_quarter) return std::sqrt(std::sqrt(x));
+    if (beta_half) return std::sqrt(x);
+    return std::pow(x, beta);
+  };
+
+  double* d_ptr = out.d.data();
+  double* di_ptr = out.d_inv.data();
+  double* dis_ptr = out.d_inv_sqrt.data();
 
   if (cfg.normalize) {
-    double f_sum = 0.0;
-    for (std::size_t j = 0; j < num_params; ++j) {
-      f_sum += f_eff[j];
-    }
     const double f_mean = f_sum / static_cast<double>(num_params);
     const bool use_rel = (f_mean > 1.0e-30);
     const double inv_f_mean = use_rel ? (1.0 / f_mean) : 1.0;
 
     double d_raw_sum = 0.0;
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : d_raw_sum) if (num_params >= 32768)
+#endif
     for (std::size_t j = 0; j < num_params; ++j) {
       const double f_rel = use_rel ? (f_eff[j] * inv_f_mean) : 1.0;
-      const double dj = std::pow(f_rel + cfg.eps, cfg.beta);
-      out.d[j] = dj;
+      const double dj = fast_pow(f_rel + cfg.eps);
+      d_ptr[j] = dj;
       d_raw_sum += dj;
     }
     const double d_mean = std::max(d_raw_sum / static_cast<double>(num_params), 1.0e-30);
     const double inv_d_mean = 1.0 / d_mean;
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) if (num_params >= 32768)
+#endif
     for (std::size_t j = 0; j < num_params; ++j) {
-      const double dj = out.d[j] * inv_d_mean;
-      out.d[j] = dj;
+      const double dj = d_ptr[j] * inv_d_mean;
+      d_ptr[j] = dj;
       const double inv_dj = 1.0 / dj;
-      out.d_inv[j] = inv_dj;
-      out.d_inv_sqrt[j] = std::sqrt(inv_dj);
+      di_ptr[j] = inv_dj;
+      dis_ptr[j] = std::sqrt(inv_dj);
     }
   } else {
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) if (num_params >= 32768)
+#endif
     for (std::size_t j = 0; j < num_params; ++j) {
-      const double dj = std::pow(f_eff[j] + cfg.eps, cfg.beta);
-      out.d[j] = dj;
+      const double dj = fast_pow(f_eff[j] + cfg.eps);
+      d_ptr[j] = dj;
       const double inv_dj = 1.0 / dj;
-      out.d_inv[j] = inv_dj;
-      out.d_inv_sqrt[j] = std::sqrt(inv_dj);
+      di_ptr[j] = inv_dj;
+      dis_ptr[j] = std::sqrt(inv_dj);
     }
   }
 }
@@ -298,19 +366,22 @@ void factor_spd_system_into(core::ConstMatrixView G,
 
   // Symmetrize directly into reusable `fac.chol_lower` (`[n, n]`, zero intermediate `g_sym` mmap!):
   fac.chol_lower.resize({n, n}, false);
+  double* chol_data = fac.chol_lower.data();
+  const double add_diag = (solver == SolverType::Cholesky) ? fac.lambda_safe : 0.0;
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) if (n >= 256)
+#endif
   for (std::size_t i = 0; i < n; ++i) {
-    double* row_i = fac.chol_lower.matrix_view().row_ptr(i);
-    for (std::size_t j = 0; j <= i; ++j) {
+    double* row_i = chol_data + i * n;
+    for (std::size_t j = 0; j < i; ++j) {
       const double v = 0.5 * (G(i, j) + G(j, i));
       row_i[j] = v;
-      fac.chol_lower(j, i) = v;
+      chol_data[j * n + i] = v;
     }
+    row_i[i] = G(i, i) + add_diag;
   }
 
   if (solver == SolverType::Cholesky) {
-    for (std::size_t i = 0; i < n; ++i) {
-      fac.chol_lower(i, i) += fac.lambda_safe;
-    }
     // Direct Fortran `dpotrf_("U")` on symmetric row-major buffer writes row-major lower-triangular `L`
     // (`G_sym + lam I = L * L^T`) with ZERO `LAPACKE_ge_trans` transpose or `malloc`/`munmap`!
     const char uplo = 'U';
@@ -320,32 +391,41 @@ void factor_spd_system_into(core::ConstMatrixView G,
     bool chol_ok = (info == 0);
     if (chol_ok) {
       const double min_pivot = 0.5 * std::sqrt(fac.lambda_safe);
-      for (std::size_t i = 0; i < n && chol_ok; ++i) {
-        const double diag_i = fac.chol_lower(i, i);
+      int bad = 0;
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) reduction(| : bad) if (n >= 256)
+#endif
+      for (std::size_t i = 0; i < n; ++i) {
+        if (bad) continue;
+        const double* row_i = chol_data + i * n;
+        const double diag_i = row_i[i];
         if (!std::isfinite(diag_i) || diag_i < min_pivot) {
-          chol_ok = false;
-          break;
+          bad = 1;
+          continue;
         }
-        const double* row_i = fac.chol_lower.matrix_view().row_ptr(i);
         for (std::size_t j = 0; j < i; ++j) {
           if (!std::isfinite(row_i[j])) {
-            chol_ok = false;
+            bad = 1;
             break;
           }
         }
       }
+      chol_ok = (bad == 0);
     }
     if (chol_ok) {
       fac.used_cholesky = true;
       return;
     }
     // Re-symmetrize `fac.chol_lower` from `G` if Cholesky failed mid-way and fallback `eigh` is needed:
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) if (n >= 256)
+#endif
     for (std::size_t i = 0; i < n; ++i) {
-      double* row_i = fac.chol_lower.matrix_view().row_ptr(i);
+      double* row_i = chol_data + i * n;
       for (std::size_t j = 0; j <= i; ++j) {
         const double v = 0.5 * (G(i, j) + G(j, i));
         row_i[j] = v;
-        fac.chol_lower(j, i) = v;
+        chol_data[j * n + i] = v;
       }
     }
   }
@@ -468,10 +548,14 @@ void build_gauge_lock_cache_from_projections_into(std::size_t m_rows,
   cache.vg_re.resize(p_cols);
 
   double z_re_re = 0.0;
+  double* vg_re_ptr = cache.vg_re.data();
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : z_re_re) if (p_cols >= 32768)
+#endif
   for (std::size_t j = 0; j < p_cols; ++j) {
     const double zj = d_inv_sqrt[j] * mu_re[j] - ot_u_re[j];
     z_re_re += zj * zj;
-    cache.vg_re[j] = d_inv_sqrt[j] * zj;
+    vg_re_ptr[j] = d_inv_sqrt[j] * zj;
   }
   {
     core::linalg::ScopedBlasSingleThread guard;
@@ -488,12 +572,16 @@ void build_gauge_lock_cache_from_projections_into(std::size_t m_rows,
 
       double z_im_im = 0.0;
       double z_re_im = 0.0;
+      double* vg_im_ptr = cache.vg_im.data();
+#ifdef FERMINET_HAS_OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : z_im_im, z_re_im) if (p_cols >= 32768)
+#endif
       for (std::size_t j = 0; j < p_cols; ++j) {
         const double z_r = d_inv_sqrt[j] * mu_re[j] - ot_u_re[j];
         const double z_i = d_inv_sqrt[j] * mu_im[j] - ot_u_im[j];
         z_im_im += z_i * z_i;
         z_re_im += z_r * z_i;
-        cache.vg_im[j] = d_inv_sqrt[j] * z_i;
+        vg_im_ptr[j] = d_inv_sqrt[j] * z_i;
       }
       const double u_im_im = core::linalg::dot(m_rows, u_im, u_im);
       const double u_re_im = core::linalg::dot(m_rows, u_re, u_im);
@@ -611,11 +699,34 @@ GaugeLockResult apply_gauge_lock(const GaugeLockCache& cache,
   const std::size_t p = cache.p_cols;
   const std::size_t m = cache.m_rows;
 
-  core::linalg::ScopedBlasSingleThread guard;
   if (!cache.is_complex) {
-    const double rhs = core::linalg::dot(p, cache.mu_re.data(), x_inout) + b_gauge_re;
+    double rhs = b_gauge_re;
+    const double* mr = cache.mu_re.data();
+    const double* vr = cache.vg_re.data();
+#ifdef FERMINET_HAS_OPENMP
+    if (p >= 65536) {
+      double dot_v = 0.0;
+#pragma omp parallel for schedule(static) reduction(+ : dot_v)
+      for (std::size_t j = 0; j < p; ++j) dot_v += mr[j] * x_inout[j];
+      rhs += dot_v;
+      const double alpha = rhs / cache.denom_real;
+#pragma omp parallel for schedule(static)
+      for (std::size_t j = 0; j < p; ++j) x_inout[j] -= alpha * vr[j];
+      const double lam_alpha = cache.damping * alpha;
+      if (o_bar_x_inout != nullptr) {
+        core::linalg::ScopedBlasSingleThread guard;
+        core::linalg::axpy(m, -lam_alpha, cache.u_re.data(), o_bar_x_inout);
+      }
+      res.delta_o_scale_re = -lam_alpha;
+      res.alpha_norm_sq = alpha * alpha;
+      res.gamma_res_re = lam_alpha;
+      return res;
+    }
+#endif
+    core::linalg::ScopedBlasSingleThread guard;
+    rhs += core::linalg::dot(p, mr, x_inout);
     const double alpha = rhs / cache.denom_real;
-    core::linalg::axpy(p, -alpha, cache.vg_re.data(), x_inout);
+    core::linalg::axpy(p, -alpha, vr, x_inout);
     const double lam_alpha = cache.damping * alpha;
     if (o_bar_x_inout != nullptr) {
       core::linalg::axpy(m, -lam_alpha, cache.u_re.data(), o_bar_x_inout);
@@ -625,6 +736,8 @@ GaugeLockResult apply_gauge_lock(const GaugeLockCache& cache,
     res.gamma_res_re = lam_alpha;
     return res;
   }
+
+  core::linalg::ScopedBlasSingleThread guard;
 
   const double rhs0 = core::linalg::dot(p, cache.mu_re.data(), x_inout) + b_gauge_re;
   const double rhs1 = core::linalg::dot(p, cache.mu_im.data(), x_inout) + b_gauge_im;

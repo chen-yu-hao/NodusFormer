@@ -115,7 +115,79 @@ __global__ void reduce_f64_cols_mean_kernel(std::size_t B,
   }
 }
 
+template <typename T>
+__global__ void update_ema_params_f64_kernel(std::size_t n,
+                                             double decay,
+                                             double one_minus_decay,
+                                             const T* params,
+                                             double* ema_f64_inout,
+                                             bool initialize) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  const double cur = static_cast<double>(params[idx]);
+  if (initialize) {
+    ema_f64_inout[idx] = cur;
+  } else {
+    ema_f64_inout[idx] = decay * ema_f64_inout[idx] + one_minus_decay * cur;
+  }
+}
+
+template <typename T>
+__global__ void axpby_f64_accum_kernel(std::size_t n,
+                                       double w_a,
+                                       const T* a,
+                                       double w_b,
+                                       const T* b,
+                                       T* out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  out[idx] = static_cast<T>(w_a * static_cast<double>(a[idx]) + w_b * static_cast<double>(b[idx]));
+}
+
 }  // namespace
+
+template <typename T>
+void update_ema_params_f64_cuda(CudaContext& ctx,
+                                std::size_t n,
+                                double decay,
+                                const T* d_params,
+                                double* d_ema_f64_inout,
+                                bool initialize) {
+  if (n == 0) return;
+  const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+  update_ema_params_f64_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(
+      n, decay, 1.0 - decay, d_params, d_ema_f64_inout, initialize);
+}
+
+template <typename T>
+void combine_kfac_stats_cuda(CudaContext& ctx,
+                             double w_a,
+                             const DeviceKfacStats<T>& a,
+                             double w_b,
+                             const DeviceKfacStats<T>& b,
+                             DeviceKfacStats<T>& out) {
+  const std::size_t nb = out.num_blocks();
+  auto combine_buf = [&](const DeviceBuffer<T>& ba, const DeviceBuffer<T>& bb, DeviceBuffer<T>& bo) {
+    const std::size_t n = bo.size();
+    if (n == 0) return;
+    const unsigned int blocks = static_cast<unsigned int>((n + 255) / 256);
+    axpby_f64_accum_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(
+        n, w_a, ba.data(), w_b, bb.data(), bo.data());
+  };
+  for (std::size_t i = 0; i < nb; ++i) {
+    auto& dst = out[i];
+    const auto& sa = a[i];
+    const auto& sb = b[i];
+    for (std::size_t j = 0; j < dst.kron.size(); ++j) {
+      combine_buf(sa.kron[j].d_A, sb.kron[j].d_A, dst.kron[j].d_A);
+      combine_buf(sa.kron[j].d_G, sb.kron[j].d_G, dst.kron[j].d_G);
+    }
+    if (dst.has_diagonal()) {
+      combine_buf(sa.d_diag, sb.d_diag, dst.d_diag);
+      combine_buf(sa.d_diag_sum, sb.d_diag_sum, dst.d_diag_sum);
+    }
+  }
+}
 
 template <typename T>
 void cast_f64_to_t_cuda(CudaContext& ctx, std::size_t n, const double* d_src_f64, T* d_dst_t) {
@@ -149,6 +221,17 @@ void mean_f64_columns_cuda(CudaContext& ctx,
       h_means_out, d_means, cols * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
 }
+
+template void update_ema_params_f64_cuda<float>(CudaContext&, std::size_t, double, const float*,
+                                                double*, bool);
+template void update_ema_params_f64_cuda<double>(CudaContext&, std::size_t, double, const double*,
+                                                 double*, bool);
+template void combine_kfac_stats_cuda<float>(CudaContext&, double, const DeviceKfacStats<float>&,
+                                             double, const DeviceKfacStats<float>&,
+                                             DeviceKfacStats<float>&);
+template void combine_kfac_stats_cuda<double>(CudaContext&, double, const DeviceKfacStats<double>&,
+                                              double, const DeviceKfacStats<double>&,
+                                              DeviceKfacStats<double>&);
 
 template void cast_f64_to_t_cuda<float>(CudaContext&, std::size_t, const double*, float*);
 template void cast_f64_to_t_cuda<double>(CudaContext&, std::size_t, const double*, double*);

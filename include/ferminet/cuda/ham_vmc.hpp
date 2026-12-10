@@ -300,7 +300,8 @@ class GpuSampler {
                                std::uint64_t step_idx,
                                bool should_adapt = true,
                                bool reuse_cached_psi = false,
-                               const GpuValGradBatchFn<T>& custom_val_grad_fn = {}) const;
+                               const GpuValGradBatchFn<T>& custom_val_grad_fn = {},
+                               const GpuSingleElectronBatchFn<T>& se_fn = {}) const;
 
  private:
   struct Impl;
