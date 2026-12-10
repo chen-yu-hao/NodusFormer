@@ -87,7 +87,7 @@ void apply_rmsnorm_primal(core::ConstMatrixView X,
 }
 
 // Exact Forward-Laplacian RMSNorm for any JetView (5-plane 1e or full (3N+2)-plane).
-// Matches `_rms_norm_forward_laplacian` in `nodusformer.py`.
+// Supports in-place `X.data() == Y.data()` and computes `sum_ag` in a single cache-friendly pass!
 void apply_rmsnorm_jet(core::jet::ConstJetView X,
                        const double* scale,
                        core::jet::JetView<double> Y,
@@ -99,8 +99,7 @@ void apply_rmsnorm_jet(core::jet::ConstJetView X,
   const double inv_c = 1.0 / static_cast<double>(C);
 
   double* y_unit = arena.alloc<double>(C);
-  double* alpha_k = arena.alloc<double>(D);
-  double* g_msq_k = arena.alloc<double>(D);
+  double* sum_ag = arena.alloc<double>(C);
 
   for (std::size_t t = 0; t < T; ++t) {
     const double* x = X.val_matrix().row_ptr(t);
@@ -118,6 +117,7 @@ void apply_rmsnorm_jet(core::jet::ConstJetView X,
       y_unit[c] = yu;
       y_out[c] = scale[c] * yu;
       beta += yu * lx[c];
+      sum_ag[c] = 0.0;
     }
     beta *= inv_c;
 
@@ -132,24 +132,20 @@ void apply_rmsnorm_jet(core::jet::ConstJetView X,
       }
       a *= inv_c;
       g2 *= inv_c;
-      alpha_k[k] = a;
-      g_msq_k[k] = g2;
       sum_quad += 3.0 * a * a - g2;
 
       double* dyk = Y.grad_matrix(k).row_ptr(t);
       for (std::size_t c = 0; c < C; ++c) {
-        dyk[c] = scale[c] * s * (gk[c] - y_unit[c] * a);
+        const double g = gk[c];
+        sum_ag[c] += a * g;
+        dyk[c] = scale[c] * s * (g - y_unit[c] * a);
       }
     }
 
     const double s2 = s * s;
     for (std::size_t c = 0; c < C; ++c) {
-      double sum_ag = 0.0;
-      for (std::size_t k = 0; k < D; ++k) {
-        sum_ag += alpha_k[k] * X.grad_matrix(k)(t, c);
-      }
       const double lu =
-          s * (lx[c] - y_unit[c] * beta) + s2 * (y_unit[c] * sum_quad - 2.0 * sum_ag);
+          s * (lx[c] - y_unit[c] * beta) + s2 * (y_unit[c] * sum_quad - 2.0 * sum_ag[c]);
       ly_out[c] = scale[c] * lu;
     }
   }
@@ -350,7 +346,7 @@ inline void get_pair_jacobians(std::size_t i,
 }
 
 // Evaluate 8-plane (coord_dim = 6: planes 0..2 = electron i, planes 3..5 = electron j)
-// pair-sparse smooth RBF features [N*N, 32] (zeros on diagonal i == j).
+// pair-sparse smooth RBF features [N*N, 32] exploiting unordered pair symmetry `i < j` (2x fewer exp/pow!).
 void build_pair_rbf_8plane_jet(core::ConstMatrixView R_ne3,
                                const std::vector<double>& spins,
                                const double* metric_chol_LT,
@@ -361,9 +357,9 @@ void build_pair_rbf_8plane_jet(core::ConstMatrixView R_ne3,
   double Ji[3][3], Jj[3][3];
 
   for (std::size_t i = 0; i < N; ++i) {
-    for (std::size_t j = 0; j < N; ++j) {
-      if (i == j) continue;
-      const std::size_t p = i * N + j;
+    for (std::size_t j = i + 1; j < N; ++j) {
+      const std::size_t p_ij = i * N + j;
+      const std::size_t p_ji = j * N + i;
       const double vx = R_ne3(j, 0) - R_ne3(i, 0);
       const double vy = R_ne3(j, 1) - R_ne3(i, 1);
       const double vz = R_ne3(j, 2) - R_ne3(i, 2);
@@ -389,18 +385,30 @@ void build_pair_rbf_8plane_jet(core::ConstMatrixView R_ne3,
       }
 
       const std::size_t ch_off = (spins[i] * spins[j] > 0.0) ? 0 : kNumRbfPerSpin;
-      double* vp = pair_rbf_8p.val_matrix().row_ptr(p) + ch_off;
-      double* lp = pair_rbf_8p.lap_matrix().row_ptr(p) + ch_off;
+      double* vp_ij = pair_rbf_8p.val_matrix().row_ptr(p_ij) + ch_off;
+      double* lp_ij = pair_rbf_8p.lap_matrix().row_ptr(p_ij) + ch_off;
+      double* vp_ji = pair_rbf_8p.val_matrix().row_ptr(p_ji) + ch_off;
+      double* lp_ji = pair_rbf_8p.lap_matrix().row_ptr(p_ji) + ch_off;
       for (std::size_t m = 0; m < kNumRbfPerSpin; ++m) {
-        vp[m] = vals[m];
-        lp[m] = d1[m] * du_lap + d2[m] * du_sq;
+        const double vm = vals[m];
+        const double lm = d1[m] * du_lap + d2[m] * du_sq;
+        vp_ij[m] = vm;
+        vp_ji[m] = vm;
+        lp_ij[m] = lm;
+        lp_ji[m] = lm;
       }
       for (int c = 0; c < 3; ++c) {
-        double* gip = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(p) + ch_off;
-        double* gjp = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(3 + c)).row_ptr(p) + ch_off;
+        double* gip_ij = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(p_ij) + ch_off;
+        double* gjp_ij = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(3 + c)).row_ptr(p_ij) + ch_off;
+        double* gip_ji = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(c)).row_ptr(p_ji) + ch_off;
+        double* gjp_ji = pair_rbf_8p.grad_matrix(static_cast<std::size_t>(3 + c)).row_ptr(p_ji) + ch_off;
         for (std::size_t m = 0; m < kNumRbfPerSpin; ++m) {
-          gip[m] = du_i[c] * d1[m];
-          gjp[m] = du_j[c] * d1[m];
+          const double gi_m = du_i[c] * d1[m];
+          const double gj_m = du_j[c] * d1[m];
+          gip_ij[m] = gi_m;
+          gjp_ij[m] = gj_m;
+          gip_ji[m] = gj_m;
+          gjp_ji[m] = gi_m;
         }
       }
     }
@@ -1796,8 +1804,6 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
   core::jet::JetView<double> q_full = core::jet::make_arena_jet(arena, D, N, d_qk, false);
   core::jet::JetView<double> hg_5p = core::jet::make_arena_jet(arena, 3, N, d_a, false);
   core::jet::JetView<double> ha_full = core::jet::make_arena_jet(arena, D, N, d_a, false);
-  core::jet::JetView<double> g_tmp = core::jet::make_arena_jet(arena, 3, N, d_g, false);
-  core::jet::JetView<double> a_tmp = core::jet::make_arena_jet(arena, D, N, d_a, false);
 
   std::size_t d_idx = 0;
   for (std::size_t t = 0; t < cfg_.num_layers; ++t) {
@@ -1823,8 +1829,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       }
     }
     if (cfg_.use_layer_norm) {
-      apply_rmsnorm_jet(g_5p, theta_.data() + lay_.norm_g[t].off, g_tmp, arena);
-      core::jet::copy_jet(g_tmp, g_5p);
+      apply_rmsnorm_jet(g_5p, theta_.data() + lay_.norm_g[t].off, g_5p, arena);
     }
 
     if (t == 0) {
@@ -1839,8 +1844,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       sparse_qk_bias_attention_jet(q_5p, k_5p, v_5p, b_8p,
                                    cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full, arena);
       if (cfg_.use_layer_norm) {
-        apply_rmsnorm_jet(a_full, theta_.data() + lay_.norm_a0.off, a_tmp, arena);
-        core::jet::copy_jet(a_tmp, a_full);
+        apply_rmsnorm_jet(a_full, theta_.data() + lay_.norm_a0.off, a_full, arena);
       }
     } else if (d_idx < lay_.dense_steps.size() && lay_.dense_steps[d_idx] == t) {
       const DenseAttnRef& da = lay_.dense_attn[d_idx];
@@ -1871,32 +1875,54 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       factored_dense_q_bias_attention_jet_accum(
           q_full, k_5p, v_5p, b_8p, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full, arena);
 
-      // Fused dense MLP: a += tanh(g @ w_ga + b_a + a @ w_aa)
+      // Fused dense MLP: a += tanh(g @ w_ga + b_a + a @ w_aa) in a single pass + in-place RMSNorm!
       const DenseMlpRef& dm = lay_.dense_mlp[d_idx];
       core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + dm.w_ga.off_w, d_g, d_a),
                             theta_.data() + dm.off_b_a, hg_5p);
       core::jet::linear_jet(a_full, core::ConstMatrixView(theta_.data() + dm.w_aa.off_w, d_a, d_a),
                             nullptr, ha_full);
+      double* dt_buf = arena.alloc<double>(d_a);
+      double* d2t_buf = arena.alloc<double>(d_a);
+      double* g2_buf = arena.alloc<double>(d_a);
       for (std::size_t i = 0; i < N; ++i) {
-        double* hv = ha_full.val_matrix().row_ptr(i);
-        double* hl = ha_full.lap_matrix().row_ptr(i);
+        const double* hv = ha_full.val_matrix().row_ptr(i);
+        const double* hl = ha_full.lap_matrix().row_ptr(i);
         const double* gsv = hg_5p.val_matrix().row_ptr(i);
         const double* gsl = hg_5p.lap_matrix().row_ptr(i);
+        double* av = a_full.val_matrix().row_ptr(i);
+        double* al = a_full.lap_matrix().row_ptr(i);
         for (std::size_t c = 0; c < d_a; ++c) {
-          hv[c] += gsv[c];
-          hl[c] += gsl[c];
+          const double tv = std::tanh(hv[c] + gsv[c]);
+          const double dt = 1.0 - tv * tv;
+          dt_buf[c] = dt;
+          d2t_buf[c] = -2.0 * tv * dt;
+          g2_buf[c] = 0.0;
+          av[c] += tv;
         }
-        for (int c3 = 0; c3 < 3; ++c3) {
-          double* hg = ha_full.grad_matrix(i * 3 + static_cast<std::size_t>(c3)).row_ptr(i);
-          const double* gsg = hg_5p.grad_matrix(static_cast<std::size_t>(c3)).row_ptr(i);
-          for (std::size_t c = 0; c < d_a; ++c) hg[c] += gsg[c];
+        for (std::size_t ec = 0; ec < D; ++ec) {
+          const double* hg = ha_full.grad_matrix(ec).row_ptr(i);
+          double* ag = a_full.grad_matrix(ec).row_ptr(i);
+          if (ec >= i * 3 && ec < i * 3 + 3) {
+            const double* gsg = hg_5p.grad_matrix(ec - i * 3).row_ptr(i);
+            for (std::size_t c = 0; c < d_a; ++c) {
+              const double g = hg[c] + gsg[c];
+              g2_buf[c] += g * g;
+              ag[c] += dt_buf[c] * g;
+            }
+          } else {
+            for (std::size_t c = 0; c < d_a; ++c) {
+              const double g = hg[c];
+              g2_buf[c] += g * g;
+              ag[c] += dt_buf[c] * g;
+            }
+          }
+        }
+        for (std::size_t c = 0; c < d_a; ++c) {
+          al[c] += dt_buf[c] * (hl[c] + gsl[c]) + d2t_buf[c] * g2_buf[c];
         }
       }
-      core::jet::tanh_jet(ha_full, ha_full);
-      core::jet::axpy_jet(1.0, ha_full, a_full);
       if (cfg_.use_layer_norm) {
-        apply_rmsnorm_jet(a_full, theta_.data() + lay_.dense_norm_a[d_idx].off, a_tmp, arena);
-        core::jet::copy_jet(a_tmp, a_full);
+        apply_rmsnorm_jet(a_full, theta_.data() + lay_.dense_norm_a[d_idx].off, a_full, arena);
       }
       ++d_idx;
     }
@@ -1977,8 +2003,9 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
   core::MatrixView<double> mat_k = core::make_arena_matrix<double>(arena, N, N, false);
   core::MatrixView<double> minv_k = core::make_arena_matrix<double>(arena, N, N, false);
   core::MatrixView<double> bmat_k = core::make_arena_matrix<double>(arena, rank, N, false);
-  core::MatrixView<double> cmat = core::make_arena_matrix<double>(arena, rank, rank, false);
-  double* h_vec = arena.alloc<double>(N);
+  core::MatrixView<double> h_all = core::make_arena_matrix<double>(arena, D, N, false);
+  core::MatrixView<double> dp_pack = core::make_arena_matrix<double>(arena, N, D * rank, false);
+  core::MatrixView<double> c_all = core::make_arena_matrix<double>(arena, rank, D * rank, false);
   double* hp_vec = arena.alloc<double>(rank);
 
   for (std::size_t k = 0; k < k_tot; ++k) {
@@ -2006,32 +2033,50 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       for (std::size_t r = 0; r < rank; ++r) tr_lap += bmat_k(r, i) * lp_k[i * rank + r];
     }
 
+    // Batched BLAS-3 `H_c = G_c @ A^{-1}` (`[N, N] x [N, N]`, 3 GEMMs instead of 3N GEMVs!)
+    for (int c = 0; c < 3; ++c) {
+      const double* gc = a1e_grad + (static_cast<std::size_t>(c) * k_tot + k) * N * N;
+      core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                         N, N, N, 1.0, gc, N, minv_k.data(), N, 0.0,
+                         h_all.data() + static_cast<std::size_t>(c) * N * N, N);
+    }
+    // Single BLAS-3 `C_all = B @ dP_pack` (`[R, N] x [N, D*R]` instead of 3N tiny `[R,R]` GEMMs!)
+    for (std::size_t ec = 0; ec < D; ++ec) {
+      const double* dp_ec = plr_grad + (ec * k_tot + k) * N * rank;
+      for (std::size_t i = 0; i < N; ++i) {
+        std::memcpy(dp_pack.row_ptr(i) + ec * rank, dp_ec + i * rank, rank * sizeof(double));
+      }
+    }
+    core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                       rank, D * rank, N, 1.0, bmat_k.data(), N, dp_pack.data(), D * rank, 0.0,
+                       c_all.data(), D * rank);
+
     double q11 = 0.0, q22 = 0.0, q12 = 0.0;
     for (std::size_t e = 0; e < N; ++e) {
       for (int c = 0; c < 3; ++c) {
         const std::size_t ec = e * 3 + static_cast<std::size_t>(c);
-        const double* g_ec = a1e_grad + (static_cast<std::size_t>(c) * k_tot + k) * N * N + e * N;
-        const double* dp_ec = plr_grad + (ec * k_tot + k) * N * rank;  // [N, R]
+        const double* h_vec = h_all.data() + (static_cast<std::size_t>(c) * N + e) * N;
+        const double* dp_ec = plr_grad + (ec * k_tot + k) * N * rank;
 
-        // t1 = sum_j minv[j, e] * g_ec[j]
-        double t1 = 0.0;
-        for (std::size_t j = 0; j < N; ++j) t1 += minv_k(j, e) * g_ec[j];
+        const double t1 = h_vec[e];
         q11 += t1 * t1;
 
-        // cmat = B @ dp_ec : [R, R], and t2 = trace(cmat)
-        core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
-                           rank, rank, N, 1.0, bmat_k.data(), N, dp_ec, rank, 0.0, cmat.data(), rank);
         double t2 = 0.0;
         for (std::size_t r = 0; r < rank; ++r) {
-          t2 += cmat(r, r);
-          for (std::size_t s = 0; s < rank; ++s) q22 += cmat(r, s) * cmat(s, r);
+          const double* cr = c_all.row_ptr(r) + ec * rank;
+          t2 += cr[r];
+          for (std::size_t s = 0; s < rank; ++s) {
+            q22 += cr[s] * c_all(s, ec * rank + r);
+          }
         }
         dlog_k[k * D + ec] = t1 + t2;
 
-        // Cross term: h_vec[i] = sum_j g_ec[j] * minv[j, i], hp[r] = sum_i h_vec[i] * dp_ec[i, r]
-        core::linalg::gemv(core::linalg::Transpose::kTrans, minv_k, g_ec, h_vec, 1.0, 0.0);
-        core::linalg::gemv(core::linalg::Transpose::kTrans,
-                           core::ConstMatrixView(dp_ec, N, rank), h_vec, hp_vec, 1.0, 0.0);
+        std::memset(hp_vec, 0, rank * sizeof(double));
+        for (std::size_t i = 0; i < N; ++i) {
+          const double hi = h_vec[i];
+          const double* dpi = dp_ec + i * rank;
+          for (std::size_t r = 0; r < rank; ++r) hp_vec[r] += hi * dpi[r];
+        }
         double cross = 0.0;
         for (std::size_t r = 0; r < rank; ++r) cross += hp_vec[r] * bmat_k(r, e);
         q12 += 2.0 * cross;
@@ -2053,10 +2098,11 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     j_lap += jl;
   }
 
-  if (lay_.nj.enabled) {
+  if (lay_.nj.enabled && N >= 2) {
     const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
     const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
     const std::size_t pair_in = kPairFeatDim + 2 * d_u;
+    const std::size_t n_upairs = (N * (N - 1)) / 2;
     const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
 
     // u_5p = g_5p @ w_u (5-plane!)
@@ -2064,30 +2110,29 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     core::jet::linear_jet(g_5p, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u),
                           nullptr, u_5p);
 
-    // Build 8-plane pair_ctx_8p [N*N, 32 + 2*d_u]
-    core::jet::JetView<double> pctx_8p = core::jet::make_arena_jet(arena, 6, N * N, pair_in, true);
+    // Unordered pairs `i < j` (2x fewer rows in linear/tanh/sum, exact by symmetry!)
+    core::jet::JetView<double> pctx_8p = core::jet::make_arena_jet(arena, 6, n_upairs, pair_in, false);
+    std::size_t up = 0;
     for (std::size_t i = 0; i < N; ++i) {
       const double* uix = u_5p.val_matrix().row_ptr(i);
       const double* uil = u_5p.lap_matrix().row_ptr(i);
       const double* uig[3] = {u_5p.grad_matrix(0).row_ptr(i),
                               u_5p.grad_matrix(1).row_ptr(i),
                               u_5p.grad_matrix(2).row_ptr(i)};
-      for (std::size_t j = 0; j < N; ++j) {
-        if (i == j) continue;
+      for (std::size_t j = i + 1; j < N; ++j, ++up) {
         const std::size_t p = i * N + j;
         const double* ujx = u_5p.val_matrix().row_ptr(j);
         const double* ujl = u_5p.lap_matrix().row_ptr(j);
         const double* ujg[3] = {u_5p.grad_matrix(0).row_ptr(j),
                                 u_5p.grad_matrix(1).row_ptr(j),
                                 u_5p.grad_matrix(2).row_ptr(j)};
-        // Copy 32 RBF channels across all 8 planes
         for (std::size_t pl = 0; pl < 8; ++pl) {
-          std::memcpy(pctx_8p.data() + pl * pctx_8p.flat_dim() + p * pair_in,
+          std::memcpy(pctx_8p.data() + pl * pctx_8p.flat_dim() + up * pair_in,
                       pair_rbf_8p.data() + pl * pair_rbf_8p.flat_dim() + p * kPairFeatDim,
                       kPairFeatDim * sizeof(double));
         }
-        double* vp = pctx_8p.val_matrix().row_ptr(p) + kPairFeatDim;
-        double* lp = pctx_8p.lap_matrix().row_ptr(p) + kPairFeatDim;
+        double* vp = pctx_8p.val_matrix().row_ptr(up) + kPairFeatDim;
+        double* lp = pctx_8p.lap_matrix().row_ptr(up) + kPairFeatDim;
         for (std::size_t c = 0; c < d_u; ++c) {
           const double diff = uix[c] - ujx[c];
           vp[c] = 0.5 * (uix[c] + ujx[c]);
@@ -2096,10 +2141,10 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
           for (int a = 0; a < 3; ++a) {
             uig2 += uig[a][c] * uig[a][c];
             ujg2 += ujg[a][c] * ujg[a][c];
-            pctx_8p.grad_matrix(static_cast<std::size_t>(a))(p, kPairFeatDim + c) = 0.5 * uig[a][c];
-            pctx_8p.grad_matrix(static_cast<std::size_t>(3 + a))(p, kPairFeatDim + c) = 0.5 * ujg[a][c];
-            pctx_8p.grad_matrix(static_cast<std::size_t>(a))(p, kPairFeatDim + d_u + c) = diff * uig[a][c];
-            pctx_8p.grad_matrix(static_cast<std::size_t>(3 + a))(p, kPairFeatDim + d_u + c) = -diff * ujg[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(a))(up, kPairFeatDim + c) = 0.5 * uig[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(3 + a))(up, kPairFeatDim + c) = 0.5 * ujg[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(a))(up, kPairFeatDim + d_u + c) = diff * uig[a][c];
+            pctx_8p.grad_matrix(static_cast<std::size_t>(3 + a))(up, kPairFeatDim + d_u + c) = -diff * ujg[a][c];
           }
           lp[c] = 0.5 * (uil[c] + ujl[c]);
           lp[d_u + c] = diff * (uil[c] - ujl[c]) + uig2 + ujg2;
@@ -2107,22 +2152,21 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       }
     }
 
-    // MLP in 8 planes: h = tanh(pctx @ w1 + b1), z = h @ w2
-    core::jet::JetView<double> h_8p = core::jet::make_arena_jet(arena, 6, N * N, d_h, false);
+    // MLP in 8 planes on unordered pairs only (`2x` faster!)
+    core::jet::JetView<double> h_8p = core::jet::make_arena_jet(arena, 6, n_upairs, d_h, false);
     core::jet::linear_jet(pctx_8p, core::ConstMatrixView(theta_.data() + lay_.nj.w1.off_w, pair_in, d_h),
                           theta_.data() + lay_.nj.off_b1, h_8p);
     core::jet::tanh_jet(h_8p, h_8p);
 
-    core::jet::JetView<double> z_8p = core::jet::make_arena_jet(arena, 6, N * N, 1, false);
+    core::jet::JetView<double> z_8p = core::jet::make_arena_jet(arena, 6, n_upairs, 1, false);
     core::jet::linear_jet(h_8p, core::ConstMatrixView(theta_.data() + lay_.nj.w2.off_w, d_h, 1),
                           nullptr, z_8p);
 
-    // Damped tanh pair sum: 0.5 * sum_{i != j} (s / (1 + alpha u)) * tanh(z_ij)
+    // Damped tanh pair sum: sum_{i < j} (s / (1 + alpha u)) * tanh(z_ij)
     double Ji[3][3], Jj[3][3];
+    up = 0;
     for (std::size_t i = 0; i < N; ++i) {
-      for (std::size_t j = 0; j < N; ++j) {
-        if (i == j) continue;
-        const std::size_t p = i * N + j;
+      for (std::size_t j = i + 1; j < N; ++j, ++up) {
         const double v[3] = {R_ne3(j, 0) - R_ne3(i, 0),
                              R_ne3(j, 1) - R_ne3(i, 1),
                              R_ne3(j, 2) - R_ne3(i, 2)};
@@ -2148,7 +2192,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
         }
         const double g_lap = g1 * du_lap + g2 * du_sq;
 
-        const double tv = std::tanh(z_8p.val_matrix()(p, 0));
+        const double tv = std::tanh(z_8p.val_matrix()(up, 0));
         const double t1 = 1.0 - tv * tv;
         const double t2 = -2.0 * tv * t1;
         double z_g2 = 0.0;
@@ -2156,18 +2200,18 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
         for (int c = 0; c < 3; ++c) {
           const double gji = g1 * du_i[c];
           const double gjj = g1 * du_j[c];
-          const double zji = z_8p.grad_matrix(static_cast<std::size_t>(c))(p, 0);
-          const double zjj = z_8p.grad_matrix(static_cast<std::size_t>(3 + c))(p, 0);
+          const double zji = z_8p.grad_matrix(static_cast<std::size_t>(c))(up, 0);
+          const double zjj = z_8p.grad_matrix(static_cast<std::size_t>(3 + c))(up, 0);
           const double tji = t1 * zji;
           const double tjj = t1 * zjj;
           z_g2 += zji * zji + zjj * zjj;
           g_t_dot += gji * tji + gjj * tjj;
-          j_grad[i * 3 + static_cast<std::size_t>(c)] += 0.5 * (gji * tv + gd * tji);
-          j_grad[j * 3 + static_cast<std::size_t>(c)] += 0.5 * (gjj * tv + gd * tjj);
+          j_grad[i * 3 + static_cast<std::size_t>(c)] += (gji * tv + gd * tji);
+          j_grad[j * 3 + static_cast<std::size_t>(c)] += (gjj * tv + gd * tjj);
         }
-        const double t_lap = t1 * z_8p.lap_matrix()(p, 0) + t2 * z_g2;
-        j_val += 0.5 * gd * tv;
-        j_lap += 0.5 * (g_lap * tv + gd * t_lap + 2.0 * g_t_dot);
+        const double t_lap = t1 * z_8p.lap_matrix()(up, 0) + t2 * z_g2;
+        j_val += gd * tv;
+        j_lap += (g_lap * tv + gd * t_lap + 2.0 * g_t_dot);
       }
     }
   }
