@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "ferminet/cuda/wavefunction.hpp"
@@ -683,7 +684,17 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
   const net::FirNodusFormerWavefunction::Layout& layout() const noexcept { return lay_; }
   void set_spins(CudaContext& ctx, std::vector<double> spins);
   const std::vector<double>& spins() const noexcept { return spins_; }
-  void set_state_scale(std::vector<double> scale) { cfg_.state_scale = std::move(scale); }
+  void set_state_scale(std::vector<double> scale) {
+    tape_.batch = 0;
+    cfg_.state_scale = std::move(scale);
+  }
+
+  struct CheckpointStats {
+    std::size_t reused_walkers = 0;
+    std::size_t replayed_backbones = 0;
+    std::size_t refactored_matrices = 0;
+  };
+  CheckpointStats checkpoint_stats() const noexcept { return checkpoint_stats_; }
 
   std::size_t ee_neighbor_cap() const noexcept { return ee_nbr_cap_; }
   std::size_t en_neighbor_cap() const noexcept { return en_nbr_cap_; }
@@ -731,7 +742,133 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
                                       T* d_grad_params_out) const override;
 
  private:
-  void invalidate_graphs() const noexcept;
+  enum class TapeLevel : std::uint8_t { kNone = 0, kSlater = 1, kBackbone = 2, kFull = 3 };
+  struct FirLayerTape {
+    DeviceBuffer<T> pre;   ///< `[B * ne * d_g]` (when `use_layer_norm`)
+    DeviceBuffer<T> post;  ///< `[B * ne * d_g]`
+  };
+  struct FirCsrChunk {
+    std::size_t b0 = 0;
+    std::size_t B_c = 0;
+    std::size_t E_dir_total = 0;
+    std::size_t E_u_total = 0;
+    std::size_t E_en_total = 0;
+    std::size_t E_jas_dir_total = 0;
+    std::size_t E_jas_u_total = 0;
+    std::size_t ch0_n_el = 0;
+    std::size_t n_nb_ch0 = SIZE_MAX;
+    std::size_t n_nb_ch1 = SIZE_MAX;
+    bool has_en_cutoff = false;
+    bool has_sep_jas = false;
+    std::size_t* ee_row_ptr = nullptr;
+    int* ee_col_idx = nullptr;
+    int* ee_edge_w = nullptr;
+    int* ee_edge_src = nullptr;
+    std::size_t* ee_rev_edge = nullptr;
+    std::size_t* ee_edge_to_upair = nullptr;
+    std::size_t* ee_u_row_ptr = nullptr;
+    int* ee_upair_w = nullptr;
+    std::uint32_t* ee_upair_ab = nullptr;
+    std::size_t* ee_upair_to_fwd = nullptr;
+    std::size_t* en_row_ptr = nullptr;
+    int* en_col_idx = nullptr;
+    int* en_edge_bi = nullptr;
+    std::size_t* jas_row_ptr = nullptr;
+    int* jas_col_idx = nullptr;
+    std::size_t* jas_edge_to_upair = nullptr;
+    std::size_t* jas_u_row_ptr = nullptr;
+    int* jas_upair_w = nullptr;
+    std::uint32_t* jas_upair_ab = nullptr;
+  };
+  struct FirJetTape {
+    std::size_t batch = 0;
+    std::size_t allocated_batch = 0;
+    std::size_t state = 0;
+    TapeLevel level = TapeLevel::kNone;
+    bool inv_is_transposed = false;
+    bool has_env1 = false;
+    bool has_env_lr = false;
+    bool has_csr = false;
+    std::size_t csr_budget_bytes = 0;
+    std::size_t csr_used_bytes = 0;
+    cudaStream_t stream = nullptr;
+    MatmulPrecision precision{};
+    DeviceBuffer<T> positions;  ///< `[B * 3 * ne]`
+    DeviceBuffer<T> params;     ///< `[num_params_]`
+    DeviceBuffer<int> mismatch; ///< `[1]`
+    // Backbone tier (hidden MLP activations recomputed on-the-fly in VJP -> 36% smaller!):
+    DeviceBuffer<T> g0;                      ///< `[B * ne * d_g]`
+    std::vector<FirLayerTape> layers;        ///< `[num_layers]`
+    std::vector<DeviceBuffer<T>> a_post;     ///< `[1 + n_dense]` of `[B * ne * d_a]`
+    std::vector<DeviceBuffer<T>> da_prenorm; ///< `[n_dense]` of `[B * ne * d_a]` (if `use_layer_norm`)
+    // Slater tier:
+    DeviceBuffer<T> plr;            ///< `[B * K_det * ne * rank]`
+    DeviceBuffer<T> ainv;           ///< `[B * K_det * ne * ne]` (`(A^{-1})^T`)
+    DeviceBuffer<double> signs_k;   ///< `[B * K_det]`
+    DeviceBuffer<double> logdets_k; ///< `[B * K_det]`
+    // Optional isotropic envelope value caches (skip `env_iso_cutoff_primal` in `eval_param_grad`):
+    std::vector<DeviceBuffer<T>> env1;    ///< `[n_ch]` of `[B * ns * K_det * ne]` (`num_states==1`)
+    std::vector<DeviceBuffer<T>> env_lr;  ///< `[n_ch]` of `[B * ns * k_tot * rank]`
+    // Optional per-chunk ExactCsrGraphs cache (skips CSR rebuild & host syncs in `eval_param_grad`):
+    std::unique_ptr<DeviceArena> csr_arena;
+    std::vector<FirCsrChunk> csr_chunks;
+
+    template <typename U>
+    static std::size_t cap_bytes(const DeviceBuffer<U>& buf) noexcept {
+      return buf.capacity() * sizeof(U);
+    }
+
+    std::size_t reusable_bytes() const noexcept {
+      std::size_t total = cap_bytes(positions) + cap_bytes(params) + cap_bytes(mismatch) +
+                          cap_bytes(g0) + cap_bytes(plr) + cap_bytes(ainv) +
+                          cap_bytes(signs_k) + cap_bytes(logdets_k);
+      for (const auto& layer : layers) {
+        total += cap_bytes(layer.pre) + cap_bytes(layer.post);
+      }
+      for (const auto& a : a_post) total += cap_bytes(a);
+      for (const auto& a : da_prenorm) total += cap_bytes(a);
+      for (const auto& e : env1) total += cap_bytes(e);
+      for (const auto& e : env_lr) total += cap_bytes(e);
+      if (csr_arena) total += csr_arena->total_capacity_bytes();
+      return total;
+    }
+
+    void release() noexcept {
+      batch = 0;
+      allocated_batch = 0;
+      state = 0;
+      level = TapeLevel::kNone;
+      inv_is_transposed = false;
+      has_env1 = false;
+      has_env_lr = false;
+      has_csr = false;
+      csr_budget_bytes = 0;
+      csr_used_bytes = 0;
+      stream = nullptr;
+      positions = DeviceBuffer<T>{};
+      params = DeviceBuffer<T>{};
+      mismatch = DeviceBuffer<int>{};
+      g0 = DeviceBuffer<T>{};
+      layers.clear();
+      a_post.clear();
+      da_prenorm.clear();
+      plr = DeviceBuffer<T>{};
+      ainv = DeviceBuffer<T>{};
+      signs_k = DeviceBuffer<double>{};
+      logdets_k = DeviceBuffer<double>{};
+      env1.clear();
+      env_lr.clear();
+      csr_chunks.clear();
+      csr_arena.reset();
+    }
+  };
+  mutable FirJetTape tape_;
+  mutable CheckpointStats checkpoint_stats_;
+
+  TapeLevel prepare_tape(CudaContext& ctx, std::size_t batch, const T* d_R) const;
+  TapeLevel matches_tape(CudaContext& ctx, std::size_t batch, const T* d_R) const;
+  void maybe_release_idle_caches(CudaContext& ctx, std::size_t min_free_bytes) const;
+  void invalidate_graphs(bool free_arenas = true) const noexcept;
 
   void eval_log_psi_chunk_impl(CudaContext& ctx,
                                DeviceArena& arena,
@@ -786,7 +923,9 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
                       T* d_log_abs_c,
                       T* d_grad_c,
                       T* d_lap_c,
-                      const T* d_metric_c) const;
+                      const T* d_metric_c,
+                      TapeLevel record_level = TapeLevel::kNone,
+                      std::size_t offset = 0) const;
 
   void eval_param_grad_chunk(CudaContext& ctx,
                              std::size_t B_c,
@@ -798,7 +937,10 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
                              DeviceMatrixView<T> d_spring_O_c,
                              DeviceKfacStats<T>* kfac_stats,
                              T* d_sign_c,
-                             T* d_log_abs_c) const;
+                             T* d_log_abs_c,
+                             TapeLevel reuse_level = TapeLevel::kNone,
+                             std::size_t offset = 0,
+                             const FirCsrChunk* cached_csr = nullptr) const;
 
   double eval_orbitals_mse_grad_chunk(CudaContext& ctx,
                                       std::size_t B_c,
@@ -827,7 +969,8 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
   DeviceBuffer<T> d_spins_;
   DeviceBuffer<T> d_z_scales_;
   DeviceBuffer<int> d_overflow_flag_;
-  mutable int* h_overflow_flag_ = nullptr;
+  mutable DeviceBuffer<int> d_chunk_overflow_flags_;
+  mutable PinnedHostBuffer<int> h_chunk_overflow_flags_;
   mutable std::uint64_t overflow_fallback_count_ = 0;
 
   // Persistent multi-bucket zero-copy CUDA Graph cache for fixed-cap `eval_log_psi_chunk`:
@@ -848,7 +991,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
     std::size_t state = 0;
     double scale = 0.0;
     std::uint64_t last_use = 0;
-    DeviceArena arena;  ///< Lazily grown on first (uncaptured) bucket use; no eager 64 MiB per bucket.
+    std::unique_ptr<DeviceArena> arena;  ///< Lazily allocated & releasable on invalidation / VRAM pressure.
     DeviceBuffer<T> staging_R;
     DeviceBuffer<T> staging_sign;
     DeviceBuffer<T> staging_log;
@@ -870,10 +1013,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
   mutable std::size_t val_grad_graph_bc_ = 0;
   mutable std::size_t val_grad_graph_state_ = 0;
   mutable double val_grad_graph_scale_ = 0.0;
-  mutable DeviceArena val_grad_graph_arena_;
-  /// Set when an overflow fallback expanded runtime caps inside `walker_chunks`; consumed after it
-  /// returns to reset the walker-bytes calibration (which `walker_chunks` would otherwise re-max).
-  mutable bool caps_expanded_pending_ = false;
+  mutable std::unique_ptr<DeviceArena> val_grad_graph_arena_;
 };
 
 }  // namespace ferminet::cuda
