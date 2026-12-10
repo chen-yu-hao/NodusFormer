@@ -454,6 +454,71 @@ void test_nodusformer_gpu_kfac_and_spring() {
   }
 }
 
+void test_nodusformer_ekspring_semh_and_ema() {
+  std::printf("\n[9] NodusFormer GPU EK-SPRING v2 (r<B & r==B) + SE-MH + UNR-GHMC + GPU EMA\n");
+  for (auto prec : {cuda::CudaPrecision::kFp32, cuda::CudaPrecision::kFp64}) {
+    for (int variant = 0; variant < 2; ++variant) {
+      // variant 0: r < B (B=64, r=32) + UNR-GHMC + OOS + Geodesic + GPU EMA
+      // variant 1: r == B (B=32, r=32) + SE-MH (fast GPU single-electron) + Geodesic + GPU EMA
+      opt::FermiNetConfig c = opt::presets::make_atom("Be");
+      opt::presets::apply_nodusformer_preset(c);
+      c.batch_size = (variant == 0) ? 64 : 32;
+      c.network.determinants = 4;
+      c.network.nodusformer.num_layers = 2;
+      c.network.nodusformer.embed_dim = 64;
+      c.network.nodusformer.num_heads = 4;
+      c.network.nodusformer.heads_dim = 16;
+      c.network.nodusformer.qk_dim = 8;
+      c.network.nodusformer.mlp_hidden_dims = {64};
+      c.network.nodusformer.dense_steps = {1};
+      c.network.nodusformer.lowrank_rank = 8;
+      c.network.nodusformer.pair_jastrow_ctx_dim = 8;
+      c.network.nodusformer.pair_jastrow_hidden_dim = 16;
+      c.pretrain.method = "none";
+      c.mcmc.kernel = (variant == 0) ? "unr_ghmc" : "single_electron";
+      c.mcmc.steps = (variant == 0) ? 5 : 1;
+      c.mcmc.single_electron_steps = 1;
+      c.mcmc.mtm_trials = 1;
+      c.mcmc.burn_in = 0;
+      c.optim.optimizer = "ekspring";
+      c.optim.iterations = 6;
+      c.optim.ema_decay = 0.9;
+      c.optim.lr = {0.02, 1.0, 1000.0};
+      c.optim.ekspring.subsample_size = 32;
+      c.optim.ekspring.use_ekfac = true;
+      c.optim.ekspring.ekfac_mode = opt::EkfacMode::TraceMatched;
+      c.optim.ekspring.use_pi_damping = true;
+      c.optim.ekspring.use_oos_trust_region = true;
+      c.optim.ekspring.use_geodesic = true;
+      c.optim.ekspring.geodesic_warmup_steps = 1;
+      c.optim.ekspring.eig_update_every = 3;
+      c.sync_subconfigs();
+
+      cuda::CudaTrainerRunner tr(c, make_gpu_opts(prec, 101 + variant));
+      const auto hist = tr.run(6);
+      CHECK(hist.size() == 6 && hist.back().finite,
+            "NodusFormer EK-SPRING v2 variant=%d [%s] produced non-finite stats",
+            variant, cuda::cuda_precision_name(prec));
+      const auto& ema = tr.ema_params();
+      CHECK(ema.size() == tr.num_params(),
+            "GPU EMA param size mismatch (%zu vs %zu)", ema.size(), tr.num_params());
+      bool ema_fin = true;
+      for (double v : ema) {
+        if (!std::isfinite(v)) {
+          ema_fin = false;
+          break;
+        }
+      }
+      CHECK(ema_fin, "GPU EMA params contain non-finite entries");
+      std::printf("  Be NodusFormer EK-SPRING v2 (%s, %s) [%s]: E=%.5f Ha, pmove=%.3f, ema=%zu\n",
+                  (variant == 0) ? "r<B UNR-GHMC" : "r==B SE-MH",
+                  (variant == 0) ? "B=64,r=32" : "B=32,r=32",
+                  cuda::cuda_precision_name(prec), hist.back().energy, hist.back().pmove,
+                  ema.size());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +536,7 @@ int main() {
     test_ch4_and_c2h4_b4096_fp32();
     test_he_ekspring_kspring_and_ghmc();
     test_nodusformer_gpu_kfac_and_spring();
+    test_nodusformer_ekspring_semh_and_ema();
 
     if (g_fail == 0) {
       std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");

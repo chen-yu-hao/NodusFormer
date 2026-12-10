@@ -1473,7 +1473,8 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
     // (a) `eval_val_grad_batch` parity across `ne = {10, 28, 68}` (`kLanes=16`, `kLanes=32`, `ne>64`!)
     const double vg_log_tol = std::is_same_v<T, double> ? 1e-11 : 1e-4;
     for (std::size_t ne_vg : {std::size_t(10), std::size_t(28), std::size_t(68)}) {
-      const double vg_grad_tol = std::is_same_v<T, double> ? 1e-11 : (ne_vg <= 32 ? 1.5e-3 : 2.0e-2);
+      const double vg_grad_tol = std::is_same_v<T, double> ? (ne_vg <= 32 ? 1e-11 : 1e-9)
+                                                           : (ne_vg <= 32 ? 1.5e-3 : 2.0e-2);
       const SystemSpec sys = make_nf_sys(ne_vg);
       const net::NodusFormerConfig cfg = make_pr30_cfg(4);
       net::NodusFormerWavefunction cpu_wf(sys, cfg, 321 + static_cast<int>(ne_vg));

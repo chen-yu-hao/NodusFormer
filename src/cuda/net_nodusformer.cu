@@ -6793,7 +6793,7 @@ GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefu
 
   {
     const std::size_t d_a_cfg = lay_.many_body_dim;
-    if (d_a_cfg >= 128 && ne >= 2) {
+    if (d_a_cfg >= 128 && ne >= 2 && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx)) {
       // Balance VRAM safety (~180 MiB a_tm cap -> zero OOM even at B=1024 on 22 GiB GPUs) with
       // full SM saturation in Slater (`B_c * k_tot >= SM_count`) & 1e MLP (`B_c * 5 * ne >= 2048`)!
       const std::size_t bytes_per_walker_a = ne * (3 * ne + 2) * d_a_cfg * sizeof(T);
@@ -6940,6 +6940,9 @@ template <typename T>
 GpuNodusFormer<T>::~GpuNodusFormer() {
   invalidate_log_psi_graphs();
   destroy_jet_graphs(this);
+  if (d_params_.data() != nullptr) {
+    nf_se::evict_se_cache_for_params<T>(d_params_.data());
+  }
 }
 
 template <typename T>
@@ -9360,7 +9363,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       use_token_major_a && dense_steps_valid && (lay_.dense_steps[0] == 1) && (H == 4) &&
       (cfg_.qk_dim == 8) && (cfg_.heads_dim == 64) && (d_a == 256) && (ne >= 8) && (B_c <= 65535) &&
       (nf_attn_fast::compact_c256_attn_smem_bytes<T>(ne) <= max_smem) &&
-      (nf_attn_fast::can_use_exact_tc_c256<T>(ctx) || (32 * 256 * sizeof(T) <= max_smem));
+      nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
   const bool use_tc_c256 =
       use_factored_l0_d0_c256 && nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
   const bool use_fp64_large_rank16 =
@@ -10502,7 +10505,7 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
   std::size_t chunk = this->jet_chunk_size_;
   // Keep `a_tm` L2-resident on wide `d_a >= 128` networks EVEN when caller (`GpuTrainer`) raises
   // `jet_chunk_size_` via `set_chunk_sizes(...)` — prevents 10x L2 thrashing!
-  if (lay_.many_body_dim >= 128 && ne >= 8) {
+  if (lay_.many_body_dim >= 128 && ne >= 8 && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx)) {
     int dev = 0;
     int l2_int = 0;
     (void)cudaGetDevice(&dev);
