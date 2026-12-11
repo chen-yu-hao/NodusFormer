@@ -512,6 +512,19 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     throw std::invalid_argument(
         "network.jastrow='spatial_ee' is not supported with NodusFormer; use 'simple_ee' or 'none'");
   }
+  if (is_nodusformer_cfg) {
+    const auto& nf = network.nodusformer;
+    if (!eq_ci(nf.attn_mode, "dense_q") && !eq_ci(nf.attn_mode, "dense_v") &&
+        !eq_ci(nf.attn_mode, "hybrid")) {
+      throw std::invalid_argument(
+          "network.nodusformer.attn_mode must be 'dense_q', 'dense_v', or 'hybrid'; got '" +
+          nf.attn_mode + "'");
+    }
+    if (!std::isfinite(nf.envelope_sigma_min) || nf.envelope_sigma_min < 0.0) {
+      throw std::invalid_argument(
+          "network.nodusformer.envelope_sigma_min must be finite and >= 0");
+    }
+  }
   if (is_fir_nodusformer_cfg) {
     if (system.ndim != 3 || system.pbc_lattice.enabled) {
       throw std::invalid_argument(
@@ -1229,6 +1242,15 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.nodusformer.pair_jastrow_hidden_dim") cfg.network.nodusformer.pair_jastrow_hidden_dim = as_int();
   else if (key == "network.nodusformer.pair_jastrow_scale") cfg.network.nodusformer.pair_jastrow_scale = as_dbl();
   else if (key == "network.nodusformer.pair_jastrow_r0") cfg.network.nodusformer.pair_jastrow_r0 = as_dbl();
+  else if (key == "network.nodusformer.attn_mode") {
+    std::string mode = raw_val;
+    std::transform(mode.begin(), mode.end(), mode.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    cfg.network.nodusformer.attn_mode = std::move(mode);
+  }
+  else if (key == "network.nodusformer.use_attn_out_proj") cfg.network.nodusformer.use_attn_out_proj = as_bool();
+  else if (key == "network.nodusformer.use_det_weights") cfg.network.nodusformer.use_det_weights = as_bool();
+  else if (key == "network.nodusformer.envelope_sigma_min") cfg.network.nodusformer.envelope_sigma_min = as_dbl();
   else if (key == "network.nodusformer.dense_steps" || key == "network.nodusformer.mlp_hidden_dims") {
     if (key == "network.nodusformer.dense_steps" && raw_val == "null") {
       cfg.network.nodusformer.dense_steps.reset();
@@ -1733,6 +1755,10 @@ std::string FermiNetConfig::to_json() const {
     << ", \"pair_jastrow_hidden_dim\": " << network.nodusformer.pair_jastrow_hidden_dim
     << ", \"pair_jastrow_scale\": " << network.nodusformer.pair_jastrow_scale
     << ", \"pair_jastrow_r0\": " << network.nodusformer.pair_jastrow_r0
+    << ", \"attn_mode\": " << json_escape(network.nodusformer.attn_mode)
+    << ", \"use_attn_out_proj\": " << (network.nodusformer.use_attn_out_proj ? "true" : "false")
+    << ", \"use_det_weights\": " << (network.nodusformer.use_det_weights ? "true" : "false")
+    << ", \"envelope_sigma_min\": " << network.nodusformer.envelope_sigma_min
     << ", \"mlp_hidden_dims\": [";
   for (std::size_t i = 0; i < network.nodusformer.mlp_hidden_dims.size(); ++i) {
     o << (i ? ", " : "") << network.nodusformer.mlp_hidden_dims[i];
