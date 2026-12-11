@@ -645,6 +645,10 @@ void GpuTrainer<T>::build_wavefunction() {
       nf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.nodusformer.pair_jastrow_hidden_dim);
       nf.pair_jastrow_scale = nc.nodusformer.pair_jastrow_scale;
       nf.pair_jastrow_r0 = nc.nodusformer.pair_jastrow_r0;
+      nf.attn_mode = nc.nodusformer.attn_mode;
+      nf.use_attn_out_proj = nc.nodusformer.use_attn_out_proj;
+      nf.use_det_weights = nc.nodusformer.use_det_weights;
+      nf.envelope_sigma_min = nc.nodusformer.envelope_sigma_min;
       auto cpu_nf = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
       cpu_wf_init_ = cpu_nf;
       base_wf_ = std::make_shared<GpuNodusFormer<T>>(ctx_, *cpu_nf);
@@ -1568,25 +1572,32 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
     scf_target_->eval_target_matrices_batch(ctx_, B, d_R_.data(),
                                             na > 0 ? d_ta.data() : nullptr,
                                             nb > 0 ? d_tb.data() : nullptr);
-    const T* ta_use = na > 0 ? d_ta.data() : nullptr;
-    const T* tb_use = nb > 0 ? d_tb.data() : nullptr;
-    if (kdet_scf > 1) {
-      if (na > 0) {
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-            d_ta0.data(), na * na * sizeof(T), d_ta.data(), kdet_scf * na * na * sizeof(T),
-            na * na * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
-        ta_use = d_ta0.data();
+    double loss = 0.0;
+    auto* gnf = dynamic_cast<GpuNodusFormer<T>*>(wf_.get());
+    if (kdet_scf > 1 && wf_->num_states() == 1 && gnf != nullptr) {
+      loss = gnf->eval_orbitals_mse_grad_multidet_batch(
+          ctx_, B, d_R_.data(), kdet_scf, na > 0 ? d_ta.data() : nullptr,
+          nb > 0 ? d_tb.data() : nullptr, d_pgrad.data());
+    } else {
+      const T* ta_use = na > 0 ? d_ta.data() : nullptr;
+      const T* tb_use = nb > 0 ? d_tb.data() : nullptr;
+      if (kdet_scf > 1) {
+        if (na > 0) {
+          FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+              d_ta0.data(), na * na * sizeof(T), d_ta.data(), kdet_scf * na * na * sizeof(T),
+              na * na * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
+          ta_use = d_ta0.data();
+        }
+        if (nb > 0) {
+          FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+              d_tb0.data(), nb * nb * sizeof(T), d_tb.data(), kdet_scf * nb * nb * sizeof(T),
+              nb * nb * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
+          tb_use = d_tb0.data();
+        }
       }
-      if (nb > 0) {
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-            d_tb0.data(), nb * nb * sizeof(T), d_tb.data(), kdet_scf * nb * nb * sizeof(T),
-            nb * nb * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
-        tb_use = d_tb0.data();
-      }
+      loss = wf_->eval_orbitals_mse_grad_batch(ctx_, B, d_R_.data(), ta_use, tb_use,
+                                               d_pgrad.data());
     }
-
-    const double loss = wf_->eval_orbitals_mse_grad_batch(ctx_, B, d_R_.data(), ta_use, tb_use,
-                                                          d_pgrad.data());
     pre_adam.step(ctx_, wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
 
     pre_sstate.invalidate_cache();
