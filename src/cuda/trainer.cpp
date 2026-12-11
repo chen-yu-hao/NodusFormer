@@ -1117,7 +1117,8 @@ void GpuTrainer<T>::build_optimizer() {
   }
   const bool need_ekspring_log_abs =
       (cfg_.system.states < 2) &&
-      (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring") &&
+      (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+       opt_type_ == "adam_ekspring") &&
       oc.ekspring.use_geodesic &&
       (oc.ekspring.geodesic_guard.min_ess > 0.0 || oc.ekspring.geodesic_guard.max_defect > 0.0);
   if ((cfg_.system.states < 2) &&
@@ -2598,7 +2599,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
         hooks.oos_multi_fn = make_multi_log_psi_fn(d_oos_R_.data(), r_oos);
       }
       const bool geo_active =
-          (opt_type_ != "adam_ekspring") && ecfg.use_geodesic &&
+          ecfg.use_geodesic &&
           ekspring_->step_count() >= std::max<std::int64_t>(ecfg.geodesic_warmup_steps, 1);
       if (geo_active) {
         hooks.sub_multi_fn = make_multi_log_psi_fn(d_sub_R_eval, r);

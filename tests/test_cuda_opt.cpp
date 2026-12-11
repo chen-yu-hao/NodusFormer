@@ -1804,22 +1804,26 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
     REQUIRE_TRUE(st_cold.buffer_scale < 0.15,
                  "adam_ekspring progressive gate w_t should stay small in high-SNR cold start");
 
-    // 6b. Late-stage small gradient -> gate w_t rises high (> 0.50), damping rises toward adam_damping
+    // 6b. Late-stage small gradient -> gate w_t rises high (> 0.50), quadratic damping floor ramps
+    //     smoothly from `damping_min` (5e-4) toward `adam_damping` (1e-3).
+    FermiNetConfig late_fcfg = fcfg;
+    late_fcfg.optim.ekspring.damping.damping = 5.0e-4;
+    late_fcfg.optim.ekspring.damping.damping_min = 5.0e-4;
     auto dp_late = up(init_p);
-    GpuEkSpringOptimizer<Scalar> opt_late(fcfg, blocks, P, &ctx, dp_late.data());
+    GpuEkSpringOptimizer<Scalar> opt_late(late_fcfg, blocks, P, &ctx, dp_late.data());
     opt_late.warmup_curvature(ctx, kinputs, true);
     OptimizerStepStats st_late{};
     for (int s = 0; s < 120; ++s) {
       st_late = opt_late.step_progressive_adam(ctx, dp_late.data(), dg_small.data(),
                                                dO.matrix_view(r, P), kinputs, B, -14.6, 0.05,
-                                               fcfg.optim.adam_ekspring);
+                                               late_fcfg.optim.adam_ekspring);
       REQUIRE_TRUE(!st_late.nan_rolled_back && std::isfinite(st_late.step_norm),
                    "adam_ekspring late-stage step non-finite");
     }
     REQUIRE_TRUE(st_late.buffer_scale > 0.50,
                  "adam_ekspring progressive gate w_t should activate in low-SNR late stage");
-    REQUIRE_TRUE(st_late.damping > 1.5e-3,
-                 "adam_ekspring progressive damping should ramp toward adam_damping");
+    REQUIRE_TRUE(st_late.damping > 6.5e-4 && st_late.damping <= 1.05e-3,
+                 "adam_ekspring quadratic damping floor should ramp cleanly toward adam_damping");
 
     // 6c. State download/upload round-trip & NaN rollback guard
     const auto pst = opt_late.download_progressive_adam_state(ctx);
@@ -1867,6 +1871,70 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
     const double ng_tol = std::is_same_v<Scalar, double> ? 1.0e-12 : 1.0e-5;
     REQUIRE_TRUE(max_abs_diff(p_ng_out.data(), p_ek_out.data(), P) < ng_tol,
                  "adam_ekspring q_max=0 must match EK-SPRING v2 step_from_subsample exactly");
+
+    // 6e. In-place `reusable_subsample_scores` bit-exact parity:
+    {
+      auto dp_copy = up(init_p);
+      auto dp_reuse = up(init_p);
+      auto dO_reuse = up(O_sub);
+      GpuEkSpringOptimizer<Scalar> opt_copy(fcfg, blocks, P, &ctx, dp_copy.data());
+      GpuEkSpringOptimizer<Scalar> opt_reuse(fcfg, blocks, P, &ctx, dp_reuse.data());
+      opt_copy.warmup_curvature(ctx, kinputs, true);
+      opt_reuse.warmup_curvature(ctx, kinputs, true);
+      EkSpringStepHooks<Scalar> rhooks{};
+      rhooks.reusable_subsample_scores = dO_reuse.matrix_view(r, P);
+      opt_copy.step_progressive_adam(ctx, dp_copy.data(), dg_small.data(), dO.matrix_view(r, P),
+                                     kinputs, B, -14.6, 0.05, fcfg.optim.adam_ekspring);
+      opt_reuse.step_progressive_adam(ctx, dp_reuse.data(), dg_small.data(),
+                                      dO_reuse.matrix_view(r, P), kinputs, B, -14.6, 0.05,
+                                      fcfg.optim.adam_ekspring, false, 0, {}, rhooks);
+      const auto p_c = download_as_f64(ctx, dp_copy);
+      const auto p_r = download_as_f64(ctx, dp_reuse);
+      REQUIRE_TRUE(max_abs_diff(p_c.data(), p_r.data(), P) == 0.0,
+                   "adam_ekspring in-place reusable_subsample_scores must be bit-exact");
+    }
+
+    // 6f. Progressive geodesic acceleration (`hooks.sub_multi_fn`): activates cleanly at `w_t ~ 0`
+    //     and populates `st.rnc.accel_scale > 0`.
+    {
+      FermiNetConfig geo_fcfg = fcfg;
+      geo_fcfg.optim.ekspring.use_geodesic = true;
+      geo_fcfg.optim.ekspring.geodesic_warmup_steps = 1;
+      geo_fcfg.optim.ekspring.geodesic_guard.min_ess = 0.0;
+      geo_fcfg.optim.ekspring.geodesic_guard.max_defect = 0.0;
+      auto dp_geo = up(init_p);
+      GpuEkSpringOptimizer<Scalar> opt_geo(geo_fcfg, blocks, P, &ctx, dp_geo.data());
+      opt_geo.warmup_curvature(ctx, kinputs, true);
+      // Simple quadratic log|psi(theta)|_i = 0.5 * c_i * ||theta||^2 so bilinear 2nd deriv != 0:
+      EkSpringStepHooks<Scalar> ghooks{};
+      ghooks.sub_multi_fn = [P, r](CudaContext& c, std::size_t npts,
+                                   const Scalar* const* p_list, Scalar* const* lp_list) {
+        std::vector<Scalar> hp(P), hlp(r);
+        for (std::size_t k = 0; k < npts; ++k) {
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), p_list[k], P * sizeof(Scalar),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          double norm2 = 0.0;
+          for (std::size_t j = 0; j < P; ++j) norm2 += static_cast<double>(hp[j]) * hp[j];
+          for (std::size_t i = 0; i < r; ++i) {
+            hlp[i] = static_cast<Scalar>(0.01 * static_cast<double>(i + 1) * norm2);
+          }
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(lp_list[k], hlp.data(), r * sizeof(Scalar),
+                                              cudaMemcpyHostToDevice, c.stream()));
+        }
+      };
+      // Step 0 seeds `d_velocity_`; step 1 runs geodesic acceleration at low `w_t` (`dg_large`):
+      opt_geo.step_progressive_adam(ctx, dp_geo.data(), dg_large.data(), dO.matrix_view(r, P),
+                                    kinputs, B, -14.0, 50.0, geo_fcfg.optim.adam_ekspring, false,
+                                    0, {}, ghooks);
+      const auto st_g1 = opt_geo.step_progressive_adam(
+          ctx, dp_geo.data(), dg_large.data(), dO.matrix_view(r, P), kinputs, B, -14.0, 50.0,
+          geo_fcfg.optim.adam_ekspring, false, 0, {}, ghooks);
+      REQUIRE_TRUE(!st_g1.nan_rolled_back && std::isfinite(st_g1.step_norm),
+                   "adam_ekspring geodesic step non-finite");
+      REQUIRE_TRUE(st_g1.rnc.accel_scale > 0.5,
+                   "adam_ekspring geodesic acceleration must activate cleanly when w_t is small");
+    }
   };
 
   run_all(double(0));

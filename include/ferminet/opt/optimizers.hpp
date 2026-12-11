@@ -702,9 +702,9 @@ struct AdamEkSpringConfig {
   double b2 = 0.99;               ///< Second-moment EMA decay on `p_hat^2`
   double eps_rel = 1.0e-3;        ///< Scale-invariant relative floor on `sqrt(v_hat_j / v_bar)`
   double q_max = 0.5;             ///< Max Adam exponent (`0` = exact EK-SPRING v2, `0.5` = full Adam)
-  double rho_0 = 0.12;            ///< Dimensionless FS trust-region threshold `r_ek / sqrt(nc_max)`
+  double rho_0 = 0.065;           ///< Dimensionless FS trust-region threshold `r_ek / sqrt(nc_max)`
   double rho_ema_decay = 0.90;    ///< EMA smoothing for dimensionless utilization `rho_t`
-  double adam_damping = 3.0e-3;   ///< Target damping floor as `w_t -> 1` (suppresses nullspace noise)
+  double adam_damping = 1.0e-3;   ///< Target damping floor as `w_t -> 1` (ramped as `w_t^2`)
   double fs_scale = 1.4;          ///< Target FS radius multiplier on `r_ek` as `w_t -> 1`
   double oos_fs_scale_adam = 1.2; ///< OOS empirical FS guard multiplier as `w_t -> 1`
   bool progressive = true;        ///< `true`: auto `w_t in [0, 1]`; `false`: fixed `w_t = 1 - b2^k`
