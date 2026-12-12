@@ -2244,6 +2244,11 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
           ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
       verify_multiref_case<float>(ctx, o3_24e, local, 2, 2e-4, 2e-3, "O3-local-R16-F32",
                                   true, true);
+      // Unequal spin sectors and a partial 64-row tile in both sectors.
+      auto ion = o3_24e;
+      ion.nspins = {12, 11};
+      verify_multiref_case<float>(ctx, ion, local, 3, 2e-4, 2e-3, "O3+-23e-structured-F32",
+                                  true, true);
     }
     verify_multiref_se_cache<double>(ctx, o3_24e, local, "O3-local-R16-F64");
     verify_multiref_se_cache<float>(ctx, o3_24e, local, "O3-local-R16-F32");

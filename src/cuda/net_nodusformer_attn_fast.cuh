@@ -10472,6 +10472,14 @@ inline void launch_sparse_qk_compact_l0_wo_c256(CudaContext& ctx,
   }
 }
 
+// Projected local derivatives have only three axes per electron. The global
+// Jacobian is represented by per-head bases and scalar attention coefficients.
+template <typename T>
+struct ProjectedV {
+  const T *s, *gamma, *norm, *alpha;
+  const T *value, *lap, *v, *dv, *o, *diagonal;
+};
+
 template <typename T>
 inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
                                                        std::size_t B_c,
@@ -10480,10 +10488,10 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
                                                        const T* w_o0,
                                                        const T* norm0_scale_opt,
                                                        const T* vwa0,
-                                                       T* v_a_tm_out) {
+                                                       T* v_a_tm_out,
+                                                       ProjectedV<T>* factors) {
   DeviceArenaScope tmp_scope(ctx.arena());
   const std::size_t D = 3 * ne;
-  const std::size_t n_pl = D + 2;
   const std::size_t bn = B_c * ne;
   const std::size_t bd = B_c * D;
 
@@ -10495,12 +10503,13 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
   blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 256, 256, 256, T(1),
                 w_o0, 256, w_v0_sc, 256, T(0), M0, 256);
 
-  T* V0M = ctx.arena().alloc<T>(4 * bn * 256);
-  T* DV0M = ctx.arena().alloc<T>(4 * bd * 256);
-  T* O0M = ctx.arena().alloc<T>(4 * bn * 256);
-  T* D0M = ctx.arena().alloc<T>(4 * bd * 256);
-  T* v0_val = ctx.arena().alloc<T>(bn * 256);
-  T* v0_lap = ctx.arena().alloc<T>(bn * 256);
+  // Reuse the caller's projection scratch for 34 planes, live through S @ V.
+  T* V0M = factors ? v_a_tm_out : ctx.arena().alloc<T>(34 * bn * 256);
+  T* DV0M = V0M + 4 * bn * 256;
+  T* O0M = DV0M + 4 * bd * 256;
+  T* D0M = O0M + 4 * bn * 256;
+  T* v0_val = D0M + 4 * bd * 256;
+  T* v0_lap = v0_val + bn * 256;
 
   blas::gemm_strided_batched<T>(
       ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, bn, 256, 64, T(1), l0.v0_hm, 64,
@@ -10520,6 +10529,12 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
       static_cast<long long>(bd * 256), 4);
   project_jet_planes(ctx, B_c, ne, l0.y0_val, vwa0, v0_val);
   project_jet_planes(ctx, B_c, ne, l0.y0_lap, vwa0, v0_lap);
+
+  if (factors) {
+    *factors = {l0.s0, l0.gamma0, l0.s0_val, l0.alpha0,
+                v0_val, v0_lap, V0M, DV0M, O0M, D0M};
+    return;
+  }
 
   detail_attn::assemble_l0_proj_compact_c256_kernel<T>
       <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
@@ -12536,28 +12551,29 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_3xfp16_v2_kerne
     auto* sYhi = reinterpret_cast<__half(*)[256]>(sm_raw);
     auto* sYlo = reinterpret_cast<__half(*)[256]>(sm_raw + 16384);
 
-    if constexpr (OutMode == 1) {
-      // Fused `W_qa[d+1]` (`32` cols -> `q_tm_next`), 8 active warps (`16x8` each -> 8 regs, 0 spills!)
-      // + 3-stage `cp.async` (`6 KB` W SMEM!)
-      auto* sWhi = reinterpret_cast<__half(*)[32][16]>(sm_raw + 32768);
-      auto* sWlo = reinterpret_cast<__half(*)[32][16]>(sm_raw + 32768 + 3 * 1024);
-      const __half* W_hi = W_ep0_hi;
-      const __half* W_lo = W_ep0_lo;
-      const float* scW = scaleW0;
-      const int m_w = wid >> 2;  // 0..1 for wid < 8 -> 16 rows
-      const int n_w = wid & 3;   // 0..3 -> 8 cols
+    if (OutMode == 1 || (OutMode == 3 && ep_cols == 64)) {
+      // Project the live derivative tile directly to Q or the spin-resolved low-rank orbitals.
+      constexpr int cols = OutMode == 1 ? 32 : 64;
+      auto* sWhi = reinterpret_cast<__half(*)[cols][16]>(sm_raw + 32768);
+      auto* sWlo = reinterpret_cast<__half(*)[cols][16]>(sm_raw + 32768 + 3 * cols * 32);
+      const bool second = OutMode == 3 && is_ch1;
+      const __half* W_hi = second ? W_ep1_hi : W_ep0_hi;
+      const __half* W_lo = second ? W_ep1_lo : W_ep0_lo;
+      const float* scW = second ? scaleW1 : scaleW0;
+      const int m_w = wid / (cols / 8);
+      const int n_w = wid % (cols / 8);
       const int ldm_y_row = m_w * 16 + (lane & 15);
       const int ldm_y_c16 = (lane >> 4);
-      const int wr_q = (tid & 63) >> 1;  // 0..31
+      const int wr_q = (tid % (2 * cols)) >> 1;
       const int wc_q = tid & 1;
       const int w_swz_q = (wc_q ^ ((wr_q >> 2) & 1)) << 3;
 
       auto load_wq = [&](int ks, int st) {
         const int k0 = ks * 16;
-        if (tid < 64) {
+        if (tid < 2 * cols) {
           cp_async_cg_16_z(&sWhi[st][wr_q][w_swz_q],
                            W_hi + static_cast<std::size_t>(wr_q) * 256 + k0 + (wc_q << 3), true);
-        } else if (tid < 128) {
+        } else if (tid < 4 * cols) {
           cp_async_cg_16_z(&sWlo[st][wr_q][w_swz_q],
                            W_lo + static_cast<std::size_t>(wr_q) * 256 + k0 + (wc_q << 3), true);
         }
@@ -12607,7 +12623,7 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_3xfp16_v2_kerne
           else cp_async_wait<0>();
           __syncthreads();
           if (ks + 2 < 16) load_wq(ks + 2, (ks + 2) % 3);
-          if (wid < 8) {
+          if (wid < cols / 4) {
             const int yc_swz = (((ks * 2) + ldm_y_c16) ^ (ldm_y_row & 3)) << 3;
             uint32_t yh0, yh1, yh2, yh3, yl0, yl1, yl2, yl3;
             ldmatrix_x4(yh0, yh1, yh2, yh3, &sYhi[ldm_y_row][yc_swz]);
@@ -12625,7 +12641,7 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_3xfp16_v2_kerne
                                  plo[0], plo[1], plo[2], plo[3]);
           }
         }
-        if (wid < 8) {
+        if (wid < cols / 4) {
           const int pr0_sub = m_w * 16 + gid;
           const int pr1_sub = pr0_sub + 8;
           const uint32_t pu0 = local_bm + static_cast<uint32_t>(half_id * 32 + pr0_sub);
@@ -12638,8 +12654,10 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_3xfp16_v2_kerne
           if (pu0 < M_ch) {
             const uint32_t pt = pu0 / D, pec = pu0 - pt * D;
             const uint32_t pb = pt / ns_ch, pil = pt - pb * ns_ch;
-            const std::size_t ptok = static_cast<std::size_t>(pb) * ne + (s0_ch + pil);
-            float* dst0 = ep_out + (ptok * n_pl + (1u + pec)) * 32 + pcol;
+            const std::size_t row = OutMode == 1
+                ? (static_cast<std::size_t>(pb) * ne + s0_ch + pil) * n_pl + 1u + pec
+                : (s0_ch * B_c + pb * ns_ch) * n_pl + (1u + pec) * ns_ch + pil;
+            float* dst0 = ep_out + row * cols + pcol;
             *reinterpret_cast<float2*>(dst0) =
                 make_float2(fmaf(plo[0], kInv2048, phi[0]) * (psy0 * sw0),
                             fmaf(plo[1], kInv2048, phi[1]) * (psy0 * sw1));
@@ -12647,8 +12665,10 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_3xfp16_v2_kerne
           if (pu1 < M_ch) {
             const uint32_t pt = pu1 / D, pec = pu1 - pt * D;
             const uint32_t pb = pt / ns_ch, pil = pt - pb * ns_ch;
-            const std::size_t ptok = static_cast<std::size_t>(pb) * ne + (s0_ch + pil);
-            float* dst1 = ep_out + (ptok * n_pl + (1u + pec)) * 32 + pcol;
+            const std::size_t row = OutMode == 1
+                ? (static_cast<std::size_t>(pb) * ne + s0_ch + pil) * n_pl + 1u + pec
+                : (s0_ch * B_c + pb * ns_ch) * n_pl + (1u + pec) * ns_ch + pil;
+            float* dst1 = ep_out + row * cols + pcol;
             *reinterpret_cast<float2*>(dst1) =
                 make_float2(fmaf(plo[2], kInv2048, phi[2]) * (psy1 * sw0),
                             fmaf(plo[3], kInv2048, phi[3]) * (psy1 * sw1));
@@ -14934,7 +14954,8 @@ __global__ __launch_bounds__(256) void dense_v_tm_val_lap_add_c256_kernel(
     ConstDeviceJetView<float> v_5p,
     float* __restrict__ v_val_out,
     float* __restrict__ v_lap_out,
-    float* __restrict__ saved_v_val) {
+    float* __restrict__ saved_v_val,
+    const float* projected_lap) {
   const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
   if (tok >= B_c * ne) return;
   const std::size_t b = tok / ne;
@@ -14942,9 +14963,10 @@ __global__ __launch_bounds__(256) void dense_v_tm_val_lap_add_c256_kernel(
   const std::size_t D = 3 * ne;
   const std::size_t n_pl = D + 2;
   const int c = static_cast<int>(threadIdx.x);
-  const float vv = __ldg(v_a_tm + (tok * n_pl + 0) * 256 + c) + __ldg(v_5p.val_ptr(b) + j * 256 + c);
-  const float vl =
-      __ldg(v_a_tm + (tok * n_pl + D + 1) * 256 + c) + __ldg(v_5p.lap_ptr(b) + j * 256 + c);
+  const auto row = projected_lap ? tok : tok * n_pl;
+  const float vv = __ldg(v_a_tm + row * 256 + c) + __ldg(v_5p.val_ptr(b) + j * 256 + c);
+  const float* lap = projected_lap ? projected_lap : v_a_tm + (D + 1) * 256;
+  const float vl = __ldg(lap + row * 256 + c) + __ldg(v_5p.lap_ptr(b) + j * 256 + c);
   v_val_out[tok * 256 + c] = vv;
   v_lap_out[tok * 256 + c] = vl;
   if (saved_v_val != nullptr) saved_v_val[tok * 256 + c] = vv;
@@ -14996,7 +15018,7 @@ __global__ __launch_bounds__(256) void dense_v_tm_val_base_c256_kernel(
   if (saved_attn_out != nullptr) saved_attn_out[tok * 256 + c] = ov;
 }
 
-template <int MAX_NE, bool HasOutProj>
+template <int MAX_NE, bool HasOutProj, bool Factored = false>
 __global__ __launch_bounds__(128, 4) void dense_v_fused_sv_grad_encode_c256_f2_kernel(
     std::size_t B_c,
     std::size_t ne,
@@ -15015,7 +15037,8 @@ __global__ __launch_bounds__(128, 4) void dense_v_fused_sv_grad_encode_c256_f2_k
     float* __restrict__ a_tm,
     __half* __restrict__ enc_hi,
     __half* __restrict__ enc_lo,
-    float* __restrict__ enc_sc) {
+    float* __restrict__ enc_sc,
+    ProjectedV<float> f = {}) {
   const std::size_t D = 3 * ne;
   const std::size_t n_pl = D + 2;
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
@@ -15066,8 +15089,37 @@ __global__ __launch_bounds__(128, 4) void dense_v_fused_sv_grad_encode_c256_f2_k
 #pragma unroll
   for (int j = 0; j < MAX_NE; ++j) {
     if (j < ne_i) {
-      float2 v = __ldg(
-          reinterpret_cast<const float2*>(v_a_tm + base_v + static_cast<std::size_t>(j) * stride_v));
+      float2 v{};
+      if constexpr (Factored) {
+        const auto tok = b * ne + j;
+        const auto ch = tok * 256 + c0;
+        const float4 s4 = __ldg(reinterpret_cast<const float4*>(f.s) + tok * ne + e);
+        const float4 g4 = __ldg(reinterpret_cast<const float4*>(f.gamma) + tok * D + ec);
+        const float s[4] = {s4.x, s4.y, s4.z, s4.w};
+        const float g[4] = {g4.x, g4.y, g4.z, g4.w};
+#pragma unroll
+        for (int h0 = 0; h0 < 4; ++h0) {
+          const auto src = (h0 * B_c + b) * ne;
+          const auto dc = (3 * src + ec) * 256 + c0;
+          const float2 a = __ldg(reinterpret_cast<const float2*>(f.v + (src + e) * 256 + c0));
+          const float2 o = __ldg(reinterpret_cast<const float2*>(f.o + (src + j) * 256 + c0));
+          const float2 dv = __ldg(reinterpret_cast<const float2*>(f.dv + dc));
+          v.x = fmaf(s[h0], dv.x, fmaf(g[h0], a.x - o.x, v.x));
+          v.y = fmaf(s[h0], dv.y, fmaf(g[h0], a.y - o.y, v.y));
+          if (j == e_i) {
+            const float2 diag = __ldg(reinterpret_cast<const float2*>(f.diagonal + dc));
+            v.x += diag.x;
+            v.y += diag.y;
+          }
+        }
+        const float sv = f.norm[tok];
+        const float sal = sv * f.alpha[tok * D + ec];
+        const float2 y = __ldg(reinterpret_cast<const float2*>(f.value + ch));
+        v.x = fmaf(-sal, y.x, sv * v.x);
+        v.y = fmaf(-sal, y.y, sv * v.y);
+      } else {
+        v = __ldg(reinterpret_cast<const float2*>(v_a_tm + base_v + j * stride_v));
+      }
       if (j == e_i) {
         v.x += v5.x;
         v.y += v5.y;
@@ -15518,7 +15570,8 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
   const std::size_t M_grad = bn * D;
   const bool use_norm = (norm_scale_opt != nullptr);
   const bool fuse_olr = std::is_same_v<T, float> && (p_raw_tm_out != nullptr) &&
-                        (w_olr0_opt != nullptr) && (n_olr >= 128) && ((n_olr % 128) == 0);
+                        (w_olr0_opt != nullptr) &&
+                        (n_olr == 64 || (n_olr >= 128 && n_olr % 128 == 0));
   const bool fuse_wqa = std::is_same_v<T, float> && (!fuse_olr) && (w_qa_next_opt != nullptr) &&
                         (q_tm_next_out != nullptr);
   const bool fuse_vwa = std::is_same_v<T, float> && (!fuse_olr) && (!fuse_wqa) &&
@@ -15748,9 +15801,12 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
         detail_tc::pack_y_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128, 0,
                                                 ctx.stream()>>>(B_c, ne, ns_c, s0_c, y_val_lap,
                                                                 y_ch);
-        blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
-                          B_c * 2 * ns_c, n_olr, 256, 1.0f, y_ch, 256, w_c, n_olr, 0.0f, p_ch_vl,
-                          n_olr);
+        if (n_olr != 64 ||
+            !linear_tc_c256<float>(ctx, B_c * 2 * ns_c, n_olr, y_ch, w_c, n_olr, p_ch_vl)) {
+          blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
+                            B_c * 2 * ns_c, n_olr, 256, 1.0f, y_ch, 256, w_c, n_olr, 0.0f, p_ch_vl,
+                            n_olr);
+        }
         detail_tc::scatter_p_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128,
                                                    0, ctx.stream()>>>(
             B_c, D, ns_c, n_olr, p_ch_vl, b_c, p_raw_tm_out + s0_c * B_c * n_pl * n_olr);
@@ -15832,7 +15888,8 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
     T* saved_attended,
     T* saved_tanh,
     T* saved_pre,
-    T* saved_post) {
+    T* saved_post,
+    const ProjectedV<T>& factors) {
   if (!can_use_exact_tc_c256<T>(ctx) || H * hd != 256) return false;
   const std::size_t D = 3 * ne;
   const std::size_t n_pl = D + 2;
@@ -15857,7 +15914,8 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
       float* v_lap = ctx.arena().alloc<float>(bn * 256);
       detail_dense_v::dense_v_tm_val_lap_add_c256_kernel<<<static_cast<unsigned int>(bn), 256, 0,
                                                            ctx.stream()>>>(
-          B_c, ne, v_a_and_sv_scratch, v_5p, v_val, v_lap, saved_v_val);
+          B_c, ne, factors.value ? factors.value : v_a_and_sv_scratch, v_5p, v_val, v_lap,
+          saved_v_val, factors.lap);
 
       float* o_vl = ctx.arena().alloc<float>(2 * bn * 256);
       float* o_val = o_vl;
@@ -15892,7 +15950,12 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
                 v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc);
       };
       const bool has_wo = (w_o_opt != nullptr);
-      if (ne <= 16 && (hd & 1) == 0) {
+      if (factors.value) {
+        detail_dense_v::dense_v_fused_sv_grad_encode_c256_f2_kernel<24, true, true>
+            <<<sv_grid, 128, sv_smem, ctx.stream()>>>(
+                B_c, ne, ns_eff0, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, nullptr, v_5p,
+                v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc, factors);
+      } else if (ne <= 16 && (hd & 1) == 0) {
         if (has_wo) launch_sv_f2(std::integral_constant<int, 16>{}, std::true_type{});
         else launch_sv_f2(std::integral_constant<int, 16>{}, std::false_type{});
       } else if (ne <= 24 && (hd & 1) == 0) {
