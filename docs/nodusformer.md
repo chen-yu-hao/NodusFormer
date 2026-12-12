@@ -76,8 +76,9 @@ continues to use batched cuSOLVER.
 CUDA single-electron trials support dense-V and hybrid attention, output
 projections, centered determinant weights and smooth isotropic sigma floors.
 Only one-electron rows are reused; the many-body part of V is refreshed for
-all electrons. Below 1024 walkers the multireference path defaults to full
-forward evaluation. For a matched comparison use `FERMINET_SE_FULL_FORWARD=1`
+all electrons. The default multireference cache threshold is 1024 walkers.
+On NVIDIA L4, FP32 hybrid batches with at least three trials per walker
+use the cache from 128 walkers. For a matched comparison use `FERMINET_SE_FULL_FORWARD=1`
 (full) or `0` (incremental when safe). This keeps the same proposals and
 acceptance rule. FP32 dense-V with rank at least half the electron count,
 unnormalized small Slaters and insufficient shared memory still use the
