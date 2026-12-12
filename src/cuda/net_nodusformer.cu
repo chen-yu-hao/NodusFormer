@@ -10142,7 +10142,8 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                 d_spins_.data(), d_metric_c, feat_5p, ae_loc_5p, rae_loc_5p);
         if (record) save_plane(ctx, tape_.features, offset, feat_5p);
         if (any_dense_v && use_tc_c256_general && d_in < 32 && d_g == 256 &&
-            std::is_same_v<T, float> && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx)) {
+            std::is_same_v<T, float> && (ctx.props().major > 8 ||
+                                        nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx))) {
           nf_attn_fast::project_jet_planes(ctx, B_c, 5 * ne, feat_5p.data(), P + lay_.embed.off_w,
                                            g0_5p.data(), d_in, d_g);
         } else {

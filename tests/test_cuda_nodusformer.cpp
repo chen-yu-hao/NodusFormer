@@ -2355,7 +2355,7 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
 
 }  // namespace
 
-static void benchmark_o3_jet(CudaContext& ctx) {
+static void run_o3_jet(CudaContext& ctx, bool benchmark) {
   SystemSpec sys;
   sys.ndim = 3;
   sys.atoms = {Atom("O", 8, {0.0, 0.0, 0.0}), Atom("O", 8, {2.054, 0.0, 1.258}),
@@ -2373,7 +2373,7 @@ static void benchmark_o3_jet(CudaContext& ctx) {
   NodusFormerWavefunction cpu(sys, cfg, 42);
   GpuNodusFormer<float> gpu(ctx, cpu);
   constexpr std::size_t B = 128;
-  if (const char* size = std::getenv("NF_JET_CHUNK")) {
+  if (const char* size = std::getenv("NF_JET_CHUNK"); benchmark && size) {
     gpu.set_chunk_sizes(0, std::stoul(size), 0);
   }
   const auto D = sys.coord_dim();
@@ -2384,6 +2384,29 @@ static void benchmark_o3_jet(CudaContext& ctx) {
     float* y = result.data();
     gpu.eval_jet_batch(ctx, B, r.data(), y, y + B, y + 2 * B, y + (D + 2) * B);
   };
+  if (!benchmark) {
+    // Compare the automatic derivative chunk against the original 16-walker projection.
+    // Exercise calibration, capture and replay before changing the chunk cap.
+    for (int i = 0; i < 3; ++i) run();
+    const auto actual = download_as_double(ctx, result);
+    gpu.set_chunk_sizes(0, 16, 0);
+    run();
+    const auto ref = download_as_double(ctx, result);
+    CHECK_COND(std::equal(ref.begin(), ref.begin() + B, actual.begin()), "O3 Jet signs across chunks");
+    auto relative_l2 = [&](std::size_t first, std::size_t end) {
+      double err = 0.0, norm = 0.0;
+      for (auto i = first; i < end; ++i) {
+        const double delta = actual[i] - ref[i];
+        err += delta * delta;
+        norm += ref[i] * ref[i];
+      }
+      return std::sqrt(err / norm);
+    };
+    CHECK_COND(relative_l2(B, 2 * B) < 1e-4, "O3 Jet log amplitude across chunks");
+    CHECK_COND(relative_l2(2 * B, (D + 2) * B) < 1e-4, "O3 Jet gradient across chunks");
+    CHECK_COND(relative_l2((D + 2) * B, ref.size()) < 1e-4, "O3 Jet Laplacian across chunks");
+    return;
+  }
   for (int i = 0; i < 10; ++i) run();
   cudaEvent_t start, stop;
   FERMINET_CUDA_CHECK(cudaEventCreate(&start));
@@ -2417,7 +2440,7 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::string(argv[1]) == "--bench-o3-jet") {
     CudaContext ctx;
     ctx.set_matmul_precision(ferminet::cuda::MatmulPrecision::kDefaultFp32);
-    benchmark_o3_jet(ctx);
+    run_o3_jet(ctx, true);
     return g_failures ? 1 : 0;
   }
   // Exercise the incremental implementation even for small regression fixtures.
@@ -2427,6 +2450,10 @@ int main(int argc, char** argv) {
     if (std::string(argv[i]) == "--multiref-only") multiref_only = true;
   }
   CudaContext ctx;
+  const auto precision = ctx.matmul_precision();
+  ctx.set_matmul_precision(ferminet::cuda::MatmulPrecision::kDefaultFp32);
+  run_o3_jet(ctx, false);
+  ctx.set_matmul_precision(precision);
   if (multiref_only) {
     verify_multiref_attention_suite(ctx);
     if (g_failures > 0) {
