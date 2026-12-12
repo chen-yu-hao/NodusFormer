@@ -2512,7 +2512,8 @@ void factored_dense_q_bias_attention_jet_fast_coop_wide_kernel(
     DeviceJetView<T> out,
     T* __restrict__ a_tm,
     std::size_t warp_stride,
-    T* __restrict__ saved_probs = nullptr) {
+    T* __restrict__ saved_probs = nullptr,
+    bool overwrite = false) {
   static_assert(kVChunks == 1 || kVChunks == 2);
   constexpr int kVSlab = 32 * kVChunks;
   constexpr int kVShift = (kVChunks == 1) ? 5 : 6;
@@ -2755,7 +2756,7 @@ void factored_dense_q_bias_attention_jet_fast_coop_wide_kernel(
     for (int k = 0; k < kVChunks; ++k) {
       const int d = lane + k * 32;
       if (ExactVFull || d < v_len) {
-        o_val_i[static_cast<std::size_t>(d)] += o_row_r[k];
+        o_val_i[d] = overwrite ? o_row_r[k] : o_val_i[d] + o_row_r[k];
       }
     }
     k_bar_loc += __shfl_xor_sync(kFullMask, k_bar_loc, 16);
@@ -2912,7 +2913,8 @@ void factored_dense_q_bias_attention_jet_fast_coop_wide_kernel(
           T dst_old[kVChunks];
 #pragma unroll
           for (int k = 0; k < kVChunks; ++k) {
-            dst_old[k] = (ExactVFull || (lane + k * 32) < v_len) ? og_ptr[k * 32] : T(0);
+            dst_old[k] = (!overwrite && (ExactVFull || (lane + k * 32) < v_len))
+                             ? og_ptr[k * 32] : T(0);
           }
 
           const T qg_m = __shfl_sync(kFullMask, my_qg, lane_m);
@@ -3124,7 +3126,7 @@ void factored_dense_q_bias_attention_jet_fast_coop_wide_kernel(
     for (int k = 0; k < kVChunks; ++k) {
       const int d = lane + k * 32;
       if (ExactVFull || d < v_len) {
-        T tot = o_lap_i[static_cast<std::size_t>(d)] + lap_acc[k];
+        T tot = overwrite ? lap_acc[k] : o_lap_i[d] + lap_acc[k];
 #pragma unroll
         for (int m = 0; m < kMaxFastQk; ++m) {
           if (ExactQk8 || m < qk_dim) {
@@ -7634,7 +7636,8 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                                                           std::size_t bias_col0,
                                                           T* a_tm,
                                                           bool head_major = false,
-                                                          T* saved_probs = nullptr) {
+                                                          T* saved_probs = nullptr,
+                                                          bool overwrite = false) {
   if (B_c == 0 || ne == 0 || H == 0 || qk_dim == 0 || v_dim == 0) return;
   const unsigned int i_blocks =
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -7646,7 +7649,16 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
       std::max(default_smem, ctx.props().shared_mem_per_block_optin);
   const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
 
+  // Narrow and generic kernels add a residual; only the wide kernel can
+  // write a projected attention Jet directly without first clearing all D+2 planes.
+  auto clear_for_projection = [&]() {
+    if (overwrite) {
+      FERMINET_CUDA_CHECK(cudaMemsetAsync(
+          a_tm, 0, B_c * ne * (3 * ne + 2) * H * v_dim * sizeof(T), ctx.stream()));
+    }
+  };
   if (qk_dim <= detail_attn::kMaxFastQk && v_dim <= detail_attn::kMaxFastV) {
+    clear_for_projection();
     const std::size_t warp_stride =
         (2 * ne + 7 * detail_attn::kMaxFastQk +
          detail_attn::kMaxFastQk * detail_attn::kMaxFastQk + 208 + 3) &
@@ -7741,7 +7753,8 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                                                                                  true>
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
-                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs);
+                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
+                  overwrite);
         }
       } else {
         detail_attn::configure_attn_kernel_smem<115, T>(
@@ -7756,7 +7769,8 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                                                                                  true>
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
-                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs);
+                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
+                  overwrite);
         }
       }
       return;
@@ -7776,7 +7790,8 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                                                                                  true>
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
-                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs);
+                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
+                  overwrite);
         }
       } else {
         detail_attn::configure_attn_kernel_smem<117, T>(
@@ -7791,7 +7806,8 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                                                                                  true>
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
-                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs);
+                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
+                  overwrite);
         }
       }
       return;
@@ -7799,6 +7815,7 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
   }
 
   {
+    clear_for_projection();
     const std::size_t warp_stride =
         3 * ne + v_dim + 3 * qk_dim + qk_dim * v_dim + qk_dim * qk_dim;
     const std::size_t smem_bytes = detail_attn::kAttnWarpsPerCta * warp_stride * sizeof(T);

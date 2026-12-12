@@ -227,7 +227,7 @@ __global__ void nj_damped_tanh_sum_upair_fast_kernel(std::size_t B_sub,
                                                      std::size_t ne,
                                                      std::size_t n_upairs,
                                                      T scale,
-                                                     T alpha,
+                                                     net::PairDamping<T> damping,
                                                      const T* __restrict__ d_R,
                                                      const T* __restrict__ z_u_mat,
                                                      T* __restrict__ j_out,
@@ -277,7 +277,7 @@ __global__ void nj_damped_tanh_sum_upair_fast_kernel(std::size_t B_sub,
     const T vz = rj[2] - ri[2];
     const T u_sq = vx * vx + vy * vy + vz * vz;
     if (z_u_mat != nullptr) {
-      const T gd = scale / (T(1) + alpha * u_sq);
+      const T gd = damping.value(scale, u_sq);
       const std::size_t idx = b * n_upairs + up;
       const T tv = jf_tanh(z_u_mat[idx]);
       sum_d += static_cast<double>(gd * tv);
@@ -459,7 +459,7 @@ __global__ void nj_tanh_w2_damped_jet_accum_tile_kernel(std::size_t b0,
                                                         std::size_t runtime_d_h,
                                                         std::size_t d_h_ld,
                                                         T scale,
-                                                        T alpha,
+                                                        net::PairDamping<T> damping,
                                                         const T* __restrict__ d_R_c,
                                                         const T* __restrict__ d_metric_c,
                                                         const T* __restrict__ h_tile,
@@ -597,10 +597,10 @@ __global__ void nj_tanh_w2_damped_jet_accum_tile_kernel(std::size_t b0,
       const T* rj = R_src + j * 3;
       const T v[3] = {rj[0] - ri[0], rj[1] - ri[1], rj[2] - ri[2]};
       const T u_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-      const T q = T(1) / (T(1) + alpha * u_sq);
-      const T gd = scale * q;
-      const T g1 = -scale * alpha * q * q;
-      const T g2 = T(2) * scale * alpha * alpha * q * q * q;
+      const auto radial = damping.eval(scale, u_sq);
+      const T gd = radial.value;
+      const T g1 = radial.first;
+      const T g2 = radial.second;
 
       T du_i[3], du_j[3];
       T du_lap = T(0), du_sq = T(0);
@@ -725,7 +725,7 @@ __global__ __launch_bounds__(128) void nj_fused_hw16_u16_h48_jet_accum_kernel(
     std::size_t ne,
     std::size_t n_upairs,
     T scale,
-    T alpha,
+    net::PairDamping<T> damping,
     const T* __restrict__ d_R_c,
     const T* __restrict__ d_spins,
     const T* __restrict__ d_metric_c,
@@ -1039,10 +1039,10 @@ __global__ __launch_bounds__(128) void nj_fused_hw16_u16_h48_jet_accum_kernel(
     zl = halfwarp_sum_jf<T>(zl, hw_mask);
 
     if (sub_lane == 0) {
-      const T q = T(1) / (T(1) + alpha * u_sq);
-      const T gd = scale * q;
-      const T g1 = -scale * alpha * q * q;
-      const T g2 = T(2) * scale * alpha * alpha * q * q * q;
+      const auto radial = damping.eval(scale, u_sq);
+      const T gd = radial.value;
+      const T g1 = radial.first;
+      const T g2 = radial.second;
       const T g_lap = jf_fma(g1, du_lap, g2 * du_sq);
 
       const T tv = jf_tanh(zv);
@@ -1130,7 +1130,7 @@ __global__ __launch_bounds__(128) void nj_fused_full_jet_accum_kernel(
     std::size_t d_u,
     std::size_t d_h,
     T scale,
-    T alpha,
+    net::PairDamping<T> damping,
     const T* __restrict__ d_R_c,
     const T* __restrict__ d_spins,
     const T* __restrict__ d_metric_c,
@@ -1351,10 +1351,10 @@ __global__ __launch_bounds__(128) void nj_fused_full_jet_accum_kernel(
     zl = warp_sum_jf<T>(zl);
 
     if (lane == 0) {
-      const T q = T(1) / (T(1) + alpha * u_sq);
-      const T gd = scale * q;
-      const T g1 = -scale * alpha * q * q;
-      const T g2 = T(2) * scale * alpha * alpha * q * q * q;
+      const auto radial = damping.eval(scale, u_sq);
+      const T gd = radial.value;
+      const T g1 = radial.first;
+      const T g2 = radial.second;
       const T g_lap = jf_fma(g1, du_lap, g2 * du_sq);
 
       const T tv = jf_tanh(zv);
@@ -1792,7 +1792,7 @@ inline void launch_nj_damped_tanh_sum_upair_fast(CudaContext& ctx,
                                                  std::size_t ne,
                                                  std::size_t n_upairs,
                                                  T scale,
-                                                 T alpha,
+                                                 net::PairDamping<T> damping,
                                                  const T* d_R,
                                                  const T* z_u_mat,
                                                  T* j_out,
@@ -1838,7 +1838,7 @@ inline void launch_nj_damped_tanh_sum_upair_fast(CudaContext& ctx,
     const std::size_t b_sub = std::min<std::size_t>(kMaxGridY, B_c - b0);
     const dim3 grid(static_cast<unsigned int>(pair_blocks), static_cast<unsigned int>(b_sub));
     detail_jas::nj_damped_tanh_sum_upair_fast_kernel<T><<<grid, 128, smem_bytes, ctx.stream()>>>(
-        b_sub, ne, n_upairs, scale, alpha, d_R + b0 * D,
+        b_sub, ne, n_upairs, scale, damping, d_R + b0 * D,
         (z_u_mat != nullptr) ? (z_u_mat + b0 * n_upairs) : nullptr,
         (j_out != nullptr) ? (j_out + b0) : nullptr,
         (dz_u_out != nullptr) ? (dz_u_out + b0 * n_upairs) : nullptr,
@@ -1868,7 +1868,7 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                                            const T* b1,
                                            const T* w2,
                                            T scale,
-                                           T alpha,
+                                           net::PairDamping<T> damping,
                                            T* d_log_abs_c,
                                            T* d_grad_c,
                                            T* d_lap_c) {
@@ -1902,12 +1902,12 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
         if (d_metric_c == nullptr) {
           detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, false>
               <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, scale, alpha, d_R_c, d_spins, nullptr, u_5p, us_5p, w1,
+                  b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, nullptr, u_5p, us_5p, w1,
                   b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
         } else {
           detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, true>
               <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, scale, alpha, d_R_c, d_spins, d_metric_c, u_5p, us_5p,
+                  b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, d_metric_c, u_5p, us_5p,
                   w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
         }
       }
@@ -1935,12 +1935,12 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
         if (d_metric_c == nullptr) {
           detail_jas::nj_fused_full_jet_accum_kernel<T, false>
               <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, d_u, d_h, scale, alpha, d_R_c, d_spins, nullptr, u_5p,
+                  b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, nullptr, u_5p,
                   us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
         } else {
           detail_jas::nj_fused_full_jet_accum_kernel<T, true>
               <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, d_u, d_h, scale, alpha, d_R_c, d_spins, d_metric_c, u_5p,
+                  b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, d_metric_c, u_5p,
                   us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
         }
       }
@@ -2032,22 +2032,22 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
       if (exact_dh48 && !has_metric) {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, alpha, d_R_c, nullptr, h_tile,
+                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, nullptr, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
       } else if (exact_dh48 && has_metric) {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true, true>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, alpha, d_R_c, d_metric_c, h_tile,
+                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, d_metric_c, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
       } else if (!exact_dh48 && !has_metric) {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, alpha, d_R_c, nullptr, h_tile,
+                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, nullptr, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
       } else {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, true>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
-                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, alpha, d_R_c, d_metric_c, h_tile,
+                b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, d_metric_c, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
       }
     }
@@ -2069,12 +2069,12 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                                            const T* b1,
                                            const T* w2,
                                            T scale,
-                                           T alpha,
+                                           net::PairDamping<T> damping,
                                            T* d_log_abs_c,
                                            T* d_grad_c,
                                            T* d_lap_c) {
   launch_nj_tiled_jet_accum_fast<T>(ctx, ctx.arena(), B_c, ne, n_upairs, d_u, d_h, d_R_c, d_spins,
-                                    d_metric_c, u_5p, w1, b1, w2, scale, alpha, d_log_abs_c,
+                                    d_metric_c, u_5p, w1, b1, w2, scale, damping, d_log_abs_c,
                                     d_grad_c, d_lap_c);
 }
 
@@ -2316,7 +2316,7 @@ inline void launch_nj_upair_forward_for_vjp_fast(CudaContext& ctx,
                                                  std::size_t d_u,
                                                  std::size_t d_h,
                                                  T scale,
-                                                 T alpha,
+                                                 net::PairDamping<T> damping,
                                                  const T* d_R_c,
                                                  ConstDeviceMatrixView<T> pair_f_u,
                                                  ConstDeviceMatrixView<T> g_cur,
@@ -2372,7 +2372,7 @@ inline void launch_nj_upair_forward_for_vjp_fast(CudaContext& ctx,
     DeviceMatrixView<T> nj_z_u = make_device_arena_matrix<T>(arena, B_c * n_upairs, 1);
     blas::gemm<T>(ctx, nj_h_u_out, ConstDeviceMatrixView<T>(P + off_w2, d_h, 1), nj_z_u);
     launch_nj_damped_tanh_sum_upair_fast<T>(
-        ctx, B_c, ne, n_upairs, scale, alpha, d_R_c, nj_z_u.data(), j_neural_out, nj_dz_u_out,
+        ctx, B_c, ne, n_upairs, scale, damping, d_R_c, nj_z_u.data(), j_neural_out, nj_dz_u_out,
         false, 0, nullptr, nullptr, slater_weights);
   }
 }

@@ -213,6 +213,7 @@ struct NodusFormerArchConfig {
   int pair_jastrow_hidden_dim = 48;
   double pair_jastrow_scale = 0.2;
   double pair_jastrow_r0 = 3.5;
+  double pair_jastrow_cutoff = 0.0;
   std::string attn_mode = "dense_q";  ///< `"dense_q"` (default), `"dense_v"`, or `"hybrid"`
   bool use_attn_out_proj = false;     ///< Cross-head linear output projection `o_w` on L0 & dense attn
   bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`

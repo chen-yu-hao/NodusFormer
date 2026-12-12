@@ -42,6 +42,7 @@ struct NodusFormerConfig {
   std::size_t pair_jastrow_hidden_dim = 48;
   double pair_jastrow_scale = 0.2;
   double pair_jastrow_r0 = 3.5;
+  double pair_jastrow_cutoff = 0.0;  ///< FiR P4 support in bohr; zero leaves damping unchanged.
 
   std::string attn_mode = "dense_q";  ///< `"dense_q"` (default), `"dense_v"`, or `"hybrid"`
   bool use_attn_out_proj = false;     ///< Cross-head output projection `o_w` on L0 and dense attention

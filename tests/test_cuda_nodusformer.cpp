@@ -1580,6 +1580,71 @@ void perturb_multiref_params(NodusFormerWavefunction& cpu_wf, std::uint64_t seed
 }
 
 template <typename T>
+void verify_multiref_se_cache(CudaContext& ctx, const SystemSpec& sys,
+                              const NodusFormerConfig& cfg, const std::string& label,
+                              std::size_t active_state = 0) {
+  constexpr std::size_t B = 2, Q = 4;
+  const std::size_t D = 3 * sys.num_electrons();
+  NodusFormerWavefunction cpu(sys, cfg, 137);
+  perturb_multiref_params(cpu, 777);
+  GpuNodusFormer<T> wf(ctx, cpu);
+  wf.set_active_state(active_state);
+  CHECK_COND(wf.supports_single_electron_batch(), label + " SE unsupported");
+  auto x = cast_vec<T>(make_walkers(sys, B, 31415));
+  const int walkers[B] = {0, 1}, offsets[B + 1] = {0, 2, 4}, groups[Q] = {0, 0, 1, 1};
+  DeviceBuffer<int> gw(B), ge(B), go(B + 1), mg(Q);
+  gw.upload(walkers, B, ctx.stream());
+  go.upload(offsets, B + 1, ctx.stream());
+  mg.upload(groups, Q, ctx.stream());
+  DeviceBuffer<T> base(B * D), moves(Q * 3), dense(Q * D), s(Q), l(Q), ref_s(Q), ref_l(Q);
+  double worst = 0.0;
+  auto check = [&](int e) {
+    const int electrons[B] = {e, e + 1};
+    std::vector<T> trial(Q * 3), full(Q * D);
+    for (std::size_t q = 0; q < Q; ++q) {
+      const auto w = groups[q];
+      std::copy_n(x.data() + w * D, D, full.data() + q * D);
+      for (int c = 0; c < 3; ++c) {
+        auto& r = full[q * D + 3 * electrons[w] + c];
+        r += T(0.08 * (q + 1) / (c + 1));
+        trial[3 * q + c] = r;
+      }
+    }
+    ge.upload(electrons, B, ctx.stream());
+    moves.upload(trial.data(), trial.size(), ctx.stream());
+    base.upload(x.data(), x.size(), ctx.stream());
+    dense.upload(full.data(), full.size(), ctx.stream());
+    wf.eval_single_electron_batch(ctx, B, base.data(), B, Q, gw.data(), ge.data(), go.data(),
+                                  mg.data(), moves.data(), s.data(), l.data());
+    wf.eval_log_psi_batch(ctx, Q, dense.data(), ref_s.data(), ref_l.data());
+    CHECK_COND(download_as_double(ctx, s) == download_as_double(ctx, ref_s), label + " SE signs");
+    const auto got = download_as_double(ctx, l), ref = download_as_double(ctx, ref_l);
+    for (std::size_t q = 0; q < Q; ++q) {
+      const double err = std::abs(got[q] - ref[q]) / std::max(1.0, std::abs(ref[q]));
+      CHECK_COND(err < (std::is_same_v<T, float> ? 2e-4 : 1e-11), label + " SE log_abs");
+      worst = std::max(worst, err);
+    }
+    return trial;
+  };
+  check(0);
+  const auto trial = check(0);  // Both walkers rejected the first proposals.
+  std::copy_n(trial.data() + 3, 3, x.data());  // Only walker 0 accepts proposal 1.
+  check(1);
+  const auto off = cpu.layout().off_det_log_weights + active_state * cfg.determinants;
+  const T changed = static_cast<T>(cpu.params_data()[off] + 0.8);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf.d_params() + off, &changed, sizeof(T),
+                                      cudaMemcpyHostToDevice, ctx.stream()));
+  check(1);
+  const auto st = wf.checkpoint_stats();
+  std::printf("[MULTIREF-SE %s] log=%.3e rebuilt=%zu reused=%zu updated=%zu fallback=%zu\n",
+              label.c_str(), worst, st.se_rebuilt_walkers, st.se_reused_walkers,
+              st.se_updated_walkers, st.se_fallback_moves);
+  CHECK_COND(st.se_rebuilt_walkers == 2 * B && st.se_reused_walkers == 2 * B - 1 &&
+                 st.se_updated_walkers == 1 && st.se_fallback_moves == 0,
+             label + " SE cache transition counters");
+}
+
+template <typename T>
 void verify_multiref_case(CudaContext& ctx,
                           const SystemSpec& sys,
                           const NodusFormerConfig& cfg,
@@ -1611,10 +1676,8 @@ void verify_multiref_case(CudaContext& ctx,
   GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
   if (active_state > 0) gpu_wf.set_active_state(active_state);
 
-  // Any new feature must cleanly disable legacy SE fast-path so callers fall back to eval_log_psi
-  if (cfg.attn_mode != "dense_q" || cfg.use_attn_out_proj || cfg.use_det_weights ||
-      cfg.envelope_sigma_min > 0.0) {
-    CHECK_COND(!gpu_wf.supports_single_electron_batch(), label + " SE fast path disabled");
+  if (cfg.envelope.kind != EnvelopeKind::kIsotropic && cfg.envelope.kind != EnvelopeKind::kNull) {
+    CHECK_COND(!gpu_wf.supports_single_electron_batch(), label + " SE unsupported envelope");
   }
 
   const auto h_R_T = cast_vec<T>(h_R);
@@ -1997,6 +2060,7 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
 
     NodusFormerConfig c_dq_all = c_dv_all;
     c_dq_all.attn_mode = "dense_q";
+    verify_multiref_se_cache<double>(ctx, h2o, c_dq_all, "H2O-dense_q-F64");
     verify_multiref_case<double>(ctx, h2o, c_dq_all, 6, 1e-12, 1e-12, "H2O-dq+all-F64", true, true);
     verify_multiref_case<float>(ctx, h2o, c_dq_all, 6, 5e-5, 5e-4, "H2O-dq+all-F32", true, true);
 
@@ -2038,6 +2102,7 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     NodusFormerConfig c_ms = c_li;
     c_ms.states = 2;
     c_ms.state_scale = {0.2, -0.45};
+    verify_multiref_se_cache<double>(ctx, li_open, c_ms, "Li-state1-F64", 1);
     verify_multiref_case<double>(ctx, li_open, c_ms, 5, 1e-12, 1e-12, "Li-states2-s0-F64", true,
                                  false, 0);
     verify_multiref_case<double>(ctx, li_open, c_ms, 5, 1e-12, 1e-12, "Li-states2-s1-F64", true,
@@ -2122,14 +2187,25 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     o3_dv_all.use_attn_out_proj = true;
     o3_dv_all.use_det_weights = true;
     o3_dv_all.envelope_sigma_min = 0.05;
+    verify_multiref_se_cache<double>(ctx, o3_24e, o3_dv_all, "O3-R16-dense_v-F64");
+    verify_multiref_se_cache<float>(ctx, o3_24e, o3_dv_all, "O3-R16-dense_v-F32");
     verify_multiref_case<double>(ctx, o3_24e, o3_dv_all, 2, 1e-11, 1e-10, "O3-24e-R16-dv+all-F64",
                                  true, true);
     verify_multiref_case<float>(ctx, o3_24e, o3_dv_all, 2, 2e-4, 2e-3, "O3-24e-R16-dv+all-F32",
                                 true, true);
 
     NodusFormerConfig o3_hyb_r24 = o3_dv_all;
+    auto local = o3_dv_all;
+    local.attn_mode = "hybrid";
+    local.pair_jastrow_cutoff = 3.5;
+    verify_multiref_case<double>(ctx, o3_24e, local, 2, 1e-11, 1e-10, "O3-local-R16-F64",
+                                 true, true);
+    verify_multiref_se_cache<double>(ctx, o3_24e, local, "O3-local-R16-F64");
+    verify_multiref_se_cache<float>(ctx, o3_24e, local, "O3-local-R16-F32");
     o3_hyb_r24.attn_mode = "hybrid";
     o3_hyb_r24.lowrank_rank = 24;
+    verify_multiref_se_cache<double>(ctx, o3_24e, o3_hyb_r24, "O3-R24-hybrid-F64");
+    verify_multiref_se_cache<float>(ctx, o3_24e, o3_hyb_r24, "O3-R24-hybrid-F32");
     verify_multiref_case<double>(ctx, o3_24e, o3_hyb_r24, 2, 1e-11, 1e-10, "O3-24e-R24-hyb+all-F64",
                                  true, true);
     verify_multiref_case<float>(ctx, o3_24e, o3_hyb_r24, 2, 2e-4, 2e-3, "O3-24e-R24-hyb+all-F32",

@@ -4480,7 +4480,7 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
     unsigned int ne,
     unsigned int n_upairs,
     T scale,
-    T alpha,
+    net::PairDamping<T> damping,
     const T* __restrict__ d_R,
     const T* __restrict__ b1,
     const T* __restrict__ w2,
@@ -4545,12 +4545,12 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
         const T vy = s_R[j * 3u + 1u] - riy;
         const T vz = s_R[j * 3u + 2u] - riz;
         const T u_sq = vx * vx + vy * vy + vz * vz;
-        const T q = T(1) / (T(1) + alpha * u_sq);
-        const T gd = scale * q;
+        const auto radial = damping.eval(scale, u_sq);
+        const T gd = radial.value;
         const T tv = vg_tanh(z);
         j_sum += static_cast<double>(gd * tv);
         dz = gd * (T(1) - tv * tv);
-        nj_du_coeff_out[row] = (-scale * alpha * q * q) * tv;
+        nj_du_coeff_out[row] = radial.first * tv;
       }
       dz = __shfl_sync(hw_mask, dz, hw_root);
       h_row[lane16] = (dz * w0) * (T(1) - h0 * h0);
@@ -4584,7 +4584,7 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
     unsigned int n_upairs,
     unsigned int d_h,
     T scale,
-    T alpha,
+    net::PairDamping<T> damping,
     const T* __restrict__ d_R,
     const T* __restrict__ b1,
     const T* __restrict__ w2,
@@ -4648,12 +4648,12 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
         const T vy = s_R[j * 3u + 1u] - riy;
         const T vz = s_R[j * 3u + 2u] - riz;
         const T u_sq = vx * vx + vy * vy + vz * vz;
-        const T q = T(1) / (T(1) + alpha * u_sq);
-        const T gd = scale * q;
+        const auto radial = damping.eval(scale, u_sq);
+        const T gd = radial.value;
         const T tv = vg_tanh(z);
         j_sum += static_cast<double>(gd * tv);
         dz = gd * (T(1) - tv * tv);
-        nj_du_coeff_out[row] = (-scale * alpha * q * q) * tv;
+        nj_du_coeff_out[row] = radial.first * tv;
       }
       dz = __shfl_sync(hw_mask, dz, hw_root);
       for (unsigned int c = lane16; c < d_h; c += 16u) {
@@ -4688,7 +4688,7 @@ inline void launch_nj_fused_act_w2_sum_bwd_upair(CudaContext& ctx,
                                                  std::size_t n_upairs,
                                                  std::size_t d_h,
                                                  T scale,
-                                                 T alpha,
+                                                 net::PairDamping<T> damping,
                                                  const T* d_R,
                                                  const T* b1,
                                                  const T* w2,
@@ -4698,13 +4698,13 @@ inline void launch_nj_fused_act_w2_sum_bwd_upair(CudaContext& ctx,
   if (d_h == 48) {
     const std::size_t smem = (3 * ne) * sizeof(T);
     nj_fused_act_w2_sum_bwd_upair_h48_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs), scale, alpha, d_R,
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs), scale, damping, d_R,
         b1, w2, nj_h_u_inout, j_neural_out, nj_du_coeff_out);
   } else {
     const std::size_t smem = (2 * d_h + 3 * ne) * sizeof(T);
     nj_fused_act_w2_sum_bwd_upair_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
         B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs),
-        static_cast<unsigned int>(d_h), scale, alpha, d_R, b1, w2, nj_h_u_inout, j_neural_out,
+        static_cast<unsigned int>(d_h), scale, damping, d_R, b1, w2, nj_h_u_inout, j_neural_out,
         nj_du_coeff_out);
   }
 }

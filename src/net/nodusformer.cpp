@@ -1,4 +1,5 @@
 #include "ferminet/net/nodusformer.hpp"
+#include "ferminet/net/pair_damping.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -1143,6 +1144,9 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   if (cfg_.lowrank_rank < 1) {
     throw std::invalid_argument("NodusFormerWavefunction: lowrank_rank must be >= 1");
   }
+  if (!std::isfinite(cfg_.pair_jastrow_cutoff) || cfg_.pair_jastrow_cutoff < 0.0) {
+    throw std::invalid_argument("pair_jastrow_cutoff must be finite and >= 0");
+  }
   if (cfg_.pair_jastrow_r0 <= 0.0) {
     throw std::invalid_argument("NodusFormerWavefunction: pair_jastrow_r0 must be > 0");
   }
@@ -1816,7 +1820,7 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
   const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
   const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
   const std::size_t pair_in = kPairFeatDim + 2 * d_u;
-  const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+  const net::PairDamping<double> damping(cfg_.pair_jastrow_r0, cfg_.pair_jastrow_cutoff);
 
   if (N < 2) return 0.0;
   const bool trial = update && update->base;
@@ -1867,7 +1871,7 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
   for_each_pair([&](std::size_t row, std::size_t i, std::size_t j) {
     const double* ee = &raw.ee(i, j, 0);
     const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-    const double contribution = cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq) *
+    const double contribution = damping.value(cfg_.pair_jastrow_scale, u_sq) *
                                 std::tanh(z_mat(row, 0));
     if (trial) sum -= update->base->pairs[pair_index(i, j)].neural_jastrow;
     sum += contribution;
@@ -2523,7 +2527,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
     const std::size_t pair_in = kPairFeatDim + 2 * d_u;
     const std::size_t n_upairs = (N * (N - 1)) / 2;
-    const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+    const net::PairDamping<double> damping(cfg_.pair_jastrow_r0, cfg_.pair_jastrow_cutoff);
 
     // u_5p = g_5p @ w_u (5-plane!)
     core::jet::JetView<double> u_5p = core::jet::make_arena_jet(arena, 3, N, d_u, false);
@@ -2591,10 +2595,10 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
                              R_ne3(j, 1) - R_ne3(i, 1),
                              R_ne3(j, 2) - R_ne3(i, 2)};
         const double u_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-        const double q = 1.0 / (1.0 + alpha * u_sq);
-        const double gd = cfg_.pair_jastrow_scale * q;
-        const double g1 = -cfg_.pair_jastrow_scale * alpha * q * q;
-        const double g2 = 2.0 * cfg_.pair_jastrow_scale * alpha * alpha * q * q * q;
+        const auto radial = damping.eval(cfg_.pair_jastrow_scale, u_sq);
+        const double gd = radial.value;
+        const double g1 = radial.first;
+        const double g2 = radial.second;
 
         get_pair_jacobians(i, j, metric_chol_LT, Ji, Jj);
         double du_i[3] = {0.0, 0.0, 0.0}, du_j[3] = {0.0, 0.0, 0.0};
@@ -2990,7 +2994,7 @@ void NodusFormerWavefunction::run_vjp_impl(
     const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
     const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
     const std::size_t pair_in = kPairFeatDim + 2 * d_u;
-    const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+    const net::PairDamping<double> damping(cfg_.pair_jastrow_r0, cfg_.pair_jastrow_cutoff);
     nj_u = core::make_arena_matrix<double>(arena, N, d_u, false);
     core::linalg::gemm(g_cur, core::ConstMatrixView(theta_.data() + lay_.nj.w_u.off_w, d_g, d_u), nj_u);
     nj_pctx = core::make_arena_matrix<double>(arena, N * N, pair_in, true);
@@ -3019,7 +3023,7 @@ void NodusFormerWavefunction::run_vjp_impl(
         if (i == j) continue;
         const double* ee = &raw.ee(i, j, 0);
         const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-        nj_val += 0.5 * (cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq)) * std::tanh(nj_z(i * N + j, 0));
+        nj_val += 0.5 * (damping.value(cfg_.pair_jastrow_scale, u_sq)) * std::tanh(nj_z(i * N + j, 0));
       }
     }
   }
@@ -3043,7 +3047,7 @@ void NodusFormerWavefunction::run_vjp_impl(
         const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
         const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
         const std::size_t pair_in = kPairFeatDim + 2 * d_u;
-        const double alpha = 1.0 / (cfg_.pair_jastrow_r0 * cfg_.pair_jastrow_r0);
+        const net::PairDamping<double> damping(cfg_.pair_jastrow_r0, cfg_.pair_jastrow_cutoff);
 
         core::MatrixView<double> dz = core::make_arena_matrix<double>(arena, N * N, 1, true);
         for (std::size_t i = 0; i < N; ++i) {
@@ -3052,7 +3056,7 @@ void NodusFormerWavefunction::run_vjp_impl(
             const std::size_t p = i * N + j;
             const double* ee = &raw.ee(i, j, 0);
             const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-            const double gd = cfg_.pair_jastrow_scale / (1.0 + alpha * u_sq);
+            const double gd = damping.value(cfg_.pair_jastrow_scale, u_sq);
             const double tv = std::tanh(nj_z(p, 0));
             dz(p, 0) = 0.5 * gd * (1.0 - tv * tv);
           }
