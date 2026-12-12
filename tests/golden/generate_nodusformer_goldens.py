@@ -91,7 +91,7 @@ def build_case(
   nelec = sum(nspins)
   spins = jnp.asarray([1.0] * nspins[0] + [-1.0] * nspins[1], dtype=jnp.float64)
 
-  net = make_nodusformer(nspins, charges, **net_kwargs)
+  net = make_nodusformer(nspins, charges, attn_mode='dense_q', **net_kwargs)
   key = jax.random.PRNGKey(seed)
   kp, kr = jax.random.split(key)
   params = net.init(kp)

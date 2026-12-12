@@ -1182,8 +1182,11 @@ void test_config_checkpoint_and_stats() {
   // 8b. JSON round-trip + CLI dotted-key overrides:
   FermiNetConfig cfg = presets::make_ch4();
   REQUIRE_TRUE(cfg.network.nodusformer.heads_dim == 64 &&
+                   cfg.network.nodusformer.qk_dim == 64 &&
+                   cfg.network.nodusformer.lowrank_rank == 32 &&
+                   cfg.network.nodusformer.attn_mode == "dense_v" &&
                    !cfg.network.nodusformer.dense_steps.has_value(),
-               "NodusFormer default heads_dim=64 and auto dense_steps");
+               "NodusFormer default QK64/V64, dense_v, R32 and auto dense_steps");
   REQUIRE_TRUE(std::abs(cfg.optim.lr.delay - 100000.0) < 1e-12 &&
                    std::abs(cfg.optim.kfac.lr.delay - 100000.0) < 1e-12 &&
                    std::abs(cfg.optim.spring.lr.delay - 100000.0) < 1e-12 &&

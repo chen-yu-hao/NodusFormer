@@ -22,7 +22,7 @@ def test_native_default_and_checkpoint():
         arrays[name] = blob[int(start):int(start) + int(count)].reshape(tuple(map(int, shape)))
 
     spins, charges = arrays['spins'], arrays['charges']
-    model = make_nodusformer((2, 1), charges, **options)
+    model = make_nodusformer((2, 1), charges, attn_mode='dense_q', **options)
     import ferminet_cpp as fc
     expected = 'cuda' if fc.cuda_device_count() else 'cpu'
     assert model.backend == expected
@@ -68,7 +68,7 @@ def test_explicit_empty_steps_and_walker_validation():
     one = make_nodusformer((1, 1), [2.], dense_steps=[1], **options).init(7)
     model = make_nodusformer((1, 1), [2.], dense_steps=[], **options)
     p = model.init(7)
-    assert p.size == 3886 and auto.size == one.size == 4046
+    assert p.size == 3886 and auto.size == one.size == 4054
     atoms = np.zeros((1, 3))
     walkers = np.random.default_rng(8).normal(size=(2, 6))
     for fn in [lambda x, pos: model.local_energy(x, pos, atoms),
@@ -135,7 +135,10 @@ def test_sampler_inplace_shape_and_negative_seed():
 
 def test_default_architecture_heads_dim_and_dense_steps():
     default_net = make_nodusformer((1, 1), [2.], device='cpu')
-    explicit_net = make_nodusformer((1, 1), [2.], device='cpu', heads_dim=64, dense_steps=(1, 2, 3))
+    explicit_net = make_nodusformer(
+        (1, 1), [2.], device='cpu', embed_dim=256, num_layers=4, num_heads=4,
+        heads_dim=64, qk_dim=64, attn_mode='dense_v', dense_steps=(1, 2, 3), lowrank_rank=32,
+    )
     p_def = default_net.init(7)
     p_exp = explicit_net.init(7)
     assert p_def.size == p_exp.size
@@ -178,13 +181,15 @@ def test_multiref_native_options_and_config_roundtrip():
     cfg2.validate()
     assert json.loads(cfg2.to_json())['network']['nodusformer'] == parsed
 
-    # Legacy JSON without new fields must default cleanly for backward compatibility
+    # Omitted fields inherit the same defaults as a new network.
     legacy = json.dumps({
         'network': {'network_type': 'nodusformer', 'nodusformer': {'num_layers': 4, 'heads_dim': 64}}
     })
     cfg_leg = fc.FermiNetConfig.from_json(legacy)
     leg_nf = json.loads(cfg_leg.to_json())['network']['nodusformer']
-    assert leg_nf['attn_mode'] == 'dense_q'
+    assert leg_nf['attn_mode'] == 'dense_v'
+    assert leg_nf['qk_dim'] == 64
+    assert leg_nf['lowrank_rank'] == 32
     assert leg_nf['use_attn_out_proj'] is False
     assert leg_nf['use_det_weights'] is False
     assert leg_nf['envelope_sigma_min'] == 0.0

@@ -30,12 +30,12 @@ struct NodusFormerConfig {
   std::size_t embed_dim = 256;
   std::size_t num_heads = 4;
   std::size_t heads_dim = 64;   ///< Value dim per head (`many_body_dim = num_heads * heads_dim`)
-  std::size_t qk_dim = 8;       ///< Query/key dim per head
+  std::size_t qk_dim = 64;      ///< Query/key dim per head
   std::vector<std::size_t> mlp_hidden_dims{256};
   std::optional<std::vector<std::size_t>> dense_steps;  ///< Unset derives `{1, ..., num_layers - 1}` (`{1, 2, 3}` for `num_layers = 4`).
   bool use_layer_norm = true;   ///< Analytic RMSNorm on 1e and many-body streams
 
-  std::size_t lowrank_rank = 16;
+  std::size_t lowrank_rank = 32;
 
   bool use_neural_pair_jastrow = true;
   std::size_t pair_jastrow_ctx_dim = 16;
@@ -43,7 +43,7 @@ struct NodusFormerConfig {
   double pair_jastrow_scale = 0.2;
   double pair_jastrow_r0 = 3.5;
 
-  std::string attn_mode = "dense_q";  ///< `"dense_q"` (default), `"dense_v"`, or `"hybrid"`
+  std::string attn_mode = "dense_v";  ///< `"dense_v"` (default), `"dense_q"`, or `"hybrid"`
   bool use_attn_out_proj = false;     ///< Cross-head output projection `o_w` on L0 and dense attention
   bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`
   double envelope_sigma_min = 0.0;    ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma`

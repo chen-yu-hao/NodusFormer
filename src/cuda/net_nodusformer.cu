@@ -10061,14 +10061,15 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       use_compact_l0_c256 && dense_steps_valid && (lay_.dense_steps[0] == 1) &&
       !lay_.attn_l0.has_out_proj && !lay_.dense_attn[0].is_dense_v &&
       !lay_.dense_attn[0].has_out_proj;
-  const bool use_compact_l0_dv_c256 =
-      use_compact_l0_c256 && !use_factored_l0_d0_c256 && dense_steps_valid &&
-      !lay_.attn_l0.has_out_proj && lay_.dense_attn[0].is_dense_v;
   const bool use_compact_l0_wo_c256 =
       use_compact_l0_c256 && lay_.attn_l0.has_out_proj;
   const bool use_tc_c256_general =
       use_token_major_a && (d_a == 256) && (ne >= 8) && (B_c <= 65535) &&
       nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
+  const bool use_compact_l0_dv_c256 =
+      dense_steps_valid && !lay_.attn_l0.has_out_proj && lay_.dense_attn[0].is_dense_v &&
+      (use_compact_l0_c256 || (use_tc_c256_general && H == 4 && cfg_.qk_dim == 64 &&
+                               nf_attn_fast::compact_l0_smem_bytes<T, 64>(ne) <= max_smem));
   const bool use_tc_c256 =
       use_factored_l0_d0_c256 && nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
   const bool use_fp64_large_rank16 =
@@ -10322,7 +10323,10 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             }
             if (record) save_plane(ctx, tape_.attention[0].post, offset, a_full);
           } else if (use_factored_l0_d0_c256 || use_compact_l0_dv_c256) {
-            nf_attn_fast::launch_sparse_qk_compact_l0_c256<T>(
+            const auto launch_l0 = cfg_.qk_dim == 64
+                ? nf_attn_fast::launch_sparse_qk_compact_l0_c256<T, 64>
+                : nf_attn_fast::launch_sparse_qk_compact_l0_c256<T, 8>;
+            launch_l0(
                 ctx, B_c, ne, q_5p, k_5p, v_5p, b_hm_all, h_tot, 0,
                 cfg_.use_layer_norm ? (P + lay_.norm_a0.off) : nullptr, l0_compact, saved_p0,
                 saved_a0_att, saved_a0_post);

@@ -203,17 +203,17 @@ struct NodusFormerArchConfig {
   int embed_dim = 256;
   int num_heads = 4;
   int heads_dim = 64;
-  int qk_dim = 8;
+  int qk_dim = 64;
   std::vector<int> mlp_hidden_dims{256};
   std::optional<std::vector<int>> dense_steps;  ///< Unset derives `{1, ..., num_layers - 1}` (`{1, 2, 3}` for `num_layers = 4`).
   bool use_layer_norm = true;
-  int lowrank_rank = 16;
+  int lowrank_rank = 32;
   bool use_neural_pair_jastrow = true;
   int pair_jastrow_ctx_dim = 16;
   int pair_jastrow_hidden_dim = 48;
   double pair_jastrow_scale = 0.2;
   double pair_jastrow_r0 = 3.5;
-  std::string attn_mode = "dense_q";  ///< `"dense_q"` (default), `"dense_v"`, or `"hybrid"`
+  std::string attn_mode = "dense_v";  ///< `"dense_v"` (default), `"dense_q"`, or `"hybrid"`
   bool use_attn_out_proj = false;     ///< Cross-head linear output projection `o_w` on L0 & dense attn
   bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`
   double envelope_sigma_min = 0.0;    ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma` (`0` = off)
