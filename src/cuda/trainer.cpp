@@ -2981,11 +2981,15 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   ferminet::opt::SpringState saved_spring;
   ferminet::opt::KSpringState saved_kspring;
   ferminet::opt::EkSpringState saved_ekspring;
+  std::optional<ferminet::opt::AdamEkSpringState> saved_progressive;
   if (adam_) saved_adam = adam_->download_state(ctx_);
   if (lamb_) saved_adam = lamb_->download_state(ctx_);
   if (spring_) saved_spring = spring_->download_state(ctx_);
   if (kspring_) saved_kspring = kspring_->download_state(ctx_);
   if (ekspring_) saved_ekspring = ekspring_->download_state(ctx_);
+  if (opt_type_ == "adam_ekspring") {
+    saved_progressive = ekspring_->download_progressive_adam_state(ctx_);
+  }
 
   const bool prev_verbose = opts_.verbose;
   const bool prev_write = opts_.write_outputs;
@@ -3025,6 +3029,7 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
     if (spring_) spring_->upload_state(ctx_, saved_spring);
     if (kspring_) kspring_->upload_state(ctx_, saved_kspring);
     if (ekspring_) ekspring_->upload_state(ctx_, saved_ekspring);
+    if (saved_progressive) ekspring_->upload_progressive_adam_state(ctx_, *saved_progressive);
     ctx_.synchronize();
   };
   try {

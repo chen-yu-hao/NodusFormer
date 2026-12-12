@@ -73,6 +73,16 @@ Benchmark a full eigenbasis refresh cycle: transfers may offset the savings,
 and near-degenerate eigenvectors may differ between solvers. CUDA 12.6+
 continues to use batched cuSOLVER.
 
+CUDA single-electron trials support dense-V and hybrid attention, output
+projections, centered determinant weights and smooth isotropic sigma floors.
+Only one-electron rows are reused; the many-body part of V is refreshed for
+all electrons. Below 1024 walkers the multireference path defaults to full
+forward evaluation. For a matched comparison use `FERMINET_SE_FULL_FORWARD=1`
+(full) or `0` (incremental when safe). This keeps the same proposals and
+acceptance rule. FP32 dense-V with rank at least half the electron count,
+unnormalized small Slaters and insufficient shared memory still use the
+dense fallback. Unsupported envelopes do not advertise incremental support.
+
 ### Python (`ferminet_cpp`)
 ```python
 import ferminet_cpp as fc
