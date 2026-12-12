@@ -349,7 +349,7 @@ struct OptimConfig {
   double spin_energy = 0.0;
   int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
 
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   AdamConfig adam{};
   LambConfig lamb{};
   KfacConfig kfac{};

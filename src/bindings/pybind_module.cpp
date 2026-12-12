@@ -3670,7 +3670,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              o.init(num_params);
              return o;
            }),
-           py::arg("num_params"), py::arg("lr") = 0.05, py::arg("lr_decay") = 1.0, py::arg("lr_delay") = 10000.0)
+           py::arg("num_params"), py::arg("lr") = 0.05, py::arg("lr_decay") = 1.0, py::arg("lr_delay") = 100000.0)
       .def("step", [](opt::AdamOptimizer& o, py::array params, F64Array grad) {
         InplaceParamBuffer pbuf(params);
         if (pbuf.size() != static_cast<std::size_t>(grad.size())) {
