@@ -32,6 +32,7 @@ void print_usage() {
       "  --config=FILE        JSON config (partial overrides on top of defaults/preset)\n"
       "  --config.a.b=VALUE   dotted-key override (e.g. --config.optim.optimizer=spring)\n"
       "  --network=NAME       select the wavefunction architecture (ferminet|psiformer|lapnet|nodusformer|fir_nodusformer)\n"
+      "  --correlated         NodusFormer with orbital bias, pair Jastrow and EK-SPRING (before overrides)\n"
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
       "  --gpu-workspace-mib=N  per-chunk scratch target (default: automatic from available VRAM)\n"
       "  --gpu=ID             CUDA device ordinal (default 0)\n"
@@ -96,7 +97,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> overrides;
   train::TrainerOptions topts;
   long long steps = -1;
-  bool benchmark = false, dump = false, no_pretrain = false;
+  bool benchmark = false, dump = false, no_pretrain = false, correlated = false;
   int bench_iters = 5;
 
   for (int i = 1; i < argc; ++i) {
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
     else if (starts_with(a, "--print_every=")) topts.print_every = std::atoi(a.c_str() + 14);
     else if (starts_with(a, "--bench_iters=")) bench_iters = std::atoi(a.c_str() + 14);
     else if (a == "--benchmark") benchmark = true;
+    else if (a == "--correlated") correlated = true;
     else if (a == "--dump_config") dump = true;
     else if (a == "--no_pretrain") no_pretrain = true;
     else if (a == "--no_output") topts.write_outputs = false;
@@ -142,6 +144,12 @@ int main(int argc, char** argv) {
         !config_path.empty() ? opt::FermiNetConfig::load_json_file(config_path)
         : !preset.empty()    ? train::make_preset(preset)
                              : opt::FermiNetConfig{};
+    if (correlated) {
+      opt::presets::apply_nodusformer_preset(cfg);
+      cfg.network.bias_orbitals = true;
+      cfg.network.nodusformer.use_neural_pair_jastrow = true;
+      opt::presets::apply_ekspring_preset(cfg);
+    }
     for (const auto& ov : overrides) cfg.apply_cli_override(ov);
     if (no_pretrain) cfg.pretrain.method = "none";
     cfg.sync_subconfigs();
@@ -171,7 +179,7 @@ int main(int argc, char** argv) {
             : (!cfg.network.complex_output && (obj_lc == "vmc" || obj_lc == "vmc_overlap") &&
                (cfg.system.states <= 16) && (!rel_active || cfg.system.states <= 1) &&
                (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
-                opt_lc == "ekspring" || opt_lc == "proximal_ekspring" ||
+                opt_lc == "ekspring" || opt_lc == "proximal_ekspring" || opt_lc == "adam_ekspring" ||
                 opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none"));
     if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {

@@ -140,7 +140,8 @@ void CsvStatsWriter::open(const std::string& csv_path,
         "kspring_damping", "kspring_alpha", "kspring_lr", "kspring_trust_scale",
         "kspring_feff_norm_sq", "kspring_fs_norm_sq", "kspring_rnc_alpha",
         "kspring_rnc_ess", "kspring_rnc_defect"});
-  } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "proximal_ekspring") {
+  } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "proximal_ekspring" ||
+             schema_.optimizer == "adam_ekspring") {
     columns_.insert(columns_.end(), {
         "ekspring_damping", "ekspring_alpha", "ekspring_momentum", "ekspring_lr",
         "ekspring_clip_scale", "ekspring_buf_scale", "ekspring_nc",
@@ -226,7 +227,8 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
     ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.learning_rate
          << ',' << r.opt.trust_scale << ',' << r.opt.precond_norm_sq << ',' << r.opt.fs_norm_sq
          << ',' << r.opt.rnc.step_fraction << ',' << r.opt.rnc.ess << ',' << r.opt.rnc.defect;
-  } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "proximal_ekspring") {
+  } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "proximal_ekspring" ||
+             schema_.optimizer == "adam_ekspring") {
     ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.momentum
          << ',' << r.opt.learning_rate << ',' << r.opt.trust_scale << ',' << r.opt.buffer_scale
          << ',' << r.opt.norm_constraint << ',' << r.opt.precond_norm_sq

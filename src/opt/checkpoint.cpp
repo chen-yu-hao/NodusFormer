@@ -630,7 +630,13 @@ RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
 
   // Cross-optimizer & cross-sampler compatibility check:
   bool compat = !out.payload.opt_tensors.empty();
-  if (!expected_optimizer.empty() && out.payload.optimizer_type != expected_optimizer) {
+  auto is_ekspring_family = [](const std::string& name) {
+    return name == "ekspring" || name == "proximal_ekspring" || name == "adam_ekspring";
+  };
+  const bool ekspring_family_compat =
+      is_ekspring_family(expected_optimizer) && is_ekspring_family(out.payload.optimizer_type);
+  if (!expected_optimizer.empty() && out.payload.optimizer_type != expected_optimizer &&
+      !ekspring_family_compat) {
     compat = false;
   }
   if (!expected_sampler.empty() && out.payload.sampler_kernel != expected_sampler) {

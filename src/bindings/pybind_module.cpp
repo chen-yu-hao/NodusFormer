@@ -673,7 +673,9 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                        int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
                        double pair_jastrow_r0, int determinants, bool bias_orbitals,
                        const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
-                       std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
+                       std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id,
+                       const std::string& attn_mode, bool use_attn_out_proj,
+                       bool use_det_weights, double envelope_sigma_min) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -695,6 +697,10 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              c.jastrow = parse_jastrow(jastrow);
              c.feature_layer.rescale_inputs = rescale_inputs;
              if (sys.pbc.enabled) c.feature_layer.kind = net::FeatureLayerKind::kPbc;
+             c.attn_mode = attn_mode;
+             c.use_attn_out_proj = use_attn_out_proj;
+             c.use_det_weights = use_det_weights;
+             c.envelope_sigma_min = envelope_sigma_min;
              auto h = std::make_shared<PyGpuNodusFormer<T>>();
              h->ctx = ensure_ctx(std::move(ctx), device_id);
              h->wf = std::make_unique<cuda::GpuNodusFormer<T>>(*h->ctx, sys, c, seed);
@@ -710,7 +716,9 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("seed") = 42, py::arg("ctx") = nullptr,
-           py::arg("device_id") = 0);
+           py::arg("device_id") = 0, py::arg("attn_mode") = "dense_q",
+           py::arg("use_attn_out_proj") = false, py::arg("use_det_weights") = false,
+           py::arg("envelope_sigma_min") = 0.0);
 
   py::class_<PyGpuFirNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuFirNodusFormer<T>>>(
       m, fnf_name.c_str())
@@ -1661,7 +1669,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                        int pair_jastrow_ctx_dim, int pair_jastrow_hidden_dim, double pair_jastrow_scale,
                        double pair_jastrow_r0, int determinants, bool bias_orbitals,
                        const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
-                       int states, std::uint64_t seed) {
+                       int states, std::uint64_t seed, const std::string& attn_mode,
+                       bool use_attn_out_proj, bool use_det_weights, double envelope_sigma_min) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -1684,6 +1693,10 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.feature_layer.rescale_inputs = rescale_inputs;
              if (sys.pbc.enabled) c.feature_layer.kind = net::FeatureLayerKind::kPbc;
              c.states = static_cast<std::size_t>(states);
+             c.attn_mode = attn_mode;
+             c.use_attn_out_proj = use_attn_out_proj;
+             c.use_det_weights = use_det_weights;
+             c.envelope_sigma_min = envelope_sigma_min;
              return std::make_shared<net::NodusFormerWavefunction>(sys, c, seed);
            }),
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
@@ -1695,7 +1708,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
            py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
-           py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42)
+           py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42,
+           py::arg("attn_mode") = "dense_q", py::arg("use_attn_out_proj") = false,
+           py::arg("use_det_weights") = false, py::arg("envelope_sigma_min") = 0.0)
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
         core::Arena arena(1 << 20);
         std::vector<F64Array> out;
@@ -1962,7 +1977,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            }),
            py::arg("system"), py::arg("mo_coeff_alpha"), py::arg("mo_coeff_beta") = py::none(),
            "Hartree-Fock Slater determinant on the built-in STO-3G basis (PySCF 'sto-3g' AO order)")
-      .def(py::init([](const SystemSpec& sys, const ham::AOBasis& basis, F64Array mo_alpha, py::object mo_beta) {
+      .def(py::init([](const SystemSpec& sys, const ham::AOBasis& basis, F64Array mo_alpha, py::object mo_beta,
+                       py::object occ_alpha, py::object occ_beta, py::object ci_weights) {
              ham::ScfSpec spec;
              spec.system = sys;
              spec.basis = basis;
@@ -1976,10 +1992,51 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                spec.mo_coeff_beta.resize({static_cast<std::size_t>(mb.shape(0)), static_cast<std::size_t>(mb.shape(1))}, false);
                std::copy(mb.data(), mb.data() + mb.size(), spec.mo_coeff_beta.data());
              }
+             if (!occ_alpha.is_none() || !occ_beta.is_none() || !ci_weights.is_none()) {
+               using I32Array = py::array_t<int, py::array::c_style | py::array::forcecast>;
+               std::size_t kdet = 0;
+               if (!occ_alpha.is_none()) {
+                 I32Array oa = occ_alpha.cast<I32Array>();
+                 if (oa.ndim() != 2 || static_cast<std::size_t>(oa.shape(1)) != sys.n_alpha()) {
+                   throw std::invalid_argument("occ_alpha must have shape [K, n_alpha]");
+                 }
+                 kdet = static_cast<std::size_t>(oa.shape(0));
+                 spec.occ_alpha.assign(oa.data(), oa.data() + oa.size());
+               }
+               if (!occ_beta.is_none()) {
+                 I32Array ob = occ_beta.cast<I32Array>();
+                 if (ob.ndim() != 2 || static_cast<std::size_t>(ob.shape(1)) != sys.n_beta()) {
+                   throw std::invalid_argument("occ_beta must have shape [K, n_beta]");
+                 }
+                 const std::size_t kb = static_cast<std::size_t>(ob.shape(0));
+                 if (kdet > 0 && kb != kdet) {
+                   throw std::invalid_argument("occ_alpha and occ_beta must have the same number of determinants K");
+                 }
+                 kdet = kb;
+                 spec.occ_beta.assign(ob.data(), ob.data() + ob.size());
+               }
+               if (!ci_weights.is_none()) {
+                 F64Array cw = ci_weights.cast<F64Array>();
+                 if (cw.ndim() != 1 && cw.ndim() != 2) {
+                   throw std::invalid_argument("ci_weights must have shape [K] or [S, K]");
+                 }
+                 const std::size_t kc = static_cast<std::size_t>(cw.shape(cw.ndim() - 1));
+                 if (kdet > 0 && kc != kdet) {
+                   throw std::invalid_argument("ci_weights last dimension must equal K");
+                 }
+                 kdet = kc;
+                 spec.num_states = (cw.ndim() == 2) ? static_cast<std::size_t>(cw.shape(0)) : 1;
+                 spec.ci_weights.assign(cw.data(), cw.data() + cw.size());
+               }
+               if (kdet == 0) throw std::invalid_argument("ScfWavefunction: num_dets must be >= 1");
+               spec.num_dets = kdet;
+             }
              return std::make_shared<ham::ScfWavefunction>(std::move(spec));
            }),
            py::arg("system"), py::arg("basis"), py::arg("mo_coeff_alpha"), py::arg("mo_coeff_beta") = py::none(),
-           "Slater determinant on an arbitrary PySCF AOBasis (supports supermolecule nao_super > nao_A for FDE pretraining)")
+           py::arg("occ_alpha") = py::none(), py::arg("occ_beta") = py::none(),
+           py::arg("ci_weights") = py::none(),
+           "Single- or multi-determinant Slater wavefunction on an arbitrary PySCF AOBasis")
       .def_property_readonly("basis", &ham::ScfWavefunction::basis, py::return_value_policy::copy);
 
   // --------------------------------------------------------------------------- Custom ECPs & Link-Atom Pseudopotentials

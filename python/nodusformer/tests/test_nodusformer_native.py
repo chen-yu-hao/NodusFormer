@@ -140,3 +140,64 @@ def test_default_architecture_heads_dim_and_dense_steps():
     p_exp = explicit_net.init(7)
     assert p_def.size == p_exp.size
     np.testing.assert_array_equal(p_def, p_exp)
+
+
+def test_multiref_native_options_and_config_roundtrip():
+    import json
+    import ferminet_cpp as fc
+
+    atoms = np.array([[0.0, 0.0, -0.5], [0.0, 0.0, 0.5]], dtype=np.float64)
+    pos = np.array([0.4, 0.2, -0.3, -0.2, 0.5, 0.4, 0.1, -0.6, 0.2], dtype=np.float64)
+    for mode in ('dense_q', 'dense_v', 'hybrid'):
+        net = make_nodusformer(
+            (2, 1), [3.0, 1.0], device='cpu',
+            num_layers=4, embed_dim=16, mlp_hidden_dims=[16],
+            num_heads=2, heads_dim=8, qk_dim=4,
+            dense_steps=(1, 2, 3), determinants=4, lowrank_rank=4,
+            attn_mode=mode, use_attn_out_proj=True,
+            use_det_weights=True, envelope_sigma_min=0.05,
+        )
+        p = net.init(11)
+        e = net.local_energy(p, pos, atoms)
+        assert np.isfinite(e), f'non-finite local energy for mode={mode}'
+
+    cfg = fc.FermiNetConfig.preset('c2h4')
+    cfg.set('network.network_type', 'nodusformer')
+    cfg.set('network.nodusformer.attn_mode', 'dense_v')
+    cfg.set('network.nodusformer.use_attn_out_proj', True)
+    cfg.set('network.nodusformer.use_det_weights', True)
+    cfg.set('network.nodusformer.envelope_sigma_min', 0.05)
+    cfg.validate()
+    dumped = cfg.to_json()
+    parsed = json.loads(dumped)['network']['nodusformer']
+    assert parsed['attn_mode'] == 'dense_v'
+    assert parsed['use_attn_out_proj'] is True
+    assert parsed['use_det_weights'] is True
+    assert abs(parsed['envelope_sigma_min'] - 0.05) < 1e-12
+    cfg2 = fc.FermiNetConfig.from_json(dumped)
+    cfg2.validate()
+    assert json.loads(cfg2.to_json())['network']['nodusformer'] == parsed
+
+    # Legacy JSON without new fields must default cleanly for backward compatibility
+    legacy = json.dumps({
+        'network': {'network_type': 'nodusformer', 'nodusformer': {'num_layers': 4, 'heads_dim': 64}}
+    })
+    cfg_leg = fc.FermiNetConfig.from_json(legacy)
+    leg_nf = json.loads(cfg_leg.to_json())['network']['nodusformer']
+    assert leg_nf['attn_mode'] == 'dense_q'
+    assert leg_nf['use_attn_out_proj'] is False
+    assert leg_nf['use_det_weights'] is False
+    assert leg_nf['envelope_sigma_min'] == 0.0
+
+    # Invalid values must raise ValueError on validate()
+    import pytest
+    bad_cfg = fc.FermiNetConfig.preset('c2h4')
+    bad_cfg.set('network.network_type', 'nodusformer')
+    bad_cfg.set('network.nodusformer.attn_mode', 'invalid_mode')
+    with pytest.raises(ValueError):
+        bad_cfg.validate()
+    bad_cfg2 = fc.FermiNetConfig.preset('c2h4')
+    bad_cfg2.set('network.network_type', 'nodusformer')
+    bad_cfg2.set('network.nodusformer.envelope_sigma_min', -0.01)
+    with pytest.raises(ValueError):
+        bad_cfg2.validate()
