@@ -526,7 +526,11 @@ void test_kfac_all_5_blocks_gpu(CudaContext& ctx) {
                                       gstats.qmc_atom_A_view(3, 1), gstats.qmc_atom_G_view(3, 1),
                                       false);
       gstats.accumulate_diagonal_from_scores(ctx, 4, ddjd.matrix_view(B, 10), true);
-      gopt.step(ctx, d_p.data(), dgrad.data(), gstats.views(1.0), B, -2.9, 0.05);
+      const auto st = gopt.step(ctx, d_p.data(), dgrad.data(), gstats.views(1.0), B, -2.9, 0.05);
+      const double scaled = st.precond_norm_sq * st.learning_rate * st.learning_rate;
+      REQUIRE_TRUE(std::isfinite(scaled) && scaled > 0 && st.step_norm > 0, "KFAC norms");
+      REQUIRE_TRUE(std::abs(st.trust_scale - std::min(1.0, std::sqrt(kcfg.norm_constraint / scaled)))
+                       < 1.e-12, "KFAC clipping statistic");
     };
 
     run_gpu_step(gpu64, stats64, d_p64, double(0));
@@ -572,6 +576,9 @@ void test_adam_and_lamb_gpu(CudaContext& ctx) {
   d_pl64.upload(init_p.data(), P, ctx.stream());
   GpuAdamOptimizer<double> adam64(fcfg, P);
   GpuLambOptimizer<double> lamb64(fcfg, blocks, P);
+  GpuAdamOptimizer<double> clipped(fcfg, P, 1.0);
+  DeviceBuffer<double> d_clipped;
+  d_clipped.upload(init_p.data(), P, ctx.stream());
 
   const auto init_f32 = to_vec_T<float>(init_p);
   DeviceBuffer<float> d_pa32, d_pl32;
@@ -588,8 +595,15 @@ void test_adam_and_lamb_gpu(CudaContext& ctx) {
 
     DeviceBuffer<double> d_g64;
     d_g64.upload(g.data(), P, ctx.stream());
-    adam64.step(ctx, d_pa64.data(), d_g64.data(), P, -2.9, 0.1);
-    lamb64.step(ctx, d_pl64.data(), d_g64.data(), P, -2.9, 0.1);
+    const auto a = adam64.step(ctx, d_pa64.data(), d_g64.data(), P, -2.9, 0.1);
+    const auto l = lamb64.step(ctx, d_pl64.data(), d_g64.data(), P, -2.9, 0.1);
+    const auto c = clipped.step(ctx, d_clipped.data(), d_g64.data(), P, -2.9, 0.1);
+    double sq = 0;
+    for (double v : g) sq += v * v;
+    const double scale = std::min(1.0, 1.0 / std::sqrt(sq));
+    REQUIRE_TRUE(a.trust_scale == 1.0 && a.step_norm > 0.0, "Adam without clipping");
+    REQUIRE_TRUE(std::abs(c.trust_scale - scale) < 1.e-12 && c.step_norm > 0.0, "Adam clip");
+    REQUIRE_TRUE(std::abs(l.trust_scale - scale) < 1.e-12 && l.step_norm > 0.0, "LAMB clip");
 
     const auto g32 = to_vec_T<float>(g);
     DeviceBuffer<float> d_g32;
@@ -598,6 +612,10 @@ void test_adam_and_lamb_gpu(CudaContext& ctx) {
     lamb32.step(ctx, d_pl32.data(), d_g32.data(), P, -2.9, 0.1);
   }
 
+  DeviceBuffer<double> zeros;
+  zeros.resize(P, true, ctx.stream());
+  REQUIRE_TRUE(clipped.step(ctx, d_clipped.data(), zeros.data(), P, 0, 0).trust_scale == 1.0,
+               "zero gradient resets clip scale");
   const double adam_err64 = max_abs_diff(download_as_f64(ctx, d_pa64).data(), p_adam_cpu.data(), P);
   const double lamb_err64 = max_abs_diff(download_as_f64(ctx, d_pl64).data(), p_lamb_cpu.data(), P);
   const double adam_err32 = max_abs_diff(download_as_f64(ctx, d_pa32).data(), p_adam_cpu.data(), P);

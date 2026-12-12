@@ -662,6 +662,38 @@ double test_kernels_suite(CudaContext& ctx) {
     check_cond(e_all < tol, "cuda_linear_vjp_batched(dX, dW, db, KFAC A/G, SPRING dO)", e_all, tol);
   }
 
+  // Exercise both weighted-row layouts with a partial final block per walker.
+  {
+    constexpr std::size_t walkers = 3, tokens = 13, channels = 21, rows = walkers * tokens;
+    const T weights[] = {T(-0.5), T(0), T(0.25)};
+    std::vector<T> x(rows, T(2));
+    DeviceBuffer<T> dx(rows), dw(channels), db(channels), w(channels), scales(walkers);
+    dx.upload(x.data(), rows, ctx.stream());
+    scales.upload(weights, walkers, ctx.stream());
+    for (const auto ld : {channels, channels + 3}) {
+      std::vector<T> dy(rows * ld, T(-101));
+      std::vector<double> expected(channels, 0);
+      for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t c = 0; c < channels; ++c) {
+          dy[r * ld + c] = T(r + c);
+          expected[c] += weights[r / tokens] * dy[r * ld + c];
+        }
+      }
+      DeviceBuffer<T> d_dy(dy.size());
+      d_dy.upload(dy.data(), dy.size(), ctx.stream());
+      ferminet::cuda::cuda_linear_vjp_batched<T>(
+          ctx, dx.matrix_view(rows, 1), walkers, tokens, w.matrix_view(1, channels),
+          ferminet::cuda::ConstDeviceMatrixView<T>(d_dy.data(), rows, channels, ld),
+          {}, dw.matrix_view(1, channels), db.data(), false, false, {}, {}, false, {}, 0,
+          false, 0, T(1), scales.data());
+      const double bias_err = download_and_compare(ctx, db, expected.data(), channels);
+      for (auto& v : expected) v *= 2;
+      const double weight_err = download_and_compare(ctx, dw, expected.data(), channels);
+      const double err = std::max(bias_err, weight_err);
+      check_cond(err < tol, "weighted linear VJP layouts", err, tol);
+    }
+  }
+
   // 3.5 Register-fused Elementwise Jets & VJPs (`tanh`, `silu`, `gelu`, `softplus`, `exp`, `mul`)
   {
     const std::size_t M = T_tok * C_in;

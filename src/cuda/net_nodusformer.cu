@@ -287,14 +287,31 @@ __device__ __forceinline__ void nf_rescale_derivs_dev(T r, T& s, T& ds, T& d2s) 
   }
 }
 
+__device__ __forceinline__ std::size_t nf_atom_feature_dim(const detail::GpuFeatureParams& fp) {
+  return fp.kind == 0 ? (fp.zora_features ? 8 : 4) : (fp.include_r_ae ? 7 : 6);
+}
+
+template <typename T>
+__device__ __forceinline__ T nf_zora_features(const detail::GpuFeatureParams& fp,
+                                             std::size_t atom, T r, T x, T y, T z, T* dst) {
+  const T scale = atom < 64 ? static_cast<T>(fp.z_scale[atom]) : T(1);
+  const T g = scale / (T(1) + scale * r);
+  dst[4] = nf_log1p(scale * r);
+  dst[5] = x * g;
+  dst[6] = y * g;
+  dst[7] = z * g;
+  return g;
+}
+
 template <typename T>
 __device__ __forceinline__ void nf_eval_1e_atom_5p_dev(const detail::GpuFeatureParams& fp,
+                                                       std::size_t atom,
                                                        const T u_val[3],
                                                        const T u_grad[3][3],
                                                        T& r_val_out,
                                                        T r_grad_out[3],
                                                        T& r_lap_out,
-                                                       T feat[5][7]) {
+                                                       T feat[5][8]) {
   const T r2 = u_val[0] * u_val[0] + u_val[1] * u_val[1] + u_val[2] * u_val[2];
   const T r = nf_sqrt(r2);
   r_val_out = r;
@@ -361,6 +378,30 @@ __device__ __forceinline__ void nf_eval_1e_atom_5p_dev(const detail::GpuFeatureP
         feat[2][1 + a] = gu1 * s + u_val[a] * gs1;
         feat[3][1 + a] = gu2 * s + u_val[a] * gs2;
         feat[4][1 + a] = u_val[a] * lap_s + T(2) * (gu0 * gs0 + gu1 * gs1 + gu2 * gs2);
+      }
+    }
+    if (fp.zora_features) {
+      // g = d log(1 + Z r) / dr. Keep the metric-weighted distance derivatives.
+      const T g = nf_zora_features(fp, atom, r, u_val[0], u_val[1], u_val[2], feat[0]);
+      const T dg = -g * g;
+      T grad_r_sq = T(0);
+#pragma unroll
+      for (int d = 0; d < 3; ++d) {
+        feat[1 + d][4] = g * r_grad_out[d];
+        grad_r_sq += r_grad_out[d] * r_grad_out[d];
+      }
+      feat[4][4] = g * r_lap_out + dg * grad_r_sq;
+      const T lap_g = dg * r_lap_out + T(2) * g * g * g * grad_r_sq;
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+        T cross = T(0);
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+          const T grad_g = dg * r_grad_out[d];
+          feat[1 + d][5 + a] = u_grad[d][a] * g + u_val[a] * grad_g;
+          cross += u_grad[d][a] * grad_g;
+        }
+        feat[4][5 + a] = u_val[a] * lap_g + T(2) * cross;
       }
     }
     return;
@@ -827,7 +868,7 @@ __global__ void build_1e_feat_and_rae_primal_kernel(std::size_t B_c,
 
   const T* ri = d_R + bi * 3;
   const T rix = ri[0], riy = ri[1], riz = ri[2];
-  const std::size_t stride_a = (fp.kind == 0) ? 4 : (fp.include_r_ae ? 7 : 6);
+  const std::size_t stride_a = nf_atom_feature_dim(fp);
   for (std::size_t I = 0; I < na; ++I) {
     const T* aI = d_atoms + I * 3;
     const T ux = rix - aI[0];
@@ -850,6 +891,7 @@ __global__ void build_1e_feat_and_rae_primal_kernel(std::size_t B_c,
         dst[2] = uy * s;
         dst[3] = uz * s;
       }
+      if (fp.zora_features) nf_zora_features(fp, I, r, ux, uy, uz, dst);
     } else {
       constexpr T k2Pi = static_cast<T>(kTwoPiNf);
       T s_frac[3];
@@ -937,7 +979,7 @@ __global__ void build_1e_feat_with_spin_primal_kernel(std::size_t B_c,
   T* dst_row = feat_out + bi * d_in;
   dst_row[d1] = spins[i];
 
-  const std::size_t stride_a = (fp.kind == 0) ? 4 : (fp.include_r_ae ? 7 : 6);
+  const std::size_t stride_a = nf_atom_feature_dim(fp);
   for (std::size_t I = 0; I < na; ++I) {
     const std::size_t idx = bi * na + I;
     const T ux = ae[idx * 3 + 0];
@@ -959,6 +1001,7 @@ __global__ void build_1e_feat_with_spin_primal_kernel(std::size_t B_c,
         dst[2] = uy * s;
         dst[3] = uz * s;
       }
+      if (fp.zora_features) nf_zora_features(fp, I, r, ux, uy, uz, dst);
     } else {
       constexpr T k2Pi = static_cast<T>(kTwoPiNf);
       T s_frac[3];
@@ -1022,15 +1065,37 @@ __global__ void fused_tanh_res_g0_rmsnorm_primal_warp_kernel(const T* x_in,
                                                              T* prenorm_out,
                                                              T* out,
                                                              std::size_t rows,
-                                                             std::size_t C) {
+                                                             std::size_t C,
+                                                             std::size_t z_ld = 0) {
   const std::size_t row = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
   const int lane = threadIdx.x & 31;
   if (row >= rows || C == 0) return;
 
   const std::size_t base = row * C;
+  z_lin += row * (z_ld ? z_ld : C);
   T ms = T(0);
+  // Keep each lane's residuals live across the reduction on the default backbone.
+  // x_in and out may alias. Preserve the original per-lane FMA order.
+  if (C == 256 && norm_scale && !prenorm_out && !tanh_out) {
+    T pre[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int c = lane + 32 * j;
+      T v = x_in[base + c] + nf_tanh(z_lin[c] + z_bias[c]);
+      if (g0_scale && g0) v = nf_fma(g0_scale[c], g0[base + c], v);
+      pre[j] = v;
+      ms = nf_fma(v, v, ms);
+    }
+    const T s = nf_rsqrt(warp_sum_nf<T>(ms) / T(256) + T(kRmsNormEps));
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int c = lane + 32 * j;
+      out[base + c] = norm_scale[c] * pre[j] * s;
+    }
+    return;
+  }
   for (std::size_t c = lane; c < C; c += 32) {
-    const T th = nf_tanh(z_lin[base + c] + z_bias[c]);
+    const T th = nf_tanh(z_lin[c] + z_bias[c]);
     if (tanh_out != nullptr) tanh_out[base + c] = th;
     T pre = x_in[base + c] + th;
     if (g0_scale != nullptr && g0 != nullptr) {
@@ -1052,7 +1117,7 @@ __global__ void fused_tanh_res_g0_rmsnorm_primal_warp_kernel(const T* x_in,
     if (prenorm_out != nullptr) {
       pre = prenorm_out[base + c];
     } else {
-      const T th = nf_tanh(z_lin[base + c] + z_bias[c]);
+      const T th = nf_tanh(z_lin[c] + z_bias[c]);
       pre = x_in[base + c] + th;
       if (g0_scale != nullptr && g0 != nullptr) {
         pre = nf_fma(g0_scale[c], g0[base + c], pre);
@@ -1176,6 +1241,41 @@ __global__ void biased_attention_primal_strided_kernel(std::size_t B_c,
   T* s_w = s_base + static_cast<std::size_t>(w) * ne;
   const std::size_t n_upairs = (ne * (ne - 1)) / 2;
   const std::size_t h_col = bias_col0 + h;
+
+  // One key per lane. Broadcast its probability directly to both output columns,
+  // keeping the same max/sum reduction and increasing-j FMA order as below.
+  if (kUpairBias && qk_dim == 8 && v_dim == 64 && ne <= 32) {
+    const unsigned int n = static_cast<unsigned int>(ne);
+    T z = nf_neg_inf<T>();
+    if (lane < n) {
+      z = T(0);
+      if (lane != i && bias_all) {
+        const std::size_t j = lane;
+        const auto up = upair_index_dev(i < j ? i : j, i < j ? j : i, ne);
+        z = bias_all[(b * n_upairs + up) * bias_ld + h_col];
+      }
+      const T* kj = K + (b * ne + lane) * k_stride + h * 8;
+#pragma unroll
+      for (int m = 0; m < 8; ++m) z = nf_fma(s_qi[w][m], kj[m], z);
+    }
+    const T max_z = warp_max_nf<T>(z);
+    const T e = lane < n ? nf_exp(z - max_z) : T(0);
+    const T p = e * (T(1) / warp_sum_nf<T>(e));
+    if (probs_out && lane < n) probs_out[idx * ne + lane] = p;
+    T* oi = out + (b * ne + i) * d_v + h * 64 + lane;
+    T lo = accum_out ? oi[0] : T(0);
+    T hi = accum_out ? oi[32] : T(0);
+    const T* v = V + b * ne * v_stride + h * 64 + lane;
+#pragma unroll 4
+    for (unsigned int j = 0; j < n; ++j) {
+      const T weight = __shfl_sync(kFullMask, p, j);
+      lo = nf_fma(weight, v[j * v_stride], lo);
+      hi = nf_fma(weight, v[j * v_stride + 32], hi);
+    }
+    oi[0] = lo;
+    oi[32] = hi;
+    return;
+  }
 
   T max_z = nf_neg_inf<T>();
   for (std::size_t j = static_cast<std::size_t>(lane); j < ne; j += 32) {
@@ -2728,13 +2828,13 @@ __global__ void build_1e_feat_with_spin_5p_jet_kernel(std::size_t B_c,
     }
   }
 
-  const std::size_t atom_feat_dim = (fp.kind == 0) ? 4 : (fp.include_r_ae ? 7 : 6);
+  const std::size_t atom_feat_dim = nf_atom_feature_dim(fp);
   for (std::size_t I = first_atom; I < (FirstOrder ? first_atom + 1 : na); ++I) {
     const T* aI = atoms + I * 3;
     const T u_val[3] = {ri[0] - aI[0], ri[1] - aI[1], ri[2] - aI[2]};
     T r_val = T(0), r_grad[3]{T(0), T(0), T(0)}, r_lap = T(0);
-    T f5[5][7];
-    nf_eval_1e_atom_5p_dev<T>(fp, u_val, u_grad, r_val, r_grad, r_lap, f5);
+    T f5[5][8];
+    nf_eval_1e_atom_5p_dev<T>(fp, I, u_val, u_grad, r_val, r_grad, r_lap, f5);
 
     if constexpr (FirstOrder) {
       for (int a = 0; a < 3; ++a) ae_primal[(bi * na + I) * 3 + a] = u_val[a];
@@ -7482,6 +7582,7 @@ struct JetGraphKey {
 struct JetGraphSlot {
   JetGraphKey key{};
   std::size_t arena_tot = 0;
+  std::size_t actual_chunk = 0;
   cudaGraphExec_t exec = nullptr;
   std::uint64_t last_use = 0;
 };
@@ -7763,17 +7864,10 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
           T* ga_slice = qkv_buf + 2 * d_qk + d_a;
           blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, B_c * ne, d_a,
                         d_a, T(1), a.data(), d_a, P + dm.w_aa.off_w, d_a, T(1), ga_slice, dn_cols);
-          {
-            DeviceArenaScope dm_scope(arena);
-            DeviceMatrixView<T> tmp_a_compact = make_device_arena_matrix<T>(arena, B_c * ne, d_a);
-            FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(tmp_a_compact.data(), d_a * sizeof(T), ga_slice,
-                                                  dn_cols * sizeof(T), d_a * sizeof(T), B_c * ne,
-                                                  cudaMemcpyDeviceToDevice, ctx.stream()));
-            const T* ns_a = cfg_.use_layer_norm ? (P + lay_.dense_norm_a[d_idx].off) : nullptr;
-            fused_tanh_res_g0_rmsnorm_primal_warp_kernel<T><<<rn_blks, 128, 0, ctx.stream()>>>(
-                a.data(), tmp_a_compact.data(), P + dm.off_b_a, nullptr, nullptr, ns_a, nullptr,
-                nullptr, a.data(), B_c * ne, d_a);
-          }
+          const T* ns_a = cfg_.use_layer_norm ? (P + lay_.dense_norm_a[d_idx].off) : nullptr;
+          fused_tanh_res_g0_rmsnorm_primal_warp_kernel<T><<<rn_blks, 128, 0, ctx.stream()>>>(
+              a.data(), ga_slice, P + dm.off_b_a, nullptr, nullptr, ns_a, nullptr, nullptr,
+              a.data(), B_c * ne, d_a, dn_cols);
           ++d_idx;
         }
       }
@@ -8211,15 +8305,9 @@ void GpuNodusFormer<T>::eval_log_psi_batch(CudaContext& ctx,
       (this->log_psi_chunk_size_ > 0) ? std::min(this->log_psi_chunk_size_, auto_cap) : auto_cap;
   const std::size_t lp_bytes = this->walker_bytes_[this->Forward][0];
   const bool calibrating = (lp_bytes == 0);
-  if (!calibrating) {
-    std::size_t reusable = 0;
-    for (const auto& b : log_psi_buckets_) {
-      if (b.bc == chunk) reusable = std::max(reusable, b.arena.reusable_bytes());
-    }
-    const std::size_t graph_avail = ctx.free_and_total_vram().first + reusable;
-    if (chunk * lp_bytes > graph_avail / 2) {
-      chunk = std::max<std::size_t>(1, (graph_avail / 2) / lp_bytes);
-    }
+  std::size_t reusable = 0;
+  for (const auto& b : log_psi_buckets_) {
+    if (b.bc == chunk) reusable = std::max(reusable, b.arena.reusable_bytes());
   }
   this->walker_chunks(ctx, B, chunk, this->Forward, 0,
                       [&](std::size_t b0, std::size_t B_c) {
@@ -8231,7 +8319,7 @@ void GpuNodusFormer<T>::eval_log_psi_batch(CudaContext& ctx,
     } else {
       eval_log_psi_chunk(ctx, B_c, d_R + b0 * D, s_c, l_c);
     }
-  });
+  }, reusable);
 }
 
 // =============================================================================
@@ -8285,7 +8373,7 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
       lay_.active_spin_offsets[0] == 0 && n_tiles_iso <= 65535 &&
       ((16 * na + 4 * k_tot * rank) * sizeof(T) <= def_smem);
   const bool use_fast_coord_vjp =
-      fast_obc && fast_iso_orb && ((7 * ne) * sizeof(T) + 256 <= def_smem);
+      fast_obc && !fp.zora_features && fast_iso_orb && ((7 * ne) * sizeof(T) + 256 <= def_smem);
   const bool fuse_simple_ee_in_coord =
       use_fast_coord_vjp && (lay_.jas_spec.kind == net::JastrowKind::kSimpleEE) &&
       !lay_.jas_spec.pbc_enabled;
@@ -9643,25 +9731,9 @@ void GpuNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
   const unsigned vg_mode = 2 + (d_metric_chol_LT != nullptr);
   const std::size_t vg_bytes = this->walker_bytes_[this->Jet][vg_mode];
   const bool calibrating = (vg_bytes == 0);
-  if (!calibrating) {
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
-    if (capture == cudaStreamCaptureStatusNone) {
-      std::size_t reusable = 0;
-      for (const auto& b : val_grad_buckets_) {
-        if (b.bc == chunk) reusable = std::max(reusable, b.arena.reusable_bytes());
-      }
-      const std::size_t graph_avail = ctx.free_and_total_vram().first + reusable;
-      if (chunk * vg_bytes > graph_avail / 2) {
-        chunk = std::max<std::size_t>(1, (graph_avail / 2) / vg_bytes);
-      }
-      // Keep uniform graphed chunks (no ungraphed tail!) when `B` is a power of 2 and chunk < B.
-      if (chunk < B && (B & (B - 1)) == 0 && (B % chunk) != 0) {
-        std::size_t pow2 = 1;
-        while ((pow2 << 1) <= chunk) pow2 <<= 1;
-        chunk = pow2;
-      }
-    }
+  std::size_t reusable = 0;
+  for (const auto& b : val_grad_buckets_) {
+    if (b.bc == chunk) reusable = std::max(reusable, b.arena.reusable_bytes());
   }
   this->walker_chunks(ctx, B, chunk, this->Jet, vg_mode,
                       [&](std::size_t b0, std::size_t B_c) {
@@ -9674,7 +9746,7 @@ void GpuNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
     } else {
       eval_val_grad_chunk(ctx, B_c, d_R + b0 * D, s_c, l_c, g_c, m_c);
     }
-  });
+  }, reusable, /*uniform_power_of_two=*/true);
 }
 
 // =============================================================================
@@ -11634,6 +11706,13 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
   }
   const bool record = prepare_tape(ctx, B, d_R);
   const unsigned jet_mode = (d_metric_chol_LT != nullptr) ? 1u : 0u;
+  // A graph hit bypasses walker_chunks. Apply the explicit budget before lookup
+  // so shrinking the workspace cannot replay a larger, previously captured batch.
+  const auto walker_bytes = this->walker_bytes_[this->Jet][jet_mode];
+  if (walker_bytes && this->workspace_budget_) {
+    const auto fit = std::max<std::size_t>(1, this->workspace_budget_ / walker_bytes);
+    chunk = std::min(chunk, fit);
+  }
 
   auto run_all_chunks = [&]() {
     this->walker_chunks(ctx, B, chunk, this->Jet, jet_mode,
@@ -11734,6 +11813,7 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
             tot_before >= cache.slots[i].arena_tot) {
           cache.slots[i].last_use = ++cache.tick;
           hit_exec = cache.slots[i].exec;
+          this->last_chunks_[this->Jet] = cache.slots[i].actual_chunk;
           break;
         }
       }
@@ -11784,6 +11864,9 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
               }
               cache.slots[victim].key = key;
               cache.slots[victim].arena_tot = tot_after;
+              cache.slots[victim].actual_chunk =
+                  std::min({B, chunk, this->capture_chunks_[this->Jet][jet_mode]});
+              this->last_chunks_[this->Jet] = cache.slots[victim].actual_chunk;
               cache.slots[victim].exec = exec;
               cache.slots[victim].last_use = ++cache.tick;
             }

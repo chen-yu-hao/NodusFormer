@@ -119,6 +119,38 @@ __global__ void dot_partials_f64_kernel(const T* x,
   }
 }
 
+// Keep the norm and clipping decision on the update stream. Slot 0 is filled
+// later by the step-norm reduction, so all stats need just one host transfer.
+template <bool Kfac>
+__global__ void finalize_clip_kernel(const double* partials, unsigned int count,
+                                     double limit, double lr, double* stats) {
+  __shared__ double smem[8];
+  double acc = 0.0;
+  for (unsigned int i = threadIdx.x; i < count; i += blockDim.x) acc += partials[i];
+  const double dot = block_sum_f64(acc, smem);
+  if (threadIdx.x == 0) {
+    double scale = 1.0;
+    if constexpr (Kfac) {
+      const double sq = dot < 0.0 ? 0.0 : dot;
+      const double scaled = sq * lr * lr;
+      if (limit > 0.0 && scaled > 0.0) scale = fmin(1.0, sqrt(limit / scaled));
+      stats[2] = sq;
+    } else {
+      const double norm = sqrt(dot);
+      if (norm > limit) scale = limit / norm;
+    }
+    stats[1] = scale;
+  }
+}
+
+template <bool Kfac, typename T>
+void compute_clip(CudaContext& ctx, std::size_t n, const T* x, const T* y,
+                  double limit, double lr, double* stats, double* partials) {
+  const unsigned int nb = calc_reduce_blocks(n);
+  dot_partials_f64_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(x, y, n, partials);
+  finalize_clip_kernel<Kfac><<<1, kBlockThreads, 0, ctx.stream()>>>(partials, nb, limit, lr, stats);
+}
+
 template <typename T>
 double dot_fp64_to_host(CudaContext& ctx,
                         std::size_t n,
@@ -187,7 +219,7 @@ __global__ void adam_step_partials_kernel(T* params,
                                           double* mu,
                                           double* nu,
                                           std::size_t n,
-                                          double g_scale,
+                                          const double* clip,
                                           double b1,
                                           double b2,
                                           double inv_bc1,
@@ -205,7 +237,7 @@ __global__ void adam_step_partials_kernel(T* params,
   for (std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        j < n;
        j += stride) {
-    const double gj = g_scale * static_cast<double>(grad[j]);
+    const double gj = (clip ? *clip : 1.0) * static_cast<double>(grad[j]);
     const double mj = b1 * mu[j] + one_m_b1 * gj;
     const double vj = b2 * nu[j] + one_m_b2 * gj * gj;
     mu[j] = mj;
@@ -234,7 +266,7 @@ __global__ void lamb_adam_direction_kernel(const T* grad,
                                            double* nu,
                                            double* u_out,
                                            std::size_t n,
-                                           double g_clip_scale,
+                                           const double* clip,
                                            double b1,
                                            double b2,
                                            double inv_bc1,
@@ -244,7 +276,7 @@ __global__ void lamb_adam_direction_kernel(const T* grad,
   const double one_m_b2 = 1.0 - b2;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= n) return;
-  const double gj = g_clip_scale * static_cast<double>(grad[idx]);
+  const double gj = (clip ? *clip : 1.0) * static_cast<double>(grad[idx]);
   const double mj = b1 * mu[idx] + one_m_b1 * gj;
   const double vj = b2 * nu[idx] + one_m_b2 * gj * gj;
   mu[idx] = mj;
@@ -1232,7 +1264,8 @@ __global__ void kfac_momentum_update_partials_kernel(T* params,
                                                      T* velocities,
                                                      const T* pgrad,
                                                      std::size_t n,
-                                                     double neg_lr_clip,
+                                                     double neg_lr,
+                                                     const double* clip,
                                                      double momentum,
                                                      double* step_sq_partials) {
   __shared__ double smem[8];
@@ -1241,7 +1274,7 @@ __global__ void kfac_momentum_update_partials_kernel(T* params,
   for (std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        j < n;
        j += stride) {
-    const double delta = neg_lr_clip * static_cast<double>(pgrad[j]) +
+    const double delta = (neg_lr * *clip) * static_cast<double>(pgrad[j]) +
                          momentum * static_cast<double>(velocities[j]);
     const double p_old = static_cast<double>(params[j]);
     const T p_new = static_cast<T>(p_old + delta);
@@ -3413,29 +3446,27 @@ ferminet::opt::OptimizerStepStats GpuAdamOptimizer<T>::step(CudaContext& ctx,
   const std::int64_t t = step_;
   const double lr_t = cfg_.lr.eval(t);
 
-  double g_scale = 1.0;
-  if (max_grad_norm_ > 0.0 && num_params > 0) {
-    const double g_norm = std::sqrt(dot_fp64_to_host<T>(ctx, num_params, d_grad, nullptr, d_scalars_));
-    if (g_norm > max_grad_norm_) {
-      g_scale = max_grad_norm_ / g_norm;
-    }
-  }
-
   const double count_inc = static_cast<double>(t + 1);
   const double inv_bc1 = 1.0 / (1.0 - std::pow(cfg_.b1, count_inc));
   const double inv_bc2 = 1.0 / (1.0 - std::pow(cfg_.b2, count_inc));
 
-  double step_sq = 0.0;
+  double stats[2] = {0.0, 1.0};
   if (num_params > 0) {
     DeviceArenaScope scope(ctx.arena());
     const unsigned int nb = calc_reduce_blocks(num_params);
     double* d_part = ctx.arena().alloc<double>(nb);
+    const bool clip = max_grad_norm_ > 0.0;
+    if (clip) {
+      compute_clip<false, T>(ctx, num_params, d_grad, nullptr, max_grad_norm_, lr_t,
+                             d_scalars_.data(), d_part);
+    }
     adam_step_partials_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(
-        d_params_inout, d_grad, d_mu_.data(), d_nu_.data(), num_params, g_scale, cfg_.b1, cfg_.b2,
+        d_params_inout, d_grad, d_mu_.data(), d_nu_.data(), num_params,
+        clip ? d_scalars_.data() + 1 : nullptr, cfg_.b1, cfg_.b2,
         inv_bc1, inv_bc2, cfg_.eps, cfg_.eps_root, lr_t, d_part);
     reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_part, nb, 1,
                                                                       d_scalars_.data());
-    d_scalars_.download(&step_sq, 1, ctx.stream());
+    d_scalars_.download(stats, clip ? 2 : 1, ctx.stream());
     ctx.synchronize();
   }
 
@@ -3444,8 +3475,8 @@ ferminet::opt::OptimizerStepStats GpuAdamOptimizer<T>::step(CudaContext& ctx,
   st.loss_re = loss_re;
   st.variance = variance;
   st.learning_rate = lr_t;
-  st.trust_scale = g_scale;
-  st.step_norm = std::sqrt(std::max(step_sq, 0.0));
+  st.trust_scale = stats[1];
+  st.step_norm = std::sqrt(std::max(stats[0], 0.0));
 
   ++step_;
   return st;
@@ -3562,24 +3593,25 @@ ferminet::opt::OptimizerStepStats GpuLambOptimizer<T>::step(CudaContext& ctx,
   const std::int64_t t = step_;
   const double lr_t = cfg_.lr.eval(t);
 
-  double g_clip_scale = 1.0;
-  if (cfg_.global_grad_clip > 0.0 && num_params > 0) {
-    const double g_norm = std::sqrt(dot_fp64_to_host<T>(ctx, num_params, d_grad, nullptr, d_scalars_));
-    if (g_norm > cfg_.global_grad_clip) {
-      g_clip_scale = cfg_.global_grad_clip / g_norm;
-    }
-  }
-
   const double count_inc = static_cast<double>(t + 1);
   const double inv_bc1 = 1.0 / (1.0 - std::pow(cfg_.b1, count_inc));
   const double inv_bc2 = 1.0 / (1.0 - std::pow(cfg_.b2, count_inc));
 
-  double step_sq = 0.0;
+  double stats[2] = {0.0, 1.0};
   if (num_params > 0) {
+    DeviceArenaScope scope(ctx.arena());
+    const unsigned int nb = calc_reduce_blocks(num_params);
+    double* d_part = ctx.arena().alloc<double>(nb);
+    const bool clip = cfg_.global_grad_clip > 0.0;
+    if (clip) {
+      compute_clip<false, T>(ctx, num_params, d_grad, nullptr, cfg_.global_grad_clip, lr_t,
+                             d_scalars_.data(), d_part);
+    }
     const unsigned int full_blk =
         static_cast<unsigned int>((num_params + kBlockThreads - 1) / kBlockThreads);
     lamb_adam_direction_kernel<T><<<full_blk, kBlockThreads, 0, ctx.stream()>>>(
-        d_grad, d_mu_.data(), d_nu_.data(), d_u_.data(), num_params, g_clip_scale, cfg_.b1, cfg_.b2,
+        d_grad, d_mu_.data(), d_nu_.data(), d_u_.data(), num_params,
+        clip ? d_scalars_.data() + 1 : nullptr, cfg_.b1, cfg_.b2,
         inv_bc1, inv_bc2, cfg_.eps);
 
     if (!host_leaves_.empty()) {
@@ -3589,15 +3621,12 @@ ferminet::opt::OptimizerStepStats GpuLambOptimizer<T>::step(CudaContext& ctx,
               d_leaf_ratios_.data());
     }
 
-    DeviceArenaScope scope(ctx.arena());
-    const unsigned int nb = calc_reduce_blocks(num_params);
-    double* d_part = ctx.arena().alloc<double>(nb);
     lamb_apply_update_partials_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(
         d_params_inout, d_u_.data(), d_param_leaf_idx_.data(), d_leaf_ratios_.data(), num_params,
         lr_t, d_part);
     reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_part, nb, 1,
                                                                       d_scalars_.data());
-    d_scalars_.download(&step_sq, 1, ctx.stream());
+    d_scalars_.download(stats, clip ? 2 : 1, ctx.stream());
     ctx.synchronize();
   }
 
@@ -3606,8 +3635,8 @@ ferminet::opt::OptimizerStepStats GpuLambOptimizer<T>::step(CudaContext& ctx,
   st.loss_re = loss_re;
   st.variance = variance;
   st.learning_rate = lr_t;
-  st.trust_scale = g_clip_scale;
-  st.step_norm = std::sqrt(std::max(step_sq, 0.0));
+  st.trust_scale = stats[1];
+  st.step_norm = std::sqrt(std::max(stats[0], 0.0));
 
   ++step_;
   return st;
@@ -4610,25 +4639,19 @@ ferminet::opt::OptimizerStepStats GpuKfacOptimizer<T>::step(
 
   apply_inverse(ctx, d_grad, d_pgrad_.data());
 
-  const double sq_norm_grads =
-      std::max(dot_fp64_to_host<T>(ctx, num_params_, d_pgrad_.data(), d_grad, d_scalars_), 0.0);
-  const double sq_norm_scaled = sq_norm_grads * lr_t * lr_t;
-  double clip_coeff = 1.0;
-  if (cfg_.norm_constraint > 0.0 && sq_norm_scaled > 0.0) {
-    clip_coeff = std::min(1.0, std::sqrt(cfg_.norm_constraint / sq_norm_scaled));
-  }
-
-  double step_sq = 0.0;
+  double metrics[3] = {0.0, 1.0, 0.0};
   if (num_params_ > 0) {
     DeviceArenaScope scope(ctx.arena());
     const unsigned int nb = calc_reduce_blocks(num_params_);
     double* d_part = ctx.arena().alloc<double>(nb);
+    compute_clip<true>(ctx, num_params_, d_pgrad_.data(), d_grad, cfg_.norm_constraint,
+                       lr_t, d_scalars_.data(), d_part);
     kfac_momentum_update_partials_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(
-        d_params_inout, d_velocities_.data(), d_pgrad_.data(), num_params_, -lr_t * clip_coeff,
-        cfg_.momentum, d_part);
+        d_params_inout, d_velocities_.data(), d_pgrad_.data(), num_params_, -lr_t,
+        d_scalars_.data() + 1, cfg_.momentum, d_part);
     reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_part, nb, 1,
                                                                       d_scalars_.data());
-    d_scalars_.download(&step_sq, 1, ctx.stream());
+    d_scalars_.download(metrics, 3, ctx.stream());
     ctx.synchronize();
   }
 
@@ -4641,10 +4664,10 @@ ferminet::opt::OptimizerStepStats GpuKfacOptimizer<T>::step(
   stats.learning_rate = lr_t;
   stats.damping = damp;
   stats.momentum = cfg_.momentum;
-  stats.trust_scale = clip_coeff;
+  stats.trust_scale = metrics[1];
   stats.norm_constraint = cfg_.norm_constraint;
-  stats.precond_norm_sq = sq_norm_grads;
-  stats.step_norm = std::sqrt(std::max(step_sq, 0.0));
+  stats.precond_norm_sq = metrics[2];
+  stats.step_norm = std::sqrt(std::max(metrics[0], 0.0));
 
   ++step_;
   return stats;

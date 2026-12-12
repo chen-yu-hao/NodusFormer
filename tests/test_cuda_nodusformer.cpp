@@ -2066,6 +2066,14 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
   small_base.jastrow = JastrowKind::kSimpleEE;
   small_base.feature_layer.rescale_inputs = true;
 
+  // Different nuclear charges exercise the eight-column ZORA stride and per-atom scales.
+  {
+    auto zora = small_base;
+    zora.feature_layer.zora_features = true;
+    verify_multiref_case<double>(ctx, h2o, zora, 6, 1e-12, 1e-11, "H2O-ZORA-features-F64");
+    verify_multiref_case<float>(ctx, h2o, zora, 6, 2e-4, 3e-3, "H2O-ZORA-features-F32");
+  }
+
   // 11a) H2O (closed-shell): dense_v, dense_v+all, hybrid+all, hybrid(1 dense), dense_q+all, L0-only W_o
   {
     NodusFormerConfig c_dv = small_base;
@@ -3242,6 +3250,17 @@ int main(int argc, char** argv) {
       // Warm & capture CUDA Graph with state_scale = 0.0
       for (int it = 0; it < 3; ++it) {
         gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      }
+      const auto lap_ref = download_as_double(ctx, d_lap);
+      for (const std::size_t budget : {1u, 0u}) {
+        gpu_wf.set_workspace_budget(budget);
+        for (int it = 0; it < 3; ++it) {
+          gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+          CHECK_COND(gpu_wf.last_chunk_sizes()[1] == (budget ? 1 : B), "Jet graph workspace cap");
+        }
+        const auto lap = download_as_double(ctx, d_lap);
+        CHECK_COND(max_rel_or_abs_diff(lap.data(), lap_ref.data(), B) < 1e-10,
+                   "Jet graph workspace change affected Laplacian");
       }
       // Change state_scale and verify graph cache immediately picks up the new scale
       cfg_sc.state_scale = {0.75};
