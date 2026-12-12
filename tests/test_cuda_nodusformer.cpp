@@ -2218,6 +2218,12 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     local.pair_jastrow_cutoff = 3.5;
     verify_multiref_case<double>(ctx, o3_24e, local, 2, 1e-11, 1e-10, "O3-local-R16-F64",
                                  true, true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision production(
+          ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, o3_24e, local, 2, 2e-4, 2e-3, "O3-local-R16-F32",
+                                  true, true);
+    }
     verify_multiref_se_cache<double>(ctx, o3_24e, local, "O3-local-R16-F64");
     verify_multiref_se_cache<float>(ctx, o3_24e, local, "O3-local-R16-F32");
     o3_hyb_r24.attn_mode = "hybrid";
@@ -2328,7 +2334,71 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
 
 }  // namespace
 
+static void benchmark_o3_jet(CudaContext& ctx) {
+  SystemSpec sys;
+  sys.ndim = 3;
+  sys.atoms = {Atom("O", 8, {0.0, 0.0, 0.0}), Atom("O", 8, {2.054, 0.0, 1.258}),
+               Atom("O", 8, {-2.054, 0.0, 1.258})};
+  sys.nspins = {12, 12};
+  NodusFormerConfig cfg;
+  cfg.determinants = 4;
+  cfg.attn_mode = "hybrid";
+  cfg.use_attn_out_proj = true;
+  cfg.use_det_weights = true;
+  cfg.envelope_sigma_min = 0.05;
+  cfg.pair_jastrow_cutoff = 3.5;
+  cfg.jastrow = JastrowKind::kSimpleEE;
+  cfg.feature_layer.rescale_inputs = true;
+  NodusFormerWavefunction cpu(sys, cfg, 42);
+  GpuNodusFormer<float> gpu(ctx, cpu);
+  constexpr std::size_t B = 128;
+  if (const char* size = std::getenv("NF_JET_CHUNK")) {
+    gpu.set_chunk_sizes(0, std::stoul(size), 0);
+  }
+  const auto D = sys.coord_dim();
+  auto x = cast_vec<float>(make_walkers(sys, B, 42));
+  DeviceBuffer<float> r(x.size()), result(B * (D + 3));
+  r.upload(x.data(), x.size(), ctx.stream());
+  auto run = [&] {
+    float* y = result.data();
+    gpu.eval_jet_batch(ctx, B, r.data(), y, y + B, y + 2 * B, y + (D + 2) * B);
+  };
+  for (int i = 0; i < 10; ++i) run();
+  cudaEvent_t start, stop;
+  FERMINET_CUDA_CHECK(cudaEventCreate(&start));
+  FERMINET_CUDA_CHECK(cudaEventCreate(&stop));
+  std::vector<float> times;
+  for (int trial = 0; trial < 5; ++trial) {
+    FERMINET_CUDA_CHECK(cudaEventRecord(start, ctx.stream()));
+    for (int i = 0; i < 10; ++i) run();
+    FERMINET_CUDA_CHECK(cudaEventRecord(stop, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaEventSynchronize(stop));
+    float ms = 0;
+    FERMINET_CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    times.push_back(ms / 10);
+  }
+  FERMINET_CUDA_CHECK(cudaEventDestroy(start));
+  FERMINET_CUDA_CHECK(cudaEventDestroy(stop));
+  std::sort(times.begin(), times.end());
+  const auto values = download_as_double(ctx, result);
+  CHECK_COND(std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); }),
+             "O3 nonfinite Jet");
+  std::printf("O3 Jet B=%zu P=%zu chunk=%zu min=%.4f median=%.4f max=%.4f ms\n", B,
+              cpu.num_params(), gpu.last_chunk_sizes()[1], times.front(), times[2], times.back());
+  if (const char* path = std::getenv("NF_JET_DUMP")) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(double));
+    CHECK_COND(out.good(), "O3 dump");
+  }
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--bench-o3-jet") {
+    CudaContext ctx;
+    ctx.set_matmul_precision(ferminet::cuda::MatmulPrecision::kDefaultFp32);
+    benchmark_o3_jet(ctx);
+    return g_failures ? 1 : 0;
+  }
   // Exercise the incremental implementation even for small regression fixtures.
   setenv("FERMINET_SE_FULL_FORWARD", "0", 1);
   bool multiref_only = false;

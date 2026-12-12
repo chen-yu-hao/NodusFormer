@@ -10351,6 +10351,22 @@ inline void launch_assemble_a0_and_v0_compact_c256(CudaContext& ctx,
           v_a_tm_out);
 }
 
+// The value/Laplacian GEMMs are small relative to the derivative projection.
+// Keep their reduction order stable when the derivative chunk is widened.
+template <typename T>
+inline void project_jet_planes(CudaContext& ctx, std::size_t walkers, std::size_t rows_per_walker,
+                               const T* x, const T* w, T* y, std::size_t k = 256,
+                               std::size_t n = 256) {
+  const bool tiled = std::is_same_v<T, float> && ctx.props().major == 8 && ctx.props().minor >= 6;
+  const auto tile = tiled ? std::size_t(16) : walkers;
+  for (std::size_t first = 0; first < walkers; first += tile) {
+    const auto rows = std::min(walkers - first, tile) * rows_per_walker;
+    const auto offset = first * rows_per_walker;
+    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, rows, n, k,
+                  T(1), x + offset * k, k, w, n, T(0), y + offset * n, n);
+  }
+}
+
 template <typename T>
 inline void launch_sparse_qk_compact_l0_wo_c256(CudaContext& ctx,
                                                 std::size_t B_c,
@@ -10442,10 +10458,8 @@ inline void launch_sparse_qk_compact_l0_wo_c256(CudaContext& ctx,
       ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, bd, 256, 64, T(1), st.d0_hm, 64,
       static_cast<long long>(bd * 64), w_o0, 256, static_cast<long long>(64 * 256), T(0), D0W, 256,
       static_cast<long long>(bd * 256), 4);
-  blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, bn, 256, 256, T(1),
-                st.o0, 256, w_o0, 256, T(0), st.y0_val, 256);
-  blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, bn, 256, 256, T(1),
-                st.lo0, 256, w_o0, 256, T(0), st.y0_lap, 256);
+  project_jet_planes(ctx, B_c, ne, st.o0, w_o0, st.y0_val);
+  project_jet_planes(ctx, B_c, ne, st.lo0, w_o0, st.y0_lap);
 
   detail_attn::assemble_l0_proj_compact_c256_kernel<T>
       <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
@@ -10504,10 +10518,8 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
       ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, bd, 256, 64, T(1), l0.d0_hm, 64,
       static_cast<long long>(bd * 64), M0, 256, static_cast<long long>(64 * 256), T(0), D0M, 256,
       static_cast<long long>(bd * 256), 4);
-  blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, bn, 256, 256, T(1),
-                l0.y0_val, 256, vwa0, 256, T(0), v0_val, 256);
-  blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, bn, 256, 256, T(1),
-                l0.y0_lap, 256, vwa0, 256, T(0), v0_lap, 256);
+  project_jet_planes(ctx, B_c, ne, l0.y0_val, vwa0, v0_val);
+  project_jet_planes(ctx, B_c, ne, l0.y0_lap, vwa0, v0_lap);
 
   detail_attn::assemble_l0_proj_compact_c256_kernel<T>
       <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
@@ -10530,8 +10542,9 @@ inline void launch_factored_dense_q_compact_c256(CudaContext& ctx,
   const std::size_t D = 3 * ne;
   st.s_d = ctx.arena().alloc<T>(B_c * ne * ne * 4);
   st.gamma_d = ctx.arena().alloc<T>(B_c * ne * D * 4);
-  st.o_d = ctx.arena().alloc<T>(B_c * ne * 256);
-  st.lo_d = ctx.arena().alloc<T>(B_c * ne * 256);
+  // A projected layer multiplies the value and trace together, never all D+2 planes.
+  st.o_d = ctx.arena().alloc<T>(2 * B_c * ne * 256);
+  st.lo_d = st.o_d + B_c * ne * 256;
   st.d_d = ctx.arena().alloc<T>(B_c * ne * 3 * 256);
   st.M_hm = ctx.arena().alloc<T>(4 * B_c * ne * 8 * 64);
 
@@ -11597,7 +11610,7 @@ __global__ __launch_bounds__(128) void waa_val_tanh_rmsnorm_c256_kernel(
   }
 }
 
-template <typename T, bool FromL0D0>
+template <typename T, bool FromL0D0, bool ProjectOnly = false>
 __global__ __launch_bounds__(128, 2) void reconstruct_grad_and_encode_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
@@ -11732,6 +11745,9 @@ __global__ __launch_bounds__(128, 2) void reconstruct_grad_and_encode_c256_kerne
           r0 += sc0_sv0 * detail_attn::af_ldg(d0 + (tok * 3 + c) * 256 + c0);
           r1 += sc0_sv1 * detail_attn::af_ldg(d0 + (tok * 3 + c) * 256 + c1);
         }
+      } else if constexpr (ProjectOnly) {
+        // The fused output projection adds the residual after W_o.
+        r0 = r1 = T(0);
       } else {
         const Vec2 prev = a_tok_v[(1 + ec0 + c) * 128 + tid];
         r0 = prev.x;
@@ -11753,7 +11769,7 @@ __global__ __launch_bounds__(128, 2) void reconstruct_grad_and_encode_c256_kerne
       Vec2 wv;
       wv.x = r0;
       wv.y = r1;
-      a_tok_v[(1 + ec0 + c) * 128 + tid] = wv;
+      if constexpr (!ProjectOnly) a_tok_v[(1 + ec0 + c) * 128 + tid] = wv;
       out0[c] = r0;
       out1[c] = r1;
 
@@ -15750,8 +15766,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
           a_tm + (D + 1) * 256, n_pl * 256 * sizeof(float), y_val_lap + bn * 256,
           256 * sizeof(float), 256 * sizeof(float), bn, cudaMemcpyDeviceToDevice, ctx.stream()));
       float* q_vl = ctx.arena().alloc<float>(2 * bn * 32);
-      blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 2 * bn, 32, 256,
-                        1.0f, y_val_lap, 256, w_qa_next_opt, 32, 0.0f, q_vl, 32);
+      project_jet_planes(ctx, B_c, 2 * ne, y_val_lap, w_qa_next_opt, q_vl, 256, 32);
       detail_tc::scatter_q_val_lap_kernel<<<static_cast<unsigned int>((2 * bn * 32 + 127) / 128),
                                             128, 0, ctx.stream()>>>(bn, D, q_vl, q_tm_next_out);
     } else if (fuse_vwa) {
@@ -15763,8 +15778,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
           a_tm + (D + 1) * 256, n_pl * 256 * sizeof(float), y_val_lap + bn * 256,
           256 * sizeof(float), 256 * sizeof(float), bn, cudaMemcpyDeviceToDevice, ctx.stream()));
       float* v_vl = ctx.arena().alloc<float>(2 * bn * 256);
-      blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 2 * bn, 256, 256,
-                        1.0f, y_val_lap, 256, w_vwa_next_opt, 256, 0.0f, v_vl, 256);
+      project_jet_planes(ctx, B_c, 2 * ne, y_val_lap, w_vwa_next_opt, v_vl);
       FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
           v_a_tm_next_out, n_pl * 256 * sizeof(float), v_vl, 256 * sizeof(float),
           256 * sizeof(float), bn, cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -15904,8 +15918,7 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
       float* a_val_lap = ctx.arena().alloc<float>(2 * bn * 256);
       if (has_wo) {
         float* o_proj_vl = ctx.arena().alloc<float>(2 * bn * 256);
-        blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 2 * bn, 256,
-                          256, 1.0f, o_vl, 256, w_o_opt, 256, 0.0f, o_proj_vl, 256);
+        project_jet_planes(ctx, B_c, 2 * ne, o_vl, w_o_opt, o_proj_vl);
         detail_dense_v::dense_v_tm_val_lap_finish_c256_kernel<<<static_cast<unsigned int>(bn), 256,
                                                                 0, ctx.stream()>>>(
             B_c, ne, o_proj_vl, a_tm, a_val_lap, saved_attended);

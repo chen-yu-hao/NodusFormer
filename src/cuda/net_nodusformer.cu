@@ -10064,6 +10064,9 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
   const bool use_tc_c256 =
       use_factored_l0_d0_c256 && nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
+  const bool compact_projected_q =
+      std::is_same_v<T, float> && ne <= 32 && ctx.matmul_precision() == MatmulPrecision::kDefaultFp32 &&
+      nf_attn_fast::detail_tc::kFusedWaaWo3xFp16V2SmemBytes + 1024 <= max_smem;
   const bool use_fp64_large_rank16 =
       std::is_same_v<T, double> && ne > 108 && rank == 16;
   const std::size_t K_tile =
@@ -10115,7 +10118,13 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                 B_c, detail::GpuFeatureParams::from_spec(lay_.feat_spec), d_R_c, d_atoms_.data(),
                 d_spins_.data(), d_metric_c, feat_5p, ae_loc_5p, rae_loc_5p);
         if (record) save_plane(ctx, tape_.features, offset, feat_5p);
-        linear(feat_5p, ConstDeviceMatrixView<T>(P + lay_.embed.off_w, d_in, d_g), nullptr, g0_5p);
+        if (any_dense_v && use_tc_c256_general && d_in < 32 && d_g == 256 &&
+            std::is_same_v<T, float> && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx)) {
+          nf_attn_fast::project_jet_planes(ctx, B_c, 5 * ne, feat_5p.data(), P + lay_.embed.off_w,
+                                           g0_5p.data(), d_in, d_g);
+        } else {
+          linear(feat_5p, ConstDeviceMatrixView<T>(P + lay_.embed.off_w, d_in, d_g), nullptr, g0_5p);
+        }
       }
       if (record) save_plane(ctx, tape_.g0, offset, g0_5p);
       cuda_copy_jet<T>(ctx, g0_5p, g_5p);
@@ -10588,7 +10597,8 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
               if (write_spin_ec_now || fuse_olr_now) wrote_a_spin_ec = true;
             }
           } else if ((use_factored_l0_d0_c256 && d_idx >= 1) ||
-                     (use_tc_c256_general && !da.has_out_proj && H == 4 && cfg_.qk_dim == 8 &&
+                     (use_tc_c256_general && (!da.has_out_proj || compact_projected_q) &&
+                      H == 4 && cfg_.qk_dim == 8 &&
                       cfg_.heads_dim == 64 &&
                       nf_attn_fast::compact_c256_attn_smem_bytes<T>(ne) <= max_smem)) {
             DeviceArenaScope dn_compact_scope(ctx.arena());
@@ -10610,14 +10620,56 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             if (use_tc_c256 || use_tc_c256_general) {
               const bool fuse_wqa_now =
                   std::is_same_v<T, float> && next_is_dense_q && (q_tm_alt != nullptr);
-              nf_attn_fast::launch_fused_compact_waa_tanh_rmsnorm_tc_c256<T>(
-                  ctx, B_c, ne, nullptr, dn_compact, v_5p, q_tm, nullptr, P + dm.w_aa.off_w, hg_5p,
-                  P + dm.off_b_a, cfg_.use_layer_norm ? (P + lay_.dense_norm_a[d_idx].off) : nullptr,
-                  a_tm, write_spin_ec_now ? a_spin_ec : nullptr,
-                  fuse_wqa_now ? qwa_sc[d_idx + 1] : nullptr, fuse_wqa_now ? q_tm_alt : nullptr,
-                  w_olr0, w_olr1, b_olr0, b_olr1, fuse_olr_now ? n_olr_total : 0,
-                  fuse_olr_now ? p_raw_tm_fused : nullptr, ns0, ns1, saved_attd, saved_tanhd,
-                  saved_pred, saved_postd);
+              if (da.has_out_proj) {
+                if constexpr (std::is_same_v<T, float>) {
+                  const auto bn = B_c * ne;
+                  if (saved_attn_outd) {
+                    FERMINET_CUDA_CHECK(cudaMemcpyAsync(saved_attn_outd, dn_compact.o_d, bn * 256 * sizeof(T),
+                                                        cudaMemcpyDeviceToDevice, ctx.stream()));
+                  }
+                  // Reconstruct directly into the spin-grouped input of the W_o + W_aa kernel.
+                  auto* hi = ctx.arena().alloc<__half>(bn * D * 256);
+                  auto* lo = ctx.arena().alloc<__half>(bn * D * 256);
+                  T* sc = ctx.arena().alloc<T>(bn * D);
+                  nf_attn_fast::detail_tc::reconstruct_grad_and_encode_c256_kernel<T, false, true>
+                      <<<dim3(ne, B_c), 128, 0, ctx.stream()>>>(
+                          B_c, ne, spin_partition_ok ? ns0 : ne, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, dn_compact.s_d, dn_compact.gamma_d, dn_compact.o_d,
+                          dn_compact.d_d, dn_compact.M_hm, v_5p, q_tm, a_tm, hi, lo, sc);
+                  auto* wh = ctx.arena().alloc<__half>(256 * 256);
+                  auto* wl = ctx.arena().alloc<__half>(256 * 256);
+                  T* ws = ctx.arena().alloc<T>(256);
+                  nf_attn_fast::detail_tc::split_weights_3xfp16_kernel<<<64, 128, 0, ctx.stream()>>>(
+                      256, 256, 256, P + da.o_w.off_w, 256, wh, wl, ws);
+                  T* vl = ctx.arena().alloc<T>(2 * bn * 256);
+                  T* avl = ctx.arena().alloc<T>(2 * bn * 256);
+                  if (!nf_attn_fast::linear_tc_c256<T>(ctx, 2 * bn, 256, dn_compact.o_d,
+                                                        P + da.o_w.off_w, 256, vl)) {
+                    blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 2 * bn,
+                                  256, 256, T(1), dn_compact.o_d, 256, P + da.o_w.off_w, 256, T(0), vl, 256);
+                  }
+                  nf_attn_fast::detail_dense_v::dense_v_tm_val_lap_finish_c256_kernel
+                      <<<bn, 256, 0, ctx.stream()>>>(B_c, ne, vl, a_tm, avl, saved_attd);
+                  nf_attn_fast::launch_fused_tm_waa_tanh_rmsnorm_tc_c256<T>(
+                      ctx, B_c, ne, H, cfg_.heads_dim, nullptr, nullptr, nullptr, nullptr, avl,
+                      nullptr, P + dm.w_aa.off_w, hg_5p, P + dm.off_b_a,
+                      cfg_.use_layer_norm ? (P + lay_.dense_norm_a[d_idx].off) : nullptr, a_tm,
+                      write_spin_ec_now ? a_spin_ec : nullptr, fuse_wqa_now ? qwa_sc[d_idx + 1] : nullptr,
+                      fuse_wqa_now ? q_tm_alt : nullptr, w_olr0, w_olr1, b_olr0, b_olr1,
+                      fuse_olr_now ? n_olr_total : 0, fuse_olr_now ? p_raw_tm_fused : nullptr, ns0,
+                      ns1, saved_attd, saved_tanhd, saved_pred, saved_postd, hi, lo, sc, nullptr,
+                      nullptr, wh, wl, ws);
+                }
+              } else {
+                nf_attn_fast::launch_fused_compact_waa_tanh_rmsnorm_tc_c256<T>(
+                    ctx, B_c, ne, nullptr, dn_compact, v_5p, q_tm, nullptr, P + dm.w_aa.off_w, hg_5p,
+                    P + dm.off_b_a, cfg_.use_layer_norm ? (P + lay_.dense_norm_a[d_idx].off) : nullptr,
+                    a_tm, write_spin_ec_now ? a_spin_ec : nullptr,
+                    fuse_wqa_now ? qwa_sc[d_idx + 1] : nullptr, fuse_wqa_now ? q_tm_alt : nullptr,
+                    w_olr0, w_olr1, b_olr0, b_olr1, fuse_olr_now ? n_olr_total : 0,
+                    fuse_olr_now ? p_raw_tm_fused : nullptr, ns0, ns1, saved_attd, saved_tanhd,
+                    saved_pred, saved_postd);
+              }
               if (fuse_wqa_now) {
                 if (q_tm_sep == nullptr) std::swap(q_tm, q_tm_alt);
                 else q_tm = q_tm_alt;
@@ -11544,8 +11596,11 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
     // - Non-DMMA FP64 (Ozaki-II compute-bound): `a_tm <= 1.25 * L2` (`ch=32` on L4 FP64 -> full SM waves!).
     const bool ozaki_fp64 =
         std::is_same_v<T, double> && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx);
-    const std::size_t target_l2 =
-        ozaki_fp64 ? ((l2_bytes * 5ull) / 4ull) : ((l2_bytes * 13ull) / 20ull);
+    // The fused Dense-V path streams derivative tiles, so the entire Jet need not fit L2.
+    const bool stream_tiles = fast_fp32_dv_c256 && ctx.matmul_precision() == MatmulPrecision::kDefaultFp32 &&
+                              cfg_.num_heads == 4 && cfg_.qk_dim == 8 && cfg_.use_attn_out_proj;
+    const std::size_t target_l2 = stream_tiles ? 2 * l2_bytes :
+        (ozaki_fp64 ? (l2_bytes * 5) / 4 : (l2_bytes * 13) / 20);
     const std::size_t raw_l2 =
         std::max<std::size_t>(2, target_l2 / std::max<std::size_t>(1, bytes_per_walker_a));
     std::size_t pow2_l2 = 1;
