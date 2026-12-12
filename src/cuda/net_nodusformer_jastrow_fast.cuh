@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ferminet/net/pair_damping.hpp"
 #include "src/cuda/net_common.cuh"
 #include "src/cuda/net_nodusformer_attn_fast.cuh"
 

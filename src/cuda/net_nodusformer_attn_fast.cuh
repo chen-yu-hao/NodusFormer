@@ -10357,7 +10357,8 @@ template <typename T>
 inline void project_jet_planes(CudaContext& ctx, std::size_t walkers, std::size_t rows_per_walker,
                                const T* x, const T* w, T* y, std::size_t k = 256,
                                std::size_t n = 256) {
-  const bool tiled = std::is_same_v<T, float> && ctx.props().major == 8 && ctx.props().minor >= 6;
+  const bool tiled = std::is_same_v<T, float> &&
+                     (ctx.props().major > 8 || (ctx.props().major == 8 && ctx.props().minor >= 6));
   const auto tile = tiled ? std::size_t(16) : walkers;
   for (std::size_t first = 0; first < walkers; first += tile) {
     const auto rows = std::min(walkers - first, tile) * rows_per_walker;
