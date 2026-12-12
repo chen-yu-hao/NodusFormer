@@ -1428,6 +1428,19 @@ __global__ void scatter_det_jet_tile_kernel(std::size_t B_c,
   }
 }
 
+// Short bottleneck projections feed a cancellation-sensitive Slater sum.
+// Keep a fixed dot-product order and round only once, independent of batch size.
+__global__ void bottleneck_orbital_projection(const float* x, const float* w, float* y,
+                                              std::size_t count, std::size_t k, std::size_t n) {
+  const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  double sum = 0.0;
+  for (std::size_t j = 0; j < k; ++j) {
+    sum = fma(static_cast<double>(x[(i / n) * k + j]), static_cast<double>(w[j * n + i % n]), sum);
+  }
+  y[i] = static_cast<float>(sum);
+}
+
 template <typename T>
 __global__ void scatter_orb_env_kernel(std::size_t B_c,
                                        std::size_t ne,
@@ -8976,6 +8989,16 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
         T* plr = arena.alloc<T>(B_c * k_tot * ne * rank);
         {
           ScopedHighPrecisionMatmul hp_guard(ctx);
+          auto project = [&](DeviceMatrixView<T> x, const T* w, DeviceMatrixView<T> y) {
+            if constexpr (std::is_same_v<T, float>) {
+              if (cfg_.envelope.kind == net::EnvelopeKind::kBottleneck && x.cols() <= 64) {
+                bottleneck_orbital_projection<<<(y.size() + 255) / 256, 256, 0, ctx.stream()>>>(
+                    x.data(), w, y.data(), y.size(), x.cols(), y.cols());
+                return;
+              }
+            }
+            blas::gemm<T>(ctx, x, ConstDeviceMatrixView<T>(w, x.cols(), y.cols()), y);
+          };
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             DeviceArenaScope ch_fwd_scope(arena);
             const std::size_t ns = lay_.active_spin_counts[ch];
@@ -8988,7 +9011,7 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
                 <<<static_cast<unsigned int>((g_ch.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                     B_c, ne, ns, s0, d_g, g_cur.data(), g_ch.data());
             const auto& o1 = lay_.orbital_1e[ch];
-            blas::gemm<T>(ctx, g_ch, ConstDeviceMatrixView<T>(P + o1.off_w, d_g, m1), o1_lin[ch]);
+            project(g_ch, P + o1.off_w, o1_lin[ch]);
             DeviceMatrixView<T> env1_ch =
                 (!cache_fp64_iso_1e && env1_iso_or_null)
                     ? make_device_arena_matrix<T>(arena, B_c * ns, m1)
@@ -9017,7 +9040,7 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
                 <<<static_cast<unsigned int>((a_ch.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                     B_c, ne, ns, s0, d_a, a_cur.data(), a_ch.data());
             const auto& olr = lay_.orbital_lr[ch];
-            blas::gemm<T>(ctx, a_ch, ConstDeviceMatrixView<T>(P + olr.off_w, d_a, mr), olr_lin[ch]);
+            project(a_ch, P + olr.off_w, olr_lin[ch]);
             if (cache_fp64_iso_lr) {
               const auto& weights = lay_.env_lr_spec.channels[ch];
               const std::size_t rows = B_c * ns;

@@ -363,7 +363,7 @@ class KfacOptimizer {
 // =============================================================================
 
 struct SpringConfig {
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
 
   MomentumScheduleConfig momentum{0.99, 0.80, 200};
@@ -458,7 +458,7 @@ class SpringOptimizer {
 // =============================================================================
 
 struct KSpringConfig {
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
 
   std::size_t subsample_size = 128;
@@ -557,7 +557,7 @@ enum class MomentumGainMode {
 };
 
 struct EkSpringConfig {
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
 
   std::size_t subsample_size = 128;
