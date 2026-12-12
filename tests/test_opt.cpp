@@ -1184,6 +1184,12 @@ void test_config_checkpoint_and_stats() {
   REQUIRE_TRUE(cfg.network.nodusformer.heads_dim == 64 &&
                    !cfg.network.nodusformer.dense_steps.has_value(),
                "NodusFormer default heads_dim=64 and auto dense_steps");
+  REQUIRE_TRUE(std::abs(cfg.optim.lr.delay - 100000.0) < 1e-12 &&
+                   std::abs(cfg.optim.kfac.lr.delay - 100000.0) < 1e-12 &&
+                   std::abs(cfg.optim.spring.lr.delay - 100000.0) < 1e-12 &&
+                   std::abs(cfg.optim.kspring.lr.delay - 100000.0) < 1e-12 &&
+                   std::abs(cfg.optim.ekspring.lr.delay - 100000.0) < 1e-12,
+               "Default optim.lr.delay=100000 synced across optimizers");
   for (const std::string value : {"[]", "null", "[1]"}) {
     cfg.apply_cli_override("network.nodusformer.dense_steps=" + value);
     const auto roundtrip = FermiNetConfig::from_json(cfg.to_json());

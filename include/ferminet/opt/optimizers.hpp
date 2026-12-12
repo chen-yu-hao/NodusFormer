@@ -363,7 +363,7 @@ class KfacOptimizer {
 // =============================================================================
 
 struct SpringConfig {
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
 
   MomentumScheduleConfig momentum{0.99, 0.80, 200};
@@ -458,7 +458,7 @@ class SpringOptimizer {
 // =============================================================================
 
 struct KSpringConfig {
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
 
   std::size_t subsample_size = 128;
@@ -557,7 +557,7 @@ enum class MomentumGainMode {
 };
 
 struct EkSpringConfig {
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
 
   std::size_t subsample_size = 128;
@@ -688,6 +688,34 @@ class EkSpringOptimizer {
 class ProximalEkSpringOptimizer final : public EkSpringOptimizer {
  public:
   using EkSpringOptimizer::EkSpringOptimizer;
+};
+
+/// Universal Progressive Fubini-Study-Matched Adam-EK-SPRING configuration
+/// (`optim.optimizer = "adam_ekspring"`).
+///
+/// Automatically transitions from exact EK-SPRING v2 Kaczmarz natural gradient in early high-SNR
+/// descent (`w_t -> 0`) to scale-invariant, Fubini-Study-radius-matched Adam-EK-SPRING in mid/late
+/// correlation plateaus (`w_t -> 1`), eliminating per-stage and per-molecule `norm_constraint`
+/// tuning while preserving exact EK-SPRING v2 parity at `q_max = 0`.
+struct AdamEkSpringConfig {
+  double b1 = 0.9;                ///< First-moment EMA decay on unit-FS `p_hat = p_t / ||p_t||_{F_eff}`
+  double b2 = 0.99;               ///< Second-moment EMA decay on `p_hat^2`
+  double eps_rel = 1.0e-3;        ///< Scale-invariant relative floor on `sqrt(v_hat_j / v_bar)`
+  double q_max = 0.5;             ///< Max Adam exponent (`0` = exact EK-SPRING v2, `0.5` = full Adam)
+  double rho_0 = 0.065;           ///< Dimensionless FS trust-region threshold `r_ek / sqrt(nc_max)`
+  double rho_ema_decay = 0.90;    ///< EMA smoothing for dimensionless utilization `rho_t`
+  double adam_damping = 1.0e-3;   ///< Target damping floor as `w_t -> 1` (ramped as `w_t^2`)
+  double fs_scale = 1.4;          ///< Target FS radius multiplier on `r_ek` as `w_t -> 1`
+  double oos_fs_scale_adam = 1.2; ///< OOS empirical FS guard multiplier as `w_t -> 1`
+  bool progressive = true;        ///< `true`: auto `w_t in [0, 1]`; `false`: fixed `w_t = 1 - b2^k`
+};
+
+struct AdamEkSpringState {
+  std::int64_t adam_step = 0;
+  double nat_fs_ratio_ema = -1.0;  ///< `< 0` -> uninitialized
+  double last_prog_w = 0.0;
+  std::vector<double> mu;          ///< `[P]` FP64 first moment `m_t`
+  std::vector<double> nu;          ///< `[P]` FP64 second moment `v_t`
 };
 
 }  // namespace ferminet::opt

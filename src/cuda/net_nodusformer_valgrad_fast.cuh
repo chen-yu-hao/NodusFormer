@@ -3,6 +3,7 @@
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/runtime.hpp"
+#include "ferminet/net/pair_damping.hpp"
 #include "src/cuda/net_common.cuh"
 #include "src/cuda/net_nodusformer_attn_fast.cuh"
 
@@ -3281,7 +3282,8 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
     T* __restrict__ sign_out,
     T* __restrict__ log_abs_out,
     double* __restrict__ wk_out,
-    unsigned int state_idx) {
+    unsigned int state_idx,
+    const T* __restrict__ det_log_weights = nullptr) {
   const std::size_t b = (static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   if (b >= B_c) return;
   const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31);
@@ -3290,17 +3292,36 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
   const std::size_t row0 = b * k_tot;
   const std::size_t k0 = row0 + k_base;
 
+  double w_bar = 0.0;
+  if (det_log_weights != nullptr && K_det > 0u) {
+    double w_loc = 0.0;
+    for (unsigned int k = lane; k < K_det; k += 32u) {
+      w_loc += static_cast<double>(det_log_weights[k_base + k]);
+    }
+    w_bar = vg_warp_sum<double>(w_loc) / static_cast<double>(K_det);
+  }
+
   double loc_max = -INFINITY;
   for (unsigned int k = lane; k < K_det; k += 32u) {
-    if (logdets_k[k0 + k] > loc_max) loc_max = logdets_k[k0 + k];
+    const double raw_ld = logdets_k[k0 + k];
+    const double eff_ld =
+        (det_log_weights != nullptr && isfinite(raw_ld))
+            ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+            : raw_ld;
+    if (eff_ld > loc_max) loc_max = eff_ld;
   }
   const double max_ld = vg_warp_max<double>(loc_max);
 
   double loc_sum = 0.0;
   if (isfinite(max_ld)) {
     for (unsigned int k = lane; k < K_det; k += 32u) {
-      if (isfinite(logdets_k[k0 + k])) {
-        loc_sum += signs_k[k0 + k] * exp(logdets_k[k0 + k] - max_ld);
+      const double raw_ld = logdets_k[k0 + k];
+      if (isfinite(raw_ld)) {
+        const double eff_ld =
+            (det_log_weights != nullptr)
+                ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+                : raw_ld;
+        loc_sum += signs_k[k0 + k] * exp(eff_ld - max_ld);
       }
     }
   }
@@ -3319,9 +3340,15 @@ __global__ __launch_bounds__(128) void compute_logsumexp_weights_kernel(
   for (unsigned int k = lane; k < k_tot; k += 32u) {
     const bool active = (k >= k_base && k < k_base + K_det);
     const std::size_t m = row0 + k;
-    wk_out[m] = (active && inv_sum != 0.0 && isfinite(logdets_k[m]))
-                    ? (signs_k[m] * exp(logdets_k[m] - max_ld) * inv_sum)
-                    : 0.0;
+    if (active && inv_sum != 0.0 && isfinite(logdets_k[m])) {
+      const double eff_ld =
+          (det_log_weights != nullptr)
+              ? (logdets_k[m] + (static_cast<double>(det_log_weights[k]) - w_bar))
+              : logdets_k[m];
+      wk_out[m] = signs_k[m] * exp(eff_ld - max_ld) * inv_sum;
+    } else {
+      wk_out[m] = 0.0;
+    }
   }
 }
 
@@ -3338,7 +3365,8 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
     T* __restrict__ sign_out,
     T* __restrict__ log_abs_out,
     T* __restrict__ dA_inplace,
-    unsigned int state_idx) {
+    unsigned int state_idx,
+    const T* __restrict__ det_log_weights = nullptr) {
   const std::size_t m = static_cast<std::size_t>(blockIdx.x);
   if (m >= B_c * k_tot) return;
   const std::size_t b = m / k_tot;
@@ -3350,17 +3378,35 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
   if (tid < 32u) {
     const unsigned int k_base = state_idx * K_det;
     const std::size_t k0 = b * k_tot + k_base;
+    double w_bar = 0.0;
+    if (det_log_weights != nullptr && K_det > 0u) {
+      double w_loc = 0.0;
+      for (unsigned int k = lane; k < K_det; k += 32u) {
+        w_loc += static_cast<double>(det_log_weights[k_base + k]);
+      }
+      w_bar = vg_warp_sum<double>(w_loc) / static_cast<double>(K_det);
+    }
     double loc_max = -INFINITY;
     for (unsigned int k = lane; k < K_det; k += 32u) {
-      if (logdets_k[k0 + k] > loc_max) loc_max = logdets_k[k0 + k];
+      const double raw_ld = logdets_k[k0 + k];
+      const double eff_ld =
+          (det_log_weights != nullptr && isfinite(raw_ld))
+              ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+              : raw_ld;
+      if (eff_ld > loc_max) loc_max = eff_ld;
     }
     const double max_ld = vg_warp_max<double>(loc_max);
 
     double loc_sum = 0.0;
     if (isfinite(max_ld)) {
       for (unsigned int k = lane; k < K_det; k += 32u) {
-        if (isfinite(logdets_k[k0 + k])) {
-          loc_sum += signs_k[k0 + k] * exp(logdets_k[k0 + k] - max_ld);
+        const double raw_ld = logdets_k[k0 + k];
+        if (isfinite(raw_ld)) {
+          const double eff_ld =
+              (det_log_weights != nullptr)
+                  ? (raw_ld + (static_cast<double>(det_log_weights[k_base + k]) - w_bar))
+                  : raw_ld;
+          loc_sum += signs_k[k0 + k] * exp(eff_ld - max_ld);
         }
       }
     }
@@ -3377,9 +3423,15 @@ __global__ __launch_bounds__(256) void combine_logsumexp_inplace_scale_kernel(
       }
       const bool active = (k_idx >= k_base && k_idx < k_base + K_det);
       const double inv_sum = (sum_s != 0.0 && isfinite(max_ld)) ? (1.0 / sum_s) : 0.0;
-      s_wk = (active && inv_sum != 0.0 && isfinite(logdets_k[m]))
-                 ? (signs_k[m] * exp(logdets_k[m] - max_ld) * inv_sum)
-                 : 0.0;
+      if (active && inv_sum != 0.0 && isfinite(logdets_k[m])) {
+        const double eff_ld =
+            (det_log_weights != nullptr)
+                ? (logdets_k[m] + (static_cast<double>(det_log_weights[k_idx]) - w_bar))
+                : logdets_k[m];
+        s_wk = signs_k[m] * exp(eff_ld - max_ld) * inv_sum;
+      } else {
+        s_wk = 0.0;
+      }
     }
   }
   __syncthreads();
@@ -4429,7 +4481,7 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
     unsigned int ne,
     unsigned int n_upairs,
     T scale,
-    T alpha,
+    net::PairDamping<T> damping,
     const T* __restrict__ d_R,
     const T* __restrict__ b1,
     const T* __restrict__ w2,
@@ -4494,12 +4546,12 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_h48_kernel(
         const T vy = s_R[j * 3u + 1u] - riy;
         const T vz = s_R[j * 3u + 2u] - riz;
         const T u_sq = vx * vx + vy * vy + vz * vz;
-        const T q = T(1) / (T(1) + alpha * u_sq);
-        const T gd = scale * q;
+        const auto radial = damping.eval(scale, u_sq);
+        const T gd = radial.value;
         const T tv = vg_tanh(z);
         j_sum += static_cast<double>(gd * tv);
         dz = gd * (T(1) - tv * tv);
-        nj_du_coeff_out[row] = (-scale * alpha * q * q) * tv;
+        nj_du_coeff_out[row] = radial.first * tv;
       }
       dz = __shfl_sync(hw_mask, dz, hw_root);
       h_row[lane16] = (dz * w0) * (T(1) - h0 * h0);
@@ -4533,7 +4585,7 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
     unsigned int n_upairs,
     unsigned int d_h,
     T scale,
-    T alpha,
+    net::PairDamping<T> damping,
     const T* __restrict__ d_R,
     const T* __restrict__ b1,
     const T* __restrict__ w2,
@@ -4597,12 +4649,12 @@ __global__ __launch_bounds__(256) void nj_fused_act_w2_sum_bwd_upair_kernel(
         const T vy = s_R[j * 3u + 1u] - riy;
         const T vz = s_R[j * 3u + 2u] - riz;
         const T u_sq = vx * vx + vy * vy + vz * vz;
-        const T q = T(1) / (T(1) + alpha * u_sq);
-        const T gd = scale * q;
+        const auto radial = damping.eval(scale, u_sq);
+        const T gd = radial.value;
         const T tv = vg_tanh(z);
         j_sum += static_cast<double>(gd * tv);
         dz = gd * (T(1) - tv * tv);
-        nj_du_coeff_out[row] = (-scale * alpha * q * q) * tv;
+        nj_du_coeff_out[row] = radial.first * tv;
       }
       dz = __shfl_sync(hw_mask, dz, hw_root);
       for (unsigned int c = lane16; c < d_h; c += 16u) {
@@ -4637,7 +4689,7 @@ inline void launch_nj_fused_act_w2_sum_bwd_upair(CudaContext& ctx,
                                                  std::size_t n_upairs,
                                                  std::size_t d_h,
                                                  T scale,
-                                                 T alpha,
+                                                 net::PairDamping<T> damping,
                                                  const T* d_R,
                                                  const T* b1,
                                                  const T* w2,
@@ -4647,13 +4699,13 @@ inline void launch_nj_fused_act_w2_sum_bwd_upair(CudaContext& ctx,
   if (d_h == 48) {
     const std::size_t smem = (3 * ne) * sizeof(T);
     nj_fused_act_w2_sum_bwd_upair_h48_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
-        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs), scale, alpha, d_R,
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs), scale, damping, d_R,
         b1, w2, nj_h_u_inout, j_neural_out, nj_du_coeff_out);
   } else {
     const std::size_t smem = (2 * d_h + 3 * ne) * sizeof(T);
     nj_fused_act_w2_sum_bwd_upair_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
         B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs),
-        static_cast<unsigned int>(d_h), scale, alpha, d_R, b1, w2, nj_h_u_inout, j_neural_out,
+        static_cast<unsigned int>(d_h), scale, damping, d_R, b1, w2, nj_h_u_inout, j_neural_out,
         nj_du_coeff_out);
   }
 }

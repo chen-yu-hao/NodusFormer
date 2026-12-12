@@ -873,6 +873,46 @@ void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
   const auto out_ek64_flip = download_as_f64(ctx, d_pek64_flip);
   const auto out_ek32 = download_as_f64(ctx, d_pek32);
 
+  auto& curvature = ek_gpu32.curvature();
+  const auto before = curvature.eigenbasis_stats();
+  curvature.update_eigenbases(ctx);
+  const auto after = curvature.eigenbasis_stats();
+  REQUIRE_TRUE(before.plan_uploads == 1 && after.plan_uploads == before.plan_uploads &&
+                   after.refreshes == before.refreshes + 1,
+               "EKFAC refresh should reuse factor metadata");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
+  REQUIRE_TRUE(after.batched_matrices == before.batched_matrices + 8 &&
+                   after.status_downloads == before.status_downloads + 1 &&
+                   after.fallback_matrices == before.fallback_matrices,
+               "EKFAC should solve eight full-rank factors with a single batched status check");
+#else
+  REQUIRE_TRUE(after.batched_matrices == 0 && after.status_downloads == 0,
+               "legacy CUDA must not report XsyevBatched execution");
+#endif
+  std::printf("  [EKFAC plan] uploads=%zu refreshes=%zu batched=%zu fallback=%zu status=%zu\n",
+              after.plan_uploads, after.refreshes, after.batched_matrices, after.fallback_matrices,
+              after.status_downloads);
+  auto clone = curvature.clone(ctx);
+  clone.update_eigenbases(ctx);
+  REQUIRE_TRUE(clone.eigenbasis_stats().plan_uploads == 1 &&
+                   clone.eigenbasis_stats().refreshes == 1,
+               "Cloned EKFAC must bind the cloned factor storage");
+
+  // Reinitialize with a smaller, rank-deficient block. The scalar A factor
+  // bypasses cuSOLVER, while G has three zero eigenvalues.
+  clone.init(ctx, {{"zero", 0, 3, 1, 3, 1, false, 0, true,
+                    ParamBlockType::DenseKronecker, {1, 3}}}, 3);
+  clone.update_eigenbases(ctx);
+  DeviceBuffer<double> diag(3);
+  clone.extract_kfac_diag(ctx, diag.data());
+  REQUIRE_TRUE(download_as_f64(ctx, diag) == std::vector<double>(3, 0.0),
+               "Reinitialized EKFAC should not use old eigenvalues");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
+  REQUIRE_TRUE(clone.eigenbasis_stats().batched_matrices == 1 &&
+                   clone.eigenbasis_stats().fallback_matrices == 1,
+               "The degenerate 3x3 factor should fall back to FP64 syevd");
+#endif
+
   const double ks_err64 = max_abs_diff(out_ks64.data(), p_ks_cpu.data(), P);
   const double ks_err32 = max_abs_diff(out_ks32.data(), p_ks_cpu.data(), P);
   const double ek_err64 = max_abs_diff(out_ek64.data(), p_ek_cpu.data(), P);
@@ -1735,6 +1775,231 @@ void benchmark_rtx4090_optimizers(CudaContext& ctx) {
   }
 }
 
+void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
+  std::vector<ParamBlockMeta> blocks(2);
+  blocks[0] = {"dense0", 0, 56, 6, 8, 1, true, 48, true, ParamBlockType::DenseKronecker, {6, 8}};
+  blocks[1] = {"diag0", 56, 16, 16, 1, 1, false, 0, false, ParamBlockType::Diagonal, {16}};
+  const std::size_t P = 72;
+  const std::size_t B = 32;
+  const std::size_t r = 12;
+
+  core::PCG64 rng(777);
+  std::vector<double> init_p(P), g_small(P), g_large(P), O_sub(r * P);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.2);
+  rng.fill_normal(g_small.data(), P, 0.0, 0.002);
+  for (std::size_t j = 0; j < P; ++j) {
+    g_small[j] *= (j < 36 ? 1.0 : 0.05);
+    g_large[j] = 500.0 * g_small[j];
+  }
+  rng.fill_normal(O_sub.data(), r * P, 0.0, 0.3);
+
+  std::vector<double> X0(B * 6), dY0(B * 8), W0(6 * 8), dd1(B * 16);
+  rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
+  rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.5);
+  rng.fill_normal(W0.data(), W0.size(), 0.0, 0.3);
+  rng.fill_normal(dd1.data(), dd1.size(), 0.0, 0.5);
+
+  // Config JSON round-trip & CLI validation:
+  {
+    FermiNetConfig c = presets::make_atom("Be");
+    c.apply_cli_override("optim.optimizer=adam_ekspring");
+    c.apply_cli_override("optim.adam_ekspring.rho_0=0.15");
+    c.apply_cli_override("optim.adam_ekspring.fs_scale=1.35");
+    c.validate();
+    const FermiNetConfig c2 = FermiNetConfig::from_json(c.to_json());
+    c2.validate();
+    REQUIRE_TRUE(c2.optim.optimizer == "adam_ekspring", "adam_ekspring JSON optimizer round-trip");
+    REQUIRE_TRUE(std::abs(c2.optim.adam_ekspring.rho_0 - 0.15) < 1.0e-12, "rho_0 JSON round-trip");
+    REQUIRE_TRUE(std::abs(c2.optim.adam_ekspring.fs_scale - 1.35) < 1.0e-12, "fs_scale JSON round-trip");
+  }
+
+  auto run_all = [&](auto tag) {
+    using Scalar = decltype(tag);
+    auto up = [&](const std::vector<double>& v) {
+      DeviceBuffer<Scalar> buf;
+      const auto vt = to_vec_T<Scalar>(v);
+      buf.upload(vt.data(), vt.size(), ctx.stream());
+      return buf;
+    };
+
+    auto dX0 = up(X0), ddY0 = up(dY0), dW0 = up(W0), ddd1 = up(dd1);
+    auto dg_small = up(g_small);
+    auto dg_large = up(g_large);
+    auto dO = up(O_sub);
+
+    GpuKfacStats<Scalar> kstats(ctx, blocks, P);
+    cuda_linear_vjp_batched<Scalar>(ctx, dX0.matrix_view(B, 6), B, 1, dW0.matrix_view(6, 8),
+                                    ddY0.matrix_view(B, 8), {}, {}, nullptr, false, false,
+                                    kstats.dense_A_view(0), kstats.dense_G_view(0), true);
+    kstats.accumulate_diagonal_from_scores(ctx, 1, ddd1.matrix_view(B, 16), true);
+    const auto kinputs = kstats.views(1.0);
+
+    FermiNetConfig fcfg = presets::make_atom("Be");
+    fcfg.optim.optimizer = "adam_ekspring";
+    fcfg.optim.lr = {0.05, 1.0, 100000.0};
+    fcfg.optim.ekspring.subsample_size = r;
+    fcfg.optim.ekspring.cov_update_every = 1;
+    fcfg.optim.ekspring.eig_update_every = 1;
+    fcfg.optim.ekspring.use_oos_trust_region = false;
+    fcfg.optim.ekspring.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+    fcfg.sync_subconfigs();
+    fcfg.validate();
+
+    // 6a. Cold-start large gradient -> gate w_t stays low (< 0.15), step capped cleanly at sqrt(nc_max)
+    auto dp_cold = up(init_p);
+    GpuEkSpringOptimizer<Scalar> opt_cold(fcfg, blocks, P, &ctx, dp_cold.data());
+    opt_cold.warmup_curvature(ctx, kinputs, true);
+    OptimizerStepStats st_cold{};
+    for (int s = 0; s < 30; ++s) {
+      st_cold = opt_cold.step_progressive_adam(ctx, dp_cold.data(), dg_large.data(),
+                                               dO.matrix_view(r, P), kinputs, B, -14.0, 50.0,
+                                               fcfg.optim.adam_ekspring);
+      REQUIRE_TRUE(!st_cold.nan_rolled_back && std::isfinite(st_cold.step_norm),
+                   "adam_ekspring cold-start step non-finite");
+      REQUIRE_TRUE(st_cold.step_norm <= std::sqrt(1.0e-3) * 1.001 + 1.0e-9,
+                   "adam_ekspring cold-start exceeded sqrt(nc_max)");
+    }
+    REQUIRE_TRUE(st_cold.buffer_scale < 0.15,
+                 "adam_ekspring progressive gate w_t should stay small in high-SNR cold start");
+
+    // 6b. Late-stage small gradient -> gate w_t rises high (> 0.50), quadratic damping floor ramps
+    //     smoothly from `damping_min` (5e-4) toward `adam_damping` (1e-3).
+    FermiNetConfig late_fcfg = fcfg;
+    late_fcfg.optim.ekspring.damping.damping = 5.0e-4;
+    late_fcfg.optim.ekspring.damping.damping_min = 5.0e-4;
+    auto dp_late = up(init_p);
+    GpuEkSpringOptimizer<Scalar> opt_late(late_fcfg, blocks, P, &ctx, dp_late.data());
+    opt_late.warmup_curvature(ctx, kinputs, true);
+    OptimizerStepStats st_late{};
+    for (int s = 0; s < 120; ++s) {
+      st_late = opt_late.step_progressive_adam(ctx, dp_late.data(), dg_small.data(),
+                                               dO.matrix_view(r, P), kinputs, B, -14.6, 0.05,
+                                               late_fcfg.optim.adam_ekspring);
+      REQUIRE_TRUE(!st_late.nan_rolled_back && std::isfinite(st_late.step_norm),
+                   "adam_ekspring late-stage step non-finite");
+    }
+    REQUIRE_TRUE(st_late.buffer_scale > 0.50,
+                 "adam_ekspring progressive gate w_t should activate in low-SNR late stage");
+    REQUIRE_TRUE(st_late.damping > 6.5e-4 && st_late.damping <= 1.05e-3,
+                 "adam_ekspring quadratic damping floor should ramp cleanly toward adam_damping");
+
+    // 6c. State download/upload round-trip & NaN rollback guard
+    const auto pst = opt_late.download_progressive_adam_state(ctx);
+    REQUIRE_TRUE(pst.adam_step == 120 && pst.mu.size() == P && pst.nu.size() == P &&
+                     pst.last_prog_w > 0.50 && pst.nat_fs_ratio_ema >= 0.0,
+                 "adam_ekspring state download mismatch");
+    const auto p_before_nan = download_as_f64(ctx, dp_late);
+    std::vector<double> g_nan = g_small;
+    g_nan[3] = std::numeric_limits<double>::quiet_NaN();
+    auto dg_nan = up(g_nan);
+    const auto st_nan = opt_late.step_progressive_adam(ctx, dp_late.data(), dg_nan.data(),
+                                                       dO.matrix_view(r, P), kinputs, B, -14.6, 0.05,
+                                                       fcfg.optim.adam_ekspring);
+    REQUIRE_TRUE(st_nan.nan_rolled_back, "adam_ekspring failed to roll back NaN gradient");
+    const auto p_after_nan = download_as_f64(ctx, dp_late);
+    REQUIRE_TRUE(max_abs_diff(p_after_nan.data(), p_before_nan.data(), P) == 0.0,
+                 "adam_ekspring modified params despite NaN rollback");
+
+    // 6d. Exact multi-step parity with EK-SPRING v2 (`step_from_subsample`) when `q_max = 0`!
+    FermiNetConfig ng_fcfg = fcfg;
+    ng_fcfg.optim.ekspring.use_geodesic = false;
+    AdamEkSpringConfig ng_cfg = fcfg.optim.adam_ekspring;
+    ng_cfg.q_max = 0.0;
+    ng_cfg.fs_scale = 1.0;
+    ng_cfg.adam_damping = 0.0;
+    auto dp_ng = up(init_p);
+    auto dp_ek_ref = up(init_p);
+    GpuEkSpringOptimizer<Scalar> opt_ng(ng_fcfg, blocks, P, &ctx, dp_ng.data());
+    GpuEkSpringOptimizer<Scalar> opt_ek_ref(ng_fcfg, blocks, P, &ctx, dp_ek_ref.data());
+    opt_ng.warmup_curvature(ctx, kinputs, true);
+    opt_ek_ref.warmup_curvature(ctx, kinputs, true);
+    for (int s = 0; s < 5; ++s) {
+      const auto st_ng = opt_ng.step_progressive_adam(ctx, dp_ng.data(), dg_small.data(),
+                                                      dO.matrix_view(r, P), kinputs, B, -14.6, 0.05,
+                                                      ng_cfg);
+      const auto st_ek = opt_ek_ref.step_from_subsample(ctx, dp_ek_ref.data(), dg_small.data(),
+                                                        dO.matrix_view(r, P), kinputs, B, -14.6,
+                                                        0.05);
+      REQUIRE_TRUE(std::isfinite(st_ng.step_norm) && st_ng.buffer_scale == 0.0,
+                   "adam_ekspring q_max=0 gate must remain 0");
+      (void)st_ek;
+    }
+    const auto p_ng_out = download_as_f64(ctx, dp_ng);
+    const auto p_ek_out = download_as_f64(ctx, dp_ek_ref);
+    const double ng_tol = std::is_same_v<Scalar, double> ? 1.0e-12 : 1.0e-5;
+    REQUIRE_TRUE(max_abs_diff(p_ng_out.data(), p_ek_out.data(), P) < ng_tol,
+                 "adam_ekspring q_max=0 must match EK-SPRING v2 step_from_subsample exactly");
+
+    // 6e. In-place `reusable_subsample_scores` bit-exact parity:
+    {
+      auto dp_copy = up(init_p);
+      auto dp_reuse = up(init_p);
+      auto dO_reuse = up(O_sub);
+      GpuEkSpringOptimizer<Scalar> opt_copy(fcfg, blocks, P, &ctx, dp_copy.data());
+      GpuEkSpringOptimizer<Scalar> opt_reuse(fcfg, blocks, P, &ctx, dp_reuse.data());
+      opt_copy.warmup_curvature(ctx, kinputs, true);
+      opt_reuse.warmup_curvature(ctx, kinputs, true);
+      EkSpringStepHooks<Scalar> rhooks{};
+      rhooks.reusable_subsample_scores = dO_reuse.matrix_view(r, P);
+      opt_copy.step_progressive_adam(ctx, dp_copy.data(), dg_small.data(), dO.matrix_view(r, P),
+                                     kinputs, B, -14.6, 0.05, fcfg.optim.adam_ekspring);
+      opt_reuse.step_progressive_adam(ctx, dp_reuse.data(), dg_small.data(),
+                                      dO_reuse.matrix_view(r, P), kinputs, B, -14.6, 0.05,
+                                      fcfg.optim.adam_ekspring, false, 0, {}, rhooks);
+      const auto p_c = download_as_f64(ctx, dp_copy);
+      const auto p_r = download_as_f64(ctx, dp_reuse);
+      REQUIRE_TRUE(max_abs_diff(p_c.data(), p_r.data(), P) == 0.0,
+                   "adam_ekspring in-place reusable_subsample_scores must be bit-exact");
+    }
+
+    // 6f. Progressive geodesic acceleration (`hooks.sub_multi_fn`): activates cleanly at `w_t ~ 0`
+    //     and populates `st.rnc.accel_scale > 0`.
+    {
+      FermiNetConfig geo_fcfg = fcfg;
+      geo_fcfg.optim.ekspring.use_geodesic = true;
+      geo_fcfg.optim.ekspring.geodesic_warmup_steps = 1;
+      geo_fcfg.optim.ekspring.geodesic_guard.min_ess = 0.0;
+      geo_fcfg.optim.ekspring.geodesic_guard.max_defect = 0.0;
+      auto dp_geo = up(init_p);
+      GpuEkSpringOptimizer<Scalar> opt_geo(geo_fcfg, blocks, P, &ctx, dp_geo.data());
+      opt_geo.warmup_curvature(ctx, kinputs, true);
+      // Simple quadratic log|psi(theta)|_i = 0.5 * c_i * ||theta||^2 so bilinear 2nd deriv != 0:
+      EkSpringStepHooks<Scalar> ghooks{};
+      ghooks.sub_multi_fn = [P, r](CudaContext& c, std::size_t npts,
+                                   const Scalar* const* p_list, Scalar* const* lp_list) {
+        std::vector<Scalar> hp(P), hlp(r);
+        for (std::size_t k = 0; k < npts; ++k) {
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), p_list[k], P * sizeof(Scalar),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          double norm2 = 0.0;
+          for (std::size_t j = 0; j < P; ++j) norm2 += static_cast<double>(hp[j]) * hp[j];
+          for (std::size_t i = 0; i < r; ++i) {
+            hlp[i] = static_cast<Scalar>(0.01 * static_cast<double>(i + 1) * norm2);
+          }
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(lp_list[k], hlp.data(), r * sizeof(Scalar),
+                                              cudaMemcpyHostToDevice, c.stream()));
+        }
+      };
+      // Step 0 seeds `d_velocity_`; step 1 runs geodesic acceleration at low `w_t` (`dg_large`):
+      opt_geo.step_progressive_adam(ctx, dp_geo.data(), dg_large.data(), dO.matrix_view(r, P),
+                                    kinputs, B, -14.0, 50.0, geo_fcfg.optim.adam_ekspring, false,
+                                    0, {}, ghooks);
+      const auto st_g1 = opt_geo.step_progressive_adam(
+          ctx, dp_geo.data(), dg_large.data(), dO.matrix_view(r, P), kinputs, B, -14.0, 50.0,
+          geo_fcfg.optim.adam_ekspring, false, 0, {}, ghooks);
+      REQUIRE_TRUE(!st_g1.nan_rolled_back && std::isfinite(st_g1.step_norm),
+                   "adam_ekspring geodesic step non-finite");
+      REQUIRE_TRUE(st_g1.rnc.accel_scale > 0.5,
+                   "adam_ekspring geodesic acceleration must activate cleanly when w_t is small");
+    }
+  };
+
+  run_all(double(0));
+  run_all(float(0));
+  std::printf("  [Progressive Adam-EK-SPRING] cold/late auto-gating, damping ramp, FS matching, q_max=0 EK-SPRING v2 parity, state round-trip, NaN rollback (FP64 & FP32) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1763,6 +2028,9 @@ int main() {
   test_wide_ekspring_update(ctx);
   test_ekspring_v2_hooks_and_tc_parity(ctx);
   std::printf("[PASS] 5. Multi-step GPU K-SPRING & EK-SPRING v2 (EK_tm+pi+OOS+sign-flip+hooks+TC, FP64 & FP32)\n");
+
+  test_progressive_adam_ekspring_gpu(ctx);
+  std::printf("[PASS] 6. Universal Progressive FS-Matched Adam-EK-SPRING (auto-gating, damping ramp, EK-SPRING v2 parity, NaN rollback)\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");

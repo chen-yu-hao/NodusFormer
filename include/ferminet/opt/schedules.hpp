@@ -12,7 +12,7 @@ namespace ferminet::opt {
 struct LrScheduleConfig {
   double rate = 0.05;
   double decay = 1.0;
-  double delay = 10000.0;
+  double delay = 100000.0;
 
   double eval(std::int64_t step) const noexcept {
     if (delay <= 0.0 || decay == 0.0) {

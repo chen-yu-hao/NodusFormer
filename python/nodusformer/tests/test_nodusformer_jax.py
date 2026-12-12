@@ -113,5 +113,152 @@ def test_antisymmetry_and_folx_parity():
   print(f'[PASS] JAX NodusFormer float64: |folx-def|={err:.2e}, KFAC blocks verified!')
 
 
+def test_multiref_variants_folx_and_native_parity():
+  """Verify dense_v, hybrid, use_attn_out_proj, use_det_weights, envelope_sigma_min
+  against jax.hessian (default) and native C++ FP64."""
+  import ferminet_cpp as fc
+
+  atoms = jnp.array([[0.0, 0.0, -0.7], [0.0, 0.0, 0.7]], dtype=jnp.float64)
+  charges = jnp.array([6.0, 6.0], dtype=jnp.float64)
+  nspins = (3, 2)
+  nelec = sum(nspins)
+  pos = jax.random.normal(jax.random.PRNGKey(41), (nelec * 3,), dtype=jnp.float64)
+  spins = jnp.array([1, 1, 1, -1, -1], dtype=jnp.float64)
+  data = networks.FermiNetData(
+      positions=pos, spins=spins, atoms=atoms, charges=charges
+  )
+  sys_cpp = fc.SystemSpec(
+      [fc.Atom('C', 6, [0.0, 0.0, -0.7]), fc.Atom('C', 6, [0.0, 0.0, 0.7])],
+      list(nspins),
+  )
+
+  cases = [
+      dict(
+          name='dense_v_no_wo',
+          attn_mode='dense_v',
+          use_attn_out_proj=False,
+          use_det_weights=False,
+          envelope_sigma_min=0.0,
+          dense_steps=(1, 2, 3),
+      ),
+      dict(
+          name='dense_v_wo_detw_smin',
+          attn_mode='dense_v',
+          use_attn_out_proj=True,
+          use_det_weights=True,
+          envelope_sigma_min=0.05,
+          dense_steps=(1, 2, 3),
+      ),
+      dict(
+          name='hybrid_wo_detw_smin',
+          attn_mode='hybrid',
+          use_attn_out_proj=True,
+          use_det_weights=True,
+          envelope_sigma_min=0.05,
+          dense_steps=(1, 2, 3),
+      ),
+  ]
+
+  for idx, c in enumerate(cases):
+    kw = dict(
+        determinants=4,
+        num_layers=4,
+        embed_dim=24,
+        num_heads=2,
+        heads_dim=8,
+        qk_dim=4,
+        mlp_hidden_dims=(24,),
+        dense_steps=c['dense_steps'],
+        lowrank_rank=4,
+        use_layer_norm=True,
+        use_neural_pair_jastrow=True,
+        pair_jastrow_ctx_dim=6,
+        pair_jastrow_hidden_dim=12,
+        rescale_inputs=True,
+        attn_mode=c['attn_mode'],
+        use_attn_out_proj=c['use_attn_out_proj'],
+        use_det_weights=c['use_det_weights'],
+        envelope_sigma_min=c['envelope_sigma_min'],
+    )
+    net = make_nodusformer(nspins, charges, **kw)
+    params = net.init(jax.random.PRNGKey(100 + idx))
+    # Mutate det_log_weights and negative envelope sigma to stress both features!
+    if c['use_det_weights']:
+      params['det_log_weights'] = jnp.array([0.4, -0.7, 0.2, 0.5], dtype=jnp.float64)
+    if c['envelope_sigma_min'] > 0.0:
+      for k_env in ('envelope_1e', 'envelope_lr'):
+        for ch_p in params[k_env]:
+          s = ch_p['sigma']
+          ch_p['sigma'] = jnp.where(
+              (jnp.arange(s.size).reshape(s.shape) % 3) == 0, -1.2, s
+          )
+
+    # 1. Exact folx vs jax.hessian local energy
+    e_def, _ = hamiltonian.local_energy(
+        net.apply, charges, nspins, use_scan=False, laplacian_method='default'
+    )(params, jax.random.PRNGKey(0), data)
+    e_folx, _ = hamiltonian.local_energy(
+        net.apply, charges, nspins, use_scan=False, laplacian_method='folx'
+    )(params, jax.random.PRNGKey(0), data)
+    err_folx = abs(float(e_folx - e_def))
+    assert err_folx < 1e-10, f"{c['name']} folx mismatch: {err_folx}"
+
+    # 2. Exact JAX <-> C++ FP64 flat PyTree parity (log_psi, E_L, dtheta)!
+    leaves = jax.tree_util.tree_leaves(params)
+    flat_jax = np.concatenate([np.asarray(x, dtype=np.float64).ravel() for x in leaves])
+    wf_cpp = fc.NodusFormerWavefunction(
+        sys_cpp,
+        num_layers=kw['num_layers'],
+        embed_dim=kw['embed_dim'],
+        num_heads=kw['num_heads'],
+        heads_dim=kw['heads_dim'],
+        qk_dim=kw['qk_dim'],
+        mlp_hidden_dims=list(kw['mlp_hidden_dims']),
+        dense_steps=list(kw['dense_steps']),
+        use_layer_norm=kw['use_layer_norm'],
+        lowrank_rank=kw['lowrank_rank'],
+        use_neural_pair_jastrow=kw['use_neural_pair_jastrow'],
+        pair_jastrow_ctx_dim=kw['pair_jastrow_ctx_dim'],
+        pair_jastrow_hidden_dim=kw['pair_jastrow_hidden_dim'],
+        determinants=kw['determinants'],
+        rescale_inputs=kw['rescale_inputs'],
+        attn_mode=kw['attn_mode'],
+        use_attn_out_proj=kw['use_attn_out_proj'],
+        use_det_weights=kw['use_det_weights'],
+        envelope_sigma_min=kw['envelope_sigma_min'],
+    )
+    assert wf_cpp.num_params == flat_jax.size, (
+        f"{c['name']} param count mismatch: cpp={wf_cpp.num_params} jax={flat_jax.size}"
+    )
+    wf_cpp.set_params(flat_jax)
+
+    pos_np = np.asarray(pos, dtype=np.float64).reshape(1, -1)
+    s_jax, l_jax = net.apply(params, pos, spins, atoms, charges)
+    s_cpp, l_cpp = wf_cpp.log_psi(pos_np)
+    assert float(s_cpp[0]) == float(s_jax)
+    err_log = abs(float(l_cpp[0]) - float(l_jax)) / max(1.0, abs(float(l_jax)))
+    assert err_log < 1e-12, f"{c['name']} log_abs mismatch: {err_log}"
+
+    ham_cpp = fc.LocalEnergyEvaluator(sys_cpp)
+    e_cpp = float(ham_cpp.local_energy(wf_cpp, pos_np)[0])
+    err_el = abs(e_cpp - float(e_def)) / max(1.0, abs(float(e_def)))
+    assert err_el < 1e-11, f"{c['name']} E_L mismatch: {err_el}"
+
+    dp_jax_tree = jax.grad(lambda p: net.apply(p, pos, spins, atoms, charges)[1])(params)
+    dp_jax = np.concatenate(
+        [np.asarray(x, dtype=np.float64).ravel() for x in jax.tree_util.tree_leaves(dp_jax_tree)]
+    )
+    dp_cpp = wf_cpp.param_grad(pos_np)
+    dp_cpp = np.asarray(dp_cpp, dtype=np.float64).ravel()
+    err_dp = float(np.max(np.abs(dp_cpp - dp_jax) / np.maximum(1.0, np.abs(dp_jax))))
+    assert err_dp < 1e-11, f"{c['name']} dtheta mismatch: {err_dp}"
+
+    print(
+        f"[PASS] {c['name']:22s} | P={flat_jax.size:6d} | "
+        f"|folx-def|={err_folx:.2e} log={err_log:.2e} E_L={err_el:.2e} dp={err_dp:.2e}"
+    )
+
+
 if __name__ == '__main__':
   test_antisymmetry_and_folx_parity()
+  test_multiref_variants_folx_and_native_parity()

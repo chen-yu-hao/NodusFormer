@@ -1,0 +1,34 @@
+{
+  "batch_size": 128,
+  "system": {
+    "units": "bohr",
+    "electrons": [12, 12],
+    "molecule": [
+      {"symbol": "O", "atomic_number": 8, "charge": 8, "coords": [0, 0, 0]},
+      {"symbol": "O", "atomic_number": 8, "charge": 8, "coords": [2.054, 0, 1.258]},
+      {"symbol": "O", "atomic_number": 8, "charge": 8, "coords": [-2.054, 0, 1.258]}
+    ]
+  },
+  "network": {
+    "network_type": "nodusformer",
+    "rescale_inputs": true,
+    "jastrow": "simple_ee",
+    "determinants": 4,
+    "nodusformer": {
+      "num_layers": 4,
+      "num_heads": 4,
+      "heads_dim": 64,
+      "embed_dim": 256,
+      "qk_dim": 8,
+      "lowrank_rank": 16,
+      "attn_mode": "hybrid",
+      "use_attn_out_proj": true,
+      "use_det_weights": true,
+      "envelope_sigma_min": 0.05,
+      "use_neural_pair_jastrow": true,
+      "pair_jastrow_cutoff": 3.5
+    }
+  },
+  "optim": {"optimizer": "ekspring", "lr": {"delay": 10000}},
+  "mcmc": {"kernel": "single_electron", "steps": 1, "mtm_trials": 1, "burn_in": 0}
+}

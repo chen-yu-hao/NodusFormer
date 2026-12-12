@@ -4,6 +4,7 @@
 #include "net_fir_nodusformer_jastrow.cuh"
 #include "net_fir_nodusformer_nbr.cuh"
 #include "net_fir_nodusformer_slater.cuh"
+#include "net_tape.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1842,14 +1843,6 @@ inline void launch_fused_tanh_res_g0_rmsnorm_5p_jet(CudaContext& ctx,
           <<<warp_blks, 128, 0, ctx.stream()>>>(g_pre_5p, norm_scale, out_5p, post_val_out);
     }
   }
-}
-
-__global__ void compare_tape_u32_kernel(const std::uint32_t* __restrict__ a,
-                                        const std::uint32_t* __restrict__ b,
-                                        std::size_t n_words,
-                                        int* __restrict__ mismatch) {
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n_words && a[i] != b[i]) atomicExch(mismatch, 1);
 }
 
 template <typename T>
@@ -5558,22 +5551,8 @@ typename GpuFirNodusFormer<T>::TapeLevel GpuFirNodusFormer<T>::matches_tape(
     FERMINET_CUDA_CHECK(cudaDeviceSynchronize());
     tape.stream = ctx.stream();
   }
-  tape.mismatch.zero(ctx.stream());
-  constexpr std::size_t kWordsPerElem = sizeof(T) / sizeof(std::uint32_t);
-  auto compare_elems = [&](const T* saved, const T* current, std::size_t n_elems) {
-    const std::size_t n_words = n_elems * kWordsPerElem;
-    if (n_words == 0) return;
-    compare_tape_u32_kernel<<<static_cast<unsigned int>((n_words + 255) / 256), 256, 0,
-                              ctx.stream()>>>(reinterpret_cast<const std::uint32_t*>(saved),
-                                              reinterpret_cast<const std::uint32_t*>(current),
-                                              n_words, tape.mismatch.data());
-  };
-  compare_elems(tape.positions.data(), d_R, batch * 3 * sys_.num_electrons());
-  compare_elems(tape.params.data(), d_params_.data(), num_params_);
-  int mismatch = 0;
-  tape.mismatch.download(&mismatch, 1, ctx.stream());
-  ctx.synchronize();
-  return (mismatch == 0) ? tape.level : TapeLevel::kNone;
+  return detail::tape_inputs_match(ctx, tape.positions, d_R, tape.params, d_params_.data(),
+                                   tape.mismatch) ? tape.level : TapeLevel::kNone;
 }
 
 template <typename T>

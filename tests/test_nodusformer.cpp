@@ -11,6 +11,7 @@
 #include "ferminet/core/arena.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/net/nodusformer.hpp"
+#include "ferminet/net/pair_damping.hpp"
 #include "ferminet/ham/ecp.hpp"
 
 using namespace ferminet;
@@ -71,13 +72,16 @@ double max_rel_err(const double* a, const double* b, std::size_t n) {
 struct DummyKfac final : public KfacBlockAccumulator {
   std::vector<int> dense_hits;
   std::vector<int> diag_hits;
-  explicit DummyKfac(std::size_t n_blocks) : dense_hits(n_blocks, 0), diag_hits(n_blocks, 0) {}
+  std::vector<std::vector<double>> diag_last;
+  explicit DummyKfac(std::size_t n_blocks)
+      : dense_hits(n_blocks, 0), diag_hits(n_blocks, 0), diag_last(n_blocks) {}
   void accumulate_dense(std::size_t b, core::ConstMatrixView, bool,
                         core::ConstMatrixView, core::ConstMatrixView) override {
     dense_hits[b]++;
   }
-  void accumulate_diagonal(std::size_t b, const double*, const double*, std::size_t) override {
+  void accumulate_diagonal(std::size_t b, const double* g_re, const double*, std::size_t n) override {
     diag_hits[b]++;
+    if (g_re) diag_last[b].assign(g_re, g_re + n);
   }
 };
 
@@ -382,9 +386,518 @@ void test_metric_chol_fd() {
   }
 }
 
+// 4th-order Richardson central finite difference: f'(x) accurate to < 1e-11 in FP64!
+template <typename Fn>
+double fd4_first(Fn&& fn, double h) {
+  const double fm2 = fn(-2.0 * h);
+  const double fm1 = fn(-h);
+  const double fp1 = fn(+h);
+  const double fp2 = fn(+2.0 * h);
+  return (-fp2 + 8.0 * fp1 - 8.0 * fm1 + fm2) / (12.0 * h);
+}
+
+void verify_multiref_variant(const std::string& label,
+                             const SystemSpec& sys,
+                             const NodusFormerConfig& cfg,
+                             const std::vector<double>& R_init,
+                             bool mutate_det_and_sigma,
+                             bool check_metric,
+                             bool check_se) {
+  NodusFormerWavefunction wf(sys, cfg, 1337ULL);
+  const std::size_t N = sys.num_electrons();
+  const std::size_t D = 3 * N;
+  const std::size_t P = wf.num_params();
+  const std::size_t S = wf.num_states();
+  core::Arena arena(64ULL << 20);
+
+  std::vector<double> params(P);
+  wf.get_params(params.data());
+  if (mutate_det_and_sigma) {
+    if (wf.layout().has_det_weights) {
+      for (std::size_t k = 0; k < wf.layout().k_tot; ++k) {
+        params[wf.layout().off_det_log_weights + k] =
+            0.35 * std::sin(1.3 * static_cast<double>(k) + 0.4) - 0.15;
+      }
+    }
+    if (cfg.envelope_sigma_min > 0.0 &&
+        (cfg.envelope.kind == EnvelopeKind::kIsotropic ||
+         cfg.envelope.kind == EnvelopeKind::kBottleneck)) {
+      auto mix_sigma = [&](const EnvelopeSpec& espec) {
+        for (const auto& cm : espec.channels) {
+          const std::size_t sz = wf.param_blocks()[cm.blk_sigma].size;
+          for (std::size_t idx = 0; idx < sz; ++idx) {
+            const std::size_t m = idx % 3;
+            params[cm.off_sigma + idx] =
+                (m == 0) ? -1.25 : ((m == 1) ? cfg.envelope_sigma_min : 1.35);
+          }
+        }
+      };
+      mix_sigma(wf.layout().env_1e_spec);
+      mix_sigma(wf.layout().env_lr_spec);
+    }
+    wf.set_params(params.data());
+  }
+
+  // 1. Primal & Forward-Laplacian Jet (and optional anisotropic metric_chol_LT)
+  std::vector<double> LT;
+  const double* metric_ptr = nullptr;
+  if (check_metric) {
+    LT.resize(9 * N);
+    for (std::size_t e = 0; e < N; ++e) {
+      const double f = 0.85 + 0.07 * static_cast<double>(e % 4);
+      LT[e * 9 + 0] = f;
+      LT[e * 9 + 1] = 0.06 * ((e % 2) ? 1.0 : -1.0);
+      LT[e * 9 + 2] = -0.04;
+      LT[e * 9 + 3] = 0.0;
+      LT[e * 9 + 4] = 1.12 - 0.04 * static_cast<double>(e % 3);
+      LT[e * 9 + 5] = 0.05;
+      LT[e * 9 + 6] = 0.0;
+      LT[e * 9 + 7] = 0.0;
+      LT[e * 9 + 8] = 0.94 + 0.05 * static_cast<double>(e % 3);
+    }
+    metric_ptr = LT.data();
+  }
+
+  std::vector<PsiVal> primal(S);
+  wf.eval_states_log_psi(core::ConstMatrixView(R_init.data(), 1, D), primal.data(), arena);
+  std::vector<JetEvalResult> jets(S);
+  std::vector<double> grad_s(S * D, 0.0);
+  wf.eval_states_jet(core::ConstMatrixView(R_init.data(), 1, D), jets.data(),
+                     core::MatrixView<double>(grad_s.data(), S, D),
+                     core::MatrixView<double>{}, arena, metric_ptr);
+
+  double err_primal = 0.0, err_grad = 0.0, err_lap = 0.0;
+  for (std::size_t s = 0; s < S; ++s) {
+    if (jets[s].psi.sign_or_phase != primal[s].sign_or_phase) {
+      std::cerr << "[FAIL] " << label << " state " << s << " sign mismatch\n";
+      std::exit(1);
+    }
+    err_primal = std::max(
+        err_primal, std::abs(jets[s].psi.log_abs - primal[s].log_abs) /
+                        std::max(1.0, std::abs(primal[s].log_abs)));
+  }
+
+  std::vector<double> fd_grad(S * D, 0.0);
+  std::vector<double> fd_lap(S, 0.0);
+  const double h_g = 5e-4;
+  std::vector<double> R_tmp(D);
+  std::vector<PsiVal> pv_tmp(S);
+  std::vector<JetEvalResult> j_tmp(S);
+  std::vector<double> g_tmp(S * D, 0.0);
+  for (std::size_t e = 0; e < N; ++e) {
+    for (int c = 0; c < 3; ++c) {
+      const std::size_t ec = e * 3 + static_cast<std::size_t>(c);
+      auto shift_R = [&](double eps) {
+        std::memcpy(R_tmp.data(), R_init.data(), D * sizeof(double));
+        if (!metric_ptr) {
+          R_tmp[ec] += eps;
+        } else {
+          for (int a = 0; a < 3; ++a) {
+            R_tmp[e * 3 + static_cast<std::size_t>(a)] += eps * metric_ptr[e * 9 + a * 3 + c];
+          }
+        }
+      };
+      // 4-point stencil once per coordinate evaluates BOTH grad (from log_psi) AND lap (from div grad) to < 1e-11!
+      const double steps[4] = {-2.0 * h_g, -h_g, h_g, 2.0 * h_g};
+      const double coeffs[4] = {1.0, -8.0, 8.0, -1.0};
+      for (int st = 0; st < 4; ++st) {
+        shift_R(steps[st]);
+        wf.eval_states_jet(core::ConstMatrixView(R_tmp.data(), 1, D), j_tmp.data(),
+                           core::MatrixView<double>(g_tmp.data(), S, D),
+                           core::MatrixView<double>{}, arena, metric_ptr);
+        for (std::size_t s = 0; s < S; ++s) {
+          fd_grad[s * D + ec] += coeffs[st] * j_tmp[s].psi.log_abs / (12.0 * h_g);
+          fd_lap[s] += coeffs[st] * g_tmp[s * D + ec] / (12.0 * h_g);
+        }
+      }
+    }
+  }
+  for (std::size_t s = 0; s < S; ++s) {
+    err_grad = std::max(err_grad, max_rel_err(grad_s.data() + s * D, fd_grad.data() + s * D, D));
+    err_lap = std::max(err_lap, std::abs(jets[s].lap_log_abs - fd_lap[s]) /
+                                    std::max(1.0, std::abs(fd_lap[s])));
+  }
+
+  // 2. Reverse-mode VJP + KFAC coverage + exact sigma-floor diagonal check
+  std::vector<double> dp_s(S * P, 0.0);
+  std::vector<PsiVal> pvg(S);
+  DummyKfac kfac(wf.param_blocks().size());
+  wf.eval_states_param_grad(core::ConstMatrixView(R_init.data(), 1, D), pvg.data(),
+                            core::MatrixView<double>(dp_s.data(), S, P),
+                            core::MatrixView<double>{}, arena, &kfac);
+
+  for (std::size_t b = 0; b < wf.param_blocks().size(); ++b) {
+    const auto& bm = wf.param_blocks()[b];
+    const int hits = (bm.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                      bm.kfac_type == ParamBlockType::DenseKronecker)
+                         ? kfac.dense_hits[b]
+                         : kfac.diag_hits[b];
+    if (hits == 0 && !(N < 2 && bm.name.rfind("jastrow/", 0) == 0)) {
+      std::cerr << "[FAIL] " << label << ": KFAC block never hit: " << bm.name << "\n";
+      std::exit(1);
+    }
+  }
+
+  // Verify exact KFAC diagonal values match dp_s for sigma & det_log_weights (state S-1 is diag_last)!
+  if (S >= 1) {
+    const double* dp_last = dp_s.data() + (S - 1) * P;
+    auto check_diag_block = [&](std::size_t blk, std::size_t off) {
+      const std::size_t sz = wf.param_blocks()[blk].size;
+      if (kfac.diag_last[blk].size() != sz) {
+        std::cerr << "[FAIL] " << label << ": KFAC diag size mismatch on " << wf.param_blocks()[blk].name << "\n";
+        std::exit(1);
+      }
+      const double derr = max_rel_err(kfac.diag_last[blk].data(), dp_last + off, sz);
+      if (derr > 1e-13) {
+        std::cerr << "[FAIL] " << label << ": KFAC diag mismatch on " << wf.param_blocks()[blk].name
+                  << " err=" << derr << "\n";
+        std::exit(1);
+      }
+    };
+    if (wf.layout().has_det_weights) {
+      check_diag_block(wf.layout().blk_det_log_weights, wf.layout().off_det_log_weights);
+    }
+    if (cfg.envelope.kind == EnvelopeKind::kIsotropic || cfg.envelope.kind == EnvelopeKind::kBottleneck) {
+      for (const auto& cm : wf.layout().env_1e_spec.channels) check_diag_block(cm.blk_sigma, cm.off_sigma);
+      for (const auto& cm : wf.layout().env_lr_spec.channels) check_diag_block(cm.blk_sigma, cm.off_sigma);
+    }
+  }
+
+  // Sample parameters from EVERY block and check 4th-order FD < 1e-11!
+  double err_dp = 0.0;
+  std::vector<double> p_work = params;
+  const double h_p = 5e-4;
+  for (const auto& bm : wf.param_blocks()) {
+    std::vector<std::size_t> idxs;
+    const std::size_t n_w = (bm.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                             bm.kfac_type == ParamBlockType::DenseKronecker)
+                                ? (bm.in_dim * bm.out_dim)
+                                : bm.size;
+    if (n_w > 0) {
+      idxs.push_back(bm.offset);
+      if (n_w > 1) idxs.push_back(bm.offset + n_w / 3);
+      if (n_w > 2) idxs.push_back(bm.offset + (2 * n_w) / 3);
+      if (n_w > 3) idxs.push_back(bm.offset + n_w - 1);
+    }
+    if (bm.has_bias && bm.out_dim > 0) idxs.push_back(bm.bias_offset);
+    for (std::size_t pidx : idxs) {
+      const double orig = p_work[pidx];
+      for (std::size_t s = 0; s < S; ++s) {
+        const double fd = fd4_first(
+            [&](double eps) {
+              p_work[pidx] = orig + eps;
+              wf.set_params(p_work.data());
+              wf.eval_states_log_psi(core::ConstMatrixView(R_init.data(), 1, D), pv_tmp.data(), arena);
+              return pv_tmp[s].log_abs;
+            },
+            h_p);
+        const double got = dp_s[s * P + pidx];
+        const double rel = std::abs(got - fd) / std::max(1.0, std::abs(fd));
+        if (rel > err_dp) err_dp = rel;
+      }
+      p_work[pidx] = orig;
+    }
+  }
+  wf.set_params(params.data());
+
+  // 3. Gauge invariance & zero-sum gradient for det_log_weights
+  if (wf.layout().has_det_weights) {
+    const std::size_t K = cfg.determinants;
+    for (std::size_t s = 0; s < S; ++s) {
+      double gsum = 0.0;
+      for (std::size_t k = 0; k < K; ++k) gsum += dp_s[s * P + wf.layout().off_det_log_weights + s * K + k];
+      if (std::abs(gsum) > 1e-13) {
+        std::cerr << "[FAIL] " << label << ": det_log_weights grad not zero-sum: " << gsum << "\n";
+        std::exit(1);
+      }
+      if (K == 1 && std::abs(dp_s[s * P + wf.layout().off_det_log_weights + s]) > 1e-14) {
+        std::cerr << "[FAIL] " << label << ": K=1 det_log_weights grad must be 0\n";
+        std::exit(1);
+      }
+    }
+    std::vector<double> p_shift = params;
+    for (std::size_t s = 0; s < S; ++s) {
+      const double shift = 2.75 + 0.5 * static_cast<double>(s);
+      for (std::size_t k = 0; k < K; ++k) {
+        p_shift[wf.layout().off_det_log_weights + s * K + k] += shift;
+      }
+    }
+    wf.set_params(p_shift.data());
+    std::vector<PsiVal> pv_sh(S);
+    wf.eval_states_log_psi(core::ConstMatrixView(R_init.data(), 1, D), pv_sh.data(), arena);
+    for (std::size_t s = 0; s < S; ++s) {
+      const double diff = std::abs(pv_sh[s].log_abs - primal[s].log_abs);
+      if (pv_sh[s].sign_or_phase != primal[s].sign_or_phase || diff > 1e-12) {
+        std::cerr << "[FAIL] " << label << ": det_log_weights shift broke gauge invariance: " << diff << "\n";
+        std::exit(1);
+      }
+    }
+    wf.set_params(params.data());
+  }
+
+  // 4. Orbital MSE VJP (with non-zero pre-filled dtheta_acc to guard delta scaling on sigma!)
+  double err_orb_dp = 0.0;
+  {
+    auto orbs0 = wf.eval_orbitals(core::ConstMatrixView(R_init.data(), 1, D), arena);
+    const std::size_t n_orb = orbs0[0].size();
+    std::vector<double> target(n_orb);
+    for (std::size_t i = 0; i < n_orb; ++i) {
+      target[i] = 0.3 * std::cos(0.7 * static_cast<double>(i) + 0.2);
+    }
+    std::vector<double> init_acc(P);
+    for (std::size_t i = 0; i < P; ++i) init_acc[i] = 0.17 * std::sin(0.3 * static_cast<double>(i));
+    std::vector<double> dtheta_orb = init_acc;
+    std::vector<core::Tensor<double>> orbs_out;
+    wf.eval_orbitals_vjp(
+        core::ConstMatrixView(R_init.data(), 1, D), orbs_out,
+        [&](const std::vector<core::Tensor<double>>& orbs,
+            std::vector<core::Tensor<double>>& cot) {
+          const double inv_n = 1.0 / static_cast<double>(n_orb);
+          for (std::size_t i = 0; i < n_orb; ++i) {
+            cot[0].data()[i] = 2.0 * (orbs[0].data()[i] - target[i]) * inv_n;
+          }
+        },
+        dtheta_orb.data(), arena);
+    auto eval_mse = [&]() {
+      auto o = wf.eval_orbitals(core::ConstMatrixView(R_init.data(), 1, D), arena);
+      double acc = 0.0;
+      for (std::size_t i = 0; i < n_orb; ++i) {
+        const double d = o[0].data()[i] - target[i];
+        acc += d * d;
+      }
+      return acc / static_cast<double>(n_orb);
+    };
+    p_work = params;
+    for (const auto& bm : wf.param_blocks()) {
+      const std::size_t pidx = bm.offset;
+      const double orig = p_work[pidx];
+      const double fd = fd4_first(
+          [&](double eps) {
+            p_work[pidx] = orig + eps;
+            wf.set_params(p_work.data());
+            return eval_mse();
+          },
+          h_p);
+      p_work[pidx] = orig;
+      const double got = dtheta_orb[pidx] - init_acc[pidx];
+      const double rel = std::abs(got - fd) / std::max(1.0, std::abs(fd));
+      if (rel > err_orb_dp) err_orb_dp = rel;
+    }
+    wf.set_params(params.data());
+  }
+
+  // 5. Antisymmetry under same-spin swap (if n_alpha >= 2)
+  if (sys.n_alpha() >= 2) {
+    std::vector<double> R_sw = R_init;
+    for (int c = 0; c < 3; ++c) std::swap(R_sw[c], R_sw[3 + c]);
+    std::vector<PsiVal> pv_sw(S);
+    wf.eval_states_log_psi(core::ConstMatrixView(R_sw.data(), 1, D), pv_sw.data(), arena);
+    for (std::size_t s = 0; s < S; ++s) {
+      if (std::abs(primal[s].sign_or_phase + pv_sw[s].sign_or_phase) > 1e-12 ||
+          std::abs(primal[s].log_abs - pv_sw[s].log_abs) > 1e-11) {
+        std::cerr << "[FAIL] " << label << ": antisymmetry failed\n";
+        std::exit(1);
+      }
+    }
+  }
+
+  // 6. Single-electron MCMC incremental state check (ground state)
+  if (check_se && S == 1) {
+    check_electron_moves(wf, core::ConstMatrixView(R_init.data(), N, 3), arena);
+  }
+
+  std::printf(
+      "[PASS] %-28s | P=%6zu | log=%.2e grad=%.2e lap=%.2e dp=%.2e orb_dp=%.2e\n",
+      label.c_str(), P, err_primal, err_grad, err_lap, err_dp, err_orb_dp);
+  if (err_primal > 1e-12 || err_grad > 1e-11 || err_lap > 1e-11 || err_dp > 1e-11 || err_orb_dp > 1e-11) {
+    std::cerr << "[FAIL] " << label << ": FD tolerance exceeded!\n";
+    std::exit(1);
+  }
+}
+
+void test_multiref_upgrades() {
+  // Open-shell Li (3e)
+  SystemSpec li;
+  li.atoms = {Atom{"Li", 3, {0.0, 0.0, 0.0}}};
+  li.nspins = {2, 1};
+  const std::vector<double> r_li = {0.42, -0.31, 0.53, -0.61, 0.24, -0.44, 0.19, 0.72, -0.15};
+
+  // Closed-shell Be (4e)
+  SystemSpec be;
+  be.atoms = {Atom{"Be", 4, {0.0, 0.0, 0.0}}};
+  be.nspins = {2, 2};
+  const std::vector<double> r_be = {
+      0.35, -0.42, 0.28, -0.58, 0.19, -0.37, 0.22, 0.65, -0.18, -0.25, -0.51, 0.49};
+
+  auto base_cfg = []() {
+    NodusFormerConfig c;
+    c.determinants = 4;
+    c.num_layers = 4;
+    c.embed_dim = 16;
+    c.num_heads = 2;
+    c.heads_dim = 6;
+    c.qk_dim = 4;
+    c.mlp_hidden_dims = {16};
+    c.dense_steps = {1, 2, 3};
+    c.use_layer_norm = true;
+    c.lowrank_rank = 3;
+    c.use_neural_pair_jastrow = true;
+    c.pair_jastrow_ctx_dim = 4;
+    c.pair_jastrow_hidden_dim = 8;
+    return c;
+  };
+
+  // (a) dense_v without W_o (open-shell)
+  {
+    auto c = base_cfg();
+    c.attn_mode = "dense_v";
+    verify_multiref_variant("dense_v_li", li, c, r_li, false, false, true);
+  }
+
+  // (b) dense_v + W_o + det_log_weights + envelope_sigma_min=0.05 (closed-shell, metric_chol_LT, negative sigma!)
+  {
+    auto c = base_cfg();
+    c.attn_mode = "dense_v";
+    c.use_attn_out_proj = true;
+    c.use_det_weights = true;
+    c.envelope_sigma_min = 0.05;
+    verify_multiref_variant("dense_v_wo_detw_smin_be", be, c, r_be, true, true, true);
+    c.pair_jastrow_cutoff = 2.0;
+    verify_multiref_variant("local_dense_v_be", be, c, r_be, true, true, true);
+  }
+
+  // (c) hybrid (d=0,1 dense_v; d=2 dense_q) + W_o + det_log_weights + sigma_min + no LN + no NJ!
+  {
+    auto c = base_cfg();
+    c.attn_mode = "hybrid";
+    c.use_attn_out_proj = true;
+    c.use_det_weights = true;
+    c.envelope_sigma_min = 0.05;
+    c.use_layer_norm = false;
+    c.use_neural_pair_jastrow = false;
+    NodusFormerWavefunction check_wf(be, c, 99);
+    if (check_wf.layout().dense_attn.size() != 3 ||
+        !check_wf.layout().dense_attn[0].is_dense_v ||
+        !check_wf.layout().dense_attn[1].is_dense_v ||
+        check_wf.layout().dense_attn[2].is_dense_v) {
+      std::cerr << "[FAIL] hybrid dense_steps={1,2,3} mode schedule wrong\n";
+      std::exit(1);
+    }
+    verify_multiref_variant("hybrid_wo_noln_nonj_be", be, c, r_be, true, false, true);
+  }
+
+  // (d) dense_steps = {} (0 dense steps) + dense_v + W_o + det_weights + sigma_min
+  {
+    auto c = base_cfg();
+    c.dense_steps = std::vector<std::size_t>{};
+    c.attn_mode = "dense_v";
+    c.use_attn_out_proj = true;
+    c.use_det_weights = true;
+    c.envelope_sigma_min = 0.05;
+    verify_multiref_variant("dense0_wo_detw_smin_li", li, c, r_li, true, false, true);
+  }
+
+  // (e) hybrid with single dense step {1} -> must use dense_v on d=0
+  {
+    auto c = base_cfg();
+    c.num_layers = 2;
+    c.dense_steps = {1};
+    c.attn_mode = "hybrid";
+    c.use_attn_out_proj = false;
+    NodusFormerWavefunction check_wf(li, c, 55);
+    if (check_wf.layout().dense_attn.size() != 1 || !check_wf.layout().dense_attn[0].is_dense_v) {
+      std::cerr << "[FAIL] hybrid single dense step must use dense_v\n";
+      std::exit(1);
+    }
+    verify_multiref_variant("hybrid_1step_li", li, c, r_li, false, false, true);
+  }
+
+  // (f) Excited states (states=2, K=3) + dense_v + W_o + det_weights + sigma_min
+  {
+    auto c = base_cfg();
+    c.determinants = 3;
+    c.states = 2;
+    c.attn_mode = "dense_v";
+    c.use_attn_out_proj = true;
+    c.use_det_weights = true;
+    c.envelope_sigma_min = 0.05;
+    verify_multiref_variant("excited_s2_dense_v_li", li, c, r_li, true, false, false);
+  }
+
+  // (g) K=1 + use_det_weights=true + N=1 Hydrogen + dense_v + W_o + sigma_min
+  {
+    SystemSpec h;
+    h.atoms = {Atom{"H", 1, {0.0, 0.0, 0.0}}};
+    h.nspins = {1, 0};
+    auto c = base_cfg();
+    c.determinants = 1;
+    c.lowrank_rank = 2;
+    c.attn_mode = "dense_v";
+    c.use_attn_out_proj = true;
+    c.use_det_weights = true;
+    c.envelope_sigma_min = 0.05;
+    verify_multiref_variant("h1_k1_dense_v_wo_detw", h, c, {0.31, -0.47, 0.23}, true, false, true);
+  }
+
+  // (h) Non-isotropic envelope (kDiagonal) with envelope_sigma_min > 0 (clean no-op)
+  {
+    auto c = base_cfg();
+    c.attn_mode = "dense_v";
+    c.envelope.kind = EnvelopeKind::kDiagonal;
+    c.envelope_sigma_min = 0.05;
+    verify_multiref_variant("diag_env_dense_v_li", li, c, r_li, false, false, true);
+  }
+
+  // (i) Invalid config rejection (attn_mode, negative/NaN envelope_sigma_min, determinants=0)
+  {
+    bool threw_mode = false;
+    try {
+      NodusFormerConfig bad = base_cfg();
+      bad.attn_mode = "bogus";
+      NodusFormerWavefunction wbad(li, bad, 1);
+    } catch (const std::invalid_argument&) {
+      threw_mode = true;
+    }
+    bool threw_sigma = false;
+    try {
+      NodusFormerConfig bad = base_cfg();
+      bad.envelope_sigma_min = -0.1;
+      NodusFormerWavefunction wbad(li, bad, 1);
+    } catch (const std::invalid_argument&) {
+      threw_sigma = true;
+    }
+    bool threw_det = false;
+    try {
+      NodusFormerConfig bad = base_cfg();
+      bad.determinants = 0;
+      NodusFormerWavefunction wbad(li, bad, 1);
+    } catch (const std::invalid_argument&) {
+      threw_det = true;
+    }
+    if (!threw_mode || !threw_sigma || !threw_det) {
+      std::cerr << "[FAIL] Invalid attn_mode, envelope_sigma_min, or determinants did not throw\n";
+      std::exit(1);
+    }
+    std::printf("[PASS] config_validation        | invalid attn_mode / sigma_min / determinants rejected\n");
+  }
+}
+
 }  // namespace
 
 int main() {
+  const PairDamping<double> radial(3.5, 2.0);
+  for (double u : {0.01, 1.0, 3.9}) {
+    const double h = 1e-5;
+    const auto r = radial.eval(0.2, u);
+    const auto left = radial.eval(0.2, u - h);
+    const auto right = radial.eval(0.2, u + h);
+    if (std::abs((right.value - left.value) / (2 * h) - r.first) > 1e-8 ||
+        std::abs((right.first - left.first) / (2 * h) - r.second) > 1e-7) return 1;
+  }
+  for (double u : {4.0, 4.1}) {
+    const auto r = radial.eval(0.2, u);
+    if (r.value != 0.0 || r.first != 0.0 || r.second != 0.0) return 1;
+  }
   // 1. Li (3e open-shell)
   {
     SystemSpec sys;
@@ -555,11 +1068,18 @@ int main() {
     NodusFormerWavefunction wf(he, NodusFormerConfig{}, 42);
     const std::vector<std::size_t> expected_dense{1, 2, 3};
     if (wf.config().heads_dim != 64 || wf.layout().many_body_dim != 256 ||
-        wf.layout().dense_steps != expected_dense) {
+        wf.layout().dense_steps != expected_dense ||
+        wf.config().attn_mode != "dense_q" ||
+        wf.config().use_attn_out_proj ||
+        wf.config().use_det_weights ||
+        wf.config().envelope_sigma_min != 0.0) {
       std::cerr << "[FAIL] default NodusFormer config mismatch\n";
       return 1;
     }
   }
+
+  // 8. Multi-reference sparse-Laplacian upgrade tests (dense_v, hybrid, W_o, det_log_weights, sigma_min)
+  test_multiref_upgrades();
 
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");
   return 0;

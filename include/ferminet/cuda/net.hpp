@@ -442,10 +442,24 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                       const T* d_target_beta,
                                       T* d_grad_params_out) const override;
 
+  /// Multi-reference SCF orbital-MSE pretraining (`kdet_scf >= 1` targets per walker,
+  /// cyclically matched to `determinants` when `num_states() == 1`).
+  double eval_orbitals_mse_grad_multidet_batch(CudaContext& ctx,
+                                               std::size_t B,
+                                               const T* d_R,
+                                               std::size_t kdet_scf,
+                                               const T* d_target_alpha,
+                                               const T* d_target_beta,
+                                               T* d_grad_params_out) const;
+
   struct CheckpointStats {
     std::size_t reused_walkers = 0;
     std::size_t replayed_backbones = 0;
     std::size_t refactored_matrices = 0;
+    std::size_t se_rebuilt_walkers = 0;
+    std::size_t se_reused_walkers = 0;
+    std::size_t se_updated_walkers = 0;
+    std::size_t se_fallback_moves = 0;
   };
   CheckpointStats checkpoint_stats() const noexcept { return checkpoint_stats_; }
 
@@ -455,7 +469,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
     std::vector<DeviceBuffer<T>> mlp;
   };
   struct AttentionTape {
-    DeviceBuffer<T> q, k, v, probabilities, attended, tanh, pre, post;
+    DeviceBuffer<T> q, k, v, probabilities, attn_out, attended, tanh, pre, post;
   };
   struct JetTape {
     std::size_t batch = 0, state = 0;
@@ -487,7 +501,8 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
       }
       for (const auto& att : attention) {
         total += cap_bytes(att.q) + cap_bytes(att.k) + cap_bytes(att.v) +
-                 cap_bytes(att.probabilities) + cap_bytes(att.attended) + cap_bytes(att.tanh) +
+                 cap_bytes(att.probabilities) + cap_bytes(att.attn_out) +
+                 cap_bytes(att.attended) + cap_bytes(att.tanh) +
                  cap_bytes(att.pre) + cap_bytes(att.post);
       }
       return total;
@@ -581,7 +596,8 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                       const T* d_R_c,
                                       const T* d_target_alpha_c,
                                       const T* d_target_beta_c,
-                                      T* d_grad_params_acc) const;
+                                      T* d_grad_params_acc,
+                                      std::size_t kdet_scf = 1) const;
 
   SystemSpec sys_;
   net::NodusFormerConfig cfg_;

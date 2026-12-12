@@ -213,6 +213,11 @@ struct NodusFormerArchConfig {
   int pair_jastrow_hidden_dim = 48;
   double pair_jastrow_scale = 0.2;
   double pair_jastrow_r0 = 3.5;
+  double pair_jastrow_cutoff = 0.0;
+  std::string attn_mode = "dense_q";  ///< `"dense_q"` (default), `"dense_v"`, or `"hybrid"`
+  bool use_attn_out_proj = false;     ///< Cross-head linear output projection `o_w` on L0 & dense attn
+  bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`
+  double envelope_sigma_min = 0.0;    ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma` (`0` = off)
 };
 
 struct FirNodusFormerArchConfig {
@@ -335,7 +340,7 @@ struct CoreHoleConfig {
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
-  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"`
+  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"`
   int max_vmap_batch_size = 0;
   double clip_local_energy = 5.0;
   bool clip_median = false;
@@ -345,13 +350,14 @@ struct OptimConfig {
   double spin_energy = 0.0;
   int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
 
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
+  LrScheduleConfig lr{0.05, 1.0, 100000.0};
   AdamConfig adam{};
   LambConfig lamb{};
   KfacConfig kfac{};
   SpringConfig spring{};
   KSpringConfig kspring{};
   EkSpringConfig ekspring{};
+  AdamEkSpringConfig adam_ekspring{};
   WqmcConfig wqmc{};
   VmcOverlapConfig vmc_overlap{};
   SymmetrySubConfig symmetry{};

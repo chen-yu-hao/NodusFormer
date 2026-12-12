@@ -13,12 +13,19 @@ NodusFormer separates **1-electron fast coordinates** from **many-body slow corr
    - Across $L = 4$ layers, each electron evolves strictly independently via an MLP residual block with $g_0$ skip injection (`g0_scale`) and analytic RMSNorm (`norm_g`). Because electron $i$'s feature depends only on $\mathbf{r}_i$, its Forward-Laplacian Jet has only **5 planes** `(val, dx_i, dy_i, dz_i, lap_i)` ($O(N)$ instead of $O(N^2)$).
 2. **8-Plane Pair-Sparse Smooth RBF + Factored Pair-Biased Attention (`a`)**:
    - Each electron pair $(i, j)$ computes 16 spin-separated smooth radial basis functions of $u_{ij} = \|\mathbf{r}_j - \mathbf{r}_i\|^2$ (1 constant + 12 Gaussian shells in $\sqrt{u_{ij} + c^2}$ + 3 inverse-power channels $(u_{ij} + a_m^2)^{-p_m}$), yielding an **8-plane** pair-sparse Jet `(val, d_i[3], d_j[3], lap)`.
-   - Multi-head pair-biased attention updates the many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 64` $\Rightarrow d_a = 256$, `qk_dim = 8`) at layer $0$ (sparse-QK) and `dense_steps = (1, 2, 3)` (factored dense-$Q$ with $K, V$ from 1e-sparse $g$, followed by a fused dense MLP + RMSNorm).
-   - Complexity: $O(H N^2 d_a)$ for values and $O(H N^3)$ for exact Forward-Laplacian propagation (vs $O(N^4)$ in standard Psiformer).
-3. **$O(N^3)$ Low-Rank Backflow Determinant**:
+   - Multi-head pair-biased attention updates the many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 64` $\Rightarrow d_a = 256$, `qk_dim = 8`) at layer $0$ (sparse-QK) and `dense_steps = (1, 2, 3)` followed by a fused dense MLP + RMSNorm.
+   - Configurable dense-step attention mode (`attn_mode`):
+     - `"dense_q"` (default, legacy): dense query $Q = (g W_q + a W_{qa})/\sqrt{d_{qk}}$ with 1e-sparse $K(g), V(g)$.
+     - `"dense_v"` (multi-hop many-body propagation): 1e-sparse $Q(g), K(g)$ + 8-plane pair bias + dense value $V = g W_v + a W_{va}$, enabling full multi-hop many-body correlation propagation ($a_j \to a_i$) across every dense layer while keeping exact $O(H N^2 d_{qk} + 3 H N^3 d_v)$ sparse Forward Laplacian with **zero** $(3N, H, N, N)$ logit Jacobian allocation.
+     - `"hybrid"`: `dense_v` on dense steps $0 \dots n_{\text{dense}} - 2$ and `dense_q` on the final dense step (or `dense_v` if $n_{\text{dense}} = 1$).
+   - Optional cross-head linear output projection (`use_attn_out_proj`, default `false`): applies $W_o \in \mathbb{R}^{d_a \times d_a}$ after attention at layer $0$ and every dense step.
+   - Complexity: $O(H N^2 d_a)$ for values and $O(H N^3 d_v)$ for exact Forward-Laplacian propagation (vs $O(N^4)$ in standard Psiformer).
+3. **$O(N^3)$ Low-Rank Backflow Determinant & Multi-Reference Stability Options**:
    - Each determinant $k \in \{1, \dots, K\}$ (`K = 16`) is parameterized as a 1-electron base matrix plus a rank-$R$ (`R = 16`) many-body correction:
      $$A^{(k)} = A^{(k)}_{1e}(g) + P^{(k)}(a)\, V^{(k)}, \qquad P^{(k)} \in \mathbb{R}^{N \times R},\; V^{(k)} \in \mathbb{R}^{R \times N}.$$
    - Because $A_{1e}$ is 1e-sparse (5 planes) and $P$ is low-rank ($R \ll N$), the exact Forward-Laplacian of $\ln|\det A^{(k)}|$ runs in **$O(K N^3 + 3 K N^2 R^2)$** instead of $O(K N^4)$.
+   - Optional gauge-safe determinant log-weights (`use_det_weights`, default `false`): adds zero-mean centered per-state log-weights $\tilde{w}_{s,k} = w_{s,k} - \frac{1}{K}\sum_m w_{s,m}$ inside `logsumexp` (zero spatial derivative, exact VJP $\partial \ln|\Psi_s|/\partial w_{s,k} = \alpha_{s,k} - 1/K$, orthogonal to the global scale gauge).
+   - Optional smooth positive envelope decay floor (`envelope_sigma_min`, default `0.0`, recommended `0.05`): maps isotropic/bottleneck envelope decay exponents via $\sigma_{\text{eff}}(s) = \sigma_{\min} + \frac{1}{\beta}\operatorname{softplus}(\beta(s - \sigma_{\min}))$ ($\beta = 10.0$), preventing negative-$\sigma$ walker escape while remaining $C^\infty$-smooth and identity-like for $\sigma \gtrsim 0.5$.
 4. **Bounded Short-Range Neural Pair Jastrow + Analytic `simple_ee` Cusp**:
    - Combines FermiNet's analytic `simple_ee` electron-electron cusp with a symmetric short-range pair MLP conditioned on pair RBFs and 1e context $u = g W_u \in \mathbb{R}^{N \times 16}$, bounded by $\frac{s}{1 + \|\mathbf{r}_{ij}\|^2 / r_0^2}\tanh(\cdot)$ (`s = 0.2, r_0 = 3.5` Bohr), propagated in 8 pair-sparse planes ($O(N^2)$).
 
@@ -45,6 +52,48 @@ NodusFormer separates **1-electron fast coordinates** from **many-body slow corr
   --config.network.network_type=nodusformer \
   --config.network.rescale_inputs=true \
   --config.batch_size=4096 --config.optim.optimizer=kfac --steps=1000
+```
+
+For a real scalar wavefunction, `--correlated` selects NodusFormer with full
+determinants, rescaled inputs, orbital biases, simple electron-electron and
+neural pair Jastrows, and EK-SPRING. It keeps the system, determinant count
+and low-rank dimensions. Explicit CLI overrides take precedence. Orbital biases
+change the parameter layout, so start a new run or use a matching checkpoint.
+
+```bash
+./build_cuda/ferminet_cli --preset=ch4 --correlated --device=cuda --config.batch_size=128 --benchmark
+```
+
+On SM80+, the standard FP32 Jet path may approximate a projection with three
+FP16 products. Use `--precision=pedantic_fp32` to exclude that decomposition.
+On builds with CUDA older than 12.6, `FERMINET_EKFAC_HOST_EIGH=1` optionally
+groups small (up to 512) KFAC eigenproblems for host FP64 LAPACK instead of
+serial cuSOLVER calls. Set BLAS thread counts to fit the CPU allocation.
+Benchmark a full eigenbasis refresh cycle: transfers may offset the savings,
+and near-degenerate eigenvectors may differ between solvers. CUDA 12.6+
+continues to use batched cuSOLVER.
+
+CUDA single-electron trials support dense-V and hybrid attention, output
+projections, centered determinant weights and smooth isotropic sigma floors.
+Only one-electron rows are reused; the many-body part of V is refreshed for
+all electrons. The default multireference cache threshold is 1024 walkers.
+On NVIDIA L4, FP32 hybrid batches with at least three trials per walker
+use the cache from 128 walkers. For a matched comparison use `FERMINET_SE_FULL_FORWARD=1`
+(full) or `0` (incremental when safe). This keeps the same proposals and
+acceptance rule. FP32 dense-V with rank at least half the electron count,
+unnormalized small Slaters and insufficient shared memory still use the
+dense fallback. Unsupported envelopes do not advertise incremental support.
+
+The native trainer supports a finite-range neural pair Jastrow through
+`network.nodusformer.pair_jastrow_cutoff` (bohr; default 0 disables the window).
+This multiplies its damping by the FiR P4 window, without truncating the cusp
+term or the global low-rank attention. The pair list remains dense. The
+[O3 example](../tests/golden/o3_multiref.json) uses 24 electrons, a 3.5 bohr
+cutoff and hybrid attention. Its zero burn-in is for timing only.
+
+```bash
+FERMINET_SE_FULL_FORWARD=0 ./build_cuda/ferminet_cli --device=cuda --precision=fp32 \
+  --config=tests/golden/o3_multiref.json --no_pretrain --no_output --steps=126 --print_every=1
 ```
 
 ### Python (`ferminet_cpp`)

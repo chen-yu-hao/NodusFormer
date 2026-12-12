@@ -684,6 +684,11 @@ void GpuTrainer<T>::build_wavefunction() {
       nf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.nodusformer.pair_jastrow_hidden_dim);
       nf.pair_jastrow_scale = nc.nodusformer.pair_jastrow_scale;
       nf.pair_jastrow_r0 = nc.nodusformer.pair_jastrow_r0;
+      nf.pair_jastrow_cutoff = nc.nodusformer.pair_jastrow_cutoff;
+      nf.attn_mode = nc.nodusformer.attn_mode;
+      nf.use_attn_out_proj = nc.nodusformer.use_attn_out_proj;
+      nf.use_det_weights = nc.nodusformer.use_det_weights;
+      nf.envelope_sigma_min = nc.nodusformer.envelope_sigma_min;
       auto cpu_nf = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
       cpu_wf_init_ = cpu_nf;
       base_wf_ = std::make_shared<GpuNodusFormer<T>>(ctx_, *cpu_nf);
@@ -1117,7 +1122,8 @@ void GpuTrainer<T>::build_optimizer() {
   }
   const bool need_ekspring_log_abs =
       (cfg_.system.states < 2) &&
-      (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring") &&
+      (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+       opt_type_ == "adam_ekspring") &&
       oc.ekspring.use_geodesic &&
       (oc.ekspring.geodesic_guard.min_ess > 0.0 || oc.ekspring.geodesic_guard.max_defect > 0.0);
   if ((cfg_.system.states < 2) &&
@@ -1189,7 +1195,8 @@ void GpuTrainer<T>::build_optimizer() {
     d_sub_R_.resize(r * D, false, ctx_.stream());
     d_sub_O_.resize(r * P, false, ctx_.stream());
     d_sub_idx_.resize(r, false, ctx_.stream());
-  } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring") {
+  } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+             opt_type_ == "adam_ekspring") {
     if (spinor_wf_) {
       throw std::invalid_argument(
           "GpuTrainer: EK-SPRING targets real scalar wavefunctions; use kfac, spring, adam, or lamb for 2c spinors");
@@ -1235,7 +1242,7 @@ void GpuTrainer<T>::build_optimizer() {
     }
   } else if (opt_type_ != "none") {
     throw std::invalid_argument(
-        "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam, lamb, none}; got: " +
+        "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam_ekspring, adam, lamb, none}; got: " +
         oc.optimizer);
   }
 }
@@ -1608,25 +1615,32 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
     scf_target_->eval_target_matrices_batch(ctx_, B, d_R_.data(),
                                             na > 0 ? d_ta.data() : nullptr,
                                             nb > 0 ? d_tb.data() : nullptr);
-    const T* ta_use = na > 0 ? d_ta.data() : nullptr;
-    const T* tb_use = nb > 0 ? d_tb.data() : nullptr;
-    if (kdet_scf > 1) {
-      if (na > 0) {
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-            d_ta0.data(), na * na * sizeof(T), d_ta.data(), kdet_scf * na * na * sizeof(T),
-            na * na * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
-        ta_use = d_ta0.data();
+    double loss = 0.0;
+    auto* gnf = dynamic_cast<GpuNodusFormer<T>*>(wf_.get());
+    if (kdet_scf > 1 && wf_->num_states() == 1 && gnf != nullptr) {
+      loss = gnf->eval_orbitals_mse_grad_multidet_batch(
+          ctx_, B, d_R_.data(), kdet_scf, na > 0 ? d_ta.data() : nullptr,
+          nb > 0 ? d_tb.data() : nullptr, d_pgrad.data());
+    } else {
+      const T* ta_use = na > 0 ? d_ta.data() : nullptr;
+      const T* tb_use = nb > 0 ? d_tb.data() : nullptr;
+      if (kdet_scf > 1) {
+        if (na > 0) {
+          FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+              d_ta0.data(), na * na * sizeof(T), d_ta.data(), kdet_scf * na * na * sizeof(T),
+              na * na * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
+          ta_use = d_ta0.data();
+        }
+        if (nb > 0) {
+          FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+              d_tb0.data(), nb * nb * sizeof(T), d_tb.data(), kdet_scf * nb * nb * sizeof(T),
+              nb * nb * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
+          tb_use = d_tb0.data();
+        }
       }
-      if (nb > 0) {
-        FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-            d_tb0.data(), nb * nb * sizeof(T), d_tb.data(), kdet_scf * nb * nb * sizeof(T),
-            nb * nb * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
-        tb_use = d_tb0.data();
-      }
+      loss = wf_->eval_orbitals_mse_grad_batch(ctx_, B, d_R_.data(), ta_use, tb_use,
+                                               d_pgrad.data());
     }
-
-    const double loss = wf_->eval_orbitals_mse_grad_batch(ctx_, B, d_R_.data(), ta_use, tb_use,
-                                                          d_pgrad.data());
     pre_adam.step(ctx_, wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
 
     pre_sstate.invalidate_cache();
@@ -1763,7 +1777,10 @@ void GpuTrainer<T>::reset_optimizer_velocity() {
   if (kfac_) kfac_->reset_velocity(ctx_);
   if (spring_) spring_->reset_velocity(ctx_);
   if (kspring_) kspring_->reset_velocity(ctx_);
-  if (ekspring_) ekspring_->reset_velocity(ctx_);
+  if (ekspring_) {
+    ekspring_->reset_velocity(ctx_);
+    if (opt_type_ == "adam_ekspring") ekspring_->reset_progressive_adam(ctx_);
+  }
 }
 
 template <typename T>
@@ -2224,7 +2241,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
     const bool need_grad_w = (opt_type_ == "adam" || opt_type_ == "lamb" || opt_type_ == "kfac" ||
                               opt_type_ == "kspring" || opt_type_ == "ekspring" ||
-                              opt_type_ == "proximal_ekspring");
+                              opt_type_ == "proximal_ekspring" || opt_type_ == "adam_ekspring");
     const bool need_spring_eps = (opt_type_ == "spring" && !spring_use_sharded_);
     const GpuLossStats lstats = clipper_->clip_and_weight(
         ctx_, B, d_opt_energy, need_grad_w ? d_grad_weights_.data() : nullptr,
@@ -2384,7 +2401,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
                                              d_sub_O_.matrix_view(r, P), kfac_inputs, B,
                                              lstats.energy_mean, lstats.energy_var);
       sampler_state_.invalidate_cache();
-    } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring") {
+    } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+             opt_type_ == "adam_ekspring") {
       const auto& ecfg = ekspring_->config();
       // Force a covariance batch when eigenbases are missing (same-optimizer checkpoint restore does
       // not serialize Kronecker EMAs), so `update_eigenbases()` never runs on all-zero factors.
@@ -2634,11 +2652,18 @@ train::TrainStepStats GpuTrainer<T>::step() {
         hooks.reusable_subsample_scores = scores;
       }
 
-      st.opt = ekspring_->step_from_subsample(
-          ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
-          lstats.energy_mean, lstats.clipped_energy_var, /*skip_eigen_refresh=*/false,
-          /*d_O_oos_r_x_p=*/{}, r_oos, opt::GpuLogPsiAtParamsFn<T>{},
-          opt::GpuLogPsiAtParamsFn<T>{}, hooks);
+      if (opt_type_ == "adam_ekspring") {
+        st.opt = ekspring_->step_progressive_adam(
+            ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
+            lstats.energy_mean, lstats.clipped_energy_var, cfg_.optim.adam_ekspring,
+            /*skip_eigen_refresh=*/false, r_oos, opt::GpuLogPsiAtParamsFn<T>{}, hooks);
+      } else {
+        st.opt = ekspring_->step_from_subsample(
+            ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
+            lstats.energy_mean, lstats.clipped_energy_var, /*skip_eigen_refresh=*/false,
+            /*d_O_oos_r_x_p=*/{}, r_oos, opt::GpuLogPsiAtParamsFn<T>{},
+            opt::GpuLogPsiAtParamsFn<T>{}, hooks);
+      }
       sampler_state_.invalidate_cache();
       }
       if (cfg_.optim.reset_if_nan && has_good_snapshot_ &&
@@ -2957,11 +2982,15 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   ferminet::opt::SpringState saved_spring;
   ferminet::opt::KSpringState saved_kspring;
   ferminet::opt::EkSpringState saved_ekspring;
+  std::optional<ferminet::opt::AdamEkSpringState> saved_progressive;
   if (adam_) saved_adam = adam_->download_state(ctx_);
   if (lamb_) saved_adam = lamb_->download_state(ctx_);
   if (spring_) saved_spring = spring_->download_state(ctx_);
   if (kspring_) saved_kspring = kspring_->download_state(ctx_);
   if (ekspring_) saved_ekspring = ekspring_->download_state(ctx_);
+  if (opt_type_ == "adam_ekspring") {
+    saved_progressive = ekspring_->download_progressive_adam_state(ctx_);
+  }
 
   const bool prev_verbose = opts_.verbose;
   const bool prev_write = opts_.write_outputs;
@@ -3001,6 +3030,7 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
     if (spring_) spring_->upload_state(ctx_, saved_spring);
     if (kspring_) kspring_->upload_state(ctx_, saved_kspring);
     if (ekspring_) ekspring_->upload_state(ctx_, saved_ekspring);
+    if (saved_progressive) ekspring_->upload_progressive_adam_state(ctx_, *saved_progressive);
     ctx_.synchronize();
   };
   try {
@@ -3264,6 +3294,16 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     core::Tensor<double> es({1}, false);
     es[0] = static_cast<double>(st.ekfac_step);
     p.opt_tensors["ekspring_ekfac_step"] = std::move(es);
+    if (opt_type_ == "adam_ekspring") {
+      const auto ast = ekspring_->download_progressive_adam_state(ctx_);
+      put("adam_ek_mu", ast.mu);
+      put("adam_ek_nu", ast.nu);
+      core::Tensor<double> am({3}, false);
+      am[0] = static_cast<double>(ast.adam_step);
+      am[1] = ast.nat_fs_ratio_ema;
+      am[2] = ast.last_prog_w;
+      p.opt_tensors["adam_ek_meta"] = std::move(am);
+    }
   }
 
   core::Tensor<double> sc({1}, false);
@@ -3383,6 +3423,19 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       }
       st.step = opt_step;
       ekspring_->upload_state(ctx_, st);
+      if (opt_type_ == "adam_ekspring" &&
+          p.opt_tensors.find("adam_ek_mu") != p.opt_tensors.end()) {
+        auto ast = ekspring_->download_progressive_adam_state(ctx_);
+        get("adam_ek_mu", ast.mu);
+        get("adam_ek_nu", ast.nu);
+        if (auto it = p.opt_tensors.find("adam_ek_meta");
+            it != p.opt_tensors.end() && it->second.size() >= 3) {
+          ast.adam_step = static_cast<std::int64_t>(it->second[0]);
+          ast.nat_fs_ratio_ema = it->second[1];
+          ast.last_prog_w = it->second[2];
+        }
+        ekspring_->upload_progressive_adam_state(ctx_, ast);
+      }
     }
   }
   const bool has_kfac_curv = (!spinor_wf_) && (kfac_ || kspring_ || ekspring_);
@@ -3390,11 +3443,14 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       (cfg_.mcmc.restore_burn_in > 0)
           ? cfg_.mcmc.restore_burn_in
           : ((cfg_.mcmc.restore_burn_in < 0 && !r.sampler_compatible) ? 30 : 0);
+  const bool opt_switched = (p.optimizer_type != opt_type_);
   pending_restore_warmup_steps_ =
       (cfg_.optim.restore_warmup_steps > 0)
           ? (has_kfac_curv ? cfg_.optim.restore_warmup_steps : 0)
-          : ((cfg_.optim.restore_warmup_steps < 0 && !r.opt_state_compatible && has_kfac_curv) ? 10
-                                                                                                : 0);
+          : ((cfg_.optim.restore_warmup_steps < 0 && (!r.opt_state_compatible || opt_switched) &&
+              has_kfac_curv)
+                 ? 10
+                 : 0);
   ctx_.synchronize();
 
   if (opts_.verbose) {
