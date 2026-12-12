@@ -352,10 +352,12 @@ void test_he_ekspring_kspring_and_ghmc() {
     const auto t0 = Clock::now();
     cuda::CudaTrainerRunner tr(c, make_gpu_opts(prec, 11));
     tr.burn_in(100);
-    const auto h = tr.run(350);
-    const double e = tail_mean_energy(h, 100);
+    // The subsampled EK-SPRING trajectory is still settling at 350 steps on H200.
+    // Average three 100-step windows after the first 500 optimization steps.
+    const auto h = tr.run(800);
+    const double e = tail_mean_energy(h, 300);
     const double err_mha = (e - (-2.903724)) * 1e3;
-    std::printf("  He EK-SPRING v2 + UNR-GHMC [%s] <E>_last100 = %.6f Ha (err %+.3f mHa) in %.2f s\n",
+    std::printf("  He EK-SPRING v2 + UNR-GHMC [%s] <E>_last300 = %.6f Ha (err %+.3f mHa) in %.2f s\n",
                 cuda::cuda_precision_name(prec), e, err_mha, secs_since(t0));
     CHECK(std::isfinite(e) && std::abs(err_mha) < 2.0,
           "He EK-SPRING v2 [%s] energy %.6f Ha exceeded 2.0 mHa tolerance (err = %+.3f mHa)",
