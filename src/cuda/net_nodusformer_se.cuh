@@ -6676,6 +6676,10 @@ inline bool supports_single_electron_batch(const SystemSpec& sys,
   const std::size_t n_ch = lay.active_spin_counts.size();
   if (n_ch < 1 || n_ch > 2 || lay.active_spin_offsets[0] != 0) return false;
   if (cfg.num_layers == 0) return false;
+  if (cfg.attn_mode != "dense_q" || cfg.use_attn_out_proj || cfg.use_det_weights ||
+      cfg.envelope_sigma_min > 0.0) {
+    return false;
+  }
   return true;
 }
 

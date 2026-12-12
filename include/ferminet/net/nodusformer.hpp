@@ -3,8 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <vector>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "ferminet/net/envelopes.hpp"
 #include "ferminet/net/features.hpp"
@@ -41,6 +42,11 @@ struct NodusFormerConfig {
   std::size_t pair_jastrow_hidden_dim = 48;
   double pair_jastrow_scale = 0.2;
   double pair_jastrow_r0 = 3.5;
+
+  std::string attn_mode = "dense_q";  ///< `"dense_q"` (default), `"dense_v"`, or `"hybrid"`
+  bool use_attn_out_proj = false;     ///< Cross-head output projection `o_w` on L0 and dense attention
+  bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`
+  double envelope_sigma_min = 0.0;    ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma`
 
   std::vector<double> state_scale{};
 };
@@ -124,6 +130,8 @@ class NodusFormerWavefunction final : public Wavefunction {
   void accept_single_electron(SingleElectronState& state, std::size_t electron,
                               const double* position, core::Arena& arena) const override;
 
+  static constexpr double kEnvelopeSigmaSoftplusBeta = 10.0;
+
   // Public parameter layout structs (shared with GpuNodusFormer<T>)
   struct LinearRef {
     std::size_t in_dim = 0;
@@ -141,18 +149,24 @@ class NodusFormerWavefunction final : public Wavefunction {
   };
 
   struct AttnL0Ref {
+    bool has_out_proj = false;
     LinearRef k_w;
+    LinearRef o_w;
     LinearRef pair_w;
     LinearRef q_w;
     LinearRef v_w;
   };
 
   struct DenseAttnRef {
+    bool is_dense_v = false;
+    bool has_out_proj = false;
     LinearRef k_w;
+    LinearRef o_w;
     LinearRef pair_w;
     LinearRef q_w;
     LinearRef q_w_a;
     LinearRef v_w;
+    LinearRef v_w_a;
   };
 
   struct DenseMlpRef {
@@ -180,6 +194,10 @@ class NodusFormerWavefunction final : public Wavefunction {
     std::size_t k_tot = 16;
     std::size_t many_body_dim = 256;
     std::vector<std::size_t> dense_steps;
+
+    bool has_det_weights = false;
+    std::size_t off_det_log_weights = 0;
+    std::size_t blk_det_log_weights = 0;
 
     AttnL0Ref attn_l0;
     std::vector<DenseAttnRef> dense_attn;
@@ -234,6 +252,11 @@ class NodusFormerWavefunction final : public Wavefunction {
       KfacBlockAccumulator* kfac_acc,
       core::Arena& arena) const;
 
+  const double* eval_theta_data() const noexcept {
+    return use_sigma_floor_ ? theta_eval_.data() : theta_.data();
+  }
+  void refresh_theta_eval();
+
   SystemSpec sys_;
   NodusFormerConfig cfg_;
   core::Tensor<double> atoms_tensor_;
@@ -243,6 +266,8 @@ class NodusFormerWavefunction final : public Wavefunction {
   Layout lay_;
   std::vector<ParamBlockMeta> blocks_;
   std::vector<double> theta_;
+  bool use_sigma_floor_ = false;
+  std::vector<double> theta_eval_;
   std::uint64_t param_version_ = 1;
 };
 

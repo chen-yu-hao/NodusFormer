@@ -1577,7 +1577,27 @@ class NodusFormerOptions(networks.BaseNetworkOptions):
   pair_jastrow_hidden_dim: int = 48
   pair_jastrow_scale: float = 0.2
   pair_jastrow_r0: float = 3.5
+  attn_mode: str = 'dense_q'
+  use_attn_out_proj: bool = False
+  use_det_weights: bool = False
+  envelope_sigma_min: float = 0.0
   tf32: bool = False
+
+
+_ENVELOPE_SIGMA_SOFTPLUS_BETA = 10.0
+
+
+def _transform_envelope_params(env_params, sigma_min: float):
+  """Smooth positive floor on isotropic/bottleneck envelope sigma."""
+  if sigma_min <= 0.0 or 'sigma' not in env_params:
+    return env_params
+  sigma = env_params['sigma']
+  if sigma.ndim != 2:
+    return env_params
+  beta = _ENVELOPE_SIGMA_SOFTPLUS_BETA
+  x = beta * (sigma - sigma_min)
+  sigma_eff = sigma_min + jax.nn.softplus(x) / beta
+  return {**env_params, 'sigma': sigma_eff}
 
 
 def _make_pair_feats(ee: jnp.ndarray, spins: jnp.ndarray, dtype) -> jnp.ndarray:
@@ -1653,11 +1673,16 @@ def _make_bounded_neural_pair_jastrow(
 
 
 def _logsumexp_from_slogdet(
-    sign: jnp.ndarray, logdet: jnp.ndarray, states: int = 0
+    sign: jnp.ndarray,
+    logdet: jnp.ndarray,
+    states: int = 0,
+    det_log_weights: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
   """Combines per-determinant (sign, logdet) in log space."""
 
-  def _combine(s_arr, ld_arr):
+  def _combine(s_arr, ld_arr, w_arr=None):
+    if w_arr is not None:
+      ld_arr = ld_arr + (w_arr - jnp.mean(w_arr))
     max_ld = jnp.max(ld_arr)
     res = jnp.sum(s_arr * jnp.exp(ld_arr - max_ld))
     return jnp.sign(res), jnp.log(jnp.abs(res)) + max_ld
@@ -1665,8 +1690,11 @@ def _logsumexp_from_slogdet(
   if states:
     s_r = sign.reshape(states, -1)
     ld_r = logdet.reshape(states, -1)
-    return jax.vmap(_combine, in_axes=0)(s_r, ld_r)
-  return _combine(sign, logdet)
+    if det_log_weights is not None:
+      w_r = det_log_weights.reshape(states, -1)
+      return jax.vmap(_combine, in_axes=(0, 0, 0))(s_r, ld_r, w_r)
+    return jax.vmap(lambda s_i, ld_i: _combine(s_i, ld_i), in_axes=0)(s_r, ld_r)
+  return _combine(sign, logdet, det_log_weights)
 
 
 def make_nodusformer_layers(
@@ -1686,6 +1714,18 @@ def make_nodusformer_layers(
   qk_dim = options.qk_dim
   many_body_dim = num_heads * heads_dim
   pair_feat_dim = 2 * _NUM_RBF_PER_SPIN
+  attn_mode = options.attn_mode.lower()
+  if attn_mode not in ('dense_q', 'dense_v', 'hybrid'):
+    raise ValueError(
+        f"attn_mode must be 'dense_q', 'dense_v', or 'hybrid', got {options.attn_mode!r}."
+    )
+  n_dense = len(dense_steps)
+
+  def _is_dense_v(d_idx: int) -> bool:
+    return attn_mode == 'dense_v' or (
+        attn_mode == 'hybrid' and (n_dense == 1 or d_idx + 1 < n_dense)
+    )
+
   prec = jax.lax.DotAlgorithmPreset.TF32_TF32_F32 if options.tf32 else None
   mlp_init, _ = psiformer.make_mlp()
 
@@ -1719,7 +1759,7 @@ def make_nodusformer_layers(
 
     # L0 sparse-qk attention (q from 1e stream g only).
     key, q0_k, k0_k, v0_k, p0_k = jax.random.split(key, 5)
-    params['attn_l0'] = {
+    attn_l0 = {
         'q_w': network_blocks.init_linear_layer(
             q0_k, embed_dim, num_heads * qk_dim, include_bias=False
         )['w'],
@@ -1733,31 +1773,62 @@ def make_nodusformer_layers(
             p0_k, pair_feat_dim, num_heads, include_bias=False
         )['w'],
     }
+    if options.use_attn_out_proj:
+      key, o0_k = jax.random.split(key)
+      attn_l0['o_w'] = network_blocks.init_linear_layer(
+          o0_k, many_body_dim, many_body_dim, include_bias=False
+      )['w']
+    params['attn_l0'] = attn_l0
     if options.use_layer_norm:
       params['norm_a0'] = _init_rms_norm(many_body_dim)
 
-    # Slow dense-q attention + fused nonlinear MLP updates.
+    # Slow dense attention + fused nonlinear MLP updates.
     dense_attn, dense_mlp, dense_norm_a = [], [], []
     sc = 1.0 / np.sqrt(2.0)
-    for _ in dense_steps:
+    for d_idx, _ in enumerate(dense_steps):
       key, q_k, qa_k, k_k, v_k, pw_k, ga_k, aa_k = jax.random.split(key, 8)
-      dense_attn.append({
-          'q_w': network_blocks.init_linear_layer(
-              q_k, embed_dim, num_heads * qk_dim, include_bias=False
-          )['w'],
-          'q_w_a': network_blocks.init_linear_layer(
-              qa_k, many_body_dim, num_heads * qk_dim, include_bias=False
-          )['w'],
-          'k_w': network_blocks.init_linear_layer(
-              k_k, embed_dim, num_heads * qk_dim, include_bias=False
-          )['w'],
-          'v_w': network_blocks.init_linear_layer(
-              v_k, embed_dim, many_body_dim, include_bias=False
-          )['w'],
-          'pair_w': 0.1 * network_blocks.init_linear_layer(
-              pw_k, pair_feat_dim, num_heads, include_bias=False
-          )['w'],
-      })
+      if _is_dense_v(d_idx):
+        da_p = {
+            'q_w': network_blocks.init_linear_layer(
+                q_k, embed_dim, num_heads * qk_dim, include_bias=False
+            )['w'],
+            'k_w': network_blocks.init_linear_layer(
+                k_k, embed_dim, num_heads * qk_dim, include_bias=False
+            )['w'],
+            'v_w': sc * network_blocks.init_linear_layer(
+                v_k, embed_dim, many_body_dim, include_bias=False
+            )['w'],
+            'v_w_a': sc * network_blocks.init_linear_layer(
+                qa_k, many_body_dim, many_body_dim, include_bias=False
+            )['w'],
+            'pair_w': 0.1 * network_blocks.init_linear_layer(
+                pw_k, pair_feat_dim, num_heads, include_bias=False
+            )['w'],
+        }
+      else:
+        da_p = {
+            'q_w': network_blocks.init_linear_layer(
+                q_k, embed_dim, num_heads * qk_dim, include_bias=False
+            )['w'],
+            'q_w_a': network_blocks.init_linear_layer(
+                qa_k, many_body_dim, num_heads * qk_dim, include_bias=False
+            )['w'],
+            'k_w': network_blocks.init_linear_layer(
+                k_k, embed_dim, num_heads * qk_dim, include_bias=False
+            )['w'],
+            'v_w': network_blocks.init_linear_layer(
+                v_k, embed_dim, many_body_dim, include_bias=False
+            )['w'],
+            'pair_w': 0.1 * network_blocks.init_linear_layer(
+                pw_k, pair_feat_dim, num_heads, include_bias=False
+            )['w'],
+        }
+      if options.use_attn_out_proj:
+        key, od_k = jax.random.split(key)
+        da_p['o_w'] = network_blocks.init_linear_layer(
+            od_k, many_body_dim, many_body_dim, include_bias=False
+        )['w']
+      dense_attn.append(da_p)
       dense_mlp.append({
           'w_ga': sc * network_blocks.init_linear_layer(
               ga_k, embed_dim, many_body_dim, include_bias=False
@@ -1806,19 +1877,31 @@ def make_nodusformer_layers(
         a = _nodusformer_attention_bias(
             split_h(q0), split_h(k0), split_h(v0), b0
         ).reshape(n, many_body_dim)
+        if options.use_attn_out_proj:
+          a = dot(a, lp0['o_w'])
         if options.use_layer_norm:
           a = _apply_rms_norm(params['norm_a0'], a)
       elif t in dense_steps:
         lp = params['dense_attn'][d_idx]
-        q = _nodusformer_sparse_dense_add(
-            dot(g, lp['q_w']), dot(a, lp['q_w_a'])
-        ) / np.sqrt(qk_dim)
-        k = dot(g, lp['k_w'])
-        v = dot(g, lp['v_w'])
+        if _is_dense_v(d_idx):
+          q = dot(g, lp['q_w']) / np.sqrt(qk_dim)
+          k = dot(g, lp['k_w'])
+          v = _nodusformer_sparse_dense_add(
+              dot(g, lp['v_w']), dot(a, lp['v_w_a'])
+          )
+        else:
+          q = _nodusformer_sparse_dense_add(
+              dot(g, lp['q_w']), dot(a, lp['q_w_a'])
+          ) / np.sqrt(qk_dim)
+          k = dot(g, lp['k_w'])
+          v = dot(g, lp['v_w'])
         bias = dot(pair_feats, lp['pair_w'])
-        a = a + _nodusformer_attention_bias(
+        attn_out = _nodusformer_attention_bias(
             split_h(q), split_h(k), split_h(v), bias
         ).reshape(n, many_body_dim)
+        if options.use_attn_out_proj:
+          attn_out = dot(attn_out, lp['o_w'])
+        a = a + attn_out
         ap = params['dense_mlp'][d_idx]
         h_g = dot(g, ap['w_ga']) + ap['b_a']
         h_a = dot(a, ap['w_aa'])
@@ -1867,6 +1950,10 @@ def make_fermi_net(
     pair_jastrow_hidden_dim: int = 48,
     pair_jastrow_scale: float = 0.2,
     pair_jastrow_r0: float = 3.5,
+    attn_mode: str = 'dense_q',
+    use_attn_out_proj: bool = False,
+    use_det_weights: bool = False,
+    envelope_sigma_min: float = 0.0,
     tf32: bool = False,
 ) -> networks.Network:
   """Constructs the O(N^3) low-rank backflow determinant NodusFormer.
@@ -1927,6 +2014,17 @@ def make_fermi_net(
     raise ValueError(f'lowrank_rank must be >= 1, got {lowrank_rank}.')
   if pair_jastrow_r0 <= 0.0:
     raise ValueError(f'pair_jastrow_r0 must be > 0, got {pair_jastrow_r0}.')
+  if determinants < 1:
+    raise ValueError(f'determinants must be >= 1, got {determinants}.')
+  attn_mode_norm = attn_mode.lower()
+  if attn_mode_norm not in ('dense_q', 'dense_v', 'hybrid'):
+    raise ValueError(
+        f"attn_mode must be 'dense_q', 'dense_v', or 'hybrid', got {attn_mode!r}."
+    )
+  if not np.isfinite(envelope_sigma_min) or envelope_sigma_min < 0.0:
+    raise ValueError(
+        f'envelope_sigma_min must be finite and >= 0, got {envelope_sigma_min}.'
+    )
 
   if not envelope:
     envelope = envelopes.make_isotropic_envelope()
@@ -1984,6 +2082,10 @@ def make_fermi_net(
       pair_jastrow_hidden_dim=pair_jastrow_hidden_dim,
       pair_jastrow_scale=pair_jastrow_scale,
       pair_jastrow_r0=pair_jastrow_r0,
+      attn_mode=attn_mode_norm,
+      use_attn_out_proj=use_attn_out_proj,
+      use_det_weights=use_det_weights,
+      envelope_sigma_min=float(envelope_sigma_min),
       tf32=tf32,
   )
 
@@ -2060,6 +2162,8 @@ def make_fermi_net(
         jax.random.normal(v_key, shape=(k_tot, r_rank, nelec), dtype=v_dtype)
         / np.sqrt(float(r_rank))
     )
+    if options.use_det_weights:
+      params['det_log_weights'] = jnp.zeros((k_tot,), dtype=v_dtype)
     return params
 
   def _compute_factors(params, pos, spins, atoms, charges):
@@ -2088,7 +2192,9 @@ def make_fermi_net(
           ae=ae_ch[i],
           r_ae=rae_ch[i],
           r_ee=ree_ch[i],
-          **params['envelope_1e'][i],
+          **_transform_envelope_params(
+              params['envelope_1e'][i], options.envelope_sigma_min
+          ),
       )
       o = network_blocks.linear_layer(h, **p) * env
       a1e_ch.append(
@@ -2105,7 +2211,9 @@ def make_fermi_net(
           ae=ae_ch[i],
           r_ae=rae_ch[i],
           r_ee=ree_ch[i],
-          **params['envelope_lr'][i],
+          **_transform_envelope_params(
+              params['envelope_lr'][i], options.envelope_sigma_min
+          ),
       )
       o = _nodusformer_dense_row_sparse_mul(
           network_blocks.linear_layer(h, **p), env
@@ -2129,7 +2237,10 @@ def make_fermi_net(
     )
     sign_k, logdet_k = _nodusformer_slogdet(a_1e, p_lr, v_mat)
     sign, log_out = _logsumexp_from_slogdet(
-        sign_k, logdet_k, states=options.states
+        sign_k,
+        logdet_k,
+        states=options.states,
+        det_log_weights=params.get('det_log_weights'),
     )
     if jastrow_apply is not None:
       log_out = log_out + jastrow_apply(ee, params['jastrow'], nspins)
