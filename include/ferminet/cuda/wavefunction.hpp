@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -387,7 +388,9 @@ class GpuWavefunction {
   // The singleton contributes to the answer once. All later chunks retain global walker indices.
   template <class F>
   void walker_chunks(CudaContext& ctx, std::size_t batch, std::size_t cap, Phase phase,
-                     unsigned mode, F&& evaluate) const {
+                     unsigned mode, F&& evaluate,
+                     std::optional<std::size_t> graph_reusable = std::nullopt,
+                     bool uniform_power_of_two = false) const {
     if (batch == 0) return;
     auto& arena = ctx.arena();
     auto& bytes = walker_bytes_[phase][mode];
@@ -399,7 +402,18 @@ class GpuWavefunction {
       for (std::size_t i = 0; i < batch; i += size) evaluate(i, std::min(size, batch - i));
       return;
     }
-    const auto available = ctx.free_and_total_vram().first + arena.reusable_bytes();
+    // The graph and eager arenas have independent slabs but share the same free VRAM.
+    const auto free_bytes = ctx.free_and_total_vram().first;
+    if (bytes && graph_reusable) {
+      const auto graph_budget = (free_bytes + *graph_reusable) / 2;
+      cap = std::min(cap, std::max<std::size_t>(1, graph_budget / bytes));
+      if (uniform_power_of_two && cap < batch && (batch & (batch - 1)) == 0 && batch % cap) {
+        std::size_t size = 1;
+        while (size <= cap / 2) size *= 2;
+        cap = size;
+      }
+    }
+    const auto available = free_bytes + arena.reusable_bytes();
     const auto budget = workspace_budget_ ? std::min(workspace_budget_, available / 2) : available / 2;
     auto& largest = last_chunks_[phase];
     largest = 0;

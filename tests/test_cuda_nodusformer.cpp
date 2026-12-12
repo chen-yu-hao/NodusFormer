@@ -2276,6 +2276,17 @@ int main() {
       for (int it = 0; it < 3; ++it) {
         gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
       }
+      const auto lap_ref = download_as_double(ctx, d_lap);
+      for (const std::size_t budget : {1u, 0u}) {
+        gpu_wf.set_workspace_budget(budget);
+        for (int it = 0; it < 3; ++it) {
+          gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+          CHECK_COND(gpu_wf.last_chunk_sizes()[1] == (budget ? 1 : B), "Jet graph workspace cap");
+        }
+        const auto lap = download_as_double(ctx, d_lap);
+        CHECK_COND(max_rel_or_abs_diff(lap.data(), lap_ref.data(), B) < 1e-10,
+                   "Jet graph workspace change affected Laplacian");
+      }
       // Change state_scale and verify graph cache immediately picks up the new scale
       cfg_sc.state_scale = {0.75};
       NodusFormerWavefunction cpu_ref(c2h4_16e, cfg_sc, 503);

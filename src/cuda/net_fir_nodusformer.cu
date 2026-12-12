@@ -7294,10 +7294,14 @@ void GpuFirNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
   }
 
   if (use_cached_csr) {
+    // Cached CSR partitions bypass walker_chunks. Report the actual maximum,
+    // including when the previous call used a different VJP cap.
+    std::size_t largest = 0;
     for (std::size_t ci = 0; ci < csr_end; ++ci) {
       const auto& ck = tape_.csr_chunks[ci];
       const std::size_t b0 = ck.b0;
       const std::size_t B_c = ck.B_c;
+      largest = std::max(largest, B_c);
       DeviceMatrixView<T> o_slice =
           d_spring_O_out.empty()
               ? DeviceMatrixView<T>{}
@@ -7309,6 +7313,7 @@ void GpuFirNodusFormer<T>::eval_param_grad_batch_view(CudaContext& ctx,
                             d_sign_out ? (d_sign_out + b0) : nullptr,
                             d_log_abs_out ? (d_log_abs_out + b0) : nullptr, reuse_level, b0, &ck);
     }
+    this->last_chunks_[this->Vjp] = largest;
     return;
   }
 
