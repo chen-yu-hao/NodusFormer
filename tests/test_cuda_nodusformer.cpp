@@ -1739,7 +1739,9 @@ int main() {
     cfg_edge.use_neural_pair_jastrow = false;
     cfg_edge.jastrow = JastrowKind::kNone;
     cfg_edge.bias_orbitals = true;
-    cfg_edge.dense_steps = {};
+    cfg_edge.dense_steps.reset();
+    verify_single_electron_batch<float>(ctx, m20, cfg_edge, 6, 4, 6, 1e-4, "edge-noLN-autoDense-F32");
+    cfg_edge.dense_steps = std::vector<std::size_t>{};
     verify_single_electron_batch<double>(ctx, m20, cfg_edge, 6, 4, 6, 1e-11, "edge-noLN-noDense-F64");
     verify_single_electron_batch<float>(ctx, m20, cfg_edge, 6, 4, 6, 1e-4, "edge-noLN-noDense-F32");
 
@@ -1929,9 +1931,11 @@ int main() {
   }
 
   // 8) Production default `H=4, qk_dim=8, heads_dim=64 (d_a=256), dense_steps=(1,2,3), k=8, r=16`
-  //    parity across compact L0 + compact dense attn + exact 3x-FP16 (kBM=32/64, FuseOlr) +
+  //    parity across compact L0 + compact dense attn + split 3x-FP16 (kBM=32/64, FuseOlr) +
   //    Ozaki-II 16-mod FP64 + wide hd=64 attn bwd + JetTape + noLN + metric_chol_LT!
   {
+    ferminet::cuda::ScopedMatmulPrecision production(
+        ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
     SystemSpec ch4_10e;
     ch4_10e.ndim = 3;
     ch4_10e.atoms = {
@@ -2020,7 +2024,7 @@ int main() {
         CHECK_COND(elap < 1e-10, std::string("ProdC256-F64-") + label + " lap");
       }
 
-      // FP32 check (exact 3x-FP16 + FuseOlr!)
+      // FP32 check (split 3x-FP16 + FuseOlr!)
       {
         NodusFormerWavefunction cpu_q = cpu_wf;
         std::vector<double> pq(cpu_q.params_data(), cpu_q.params_data() + cpu_q.num_params());

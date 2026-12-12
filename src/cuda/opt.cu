@@ -1,4 +1,5 @@
 #include "ferminet/cuda/opt.hpp"
+#include "ferminet/core/linalg.hpp"
 
 #include <cuda_fp16.h>
 
@@ -5950,8 +5951,12 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
     double* d_sym = ctx.arena().alloc<double>(nn);
     double* d_q_f64 = ctx.arena().alloc<double>(nn);
     symmetrize_f64_inplace_kernel<<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(tk.d_ema, d_sym, n);
-    blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_sym, n, n, n), tk.d_s_out,
-                               DeviceMatrixView<double>(d_q_f64, n, n, n));
+    const int info = blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_sym, n, n, n),
+                                                 tk.d_s_out, DeviceMatrixView<double>(d_q_f64, n, n, n));
+    if (info != 0) {
+      throw std::runtime_error("KFAC eigensolve failed: n=" + std::to_string(n) +
+                               ", info=" + std::to_string(info));
+    }
     clamp_nonneg_f64_kernel<<<blk_n, kBlockThreads, 0, ctx.stream()>>>(tk.d_s_out, n);
     cast_vec_kernel<double, T><<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(d_q_f64, tk.d_q_out, nn);
   };
@@ -6118,9 +6123,53 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
     FERMINET_CUSOLVER_CHECK(cusolverDnDestroyParams(syev_params));
   }
 #else
+  // Before CUDA 12.6 there is no XsyevBatched. Optionally solve small
+  // factors with FP64 LAPACK, amortizing both stream fences across a batch.
+  const bool host_eigh = env_flag_override("FERMINET_EKFAC_HOST_EIGH", false);
   for (const auto& grp : groups) {
-    for (std::size_t idx : grp.indices) {
-      fallback_single_f64(tasks[idx]);
+    if (!host_eigh || grp.n_pad > 512) {
+      for (std::size_t idx : grp.indices) fallback_single_f64(tasks[idx]);
+      continue;
+    }
+    const std::size_t stride = grp.n_pad * (grp.n_pad + 1);
+    const std::size_t cap = (32u << 20) / (stride * sizeof(double));
+    for (std::size_t off = 0; off < grp.indices.size(); off += cap) {
+      const auto count = std::min(cap, grp.indices.size() - off);
+      double* h = ctx.staging_ptr<double>(stride * count);
+      for (std::size_t b = 0; b < count; ++b) {
+        const auto& tk = tasks[grp.indices[off + b]];
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(h + b * stride, tk.d_ema, tk.n * tk.n * sizeof(double),
+                                            cudaMemcpyDeviceToHost, ctx.stream()));
+      }
+      ctx.synchronize();
+      for (std::size_t b = 0; b < count; ++b) {
+        const auto& tk = tasks[grp.indices[off + b]];
+        const auto n = tk.n;
+        double* a = h + b * stride;
+        for (std::size_t i = 0; i < n; ++i) {
+          for (std::size_t j = 0; j < i; ++j) {
+            a[i * n + j] = a[j * n + i] = 0.5 * (a[i * n + j] + a[j * n + i]);
+          }
+        }
+        const int info = core::linalg::eigh_symmetric(core::ConstMatrixView(a, n, n), a + n * n,
+                                                      core::MatrixView<double>(a, n, n));
+        if (info != 0) throw std::runtime_error("KFAC LAPACK eigensolve failed, info=" +
+                                                std::to_string(info));
+      }
+      DeviceArenaScope scope(ctx.arena());
+      double* d_q = ctx.arena().alloc<double>(grp.n_pad * grp.n_pad);
+      for (std::size_t b = 0; b < count; ++b) {
+        const auto& tk = tasks[grp.indices[off + b]];
+        const auto n = tk.n;
+        const double* a = h + b * stride;
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_q, a, n * n * sizeof(double),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(tk.d_s_out, a + n * n, n * sizeof(double),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        cast_vec_kernel<double, T><<<(n * n + 255) / 256, 256, 0, ctx.stream()>>>(d_q, tk.d_q_out, n * n);
+        clamp_nonneg_f64_kernel<<<(n + 255) / 256, 256, 0, ctx.stream()>>>(tk.d_s_out, n);
+      }
+      ctx.synchronize();
     }
   }
   refresh_kron_eig_ptrs(ctx);

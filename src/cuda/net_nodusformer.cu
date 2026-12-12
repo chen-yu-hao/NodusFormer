@@ -5,6 +5,7 @@
 #include "src/cuda/net_nodusformer_se.cuh"
 #include "src/cuda/net_nodusformer_slater.cuh"
 #include "src/cuda/net_nodusformer_valgrad_fast.cuh"
+#include "src/cuda/net_tape.cuh"
 
 #include <algorithm>
 #include <cassert>
@@ -9014,14 +9015,6 @@ void save_plane(CudaContext& ctx,
       cudaMemcpyDeviceToDevice, ctx.stream()));
 }
 
-__global__ void compare_tape_bytes(const unsigned char* a,
-                                   const unsigned char* b,
-                                   std::size_t bytes,
-                                   int* mismatch) {
-  const auto i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < bytes && a[i] != b[i]) atomicExch(mismatch, 1);
-}
-
 template <typename T>
 __global__ void checkpoint_slater_adjoint(std::size_t ne,
                                           std::size_t K,
@@ -9203,20 +9196,8 @@ bool GpuNodusFormer<T>::matches_tape(CudaContext& ctx, std::size_t batch, const 
     FERMINET_CUDA_CHECK(cudaDeviceSynchronize());
     tape.stream = ctx.stream();
   }
-  tape.mismatch.zero(ctx.stream());
-  auto compare = [&](const DeviceBuffer<T>& saved, const T* current) {
-    if (saved.bytes() == 0) return;
-    compare_tape_bytes<<<static_cast<unsigned int>((saved.bytes() + 255) / 256), 256, 0,
-                         ctx.stream()>>>(
-        reinterpret_cast<const unsigned char*>(saved.data()),
-        reinterpret_cast<const unsigned char*>(current), saved.bytes(), tape.mismatch.data());
-  };
-  compare(tape.positions, R);
-  compare(tape.params, d_params_.data());
-  int mismatch = 0;
-  tape.mismatch.download(&mismatch, 1, ctx.stream());
-  FERMINET_CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-  return mismatch == 0;
+  return detail::tape_inputs_match(ctx, tape.positions, R, tape.params, d_params_.data(),
+                                   tape.mismatch);
 }
 
 template <typename T>
@@ -9266,6 +9247,16 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
   auto linear = [&](ConstDeviceJetView<T> x, ConstDeviceMatrixView<T> w, const T* bias,
                     DeviceJetView<T> y) {
     if (x.empty() || y.empty()) return;
+    if (std::is_same_v<T, float> && ctx.matmul_precision() == MatmulPrecision::kPedanticFp32) {
+      // Keep the cuBLAS reduction shape fixed across walkers and derivative planes.
+      blas::gemm_strided_batched<T>(
+          ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, x.num_tokens(), y.channels(),
+          x.channels(), T(1), x.data(), x.channels(), static_cast<long long>(x.flat_dim()),
+          w.data(), w.ld(), 0LL, T(0), y.data(), y.channels(), static_cast<long long>(y.flat_dim()),
+          x.batch_size() * (x.coord_dim() + 2));
+      if (bias != nullptr) cuda_add_bias_jet<T>(ctx, bias, y);
+      return;
+    }
     if (x.channels() == 256 && w.rows() == 256 &&
         nf_attn_fast::linear_tc_c256<T>(ctx, x.batch_size() * (x.coord_dim() + 2) * x.num_tokens(),
                                         y.channels(), x.data(), w.data(), w.ld(), y.data())) {
@@ -12011,6 +12002,11 @@ void GpuNodusFormer<T>::eval_single_electron_batch(CudaContext& ctx,
                                                    T* d_sign_out,
                                                    T* d_log_abs_out) const {
   auto fallback_fn = [this](CudaContext& c, std::size_t b, const T* r, T* s, T* la) {
+    // Calibrate separately so the first fallback and subsequent full forwards
+    // use the same GEMM shapes instead of splitting the first batch as 1 + (b-1).
+    if (std::is_same_v<T, float> && b > 1 && !this->walker_bytes_[this->Forward][0]) {
+      this->eval_log_psi_batch(c, 1, r, s, la);
+    }
     this->eval_log_psi_batch(c, b, r, s, la);
   };
   nf_se::eval_single_electron_batch_impl<T>(

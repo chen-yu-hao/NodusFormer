@@ -6759,7 +6759,10 @@ void eval_single_electron_batch_impl(
       (n_dense == 0 || smem_dense_no_b_req + 256 <= max_smem) &&
       (use_lemma ? (smem_no_minv_req + 256 <= max_smem)
                  : (ne <= 4 || smem_small_req + 256 <= max_smem));
-  if (!smem_fits) {
+  // Without normalization the small-Slater FP32 path
+  // can amplify row-update rounding near a node. Use the dense reference.
+  const bool unstable_small = std::is_same_v<T, float> && !use_lemma && !cfg.use_layer_norm;
+  if (!smem_fits || unstable_small) {
     DeviceArena& fb_arena = ctx.arena();
     constexpr std::size_t kFbChunk = 4096;
     for (std::size_t off = 0; off < total_moves; off += kFbChunk) {

@@ -47,6 +47,25 @@ NodusFormer separates **1-electron fast coordinates** from **many-body slow corr
   --config.batch_size=4096 --config.optim.optimizer=kfac --steps=1000
 ```
 
+For a real scalar wavefunction, `--correlated` selects NodusFormer with full
+determinants, rescaled inputs, orbital biases, simple electron-electron and
+neural pair Jastrows, and EK-SPRING. It keeps the system, determinant count
+and low-rank dimensions. Explicit CLI overrides take precedence. Orbital biases
+change the parameter layout, so start a new run or use a matching checkpoint.
+
+```bash
+./build_cuda/ferminet_cli --preset=ch4 --correlated --device=cuda --config.batch_size=128 --benchmark
+```
+
+On SM80+, the standard FP32 Jet path may approximate a projection with three
+FP16 products. Use `--precision=pedantic_fp32` to exclude that decomposition.
+On builds with CUDA older than 12.6, `FERMINET_EKFAC_HOST_EIGH=1` optionally
+groups small (up to 512) KFAC eigenproblems for host FP64 LAPACK instead of
+serial cuSOLVER calls. Set BLAS thread counts to fit the CPU allocation.
+Benchmark a full eigenbasis refresh cycle: transfers may offset the savings,
+and near-degenerate eigenvectors may differ between solvers. CUDA 12.6+
+continues to use batched cuSOLVER.
+
 ### Python (`ferminet_cpp`)
 ```python
 import ferminet_cpp as fc

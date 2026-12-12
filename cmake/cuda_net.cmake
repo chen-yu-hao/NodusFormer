@@ -43,6 +43,10 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
     FERMINET_GOLDEN_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/data"
   )
   add_test(NAME test_cuda_nodusformer COMMAND test_cuda_nodusformer)
+  add_executable(test_cuda_nodusformer_dispatch tests/test_cuda_nodusformer_dispatch.cu)
+  target_include_directories(test_cuda_nodusformer_dispatch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(test_cuda_nodusformer_dispatch PRIVATE ferminet_cuda_core)
+  add_test(NAME test_cuda_nodusformer_dispatch COMMAND test_cuda_nodusformer_dispatch)
 endif()
 if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_fir_nodusformer.cpp")
   add_executable(test_cuda_fir_nodusformer tests/test_cuda_fir_nodusformer.cpp)

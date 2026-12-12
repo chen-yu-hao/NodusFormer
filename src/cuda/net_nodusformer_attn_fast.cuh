@@ -12589,7 +12589,8 @@ template <typename T>
 inline bool can_use_exact_tc_c256(const CudaContext& ctx) {
   if (ctx.props().major < 8) return false;
   if constexpr (std::is_same_v<T, float>) {
-    return true;  // Exact `3x-FP16` m16n8k16 on sm_80+ (L4, A100, H100)
+    // The three products omit lo(A)*lo(B); this is not an IEEE FP32 FMA.
+    return ctx.matmul_precision() != MatmulPrecision::kPedanticFp32;
   } else {
     // Exact 16-mod Ozaki-II INT8 TC wins hugely on non-DMMA sm_86/sm_89 (L4: 2.25x over 0.40 TF DGEMM),
     // while DMMA datacenter GPUs (A100 sm_80, H100 sm_90) use native IEEE-FP64 DMMA (19.5/67 TFLOP/s)!
