@@ -84,6 +84,18 @@ acceptance rule. FP32 dense-V with rank at least half the electron count,
 unnormalized small Slaters and insufficient shared memory still use the
 dense fallback. Unsupported envelopes do not advertise incremental support.
 
+The native trainer supports a finite-range neural pair Jastrow through
+`network.nodusformer.pair_jastrow_cutoff` (bohr; default 0 disables the window).
+This multiplies its damping by the FiR P4 window, without truncating the cusp
+term or the global low-rank attention. The pair list remains dense. The
+[O3 example](../tests/golden/o3_multiref.json) uses 24 electrons, a 3.5 bohr
+cutoff and hybrid attention. Its zero burn-in is for timing only.
+
+```bash
+FERMINET_SE_FULL_FORWARD=0 ./build_cuda/ferminet_cli --device=cuda --precision=fp32 \
+  --config=tests/golden/o3_multiref.json --no_pretrain --no_output --steps=126 --print_every=1
+```
+
 ### Python (`ferminet_cpp`)
 ```python
 import ferminet_cpp as fc

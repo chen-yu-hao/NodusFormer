@@ -5070,38 +5070,53 @@ __device__ __forceinline__ std::size_t kron_sub_param_index(const KronDesc& d, s
   return d.w_off + ((k * 3 + m) * d.n_atoms + d.atom_j) * d.n_orb + orb;
 }
 
+// Offsets are shape-dependent; only the arena base addresses change at each projection.
 template <typename T>
-struct Eig1x1Item {
-  const double* ema;
-  T* q_out;
-  double* s_out;
-  double* mean_out;
-};
-
-template <typename T>
-__global__ void eig_1x1_batched_kernel(const Eig1x1Item<T>* items, std::size_t count) {
+__global__ void projection_pointers_kernel(const std::size_t* offsets, std::size_t count,
+                                            std::size_t stride, const T* in, T* tmp, T* out,
+                                            T* out2, T** ptrs) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= count) return;
-  const Eig1x1Item<T> it = items[i];
-  const double raw = it.ema[0];
+  const std::size_t off = offsets[i];
+  ptrs[i] = const_cast<T*>(in + off);
+  ptrs[count + i] = tmp + off;
+  ptrs[2 * count + i] = (out2 && off >= stride) ? out2 + (off - stride) : out + off;
+}
+
+template <typename T>
+T** projection_pointers(CudaContext& ctx, const DeviceBuffer<std::size_t>& offsets,
+                        std::size_t stride, const T* in, T* tmp, T* out, T* out2 = nullptr) {
+  const std::size_t n = offsets.size() / 3;
+  const std::size_t count = out2 ? 2 * n : n;
+  T** ptrs = ctx.arena().alloc<T*>(3 * count);
+  projection_pointers_kernel<<<(count + 255) / 256, 256, 0, ctx.stream()>>>(
+      offsets.data() + (out2 ? n : 0), count, stride, in, tmp, out, out2, ptrs);
+  return ptrs;
+}
+
+template <typename Task>
+__global__ void eig_1x1_batched_kernel(const Task* items, std::size_t count) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const auto it = items[i];
+  const double raw = it.d_ema[0];
   const double clamped = (isfinite(raw) && raw > 0.0) ? raw : 0.0;
-  it.q_out[0] = T(1);
-  it.s_out[0] = clamped;
-  it.mean_out[0] = clamped;
+  it.d_q_out[0] = 1;
+  it.d_s_out[0] = clamped;
+  it.d_mean_out[0] = clamped;
 }
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
-/// Compute per-matrix FP64 scale `max(mean_pos_diag, max_abs_diag, 1e-30)` for overflow-safe FP32
-/// syev and bucket-padded negative sentinel diagonal separation.
-__global__ void compute_eig_scales_batched_f64_kernel(const double* const* ema_ptrs,
-                                                      const std::uint32_t* ns,
+/// Scale the negative diagonal sentinel separating padding from physical eigenvalues.
+template <typename Task>
+__global__ void compute_eig_scales_batched_f64_kernel(const Task* tasks,
                                                       std::size_t bsz,
                                                       double* scales_out) {
   __shared__ double smem[8];
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
   if (b >= bsz) return;
-  const std::size_t n = static_cast<std::size_t>(ns[b]);
-  const double* src = ema_ptrs[b];
+  const std::size_t n = tasks[b].n;
+  const double* src = tasks[b].d_ema;
   double tr_loc = 0.0;
   double mx_loc = 0.0;
   for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
@@ -5132,8 +5147,8 @@ __global__ void compute_eig_scales_batched_f64_kernel(const double* const* ema_p
 
 /// Bucket-padded symmetric pack (`n <= n_pad`): embeds `A` (`n x n`) in top-left and `-10*scale*I`
 /// on the remaining diagonal `[n..n_pad)` so ALL matrices in a size bucket run in ONE `XsyevBatched`!
-__global__ void symmetrize_pack_batched_f64_kernel(const double* const* ema_ptrs,
-                                                   const std::uint32_t* ns,
+template <typename Task>
+__global__ void symmetrize_pack_batched_f64_kernel(const Task* tasks,
                                                    const double* scales,
                                                    double* packed_out,
                                                    std::size_t n_pad,
@@ -5142,11 +5157,11 @@ __global__ void symmetrize_pack_batched_f64_kernel(const double* const* ema_ptrs
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t nn = n_pad * n_pad;
   if (b >= bsz || idx >= nn) return;
-  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  const std::size_t n = tasks[b].n;
   const std::size_t r = idx / n_pad;
   const std::size_t c = idx % n_pad;
   if (r < n && c < n) {
-    const double* src = ema_ptrs[b];
+    const double* src = tasks[b].d_ema;
     packed_out[b * nn + idx] = 0.5 * (src[r * n + c] + src[c * n + r]);
   } else if (r == c) {
     packed_out[b * nn + idx] = -10.0 * scales[b];
@@ -5154,35 +5169,30 @@ __global__ void symmetrize_pack_batched_f64_kernel(const double* const* ema_ptrs
     packed_out[b * nn + idx] = 0.0;
   }
 }
-#endif
 
-template <typename SrcT, typename DstT>
-__global__ void unpack_eig_q_batched_kernel(const SrcT* packed_cm,
-                                            DstT* const* q_out_ptrs,
-                                            const std::uint32_t* ns,
+template <typename DstT, typename Task>
+__global__ void unpack_eig_q_batched_kernel(const double* packed_cm,
+                                            const Task* tasks,
                                             std::size_t n_pad,
                                             std::size_t bsz) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.y);
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= bsz) return;
-  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  const std::size_t n = tasks[b].n;
   if (idx >= n * n) return;
   const std::size_t pad = n_pad - n;
   const std::size_t r = idx / n;
   const std::size_t c = idx % n;
   const std::size_t nn_pad = n_pad * n_pad;
   // Col-major column `(c + pad)` at `packed_cm[b * nn_pad + (c + pad) * n_pad + r]` -> row-major `(r, c)`.
-  q_out_ptrs[b][idx] = static_cast<DstT>(packed_cm[b * nn_pad + (c + pad) * n_pad + r]);
+  tasks[b].d_q_out[idx] = static_cast<DstT>(packed_cm[b * nn_pad + (c + pad) * n_pad + r]);
 }
 
-template <typename SrcW>
-__global__ void unpack_eig_s_and_means_batched_kernel(const SrcW* packed_w,
+template <typename Task>
+__global__ void unpack_eig_s_and_means_batched_kernel(const double* packed_w,
                                                       const double* scales,
-                                                      bool rescale_by_scale,
                                                       const int* infos,
-                                                      double* const* s_out_ptrs,
-                                                      double* const* mean_out_ptrs,
-                                                      const std::uint32_t* ns,
+                                                      const Task* tasks,
                                                       int* fail_flags_out,
                                                       std::size_t n_pad,
                                                       std::size_t bsz) {
@@ -5190,16 +5200,15 @@ __global__ void unpack_eig_s_and_means_batched_kernel(const SrcW* packed_w,
   __shared__ int s_bad;
   const std::size_t b = static_cast<std::size_t>(blockIdx.x);
   if (b >= bsz) return;
-  const std::size_t n = static_cast<std::size_t>(ns[b]);
+  const std::size_t n = tasks[b].n;
   const std::size_t pad = n_pad - n;
-  const SrcW* w_all = packed_w + b * n_pad;
-  const SrcW* w_src = w_all + pad;
-  const double sc = rescale_by_scale ? scales[b] : 1.0;
+  const double* w_all = packed_w + b * n_pad;
+  const double* w_src = w_all + pad;
   if (threadIdx.x == 0) {
     int bad = (infos != nullptr && infos[b] != 0) ? 1 : 0;
     // Verify padded sentinel eigenvalues (-10 * scale) stayed strictly bracketed and separated:
     if (bad == 0 && pad > 0) {
-      const double s = rescale_by_scale ? 1.0 : scales[b];
+      const double s = scales[b];
       const double w0 = static_cast<double>(w_all[0]);
       const double wp_last = static_cast<double>(w_all[pad - 1]);
       const double wr_first = (n > 0) ? static_cast<double>(w_src[0]) : 0.0;
@@ -5219,10 +5228,10 @@ __global__ void unpack_eig_s_and_means_batched_kernel(const SrcW* packed_w,
   }
   __syncthreads();
 
-  double* s_dst = s_out_ptrs[b];
+  double* s_dst = tasks[b].d_s_out;
   double sum_loc = 0.0;
   for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
-    const double raw = static_cast<double>(w_src[i]) * sc;
+    const double raw = w_src[i];
     if (!isfinite(raw)) {
       atomicOr(&s_bad, 1);
       s_dst[i] = 0.0;
@@ -5234,12 +5243,13 @@ __global__ void unpack_eig_s_and_means_batched_kernel(const SrcW* packed_w,
   }
   const double tot = block_sum_f64(sum_loc, smem);
   if (threadIdx.x == 0) {
-    mean_out_ptrs[b][0] = (n > 0) ? (tot / static_cast<double>(n)) : 0.0;
+    tasks[b].d_mean_out[0] = (n > 0) ? (tot / static_cast<double>(n)) : 0.0;
     if (fail_flags_out != nullptr) {
       fail_flags_out[b] = s_bad;
     }
   }
 }
+#endif
 
 template <typename KronDesc>
 __global__ void compute_kron_eig_means_from_s_kernel(const KronDesc* descs,
@@ -5669,6 +5679,10 @@ void cublas_gemm_batched_rowmajor(CudaContext& ctx,
 
 template <typename T>
 void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
+  eig_tasks_.clear();
+  eig_groups_.clear();
+  d_eig_tasks_.resize(0);
+  eigenbasis_stats_ = {};
   host_kron_descs_.clear();
   host_diag_descs_.clear();
   host_cal_blocks_.clear();
@@ -5845,16 +5859,12 @@ void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
     d_cal_traces_.resize(0);
     d_cal_ratios_.resize(0);
   }
-  if (!h_param_tiles.empty()) {
-    d_param_tiles_.upload(h_param_tiles.data(), h_param_tiles.size(), ctx.stream());
-  } else {
-    d_param_tiles_.resize(0);
-  }
-  if (!h_cal_tiles.empty()) {
-    d_cal_tiles_.upload(h_cal_tiles.data(), h_cal_tiles.size(), ctx.stream());
-  } else {
-    d_cal_tiles_.resize(0);
-  }
+  // upload() only grows buffers. A smaller reinitialized optimizer must
+  // not launch tiles left over from the previous parameter layout.
+  d_param_tiles_.resize(h_param_tiles.size());
+  d_param_tiles_.upload(h_param_tiles.data(), h_param_tiles.size(), ctx.stream());
+  d_cal_tiles_.resize(h_cal_tiles.size());
+  d_cal_tiles_.upload(h_cal_tiles.data(), h_cal_tiles.size(), ctx.stream());
   if (!host_nonkron_indices_.empty()) {
     d_nonkron_indices_.upload(host_nonkron_indices_.data(), host_nonkron_indices_.size(), ctx.stream());
   } else {
@@ -5865,6 +5875,7 @@ void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
 
 template <typename T>
 void GpuKfacOptimizer<T>::refresh_kron_eig_ptrs(CudaContext& ctx) {
+  if (!kron_eig_ptrs_dirty_) return;
   if (host_kron_descs_.empty()) {
     kron_eig_ptrs_dirty_ = false;
     return;
@@ -5884,6 +5895,11 @@ void GpuKfacOptimizer<T>::refresh_kron_eig_ptrs(CudaContext& ctx) {
   d_kron_descs_.upload(host_kron_descs_.data(), host_kron_descs_.size(), ctx.stream());
 
   // Also upload persistent group-ordered `Q_A` / `Q_G` pointer tables (2x replicated for 2-vec batch!):
+  std::vector<std::size_t> offsets;
+  offsets.reserve(3 * host_kron_descs_.size());
+  for (const auto& grp : kron_shape_groups_) {
+    for (const auto si : grp.sub_indices) offsets.push_back(host_kron_descs_[si].packed_off);
+  }
   std::vector<T*> h_qa_ptrs;
   std::vector<T*> h_qg_ptrs;
   h_qa_ptrs.reserve(2 * host_kron_descs_.size());
@@ -5891,11 +5907,14 @@ void GpuKfacOptimizer<T>::refresh_kron_eig_ptrs(CudaContext& ctx) {
   for (const auto& grp : kron_shape_groups_) {
     for (int rep = 0; rep < 2; ++rep) {
       for (std::size_t si : grp.sub_indices) {
+        offsets.push_back(rep * total_kron_elems_ + host_kron_descs_[si].packed_off);
         h_qa_ptrs.push_back(const_cast<T*>(host_kron_descs_[si].d_eig_q_a));
         h_qg_ptrs.push_back(const_cast<T*>(host_kron_descs_[si].d_eig_q_g));
       }
     }
   }
+  d_projection_offsets_.resize(offsets.size());
+  d_projection_offsets_.upload(offsets.data(), offsets.size(), ctx.stream());
   d_batched_qa_ptrs_.upload(h_qa_ptrs.data(), h_qa_ptrs.size(), ctx.stream());
   d_batched_qg_ptrs_.upload(h_qg_ptrs.data(), h_qg_ptrs.size(), ctx.stream());
   kron_eig_ptrs_dirty_ = false;
@@ -5916,30 +5935,59 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
     init(ctx, blocks_, num_params_);
   }
 
-  struct EigTask {
-    const double* d_ema = nullptr;
-    std::size_t n = 0;
-    T* d_q_out = nullptr;
-    double* d_s_out = nullptr;
-    double* d_mean_out = nullptr;
-  };
-
-  std::vector<EigTask> tasks;
-  tasks.reserve(2 * host_kron_descs_.size());
-  std::size_t k_sub = 0;
-  for (auto& st : states_) {
-    for (auto& sk : st.kron) {
-      if (sk.d_a == 0 || sk.d_g == 0) continue;
-      sk.d_eig_q_a.resize(sk.d_a * sk.d_a, false, ctx.stream());
-      sk.d_eig_s_a.resize(sk.d_a, false, ctx.stream());
-      sk.d_eig_q_g.resize(sk.d_g * sk.d_g, false, ctx.stream());
-      sk.d_eig_s_g.resize(sk.d_g, false, ctx.stream());
-      tasks.push_back(EigTask{sk.d_ema_a.data(), sk.d_a, sk.d_eig_q_a.data(),
-                              sk.d_eig_s_a.data(), d_kron_eig_means_.data() + 2 * k_sub + 0});
-      tasks.push_back(EigTask{sk.d_ema_g.data(), sk.d_g, sk.d_eig_q_g.data(),
-                              sk.d_eig_s_g.data(), d_kron_eig_means_.data() + 2 * k_sub + 1});
-      ++k_sub;
+  auto& tasks = eig_tasks_;
+  auto& groups = eig_groups_;
+  // Storage addresses are stable until init()/clone() rebuilds the descriptors.
+  // Cache only the factor locations and shapes, never the numerical EMA values.
+  if (d_eig_tasks_.empty() && !host_kron_descs_.empty()) {
+    tasks.clear();
+    groups.clear();
+    tasks.reserve(2 * host_kron_descs_.size());
+    std::size_t k_sub = 0;
+    for (auto& st : states_) {
+      for (auto& sk : st.kron) {
+        if (sk.d_a == 0 || sk.d_g == 0) continue;
+        sk.d_eig_q_a.resize(sk.d_a * sk.d_a, false, ctx.stream());
+        sk.d_eig_s_a.resize(sk.d_a, false, ctx.stream());
+        sk.d_eig_q_g.resize(sk.d_g * sk.d_g, false, ctx.stream());
+        sk.d_eig_s_g.resize(sk.d_g, false, ctx.stream());
+        tasks.push_back(EigTask{sk.d_ema_a.data(), sk.d_a, sk.d_eig_q_a.data(),
+                                sk.d_eig_s_a.data(), d_kron_eig_means_.data() + 2 * k_sub + 0});
+        tasks.push_back(EigTask{sk.d_ema_g.data(), sk.d_g, sk.d_eig_q_g.data(),
+                                sk.d_eig_s_g.data(), d_kron_eig_means_.data() + 2 * k_sub + 1});
+        ++k_sub;
+      }
     }
+    auto bucket_key_of = [](std::size_t n) -> std::size_t {
+      if (n == 1) return 1;
+      if (n <= 64) return 64;
+      if (n <= 128) return 128;
+      if (n <= 256) return 256;  // keep aligned 256x256 matrices separate from odd 257x257!
+      if (n <= 264) return 264;
+      if (n <= 392) return 392;
+      if (n <= 520) return 520;
+      return n;  // large matrices (`> 520`): exact size
+    };
+    std::stable_sort(tasks.begin(), tasks.end(), [&](const EigTask& a, const EigTask& b) {
+      return bucket_key_of(a.n) < bucket_key_of(b.n);
+    });
+    for (std::size_t i = 0; i < tasks.size(); ++i) {
+      const auto n = tasks[i].n;
+      if (n == 1) continue;
+      if (groups.empty() || bucket_key_of(n) != bucket_key_of(groups.back().n_pad)) {
+        groups.push_back({i, 0, n});
+      }
+      ++groups.back().count;
+      groups.back().n_pad = std::max(groups.back().n_pad, n);
+    }
+    d_eig_tasks_.upload(tasks.data(), tasks.size(), ctx.stream());
+    ++eigenbasis_stats_.plan_uploads;
+  }
+  refresh_kron_eig_ptrs(ctx);
+  const std::size_t ones = groups.empty() ? tasks.size() : groups.front().start;
+  if (ones > 0) {
+    const unsigned int blk = static_cast<unsigned int>((ones + kBlockThreads - 1) / kBlockThreads);
+    eig_1x1_batched_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(d_eig_tasks_.data(), ones);
   }
 
   auto fallback_single_f64 = [&](const EigTask& tk) {
@@ -5961,108 +6009,28 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
     cast_vec_kernel<double, T><<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(d_q_f64, tk.d_q_out, nn);
   };
 
-  // 1. Handle all 1x1 factors in ONE single kernel launch, and bucket-group `n >= 2` factors so
-  //    similar sizes (e.g. `224, 256, 257` or `4..64`) run together in 1 full-GPU `XsyevBatched`!
-  std::vector<Eig1x1Item<T>> ones_items;
-  struct EigGroup {
-    std::size_t n_pad = 0;
-    std::size_t bucket_key = 0;
-    std::vector<std::size_t> indices;
-  };
-  auto bucket_key_of = [](std::size_t n) -> std::size_t {
-    if (n <= 64) return 64;
-    if (n <= 128) return 128;
-    if (n <= 256) return 256;  // keep aligned 256x256 matrices separate from odd 257x257!
-    if (n <= 264) return 264;
-    if (n <= 392) return 392;
-    if (n <= 520) return 520;
-    return n;  // large matrices (`> 520`): exact size
-  };
-  std::vector<EigGroup> groups;
-  std::vector<bool> used(tasks.size(), false);
-  for (std::size_t i = 0; i < tasks.size(); ++i) {
-    if (used[i]) continue;
-    if (tasks[i].n == 1) {
-      used[i] = true;
-      ones_items.push_back(Eig1x1Item<T>{tasks[i].d_ema, tasks[i].d_q_out, tasks[i].d_s_out,
-                                         tasks[i].d_mean_out});
-      continue;
-    }
-    EigGroup g;
-    g.bucket_key = bucket_key_of(tasks[i].n);
-    g.n_pad = tasks[i].n;
-    for (std::size_t k = i; k < tasks.size(); ++k) {
-      if (!used[k] && tasks[k].n > 1 && bucket_key_of(tasks[k].n) == g.bucket_key) {
-        used[k] = true;
-        g.n_pad = std::max(g.n_pad, tasks[k].n);
-        g.indices.push_back(k);
-      }
-    }
-    groups.push_back(std::move(g));
-  }
-
-  if (!ones_items.empty()) {
-    DeviceArenaScope scope(ctx.arena());
-    const std::size_t bytes = ones_items.size() * sizeof(Eig1x1Item<T>);
-    auto* d_it = ctx.arena().alloc<Eig1x1Item<T>>(ones_items.size());
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_it, ones_items.data(), bytes, cudaMemcpyHostToDevice, ctx.stream()));
-    const unsigned int blk =
-        static_cast<unsigned int>((ones_items.size() + kBlockThreads - 1) / kBlockThreads);
-    eig_1x1_batched_kernel<T><<<blk, kBlockThreads, 0, ctx.stream()>>>(d_it, ones_items.size());
-  }
-
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
   if (!groups.empty()) {
     cusolverDnParams_t syev_params = nullptr;
     FERMINET_CUSOLVER_CHECK(cusolverDnCreateParams(&syev_params));
     DeviceArenaScope all_fail_scope(ctx.arena());
-    int* d_all_fails = ctx.arena().alloc_zero<int>(tasks.size(), ctx.stream());
-    std::vector<std::size_t> task_order;
-    task_order.reserve(tasks.size());
+    const auto n_solve = tasks.size() - ones;
+    int* d_all_fails = ctx.arena().alloc<int>(n_solve);
 
     for (const auto& grp : groups) {
       const std::size_t n_pad = grp.n_pad;
       const std::size_t nn_pad = n_pad * n_pad;
       // Chunk large batches to bound cuSOLVER scratch memory (~<= 256 MiB):
       const std::size_t max_chunk = (n_pad >= 512) ? 8 : ((n_pad >= 200) ? 64 : 128);
-      for (std::size_t off = 0; off < grp.indices.size(); off += max_chunk) {
-        const std::size_t bsz = std::min(max_chunk, grp.indices.size() - off);
-        const std::size_t fail_off = task_order.size();
-        for (std::size_t b = 0; b < bsz; ++b) task_order.push_back(grp.indices[off + b]);
-
+      for (std::size_t off = 0; off < grp.count; off += max_chunk) {
+        const std::size_t bsz = std::min(max_chunk, grp.count - off);
+        const auto* d_tasks = d_eig_tasks_.data() + grp.start + off;
         DeviceArenaScope scope(ctx.arena());
-        // Pack 4 pointer arrays + `ns` array into ONE H2D upload:
-        const std::size_t ptr_bytes = ((bsz * sizeof(void*) + 15) / 16) * 16;
-        const std::size_t ns_bytes = ((bsz * sizeof(std::uint32_t) + 15) / 16) * 16;
-        std::vector<std::uint8_t> h_meta_vec(4 * ptr_bytes + ns_bytes);
-        auto* h_meta = h_meta_vec.data();
-        auto* d_meta = ctx.arena().alloc<std::uint8_t>(4 * ptr_bytes + ns_bytes);
-        auto** h_ema = reinterpret_cast<const double**>(h_meta);
-        auto** h_q = reinterpret_cast<T**>(h_meta + ptr_bytes);
-        auto** h_s = reinterpret_cast<double**>(h_meta + 2 * ptr_bytes);
-        auto** h_m = reinterpret_cast<double**>(h_meta + 3 * ptr_bytes);
-        auto* h_ns = reinterpret_cast<std::uint32_t*>(h_meta + 4 * ptr_bytes);
-        for (std::size_t b = 0; b < bsz; ++b) {
-          const EigTask& tk = tasks[grp.indices[off + b]];
-          h_ema[b] = tk.d_ema;
-          h_q[b] = tk.d_q_out;
-          h_s[b] = tk.d_s_out;
-          h_m[b] = tk.d_mean_out;
-          h_ns[b] = static_cast<std::uint32_t>(tk.n);
-        }
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_meta, h_meta, 4 * ptr_bytes + ns_bytes,
-                                            cudaMemcpyHostToDevice, ctx.stream()));
-        auto* const* d_ema = reinterpret_cast<const double* const*>(d_meta);
-        auto* const* d_q = reinterpret_cast<T* const*>(d_meta + ptr_bytes);
-        auto* const* d_s = reinterpret_cast<double* const*>(d_meta + 2 * ptr_bytes);
-        auto* const* d_m = reinterpret_cast<double* const*>(d_meta + 3 * ptr_bytes);
-        const auto* d_ns = reinterpret_cast<const std::uint32_t*>(d_meta + 4 * ptr_bytes);
-
         int* d_infos = ctx.arena().alloc<int>(bsz);
         double* d_scales = ctx.arena().alloc<double>(bsz);
         compute_eig_scales_batched_f64_kernel
             <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
-                d_ema, d_ns, bsz, d_scales);
+                d_tasks, bsz, d_scales);
 
         const unsigned int blk_nn = static_cast<unsigned int>((nn_pad + kBlockThreads - 1) / kBlockThreads);
         const dim3 grid_nn(blk_nn, static_cast<unsigned int>(bsz));
@@ -6074,7 +6042,7 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
         double* d_A = ctx.arena().alloc<double>(bsz * nn_pad);
         double* d_W = ctx.arena().alloc<double>(bsz * n_pad);
         symmetrize_pack_batched_f64_kernel<<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(
-            d_ema, d_ns, d_scales, d_A, n_pad, bsz);
+            d_tasks, d_scales, d_A, n_pad, bsz);
 
         std::size_t dev_bytes = 0, host_bytes = 0;
         FERMINET_CUSOLVER_CHECK(cusolverDnXsyevBatched_bufferSize(
@@ -6091,36 +6059,34 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
             host_bytes > 0 ? h_work.data() : nullptr, host_bytes, d_infos,
             static_cast<std::int64_t>(bsz)));
 
-        unpack_eig_q_batched_kernel<double, T>
-            <<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(d_A, d_q, d_ns, n_pad, bsz);
-        unpack_eig_s_and_means_batched_kernel<double>
+        eigenbasis_stats_.batched_matrices += bsz;
+        unpack_eig_q_batched_kernel<T>
+            <<<grid_nn, kBlockThreads, 0, ctx.stream()>>>(d_A, d_tasks, n_pad, bsz);
+        unpack_eig_s_and_means_batched_kernel
             <<<static_cast<unsigned int>(bsz), kBlockThreads, 0, ctx.stream()>>>(
-                d_W, d_scales, /*rescale_by_scale=*/false, d_infos, d_s, d_m, d_ns,
-                d_all_fails + fail_off, n_pad, bsz);
-      }
-    }
-
-    // Single pinned D2H check across ALL eigensolves (usually all zeros -> zero fallbacks!):
-    if (!task_order.empty()) {
-      int* h_fails = ctx.staging_ptr<int>(task_order.size());
-      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_fails, d_all_fails, task_order.size() * sizeof(int),
-                                          cudaMemcpyDeviceToHost, ctx.stream()));
-      ctx.synchronize();
-      bool any_fallback = false;
-      for (std::size_t i = 0; i < task_order.size(); ++i) {
-        if (h_fails[i] != 0) {
-          fallback_single_f64(tasks[task_order[i]]);
-          any_fallback = true;
-        }
-      }
-      if (any_fallback && !host_kron_descs_.empty()) {
-        refresh_kron_eig_ptrs(ctx);
-        compute_kron_eig_means_from_s_kernel<KronSubDesc>
-            <<<static_cast<unsigned int>(host_kron_descs_.size()), kBlockThreads, 0, ctx.stream()>>>(
-                d_kron_descs_.data(), host_kron_descs_.size(), d_kron_eig_means_.data());
+                d_W, d_scales, d_infos, d_tasks, d_all_fails + (grp.start - ones + off), n_pad, bsz);
       }
     }
     FERMINET_CUSOLVER_CHECK(cusolverDnDestroyParams(syev_params));
+
+    // One status download across all buckets. Do not retain the shared staging
+    // pointer across fallbacks, which may themselves borrow the staging buffer.
+    int* h_fails = ctx.staging_ptr<int>(n_solve);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_fails, d_all_fails, n_solve * sizeof(int),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    ++eigenbasis_stats_.status_downloads;
+    std::vector<std::size_t> failed;
+    for (std::size_t i = 0; i < n_solve; ++i) {
+      if (h_fails[i] != 0) failed.push_back(ones + i);
+    }
+    for (const auto i : failed) fallback_single_f64(tasks[i]);
+    eigenbasis_stats_.fallback_matrices += failed.size();
+    if (!failed.empty()) {
+      compute_kron_eig_means_from_s_kernel<KronSubDesc>
+          <<<static_cast<unsigned int>(host_kron_descs_.size()), kBlockThreads, 0, ctx.stream()>>>(
+              d_kron_descs_.data(), host_kron_descs_.size(), d_kron_eig_means_.data());
+    }
   }
 #else
   // Before CUDA 12.6 there is no XsyevBatched. Optionally solve small
@@ -6128,22 +6094,22 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
   const bool host_eigh = env_flag_override("FERMINET_EKFAC_HOST_EIGH", false);
   for (const auto& grp : groups) {
     if (!host_eigh || grp.n_pad > 512) {
-      for (std::size_t idx : grp.indices) fallback_single_f64(tasks[idx]);
+      for (std::size_t b = 0; b < grp.count; ++b) fallback_single_f64(tasks[grp.start + b]);
       continue;
     }
     const std::size_t stride = grp.n_pad * (grp.n_pad + 1);
     const std::size_t cap = (32u << 20) / (stride * sizeof(double));
-    for (std::size_t off = 0; off < grp.indices.size(); off += cap) {
-      const auto count = std::min(cap, grp.indices.size() - off);
+    for (std::size_t off = 0; off < grp.count; off += cap) {
+      const auto count = std::min(cap, grp.count - off);
       double* h = ctx.staging_ptr<double>(stride * count);
       for (std::size_t b = 0; b < count; ++b) {
-        const auto& tk = tasks[grp.indices[off + b]];
+        const auto& tk = tasks[grp.start + off + b];
         FERMINET_CUDA_CHECK(cudaMemcpyAsync(h + b * stride, tk.d_ema, tk.n * tk.n * sizeof(double),
                                             cudaMemcpyDeviceToHost, ctx.stream()));
       }
       ctx.synchronize();
       for (std::size_t b = 0; b < count; ++b) {
-        const auto& tk = tasks[grp.indices[off + b]];
+        const auto& tk = tasks[grp.start + off + b];
         const auto n = tk.n;
         double* a = h + b * stride;
         for (std::size_t i = 0; i < n; ++i) {
@@ -6159,7 +6125,7 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
       DeviceArenaScope scope(ctx.arena());
       double* d_q = ctx.arena().alloc<double>(grp.n_pad * grp.n_pad);
       for (std::size_t b = 0; b < count; ++b) {
-        const auto& tk = tasks[grp.indices[off + b]];
+        const auto& tk = tasks[grp.start + off + b];
         const auto n = tk.n;
         const double* a = h + b * stride;
         FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_q, a, n * n * sizeof(double),
@@ -6172,7 +6138,6 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
       ctx.synchronize();
     }
   }
-  refresh_kron_eig_ptrs(ctx);
   if (!host_kron_descs_.empty()) {
     compute_kron_eig_means_from_s_kernel<KronSubDesc>
         <<<static_cast<unsigned int>(host_kron_descs_.size()), kBlockThreads, 0, ctx.stream()>>>(
@@ -6181,7 +6146,7 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
 #endif
 
   eigenbases_ready_ = true;
-  refresh_kron_eig_ptrs(ctx);
+  ++eigenbasis_stats_.refreshes;
 }
 
 template <typename T>
@@ -6300,34 +6265,10 @@ void GpuKfacOptimizer<T>::project_2vecs_to_eigenbasis(CudaContext& ctx,
           d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_v1_in,
           two ? d_v2_in : nullptr, total_kron_elems_, d_V);
 
-  // 2. Upload all V/tmp/U pointer arrays for all shape groups in ONE pinned H2D transfer:
-  const std::size_t tot_batch = nvecs * host_kron_descs_.size();
-  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
-  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
-  auto* h_ptrs = h_ptrs_vec.data();
-  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
-  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs);
-  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
-  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
-
-  std::size_t cur = 0;
-  for (const auto& grp : kron_shape_groups_) {
-    for (std::size_t vi = 0; vi < nvecs; ++vi) {
-      const std::size_t v_base = vi * total_kron_elems_;
-      for (std::size_t si : grp.sub_indices) {
-        const std::size_t off = v_base + host_kron_descs_[si].packed_off;
-        h_v_arr[cur] = d_V + off;
-        h_t_arr[cur] = d_tmp + off;
-        h_u_arr[cur] = d_U + off;
-        ++cur;
-      }
-    }
-  }
-  FERMINET_CUDA_CHECK(
-      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
-  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs);
-  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
-  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+  auto** d_v_arr = projection_pointers(ctx, d_projection_offsets_, total_kron_elems_,
+                                       d_V, d_tmp, d_U, two ? d_U + total_kron_elems_ : nullptr);
+  auto** d_t_arr = d_v_arr + nvecs * host_kron_descs_.size();
+  auto** d_u_arr = d_t_arr + nvecs * host_kron_descs_.size();
 
   // 3. Execute grouped batched GEMMs: `tmp = Q_A^T * V`, `U = tmp * Q_G`
   std::size_t grp_off = 0;
@@ -6393,34 +6334,10 @@ void GpuKfacOptimizer<T>::project_2vecs_to_packed_eigenbasis(CudaContext& ctx,
           d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_v1_in,
           two ? d_v2_in : nullptr, total_kron_elems_, d_V);
 
-  const std::size_t tot_batch = nvecs * host_kron_descs_.size();
-  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
-  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
-  auto* h_ptrs = h_ptrs_vec.data();
-  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
-  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs);
-  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
-  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
-
-  std::size_t cur = 0;
-  for (const auto& grp : kron_shape_groups_) {
-    for (std::size_t vi = 0; vi < nvecs; ++vi) {
-      const std::size_t v_base = vi * total_kron_elems_;
-      T* u_dst = (vi == 0) ? d_u1_packed_out : d_u2_packed_out;
-      for (std::size_t si : grp.sub_indices) {
-        const std::size_t off = host_kron_descs_[si].packed_off;
-        h_v_arr[cur] = d_V + v_base + off;
-        h_t_arr[cur] = d_tmp + v_base + off;
-        h_u_arr[cur] = u_dst + off;
-        ++cur;
-      }
-    }
-  }
-  FERMINET_CUDA_CHECK(
-      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
-  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs);
-  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
-  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+  auto** d_v_arr = projection_pointers(ctx, d_projection_offsets_, total_kron_elems_,
+                                       d_V, d_tmp, d_u1_packed_out, two ? d_u2_packed_out : nullptr);
+  auto** d_t_arr = d_v_arr + nvecs * host_kron_descs_.size();
+  auto** d_u_arr = d_t_arr + nvecs * host_kron_descs_.size();
 
   std::size_t grp_off = 0;
   std::size_t q_off = 0;
@@ -6555,30 +6472,10 @@ void GpuKfacOptimizer<T>::lift_from_packed_eigenbasis(CudaContext& ctx,
   T* d_tmp = ctx.arena().alloc<T>(total_kron_elems_);
   T* d_V = ctx.arena().alloc<T>(total_kron_elems_);
 
-  const std::size_t tot_batch = host_kron_descs_.size();
-  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
-  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
-  auto* h_ptrs = h_ptrs_vec.data();
-  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
-  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs);
-  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
-  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
-
-  std::size_t cur = 0;
-  for (const auto& grp : kron_shape_groups_) {
-    for (std::size_t si : grp.sub_indices) {
-      const std::size_t off = host_kron_descs_[si].packed_off;
-      h_u_arr[cur] = const_cast<T*>(d_u_kron_packed + off);
-      h_t_arr[cur] = d_tmp + off;
-      h_v_arr[cur] = d_V + off;
-      ++cur;
-    }
-  }
-  FERMINET_CUDA_CHECK(
-      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
-  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs);
-  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
-  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+  auto** d_u_arr = projection_pointers(ctx, d_projection_offsets_, total_kron_elems_,
+                                       d_u_kron_packed, d_tmp, d_V);
+  auto** d_t_arr = d_u_arr + host_kron_descs_.size();
+  auto** d_v_arr = d_t_arr + host_kron_descs_.size();
 
   std::size_t grp_off = 0;
   std::size_t q_off = 0;
@@ -6635,30 +6532,10 @@ void GpuKfacOptimizer<T>::lift_from_eigenbasis(CudaContext& ctx,
           d_kron_descs_.data(), d_param_tiles_.data(), d_param_tiles_.size(), d_u_in, nullptr,
           total_kron_elems_, d_U);
 
-  const std::size_t tot_batch = host_kron_descs_.size();
-  const std::size_t arr_bytes = ((tot_batch * sizeof(T*) + 15) / 16) * 16;
-  std::vector<std::uint8_t> h_ptrs_vec(3 * arr_bytes);
-  auto* h_ptrs = h_ptrs_vec.data();
-  auto* d_ptrs = ctx.arena().alloc<std::uint8_t>(3 * arr_bytes);
-  auto** h_u_arr = reinterpret_cast<T**>(h_ptrs);
-  auto** h_t_arr = reinterpret_cast<T**>(h_ptrs + arr_bytes);
-  auto** h_v_arr = reinterpret_cast<T**>(h_ptrs + 2 * arr_bytes);
-
-  std::size_t cur = 0;
-  for (const auto& grp : kron_shape_groups_) {
-    for (std::size_t si : grp.sub_indices) {
-      const std::size_t off = host_kron_descs_[si].packed_off;
-      h_u_arr[cur] = d_U + off;
-      h_t_arr[cur] = d_tmp + off;
-      h_v_arr[cur] = d_V + off;
-      ++cur;
-    }
-  }
-  FERMINET_CUDA_CHECK(
-      cudaMemcpyAsync(d_ptrs, h_ptrs, 3 * arr_bytes, cudaMemcpyHostToDevice, ctx.stream()));
-  auto* const* d_u_arr = reinterpret_cast<T* const*>(d_ptrs);
-  auto* const* d_t_arr = reinterpret_cast<T* const*>(d_ptrs + arr_bytes);
-  auto* const* d_v_arr = reinterpret_cast<T* const*>(d_ptrs + 2 * arr_bytes);
+  auto** d_u_arr = projection_pointers(ctx, d_projection_offsets_, total_kron_elems_,
+                                       d_U, d_tmp, d_V);
+  auto** d_t_arr = d_u_arr + host_kron_descs_.size();
+  auto** d_v_arr = d_t_arr + host_kron_descs_.size();
 
   // Execute grouped batched GEMMs: `tmp = Q_A * U`, `V = tmp * Q_G^T`
   std::size_t grp_off = 0;

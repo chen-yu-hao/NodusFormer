@@ -1583,6 +1583,77 @@ void perturb_multiref_params(NodusFormerWavefunction& cpu_wf, std::uint64_t seed
 }
 
 template <typename T>
+void verify_multiref_se_cache(CudaContext& ctx, const SystemSpec& sys,
+                              const NodusFormerConfig& cfg, const std::string& label,
+                              std::size_t active_state = 0) {
+  constexpr std::size_t B = 2, Q = 4;
+  const std::size_t D = 3 * sys.num_electrons();
+  NodusFormerWavefunction cpu(sys, cfg, 137);
+  perturb_multiref_params(cpu, 777);
+  GpuNodusFormer<T> wf(ctx, cpu);
+  wf.set_active_state(active_state);
+  CHECK_COND(wf.supports_single_electron_batch(), label + " SE unsupported");
+  auto x = cast_vec<T>(make_walkers(sys, B, 31415));
+  const int walkers[B] = {0, 1}, offsets[B + 1] = {0, 2, 4}, groups[Q] = {0, 0, 1, 1};
+  DeviceBuffer<int> gw(B), ge(B), go(B + 1), mg(Q);
+  gw.upload(walkers, B, ctx.stream());
+  go.upload(offsets, B + 1, ctx.stream());
+  mg.upload(groups, Q, ctx.stream());
+  DeviceBuffer<T> base(B * D), moves(Q * 3), dense(Q * D), s(Q), l(Q), ref_s(Q), ref_l(Q);
+  double worst = 0.0;
+  auto check = [&](int e) {
+    const int electrons[B] = {e, e + 1};
+    std::vector<T> trial(Q * 3), full(Q * D);
+    for (std::size_t q = 0; q < Q; ++q) {
+      const auto w = groups[q];
+      std::copy_n(x.data() + w * D, D, full.data() + q * D);
+      for (int c = 0; c < 3; ++c) {
+        auto& r = full[q * D + 3 * electrons[w] + c];
+        r += T(0.08 * (q + 1) / (c + 1));
+        trial[3 * q + c] = r;
+      }
+    }
+    ge.upload(electrons, B, ctx.stream());
+    moves.upload(trial.data(), trial.size(), ctx.stream());
+    base.upload(x.data(), x.size(), ctx.stream());
+    dense.upload(full.data(), full.size(), ctx.stream());
+    wf.eval_single_electron_batch(ctx, B, base.data(), B, Q, gw.data(), ge.data(), go.data(),
+                                  mg.data(), moves.data(), s.data(), l.data());
+    wf.eval_log_psi_batch(ctx, Q, dense.data(), ref_s.data(), ref_l.data());
+    CHECK_COND(download_as_double(ctx, s) == download_as_double(ctx, ref_s), label + " SE signs");
+    const auto got = download_as_double(ctx, l), ref = download_as_double(ctx, ref_l);
+    for (std::size_t q = 0; q < Q; ++q) {
+      const double err = std::abs(got[q] - ref[q]) / std::max(1.0, std::abs(ref[q]));
+      CHECK_COND(err < (std::is_same_v<T, float> ? 2e-4 : 1e-11), label + " SE log_abs");
+      worst = std::max(worst, err);
+    }
+    return trial;
+  };
+  check(0);
+  const auto trial = check(0);  // Both walkers rejected the first proposals.
+  std::copy_n(trial.data() + 3, 3, x.data());  // Only walker 0 accepts proposal 1.
+  check(1);
+  const auto off = cpu.layout().off_det_log_weights + active_state * cfg.determinants;
+  const T changed = static_cast<T>(cpu.params_data()[off] + 0.8);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf.d_params() + off, &changed, sizeof(T),
+                                      cudaMemcpyHostToDevice, ctx.stream()));
+  check(1);
+  const auto st = wf.checkpoint_stats();
+  std::printf("[MULTIREF-SE %s] log=%.3e rebuilt=%zu reused=%zu updated=%zu fallback=%zu\n",
+              label.c_str(), worst, st.se_rebuilt_walkers, st.se_reused_walkers,
+              st.se_updated_walkers, st.se_fallback_moves);
+  if (std::is_same_v<T, float> && cfg.attn_mode == "dense_v" &&
+      2 * cfg.lowrank_rank >= sys.num_electrons()) {
+    CHECK_COND(st.se_fallback_moves == 4 * Q && st.se_rebuilt_walkers == 0,
+               label + " high-rank FP32 safety fallback");
+    return;
+  }
+  CHECK_COND(st.se_rebuilt_walkers == 2 * B && st.se_reused_walkers == 2 * B - 1 &&
+                 st.se_updated_walkers == 1 && st.se_fallback_moves == 0,
+             label + " SE cache transition counters");
+}
+
+template <typename T>
 void verify_multiref_case(CudaContext& ctx,
                           const SystemSpec& sys,
                           const NodusFormerConfig& cfg,
@@ -2025,6 +2096,7 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
 
     NodusFormerConfig c_dq_all = c_dv_all;
     c_dq_all.attn_mode = "dense_q";
+    verify_multiref_se_cache<double>(ctx, h2o, c_dq_all, "H2O-dense_q-F64");
     verify_multiref_case<double>(ctx, h2o, c_dq_all, 6, 1e-12, 1e-12, "H2O-dq+all-F64", true, true);
     verify_multiref_case<float>(ctx, h2o, c_dq_all, 6, 5e-5, 5e-4, "H2O-dq+all-F32", true, true);
 
@@ -2066,6 +2138,7 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     NodusFormerConfig c_ms = c_li;
     c_ms.states = 2;
     c_ms.state_scale = {0.2, -0.45};
+    verify_multiref_se_cache<double>(ctx, li_open, c_ms, "Li-state1-F64", 1);
     verify_multiref_case<double>(ctx, li_open, c_ms, 5, 1e-12, 1e-12, "Li-states2-s0-F64", true,
                                  false, 0);
     verify_multiref_case<double>(ctx, li_open, c_ms, 5, 1e-12, 1e-12, "Li-states2-s1-F64", true,
@@ -2150,14 +2223,34 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     o3_dv_all.use_attn_out_proj = true;
     o3_dv_all.use_det_weights = true;
     o3_dv_all.envelope_sigma_min = 0.05;
+    verify_multiref_se_cache<double>(ctx, o3_24e, o3_dv_all, "O3-R16-dense_v-F64");
+    verify_multiref_se_cache<float>(ctx, o3_24e, o3_dv_all, "O3-R16-dense_v-F32");
+    auto dv_small_rank = o3_dv_all;
+    dv_small_rank.lowrank_rank = 8;
+    verify_multiref_se_cache<float>(ctx, o3_24e, dv_small_rank, "O3-R8-dense_v-F32");
     verify_multiref_case<double>(ctx, o3_24e, o3_dv_all, 2, 1e-11, 1e-10, "O3-24e-R16-dv+all-F64",
                                  true, true);
     verify_multiref_case<float>(ctx, o3_24e, o3_dv_all, 2, 2e-4, 2e-3, "O3-24e-R16-dv+all-F32",
                                 true, true);
 
     NodusFormerConfig o3_hyb_r24 = o3_dv_all;
+    auto local = o3_dv_all;
+    local.attn_mode = "hybrid";
+    local.pair_jastrow_cutoff = 3.5;
+    verify_multiref_case<double>(ctx, o3_24e, local, 2, 1e-11, 1e-10, "O3-local-R16-F64",
+                                 true, true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision production(
+          ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, o3_24e, local, 2, 2e-4, 2e-3, "O3-local-R16-F32",
+                                  true, true);
+    }
+    verify_multiref_se_cache<double>(ctx, o3_24e, local, "O3-local-R16-F64");
+    verify_multiref_se_cache<float>(ctx, o3_24e, local, "O3-local-R16-F32");
     o3_hyb_r24.attn_mode = "hybrid";
     o3_hyb_r24.lowrank_rank = 24;
+    verify_multiref_se_cache<double>(ctx, o3_24e, o3_hyb_r24, "O3-R24-hybrid-F64");
+    verify_multiref_se_cache<float>(ctx, o3_24e, o3_hyb_r24, "O3-R24-hybrid-F32");
     verify_multiref_case<double>(ctx, o3_24e, o3_hyb_r24, 2, 1e-11, 1e-10, "O3-24e-R24-hyb+all-F64",
                                  true, true);
     verify_multiref_case<float>(ctx, o3_24e, o3_hyb_r24, 2, 2e-4, 2e-3, "O3-24e-R24-hyb+all-F32",
@@ -2262,7 +2355,94 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
 
 }  // namespace
 
+static void run_o3_jet(CudaContext& ctx, bool benchmark) {
+  SystemSpec sys;
+  sys.ndim = 3;
+  sys.atoms = {Atom("O", 8, {0.0, 0.0, 0.0}), Atom("O", 8, {2.054, 0.0, 1.258}),
+               Atom("O", 8, {-2.054, 0.0, 1.258})};
+  sys.nspins = {12, 12};
+  NodusFormerConfig cfg;
+  cfg.determinants = 4;
+  cfg.attn_mode = "hybrid";
+  cfg.use_attn_out_proj = true;
+  cfg.use_det_weights = true;
+  cfg.envelope_sigma_min = 0.05;
+  cfg.pair_jastrow_cutoff = 3.5;
+  cfg.jastrow = JastrowKind::kSimpleEE;
+  cfg.feature_layer.rescale_inputs = true;
+  NodusFormerWavefunction cpu(sys, cfg, 42);
+  GpuNodusFormer<float> gpu(ctx, cpu);
+  constexpr std::size_t B = 128;
+  if (const char* size = std::getenv("NF_JET_CHUNK"); benchmark && size) {
+    gpu.set_chunk_sizes(0, std::stoul(size), 0);
+  }
+  const auto D = sys.coord_dim();
+  auto x = cast_vec<float>(make_walkers(sys, B, 42));
+  DeviceBuffer<float> r(x.size()), result(B * (D + 3));
+  r.upload(x.data(), x.size(), ctx.stream());
+  auto run = [&] {
+    float* y = result.data();
+    gpu.eval_jet_batch(ctx, B, r.data(), y, y + B, y + 2 * B, y + (D + 2) * B);
+  };
+  if (!benchmark) {
+    // Compare the automatic derivative chunk against the original 16-walker projection.
+    // Exercise calibration, capture and replay before changing the chunk cap.
+    for (int i = 0; i < 3; ++i) run();
+    const auto actual = download_as_double(ctx, result);
+    gpu.set_chunk_sizes(0, 16, 0);
+    run();
+    const auto ref = download_as_double(ctx, result);
+    CHECK_COND(std::equal(ref.begin(), ref.begin() + B, actual.begin()), "O3 Jet signs across chunks");
+    auto relative_l2 = [&](std::size_t first, std::size_t end) {
+      double err = 0.0, norm = 0.0;
+      for (auto i = first; i < end; ++i) {
+        const double delta = actual[i] - ref[i];
+        err += delta * delta;
+        norm += ref[i] * ref[i];
+      }
+      return std::sqrt(err / norm);
+    };
+    CHECK_COND(relative_l2(B, 2 * B) < 1e-4, "O3 Jet log amplitude across chunks");
+    CHECK_COND(relative_l2(2 * B, (D + 2) * B) < 1e-4, "O3 Jet gradient across chunks");
+    CHECK_COND(relative_l2((D + 2) * B, ref.size()) < 1e-4, "O3 Jet Laplacian across chunks");
+    return;
+  }
+  for (int i = 0; i < 10; ++i) run();
+  cudaEvent_t start, stop;
+  FERMINET_CUDA_CHECK(cudaEventCreate(&start));
+  FERMINET_CUDA_CHECK(cudaEventCreate(&stop));
+  std::vector<float> times;
+  for (int trial = 0; trial < 5; ++trial) {
+    FERMINET_CUDA_CHECK(cudaEventRecord(start, ctx.stream()));
+    for (int i = 0; i < 10; ++i) run();
+    FERMINET_CUDA_CHECK(cudaEventRecord(stop, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaEventSynchronize(stop));
+    float ms = 0;
+    FERMINET_CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    times.push_back(ms / 10);
+  }
+  FERMINET_CUDA_CHECK(cudaEventDestroy(start));
+  FERMINET_CUDA_CHECK(cudaEventDestroy(stop));
+  std::sort(times.begin(), times.end());
+  const auto values = download_as_double(ctx, result);
+  CHECK_COND(std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); }),
+             "O3 nonfinite Jet");
+  std::printf("O3 Jet B=%zu P=%zu chunk=%zu min=%.4f median=%.4f max=%.4f ms\n", B,
+              cpu.num_params(), gpu.last_chunk_sizes()[1], times.front(), times[2], times.back());
+  if (const char* path = std::getenv("NF_JET_DUMP")) {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(double));
+    CHECK_COND(out.good(), "O3 dump");
+  }
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string(argv[1]) == "--bench-o3-jet") {
+    CudaContext ctx;
+    ctx.set_matmul_precision(ferminet::cuda::MatmulPrecision::kDefaultFp32);
+    run_o3_jet(ctx, true);
+    return g_failures ? 1 : 0;
+  }
   // Exercise the incremental implementation even for small regression fixtures.
   setenv("FERMINET_SE_FULL_FORWARD", "0", 1);
   bool multiref_only = false;
@@ -2270,6 +2450,10 @@ int main(int argc, char** argv) {
     if (std::string(argv[i]) == "--multiref-only") multiref_only = true;
   }
   CudaContext ctx;
+  const auto precision = ctx.matmul_precision();
+  ctx.set_matmul_precision(ferminet::cuda::MatmulPrecision::kDefaultFp32);
+  run_o3_jet(ctx, false);
+  ctx.set_matmul_precision(precision);
   if (multiref_only) {
     verify_multiref_attention_suite(ctx);
     if (g_failures > 0) {

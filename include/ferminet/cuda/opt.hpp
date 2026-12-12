@@ -246,7 +246,16 @@ class GpuKfacOptimizer {
 
   // --- EKFAC Kronecker Eigenbasis Operations on GPU (`EK-SPRING v2` Traps A & B) ---
 
-  /// Refresh orthonormal Kronecker eigenvectors `(Q_A, Q_G)` and 1D factor eigenvalues `(s_A, s_G)` via FP64 `syevd_device`.
+  struct EigenbasisStats {
+    std::size_t plan_uploads = 0;
+    std::size_t refreshes = 0;
+    std::size_t batched_matrices = 0;
+    std::size_t fallback_matrices = 0;
+    std::size_t status_downloads = 0;
+  };
+  const EigenbasisStats& eigenbasis_stats() const noexcept { return eigenbasis_stats_; }
+
+  /// Refresh Kronecker eigenvectors and eigenvalues in FP64 (batched on CUDA 12.6+).
   void update_eigenbases(CudaContext& ctx);
 
   /// Extract flat `[P]` FP64 KFAC eigenbasis diagonal (`scale * (s_A kron s_G)` / `scale * diag`).
@@ -301,6 +310,14 @@ class GpuKfacOptimizer {
   void reset_velocity(CudaContext& ctx);
 
   // Internal flat POD device descriptors (public for NVCC `__global__` template instantiation):
+  struct EigTask {
+    const double* d_ema;
+    std::size_t n;
+    T* d_q_out;
+    double* d_s_out;
+    double* d_mean_out;
+  };
+
   struct KronSubDesc {
     std::size_t d_a = 0;
     std::size_t d_g = 0;
@@ -378,6 +395,10 @@ class GpuKfacOptimizer {
     std::vector<std::size_t> sub_indices;
   };
 
+  struct EigGroup {
+    std::size_t start, count, n_pad;
+  };
+
   void rebuild_cached_descriptors(CudaContext& ctx);
   void refresh_kron_eig_ptrs(CudaContext& ctx);
   void update_kron_pi_coeffs(CudaContext& ctx, double id_w) const;
@@ -416,6 +437,11 @@ class GpuKfacOptimizer {
   std::size_t total_kron_elems_ = 0;
   bool blocks_disjoint_ = false;
   bool kron_eig_ptrs_dirty_ = true;
+  EigenbasisStats eigenbasis_stats_;
+  std::vector<EigTask> eig_tasks_;
+  std::vector<EigGroup> eig_groups_;
+  DeviceBuffer<EigTask> d_eig_tasks_;
+  DeviceBuffer<std::size_t> d_projection_offsets_;
 
   DeviceBuffer<KronSubDesc> d_kron_descs_;
   DeviceBuffer<DiagBlockDesc> d_diag_descs_;

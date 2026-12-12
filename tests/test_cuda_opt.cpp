@@ -855,6 +855,46 @@ void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
   const auto out_ek64_flip = download_as_f64(ctx, d_pek64_flip);
   const auto out_ek32 = download_as_f64(ctx, d_pek32);
 
+  auto& curvature = ek_gpu32.curvature();
+  const auto before = curvature.eigenbasis_stats();
+  curvature.update_eigenbases(ctx);
+  const auto after = curvature.eigenbasis_stats();
+  REQUIRE_TRUE(before.plan_uploads == 1 && after.plan_uploads == before.plan_uploads &&
+                   after.refreshes == before.refreshes + 1,
+               "EKFAC refresh should reuse factor metadata");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
+  REQUIRE_TRUE(after.batched_matrices == before.batched_matrices + 8 &&
+                   after.status_downloads == before.status_downloads + 1 &&
+                   after.fallback_matrices == before.fallback_matrices,
+               "EKFAC should solve eight full-rank factors with a single batched status check");
+#else
+  REQUIRE_TRUE(after.batched_matrices == 0 && after.status_downloads == 0,
+               "legacy CUDA must not report XsyevBatched execution");
+#endif
+  std::printf("  [EKFAC plan] uploads=%zu refreshes=%zu batched=%zu fallback=%zu status=%zu\n",
+              after.plan_uploads, after.refreshes, after.batched_matrices, after.fallback_matrices,
+              after.status_downloads);
+  auto clone = curvature.clone(ctx);
+  clone.update_eigenbases(ctx);
+  REQUIRE_TRUE(clone.eigenbasis_stats().plan_uploads == 1 &&
+                   clone.eigenbasis_stats().refreshes == 1,
+               "Cloned EKFAC must bind the cloned factor storage");
+
+  // Reinitialize with a smaller, rank-deficient block. The scalar A factor
+  // bypasses cuSOLVER, while G has three zero eigenvalues.
+  clone.init(ctx, {{"zero", 0, 3, 1, 3, 1, false, 0, true,
+                    ParamBlockType::DenseKronecker, {1, 3}}}, 3);
+  clone.update_eigenbases(ctx);
+  DeviceBuffer<double> diag(3);
+  clone.extract_kfac_diag(ctx, diag.data());
+  REQUIRE_TRUE(download_as_f64(ctx, diag) == std::vector<double>(3, 0.0),
+               "Reinitialized EKFAC should not use old eigenvalues");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12060)
+  REQUIRE_TRUE(clone.eigenbasis_stats().batched_matrices == 1 &&
+                   clone.eigenbasis_stats().fallback_matrices == 1,
+               "The degenerate 3x3 factor should fall back to FP64 syevd");
+#endif
+
   const double ks_err64 = max_abs_diff(out_ks64.data(), p_ks_cpu.data(), P);
   const double ks_err32 = max_abs_diff(out_ks32.data(), p_ks_cpu.data(), P);
   const double ek_err64 = max_abs_diff(out_ek64.data(), p_ek_cpu.data(), P);
