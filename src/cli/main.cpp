@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
             : (!cfg.network.complex_output && (obj_lc == "vmc" || obj_lc == "vmc_overlap") &&
                (cfg.system.states <= 16) && (!rel_active || cfg.system.states <= 1) &&
                (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
-                opt_lc == "ekspring" || opt_lc == "proximal_ekspring" ||
+                opt_lc == "ekspring" || opt_lc == "proximal_ekspring" || opt_lc == "adam_ekspring" ||
                 opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none"));
     if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {

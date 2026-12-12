@@ -636,15 +636,61 @@ void test_fir_nodusformer_ekspring_and_rollback_ema() {
   }
 }
 
+void test_multiref_benchmark_restore() {
+  auto cfg = make_test_cfg("ch4", 16, "adam_ekspring");
+  opt::presets::apply_nodusformer_preset(cfg);
+  cfg.network.determinants = 4;
+  auto& n = cfg.network.nodusformer;
+  n.num_layers = 3;
+  n.embed_dim = 32;
+  n.num_heads = 2;
+  n.heads_dim = 16;
+  n.mlp_hidden_dims = {32};
+  n.lowrank_rank = 4;
+  n.attn_mode = "hybrid";
+  n.use_attn_out_proj = n.use_det_weights = true;
+  n.envelope_sigma_min = 0.05;
+  cfg.mcmc.kernel = "single_electron";
+  cfg.mcmc.steps = cfg.mcmc.mtm_trials = 1;
+  cfg.mcmc.burn_in = 0;
+  cfg.optim.ekspring.subsample_size = cfg.batch_size;
+  cfg.sync_subconfigs();
+  const auto opts = make_gpu_opts(cuda::CudaPrecision::kFp64, 91);
+  cuda::CudaTrainerRunner control(cfg, opts), measured(cfg, opts);
+  control.initialize();
+  measured.initialize();
+  setenv("FERMINET_SE_FULL_FORWARD", "1", 1);
+  const auto first = control.step();
+  setenv("FERMINET_SE_FULL_FORWARD", "0", 1);
+  CHECK(first.finite && measured.step().finite, "first progressive update");
+  measured.benchmark(1);
+  CHECK(control.current_step() == measured.current_step(), "benchmark advanced step");
+  const auto b = measured.step();
+  setenv("FERMINET_SE_FULL_FORWARD", "1", 1);
+  const auto a = control.step();
+  unsetenv("FERMINET_SE_FULL_FORWARD");
+  const auto x = control.download_walkers(), y = measured.download_walkers();
+  CHECK(a.finite && b.finite && a.pmove > 0.0 && a.pmove < 1.0 && a.pmove == b.pmove,
+        "unexpected accepted/rejected transitions: %.6f/%.6f", a.pmove, b.pmove);
+  CHECK(std::equal(x.data(), x.data() + x.size(), y.data()), "benchmark changed walkers");
+  const auto p = control.download_params(), q = measured.download_params();
+  double err = 0;
+  for (std::size_t i = 0; i < p.size(); ++i) err = std::max(err, std::abs(p[i] - q[i]));
+  CHECK(err < 1e-9, "benchmark changed progressive update: %.3e", err);
+  std::printf("[multiref restore] pmove=%.6f max_param_error=%.3e\n", a.pmove, err);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
     if (cuda::device_count() <= 0) {
       std::fprintf(stderr, "No CUDA GPU visible! Ensure CUDA_VISIBLE_DEVICES is set.\n");
       return 1;
     }
 
+    test_multiref_benchmark_restore();
+    if (argc == 2 && std::string(argv[1]) == "--multiref-only") return g_fail ? 1 : 0;
     test_he_spring_fp32_and_fp64();
     test_li_hf_pretrain_and_spring();
     test_be_kfac();

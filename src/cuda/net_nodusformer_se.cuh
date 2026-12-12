@@ -6811,8 +6811,13 @@ void eval_single_electron_batch_impl(
   // can amplify row-update rounding near a node. Use the dense reference.
   const bool unstable_small = std::is_same_v<T, float> && !use_lemma && !cfg.use_layer_norm;
   // Keep the sampler, proposal stream and trial order identical for dense parity runs.
-  const char* dense = std::getenv("FERMINET_NODUSFORMER_DENSE_SE");
-  if (!smem_fits || unstable_small || (dense && dense[0] == '1')) {
+  const char* dense = std::getenv("FERMINET_SE_FULL_FORWARD");
+  const bool multiref = cfg.attn_mode != "dense_q" || cfg.use_attn_out_proj ||
+                        cfg.use_det_weights || cfg.envelope_sigma_min > 0.0;
+  const bool prefer_full = (dense && *dense) ? *dense == '1' : multiref;
+  // Dense-V at high rank amplifies FP32 row-update errors near nodes.
+  const bool unstable_v = std::is_same_v<T, float> && cfg.attn_mode == "dense_v" && 2 * rank >= ne;
+  if (!smem_fits || unstable_small || unstable_v || prefer_full) {
     stats.se_fallback_moves += total_moves;
     DeviceArena& fb_arena = ctx.arena();
     constexpr std::size_t kFbChunk = 4096;
