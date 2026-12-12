@@ -1874,7 +1874,18 @@ void verify_multiref_case(CudaContext& ctx,
   //    after warmup (val_grad bypasses graph capture for non-isotropic envelopes).
   if (test_graph_mutation && n_states == 1) {
     std::vector<double> p2 = params;
-    for (std::size_t i = 0; i < P; i += 19) p2[i] += 0.035;
+    if (cfg.qk_dim == 64 && std::is_same_v<T, float> &&
+        ctx.matmul_precision() == ferminet::cuda::MatmulPrecision::kPedanticFp32) {
+      // Isolate Q/K replay from the near-node O3 determinant under a global perturbation.
+      const auto perturb_qk = [&](const auto& layer) {
+        for (const auto& w : {layer.q_w, layer.k_w})
+          for (std::size_t i = 0; i < w.in_dim * w.out_dim; i += 19) p2[w.off_w + i] += 0.035;
+      };
+      perturb_qk(cpu_wf.layout().attn_l0);
+      for (const auto& layer : cpu_wf.layout().dense_attn) perturb_qk(layer);
+    } else {
+      for (std::size_t i = 0; i < P; i += 19) p2[i] += 0.035;
+    }
     if (cfg.envelope_sigma_min > 0.0) {
       for (const auto& cm : cpu_wf.layout().env_1e_spec.channels) {
         if (cm.blk_sigma < cpu_wf.param_blocks().size()) {
@@ -1931,6 +1942,18 @@ void verify_multiref_case(CudaContext& ctx,
                label + " graph-mutation val_grad grad");
     CHECK_COND(max_rel_or_abs_diff(gl_j2.data(), cl2.data(), B) < tol_val,
                label + " graph-mutation jet log");
+    if (cfg.qk_dim == 64) {
+      GpuNodusFormer<T> fresh(ctx, cpu_wf);
+      fresh.set_chunk_sizes(0, gpu_wf.jet_chunk_size(), 0);
+      // Warm past the one-walker memory probe before comparing reduction shapes.
+      for (int rep = 0; rep < 3; ++rep) {
+        fresh.eval_jet_batch(ctx, B, d_R.data(), d_s_j.data(), d_l_j.data(), d_g_j.data(),
+                             d_lap_j.data());
+      }
+      const auto fresh_lap = download_as_double(ctx, d_lap_j);
+      CHECK_COND(glap_j2 == fresh_lap,
+                 label + " graph-mutation jet lap vs fresh");
+    }
     CHECK_COND(max_rel_or_abs_diff(glap_j2.data(), clap2.data(), B) < tol_vjp,
                label + " graph-mutation jet lap");
   }
@@ -2126,6 +2149,11 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     const NodusFormerConfig defaults;
     verify_multiref_case<double>(ctx, o3_24e, defaults, 2, 1e-11, 1e-10, "O3-QK64-R32-F64", true, true);
     verify_multiref_case<float>(ctx, o3_24e, defaults, 2, 2e-4, 2e-3, "O3-QK64-R32-F32", true, true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision production(
+          ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, o3_24e, defaults, 2, 2e-4, 2e-3, "O3-QK64-R32-TC", true, true);
+    }
 
     NodusFormerConfig o3_base;
     o3_base.attn_mode = "dense_q";

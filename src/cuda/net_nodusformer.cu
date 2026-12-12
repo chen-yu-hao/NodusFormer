@@ -10063,12 +10063,13 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       !lay_.dense_attn[0].has_out_proj;
   const bool use_compact_l0_wo_c256 =
       use_compact_l0_c256 && lay_.attn_l0.has_out_proj;
-  const bool use_tc_c256_general =
-      use_token_major_a && (d_a == 256) && (ne >= 8) && (B_c <= 65535) &&
-      nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
+  const bool use_tm_c256 =
+      use_token_major_a && (d_a == 256) && (ne >= 8) && (B_c <= 65535);
+  const bool use_tc_c256_general = use_tm_c256 && nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
+  // QK64 L0 uses native FMA and cuBLAS in the requested precision, not the split TC GEMM.
   const bool use_compact_l0_dv_c256 =
       dense_steps_valid && !lay_.attn_l0.has_out_proj && lay_.dense_attn[0].is_dense_v &&
-      (use_compact_l0_c256 || (use_tc_c256_general && H == 4 && cfg_.qk_dim == 64 &&
+      (use_compact_l0_c256 || (use_tm_c256 && H == 4 && cfg_.qk_dim == 64 &&
                                nf_attn_fast::compact_l0_smem_bytes<T, 64>(ne) <= max_smem));
   const bool use_tc_c256 =
       use_factored_l0_d0_c256 && nf_attn_fast::can_use_exact_tc_c256<T>(ctx);
