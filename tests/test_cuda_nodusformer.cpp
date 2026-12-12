@@ -1870,7 +1870,7 @@ void verify_multiref_case(CudaContext& ctx,
   }
 
   // 8) Optional: In-place parameter mutation (weights + negative sigma + det_log_weights)
-  //    under active CUDA Graphs (both val_grad & jet)!
+  //    after warmup (val_grad bypasses graph capture for non-isotropic envelopes).
   if (test_graph_mutation && n_states == 1) {
     std::vector<double> p2 = params;
     for (std::size_t i = 0; i < P; i += 19) p2[i] += 0.035;
@@ -1905,6 +1905,27 @@ void verify_multiref_case(CudaContext& ctx,
     }
     CHECK_COND(max_rel_or_abs_diff(gl_vg2.data(), cl2.data(), B) < tol_val,
                label + " graph-mutation val_grad log");
+    if (cfg.envelope.kind == EnvelopeKind::kBottleneck) {
+      // Bottleneck uses eager val_grad. Compare a fresh parameter upload
+      // against the updated instance with the same and different chunk shapes.
+      GpuNodusFormer<T> fresh(ctx, cpu_wf);
+      for (std::size_t cap : {1u, 2u, 3u, 5u}) {
+        fresh.set_chunk_sizes(0, 0, 0, cap);
+        fresh.eval_val_grad_batch(ctx, B, d_R.data(), d_s_vg.data(), d_l_vg.data(), d_g_vg.data());
+        const auto log = download_as_double(ctx, d_l_vg);
+        const auto grad = download_as_double(ctx, d_g_vg);
+        const auto cpu_err = max_rel_or_abs_diff(log.data(), cl2.data(), B);
+        const auto updated_err = max_rel_or_abs_diff(log.data(), gl_vg2.data(), B);
+        std::printf("[Bottleneck %s] chunk=%zu CPU=%.9e updated=%.9e\n",
+                    label.c_str(), cap, cpu_err, updated_err);
+        CHECK_COND(cpu_err < tol_val && updated_err < tol_val, label + " val_grad chunk log");
+        if (cap == gpu_wf.coordinate_chunk_size()) {
+          CHECK_COND(updated_err == 0.0, label + " fresh vs updated log at matched chunk");
+        }
+        CHECK_COND(max_rel_or_abs_diff(grad.data(), cg2.data(), B * D) < tol_vjp,
+                   label + " val_grad chunk grad");
+      }
+    }
     CHECK_COND(max_rel_or_abs_diff(gg_vg2.data(), cg2.data(), B * D) < tol_vjp,
                label + " graph-mutation val_grad grad");
     CHECK_COND(max_rel_or_abs_diff(gl_j2.data(), cl2.data(), B) < tol_val,

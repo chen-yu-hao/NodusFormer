@@ -4,6 +4,7 @@
 
 #include "ferminet/cuda/net.hpp"
 #include "src/cuda/net_nodusformer_attn_fast.cuh"
+#include "src/cuda/net_nodusformer_se.cuh"
 #include "src/cuda/net_tape.cuh"
 
 using namespace ferminet::cuda;
@@ -33,6 +34,21 @@ void check_tape(CudaContext& ctx) {
 }
 
 int main() {
+  CudaDeviceProps device;
+  device.name = "NVIDIA L4";
+  ferminet::net::NodusFormerConfig cfg;
+  cfg.attn_mode = "hybrid";
+  if (nf_se::prefer_full_forward<float>(device, cfg, 128, 512) ||
+      nf_se::prefer_full_forward<float>(device, cfg, 128, 384) ||
+      !nf_se::prefer_full_forward<float>(device, cfg, 127, 508) ||
+      !nf_se::prefer_full_forward<float>(device, cfg, 128, 128) ||
+      !nf_se::prefer_full_forward<double>(device, cfg, 128, 512))
+    throw std::runtime_error("unexpected L4 hybrid trial dispatch");
+  device.name = "NVIDIA GeForce RTX 4090";
+  if (!nf_se::prefer_full_forward<float>(device, cfg, 128, 512) ||
+      nf_se::prefer_full_forward<float>(device, cfg, 1024, 4096))
+    throw std::runtime_error("unexpected default hybrid trial dispatch");
+
   CudaContext ctx;
   if (nf_attn_fast::can_use_exact_tc_c256<float>(ctx))
     throw std::runtime_error("pedantic FP32 must not dispatch split FP16");
