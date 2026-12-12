@@ -903,6 +903,7 @@ int main() {
     cfg.pair_jastrow_hidden_dim = 16;
     cfg.jastrow = JastrowKind::kSimpleEE;
     cfg.feature_layer.rescale_inputs = true;
+    cfg.attn_mode = "dense_q";
     check_golden_case("nodusformer_li", sys, cfg);
   }
 
@@ -926,6 +927,7 @@ int main() {
     cfg.jastrow = JastrowKind::kNone;
     cfg.bias_orbitals = true;
     cfg.feature_layer.rescale_inputs = false;
+    cfg.attn_mode = "dense_q";
     check_golden_case("nodusformer_be_noln_nonj", sys, cfg);
   }
 
@@ -956,6 +958,7 @@ int main() {
     cfg.pair_jastrow_hidden_dim = 24;
     cfg.jastrow = JastrowKind::kSimpleEE;
     cfg.feature_layer.rescale_inputs = true;
+    cfg.attn_mode = "dense_q";
     check_golden_case("nodusformer_ch4", sys, cfg);
   }
 
@@ -975,6 +978,8 @@ int main() {
     cfg.mlp_hidden_dims = {64};
     cfg.dense_steps = {1, 3};
     cfg.lowrank_rank = 8;
+    cfg.attn_mode = "dense_q";
+    cfg.qk_dim = 8;
     check_golden_case("nodusformer_h2o_prod", sys, cfg);
   }
 
@@ -1044,16 +1049,20 @@ int main() {
     check_signed_value(wf.ratio_single_electron(*st, 1, moved2, arena), PsiVal::ratio(new_num2, new_num));
   }
 
-  // 7. Default NodusFormer architecture check: heads_dim=64, dense_steps={1, 2, 3}
+  // 7. Check the resolved architecture, including the automatic dense schedule.
   {
     SystemSpec he;
     he.atoms = {Atom{"He", 2, {0., 0., 0.}}};
     he.nspins = {1, 1};
     NodusFormerWavefunction wf(he, NodusFormerConfig{}, 42);
     const std::vector<std::size_t> expected_dense{1, 2, 3};
-    if (wf.config().heads_dim != 64 || wf.layout().many_body_dim != 256 ||
+    if (wf.config().embed_dim != 256 || wf.config().num_layers != 4 || wf.config().num_heads != 4 ||
+        wf.config().heads_dim != 64 || wf.config().qk_dim != 64 || wf.config().lowrank_rank != 32 ||
+        wf.layout().many_body_dim != 256 ||
         wf.layout().dense_steps != expected_dense ||
-        wf.config().attn_mode != "dense_q" ||
+        wf.config().attn_mode != "dense_v" ||
+        !std::all_of(wf.layout().dense_attn.begin(), wf.layout().dense_attn.end(),
+                     [](const auto& a) { return a.is_dense_v; }) ||
         wf.config().use_attn_out_proj ||
         wf.config().use_det_weights ||
         wf.config().envelope_sigma_min != 0.0) {

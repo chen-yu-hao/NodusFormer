@@ -707,16 +707,16 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              return h;
            }),
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
-           py::arg("num_heads") = 4, py::arg("heads_dim") = 64, py::arg("qk_dim") = 8,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 64, py::arg("qk_dim") = 64,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
            py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
-           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("lowrank_rank") = 32, py::arg("use_neural_pair_jastrow") = true,
            py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
            py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
            py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("seed") = 42, py::arg("ctx") = nullptr,
-           py::arg("device_id") = 0, py::arg("attn_mode") = "dense_q",
+           py::arg("device_id") = 0, py::arg("attn_mode") = "dense_v",
            py::arg("use_attn_out_proj") = false, py::arg("use_det_weights") = false,
            py::arg("envelope_sigma_min") = 0.0);
 
@@ -1700,16 +1700,16 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              return std::make_shared<net::NodusFormerWavefunction>(sys, c, seed);
            }),
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
-           py::arg("num_heads") = 4, py::arg("heads_dim") = 64, py::arg("qk_dim") = 8,
+           py::arg("num_heads") = 4, py::arg("heads_dim") = 64, py::arg("qk_dim") = 64,
            py::arg("mlp_hidden_dims") = std::vector<int>{256},
            py::arg("dense_steps") = py::none(), py::arg("use_layer_norm") = true,
-           py::arg("lowrank_rank") = 16, py::arg("use_neural_pair_jastrow") = true,
+           py::arg("lowrank_rank") = 32, py::arg("use_neural_pair_jastrow") = true,
            py::arg("pair_jastrow_ctx_dim") = 16, py::arg("pair_jastrow_hidden_dim") = 48,
            py::arg("pair_jastrow_scale") = 0.2, py::arg("pair_jastrow_r0") = 3.5,
            py::arg("determinants") = 16, py::arg("bias_orbitals") = false,
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42,
-           py::arg("attn_mode") = "dense_q", py::arg("use_attn_out_proj") = false,
+           py::arg("attn_mode") = "dense_v", py::arg("use_attn_out_proj") = false,
            py::arg("use_det_weights") = false, py::arg("envelope_sigma_min") = 0.0)
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
         core::Arena arena(1 << 20);

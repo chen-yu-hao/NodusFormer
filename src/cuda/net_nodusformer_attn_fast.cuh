@@ -8207,7 +8207,7 @@ struct CompactDenseState {
 
 namespace detail_attn {
 
-template <typename T>
+template <typename T, int qk_dim = 8>
 __global__ __launch_bounds__(kAttnThreads, std::is_same_v<T, float> ? 4 : 2)
 void sparse_qk_compact_l0_c256_kernel(
     std::size_t b_offset,
@@ -8230,9 +8230,10 @@ void sparse_qk_compact_l0_c256_kernel(
   constexpr int kVChunks = 2;
   constexpr int kVSlab = 64;
   constexpr int kVLoadIters = (kCoopJTile * kVSlab) / kAttnThreads;  // 8
-  constexpr int qk_dim = 8;
+  static_assert(qk_dim == 8 || qk_dim == 64);
+  constexpr int kStride = qk_dim == 64 ? 65 : 8;  // Pad the wide K tile for column reads.
   constexpr int v_dim = 64;
-  constexpr int d_qk = 32;
+  constexpr int d_qk = 4 * qk_dim;
   constexpr int d_v = 256;
 
   const int ne = static_cast<int>(ne_sz);
@@ -8261,14 +8262,14 @@ void sparse_qk_compact_l0_c256_kernel(
   T* s_arr = scr;
   T* inn_arr = s_arr + ne;
   T* qix_s = inn_arr + ne;
-  T* qil_s = qix_s + kMaxFastQk;
-  T* qig_s = qil_s + kMaxFastQk;
-  T* k_bar = qig_s + 3 * kMaxFastQk;
+  T* qil_s = qix_s + kStride;
+  T* qig_s = qil_s + kStride;
+  T* k_bar = qig_s + 3 * kStride;
 
   T* tile_base = smem_base + static_cast<std::size_t>(kAttnWarpsPerCta) * warp_stride;
   T* sh_k0 = tile_base;
-  T* sh_k1 = sh_k0 + kCoopJTile * kMaxFastQk;
-  T* sh_v0 = sh_k1 + kCoopJTile * kMaxFastQk;
+  T* sh_k1 = sh_k0 + kCoopJTile * kStride;
+  T* sh_v0 = sh_k1 + kCoopJTile * kStride;
   T* sh_v1 = sh_v0 + kCoopJTile * kVSlab;
 
   const T* b_hm =
@@ -8285,14 +8286,14 @@ void sparse_qk_compact_l0_c256_kernel(
   const T* v_grad0_b = v_5p.grad_ptr(b, 0) + vh0;
   const T* v_lap_b = v_5p.lap_ptr(b) + vh0;
 
-  if (active_i && lane < qk_dim) {
-    const std::size_t qi_off = static_cast<std::size_t>(i * d_qk + qh0 + lane);
-    qix_s[lane] = q_5p.val_ptr(b)[qi_off];
-    qil_s[lane] = q_5p.lap_ptr(b)[qi_off];
+  for (int m = lane; active_i && m < qk_dim; m += 32) {
+    const std::size_t qi_off = static_cast<std::size_t>(i * d_qk + qh0 + m);
+    qix_s[m] = q_5p.val_ptr(b)[qi_off];
+    qil_s[m] = q_5p.lap_ptr(b)[qi_off];
     const T* qg0 = q_5p.grad_ptr(b, 0) + qi_off;
-    qig_s[0 * kMaxFastQk + lane] = qg0[0 * q_flat];
-    qig_s[1 * kMaxFastQk + lane] = qg0[1 * q_flat];
-    qig_s[2 * kMaxFastQk + lane] = qg0[2 * q_flat];
+    qig_s[0 * kStride + m] = qg0[0 * q_flat];
+    qig_s[1 * kStride + m] = qg0[1 * q_flat];
+    qig_s[2 * kStride + m] = qg0[2 * q_flat];
   }
   __syncwarp();
 
@@ -8300,23 +8301,23 @@ void sparse_qk_compact_l0_c256_kernel(
 #pragma unroll 1
   for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
     const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    const int tl = tid >> 3;
-    const int m = tid & 7;
-    if (tl < tile_n) {
+    for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+      const int tl = idx / qk_dim;
+      const int m = idx % qk_dim;
       const std::size_t ko = static_cast<std::size_t>((j0 + tl) * d_qk + m);
-      sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
-      sh_k1[tl * kMaxFastQk + m] = af_ldg(k_lap_b + ko);
+      sh_k0[tl * kStride + m] = af_ldg(k_val_b + ko);
+      sh_k1[tl * kStride + m] = af_ldg(k_lap_b + ko);
     }
     __syncthreads();
 
     if (active_i && lane < tile_n) {
       const int j = j0 + lane;
-      const T* kjx = sh_k0 + lane * kMaxFastQk;
-      const T* kjl = sh_k1 + lane * kMaxFastQk;
+      const T* kjx = sh_k0 + lane * kStride;
+      const T* kjl = sh_k1 + lane * kStride;
       T z = (b_val_row != nullptr) ? af_ldg(b_val_row + j) : T(0);
       T lzj = (b_lap_row != nullptr) ? af_ldg(b_lap_row + j) : T(0);
-#pragma unroll
-      for (int mm = 0; mm < 8; ++mm) {
+#pragma unroll 8
+      for (int mm = 0; mm < qk_dim; ++mm) {
         const T qxm = qix_s[mm];
         z = af_fma(qxm, kjx[mm], z);
         lzj = af_fma(qil_s[mm], kjx[mm], lzj);
@@ -8327,9 +8328,9 @@ void sparse_qk_compact_l0_c256_kernel(
 #pragma unroll
         for (int c = 0; c < 3; ++c) {
           const T* kig = kig0 + static_cast<std::size_t>(c) * q_flat;
-          const T* qig = qig_s + c * kMaxFastQk;
-#pragma unroll
-          for (int mm = 0; mm < 8; ++mm) {
+          const T* qig = qig_s + c * kStride;
+#pragma unroll 8
+          for (int mm = 0; mm < qk_dim; ++mm) {
             lzj = af_fma(T(2) * qig[mm], af_ldg(kig + mm), lzj);
           }
         }
@@ -8364,17 +8365,16 @@ void sparse_qk_compact_l0_c256_kernel(
   __syncwarp();
 
   T o_row_r[kVChunks]{};
-  T k_bar_loc = T(0);
-  const int kb_g = lane >> 3;
-  const int kb_m = lane & 7;
+  constexpr int kCols = qk_dim == 64 ? 2 : 1;
+  T k_bar_loc[kCols]{};
 
 #pragma unroll 1
   for (int j0 = 0; j0 < ne; j0 += kCoopJTile) {
     const int tile_n = (j0 + kCoopJTile <= ne) ? kCoopJTile : (ne - j0);
-    const int tl = tid >> 3;
-    const int m = tid & 7;
-    if (tl < tile_n) {
-      sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
+    for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+      const int tl = idx / qk_dim;
+      const int m = idx % qk_dim;
+      sh_k0[tl * kStride + m] = af_ldg(k_val_b + static_cast<std::size_t>((j0 + tl) * d_qk + m));
     }
 #pragma unroll 4
     for (int u = 0; u < kVLoadIters; ++u) {
@@ -8393,8 +8393,12 @@ void sparse_qk_compact_l0_c256_kernel(
         o_row_r[0] = af_fma(sj, sh_v0[el * kVSlab + lane], o_row_r[0]);
         o_row_r[1] = af_fma(sj, sh_v0[el * kVSlab + lane + 32], o_row_r[1]);
       }
-      for (int el = kb_g; el < tile_n; el += 4) {
-        k_bar_loc = af_fma(s_arr[j0 + el], sh_k0[el * kMaxFastQk + kb_m], k_bar_loc);
+#pragma unroll
+      for (int c = 0; c < kCols; ++c) {
+        const int m = qk_dim == 64 ? lane + 32 * c : lane % 8;
+        for (int el = (qk_dim == 64 ? 0 : lane / 8); el < tile_n; el += (qk_dim == 64 ? 1 : 4)) {
+          k_bar_loc[c] = af_fma(s_arr[j0 + el], sh_k0[el * kStride + m], k_bar_loc[c]);
+        }
       }
     }
     __syncthreads();
@@ -8407,9 +8411,14 @@ void sparse_qk_compact_l0_c256_kernel(
       saved_out0[tok * d_v + vh0 + lane] = o_row_r[0];
       saved_out0[tok * d_v + vh0 + lane + 32] = o_row_r[1];
     }
-    k_bar_loc += __shfl_xor_sync(kFullMask, k_bar_loc, 16);
-    k_bar_loc += __shfl_xor_sync(kFullMask, k_bar_loc, 8);
-    if (lane < 8) k_bar[lane] = k_bar_loc;
+    if constexpr (qk_dim == 64) {
+      k_bar[lane] = k_bar_loc[0];
+      k_bar[lane + 32] = k_bar_loc[1];
+    } else {
+      k_bar_loc[0] += __shfl_xor_sync(kFullMask, k_bar_loc[0], 16);
+      k_bar_loc[0] += __shfl_xor_sync(kFullMask, k_bar_loc[0], 8);
+      if (lane < 8) k_bar[lane] = k_bar_loc[0];
+    }
   }
   __syncwarp();
 
@@ -8429,7 +8438,7 @@ void sparse_qk_compact_l0_c256_kernel(
             : nullptr;
     const T* k_gradc_b = k_grad0_b + static_cast<std::size_t>(c) * q_flat;
     const T* v_gradc_b = v_grad0_b + static_cast<std::size_t>(c) * v_flat;
-    const T* qig_c = qig_s + c * kMaxFastQk;
+    const T* qig_c = qig_s + c * kStride;
 
     T qdk_i = T(0);
     T mean_dq = T(0);
@@ -8441,8 +8450,8 @@ void sparse_qk_compact_l0_c256_kernel(
         mean_dq = warp_sum_af<T>(mean_dq);
       }
       const T* kig = k_gradc_b + static_cast<std::size_t>(i * d_qk);
-#pragma unroll
-      for (int mm = 0; mm < 8; ++mm) {
+#pragma unroll 8
+      for (int mm = 0; mm < qk_dim; ++mm) {
         qdk_i = af_fma(qix_s[mm], af_ldg(kig + mm), qdk_i);
         mean_dq = af_fma(qig_c[mm], k_bar[mm], mean_dq);
       }
@@ -8454,12 +8463,12 @@ void sparse_qk_compact_l0_c256_kernel(
 #pragma unroll 1
     for (int e0 = 0; e0 < ne; e0 += kCoopJTile) {
       const int tile_n = (e0 + kCoopJTile <= ne) ? kCoopJTile : (ne - e0);
-      const int tl = tid >> 3;
-      const int m = tid & 7;
-      if (tl < tile_n) {
+      for (int idx = tid; idx < tile_n * qk_dim; idx += kAttnThreads) {
+        const int tl = idx / qk_dim;
+        const int m = idx % qk_dim;
         const std::size_t ko = static_cast<std::size_t>((e0 + tl) * d_qk + m);
-        sh_k0[tl * kMaxFastQk + m] = af_ldg(k_val_b + ko);
-        sh_k1[tl * kMaxFastQk + m] = af_ldg(k_gradc_b + ko);
+        sh_k0[tl * kStride + m] = af_ldg(k_val_b + ko);
+        sh_k1[tl * kStride + m] = af_ldg(k_gradc_b + ko);
       }
 #pragma unroll
       for (int u = 0; u < kVLoadIters; ++u) {
@@ -8481,10 +8490,10 @@ void sparse_qk_compact_l0_c256_kernel(
           const int e = e0 + lane;
           T d_q = (b_di_row != nullptr) ? af_ldg(b_di_row + e) : T(0);
           T d_k = (b_dj_row != nullptr) ? af_ldg(b_dj_row + e) : T(0);
-          const T* kex = sh_k0 + lane * kMaxFastQk;
-          const T* keg = sh_k1 + lane * kMaxFastQk;
-#pragma unroll
-          for (int mm = 0; mm < 8; ++mm) {
+          const T* kex = sh_k0 + lane * kStride;
+          const T* keg = sh_k1 + lane * kStride;
+#pragma unroll 8
+          for (int mm = 0; mm < qk_dim; ++mm) {
             d_q = af_fma(qig_c[mm], kex[mm], d_q);
             d_k = af_fma(qix_s[mm], keg[mm], d_k);
           }
@@ -10126,7 +10135,14 @@ inline std::size_t compact_c256_attn_smem_bytes(std::size_t ne) {
   return (detail_attn::kAttnWarpsPerCta * ws + tile_elems) * sizeof(T);
 }
 
-template <typename T>
+template <typename T, int Qk>
+inline std::size_t compact_l0_smem_bytes(std::size_t ne) {
+  constexpr int stride = Qk == 64 ? 65 : 8;
+  return (detail_attn::kAttnWarpsPerCta * (2 * ne + 6 * stride) +
+          2 * detail_attn::kCoopJTile * (stride + 64)) * sizeof(T);
+}
+
+template <typename T, int Qk = 8>
 inline void launch_sparse_qk_compact_l0_c256(CudaContext& ctx,
                                              std::size_t B_c,
                                              std::size_t ne,
@@ -10156,16 +10172,14 @@ inline void launch_sparse_qk_compact_l0_c256(CudaContext& ctx,
   st.dv0_hm = ctx.arena().alloc<T>(4 * B_c * D * 64);
   st.d0_hm = ctx.arena().alloc<T>(4 * B_c * D * 64);
 
-  const std::size_t ws = 2 * ne + 6 * detail_attn::kMaxFastQk;
-  const std::size_t tile_elems = 2 * detail_attn::kCoopJTile * detail_attn::kMaxFastQk +
-                                 2 * detail_attn::kCoopJTile * 64;
-  const std::size_t smem_bytes = (detail_attn::kAttnWarpsPerCta * ws + tile_elems) * sizeof(T);
+  const std::size_t ws = 2 * ne + 6 * (Qk == 64 ? 65 : 8);
+  const std::size_t smem_bytes = compact_l0_smem_bytes<T, Qk>(ne);
   if (smem_bytes > ctx.props().shared_mem_per_block) {
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
     if (cap_st == cudaStreamCaptureStatusNone) {
       FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::sparse_qk_compact_l0_c256_kernel<T>,
+          detail_attn::sparse_qk_compact_l0_c256_kernel<T, Qk>,
           cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
     }
   }
@@ -10177,7 +10191,7 @@ inline void launch_sparse_qk_compact_l0_c256(CudaContext& ctx,
   for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
     const std::size_t b_sub = std::min(max_b_sub, B_c - b0);
     const dim3 grid(i_blks, static_cast<unsigned int>(b_sub * 4), 1);
-    detail_attn::sparse_qk_compact_l0_c256_kernel<T>
+    detail_attn::sparse_qk_compact_l0_c256_kernel<T, Qk>
         <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
             b0, b_sub, ne, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, st.s0, st.gamma0, st.o0,
             st.lo0, st.d0, ws, saved_probs, use_norm ? saved_att : saved_post);
@@ -15354,6 +15368,12 @@ inline void preconfigure_dense_v_scores_smem(const CudaContext& ctx, std::size_t
     }
   }
   const std::size_t l0_smem = compact_c256_attn_smem_bytes<T>(ne);
+  const std::size_t wide_smem = compact_l0_smem_bytes<T, 64>(ne);
+  if (wide_smem > def_smem && wide_smem <= max_smem) {
+    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+        detail_attn::sparse_qk_compact_l0_c256_kernel<T, 64>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(wide_smem)));
+  }
   if (l0_smem > def_smem && l0_smem <= max_smem) {
     FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
         detail_attn::sparse_qk_compact_l0_c256_kernel<T>,

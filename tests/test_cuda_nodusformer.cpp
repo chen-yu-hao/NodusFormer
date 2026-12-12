@@ -903,6 +903,7 @@ void verify_valgrad_fast_suite(CudaContext& ctx) {
       sys.atoms.emplace_back("Ne", 10, std::array<double, 3>{2.8 * std::cos(ang), 2.8 * std::sin(ang), (i & 1) ? 0.4 : -0.4});
     }
     NodusFormerConfig cfg;
+    cfg.attn_mode = "dense_q";
     cfg.determinants = 16;
     cfg.num_layers = 4;
     cfg.embed_dim = 256;
@@ -1873,7 +1874,18 @@ void verify_multiref_case(CudaContext& ctx,
   //    after warmup (val_grad bypasses graph capture for non-isotropic envelopes).
   if (test_graph_mutation && n_states == 1) {
     std::vector<double> p2 = params;
-    for (std::size_t i = 0; i < P; i += 19) p2[i] += 0.035;
+    if (cfg.qk_dim == 64 && std::is_same_v<T, float> &&
+        ctx.matmul_precision() == ferminet::cuda::MatmulPrecision::kPedanticFp32) {
+      // Isolate Q/K replay from the near-node O3 determinant under a global perturbation.
+      const auto perturb_qk = [&](const auto& layer) {
+        for (const auto& w : {layer.q_w, layer.k_w})
+          for (std::size_t i = 0; i < w.in_dim * w.out_dim; i += 19) p2[w.off_w + i] += 0.035;
+      };
+      perturb_qk(cpu_wf.layout().attn_l0);
+      for (const auto& layer : cpu_wf.layout().dense_attn) perturb_qk(layer);
+    } else {
+      for (std::size_t i = 0; i < P; i += 19) p2[i] += 0.035;
+    }
     if (cfg.envelope_sigma_min > 0.0) {
       for (const auto& cm : cpu_wf.layout().env_1e_spec.channels) {
         if (cm.blk_sigma < cpu_wf.param_blocks().size()) {
@@ -1930,6 +1942,18 @@ void verify_multiref_case(CudaContext& ctx,
                label + " graph-mutation val_grad grad");
     CHECK_COND(max_rel_or_abs_diff(gl_j2.data(), cl2.data(), B) < tol_val,
                label + " graph-mutation jet log");
+    if (cfg.qk_dim == 64) {
+      GpuNodusFormer<T> fresh(ctx, cpu_wf);
+      fresh.set_chunk_sizes(0, gpu_wf.jet_chunk_size(), 0);
+      // Warm past the one-walker memory probe before comparing reduction shapes.
+      for (int rep = 0; rep < 3; ++rep) {
+        fresh.eval_jet_batch(ctx, B, d_R.data(), d_s_j.data(), d_l_j.data(), d_g_j.data(),
+                             d_lap_j.data());
+      }
+      const auto fresh_lap = download_as_double(ctx, d_lap_j);
+      CHECK_COND(glap_j2 == fresh_lap,
+                 label + " graph-mutation jet lap vs fresh");
+    }
     CHECK_COND(max_rel_or_abs_diff(glap_j2.data(), clap2.data(), B) < tol_vjp,
                label + " graph-mutation jet lap");
   }
@@ -2119,10 +2143,20 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
                "det_log_weights gauge invariance");
   }
 
-  // 11d) Wide production O3 (24e, d_a=256, H=4, hd=64, qk=8, dense=(1,2,3), R=16 & R=24)
+  // 11d) Production defaults (QK64/V64, dense_v, R32) and legacy QK8 variants.
   //      and wide open-shell CH3 (9e, 5+4, d_a=256, R=16): hits TC-256 + FuseOlr + W_qa_next!
   {
+    const NodusFormerConfig defaults;
+    verify_multiref_case<double>(ctx, o3_24e, defaults, 2, 1e-11, 1e-10, "O3-QK64-R32-F64", true, true);
+    verify_multiref_case<float>(ctx, o3_24e, defaults, 2, 2e-4, 2e-3, "O3-QK64-R32-F32", true, true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision production(
+          ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, o3_24e, defaults, 2, 2e-4, 2e-3, "O3-QK64-R32-TC", true, true);
+    }
+
     NodusFormerConfig o3_base;
+    o3_base.attn_mode = "dense_q";
     o3_base.determinants = 4;
     o3_base.num_layers = 4;
     o3_base.embed_dim = 256;
@@ -2285,6 +2319,7 @@ int main(int argc, char** argv) {
   {
     GoldenCase tc;
     tc.name = "nodusformer_li";
+    tc.cfg.attn_mode = "dense_q";
     tc.sys.ndim = 3;
     tc.sys.atoms = {Atom("Li", 3, {0.0, 0.0, 0.0})};
     tc.sys.nspins = {2, 1};
@@ -2310,6 +2345,7 @@ int main(int argc, char** argv) {
   {
     GoldenCase tc;
     tc.name = "nodusformer_be_noln_nonj";
+    tc.cfg.attn_mode = "dense_q";
     tc.sys.ndim = 3;
     tc.sys.atoms = {Atom("Be", 4, {0.0, 0.0, 0.0})};
     tc.sys.nspins = {2, 2};
@@ -2334,6 +2370,7 @@ int main(int argc, char** argv) {
   {
     GoldenCase tc;
     tc.name = "nodusformer_ch4";
+    tc.cfg.attn_mode = "dense_q";
     tc.sys.ndim = 3;
     tc.sys.atoms = {
         Atom("C", 6, {0.0, 0.0, 0.0}),
@@ -2373,6 +2410,8 @@ int main(int argc, char** argv) {
     };
     tc.sys.nspins = {5, 5};
     tc.cfg = NodusFormerConfig{};
+    tc.cfg.attn_mode = "dense_q";
+    tc.cfg.qk_dim = 8;
     tc.cfg.determinants = 8;
     tc.cfg.embed_dim = 64;
     tc.cfg.heads_dim = 16;
@@ -2399,6 +2438,7 @@ int main(int argc, char** argv) {
     ch4.nspins = {5, 5};
 
     NodusFormerConfig cfg;
+    cfg.attn_mode = "dense_q";
     cfg.determinants = 4;
     cfg.num_layers = 4;
     cfg.embed_dim = 32;
@@ -2430,6 +2470,7 @@ int main(int argc, char** argv) {
     ar2_40e.nspins = {20, 20};
 
     NodusFormerConfig cfg;
+    cfg.attn_mode = "dense_q";
     cfg.determinants = 2;
     cfg.num_layers = 2;
     cfg.embed_dim = 32;
@@ -2464,6 +2505,7 @@ int main(int argc, char** argv) {
     c_ccecp.atoms = {Atom("C", 4, {0.0, 0.0, 0.0})};
     c_ccecp.nspins = {3, 1};
     NodusFormerConfig cfg_4;
+    cfg_4.attn_mode = "dense_q";
     cfg_4.determinants = 8;
     cfg_4.num_layers = 4;
     cfg_4.embed_dim = 64;
@@ -2741,6 +2783,7 @@ int main(int argc, char** argv) {
     auto check_prod_c256 = [&](const SystemSpec& sys_in, bool use_ln, bool use_nj, bool with_metric,
                                const char* label) {
       NodusFormerConfig cfg;
+      cfg.attn_mode = "dense_q";
       cfg.determinants = 8;
       cfg.num_layers = 4;
       cfg.embed_dim = 256;
@@ -2863,6 +2906,9 @@ int main(int argc, char** argv) {
     //     explicit `NaN` propagation in BOTH FP32 (`3x-FP16`) and FP64 (`Ozaki-II`).
     auto check_v2_features = [&](const SystemSpec& sys_in, bool bias_orb, const char* label) {
       NodusFormerConfig cfg;  // PR #30 defaults: det=16, rank=16, hd=64, dense=(1,2,3)
+      cfg.attn_mode = "dense_q";
+      cfg.qk_dim = 8;
+      cfg.lowrank_rank = 16;
       cfg.bias_orbitals = bias_orb;
       const std::size_t B = 4;
       const std::size_t N = sys_in.num_electrons();

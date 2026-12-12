@@ -13,15 +13,15 @@ NodusFormer separates **1-electron fast coordinates** from **many-body slow corr
    - Across $L = 4$ layers, each electron evolves strictly independently via an MLP residual block with $g_0$ skip injection (`g0_scale`) and analytic RMSNorm (`norm_g`). Because electron $i$'s feature depends only on $\mathbf{r}_i$, its Forward-Laplacian Jet has only **5 planes** `(val, dx_i, dy_i, dz_i, lap_i)` ($O(N)$ instead of $O(N^2)$).
 2. **8-Plane Pair-Sparse Smooth RBF + Factored Pair-Biased Attention (`a`)**:
    - Each electron pair $(i, j)$ computes 16 spin-separated smooth radial basis functions of $u_{ij} = \|\mathbf{r}_j - \mathbf{r}_i\|^2$ (1 constant + 12 Gaussian shells in $\sqrt{u_{ij} + c^2}$ + 3 inverse-power channels $(u_{ij} + a_m^2)^{-p_m}$), yielding an **8-plane** pair-sparse Jet `(val, d_i[3], d_j[3], lap)`.
-   - Multi-head pair-biased attention updates the many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 64` $\Rightarrow d_a = 256$, `qk_dim = 8`) at layer $0$ (sparse-QK) and `dense_steps = (1, 2, 3)` followed by a fused dense MLP + RMSNorm.
+   - Multi-head pair-biased attention updates the many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 64` $\Rightarrow d_a = 256$, `qk_dim = 64`) at layer $0$ (sparse-QK) and `dense_steps = (1, 2, 3)` followed by a fused dense MLP + RMSNorm.
    - Configurable dense-step attention mode (`attn_mode`):
-     - `"dense_q"` (default, legacy): dense query $Q = (g W_q + a W_{qa})/\sqrt{d_{qk}}$ with 1e-sparse $K(g), V(g)$.
-     - `"dense_v"` (multi-hop many-body propagation): 1e-sparse $Q(g), K(g)$ + 8-plane pair bias + dense value $V = g W_v + a W_{va}$, enabling full multi-hop many-body correlation propagation ($a_j \to a_i$) across every dense layer while keeping exact $O(H N^2 d_{qk} + 3 H N^3 d_v)$ sparse Forward Laplacian with **zero** $(3N, H, N, N)$ logit Jacobian allocation.
+     - `"dense_q"` (legacy): dense query $Q = (g W_q + a W_{qa})/\sqrt{d_{qk}}$ with 1e-sparse $K(g), V(g)$.
+     - `"dense_v"` (default, multi-hop many-body propagation): 1e-sparse $Q(g), K(g)$ + 8-plane pair bias + dense value $V = g W_v + a W_{va}$, enabling full multi-hop many-body correlation propagation ($a_j \to a_i$) across every dense layer while keeping exact $O(H N^2 d_{qk} + 3 H N^3 d_v)$ sparse Forward Laplacian with **zero** $(3N, H, N, N)$ logit Jacobian allocation.
      - `"hybrid"`: `dense_v` on dense steps $0 \dots n_{\text{dense}} - 2$ and `dense_q` on the final dense step (or `dense_v` if $n_{\text{dense}} = 1$).
    - Optional cross-head linear output projection (`use_attn_out_proj`, default `false`): applies $W_o \in \mathbb{R}^{d_a \times d_a}$ after attention at layer $0$ and every dense step.
    - Complexity: $O(H N^2 d_a)$ for values and $O(H N^3 d_v)$ for exact Forward-Laplacian propagation (vs $O(N^4)$ in standard Psiformer).
 3. **$O(N^3)$ Low-Rank Backflow Determinant & Multi-Reference Stability Options**:
-   - Each determinant $k \in \{1, \dots, K\}$ (`K = 16`) is parameterized as a 1-electron base matrix plus a rank-$R$ (`R = 16`) many-body correction:
+   - Each determinant $k \in \{1, \dots, K\}$ (`K = 16`) is parameterized as a 1-electron base matrix plus a rank-$R$ (`R = 32`) many-body correction:
      $$A^{(k)} = A^{(k)}_{1e}(g) + P^{(k)}(a)\, V^{(k)}, \qquad P^{(k)} \in \mathbb{R}^{N \times R},\; V^{(k)} \in \mathbb{R}^{R \times N}.$$
    - Because $A_{1e}$ is 1e-sparse (5 planes) and $P$ is low-rank ($R \ll N$), the exact Forward-Laplacian of $\ln|\det A^{(k)}|$ runs in **$O(K N^3 + 3 K N^2 R^2)$** instead of $O(K N^4)$.
    - Optional gauge-safe determinant log-weights (`use_det_weights`, default `false`): adds zero-mean centered per-state log-weights $\tilde{w}_{s,k} = w_{s,k} - \frac{1}{K}\sum_m w_{s,m}$ inside `logsumexp` (zero spatial derivative, exact VJP $\partial \ln|\Psi_s|/\partial w_{s,k} = \alpha_{s,k} - 1/K$, orthogonal to the global scale gauge).
@@ -103,6 +103,10 @@ hist = trainer.run(1000)
 ```
 
 ### CUDA walker scheduling
+
+The default QK64/V64 model uses fused shared-memory attention forward and backward for up to 64 electrons when the device has sufficient shared memory. Larger systems retain the general path. The compact first-layer Forward Laplacian supports QK64 with four heads, dense-V updates and no output projection.
+
+When resuming an older checkpoint, explicitly match its `qk_dim`, `attn_mode` and `lowrank_rank`. The old defaults were `8`, `dense_q` and `16`, respectively.
 
 Older native configuration dumps used `[]` for an automatic dense-step schedule. To restore a checkpoint created with that convention, remove `network.nodusformer.dense_steps` or set it to `null`. New configurations use `[]` for zero dense-query layers.
 
