@@ -287,14 +287,31 @@ __device__ __forceinline__ void nf_rescale_derivs_dev(T r, T& s, T& ds, T& d2s) 
   }
 }
 
+__device__ __forceinline__ std::size_t nf_atom_feature_dim(const detail::GpuFeatureParams& fp) {
+  return fp.kind == 0 ? (fp.zora_features ? 8 : 4) : (fp.include_r_ae ? 7 : 6);
+}
+
+template <typename T>
+__device__ __forceinline__ T nf_zora_features(const detail::GpuFeatureParams& fp,
+                                             std::size_t atom, T r, T x, T y, T z, T* dst) {
+  const T scale = atom < 64 ? static_cast<T>(fp.z_scale[atom]) : T(1);
+  const T g = scale / (T(1) + scale * r);
+  dst[4] = nf_log1p(scale * r);
+  dst[5] = x * g;
+  dst[6] = y * g;
+  dst[7] = z * g;
+  return g;
+}
+
 template <typename T>
 __device__ __forceinline__ void nf_eval_1e_atom_5p_dev(const detail::GpuFeatureParams& fp,
+                                                       std::size_t atom,
                                                        const T u_val[3],
                                                        const T u_grad[3][3],
                                                        T& r_val_out,
                                                        T r_grad_out[3],
                                                        T& r_lap_out,
-                                                       T feat[5][7]) {
+                                                       T feat[5][8]) {
   const T r2 = u_val[0] * u_val[0] + u_val[1] * u_val[1] + u_val[2] * u_val[2];
   const T r = nf_sqrt(r2);
   r_val_out = r;
@@ -361,6 +378,30 @@ __device__ __forceinline__ void nf_eval_1e_atom_5p_dev(const detail::GpuFeatureP
         feat[2][1 + a] = gu1 * s + u_val[a] * gs1;
         feat[3][1 + a] = gu2 * s + u_val[a] * gs2;
         feat[4][1 + a] = u_val[a] * lap_s + T(2) * (gu0 * gs0 + gu1 * gs1 + gu2 * gs2);
+      }
+    }
+    if (fp.zora_features) {
+      // g = d log(1 + Z r) / dr. Keep the metric-weighted distance derivatives.
+      const T g = nf_zora_features(fp, atom, r, u_val[0], u_val[1], u_val[2], feat[0]);
+      const T dg = -g * g;
+      T grad_r_sq = T(0);
+#pragma unroll
+      for (int d = 0; d < 3; ++d) {
+        feat[1 + d][4] = g * r_grad_out[d];
+        grad_r_sq += r_grad_out[d] * r_grad_out[d];
+      }
+      feat[4][4] = g * r_lap_out + dg * grad_r_sq;
+      const T lap_g = dg * r_lap_out + T(2) * g * g * g * grad_r_sq;
+#pragma unroll
+      for (int a = 0; a < 3; ++a) {
+        T cross = T(0);
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+          const T grad_g = dg * r_grad_out[d];
+          feat[1 + d][5 + a] = u_grad[d][a] * g + u_val[a] * grad_g;
+          cross += u_grad[d][a] * grad_g;
+        }
+        feat[4][5 + a] = u_val[a] * lap_g + T(2) * cross;
       }
     }
     return;
@@ -827,7 +868,7 @@ __global__ void build_1e_feat_and_rae_primal_kernel(std::size_t B_c,
 
   const T* ri = d_R + bi * 3;
   const T rix = ri[0], riy = ri[1], riz = ri[2];
-  const std::size_t stride_a = (fp.kind == 0) ? 4 : (fp.include_r_ae ? 7 : 6);
+  const std::size_t stride_a = nf_atom_feature_dim(fp);
   for (std::size_t I = 0; I < na; ++I) {
     const T* aI = d_atoms + I * 3;
     const T ux = rix - aI[0];
@@ -850,6 +891,7 @@ __global__ void build_1e_feat_and_rae_primal_kernel(std::size_t B_c,
         dst[2] = uy * s;
         dst[3] = uz * s;
       }
+      if (fp.zora_features) nf_zora_features(fp, I, r, ux, uy, uz, dst);
     } else {
       constexpr T k2Pi = static_cast<T>(kTwoPiNf);
       T s_frac[3];
@@ -937,7 +979,7 @@ __global__ void build_1e_feat_with_spin_primal_kernel(std::size_t B_c,
   T* dst_row = feat_out + bi * d_in;
   dst_row[d1] = spins[i];
 
-  const std::size_t stride_a = (fp.kind == 0) ? 4 : (fp.include_r_ae ? 7 : 6);
+  const std::size_t stride_a = nf_atom_feature_dim(fp);
   for (std::size_t I = 0; I < na; ++I) {
     const std::size_t idx = bi * na + I;
     const T ux = ae[idx * 3 + 0];
@@ -959,6 +1001,7 @@ __global__ void build_1e_feat_with_spin_primal_kernel(std::size_t B_c,
         dst[2] = uy * s;
         dst[3] = uz * s;
       }
+      if (fp.zora_features) nf_zora_features(fp, I, r, ux, uy, uz, dst);
     } else {
       constexpr T k2Pi = static_cast<T>(kTwoPiNf);
       T s_frac[3];
@@ -2785,13 +2828,13 @@ __global__ void build_1e_feat_with_spin_5p_jet_kernel(std::size_t B_c,
     }
   }
 
-  const std::size_t atom_feat_dim = (fp.kind == 0) ? 4 : (fp.include_r_ae ? 7 : 6);
+  const std::size_t atom_feat_dim = nf_atom_feature_dim(fp);
   for (std::size_t I = first_atom; I < (FirstOrder ? first_atom + 1 : na); ++I) {
     const T* aI = atoms + I * 3;
     const T u_val[3] = {ri[0] - aI[0], ri[1] - aI[1], ri[2] - aI[2]};
     T r_val = T(0), r_grad[3]{T(0), T(0), T(0)}, r_lap = T(0);
-    T f5[5][7];
-    nf_eval_1e_atom_5p_dev<T>(fp, u_val, u_grad, r_val, r_grad, r_lap, f5);
+    T f5[5][8];
+    nf_eval_1e_atom_5p_dev<T>(fp, I, u_val, u_grad, r_val, r_grad, r_lap, f5);
 
     if constexpr (FirstOrder) {
       for (int a = 0; a < 3; ++a) ae_primal[(bi * na + I) * 3 + a] = u_val[a];
@@ -8330,7 +8373,7 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
       lay_.active_spin_offsets[0] == 0 && n_tiles_iso <= 65535 &&
       ((16 * na + 4 * k_tot * rank) * sizeof(T) <= def_smem);
   const bool use_fast_coord_vjp =
-      fast_obc && fast_iso_orb && ((7 * ne) * sizeof(T) + 256 <= def_smem);
+      fast_obc && !fp.zora_features && fast_iso_orb && ((7 * ne) * sizeof(T) + 256 <= def_smem);
   const bool fuse_simple_ee_in_coord =
       use_fast_coord_vjp && (lay_.jas_spec.kind == net::JastrowKind::kSimpleEE) &&
       !lay_.jas_spec.pbc_enabled;

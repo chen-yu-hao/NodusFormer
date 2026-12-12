@@ -2066,6 +2066,14 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
   small_base.jastrow = JastrowKind::kSimpleEE;
   small_base.feature_layer.rescale_inputs = true;
 
+  // Different nuclear charges exercise the eight-column ZORA stride and per-atom scales.
+  {
+    auto zora = small_base;
+    zora.feature_layer.zora_features = true;
+    verify_multiref_case<double>(ctx, h2o, zora, 6, 1e-12, 1e-11, "H2O-ZORA-features-F64");
+    verify_multiref_case<float>(ctx, h2o, zora, 6, 2e-4, 3e-3, "H2O-ZORA-features-F32");
+  }
+
   // 11a) H2O (closed-shell): dense_v, dense_v+all, hybrid+all, hybrid(1 dense), dense_q+all, L0-only W_o
   {
     NodusFormerConfig c_dv = small_base;

@@ -6829,7 +6829,8 @@ void eval_single_electron_batch_impl(
   const bool unstable_v = std::is_same_v<T, float> && cfg.attn_mode == "dense_v" && 2 * rank >= ne;
   const bool prefer_full = (dense && *dense) ? *dense == '1'
                                             : prefer_full_forward<T>(ctx.props(), cfg, B, total_moves);
-  if (!smem_fits || unstable_small || unstable_v || prefer_full) {
+  // Incremental feature kernels use a four-column stride per atom. ZORA needs eight.
+  if (lay.feat_spec.cfg.zora_features || !smem_fits || unstable_small || unstable_v || prefer_full) {
     stats.se_fallback_moves += total_moves;
     DeviceArena& fb_arena = ctx.arena();
     constexpr std::size_t kFbChunk = 4096;
