@@ -15808,12 +15808,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
         detail_tc::pack_y_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128, 0,
                                                 ctx.stream()>>>(B_c, ne, ns_c, s0_c, y_val_lap,
                                                                 y_ch);
-        if (n_olr != 64 ||
-            !linear_tc_c256<float>(ctx, B_c * 2 * ns_c, n_olr, y_ch, w_c, n_olr, p_ch_vl)) {
-          blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
-                            B_c * 2 * ns_c, n_olr, 256, 1.0f, y_ch, 256, w_c, n_olr, 0.0f, p_ch_vl,
-                            n_olr);
-        }
+        project_jet_planes(ctx, B_c, 2 * ns_c, y_ch, w_c, p_ch_vl, 256, n_olr);
         detail_tc::scatter_p_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128,
                                                    0, ctx.stream()>>>(
             B_c, D, ns_c, n_olr, p_ch_vl, b_c, p_raw_tm_out + s0_c * B_c * n_pl * n_olr);
