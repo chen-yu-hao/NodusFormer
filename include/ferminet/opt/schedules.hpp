@@ -47,6 +47,7 @@ enum class DampingMode {
   Spectral,
   Variance,
   Adaptive,
+  DofBudget,
 };
 
 struct DampingConfig {
@@ -57,7 +58,8 @@ struct DampingConfig {
   double damping_decay = 0.0;
   double damping_delay = 10000.0;
   double spectral_scale = 1.0e-3;
-  double var_ema_decay = 0.95;  ///< Used by `DampingMode::Adaptive` (EK-SPRING)
+  double var_ema_decay = 0.95;    ///< Used by `DampingMode::Adaptive` and `DampingMode::DofBudget`
+  double thermal_budget = 0.08;   ///< Dimensionless thermal DOF budget `kappa_th` for `DampingMode::DofBudget`
 };
 
 /// Persistent running variance state for `DampingMode::Adaptive` (`ekspring.py:1084-1133`).
@@ -66,6 +68,13 @@ struct AdaptiveVarState {
   double ref_energy_var = 0.0;
   bool initialized = false;
 };
+
+/// Compute shock-proof lower-envelope variance brake `sqrt(clamp(ema_var / ref_var, 1, 1e4)) >= 1.0`,
+/// updating `adaptive_state` in-place. Shared by `DampingMode::Adaptive` and `DampingMode::DofBudget`.
+double compute_adaptive_var_brake(const DampingConfig& cfg,
+                                  std::int64_t step,
+                                  double energy_variance,
+                                  AdaptiveVarState* adaptive_state) noexcept;
 
 /// Evaluate damping `lambda_t` according to `cfg.mode` (`preconditioners.py:375-413`,
 /// `spring.py:569-572`, `ekspring.py:1084-1133`).

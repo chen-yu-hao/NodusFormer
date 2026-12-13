@@ -1447,21 +1447,61 @@ void test_config_checkpoint_and_stats() {
     REQUIRE_TRUE(rcfg2.mcmc.restore_burn_in == 40 && rcfg2.optim.restore_warmup_steps == 12,
                  "restore_burn_in and restore_warmup_steps JSON round-trip");
 
-    // EK-SPRING v2 keys (momentum gain mode, anti-windup, cov warmup, momentum schedule) round-trip:
+    // EK-SPRING v2/v3 keys round-trip via JSON & CLI:
     rcfg.apply_cli_override("optim.ekspring.momentum_gain_mode=calibrated");
     rcfg.apply_cli_override("optim.ekspring.anti_windup_factor=0.75");
     rcfg.apply_cli_override("optim.ekspring.cov_warmup_steps=17");
     rcfg.apply_cli_override("optim.ekspring.momentum_init=0.35");
     rcfg.apply_cli_override("optim.ekspring.momentum_warmup=123");
     rcfg.apply_cli_override("optim.ekspring.norm_constraint_anneal_steps=4567");
+    rcfg.apply_cli_override("optim.ekspring.damping_mode=dof_budget");
+    rcfg.apply_cli_override("optim.ekspring.damping_thermal_budget=0.10");
+    rcfg.apply_cli_override("optim.ekspring.kaczmarz_comp_cap=0.6");
+    rcfg.apply_cli_override("optim.ekspring.damping_decay=0.5");
+    rcfg.apply_cli_override("optim.ekspring.damping_delay=25000");
+    rcfg.apply_cli_override("optim.ekspring.damping_max=50.0");
+    rcfg.apply_cli_override("optim.ekspring.ekfac_ema_decay=0.97");
+    rcfg.apply_cli_override("optim.ekspring.alpha_mode=cosine");
+    rcfg.apply_cli_override("optim.ekspring.alpha_min=0.08");
+    rcfg.apply_cli_override("optim.ekspring.alpha_decay=0.75");
+    rcfg.apply_cli_override("optim.ekspring.alpha_delay=12000");
     const auto rcfg3 = FermiNetConfig::from_json(rcfg.to_json());
     REQUIRE_TRUE(rcfg3.optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated &&
                      rcfg3.optim.ekspring.anti_windup_factor == 0.75 &&
                      rcfg3.optim.ekspring.cov_warmup_steps == 17 &&
                      rcfg3.optim.ekspring.momentum.mu_init == 0.35 &&
                      rcfg3.optim.ekspring.momentum.warmup_steps == 123 &&
-                     rcfg3.optim.ekspring.norm_anneal.anneal_steps == 4567,
-                 "EK-SPRING v2 momentum/cov-warmup keys JSON round-trip");
+                     rcfg3.optim.ekspring.norm_anneal.anneal_steps == 4567 &&
+                     rcfg3.optim.ekspring.damping.mode == DampingMode::DofBudget &&
+                     std::abs(rcfg3.optim.ekspring.damping.thermal_budget - 0.10) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.kaczmarz_comp_cap - 0.6) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.damping.damping_decay - 0.5) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.damping.damping_delay - 25000.0) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.damping.damping_max - 50.0) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.ekfac_ema_decay - 0.97) < 1e-12 &&
+                     rcfg3.optim.ekspring.alpha.mode == AlphaScheduleMode::Cosine &&
+                     std::abs(rcfg3.optim.ekspring.alpha.alpha_min - 0.08) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.alpha.alpha_decay - 0.75) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.alpha.alpha_delay - 12000.0) < 1e-12,
+                 "EK-SPRING v2/v3 keys JSON round-trip");
+
+    rcfg.apply_cli_override("optim.ekspring.momentum_gain_mode=res_kacz");
+    const auto rcfg4 = FermiNetConfig::from_json(rcfg.to_json());
+    REQUIRE_TRUE(rcfg4.optim.ekspring.momentum_gain_mode == MomentumGainMode::ResidualCompensated,
+                 "EK-SPRING v3 res_kacz alias & JSON round-trip");
+
+    // Validation catches bad v3 config bounds:
+    FermiNetConfig bad_v3 = presets::make_ch4();
+    bad_v3.optim.optimizer = "ekspring";
+    bad_v3.optim.ekspring.kaczmarz_comp_cap = 1.0;
+    bool rejected_cap = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_cap = true; }
+    REQUIRE_TRUE(rejected_cap, "validate() must reject kaczmarz_comp_cap >= 1.0");
+    bad_v3.optim.ekspring.kaczmarz_comp_cap = 0.5;
+    bad_v3.optim.ekspring.damping.thermal_budget = 0.0;
+    bool rejected_tb = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_tb = true; }
+    REQUIRE_TRUE(rejected_tb, "validate() must reject thermal_budget <= 0 in dof_budget mode");
 
     // Streaming `.npy` appender +CsvStatsWriter:
     const std::string npy_stream = tmp_dir + "/energy_matrix.npy";
@@ -1738,6 +1778,290 @@ void test_npy_and_npz_hardening() {
                "JSON escape round-trip preserves control chars & UTF-8");
 }
 
+void test_ekspring_v3_universal() {
+  // Verify universal v3 defaults:
+  {
+    EkSpringConfig dcfg;
+    REQUIRE_TRUE(dcfg.ekfac_mode == EkfacMode::Raw && !dcfg.use_pi_damping &&
+                     dcfg.momentum_gain_mode == MomentumGainMode::ResidualCompensated &&
+                     dcfg.damping.mode == DampingMode::DofBudget &&
+                     std::abs(dcfg.damping.thermal_budget - 0.08) < 1e-12 &&
+                     std::abs(dcfg.damping.damping_min - 1.0e-5) < 1e-15 &&
+                     std::abs(dcfg.kaczmarz_comp_cap - 0.5) < 1e-12,
+                 "EK-SPRING v3 universal default config check");
+  }
+
+  // 1. Exact spectral DC gain on nullspace, matched signal, stiff cross-layer spike, and
+  //    antisymmetric mode across low-d_eff (P=32, r=16), moderate-d_eff (P=256, r=32),
+  //    high-alpha (alpha=0.8 centering-null bias check), and complex r=16!
+  auto run_spectral_check = [](std::size_t P, std::size_t r, double alpha, bool is_complex,
+                               const char* label) {
+    std::vector<ParamBlockMeta> blks(1);
+    blks[0].name = "diag";
+    blks[0].kfac_type = ParamBlockType::Diagonal;
+    blks[0].offset = 0;
+    blks[0].size = P;
+
+    EkSpringConfig cfg;
+    cfg.subsample_size = r;
+    cfg.alpha.alpha = alpha;
+    cfg.momentum = {0.92, 0.92, 0};
+    cfg.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+    cfg.kaczmarz_comp_cap = 0.5;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = false;
+    cfg.use_ekfac = true;
+    cfg.ekfac_ema_decay = 0.95;
+    cfg.damping = {1.0e-3, DampingMode::Fixed, 1e-5, 100.0, 0.0, 10000.0, 1e-3, 0.95, 0.08};
+    cfg.trust_region_mode = TrustRegionMetric::None;
+    cfg.use_oos_trust_region = false;
+    cfg.use_geodesic = false;
+    cfg.lr = {1.0e-6, 0.0, 10000.0};
+
+    EkSpringOptimizer opt(cfg, blks, P);
+    // Warm up eigenbasis once:
+    opt.estimator().begin_batch();
+    std::vector<double> ones(P, 1.0);
+    opt.estimator().accumulate_diagonal(0, ones.data(), nullptr, P);
+
+    // Coordinate roles:
+    //   j = 0: nullspace (O[:,0] == 0, f=0, d_ek=0)
+    //   j = 1: weak mode (f = 0.05 * lam)
+    //   j = 2..5: matched physical modes (f = 1.0 >> lam, d_ek ~ 0.999)
+    //   j = 6..25 (20 dims): stiff coupled spike (all share identical score -> eig = 20x diag!)
+    //   j = 26, 27: antisymmetric pair (O[:,27] = -O[:,26] => symmetric (e26+e27)/sqrt(2) has sigma^2=0, d_ek~1)
+    //   j >= 28: bulk physical modes (f = 0.25)
+    std::vector<double> f_diag(P, 0.25);
+    f_diag[0] = 0.0;
+    f_diag[1] = 5.0e-5;
+    for (std::size_t j = 2; j <= 5 && j < P; ++j) f_diag[j] = 1.0;
+    for (std::size_t j = 6; j < std::min<std::size_t>(26, P); ++j) f_diag[j] = 0.5;
+    if (P > 27) {
+      f_diag[26] = 1.0;
+      f_diag[27] = 1.0;
+    }
+
+    // Constant gradient along each test mode (using symmetric g[26]=g[27] to probe antisymmetric null mode):
+    std::vector<double> g_const(P, 0.0);
+    g_const[0] = 0.01;
+    g_const[1] = 0.01;
+    for (std::size_t j = 2; j <= 5 && j < P; ++j) g_const[j] = 0.1;
+    for (std::size_t j = 6; j < std::min<std::size_t>(26, P); ++j) g_const[j] = 0.1;
+    if (P > 27) {
+      g_const[26] = 0.1;
+      g_const[27] = 0.1;
+    }
+
+    std::vector<double> th(P, 0.0);
+    core::PCG64 rng(7777 + P + static_cast<std::size_t>(alpha * 100));
+    core::Tensor<double> O_re({r, P}, true);
+    core::Tensor<double> O_im({is_complex ? r : 0, is_complex ? P : 0}, true);
+
+    std::vector<double> vel_avg(P, 0.0);
+    const int n_steps = 450;
+    const int n_avg_start = 250;
+    for (int it = 0; it < n_steps; ++it) {
+      auto fill_O = [&](core::MatrixView<double> M) {
+        const double inv_split = is_complex ? std::sqrt(0.5) : 1.0;
+        for (std::size_t i = 0; i < r; ++i) {
+          double* row = M.row_ptr(i);
+          row[0] = 0.0;
+          row[1] = rng.normal() * (std::sqrt(f_diag[1]) * inv_split);
+          for (std::size_t j = 2; j <= 5 && j < P; ++j) {
+            row[j] = rng.normal() * (std::sqrt(f_diag[j]) * inv_split);
+          }
+          const double spike_z = rng.normal() * (std::sqrt(0.5) * inv_split);
+          for (std::size_t j = 6; j < std::min<std::size_t>(26, P); ++j) {
+            row[j] = spike_z;
+          }
+          if (P > 27) {
+            const double anti_z = rng.normal() * inv_split;
+            row[26] = anti_z;
+            row[27] = -anti_z;
+          }
+          for (std::size_t j = 28; j < P; ++j) {
+            row[j] = rng.normal() * (std::sqrt(f_diag[j]) * inv_split);
+          }
+        }
+      };
+      fill_O(O_re.matrix_view());
+      if (is_complex) fill_O(O_im.matrix_view());
+      opt.step_from_subsample(th.data(), g_const.data(), O_re.matrix_view(),
+                              is_complex ? O_im.matrix_view() : core::ConstMatrixView{},
+                              4096, it == 0, -10.0, 0.1);
+      if (it >= n_avg_start) {
+        for (std::size_t j = 0; j < P; ++j) vel_avg[j] += opt.state().velocity[j];
+      }
+    }
+    const double inv_n = 1.0 / static_cast<double>(n_steps - n_avg_start);
+    for (double& v : vel_avg) v *= inv_n;
+
+    const double lam = 1.0e-3;
+    const double g_scale = is_complex ? 0.5 : 1.0;
+    const double h_null = vel_avg[0] * lam / (g_scale * g_const[0]);
+    const double h_weak = vel_avg[1] * (f_diag[1] + lam) / (g_scale * g_const[1]);
+    double h_match = 0.0;
+    for (std::size_t j = 2; j <= 5; ++j) {
+      h_match += vel_avg[j] * (f_diag[j] + lam) / (g_scale * g_const[j]);
+    }
+    h_match /= 4.0;
+    double h_spike = 0.0;
+    for (std::size_t j = 6; j < 26; ++j) {
+      h_spike += vel_avg[j] * (f_diag[j] + lam) / (g_scale * g_const[j]);
+    }
+    h_spike /= 20.0;
+    const double h_anti = 0.5 * (vel_avg[26] + vel_avg[27]) * (f_diag[26] + lam) / (g_scale * g_const[26]);
+
+    std::printf("  [EK-SPRING v3 %s] H_DC: null=%.4f weak=%.4f match=%.4f spike=%.4f anti=%.4f\n",
+                label, h_null, h_weak, h_match, h_spike, h_anti);
+    REQUIRE_NEAR(h_null, 1.0, 1.0e-4, "v3 ResKacz exact unit nullspace gain H_DC(0)=1");
+    REQUIRE_TRUE(h_weak > 0.90 && h_weak < 1.12, "v3 ResKacz weak-mode gain ~1.0");
+    REQUIRE_TRUE(h_match > 0.85 && h_match < 1.15, "v3 ResKacz matched physical-mode gain ~1.0");
+    REQUIRE_TRUE(h_spike > 0.01 && h_spike < 0.45, "v3 ResKacz damps 20x cross-layer spike");
+    REQUIRE_TRUE(std::isfinite(h_anti) && h_anti > 0.95 && h_anti < 2.25,
+                 "v3 ResKacz antisymmetric mode unconditionally bounded <= 1/(1-eta_c)");
+  };
+
+  run_spectral_check(32, 16, 0.20, false, "low-deff P=32,r=16,a=0.2");
+  run_spectral_check(256, 32, 0.20, false, "mod-deff P=256,r=32,a=0.2");
+  run_spectral_check(256, 32, 0.80, false, "high-alpha P=256,r=32,a=0.8");
+  run_spectral_check(32, 16, 0.20, true, "complex P=32,r=16,a=0.2");
+
+  // Edge case: r = 1 must stay finite with c_comp = 0:
+  {
+    const std::size_t P = 16;
+    std::vector<ParamBlockMeta> blks(1);
+    blks[0].name = "diag";
+    blks[0].kfac_type = ParamBlockType::Diagonal;
+    blks[0].size = P;
+    EkSpringConfig cfg;
+    cfg.subsample_size = 1;
+    cfg.use_geodesic = false;
+    cfg.use_oos_trust_region = false;
+    EkSpringOptimizer opt(cfg, blks, P);
+    std::vector<double> th(P, 0.0), g(P, 0.1);
+    core::Tensor<double> O1({1, P}, false);
+    for (std::size_t j = 0; j < P; ++j) O1(0, j) = 0.2 * static_cast<double>(j + 1);
+    for (int s = 0; s < 3; ++s) {
+      const auto st = opt.step_from_subsample(th.data(), g.data(), O1.matrix_view(), {}, 64, false, -1.0, 0.1);
+      REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm), "v3 r=1 finite");
+    }
+  }
+
+  // 2. Gauge-mode invariance: 60x uncentered kfac_diag inflation must have ZERO effect on v3!
+  {
+    FiveBlockSyntheticWavefunction wf_a(false, 5151);
+    FiveBlockSyntheticWavefunction wf_b(false, 5151);
+    const std::size_t P = wf_a.num_params();
+    const std::size_t B = 16, r = 8;
+    core::PCG64 rng(8888);
+    core::Tensor<double> O_sub({r, P}, false);
+    std::vector<double> grad(P);
+    rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.15);
+    rng.fill_normal(grad.data(), P, 0.0, 0.05);
+    std::vector<double> pa(P), pb(P);
+    wf_a.get_params(pa.data());
+    wf_b.get_params(pb.data());
+
+    EkSpringConfig cfg;  // v3 defaults: Raw + use_pi_damping=false + ResidualCompensated + DofBudget
+    cfg.subsample_size = r;
+    cfg.use_geodesic = false;
+    cfg.use_oos_trust_region = false;
+    EkSpringOptimizer opt_a(cfg, wf_a.param_blocks(), P, pa.data());
+    EkSpringOptimizer opt_b(cfg, wf_b.param_blocks(), P, pb.data());
+    // Populate identical eigenbases first:
+    opt_a.step_from_subsample(pa.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2);
+    opt_b.step_from_subsample(pb.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2);
+    // Inject 60x gauge inflation into opt_b.state().kfac_diag (with skip_eigen_refresh=true):
+    for (std::size_t j = 0; j < P; ++j) opt_b.state().kfac_diag[j] = 60.0 * opt_b.state().kfac_diag[j] + 10.0;
+    for (int s = 0; s < 3; ++s) {
+      opt_a.step_from_subsample(pa.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2,
+                                nullptr, nullptr, nullptr, true);
+      opt_b.step_from_subsample(pb.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2,
+                                nullptr, nullptr, nullptr, true);
+    }
+    const double gauge_err = max_abs_diff(pa.data(), pb.data(), P);
+    const double vel_err = max_abs_diff(opt_a.state().velocity.data(), opt_b.state().velocity.data(), P);
+    std::printf("  [EK-SPRING v3 Gauge]    60x kfac_diag spike invariance: params=%.3e | vel=%.3e\n",
+                gauge_err, vel_err);
+    REQUIRE_TRUE(gauge_err == 0.0 && vel_err == 0.0,
+                 "v3 Raw + no_pi must be bit-identical under 60x kfac_diag gauge inflation");
+  }
+
+  // 3. DofBudget scale invariance (O -> 10*O => dof_damping -> 100x) + rapid cold-start ramp +
+  //    var_brake non-cancellation (verifier #15 Bug #1)!
+  {
+    const std::size_t P = 512, r = 32, B = 64;
+    std::vector<ParamBlockMeta> blks(1);
+    blks[0].name = "diag";
+    blks[0].kfac_type = ParamBlockType::Diagonal;
+    blks[0].size = P;
+
+    EkSpringConfig cfg;
+    cfg.subsample_size = r;
+    cfg.lr = {0.05, 0.0, 100000.0};
+    cfg.damping = {1.0e-3, DampingMode::DofBudget, 1.0e-6, 1000.0, 0.0, 10000.0, 1.0e-3, 0.90, 0.08};
+    cfg.use_geodesic = false;
+    cfg.use_oos_trust_region = false;
+    cfg.trust_region_mode = TrustRegionMetric::None;
+    cfg.ekfac_ema_decay = 0.5;  // fast convergence of ekfac_hat for clean scale test
+
+    // Power-law spectrum O_j ~ j^(-1.15) => f_j ~ j^(-2.3):
+    core::PCG64 rng(2026);
+    core::Tensor<double> O1({r, P}, false), O10({r, P}, false);
+    for (std::size_t i = 0; i < r; ++i) {
+      for (std::size_t j = 0; j < P; ++j) {
+        const double scale = 2.0 * std::pow(static_cast<double>(j + 1), -1.15);
+        const double z = rng.normal() * scale;
+        O1(i, j) = z;
+        O10(i, j) = 10.0 * z;
+      }
+    }
+    std::vector<double> g(P, 1.0e-3), th1(P, 0.0), th10(P, 0.0);
+    EkSpringOptimizer opt1(cfg, blks, P), opt10(cfg, blks, P);
+    // Start opt10 at 100x larger initial damping? No — start BOTH at exact same 1e-3 to test
+    // BOTH cold-start tracking AND scale invariance!
+    OptimizerStepStats st1{}, st10{};
+    for (int s = 0; s < 50; ++s) {
+      st1 = opt1.step_from_subsample(th1.data(), g.data(), O1.matrix_view(), {}, B, false, -5.0, 1.0);
+      st10 = opt10.step_from_subsample(th10.data(), g.data(), O10.matrix_view(), {}, B, false, -5.0, 1.0);
+    }
+    const double d_target = std::min(0.08 * static_cast<double>(B) / 0.05, 0.5 * static_cast<double>(P));
+    const double ratio_lam = opt10.state().dof_damping / opt1.state().dof_damping;
+    std::printf("  [EK-SPRING v3 DofBudget] lam1=%.4e (deff=%.1f) | lam10=%.4e (deff=%.1f) | target=%.1f | ratio=%.2f\n",
+                opt1.state().dof_damping, opt1.state().last_deff,
+                opt10.state().dof_damping, opt10.state().last_deff, d_target, ratio_lam);
+    REQUIRE_TRUE(std::abs(opt1.state().last_deff - d_target) / d_target < 0.05,
+                 "DofBudget must track d_target within 5%");
+    REQUIRE_TRUE(std::abs(opt10.state().last_deff - d_target) / d_target < 0.05,
+                 "DofBudget (10x scores) must track d_target within 5%");
+    REQUIRE_TRUE(ratio_lam > 95.0 && ratio_lam < 105.0,
+                 "DofBudget scale invariance: 10x scores => 100x dof_damping");
+
+    // Verify var_brake non-cancellation on a 100x variance spike:
+    const double base_dof_pre = opt1.state().dof_damping;
+    OptimizerStepStats st_spike{};
+    for (int s = 0; s < 40; ++s) {
+      st_spike = opt1.step_from_subsample(th1.data(), g.data(), O1.matrix_view(), {}, B, false, -5.0, 100.0);
+    }
+    const double base_dof_during = opt1.state().dof_damping;
+    std::printf("  [EK-SPRING v3 Brake]    pre_dof=%.4e | during_dof=%.4e | braked_lam=%.4e (%.2fx)\n",
+                base_dof_pre, base_dof_during, st_spike.damping, st_spike.damping / base_dof_pre);
+    REQUIRE_TRUE(std::abs(base_dof_during - base_dof_pre) / base_dof_pre < 0.02,
+                 "var_brake must NOT erode unbraked dof_damping during variance spikes");
+    REQUIRE_TRUE(st_spike.damping > 8.5 * base_dof_pre,
+                 "var_brake (~10x on 100x var spike) must stay engaged without cancellation");
+
+    // Verify clean recovery once variance returns to 1.0:
+    OptimizerStepStats st_rec{};
+    for (int s = 0; s < 80; ++s) {
+      st_rec = opt1.step_from_subsample(th1.data(), g.data(), O1.matrix_view(), {}, B, false, -5.0, 1.0);
+    }
+    REQUIRE_TRUE(std::abs(st_rec.damping - base_dof_pre) / base_dof_pre < 0.15,
+                 "DofBudget damping must recover cleanly after variance spike subsides");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1763,6 +2087,9 @@ int main() {
 
   test_ekspring_traps_and_sign_invariance();
   std::printf("[PASS] 7. EK-SPRING Traps A/B/C, +/-1 eigenbasis sign-flip invariance & geodesic\n");
+
+  test_ekspring_v3_universal();
+  std::printf("[PASS] 7b. EK-SPRING v3 universal (ResKacz spectral DC, 60x gauge, DofBudget scale & brake)\n");
 
   test_config_checkpoint_and_stats();
   test_npy_and_npz_hardening();

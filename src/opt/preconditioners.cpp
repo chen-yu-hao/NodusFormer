@@ -519,6 +519,33 @@ void solve_multi_from_factor(const SpdFactor& factor,
   }
 }
 
+double trace_inv_from_factor(const SpdFactor& factor) {
+  const std::size_t n = factor.n;
+  if (n == 0) return 0.0;
+  if (factor.used_cholesky) {
+    std::vector<double> X(n * n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+      X[i * n + i] = 1.0;
+    }
+    const int ni = static_cast<int>(n);
+    cblas_dtrsm(CblasRowMajor, CblasLeft, CblasLower, CblasNoTrans, CblasNonUnit,
+                ni, ni, 1.0, factor.chol_lower.data(), ni, X.data(), ni);
+    double sum_sq = 0.0;
+    for (std::size_t r = 0; r < n; ++r) {
+      const double* row = X.data() + r * n;
+      for (std::size_t c = 0; c <= r; ++c) {
+        sum_sq += row[c] * row[c];
+      }
+    }
+    return std::isfinite(sum_sq) ? sum_sq : 0.0;
+  }
+  double tr = 0.0;
+  for (std::size_t i = 0; i < n && i < factor.inv_eigs.size(); ++i) {
+    tr += factor.inv_eigs[i];
+  }
+  return std::isfinite(tr) ? tr : 0.0;
+}
+
 void build_gauge_lock_cache_from_projections_into(std::size_t m_rows,
                                                   std::size_t p_cols,
                                                   const double* d_inv_sqrt,

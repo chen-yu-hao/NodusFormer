@@ -3294,6 +3294,17 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     core::Tensor<double> es({1}, false);
     es[0] = static_cast<double>(st.ekfac_step);
     p.opt_tensors["ekspring_ekfac_step"] = std::move(es);
+    core::Tensor<double> ld({1}, false);
+    ld[0] = st.last_deff;
+    p.opt_tensors["ekspring_last_deff"] = std::move(ld);
+    core::Tensor<double> dd({1}, false);
+    dd[0] = st.dof_damping;
+    p.opt_tensors["ekspring_dof_damping"] = std::move(dd);
+    core::Tensor<double> av({3}, false);
+    av[0] = st.adaptive_var.ema_energy_var;
+    av[1] = st.adaptive_var.ref_energy_var;
+    av[2] = st.adaptive_var.initialized ? 1.0 : 0.0;
+    p.opt_tensors["ekspring_adaptive_var"] = std::move(av);
     if (opt_type_ == "adam_ekspring") {
       const auto ast = ekspring_->download_progressive_adam_state(ctx_);
       put("adam_ek_mu", ast.mu);
@@ -3420,6 +3431,20 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       if (auto it = p.opt_tensors.find("ekspring_ekfac_step");
           it != p.opt_tensors.end() && it->second.size() == 1) {
         st.ekfac_step = static_cast<std::int64_t>(it->second[0]);
+      }
+      if (auto it = p.opt_tensors.find("ekspring_last_deff");
+          it != p.opt_tensors.end() && it->second.size() == 1) {
+        st.last_deff = it->second[0];
+      }
+      if (auto it = p.opt_tensors.find("ekspring_dof_damping");
+          it != p.opt_tensors.end() && it->second.size() == 1) {
+        st.dof_damping = it->second[0];
+      }
+      if (auto it = p.opt_tensors.find("ekspring_adaptive_var");
+          it != p.opt_tensors.end() && it->second.size() >= 3) {
+        st.adaptive_var.ema_energy_var = it->second[0];
+        st.adaptive_var.ref_energy_var = it->second[1];
+        st.adaptive_var.initialized = (it->second[2] > 0.5);
       }
       st.step = opt_step;
       ekspring_->upload_state(ctx_, st);

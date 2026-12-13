@@ -193,6 +193,55 @@ void test_checkpoint_continuity() {
         "cross-restore warmup step failed (step=%lld, E=%.6f)",
         static_cast<long long>(cross.current_step()), cross_s.energy);
 
+  // Same-optimizer EK-SPRING v3 checkpoint save/restore parity + legacy v2 backward compatibility:
+  {
+    const std::string v3_dir = (std::filesystem::temp_directory_path() / "ferminet_e2e_ckpt_ekv3").string();
+    std::filesystem::remove_all(v3_dir);
+    auto cv3 = small_config("he", 64, "ekspring");
+    cv3.optim.lr = {0.02, 1.0, 1000.0};
+    cv3.optim.ekspring.subsample_size = 16;
+    cv3.optim.ekspring.use_geodesic = false;
+    cv3.optim.ekspring.use_oos_trust_region = false;
+    cv3.sync_subconfigs();
+
+    train::Trainer eka(cv3, quiet_opts(31));
+    eka.burn_in(10);
+    eka.run(5);
+    const std::string v3_path = eka.save_checkpoint(v3_dir);
+    const auto v3_next_a = eka.step();
+
+    auto cv3_r = cv3;
+    cv3_r.log.restore_path = v3_dir;
+    train::Trainer ekb(cv3_r, quiet_opts(31));
+    ekb.initialize();
+    const auto v3_next_b = ekb.step();
+    CHECK(v3_next_b.finite && std::abs(v3_next_a.energy - v3_next_b.energy) < 1e-10,
+          "EK-SPRING v3 save/restore energy mismatch: %.10f vs %.10f",
+          v3_next_a.energy, v3_next_b.energy);
+
+    // Strip v3 scalar keys to simulate legacy v2 checkpoint and confirm clean initialization:
+    auto loaded = opt::load_checkpoint_npz(v3_path, 0, "ekspring");
+    CHECK(loaded.payload.opt_tensors.count("ekspring_last_deff") == 1 &&
+              loaded.payload.opt_tensors.count("ekspring_dof_damping") == 1 &&
+              loaded.payload.opt_tensors.count("ekspring_adaptive_var") == 1,
+          "EK-SPRING v3 checkpoint missing v3 state scalars");
+    loaded.payload.opt_tensors.erase("ekspring_last_deff");
+    loaded.payload.opt_tensors.erase("ekspring_dof_damping");
+    loaded.payload.opt_tensors.erase("ekspring_adaptive_var");
+    const std::string v2_dir = (std::filesystem::temp_directory_path() / "ferminet_e2e_ckpt_ekv2").string();
+    std::filesystem::remove_all(v2_dir);
+    opt::ensure_save_directory(v2_dir);
+    opt::save_checkpoint_npz(opt::format_checkpoint_filename(v2_dir, loaded.payload.step), loaded.payload);
+    auto cv2_r = cv3;
+    cv2_r.log.restore_path = v2_dir;
+    train::Trainer ekc(cv2_r, quiet_opts(31));
+    ekc.initialize();
+    const auto v2_next = ekc.step();
+    CHECK(v2_next.finite && ekc.current_step() == 6, "Legacy v2 checkpoint restore into v3 failed");
+    std::filesystem::remove_all(v3_dir);
+    std::filesystem::remove_all(v2_dir);
+  }
+
   // Verify `reset_if_nan` refreshes healthy snapshots beyond step 0 (does not rewind to step 0!):
   auto c4 = small_config("he", 64, "ekspring");
   c4.optim.reset_if_nan = true;

@@ -122,6 +122,10 @@ void solve_multi_from_factor(const SpdFactor& factor,
                              core::ConstMatrixView rhs,
                              core::MatrixView<double> x);
 
+/// Compute exact inverse trace `tr((G_sym + lambda * I)^{-1})` directly from `factor`
+/// (`||L^{-1}||_F^2` for Cholesky, `sum inv_eigs` for Eigh).
+double trace_inv_from_factor(const SpdFactor& factor);
+
 /// Cancellation-free rank-1 (real) or rank-2 (complex) Sherman-Morrison-Woodbury cache for locking
 /// the global log-norm gauge mode `gamma * M * M^T` (`rnc.py:151-352`).
 struct GaugeLockCache {

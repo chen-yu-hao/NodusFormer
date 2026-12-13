@@ -402,6 +402,18 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       optim.optimizer != "adam_ekspring") {
     throw std::invalid_argument("Unrecognized optim.optimizer: " + optim.optimizer);
   }
+  if (optim.optimizer == "ekspring" || optim.optimizer == "proximal_ekspring") {
+    const auto& ec = optim.ekspring;
+    if (ec.kaczmarz_comp_cap < 0.0 || ec.kaczmarz_comp_cap >= 1.0) {
+      throw std::invalid_argument("optim.ekspring.kaczmarz_comp_cap must be in [0, 1)");
+    }
+    if (ec.damping.mode == DampingMode::DofBudget && ec.damping.thermal_budget <= 0.0) {
+      throw std::invalid_argument("optim.ekspring.damping_thermal_budget must be > 0 for dof_budget mode");
+    }
+    if (ec.ekfac_ema_decay < 0.0 || ec.ekfac_ema_decay >= 1.0) {
+      throw std::invalid_argument("optim.ekspring.ekfac_ema_decay must be in [0, 1)");
+    }
+  }
   if (optim.optimizer == "adam_ekspring") {
     const auto& ac = optim.adam_ekspring;
     if (ac.b1 < 0.0 || ac.b1 >= 1.0 || ac.b2 < 0.0 || ac.b2 >= 1.0) {
@@ -994,6 +1006,7 @@ DampingMode parse_damping_mode(const std::string& s) {
   if (s == "spectral") return DampingMode::Spectral;
   if (s == "variance") return DampingMode::Variance;
   if (s == "adaptive") return DampingMode::Adaptive;
+  if (s == "dof_budget" || s == "dofbudget") return DampingMode::DofBudget;
   throw std::invalid_argument("Unknown damping_mode: " + s);
 }
 
@@ -1004,6 +1017,23 @@ std::string damping_mode_str(DampingMode m) {
     case DampingMode::Spectral: return "spectral";
     case DampingMode::Variance: return "variance";
     case DampingMode::Adaptive: return "adaptive";
+    case DampingMode::DofBudget: return "dof_budget";
+  }
+  return "fixed";
+}
+
+AlphaScheduleMode parse_alpha_mode(const std::string& s) {
+  if (s == "fixed") return AlphaScheduleMode::Fixed;
+  if (s == "decay") return AlphaScheduleMode::Decay;
+  if (s == "cosine") return AlphaScheduleMode::Cosine;
+  throw std::invalid_argument("Unknown alpha_mode: " + s);
+}
+
+std::string alpha_mode_str(AlphaScheduleMode m) {
+  switch (m) {
+    case AlphaScheduleMode::Fixed: return "fixed";
+    case AlphaScheduleMode::Decay: return "decay";
+    case AlphaScheduleMode::Cosine: return "cosine";
   }
   return "fixed";
 }
@@ -1407,9 +1437,19 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.kspring.rnc_order") cfg.optim.kspring.rnc.order = as_int();
   else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
   else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
+  else if (key == "optim.ekspring.alpha_mode") cfg.optim.ekspring.alpha.mode = parse_alpha_mode(raw_val);
+  else if (key == "optim.ekspring.alpha_min") cfg.optim.ekspring.alpha.alpha_min = as_dbl();
+  else if (key == "optim.ekspring.alpha_decay") cfg.optim.ekspring.alpha.alpha_decay = as_dbl();
+  else if (key == "optim.ekspring.alpha_delay") cfg.optim.ekspring.alpha.alpha_delay = as_dbl();
   else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
   else if (key == "optim.ekspring.min_damping") cfg.optim.ekspring.damping.damping_min = as_dbl();
+  else if (key == "optim.ekspring.damping_max") cfg.optim.ekspring.damping.damping_max = as_dbl();
   else if (key == "optim.ekspring.damping_mode") cfg.optim.ekspring.damping.mode = parse_damping_mode(raw_val);
+  else if (key == "optim.ekspring.damping_decay") cfg.optim.ekspring.damping.damping_decay = as_dbl();
+  else if (key == "optim.ekspring.damping_delay") cfg.optim.ekspring.damping.damping_delay = as_dbl();
+  else if (key == "optim.ekspring.damping_thermal_budget") cfg.optim.ekspring.damping.thermal_budget = as_dbl();
+  else if (key == "optim.ekspring.kaczmarz_comp_cap") cfg.optim.ekspring.kaczmarz_comp_cap = as_dbl();
+  else if (key == "optim.ekspring.ekfac_ema_decay") cfg.optim.ekspring.ekfac_ema_decay = as_dbl();
   else if (key == "optim.ekspring.cov_update_every") cfg.optim.ekspring.cov_update_every = as_int();
   else if (key == "optim.ekspring.eig_update_every") cfg.optim.ekspring.eig_update_every = as_int();
   else if (key == "optim.ekspring.cov_warmup_steps") cfg.optim.ekspring.cov_warmup_steps = as_int();
@@ -1432,7 +1472,9 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
     if (m == "unit_ema" || m == "unitema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::UnitEma;
     else if (m == "calibrated") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Calibrated;
     else if (m == "ema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Ema;
-    else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
+    else if (m == "residual_compensated" || m == "res_kacz") {
+      cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+    } else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
   }
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
   else if (key == "optim.ekspring.geodesic_guard") {
@@ -1900,8 +1942,19 @@ std::string FermiNetConfig::to_json() const {
     << ", \"rnc_order\": " << optim.kspring.rnc.order << "},\n";
   o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
     << ", \"alpha\": " << optim.ekspring.alpha.alpha
+    << ", \"alpha_mode\": " << json_escape(alpha_mode_str(optim.ekspring.alpha.mode))
+    << ", \"alpha_min\": " << optim.ekspring.alpha.alpha_min
+    << ", \"alpha_decay\": " << optim.ekspring.alpha.alpha_decay
+    << ", \"alpha_delay\": " << optim.ekspring.alpha.alpha_delay
     << ", \"damping\": " << optim.ekspring.damping.damping
     << ", \"min_damping\": " << optim.ekspring.damping.damping_min
+    << ", \"damping_max\": " << optim.ekspring.damping.damping_max
+    << ", \"damping_mode\": " << json_escape(damping_mode_str(optim.ekspring.damping.mode))
+    << ", \"damping_decay\": " << optim.ekspring.damping.damping_decay
+    << ", \"damping_delay\": " << optim.ekspring.damping.damping_delay
+    << ", \"damping_thermal_budget\": " << optim.ekspring.damping.thermal_budget
+    << ", \"kaczmarz_comp_cap\": " << optim.ekspring.kaczmarz_comp_cap
+    << ", \"ekfac_ema_decay\": " << optim.ekspring.ekfac_ema_decay
     << ", \"use_ekfac\": " << (optim.ekspring.use_ekfac ? "true" : "false")
     << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.ekspring.ekfac_mode))
     << ", \"use_pi_damping\": " << (optim.ekspring.use_pi_damping ? "true" : "false")
@@ -1915,11 +1968,13 @@ std::string FermiNetConfig::to_json() const {
     << ", \"momentum_init\": " << optim.ekspring.momentum.mu_init
     << ", \"momentum_warmup\": " << optim.ekspring.momentum.warmup_steps
     << ", \"momentum_gain_mode\": "
-    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
-                       ? "unit_ema"
-                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
-                              ? "calibrated"
-                              : "ema"))
+    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::ResidualCompensated
+                       ? "residual_compensated"
+                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
+                              ? "unit_ema"
+                              : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
+                                     ? "calibrated"
+                                     : "ema")))
     << ", \"anti_windup_factor\": " << optim.ekspring.anti_windup_factor
     << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
     << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min

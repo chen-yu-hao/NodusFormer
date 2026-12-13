@@ -1840,6 +1840,11 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
     fcfg.optim.ekspring.subsample_size = r;
     fcfg.optim.ekspring.cov_update_every = 1;
     fcfg.optim.ekspring.eig_update_every = 1;
+    fcfg.optim.ekspring.ekfac_mode = EkfacMode::TraceMatched;
+    fcfg.optim.ekspring.use_pi_damping = true;
+    fcfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::UnitEma;
+    fcfg.optim.ekspring.damping.mode = DampingMode::Adaptive;
+    fcfg.optim.ekspring.damping.damping_min = 5.0e-4;
     fcfg.optim.ekspring.use_oos_trust_region = false;
     fcfg.optim.ekspring.norm_anneal = {1.0e-3, 1.0e-3, 10000};
     fcfg.sync_subconfigs();
@@ -2000,6 +2005,286 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
   std::printf("  [Progressive Adam-EK-SPRING] cold/late auto-gating, damping ramp, FS matching, q_max=0 EK-SPRING v2 parity, state round-trip, NaN rollback (FP64 & FP32) OK\n");
 }
 
+// =============================================================================
+// 7. Universal RNC-EK-SPRING v3 GPU Parity, Path 2A/2B, Eigh Fallback, Rollback & FP32 Stress
+// =============================================================================
+
+void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
+  std::vector<ParamBlockMeta> blocks(5);
+  blocks[0] = {"rep_dense", 0, 56, 6, 8, 2, true, 48, true, ParamBlockType::RepeatedDenseKronecker, {6, 8}};
+  blocks[1] = {"scale_shift", 56, 16, 16, 1, 2, false, 0, false, ParamBlockType::ScaleShiftDiagonal, {16}};
+  blocks[2] = {"dense_nobias", 72, 96, 12, 8, 1, false, 0, true, ParamBlockType::DenseKronecker, {12, 8}};
+  blocks[3] = {"qmc_env", 168, 72, 3, 12, 2, false, 0, false, ParamBlockType::QmcBlockedDense, {3, 3, 2, 4}};
+  blocks[4] = {"jastrow_diag", 240, 10, 10, 1, 1, false, 0, false, ParamBlockType::Diagonal, {10}};
+  const std::size_t P = 256;
+  const std::size_t B = 64;
+  const std::size_t r = 16;
+
+  core::PCG64 rng(20261213);
+  std::vector<double> init_p(P);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.12);
+  const auto init_f32 = to_vec_T<float>(init_p);
+
+  for (SolverType solver : {SolverType::Cholesky, SolverType::Eigh}) {
+    EkSpringConfig cfg;  // Universal v3 defaults: Raw, !use_pi_damping, ResidualCompensated, DofBudget
+    cfg.lr = {0.05, 1.0, 10000.0};
+    cfg.subsample_size = r;
+    cfg.cov_update_every = 1;
+    cfg.eig_update_every = 25;
+    cfg.momentum = {0.92, 0.50, 3};
+    cfg.solver = solver;
+    cfg.use_oos_trust_region = true;
+    cfg.use_geodesic = false;
+
+    std::vector<double> p_cpu = init_p;
+    EkSpringOptimizer opt_cpu(cfg, blocks, P, p_cpu.data());
+
+    DeviceBuffer<double> d_p64_a, d_p64_b, d_p64_flip;
+    d_p64_a.upload(init_p.data(), P, ctx.stream());
+    d_p64_b.upload(init_p.data(), P, ctx.stream());
+    d_p64_flip.upload(init_p.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_gpu64_a(cfg, blocks, P, &ctx, d_p64_a.data());
+    GpuEkSpringOptimizer<double> opt_gpu64_b(cfg, blocks, P, &ctx, d_p64_b.data());
+    GpuEkSpringOptimizer<double> opt_gpu64_flip(cfg, blocks, P, &ctx, d_p64_flip.data());
+    GpuKfacStats<double> stats64(ctx, blocks, P);
+
+    DeviceBuffer<float> d_p32;
+    d_p32.upload(init_f32.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<float> opt_gpu32(cfg, blocks, P, &ctx, d_p32.data());
+    GpuKfacStats<float> stats32(ctx, blocks, P);
+
+    // 8 steps including a variance rebound spike at steps 4..5 and recovery at 6..7:
+    const double step_vars[8] = {1.0, 0.9, 0.8, 0.8, 12.0, 12.0, 0.8, 0.8};
+    for (int step = 0; step < 8; ++step) {
+      opt_cpu.estimator().begin_batch();
+      stats64.zero_batch(ctx);
+      stats32.zero_batch(ctx);
+
+      core::Tensor<double> X0({B * 2, 6}, false), dY0({B * 2, 8}, false), W0({6, 8}, true);
+      core::Tensor<double> X2({B, 12}, false), dY2({B, 8}, false), W2({12, 8}, true);
+      core::Tensor<double> ae0({B * 2, 3}, false), du0({B * 2, 12}, false), Wq({3, 12}, true);
+      core::Tensor<double> ae1({B * 2, 3}, false), du1({B * 2, 12}, false);
+      core::Tensor<double> d_ss({B, 16}, false), d_jd({B, 10}, false);
+      core::Tensor<double> O_sub({r, P}, false), O_oos({r, P}, false);
+      std::vector<double> grad_step(P);
+
+      rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
+      rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.3);
+      rng.fill_normal(X2.data(), X2.size(), 0.0, 0.5);
+      rng.fill_normal(dY2.data(), dY2.size(), 0.0, 0.3);
+      rng.fill_normal(ae0.data(), ae0.size(), 0.0, 0.6);
+      rng.fill_normal(du0.data(), du0.size(), 0.0, 0.2);
+      rng.fill_normal(ae1.data(), ae1.size(), 0.0, 0.6);
+      rng.fill_normal(du1.data(), du1.size(), 0.0, 0.2);
+      rng.fill_normal(d_ss.data(), d_ss.size(), 0.0, 0.25);
+      rng.fill_normal(d_jd.data(), d_jd.size(), 0.0, 0.25);
+      rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.3);
+      rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.3);
+      rng.fill_normal(grad_step.data(), P, 0.0, 0.06);
+
+      for (std::size_t b = 0; b < B; ++b) {
+        opt_cpu.estimator().accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true,
+                                             dY0.matrix_view().row_slice(2 * b, 2));
+        opt_cpu.estimator().accumulate_diagonal(1, d_ss.matrix_view().row_ptr(b), nullptr, 16);
+        opt_cpu.estimator().accumulate_dense(2, X2.matrix_view().row_slice(b, 1), false,
+                                             dY2.matrix_view().row_slice(b, 1));
+        opt_cpu.estimator().accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2),
+                                                         du0.matrix_view().row_slice(2 * b, 2));
+        opt_cpu.estimator().accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2),
+                                                         du1.matrix_view().row_slice(2 * b, 2));
+        opt_cpu.estimator().accumulate_diagonal(4, d_jd.matrix_view().row_ptr(b), nullptr, 10);
+      }
+
+      const auto st_cpu = opt_cpu.step_from_subsample(
+          p_cpu.data(), grad_step.data(), O_sub.matrix_view(), {}, B, true,
+          -5.0, step_vars[step], nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
+
+      auto feed = [&](auto& gs, auto tag) {
+        using S = decltype(tag);
+        auto up = [&](const double* ptr, std::size_t sz) {
+          DeviceBuffer<S> buf;
+          const auto v = to_vec_T<S>(std::vector<double>(ptr, ptr + sz));
+          buf.upload(v.data(), sz, ctx.stream());
+          return buf;
+        };
+        auto dX0 = up(X0.data(), X0.size()), ddY0 = up(dY0.data(), dY0.size()), dW0 = up(W0.data(), W0.size());
+        auto dX2 = up(X2.data(), X2.size()), ddY2 = up(dY2.data(), dY2.size()), dW2 = up(W2.data(), W2.size());
+        auto dae0 = up(ae0.data(), ae0.size()), ddu0 = up(du0.data(), du0.size()), dWq = up(Wq.data(), Wq.size());
+        auto dae1 = up(ae1.data(), ae1.size()), ddu1 = up(du1.data(), du1.size());
+        auto ddss = up(d_ss.data(), d_ss.size()), ddjd = up(d_jd.data(), d_jd.size());
+        cuda_linear_vjp_batched<S>(ctx, dX0.matrix_view(B * 2, 6), B, 2, dW0.matrix_view(6, 8),
+                                   ddY0.matrix_view(B * 2, 8), {}, {}, nullptr, false, false,
+                                   gs.dense_A_view(0), gs.dense_G_view(0), true);
+        gs.accumulate_diagonal_from_scores(ctx, 1, ddss.matrix_view(B, 16), true);
+        cuda_linear_vjp_batched<S>(ctx, dX2.matrix_view(B, 12), B, 1, dW2.matrix_view(12, 8),
+                                   ddY2.matrix_view(B, 8), {}, {}, nullptr, false, false,
+                                   gs.dense_A_view(2), gs.dense_G_view(2), false);
+        cuda_linear_vjp_batched<S>(ctx, dae0.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                   ddu0.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                   gs.qmc_atom_A_view(3, 0), gs.qmc_atom_G_view(3, 0), false);
+        cuda_linear_vjp_batched<S>(ctx, dae1.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                   ddu1.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                   gs.qmc_atom_A_view(3, 1), gs.qmc_atom_G_view(3, 1), false);
+        gs.accumulate_diagonal_from_scores(ctx, 4, ddjd.matrix_view(B, 10), true);
+      };
+      feed(stats64, double(0));
+      feed(stats32, float(0));
+
+      DeviceBuffer<double> d_g64, d_Osub64, d_Osub64_b, d_Ooos64;
+      d_g64.upload(grad_step.data(), P, ctx.stream());
+      d_Osub64.upload(O_sub.data(), r * P, ctx.stream());
+      d_Osub64_b.upload(O_sub.data(), r * P, ctx.stream());
+      d_Ooos64.upload(O_oos.data(), r * P, ctx.stream());
+      const auto v64 = stats64.views(1.0);
+
+      // Path 2A (packed slab):
+      const auto st_a = opt_gpu64_a.step_from_subsample(
+          ctx, d_p64_a.data(), d_g64.data(), d_Osub64.matrix_view(r, P), v64, B, -5.0,
+          step_vars[step], false, d_Ooos64.matrix_view(r, P));
+
+      // Path 2B (in-place reusable_subsample_scores -> exercises dense path, no explicit OOS):
+      EkSpringConfig cfg_no_oos = cfg;
+      cfg_no_oos.use_oos_trust_region = false;
+      (void)cfg_no_oos;
+      // Use Path 2B by passing empty OOS and reusable scores on a separate comparison below;
+      // here also test sign-flip invariance on Path 2A at step 1!
+      if (step == 1) {
+        for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+          opt_gpu64_flip.curvature().flip_eigenbasis_signs_for_test(ctx, bi, 0xF00DCAFEULL + bi);
+        }
+      }
+      const auto st_flip = opt_gpu64_flip.step_from_subsample(
+          ctx, d_p64_flip.data(), d_g64.data(), d_Osub64.matrix_view(r, P), v64, B, -5.0,
+          step_vars[step], step == 1, d_Ooos64.matrix_view(r, P));
+
+      // FP32 Path 2A:
+      const auto g32 = to_vec_T<float>(grad_step);
+      const auto Os32 = to_vec_T<float>(std::vector<double>(O_sub.data(), O_sub.data() + r * P));
+      const auto Oo32 = to_vec_T<float>(std::vector<double>(O_oos.data(), O_oos.data() + r * P));
+      DeviceBuffer<float> d_g32, d_Osub32, d_Ooos32;
+      d_g32.upload(g32.data(), P, ctx.stream());
+      d_Osub32.upload(Os32.data(), r * P, ctx.stream());
+      d_Ooos32.upload(Oo32.data(), r * P, ctx.stream());
+      const auto v32 = stats32.views(1.0);
+      const auto st_32 = opt_gpu32.step_from_subsample(
+          ctx, d_p32.data(), d_g32.data(), d_Osub32.matrix_view(r, P), v32, B, -5.0,
+          step_vars[step], false, d_Ooos32.matrix_view(r, P));
+
+      REQUIRE_TRUE(std::abs(st_a.damping - st_cpu.damping) < 1.0e-12, "v3 GPU/CPU damping parity");
+      REQUIRE_TRUE(std::abs(st_a.alpha - st_cpu.alpha) < 1.0e-12, "v3 GPU/CPU adaptive alpha parity");
+      REQUIRE_TRUE(std::abs(st_a.step_norm - st_cpu.step_norm) < 1.0e-11, "v3 GPU/CPU step_norm parity");
+      REQUIRE_TRUE(!st_32.nan_rolled_back && std::isfinite(st_32.step_norm), "v3 FP32 step finite");
+      (void)st_flip;
+    }
+
+    const auto p64_a = download_as_f64(ctx, d_p64_a);
+    const auto p64_flip = download_as_f64(ctx, d_p64_flip);
+    const auto p32_out = download_as_f64(ctx, d_p32);
+    const auto st64 = opt_gpu64_a.download_state(ctx);
+    const double err_cpu_gpu64 = max_abs_diff(p_cpu.data(), p64_a.data(), P);
+    const double err_flip = max_abs_diff(p64_a.data(), p64_flip.data(), P);
+    const double err_fp32 = max_abs_diff(p_cpu.data(), p32_out.data(), P);
+    const double err_deff = std::abs(st64.last_deff - opt_cpu.state().last_deff);
+    const double err_dof = std::abs(st64.dof_damping - opt_cpu.state().dof_damping);
+    std::printf("  [EK-SPRING v3 GPU (%s)] cpu_gpu64=%.3e | sign_flip=%.3e | fp32=%.3e | deff=%.3e | dof=%.3e\n",
+                (solver == SolverType::Cholesky) ? "Chol" : "Eigh",
+                err_cpu_gpu64, err_flip, err_fp32, err_deff, err_dof);
+    REQUIRE_TRUE(err_cpu_gpu64 < 1.0e-11, "v3 GPU FP64 vs CPU param parity violated");
+    REQUIRE_TRUE(err_flip < 1.0e-11, "v3 GPU sign-flip invariance violated");
+    REQUIRE_TRUE(err_fp32 < 5.0e-4, "v3 GPU FP32 vs CPU param parity violated");
+    REQUIRE_TRUE(err_deff < 1.0e-11 && err_dof < 1.0e-12, "v3 GPU/CPU last_deff & dof_damping parity");
+
+    // Path 2A vs Path 2B (reusable_subsample_scores) exact parity & NaN rollback + state round-trip:
+    if (solver == SolverType::Cholesky) {
+      EkSpringConfig c2 = cfg;
+      c2.use_oos_trust_region = false;
+      DeviceBuffer<double> d_pa, d_pb;
+      d_pa.upload(init_p.data(), P, ctx.stream());
+      d_pb.upload(init_p.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<double> oa(c2, blocks, P, &ctx, d_pa.data());
+      GpuEkSpringOptimizer<double> ob(c2, blocks, P, &ctx, d_pb.data());
+      core::Tensor<double> O_sub({r, P}, false);
+      std::vector<double> grad_step(P);
+      rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.25);
+      rng.fill_normal(grad_step.data(), P, 0.0, 0.05);
+      DeviceBuffer<double> d_g, d_O_a, d_O_b;
+      d_g.upload(grad_step.data(), P, ctx.stream());
+      const auto v64 = stats64.views(1.0);
+      for (int s = 0; s < 3; ++s) {
+        d_O_a.upload(O_sub.data(), r * P, ctx.stream());
+        d_O_b.upload(O_sub.data(), r * P, ctx.stream());
+        oa.step_from_subsample(ctx, d_pa.data(), d_g.data(), d_O_a.matrix_view(r, P), v64, B, -5.0, 1.0);
+        EkSpringStepHooks<double> h2b;
+        h2b.reusable_subsample_scores = d_O_b.matrix_view(r, P);
+        ob.step_from_subsample(ctx, d_pb.data(), d_g.data(), d_O_b.matrix_view(r, P), v64, B, -5.0, 1.0,
+                               false, {}, 0, {}, {}, h2b);
+      }
+      const auto pa_out = download_as_f64(ctx, d_pa);
+      const auto pb_out = download_as_f64(ctx, d_pb);
+      const auto sta = oa.download_state(ctx);
+      const auto stb = ob.download_state(ctx);
+      const double err_2a_2b = max_abs_diff(pa_out.data(), pb_out.data(), P);
+      REQUIRE_TRUE(err_2a_2b < 1.0e-12 && std::abs(sta.last_deff - stb.last_deff) < 1.0e-12 &&
+                       std::abs(sta.dof_damping - stb.dof_damping) < 1.0e-12,
+                   "v3 Path 2A vs Path 2B parity violated");
+
+      // NaN rollback restores last_deff_, dof_damping_, adaptive_var_, params bit-identically:
+      const auto st_nan = oa.step_from_subsample(
+          ctx, d_pa.data(), d_g.data(), d_O_a.matrix_view(r, P), v64, B,
+          std::numeric_limits<double>::quiet_NaN(), 100.0);
+      REQUIRE_TRUE(st_nan.nan_rolled_back, "v3 GPU NaN loss rollback must trigger");
+      const auto sta_after = oa.download_state(ctx);
+      REQUIRE_TRUE(sta_after.last_deff == sta.last_deff && sta_after.dof_damping == sta.dof_damping &&
+                       sta_after.adaptive_var.ema_energy_var == sta.adaptive_var.ema_energy_var,
+                   "v3 GPU NaN rollback must preserve last_deff, dof_damping, adaptive_var");
+
+      // Upload/download round-trip (v3 state & legacy v2 state with -1.0 scalars):
+      GpuEkSpringOptimizer<double> oc(c2, blocks, P, &ctx, d_pa.data());
+      oc.upload_state(ctx, sta);
+      const auto stc = oc.download_state(ctx);
+      REQUIRE_TRUE(stc.last_deff == sta.last_deff && stc.dof_damping == sta.dof_damping,
+                   "v3 GPU state upload/download round-trip mismatch");
+      EkSpringState v2_like = sta;
+      v2_like.last_deff = -1.0;
+      v2_like.dof_damping = -1.0;
+      oc.upload_state(ctx, v2_like);
+      const auto st_res = oc.step_from_subsample(ctx, d_pa.data(), d_g.data(), d_O_a.matrix_view(r, P),
+                                                 v64, B, -5.0, 1.0);
+      REQUIRE_TRUE(!st_res.nan_rolled_back && std::isfinite(st_res.damping) &&
+                       oc.download_state(ctx).dof_damping > 0.0,
+                   "v3 GPU legacy v2 checkpoint restore must initialize cleanly");
+    }
+  }
+
+  // FP32 extreme curvature stress (tiny 1e-14 and huge 1e4 scores -> finite, zero NaN):
+  {
+    EkSpringConfig c3;
+    c3.subsample_size = r;
+    c3.use_oos_trust_region = false;
+    c3.use_geodesic = false;
+    for (double scale : {1.0e-14, 1.0e4}) {
+      DeviceBuffer<float> d_p, d_g, d_O;
+      d_p.upload(init_f32.data(), P, ctx.stream());
+      std::vector<float> hg(P, static_cast<float>(1.0e-3 * std::min(scale, 1.0)));
+      std::vector<float> hO(r * P);
+      for (std::size_t i = 0; i < r * P; ++i) {
+        hO[i] = static_cast<float>(scale * std::sin(0.13 * static_cast<double>(i + 1)));
+      }
+      d_g.upload(hg.data(), P, ctx.stream());
+      d_O.upload(hO.data(), r * P, ctx.stream());
+      GpuEkSpringOptimizer<float> opt32(c3, blocks, P, &ctx, d_p.data());
+      GpuKfacStats<float> st32(ctx, blocks, P);
+      const auto kv32 = st32.views(1.0);
+      for (int s = 0; s < 3; ++s) {
+        const auto st = opt32.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P),
+                                                  kv32, B, -5.0, 1.0);
+        REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm) && std::isfinite(st.damping),
+                     "v3 FP32 extreme curvature stress must stay finite");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2031,6 +2316,9 @@ int main() {
 
   test_progressive_adam_ekspring_gpu(ctx);
   std::printf("[PASS] 6. Universal Progressive FS-Matched Adam-EK-SPRING (auto-gating, damping ramp, EK-SPRING v2 parity, NaN rollback)\n");
+
+  test_ekspring_v3_gpu_parity(ctx);
+  std::printf("[PASS] 7. Universal RNC-EK-SPRING v3 GPU (CPU/GPU FP64 & FP32 parity, Path 2A/2B, Chol/Eigh, sign-flip, rollback, FP32 stress)\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");

@@ -857,6 +857,8 @@ class GpuEkSpringOptimizer {
   std::int64_t step_ = 0;
   std::int64_t ekfac_step_ = 0;
   ferminet::opt::AdaptiveVarState adaptive_var_{};
+  double last_deff_ = -1.0;
+  double dof_damping_ = -1.0;
   bool initialized_ = false;
 
   GpuKfacOptimizer<T> curv_;

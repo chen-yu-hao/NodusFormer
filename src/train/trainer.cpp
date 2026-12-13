@@ -2550,7 +2550,26 @@ opt::CheckpointPayload Trainer::make_checkpoint_payload() const {
       put("spring_diag", optb_->spring->state().diag_fisher_ema);
     }
     if (optb_->kspring) put("kspring_velocity", optb_->kspring->state().velocity);
-    if (optb_->ekspring) put("ekspring_velocity", optb_->ekspring->state().velocity);
+    if (optb_->ekspring) {
+      const auto& st = optb_->ekspring->state();
+      put("ekspring_velocity", st.velocity);
+      put("ekspring_kfac_diag", st.kfac_diag);
+      put("ekspring_diag_ema", st.ekfac_diag_ema);
+      core::Tensor<double> es({1}, false);
+      es[0] = static_cast<double>(st.ekfac_step);
+      p.opt_tensors["ekspring_ekfac_step"] = std::move(es);
+      core::Tensor<double> ld({1}, false);
+      ld[0] = st.last_deff;
+      p.opt_tensors["ekspring_last_deff"] = std::move(ld);
+      core::Tensor<double> dd({1}, false);
+      dd[0] = st.dof_damping;
+      p.opt_tensors["ekspring_dof_damping"] = std::move(dd);
+      core::Tensor<double> av({3}, false);
+      av[0] = st.adaptive_var.ema_energy_var;
+      av[1] = st.adaptive_var.ref_energy_var;
+      av[2] = st.adaptive_var.initialized ? 1.0 : 0.0;
+      p.opt_tensors["ekspring_adaptive_var"] = std::move(av);
+    }
     core::Tensor<double> sc({1}, false);
     sc[0] = static_cast<double>(t_);
     p.opt_tensors["opt_step"] = std::move(sc);
@@ -2620,7 +2639,31 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
       optb_->spring->state().step = opt_step;
     }
     if (optb_->kspring) { get("kspring_velocity", optb_->kspring->state().velocity); optb_->kspring->state().step = opt_step; }
-    if (optb_->ekspring) { get("ekspring_velocity", optb_->ekspring->state().velocity); optb_->ekspring->state().step = opt_step; }
+    if (optb_->ekspring) {
+      auto& st = optb_->ekspring->state();
+      get("ekspring_velocity", st.velocity);
+      get("ekspring_kfac_diag", st.kfac_diag);
+      get("ekspring_diag_ema", st.ekfac_diag_ema);
+      if (auto it = p.opt_tensors.find("ekspring_ekfac_step");
+          it != p.opt_tensors.end() && it->second.size() == 1) {
+        st.ekfac_step = static_cast<std::int64_t>(it->second[0]);
+      }
+      if (auto it = p.opt_tensors.find("ekspring_last_deff");
+          it != p.opt_tensors.end() && it->second.size() == 1) {
+        st.last_deff = it->second[0];
+      }
+      if (auto it = p.opt_tensors.find("ekspring_dof_damping");
+          it != p.opt_tensors.end() && it->second.size() == 1) {
+        st.dof_damping = it->second[0];
+      }
+      if (auto it = p.opt_tensors.find("ekspring_adaptive_var");
+          it != p.opt_tensors.end() && it->second.size() >= 3) {
+        st.adaptive_var.ema_energy_var = it->second[0];
+        st.adaptive_var.ref_energy_var = it->second[1];
+        st.adaptive_var.initialized = (it->second[2] > 0.5);
+      }
+      st.step = opt_step;
+    }
   }
   const bool has_kfac_curv =
       (!spinor_wf_) && optb_ && (optb_->kfac || optb_->kspring || optb_->ekspring);

@@ -927,14 +927,43 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   const std::vector<double> ekfac_ema_backup = state_.ekfac_diag_ema;
   const std::int64_t ekfac_step_backup = state_.ekfac_step;
   const AdaptiveVarState adaptive_var_backup = state_.adaptive_var;
+  const double last_deff_backup = state_.last_deff;
+  const double dof_damping_backup = state_.dof_damping;
 
   const std::int64_t t = state_.step;
   const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale;
-  const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
-  const double one_m_alpha = 1.0 - alpha_t;
-  const double rho_t = one_m_alpha / alpha_t;
+  const double alpha_cfg = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
+  const double rho_cfg = (1.0 - alpha_cfg) / alpha_cfg;
   const double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
-  const double lam_t = compute_damping(cfg_.damping, t, 0.0, clipped_variance, &state_.adaptive_var);
+  const bool use_res_kacz = (cfg_.momentum_gain_mode == MomentumGainMode::ResidualCompensated);
+  const double eta_c = std::clamp(cfg_.kaczmarz_comp_cap, 0.0, 0.9);
+  const std::size_t n_null = cmplx ? 2 : 1;
+  const double m_eff = static_cast<double>(std::max<std::size_t>(m_tot > n_null ? (m_tot - n_null) : 1, 1));
+  double rho_t = rho_cfg;
+  if (use_res_kacz && t > 0 && mu_t > 0.0 && eta_c > 0.0 && state_.last_deff >= 0.0 && m_tot > n_null) {
+    const double rho_floor =
+        1.0 / std::max(eta_c * std::max(1.0 - mu_t, 1.0e-3), 1.0e-6) -
+        state_.last_deff / m_eff;
+    rho_t = std::max(rho_t, rho_floor);
+  }
+  const double alpha_t = 1.0 / (1.0 + rho_t);
+  const double one_m_alpha = rho_t / (1.0 + rho_t);
+
+  double lam_t = 0.0;
+  double unbraked_id_w = 0.0;
+  if (cfg_.damping.mode == DampingMode::DofBudget) {
+    if (state_.dof_damping <= 0.0 || !std::isfinite(state_.dof_damping)) {
+      state_.dof_damping = cfg_.damping.damping;
+    }
+    const double var_brake =
+        compute_adaptive_var_brake(cfg_.damping, t, clipped_variance, &state_.adaptive_var);
+    lam_t = std::clamp(state_.dof_damping * var_brake,
+                       cfg_.damping.damping_min, cfg_.damping.damping_max);
+    unbraked_id_w = std::max(state_.dof_damping + cfg_.l2_reg, 1.0e-30);
+  } else {
+    lam_t = compute_damping(cfg_.damping, t, 0.0, clipped_variance, &state_.adaptive_var);
+    unbraked_id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
+  }
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
   // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup).
@@ -1013,11 +1042,19 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> m_diag(P, 0.0);
   std::vector<double> m_inv_sqrt(P, 0.0);
   std::vector<double> m_sqrt(P, 0.0);
+  std::vector<double> d_ek(P, 0.0);
+  double cur_deff = 0.0;
+  double cur_deff_unbraked = 0.0;
   for (std::size_t j = 0; j < P; ++j) {
-    const double mj = std::max(diag_eig[j] + m_cross[j], 1.0e-30);
+    const double deig = diag_eig[j];
+    const double mj = std::max(deig + m_cross[j], 1.0e-30);
     m_diag[j] = mj;
     m_sqrt[j] = std::sqrt(mj);
     m_inv_sqrt[j] = 1.0 / m_sqrt[j];
+    const double de = std::clamp(deig / mj, 0.0, 1.0);
+    d_ek[j] = de;
+    cur_deff += de;
+    cur_deff_unbraked += std::clamp(deig / std::max(deig + unbraked_id_w, 1.0e-30), 0.0, 1.0);
   }
 
   // Whitened subsample rows `A_r = U_proj * diag(m_diag^{-1/2})` and `G_w = A_r * A_r^T` (`[m_tot, m_tot]`):
@@ -1058,22 +1095,42 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     for (std::size_t j = 0; j < P; ++j) u_prev[j] = v_eig[j] * m_sqrt[j];
   }
 
-  const double c_gain = (cfg_.momentum_gain_mode == MomentumGainMode::UnitEma)
-                            ? (rho_t * (1.0 - mu_t))
-                            : ((cfg_.momentum_gain_mode == MomentumGainMode::Calibrated)
-                                   ? (1.0 + rho_t * (1.0 - mu_t))
-                                   : (1.0 - mu_t));
-  const double s_g = c_gain / rho_t;
+  const bool need_res_comp = use_res_kacz && (t > 0) && (mu_t > 0.0) && (eta_c > 0.0) && (m_tot > n_null);
+  double c_comp = 0.0;
+  if (need_res_comp) {
+    const double tr_inv = trace_inv_from_factor(gw_factor);
+    const double tr_adj = std::max(tr_inv - static_cast<double>(n_null) / std::max(rho_t, 1.0e-30), 0.0);
+    const double c_0 = tr_adj / static_cast<double>(m_tot - n_null);
+    c_comp = std::min(std::max(c_0, 0.0), eta_c * (1.0 - mu_t));
+  }
 
-  std::vector<double> ar_g(m_tot, 0.0), ar_uprev(m_tot, 0.0), rhs1(m_tot, 0.0), w1(m_tot, 0.0);
+  double s_g = 1.0 - mu_t;
+  if (!use_res_kacz) {
+    const double c_gain = (cfg_.momentum_gain_mode == MomentumGainMode::UnitEma)
+                              ? (rho_t * (1.0 - mu_t))
+                              : ((cfg_.momentum_gain_mode == MomentumGainMode::Calibrated)
+                                     ? (1.0 + rho_t * (1.0 - mu_t))
+                                     : (1.0 - mu_t));
+    s_g = c_gain / rho_t;
+  }
+
+  std::vector<double> ar_g(m_tot, 0.0), ar_uprev(m_tot, 0.0), ar_uprev_ek(m_tot, 0.0);
+  std::vector<double> rhs1(m_tot, 0.0), w1(m_tot, 0.0);
   core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_r.matrix_view(),
                      g_tilde.data(), ar_g.data(), 1.0, 0.0);
   if (t > 0 && (mu_t != 0.0 || cfg_.use_geodesic)) {
     core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_r.matrix_view(),
                        u_prev.data(), ar_uprev.data(), 1.0, 0.0);
   }
+  std::vector<double> u_prev_ek;
+  if (need_res_comp && c_comp > 0.0) {
+    u_prev_ek.resize(P, 0.0);
+    for (std::size_t j = 0; j < P; ++j) u_prev_ek[j] = d_ek[j] * u_prev[j];
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_r.matrix_view(),
+                       u_prev_ek.data(), ar_uprev_ek.data(), 1.0, 0.0);
+  }
   for (std::size_t i = 0; i < m_tot; ++i) {
-    rhs1[i] = s_g * ar_g[i] + mu_t * ar_uprev[i];
+    rhs1[i] = s_g * ar_g[i] + mu_t * ar_uprev[i] + c_comp * ar_uprev_ek[i];
   }
   solve_from_factor(gw_factor, rhs1.data(), w1.data());
 
@@ -1084,8 +1141,12 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> u_k(P, 0.0);
   std::vector<double> u_unwhitened(P, 0.0);
   for (std::size_t j = 0; j < P; ++j) {
-    u_k[j] = mu_t * u_prev[j] + s_g * g_tilde[j] - art_w1[j];
-    u_unwhitened[j] = m_inv_sqrt[j] * u_k[j];
+    double uk = mu_t * u_prev[j] + s_g * g_tilde[j] - art_w1[j];
+    if (!u_prev_ek.empty()) {
+      uk += c_comp * u_prev_ek[j];
+    }
+    u_k[j] = uk;
+    u_unwhitened[j] = m_inv_sqrt[j] * uk;
   }
 
   std::vector<double> v_raw(P, 0.0);
@@ -1311,7 +1372,8 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     core::linalg::axpy(P, -wd_coeff, w_wd.data(), delta_theta.data());
   }
 
-  const bool finite_ok = std::isfinite(loss_re) && all_finite(delta_theta.data(), P) &&
+  const bool finite_ok = std::isfinite(loss_re) && std::isfinite(cur_deff) &&
+                         std::isfinite(cur_deff_unbraked) && all_finite(delta_theta.data(), P) &&
                          all_finite(v_raw.data(), P);
 
   OptimizerStepStats st;
@@ -1336,10 +1398,26 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     for (std::size_t j = 0; j < P; ++j) {
       state_.velocity[j] = s_buf * v_raw[j];
     }
+    state_.last_deff = cur_deff;
+    if (cfg_.damping.mode == DampingMode::DofBudget) {
+      const double B_eff = static_cast<double>(std::max<std::size_t>(full_batch_walkers, 1));
+      const double d_target = std::min(
+          cfg_.damping.thermal_budget * B_eff / std::max(eff_lr, 1.0e-6),
+          0.5 * static_cast<double>(std::max<std::size_t>(P, 1)));
+      const double r_lo = (t < 20) ? 0.1 : 0.25;
+      const double r_hi = (t < 20) ? 10.0 : 4.0;
+      const double p_exp = (t < 20) ? 0.75 : 0.25;
+      const double ratio_d = std::clamp(cur_deff_unbraked / std::max(d_target, 1.0), r_lo, r_hi);
+      state_.dof_damping = std::clamp(
+          state_.dof_damping * std::pow(ratio_d, p_exp),
+          cfg_.damping.damping_min, cfg_.damping.damping_max);
+    }
   } else {
     state_.ekfac_diag_ema = ekfac_ema_backup;
     state_.ekfac_step = ekfac_step_backup;
     state_.adaptive_var = adaptive_var_backup;
+    state_.last_deff = last_deff_backup;
+    state_.dof_damping = dof_damping_backup;
     st.nan_rolled_back = true;
   }
 

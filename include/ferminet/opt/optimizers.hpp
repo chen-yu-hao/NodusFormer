@@ -551,9 +551,10 @@ enum class SubsampleMode {
 };
 
 enum class MomentumGainMode {
-  Calibrated,  ///< `1 - mu_gain = 1 + rho_t * (1 - mu_t)` (unit gain at `sigma=1`, `1 + 1/(rho*(1-mu))` on `ker(A_r)`)
-  Ema,         ///< `1 - mu_gain = 1 - mu_t` (`1/rho` on `ker(A_r)`)
-  UnitEma,     ///< `1 - mu_gain = rho_t * (1 - mu_t)` (`s_g = 1 - mu_t`: exact unit gain on `ker(A_r)` & `(1-mu)/(1+mu)` var reduction)
+  Calibrated,           ///< `1 - mu_gain = 1 + rho_t * (1 - mu_t)` (unit gain at `sigma=1`, `1 + 1/(rho*(1-mu))` on `ker(A_r)`)
+  Ema,                  ///< `1 - mu_gain = 1 - mu_t` (`1/rho` on `ker(A_r)`)
+  UnitEma,              ///< `1 - mu_gain = rho_t * (1 - mu_t)` (`s_g = 1 - mu_t`: exact unit gain on `ker(A_r)` & `(1-mu)/(1+mu)` var reduction)
+  ResidualCompensated,  ///< Universal v3: `z_in = (mu + c_comp * d_ek) * u_prev + (1 - mu) * g_tilde` (exact `H_DC=1` on both signal & nullspace!)
 };
 
 struct EkSpringConfig {
@@ -565,9 +566,10 @@ struct EkSpringConfig {
   AlphaScheduleConfig alpha{0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
 
   MomentumScheduleConfig momentum{0.92, 0.0, 200};
-  MomentumGainMode momentum_gain_mode = MomentumGainMode::UnitEma;
+  MomentumGainMode momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+  double kaczmarz_comp_cap = 0.5;  ///< Universal v3 compensation cap `eta_c in [0, 0.9]`
 
-  DampingConfig damping{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+  DampingConfig damping{1.0e-3, DampingMode::DofBudget, 1.0e-5, 100.0, 0.0, 10000.0, 1.0e-3, 0.95, 0.08};
   double l2_reg = 0.0;
 
   double cov_ema_decay = 0.95;
@@ -588,8 +590,8 @@ struct EkSpringConfig {
     if (t < e && (t == 2 || t == 4 || t == 8 || t == 16)) return true;
     return (t % e) == 0;
   }
-  EkfacMode ekfac_mode = EkfacMode::TraceMatched;
-  bool use_pi_damping = true;
+  EkfacMode ekfac_mode = EkfacMode::Raw;
+  bool use_pi_damping = false;
   double ekfac_ema_decay = 0.95;
 
   CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
@@ -624,6 +626,8 @@ struct EkSpringState {
   std::vector<double> kfac_diag;       ///< `[P]` cached KFAC eigenbasis diagonal
   std::vector<double> ekfac_diag_ema;  ///< `[P]` running EMA of eigenbasis squared scores `Lambda_k`
   AdaptiveVarState adaptive_var{};
+  double last_deff = -1.0;             ///< Cached effective DOF `sum_j diag_eig_j / m_j` from previous step (`< 0` uninitialized)
+  double dof_damping = -1.0;           ///< Persistent log-space DOF-budgeted base damping (`<= 0` uninitialized)
   std::vector<double> anchor_params;
 };
 
