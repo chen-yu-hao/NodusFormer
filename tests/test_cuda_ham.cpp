@@ -1453,6 +1453,7 @@ void test_gpu_sampler_detailed_balance(CudaContext& ctx, const char* tag) {
     };
     auto make_pr30_cfg = [](std::size_t K_det) {
       net::NodusFormerConfig cfg;
+      cfg.attn_mode = "dense_q";
       cfg.determinants = K_det;
       cfg.num_layers = 4;
       cfg.embed_dim = 128;
