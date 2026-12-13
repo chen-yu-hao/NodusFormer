@@ -2382,6 +2382,24 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
       ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
       verify_multiref_case<float>(ctx, c6h6_42e, cfg_c6h6_s2, 2, 5e-4, 5e-3, "C6H6-42e-S2-QK48-TC",
                                   false, false);
+
+      // Multi-CTA warp-race regression test (`ne=42 > 32`, `R=16`, `B=64` => 256 CTAs in `block_slogdet_inv_bt_lap_inplace_kernel`)
+      const std::size_t B_race = 64;
+      const std::size_t D_c6 = 3 * c6h6_42e.num_electrons();
+      NodusFormerWavefunction cpu_r(c6h6_42e, cfg_c6h6_s2, 733);
+      GpuNodusFormer<float> wf_r(ctx, cpu_r);
+      wf_r.set_workspace_budget(2ull << 30);
+      auto h_R_r = cast_vec<float>(make_walkers(c6h6_42e, B_race, 9001));
+      DeviceBuffer<float> d_R_r(B_race * D_c6), d_s1(B_race), d_l1(B_race), d_g1(B_race * D_c6),
+          d_lap1(B_race), d_lap2(B_race);
+      d_R_r.upload(h_R_r.data(), B_race * D_c6, ctx.stream());
+      wf_r.eval_jet_batch(ctx, B_race, d_R_r.data(), d_s1.data(), d_l1.data(), d_g1.data(), d_lap1.data());
+      wf_r.eval_jet_batch(ctx, B_race, d_R_r.data(), d_s1.data(), d_l1.data(), d_g1.data(), d_lap2.data());
+      const auto lap1 = download_as_double(ctx, d_lap1);
+      const auto lap2 = download_as_double(ctx, d_lap2);
+      const double rep_diff = max_rel_or_abs_diff(lap1.data(), lap2.data(), B_race);
+      std::printf("[RACE-REG C6H6-42e-R16 B=64 F32] max_repeat_diff=%.2e\n", rep_diff);
+      CHECK_COND(rep_diff < 5e-3, "C6H6-42e-R16 B=64 repeat determinism");
     }
   }
 

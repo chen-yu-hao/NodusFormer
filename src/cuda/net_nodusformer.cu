@@ -5699,8 +5699,8 @@ __global__ __launch_bounds__(kThreads) void block_slogdet_inv_bt_lap_inplace_ker
     for (int r = k + 1 + tid; r < N; r += kThreads) {
       s_vec[r] = -inv_u * lu[k * ld + r];
     }
-    if (tid == 0) lu[k * ld + k] = inv_u;
     __syncthreads();
+    if (tid == 0) lu[k * ld + k] = inv_u;
     for (int c = k + 1 + tid; c < N; c += kThreads) {
       T sum = T(0);
       for (int r = k + 1; r <= c; ++r) {
