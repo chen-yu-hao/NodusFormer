@@ -1171,6 +1171,7 @@ void GpuTrainer<T>::build_optimizer() {
     }
     spring_ = std::make_unique<opt::GpuSpringOptimizer<T>>(oc.spring, blocks);
     spring_->init(ctx_, P, wf_->d_params());
+    spring_->set_rng_seed(opts_.seed);
     const std::size_t dense_bytes = (spinor_wf_ ? 2ULL : 1ULL) * B * P * sizeof(T);
     spring_use_sharded_ = (!spinor_wf_) && (dense_bytes > opts_.spring_max_dense_bytes);
     if (!spring_use_sharded_ && B * P > 0) {
@@ -1209,6 +1210,10 @@ void GpuTrainer<T>::build_optimizer() {
     kfac_stats_.init(blocks);
     ekspring_ =
         std::make_unique<opt::GpuEkSpringOptimizer<T>>(cfg_, blocks, P, &ctx_, wf_->d_params());
+    ekspring_->set_rng_seed(opts_.seed);
+    if (oc.robust.ps_clip) {
+      d_ps_energy_w_.resize(B, false, ctx_.stream());
+    }
     const std::size_t r =
         std::min<std::size_t>(B, std::max<std::size_t>(1, oc.ekspring.subsample_size));
     d_sub_R_.resize(r * D, false, ctx_.stream());
@@ -1245,6 +1250,14 @@ void GpuTrainer<T>::build_optimizer() {
         "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam_ekspring, adam, lamb, none}; got: " +
         oc.optimizer);
   }
+  sgdr_best_ema_energy_ = std::numeric_limits<double>::infinity();
+  sgdr_has_best_ = false;
+  sgdr_cycle_ema_energy_ = 0.0;
+  sgdr_cycle_ema_init_ = false;
+  sgdr_cycle_steps_ = 0;
+  sgdr_last_cycle_ = -1;
+  sgdr_restores_count_ = 0;
+  sgdr_set_horizon((oc.robust.total_iterations > 0) ? oc.robust.total_iterations : oc.iterations);
 }
 
 template <typename T>
@@ -1784,6 +1797,102 @@ void GpuTrainer<T>::reset_optimizer_velocity() {
 }
 
 template <typename T>
+void GpuTrainer<T>::sgdr_set_horizon(std::int64_t horizon) {
+  sgdr_horizon_ = (horizon > 0) ? horizon : cfg_.optim.iterations;
+  if (spring_) spring_->set_total_iterations(sgdr_horizon_);
+  if (ekspring_) ekspring_->set_total_iterations(sgdr_horizon_);
+}
+
+template <typename T>
+void GpuTrainer<T>::sgdr_begin_step_check() {
+  const auto& rc = cfg_.optim.robust;
+  if (rc.sgdr_cycles < 2 || spinor_wf_ || (!spring_ && !ekspring_)) return;
+  const auto sgdr = ferminet::opt::eval_sgdr_schedule(t_, sgdr_horizon_, rc);
+  if (sgdr_last_cycle_ >= 0 && sgdr.cycle_idx != sgdr_last_cycle_) {
+    const std::size_t P = wf_->num_params();
+    const std::size_t BD = cfg_.batch_size * sample_coord_dim_;
+    const bool worsened = !sgdr_cycle_ema_init_ || !std::isfinite(sgdr_cycle_ema_energy_) ||
+                          (sgdr_cycle_ema_energy_ > sgdr_best_ema_energy_);
+    if (rc.sgdr_best_restore && sgdr_has_best_ && worsened &&
+        d_sgdr_best_params_.size() == P && P > 0) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf_->d_params(), d_sgdr_best_params_.data(),
+                                          P * sizeof(T), cudaMemcpyDeviceToDevice, ctx_.stream()));
+      if (d_sgdr_best_R_.size() == BD && BD > 0) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), d_sgdr_best_R_.data(), BD * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx_.stream()));
+      }
+      sampler_state_.invalidate_cache();
+      sampler_state_.momentum_valid = false;
+      sampler_state_.has_prev_log_psi = false;
+      ++sgdr_restores_count_;
+      if (opts_.verbose) {
+        std::printf(
+            "[sgdr] cycle %d -> %d (step %lld): restored best basin (EMA E = %+.6f -> best = %+.6f)\n",
+            sgdr_last_cycle_, sgdr.cycle_idx, static_cast<long long>(t_), sgdr_cycle_ema_energy_,
+            sgdr_best_ema_energy_);
+        std::fflush(stdout);
+      }
+    }
+    sgdr_cycle_ema_init_ = false;
+    sgdr_cycle_steps_ = 0;
+    if (rc.sgdr_reset_velocity) {
+      reset_optimizer_velocity();
+    }
+  }
+  sgdr_last_cycle_ = sgdr.cycle_idx;
+}
+
+template <typename T>
+void GpuTrainer<T>::sgdr_end_step_update(const train::TrainStepStats& st, bool rolled_back) {
+  const auto& rc = cfg_.optim.robust;
+  if (rc.sgdr_cycles < 2 || spinor_wf_ || (!spring_ && !ekspring_)) return;
+  const std::size_t P = wf_->num_params();
+  const std::size_t BD = cfg_.batch_size * sample_coord_dim_;
+  if (st.finite && !rolled_back) {
+    const double a = std::clamp(rc.sgdr_ema_alpha, 1.0e-3, 1.0);
+    sgdr_cycle_ema_energy_ =
+        sgdr_cycle_ema_init_ ? ((1.0 - a) * sgdr_cycle_ema_energy_ + a * st.energy) : st.energy;
+    sgdr_cycle_ema_init_ = true;
+    ++sgdr_cycle_steps_;
+    if (rc.sgdr_best_restore && sgdr_cycle_steps_ >= std::max(1, rc.sgdr_eval_warmup) &&
+        (!sgdr_has_best_ || sgdr_cycle_ema_energy_ < sgdr_best_ema_energy_) && P > 0) {
+      if (d_sgdr_best_params_.size() != P) d_sgdr_best_params_.resize(P, false, ctx_.stream());
+      if (d_sgdr_best_R_.size() != BD) d_sgdr_best_R_.resize(BD, false, ctx_.stream());
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_sgdr_best_params_.data(), wf_->d_params(),
+                                          P * sizeof(T), cudaMemcpyDeviceToDevice, ctx_.stream()));
+      if (BD > 0) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_sgdr_best_R_.data(), d_R_.data(), BD * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx_.stream()));
+      }
+      sgdr_best_ema_energy_ = sgdr_cycle_ema_energy_;
+      sgdr_has_best_ = true;
+    }
+  }
+  const auto sgdr = ferminet::opt::eval_sgdr_schedule(t_, sgdr_horizon_, rc);
+  if (rc.sgdr_best_restore && sgdr.is_cycle_end && sgdr.is_polish_cycle && sgdr_has_best_ &&
+      d_sgdr_best_params_.size() == P && P > 0) {
+    const bool worsened = !sgdr_cycle_ema_init_ || !std::isfinite(sgdr_cycle_ema_energy_) ||
+                          (sgdr_cycle_ema_energy_ > sgdr_best_ema_energy_);
+    if (worsened) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(wf_->d_params(), d_sgdr_best_params_.data(),
+                                          P * sizeof(T), cudaMemcpyDeviceToDevice, ctx_.stream()));
+      if (d_sgdr_best_R_.size() == BD && BD > 0) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), d_sgdr_best_R_.data(), BD * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx_.stream()));
+      }
+      sampler_state_.invalidate_cache();
+      ++sgdr_restores_count_;
+      if (opts_.verbose) {
+        std::printf(
+            "[sgdr] final polish end (step %lld): restored best basin (EMA E = %+.6f -> best = %+.6f)\n",
+            static_cast<long long>(t_), sgdr_cycle_ema_energy_, sgdr_best_ema_energy_);
+        std::fflush(stdout);
+      }
+    }
+  }
+}
+
+template <typename T>
 void GpuTrainer<T>::save_good_snapshot() {
   const std::size_t P = wf_->num_params();
   const std::size_t B = cfg_.batch_size;
@@ -1962,6 +2071,7 @@ template <typename T>
 train::TrainStepStats GpuTrainer<T>::step() {
   initialize();
   run_pending_restore_warmup();
+  sgdr_begin_step_check();
   const auto t_step0 = Clock::now();
   const std::uint64_t step_idx = static_cast<std::uint64_t>(t_);
   const std::size_t B = cfg_.batch_size;
@@ -2243,9 +2353,20 @@ train::TrainStepStats GpuTrainer<T>::step() {
                               opt_type_ == "kspring" || opt_type_ == "ekspring" ||
                               opt_type_ == "proximal_ekspring" || opt_type_ == "adam_ekspring");
     const bool need_spring_eps = (opt_type_ == "spring" && !spring_use_sharded_);
+    const bool use_ek_ps_clip_e =
+        cfg_.optim.robust.ps_clip &&
+        (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+         opt_type_ == "adam_ekspring");
+    const T* d_clip_weights_in = nullptr;
+    if (use_ek_ps_clip_e) {
+      if (d_ps_energy_w_.size() != B) d_ps_energy_w_.resize(B, false, ctx_.stream());
+      opt::compute_ps_clip_energy_weights_gpu<T>(
+          ctx_, B, d_opt_energy, cfg_.optim.robust.ps_clip_c_e, d_ps_energy_w_.data());
+      d_clip_weights_in = d_ps_energy_w_.data();
+    }
     const GpuLossStats lstats = clipper_->clip_and_weight(
         ctx_, B, d_opt_energy, need_grad_w ? d_grad_weights_.data() : nullptr,
-        need_spring_eps ? d_spring_eps_bar_.data() : nullptr);
+        need_spring_eps ? d_spring_eps_bar_.data() : nullptr, nullptr, d_clip_weights_in);
     GpuLossStats bare_stats = lstats;
     if (single_state && has_local_penalties()) {
       if (ch_computed) {
@@ -2307,7 +2428,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
         wf_->eval_param_grad_batch(ctx_, B, d_R_.data(), nullptr, nullptr, d_spring_O_.data());
         st.opt = spring_->step_from_centered_energy_inplace(
             ctx_, wf_->d_params(), d_spring_O_.matrix_view(B, P), d_spring_eps_bar_.data(),
-            lstats.energy_mean, lstats.energy_var, d_uniform_w_b_.data());
+            lstats.energy_mean, lstats.energy_var, d_uniform_w_b_.data(), d_opt_energy);
       } else {
         const std::size_t shard_cols = std::min<std::size_t>(
             P, std::max<std::size_t>(65536, (4ULL << 30) / std::max<std::size_t>(1, B * sizeof(T))));
@@ -2607,6 +2728,15 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
       DeviceArenaScope hooks_scope(ctx_.arena());
       opt::EkSpringStepHooks<T> hooks{};
+      if (cfg_.optim.robust.ps_clip) {
+        if (r >= B) {
+          hooks.d_sub_local_energy = d_opt_energy;
+        } else {
+          T* d_el_sub = ctx_.arena().alloc<T>(r);
+          detail::gather_walker_rows_cuda<T>(ctx_, r, 1, d_opt_energy, d_sub_idx_.data(), d_el_sub);
+          hooks.d_sub_local_energy = d_el_sub;
+        }
+      }
       if (r_oos > 0) {
         hooks.oos_multi_fn = make_multi_log_psi_fn(d_oos_R_.data(), r_oos);
       }
@@ -2708,6 +2838,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
   if (st.finite) ew_.update(st.energy);
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
+  sgdr_end_step_update(st, rolled_back);
 
   if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 &&
       t_ >= cfg_.optim.iterations / 2 && P > 0) {
@@ -2738,6 +2869,9 @@ std::vector<train::TrainStepStats> GpuTrainer<T>::run(
   initialize();
   const std::int64_t n =
       (num_steps >= 0) ? num_steps : std::max<std::int64_t>(cfg_.optim.iterations - t_, 0);
+  if (cfg_.optim.robust.total_iterations <= 0 && num_steps > 0) {
+    sgdr_set_horizon(t_ + num_steps);
+  }
   std::vector<train::TrainStepStats> hist;
   hist.reserve(static_cast<std::size_t>(std::min<std::int64_t>(n, 1 << 20)));
   for (std::int64_t i = 0; i < n; ++i) {
@@ -2970,6 +3104,13 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
 
   const std::int64_t saved_t = t_;
   const auto saved_ew = ew_;
+  const double saved_sgdr_best_e = sgdr_best_ema_energy_;
+  const bool saved_sgdr_has_best = sgdr_has_best_;
+  const double saved_sgdr_cyc_e = sgdr_cycle_ema_energy_;
+  const bool saved_sgdr_cyc_init = sgdr_cycle_ema_init_;
+  const int saved_sgdr_cyc_steps = sgdr_cycle_steps_;
+  const int saved_sgdr_last_cyc = sgdr_last_cycle_;
+  const int saved_sgdr_restores = sgdr_restores_count_;
   const auto saved_sampler = sampler_state_.host;
   const auto saved_pmoves = sampler_state_.legacy_pmoves;
   const double saved_leg_width = sampler_state_.legacy_width;
@@ -3019,6 +3160,13 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
                                         cudaMemcpyDeviceToDevice, ctx_.stream()));
     t_ = saved_t;
     ew_ = saved_ew;
+    sgdr_best_ema_energy_ = saved_sgdr_best_e;
+    sgdr_has_best_ = saved_sgdr_has_best;
+    sgdr_cycle_ema_energy_ = saved_sgdr_cyc_e;
+    sgdr_cycle_ema_init_ = saved_sgdr_cyc_init;
+    sgdr_cycle_steps_ = saved_sgdr_cyc_steps;
+    sgdr_last_cycle_ = saved_sgdr_last_cyc;
+    sgdr_restores_count_ = saved_sgdr_restores;
     sampler_state_.host = saved_sampler;
     sampler_state_.legacy_pmoves = saved_pmoves;
     sampler_state_.legacy_width = saved_leg_width;
@@ -3283,6 +3431,13 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     const auto st = spring_->download_state(ctx_);
     put("spring_phi", st.phi);
     put("spring_diag", st.diag_fisher_ema);
+    core::Tensor<double> rm({5}, false);
+    rm[0] = st.prime_mu;
+    rm[1] = st.last_ms_lambda;
+    rm[2] = st.adaptive_var.ema_energy_var;
+    rm[3] = st.adaptive_var.ref_energy_var;
+    rm[4] = st.adaptive_var.initialized ? 1.0 : 0.0;
+    p.opt_tensors["robust_meta"] = std::move(rm);
   } else if (kspring_) {
     const auto st = kspring_->download_state(ctx_);
     put("kspring_velocity", st.velocity);
@@ -3294,6 +3449,13 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     core::Tensor<double> es({1}, false);
     es[0] = static_cast<double>(st.ekfac_step);
     p.opt_tensors["ekspring_ekfac_step"] = std::move(es);
+    core::Tensor<double> rm({5}, false);
+    rm[0] = st.prime_mu;
+    rm[1] = st.last_ms_lambda;
+    rm[2] = st.adaptive_var.ema_energy_var;
+    rm[3] = st.adaptive_var.ref_energy_var;
+    rm[4] = st.adaptive_var.initialized ? 1.0 : 0.0;
+    p.opt_tensors["robust_meta"] = std::move(rm);
     if (opt_type_ == "adam_ekspring") {
       const auto ast = ekspring_->download_progressive_adam_state(ctx_);
       put("adam_ek_mu", ast.mu);
@@ -3370,6 +3532,13 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   has_good_ema_snapshot_ = false;
   last_good_step_ = -1;
   good_var_ema_ = 0.0;
+  sgdr_best_ema_energy_ = std::numeric_limits<double>::infinity();
+  sgdr_has_best_ = false;
+  sgdr_cycle_ema_energy_ = 0.0;
+  sgdr_cycle_ema_init_ = false;
+  sgdr_cycle_steps_ = 0;
+  sgdr_last_cycle_ = -1;
+  sgdr_restores_count_ = 0;
   t_ = r.t_init;
 
   if (r.opt_state_compatible) {
@@ -3405,6 +3574,14 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       auto st = spring_->download_state(ctx_);
       get("spring_phi", st.phi);
       get("spring_diag", st.diag_fisher_ema);
+      if (auto it = p.opt_tensors.find("robust_meta");
+          it != p.opt_tensors.end() && it->second.size() >= 5) {
+        st.prime_mu = it->second[0];
+        st.last_ms_lambda = it->second[1];
+        st.adaptive_var.ema_energy_var = it->second[2];
+        st.adaptive_var.ref_energy_var = it->second[3];
+        st.adaptive_var.initialized = (it->second[4] > 0.5);
+      }
       st.step = opt_step;
       spring_->upload_state(ctx_, st);
     } else if (kspring_) {
@@ -3420,6 +3597,14 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       if (auto it = p.opt_tensors.find("ekspring_ekfac_step");
           it != p.opt_tensors.end() && it->second.size() == 1) {
         st.ekfac_step = static_cast<std::int64_t>(it->second[0]);
+      }
+      if (auto it = p.opt_tensors.find("robust_meta");
+          it != p.opt_tensors.end() && it->second.size() >= 5) {
+        st.prime_mu = it->second[0];
+        st.last_ms_lambda = it->second[1];
+        st.adaptive_var.ema_energy_var = it->second[2];
+        st.adaptive_var.ref_energy_var = it->second[3];
+        st.adaptive_var.initialized = (it->second[4] > 0.5);
       }
       st.step = opt_step;
       ekspring_->upload_state(ctx_, st);

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -168,6 +169,8 @@ class GpuTrainer {
 
   std::size_t num_params() const noexcept { return wf_ ? wf_->num_params() : 0; }
   std::int64_t current_step() const noexcept { return t_; }
+  int sgdr_restores_count() const noexcept { return sgdr_restores_count_; }
+  double sgdr_best_ema_energy() const noexcept { return sgdr_best_ema_energy_; }
   double mcmc_width() const noexcept;
   const std::string& save_dir() const noexcept { return save_dir_; }
   CudaPrecision precision() const noexcept { return opts_.precision; }
@@ -204,6 +207,9 @@ class GpuTrainer {
   void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
   void run_pending_restore_warmup();
   void reset_optimizer_velocity();
+  void sgdr_set_horizon(std::int64_t horizon);
+  void sgdr_begin_step_check();
+  void sgdr_end_step_update(const train::TrainStepStats& st, bool rolled_back);
   void save_good_snapshot();
   void rollback_to_good_snapshot(const char* reason);
   void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
@@ -319,6 +325,17 @@ class GpuTrainer {
   DeviceBuffer<T> d_last_good_params_;///< `[P]` NaN / symmetry rollback snapshot
   DeviceBuffer<T> d_last_good_R_;     ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
   DeviceBuffer<double> d_last_good_ema_params_; ///< `[P]` NaN rollback snapshot of FP64 EMA
+  DeviceBuffer<T> d_ps_energy_w_;     ///< `[B]` PS-Clip energy Huber weights (EK-SPRING)
+  DeviceBuffer<T> d_sgdr_best_params_;///< `[P]` SGDR best-basin parameter snapshot
+  DeviceBuffer<T> d_sgdr_best_R_;     ///< `[B * sample_coord_dim_]` SGDR best-basin walkers
+  double sgdr_best_ema_energy_ = std::numeric_limits<double>::infinity();
+  bool sgdr_has_best_ = false;
+  double sgdr_cycle_ema_energy_ = 0.0;
+  bool sgdr_cycle_ema_init_ = false;
+  int sgdr_cycle_steps_ = 0;
+  int sgdr_last_cycle_ = -1;
+  int sgdr_restores_count_ = 0;
+  std::int64_t sgdr_horizon_ = 0;
   bool has_good_snapshot_ = false;
   bool has_good_ema_snapshot_ = false;
   std::int64_t last_good_step_ = -1;

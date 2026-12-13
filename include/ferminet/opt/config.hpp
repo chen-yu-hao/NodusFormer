@@ -358,6 +358,7 @@ struct OptimConfig {
   KSpringConfig kspring{};
   EkSpringConfig ekspring{};
   AdamEkSpringConfig adam_ekspring{};
+  RobustOptConfig robust{};
   WqmcConfig wqmc{};
   VmcOverlapConfig vmc_overlap{};
   SymmetrySubConfig symmetry{};

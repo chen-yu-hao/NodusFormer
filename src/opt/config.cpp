@@ -365,6 +365,10 @@ void FermiNetConfig::sync_subconfigs() noexcept {
   optim.ekspring.clip_local_energy = optim.clip_local_energy;
   optim.ekspring.clip_from_median = optim.clip_median;
   optim.ekspring.center_at_clipped_energy = optim.center_at_clip;
+  RobustOptConfig r_synced = optim.robust;
+  if (r_synced.total_iterations <= 0) r_synced.total_iterations = optim.iterations;
+  optim.spring.robust = r_synced;
+  optim.ekspring.robust = r_synced;
 }
 
 void FermiNetConfig::validate(std::size_t num_ranks) const {
@@ -666,6 +670,56 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (optim.ema_decay < 0.0 || optim.ema_decay >= 1.0) {
     throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
+  }
+  {
+    const auto& rb = optim.robust;
+    if (!std::isfinite(rb.ps_clip_c_o) || rb.ps_clip_c_o < 0.0 ||
+        !std::isfinite(rb.ps_clip_c_e) || rb.ps_clip_c_e < 0.0) {
+      throw std::invalid_argument("optim.robust.ps_clip_{c_o,c_e} must be finite and >= 0");
+    }
+    if (!std::isfinite(rb.ps_clip_ess_min) || rb.ps_clip_ess_min <= 0.0 || rb.ps_clip_ess_min > 1.0) {
+      throw std::invalid_argument("optim.robust.ps_clip_ess_min must be in (0, 1]");
+    }
+    if (rb.ms_sr_k < 1 || rb.ms_sr_k > 16) {
+      throw std::invalid_argument("optim.robust.ms_sr_k must be in [1, 16]");
+    }
+    if (!std::isfinite(rb.ms_sr_lambda_min) || rb.ms_sr_lambda_min <= 0.0) {
+      throw std::invalid_argument("optim.robust.ms_sr_lambda_min must be finite and > 0");
+    }
+    if (!std::isfinite(rb.prime_c0) || rb.prime_c0 <= 0.0) {
+      throw std::invalid_argument("optim.robust.prime_c0 must be finite and > 0");
+    }
+    if (!std::isfinite(rb.prime_mu_max) || rb.prime_mu_max < 0.0 || rb.prime_mu_max >= 1.0) {
+      throw std::invalid_argument("optim.robust.prime_mu_max must be in [0, 1)");
+    }
+    if (!std::isfinite(rb.prime_beta) || rb.prime_beta <= 0.0 || rb.prime_beta > 1.0) {
+      throw std::invalid_argument("optim.robust.prime_beta must be in (0, 1]");
+    }
+    if (!std::isfinite(rb.prime_restart_factor) || rb.prime_restart_factor < 0.0 ||
+        rb.prime_restart_factor > 1.0) {
+      throw std::invalid_argument("optim.robust.prime_restart_factor must be in [0, 1]");
+    }
+    if (!std::isfinite(rb.fs_sgld_sigma0) || rb.fs_sgld_sigma0 < 0.0 ||
+        !std::isfinite(rb.fs_sgld_max_radius) || rb.fs_sgld_max_radius < 0.0) {
+      throw std::invalid_argument("optim.robust.fs_sgld_{sigma0,max_radius} must be finite and >= 0");
+    }
+    if (!std::isfinite(rb.fs_sgld_polish_frac) || rb.fs_sgld_polish_frac < 0.0 ||
+        rb.fs_sgld_polish_frac > 1.0) {
+      throw std::invalid_argument("optim.robust.fs_sgld_polish_frac must be in [0, 1]");
+    }
+    if (rb.sgdr_cycles < 0 || !std::isfinite(rb.sgdr_cycle_mult) || rb.sgdr_cycle_mult < 1.0) {
+      throw std::invalid_argument("optim.robust.sgdr_cycles >= 0 and sgdr_cycle_mult >= 1.0 required");
+    }
+    if (!std::isfinite(rb.sgdr_lr_min_ratio) || rb.sgdr_lr_min_ratio < 0.0 ||
+        rb.sgdr_lr_min_ratio > 1.0) {
+      throw std::invalid_argument("optim.robust.sgdr_lr_min_ratio must be in [0, 1]");
+    }
+    if (!std::isfinite(rb.sgdr_ema_alpha) || rb.sgdr_ema_alpha <= 0.0 || rb.sgdr_ema_alpha > 1.0) {
+      throw std::invalid_argument("optim.robust.sgdr_ema_alpha must be in (0, 1]");
+    }
+    if (rb.sgdr_eval_warmup < 1) {
+      throw std::invalid_argument("optim.robust.sgdr_eval_warmup must be >= 1");
+    }
   }
 
   // Core-hole projector validation (`optim.core_hole`):
@@ -1450,6 +1504,33 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.adam_ekspring.fs_scale") cfg.optim.adam_ekspring.fs_scale = as_dbl();
   else if (key == "optim.adam_ekspring.oos_fs_scale_adam") cfg.optim.adam_ekspring.oos_fs_scale_adam = as_dbl();
   else if (key == "optim.adam_ekspring.progressive") cfg.optim.adam_ekspring.progressive = as_bool();
+  else if (key == "optim.robust.ps_clip") cfg.optim.robust.ps_clip = as_bool();
+  else if (key == "optim.robust.ps_clip_c_o") cfg.optim.robust.ps_clip_c_o = as_dbl();
+  else if (key == "optim.robust.ps_clip_c_e") cfg.optim.robust.ps_clip_c_e = as_dbl();
+  else if (key == "optim.robust.ps_clip_ess_min") cfg.optim.robust.ps_clip_ess_min = as_dbl();
+  else if (key == "optim.robust.ms_sr") cfg.optim.robust.ms_sr = as_bool();
+  else if (key == "optim.robust.ms_sr_k") cfg.optim.robust.ms_sr_k = as_int();
+  else if (key == "optim.robust.ms_sr_lambda_min") cfg.optim.robust.ms_sr_lambda_min = as_dbl();
+  else if (key == "optim.robust.ms_sr_use_gcv") cfg.optim.robust.ms_sr_use_gcv = as_bool();
+  else if (key == "optim.robust.prime_momentum") cfg.optim.robust.prime_momentum = as_bool();
+  else if (key == "optim.robust.prime_c0") cfg.optim.robust.prime_c0 = as_dbl();
+  else if (key == "optim.robust.prime_mu_max") cfg.optim.robust.prime_mu_max = as_dbl();
+  else if (key == "optim.robust.prime_beta") cfg.optim.robust.prime_beta = as_dbl();
+  else if (key == "optim.robust.prime_restart_cos") cfg.optim.robust.prime_restart_cos = as_dbl();
+  else if (key == "optim.robust.prime_restart_factor") cfg.optim.robust.prime_restart_factor = as_dbl();
+  else if (key == "optim.robust.fs_sgld") cfg.optim.robust.fs_sgld = as_bool();
+  else if (key == "optim.robust.fs_sgld_sigma0") cfg.optim.robust.fs_sgld_sigma0 = as_dbl();
+  else if (key == "optim.robust.fs_sgld_max_radius") cfg.optim.robust.fs_sgld_max_radius = as_dbl();
+  else if (key == "optim.robust.fs_sgld_polish_frac") cfg.optim.robust.fs_sgld_polish_frac = as_dbl();
+  else if (key == "optim.robust.fs_sgld_seed") cfg.optim.robust.fs_sgld_seed = as_u64();
+  else if (key == "optim.robust.sgdr_cycles") cfg.optim.robust.sgdr_cycles = as_int();
+  else if (key == "optim.robust.sgdr_cycle_mult") cfg.optim.robust.sgdr_cycle_mult = as_dbl();
+  else if (key == "optim.robust.sgdr_lr_min_ratio") cfg.optim.robust.sgdr_lr_min_ratio = as_dbl();
+  else if (key == "optim.robust.sgdr_reset_velocity") cfg.optim.robust.sgdr_reset_velocity = as_bool();
+  else if (key == "optim.robust.sgdr_best_restore") cfg.optim.robust.sgdr_best_restore = as_bool();
+  else if (key == "optim.robust.sgdr_ema_alpha") cfg.optim.robust.sgdr_ema_alpha = as_dbl();
+  else if (key == "optim.robust.sgdr_eval_warmup") cfg.optim.robust.sgdr_eval_warmup = as_int();
+  else if (key == "optim.robust.total_iterations") cfg.optim.robust.total_iterations = as_i64();
   else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
   else if (key == "optim.basis_anchor.target_state") cfg.optim.basis_anchor.target_state = as_int();
   else if (key == "optim.basis_anchor.basis") cfg.optim.basis_anchor.basis = raw_val;
@@ -1938,6 +2019,33 @@ std::string FermiNetConfig::to_json() const {
     << ", \"fs_scale\": " << optim.adam_ekspring.fs_scale
     << ", \"oos_fs_scale_adam\": " << optim.adam_ekspring.oos_fs_scale_adam
     << ", \"progressive\": " << (optim.adam_ekspring.progressive ? "true" : "false") << "},\n";
+  o << "    \"robust\": {\"ps_clip\": " << (optim.robust.ps_clip ? "true" : "false")
+    << ", \"ps_clip_c_o\": " << optim.robust.ps_clip_c_o
+    << ", \"ps_clip_c_e\": " << optim.robust.ps_clip_c_e
+    << ", \"ps_clip_ess_min\": " << optim.robust.ps_clip_ess_min
+    << ", \"ms_sr\": " << (optim.robust.ms_sr ? "true" : "false")
+    << ", \"ms_sr_k\": " << optim.robust.ms_sr_k
+    << ", \"ms_sr_lambda_min\": " << optim.robust.ms_sr_lambda_min
+    << ", \"ms_sr_use_gcv\": " << (optim.robust.ms_sr_use_gcv ? "true" : "false")
+    << ", \"prime_momentum\": " << (optim.robust.prime_momentum ? "true" : "false")
+    << ", \"prime_c0\": " << optim.robust.prime_c0
+    << ", \"prime_mu_max\": " << optim.robust.prime_mu_max
+    << ", \"prime_beta\": " << optim.robust.prime_beta
+    << ", \"prime_restart_cos\": " << optim.robust.prime_restart_cos
+    << ", \"prime_restart_factor\": " << optim.robust.prime_restart_factor
+    << ", \"fs_sgld\": " << (optim.robust.fs_sgld ? "true" : "false")
+    << ", \"fs_sgld_sigma0\": " << optim.robust.fs_sgld_sigma0
+    << ", \"fs_sgld_max_radius\": " << optim.robust.fs_sgld_max_radius
+    << ", \"fs_sgld_polish_frac\": " << optim.robust.fs_sgld_polish_frac
+    << ", \"fs_sgld_seed\": " << optim.robust.fs_sgld_seed
+    << ", \"sgdr_cycles\": " << optim.robust.sgdr_cycles
+    << ", \"sgdr_cycle_mult\": " << optim.robust.sgdr_cycle_mult
+    << ", \"sgdr_lr_min_ratio\": " << optim.robust.sgdr_lr_min_ratio
+    << ", \"sgdr_reset_velocity\": " << (optim.robust.sgdr_reset_velocity ? "true" : "false")
+    << ", \"sgdr_best_restore\": " << (optim.robust.sgdr_best_restore ? "true" : "false")
+    << ", \"sgdr_ema_alpha\": " << optim.robust.sgdr_ema_alpha
+    << ", \"sgdr_eval_warmup\": " << optim.robust.sgdr_eval_warmup
+    << ", \"total_iterations\": " << optim.robust.total_iterations << "},\n";
   o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false")
     << ", \"target_state\": " << optim.basis_anchor.target_state
     << ", \"anchor_batch_size\": " << optim.basis_anchor.anchor_batch_size
