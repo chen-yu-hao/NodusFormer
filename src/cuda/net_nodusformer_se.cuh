@@ -783,7 +783,7 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
                                            T* m_out = nullptr,
                                            T* S_out = nullptr,
                                            T* O_unnorm_out = nullptr) {
-  __shared__ T s_qi[4][32];
+  __shared__ T s_qi[4][64];
   extern __shared__ unsigned char smem_raw[];
   T* s_base = reinterpret_cast<T*>(smem_raw);
 
@@ -799,8 +799,10 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
 
   const std::size_t d_v = H * v_dim;
   const T* qi_g = Q + (b * ne + i) * q_ld + h * qk_dim;
-  if (qk_dim <= 32 && static_cast<std::size_t>(lane) < qk_dim) {
-    s_qi[w][lane] = qi_g[lane];
+  if (qk_dim <= 64) {
+    for (std::size_t m = static_cast<std::size_t>(lane); m < qk_dim; m += 32) {
+      s_qi[w][m] = qi_g[m];
+    }
   }
   __syncwarp();
 
@@ -818,7 +820,7 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
       const std::size_t up = upair_index_se(a, b_e, ne);
       z = b_u_all[(b * n_upairs + up) * bias_ld + h_col];
     }
-    if (qk_dim <= 32) {
+    if (qk_dim <= 64) {
       for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(s_qi[w][m], kj[m], z);
     } else {
       for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(qi_g[m], kj[m], z);

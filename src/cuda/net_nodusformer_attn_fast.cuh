@@ -4317,6 +4317,410 @@ __global__ void sparse_qk_bias_attention_jet_tm_general_kernel(std::size_t b0,
   }
 }
 
+// Specialized cooperative SMEM-tiled Layer-0 Sparse-QK Attention Jet for compile-time
+// `(kQk, kVDim)` in `{(32, 32), (48, 48), (64, 64)}`, arbitrary `H` and `ne`.
+// Caches per-warp `Q` (val/lap/grad) in SMEM, cooperatively tiles `K`/`V` across all 4 warps,
+// precomputes `k_bar` in registers for O(kQk) `mean_dq`, and computes `do_q_i` in a single pass.
+template <typename T, int kQk, int kVDim>
+__global__ __launch_bounds__(kAttnThreads, std::is_same_v<T, float> ? 4 : 2)
+void sparse_qk_bias_attention_jet_tm_spec_kernel(std::size_t b0,
+                                                 std::size_t B_sub,
+                                                 std::size_t ne_sz,
+                                                 std::size_t H,
+                                                 ConstDeviceJetView<T> q_5p,
+                                                 ConstDeviceJetView<T> k_5p,
+                                                 ConstDeviceJetView<T> v_5p,
+                                                 const T* __restrict__ b_hm_all,
+                                                 std::size_t h_tot,
+                                                 std::size_t bias_col0,
+                                                 T* __restrict__ a_tm,
+                                                 std::size_t warp_stride,
+                                                 T* __restrict__ saved_probs = nullptr,
+                                                 T* __restrict__ saved_out0 = nullptr) {
+  static_assert(kQk == 32 || kQk == 48 || kQk == 64);
+  static_assert(kVDim == 32 || kVDim == 48 || kVDim == 64);
+  constexpr int kQkStride = kQk + 1;
+  constexpr int kVStride = kVDim + 1;
+  constexpr int kQkChunks = (kQk + 31) / 32;
+  constexpr int kVChunks = (kVDim + 31) / 32;
+  constexpr int kJTile = kCoopJTile;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
+  if (bh_sub >= B_sub * H) return;
+
+  const int ne = static_cast<int>(ne_sz);
+  const std::size_t b = b0 + (bh_sub / H);
+  const std::size_t h = bh_sub % H;
+  const int i = static_cast<int>(blockIdx.x) * kAttnWarpsPerCta + wid;
+  const bool active_i = (i < ne);
+
+  const std::size_t d_qk = H * static_cast<std::size_t>(kQk);
+  const std::size_t d_v = H * static_cast<std::size_t>(kVDim);
+  const std::size_t qh0 = h * static_cast<std::size_t>(kQk);
+  const std::size_t vh0 = h * static_cast<std::size_t>(kVDim);
+  const std::size_t h_col = bias_col0 + h;
+  const std::size_t nn = ne_sz * ne_sz;
+  const std::size_t n_pl = 3 * ne_sz + 2;
+
+  extern __shared__ unsigned char smem_raw[];
+  T* smem_base = reinterpret_cast<T*>(smem_raw);
+  T* scr = smem_base + static_cast<std::size_t>(wid) * warp_stride;
+  T* s_arr = scr;
+  T* inn_arr = s_arr + ne;
+  T* qix_s = inn_arr + ne;
+  T* qil_s = qix_s + kQkStride;
+  T* qig_s = qil_s + kQkStride;  // 3 * kQkStride
+
+  T* tile_base = smem_base + static_cast<std::size_t>(kAttnWarpsPerCta) * warp_stride;
+  T* sh_k0 = tile_base;
+  T* sh_k1 = sh_k0 + kJTile * kQkStride;
+  T* sh_v0 = sh_k1 + kJTile * kQkStride;
+  T* sh_v1 = sh_v0 + kJTile * kVStride;
+
+  const T* b_hm =
+      (b_hm_all != nullptr) ? (b_hm_all + (b * h_tot + h_col) * (8 * nn)) : nullptr;
+  const T* b_val_row = (b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(i) * ne_sz) : nullptr;
+  const T* b_lap_row =
+      (b_hm != nullptr) ? (b_hm + 7 * nn + static_cast<std::size_t>(i) * ne_sz) : nullptr;
+  const T* k_val_b = k_5p.val_ptr(b) + qh0;
+  const T* k_lap_b = k_5p.lap_ptr(b) + qh0;
+  const T* v_val_b = v_5p.val_ptr(b) + vh0;
+  const T* v_lap_b = v_5p.lap_ptr(b) + vh0;
+
+  if (active_i) {
+    const std::size_t qi_off = static_cast<std::size_t>(i) * d_qk + qh0;
+    const T* qv = q_5p.val_ptr(b) + qi_off;
+    const T* ql = q_5p.lap_ptr(b) + qi_off;
+    const T* qg0 = q_5p.grad_ptr(b, 0) + qi_off;
+    const T* qg1 = q_5p.grad_ptr(b, 1) + qi_off;
+    const T* qg2 = q_5p.grad_ptr(b, 2) + qi_off;
+#pragma unroll
+    for (int k = 0; k < kQkChunks; ++k) {
+      const int m = lane + 32 * k;
+      if (m < kQk) {
+        qix_s[m] = af_ldg(qv + m);
+        qil_s[m] = af_ldg(ql + m);
+        qig_s[0 * kQkStride + m] = af_ldg(qg0 + m);
+        qig_s[1 * kQkStride + m] = af_ldg(qg1 + m);
+        qig_s[2 * kQkStride + m] = af_ldg(qg2 + m);
+      }
+    }
+  }
+  __syncwarp();
+
+  T max_z = af_neg_inf<T>();
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kJTile) {
+    const int tile_n = (j0 + kJTile <= ne) ? kJTile : (ne - j0);
+    for (int idx = tid; idx < tile_n * kQk; idx += kAttnThreads) {
+      const int tl = idx / kQk;
+      const int m = idx % kQk;
+      const std::size_t ko = static_cast<std::size_t>(j0 + tl) * d_qk + static_cast<std::size_t>(m);
+      sh_k0[tl * kQkStride + m] = af_ldg(k_val_b + ko);
+      sh_k1[tl * kQkStride + m] = af_ldg(k_lap_b + ko);
+    }
+    __syncthreads();
+
+    if (active_i && lane < tile_n) {
+      const int j = j0 + lane;
+      const T* kjx = sh_k0 + lane * kQkStride;
+      const T* kjl = sh_k1 + lane * kQkStride;
+      T z = (b_val_row != nullptr) ? af_ldg(b_val_row + j) : T(0);
+      T lzj = (b_lap_row != nullptr) ? af_ldg(b_lap_row + j) : T(0);
+#pragma unroll 8
+      for (int mm = 0; mm < kQk; ++mm) {
+        const T qxm = qix_s[mm];
+        z = af_fma(qxm, kjx[mm], z);
+        lzj = af_fma(qil_s[mm], kjx[mm], lzj);
+        lzj = af_fma(qxm, kjl[mm], lzj);
+      }
+      if (j == i) {
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+          const T* kig = k_5p.grad_ptr(b, static_cast<std::size_t>(c)) +
+                         static_cast<std::size_t>(i) * d_qk + qh0;
+          const T* qig = qig_s + c * kQkStride;
+#pragma unroll 8
+          for (int mm = 0; mm < kQk; ++mm) {
+            lzj = af_fma(T(2) * qig[mm], af_ldg(kig + mm), lzj);
+          }
+        }
+      }
+      s_arr[j] = z;
+      inn_arr[j] = lzj;
+      if (z > max_z) max_z = z;
+    }
+    __syncthreads();
+  }
+
+  if (active_i) {
+    max_z = warp_max_af<T>(max_z);
+    T sum_e = T(0);
+    for (int j = lane; j < ne; j += 32) {
+      const T e = af_exp(s_arr[j] - max_z);
+      s_arr[j] = e;
+      sum_e += e;
+    }
+    const T inv_s = T(1) / warp_sum_af<T>(sum_e);
+    T* p_dst = (saved_probs != nullptr)
+                   ? (saved_probs + ((b * H + h) * ne_sz + static_cast<std::size_t>(i)) * ne_sz)
+                   : nullptr;
+    for (int j = lane; j < ne; j += 32) {
+      const T sj = s_arr[j] * inv_s;
+      s_arr[j] = sj;
+      if (p_dst != nullptr) p_dst[j] = sj;
+    }
+  }
+  __syncwarp();
+  const T s_ii = active_i ? s_arr[i] : T(0);
+
+  T o_r[kVChunks]{};
+  T l_r[kVChunks]{};
+  T kb_r[kQkChunks]{};
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kJTile) {
+    const int tile_n = (j0 + kJTile <= ne) ? kJTile : (ne - j0);
+    for (int idx = tid; idx < tile_n * kQk; idx += kAttnThreads) {
+      const int tl = idx / kQk;
+      const int m = idx % kQk;
+      sh_k0[tl * kQkStride + m] =
+          af_ldg(k_val_b + static_cast<std::size_t>(j0 + tl) * d_qk + static_cast<std::size_t>(m));
+    }
+    for (int idx = tid; idx < tile_n * kVDim; idx += kAttnThreads) {
+      const int tl = idx / kVDim;
+      const int d = idx % kVDim;
+      const std::size_t vo = static_cast<std::size_t>(j0 + tl) * d_v + static_cast<std::size_t>(d);
+      sh_v0[tl * kVStride + d] = af_ldg(v_val_b + vo);
+      sh_v1[tl * kVStride + d] = af_ldg(v_lap_b + vo);
+    }
+    __syncthreads();
+
+    if (active_i) {
+      for (int el = 0; el < tile_n; ++el) {
+        const T sj = s_arr[j0 + el];
+        const T* vel = sh_v0 + el * kVStride;
+        const T* vle = sh_v1 + el * kVStride;
+#pragma unroll
+        for (int k = 0; k < kVChunks; ++k) {
+          const int d = lane + 32 * k;
+          if (d < kVDim) {
+            o_r[k] = af_fma(sj, vel[d], o_r[k]);
+            l_r[k] = af_fma(sj, vle[d], l_r[k]);
+          }
+        }
+        const T* kel = sh_k0 + el * kQkStride;
+#pragma unroll
+        for (int k = 0; k < kQkChunks; ++k) {
+          const int m = lane + 32 * k;
+          if (m < kQk) {
+            kb_r[k] = af_fma(sj, kel[m], kb_r[k]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  T* a_base = active_i
+                  ? (a_tm + ((b * ne_sz + static_cast<std::size_t>(i)) * n_pl) * d_v + vh0)
+                  : nullptr;
+  if (active_i) {
+    T* out0_dst =
+        (saved_out0 != nullptr)
+            ? (saved_out0 + (b * ne_sz + static_cast<std::size_t>(i)) * d_v + vh0)
+            : nullptr;
+#pragma unroll
+    for (int k = 0; k < kVChunks; ++k) {
+      const int d = lane + 32 * k;
+      if (d < kVDim) {
+        a_base[d] = o_r[k];
+        if (out0_dst != nullptr) out0_dst[d] = o_r[k];
+      }
+    }
+  }
+
+  T sum_s2_qdk2 = T(0);
+#pragma unroll 1
+  for (int c = 0; c < 3; ++c) {
+    const T* b_di = (b_hm != nullptr)
+                        ? (b_hm + static_cast<std::size_t>(1 + c) * nn +
+                           static_cast<std::size_t>(i) * ne_sz)
+                        : nullptr;
+    const T* b_dj = (b_hm != nullptr)
+                        ? (b_hm + static_cast<std::size_t>(4 + c) * nn +
+                           static_cast<std::size_t>(i) * ne_sz)
+                        : nullptr;
+    const T* k_gradc_b = k_5p.grad_ptr(b, static_cast<std::size_t>(c)) + qh0;
+    const T* v_gradc_b = v_5p.grad_ptr(b, static_cast<std::size_t>(c)) + vh0;
+    const T* qig_c = qig_s + c * kQkStride;
+
+    T mean_dq = T(0);
+    T qdk_i = T(0);
+    T dqc_i = T(0);
+    if (active_i) {
+      T mdq = T(0);
+#pragma unroll
+      for (int k = 0; k < kQkChunks; ++k) {
+        const int m = lane + 32 * k;
+        if (m < kQk) mdq = af_fma(qig_c[m], kb_r[k], mdq);
+      }
+      if (b_di != nullptr) {
+        for (int j = lane; j < ne; j += 32) mdq = af_fma(s_arr[j], af_ldg(b_di + j), mdq);
+      }
+      mean_dq = warp_sum_af<T>(mdq);
+
+      T qdk_part = (lane == 0 && b_dj != nullptr) ? af_ldg(b_dj + i) : T(0);
+      T dqii_part = (lane == 0 && b_di != nullptr) ? af_ldg(b_di + i) : T(0);
+      const T* kix_g = k_val_b + static_cast<std::size_t>(i) * d_qk;
+      const T* kig_g = k_gradc_b + static_cast<std::size_t>(i) * d_qk;
+#pragma unroll
+      for (int k = 0; k < kQkChunks; ++k) {
+        const int m = lane + 32 * k;
+        if (m < kQk) {
+          qdk_part = af_fma(qix_s[m], af_ldg(kig_g + m), qdk_part);
+          dqii_part = af_fma(qig_c[m], af_ldg(kix_g + m), dqii_part);
+        }
+      }
+      qdk_i = warp_sum_af<T>(qdk_part);
+      dqc_i = warp_sum_af<T>(dqii_part) - mean_dq;
+    }
+
+    T doq_r[kVChunks]{};
+#pragma unroll 1
+    for (int e0 = 0; e0 < ne; e0 += kJTile) {
+      const int tile_n = (e0 + kJTile <= ne) ? kJTile : (ne - e0);
+      for (int idx = tid; idx < tile_n * kQk; idx += kAttnThreads) {
+        const int tl = idx / kQk;
+        const int m = idx % kQk;
+        const std::size_t ko =
+            static_cast<std::size_t>(e0 + tl) * d_qk + static_cast<std::size_t>(m);
+        sh_k0[tl * kQkStride + m] = af_ldg(k_val_b + ko);
+        sh_k1[tl * kQkStride + m] = af_ldg(k_gradc_b + ko);
+      }
+      for (int idx = tid; idx < tile_n * kVDim; idx += kAttnThreads) {
+        const int tl = idx / kVDim;
+        const int d = idx % kVDim;
+        const std::size_t vo =
+            static_cast<std::size_t>(e0 + tl) * d_v + static_cast<std::size_t>(d);
+        sh_v0[tl * kVStride + d] = af_ldg(v_val_b + vo);
+        sh_v1[tl * kVStride + d] = af_ldg(v_gradc_b + vo);
+      }
+      __syncthreads();
+
+      if (active_i) {
+        T s_e_lane = T(0);
+        T dk_lane = T(0);
+        T sdq_lane = T(0);
+        if (lane < tile_n) {
+          const int e = e0 + lane;
+          T dq = (b_di != nullptr) ? af_ldg(b_di + e) : T(0);
+          T dk = (b_dj != nullptr) ? af_ldg(b_dj + e) : T(0);
+          const T* kex = sh_k0 + lane * kQkStride;
+          const T* keg = sh_k1 + lane * kQkStride;
+#pragma unroll 8
+          for (int mm = 0; mm < kQk; ++mm) {
+            dq = af_fma(qig_c[mm], kex[mm], dq);
+            dk = af_fma(qix_s[mm], keg[mm], dk);
+          }
+          const T se = s_arr[e];
+          const T dqc = dq - mean_dq;
+          T cross = dqc * (-s_ii * qdk_i);
+          if (e == i) cross = af_fma(dqc, qdk_i, cross);
+          inn_arr[e] += (T(1) - T(2) * se) * dk * dk + dqc * dqc + T(2) * cross;
+          sum_s2_qdk2 = af_fma(se * se, dk * dk, sum_s2_qdk2);
+          s_e_lane = se;
+          dk_lane = dk;
+          sdq_lane = se * dqc;
+        }
+        for (int el = 0; el < tile_n; ++el) {
+          const int e = e0 + el;
+          const T se = __shfl_sync(kFullMask, s_e_lane, el);
+          const T dk = __shfl_sync(kFullMask, dk_lane, el);
+          const T sdq = __shfl_sync(kFullMask, sdq_lane, el);
+          const T sq = se * dk;
+          const T c_lap = T(2) * se * ((T(1) - se) * dk + ((e == i) ? dqc_i : T(0)));
+          T* dst = a_base + (1 + static_cast<std::size_t>(3 * e + c)) * d_v;
+          const T* ve_v = sh_v0 + el * kVStride;
+          const T* ve_g = sh_v1 + el * kVStride;
+#pragma unroll
+          for (int k = 0; k < kVChunks; ++k) {
+            const int d = lane + 32 * k;
+            if (d < kVDim) {
+              const T vval = ve_v[d];
+              const T vgrad = ve_g[d];
+              doq_r[k] = af_fma(sdq, vval, doq_r[k]);
+              dst[d] = af_fma(sq, vval - o_r[k], se * vgrad);
+              l_r[k] = af_fma(c_lap, vgrad, l_r[k]);
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+
+    if (active_i) {
+      T* diag_dst = a_base + (1 + static_cast<std::size_t>(3 * i + c)) * d_v;
+#pragma unroll
+      for (int k = 0; k < kVChunks; ++k) {
+        const int d = lane + 32 * k;
+        if (d < kVDim) diag_dst[d] += doq_r[k];
+      }
+    }
+  }
+
+  if (active_i) {
+    sum_s2_qdk2 = warp_sum_af<T>(sum_s2_qdk2);
+    T mean_in = T(0);
+    for (int j = lane; j < ne; j += 32) {
+      const T inn = inn_arr[j] + sum_s2_qdk2;
+      inn_arr[j] = inn;
+      mean_in = af_fma(s_arr[j], inn, mean_in);
+    }
+    mean_in = warp_sum_af<T>(mean_in);
+    for (int j = lane; j < ne; j += 32) {
+      inn_arr[j] = s_arr[j] * (inn_arr[j] - mean_in);
+    }
+  }
+  __syncwarp();
+
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kJTile) {
+    const int tile_n = (j0 + kJTile <= ne) ? kJTile : (ne - j0);
+    for (int idx = tid; idx < tile_n * kVDim; idx += kAttnThreads) {
+      const int tl = idx / kVDim;
+      const int d = idx % kVDim;
+      sh_v0[tl * kVStride + d] =
+          af_ldg(v_val_b + static_cast<std::size_t>(j0 + tl) * d_v + static_cast<std::size_t>(d));
+    }
+    __syncthreads();
+
+    if (active_i) {
+      for (int el = 0; el < tile_n; ++el) {
+        const T w_in = inn_arr[j0 + el];
+        const T* vel = sh_v0 + el * kVStride;
+#pragma unroll
+        for (int k = 0; k < kVChunks; ++k) {
+          const int d = lane + 32 * k;
+          if (d < kVDim) l_r[k] = af_fma(w_in, vel[d], l_r[k]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active_i) {
+    T* l_dst = a_base + (3 * ne_sz + 1) * d_v;
+#pragma unroll
+    for (int k = 0; k < kVChunks; ++k) {
+      const int d = lane + 32 * k;
+      if (d < kVDim) l_dst[d] = l_r[k];
+    }
+  }
+}
+
 // Factored Dense-Q Attention Jet on token-major `q_tm[B_c, ne, 3*ne+2, d_qk]` & `a_tm[B_c, ne, 3*ne+2, d_v]`:
 // Cooperative 4-warp SMEM `sh_k0, sh_k1, sh_v0, sh_v1` (ZERO global `k/v` loads in inner loop!)
 // + 60x smaller token-major strides (`q_step_stride = 6*d_qk`, `v_step_stride = 6*d_v`)
@@ -7601,6 +8005,51 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
                   DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
         }
       }
+      return;
+    }
+  }
+
+  if (!head_major && ((qk_dim == 32 && v_dim == 32) || (qk_dim == 48 && v_dim == 48) ||
+                      (qk_dim == 64 && v_dim == 64))) {
+    auto launch_spec = [&](auto qk_tag, auto v_tag, auto cid_tag) -> bool {
+      constexpr int kQk = decltype(qk_tag)::value;
+      constexpr int kVd = decltype(v_tag)::value;
+      constexpr int kCid = decltype(cid_tag)::value;
+      constexpr std::size_t kQkS = static_cast<std::size_t>(kQk + 1);
+      constexpr std::size_t kVS = static_cast<std::size_t>(kVd + 1);
+      const std::size_t warp_stride = 2 * ne + 5 * kQkS;
+      const std::size_t smem_bytes =
+          (detail_attn::kAttnWarpsPerCta * warp_stride +
+           2 * detail_attn::kCoopJTile * (kQkS + kVS)) *
+          sizeof(T);
+      if (smem_bytes > max_dyn_smem) return false;
+      detail_attn::configure_attn_kernel_smem<kCid, T>(
+          ctx.device_id(),
+          detail_attn::sparse_qk_bias_attention_jet_tm_spec_kernel<T, kQk, kVd>, smem_bytes,
+          default_smem, ctx.stream());
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
+        detail_attn::sparse_qk_bias_attention_jet_tm_spec_kernel<T, kQk, kVd>
+            <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
+                b0, b_sub, ne, H, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, a_tm, warp_stride,
+                saved_probs, saved_out0);
+      }
+      return true;
+    };
+    if (qk_dim == 32 && launch_spec(std::integral_constant<int, 32>{},
+                                    std::integral_constant<int, 32>{},
+                                    std::integral_constant<int, 120>{})) {
+      return;
+    }
+    if (qk_dim == 48 && launch_spec(std::integral_constant<int, 48>{},
+                                    std::integral_constant<int, 48>{},
+                                    std::integral_constant<int, 121>{})) {
+      return;
+    }
+    if (qk_dim == 64 && launch_spec(std::integral_constant<int, 64>{},
+                                    std::integral_constant<int, 64>{},
+                                    std::integral_constant<int, 122>{})) {
       return;
     }
   }
@@ -14474,17 +14923,264 @@ __global__ void dense_v_sparse_scores_jet_kernel(
   }
 }
 
-template <typename T, bool TokenMajor>
+// Cooperative 4-warp SMEM-tiled Dense-V Score Jet for compile-time `kQk` in `{32, 48, 64}`.
+// Caches per-warp `Q` (val/lap/grad) in SMEM and cooperatively loads `K` tiles across 4 warps.
+template <typename T, int kQk>
+__global__ __launch_bounds__(detail_attn::kAttnThreads, std::is_same_v<T, float> ? 4 : 2)
+void dense_v_sparse_scores_jet_spec_kernel(std::size_t b0,
+                                           std::size_t B_sub,
+                                           std::size_t ne_sz,
+                                           std::size_t H_sz,
+                                           ConstDeviceJetView<T> q_5p,
+                                           ConstDeviceJetView<T> k_5p,
+                                           const T* __restrict__ b_hm_all,
+                                           std::size_t h_tot,
+                                           std::size_t bias_col0,
+                                           T* __restrict__ s_out,
+                                           T* __restrict__ dqk_c_s_out,
+                                           T* __restrict__ s_qdk_out,
+                                           T* __restrict__ ls_out,
+                                           T* __restrict__ saved_probs,
+                                           std::size_t warp_stride) {
+  static_assert(kQk == 32 || kQk == 48 || kQk == 64);
+  constexpr int kStride = kQk + 1;
+  constexpr int kQkChunks = (kQk + 31) / 32;
+  constexpr int kJTile = detail_attn::kCoopJTile;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
+  if (bh_sub >= B_sub * H_sz) return;
+
+  const int ne = static_cast<int>(ne_sz);
+  const std::size_t b = b0 + (bh_sub / H_sz);
+  const std::size_t h = bh_sub % H_sz;
+  const std::size_t bh = b * H_sz + h;
+  const int i = static_cast<int>(blockIdx.x) * detail_attn::kAttnWarpsPerCta + wid;
+  const bool active_i = (i < ne);
+  const std::size_t row_hi = bh * ne_sz + static_cast<std::size_t>(i);
+
+  const std::size_t d_qk = H_sz * static_cast<std::size_t>(kQk);
+  const std::size_t qh0 = h * static_cast<std::size_t>(kQk);
+  const std::size_t h_col = bias_col0 + h;
+  const std::size_t nn = ne_sz * ne_sz;
+
+  extern __shared__ unsigned char smem_raw[];
+  T* smem_base = reinterpret_cast<T*>(smem_raw);
+  T* scr = smem_base + static_cast<std::size_t>(wid) * warp_stride;
+  T* s_arr = scr;
+  T* dqk = s_arr + ne;
+  T* qdk = dqk + 3 * ne;
+  T* lz = qdk + 3 * ne;
+  T* qix_s = lz + ne;
+  T* qil_s = qix_s + kStride;
+  T* qig_s = qil_s + kStride;  // 3 * kStride
+
+  T* sh_k0 = smem_base + static_cast<std::size_t>(detail_attn::kAttnWarpsPerCta) * warp_stride;
+  T* sh_k1 = sh_k0 + kJTile * kStride;
+
+  const T* b_hm =
+      (b_hm_all != nullptr) ? (b_hm_all + (b * h_tot + h_col) * (8 * nn)) : nullptr;
+  const T* b_val_row = (b_hm != nullptr) ? (b_hm + static_cast<std::size_t>(i) * ne_sz) : nullptr;
+  const T* b_lap_row =
+      (b_hm != nullptr) ? (b_hm + 7 * nn + static_cast<std::size_t>(i) * ne_sz) : nullptr;
+  const T* k_val_b = k_5p.val_ptr(b) + qh0;
+  const T* k_lap_b = k_5p.lap_ptr(b) + qh0;
+
+  if (active_i) {
+    const std::size_t qi_off = static_cast<std::size_t>(i) * d_qk + qh0;
+    const T* qv = q_5p.val_ptr(b) + qi_off;
+    const T* ql = q_5p.lap_ptr(b) + qi_off;
+    const T* qg0 = q_5p.grad_ptr(b, 0) + qi_off;
+    const T* qg1 = q_5p.grad_ptr(b, 1) + qi_off;
+    const T* qg2 = q_5p.grad_ptr(b, 2) + qi_off;
+#pragma unroll
+    for (int k = 0; k < kQkChunks; ++k) {
+      const int m = lane + 32 * k;
+      if (m < kQk) {
+        qix_s[m] = detail_attn::af_ldg(qv + m);
+        qil_s[m] = detail_attn::af_ldg(ql + m);
+        qig_s[0 * kStride + m] = detail_attn::af_ldg(qg0 + m);
+        qig_s[1 * kStride + m] = detail_attn::af_ldg(qg1 + m);
+        qig_s[2 * kStride + m] = detail_attn::af_ldg(qg2 + m);
+      }
+    }
+  }
+  __syncwarp();
+
+  T max_z = detail_attn::af_neg_inf<T>();
+#pragma unroll 1
+  for (int j0 = 0; j0 < ne; j0 += kJTile) {
+    const int tile_n = (j0 + kJTile <= ne) ? kJTile : (ne - j0);
+    for (int idx = tid; idx < tile_n * kQk; idx += detail_attn::kAttnThreads) {
+      const int tl = idx / kQk;
+      const int m = idx % kQk;
+      const std::size_t ko = static_cast<std::size_t>(j0 + tl) * d_qk + static_cast<std::size_t>(m);
+      sh_k0[tl * kStride + m] = detail_attn::af_ldg(k_val_b + ko);
+      sh_k1[tl * kStride + m] = detail_attn::af_ldg(k_lap_b + ko);
+    }
+    __syncthreads();
+
+    if (active_i && lane < tile_n) {
+      const int j = j0 + lane;
+      const T* kjx = sh_k0 + lane * kStride;
+      const T* kjl = sh_k1 + lane * kStride;
+      T z = (b_val_row != nullptr) ? detail_attn::af_ldg(b_val_row + j) : T(0);
+      T lzj = (b_lap_row != nullptr) ? detail_attn::af_ldg(b_lap_row + j) : T(0);
+#pragma unroll 8
+      for (int mm = 0; mm < kQk; ++mm) {
+        const T qxm = qix_s[mm];
+        z = detail_attn::af_fma(qxm, kjx[mm], z);
+        lzj = detail_attn::af_fma(qil_s[mm], kjx[mm], lzj);
+        lzj = detail_attn::af_fma(qxm, kjl[mm], lzj);
+      }
+      s_arr[j] = z;
+      lz[j] = lzj;
+      if (z > max_z) max_z = z;
+    }
+    __syncthreads();
+  }
+
+  if (active_i) {
+    max_z = detail_attn::warp_max_af<T>(max_z);
+    T sum_e = T(0);
+    for (int j = lane; j < ne; j += 32) {
+      const T e = detail_attn::af_exp(s_arr[j] - max_z);
+      s_arr[j] = e;
+      sum_e += e;
+    }
+    const T inv_s = T(1) / detail_attn::warp_sum_af<T>(sum_e);
+    for (int j = lane; j < ne; j += 32) {
+      const T sj = s_arr[j] * inv_s;
+      s_arr[j] = sj;
+      s_out[row_hi * ne_sz + static_cast<std::size_t>(j)] = sj;
+      if (saved_probs != nullptr) saved_probs[row_hi * ne_sz + static_cast<std::size_t>(j)] = sj;
+    }
+  }
+  __syncwarp();
+
+#pragma unroll 1
+  for (int c = 0; c < 3; ++c) {
+    const T* k_gradc_b = k_5p.grad_ptr(b, static_cast<std::size_t>(c)) + qh0;
+    const T* b_di = (b_hm != nullptr)
+                        ? (b_hm + static_cast<std::size_t>(1 + c) * nn +
+                           static_cast<std::size_t>(i) * ne_sz)
+                        : nullptr;
+    const T* b_dj = (b_hm != nullptr)
+                        ? (b_hm + static_cast<std::size_t>(4 + c) * nn +
+                           static_cast<std::size_t>(i) * ne_sz)
+                        : nullptr;
+    const T* qig_c = qig_s + c * kStride;
+
+#pragma unroll 1
+    for (int j0 = 0; j0 < ne; j0 += kJTile) {
+      const int tile_n = (j0 + kJTile <= ne) ? kJTile : (ne - j0);
+      for (int idx = tid; idx < tile_n * kQk; idx += detail_attn::kAttnThreads) {
+        const int tl = idx / kQk;
+        const int m = idx % kQk;
+        const std::size_t ko =
+            static_cast<std::size_t>(j0 + tl) * d_qk + static_cast<std::size_t>(m);
+        sh_k0[tl * kStride + m] = detail_attn::af_ldg(k_val_b + ko);
+        sh_k1[tl * kStride + m] = detail_attn::af_ldg(k_gradc_b + ko);
+      }
+      __syncthreads();
+
+      if (active_i && lane < tile_n) {
+        const int j = j0 + lane;
+        const T* kjx = sh_k0 + lane * kStride;
+        const T* kjg = sh_k1 + lane * kStride;
+        T d_q = (b_di != nullptr) ? detail_attn::af_ldg(b_di + j) : T(0);
+        T d_k = (b_dj != nullptr) ? detail_attn::af_ldg(b_dj + j) : T(0);
+        T diag_add = T(0);
+#pragma unroll 8
+        for (int mm = 0; mm < kQk; ++mm) {
+          d_q = detail_attn::af_fma(qig_c[mm], kjx[mm], d_q);
+          d_k = detail_attn::af_fma(qix_s[mm], kjg[mm], d_k);
+          if (j == i) diag_add = detail_attn::af_fma(T(2) * qig_c[mm], kjg[mm], diag_add);
+        }
+        dqk[c * ne + j] = d_q;
+        qdk[c * ne + j] = d_k;
+        if (j == i) lz[j] += diag_add;
+      }
+      __syncthreads();
+    }
+  }
+
+  if (!active_i) return;
+
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+    T mean_dq = T(0);
+    for (int j = lane; j < ne; j += 32) {
+      mean_dq = detail_attn::af_fma(s_arr[j], dqk[c * ne + j], mean_dq);
+    }
+    mean_dq = detail_attn::warp_sum_af<T>(mean_dq);
+    for (int j = lane; j < ne; j += 32) {
+      const T dqc = dqk[c * ne + j] - mean_dq;
+      dqk[c * ne + j] = dqc;
+      dqk_c_s_out[(row_hi * 3 + static_cast<std::size_t>(c)) * ne_sz + static_cast<std::size_t>(j)] =
+          s_arr[j] * dqc;
+      s_qdk_out[(row_hi * 3 + static_cast<std::size_t>(c)) * ne_sz + static_cast<std::size_t>(j)] =
+          s_arr[j] * qdk[c * ne + j];
+    }
+  }
+  __syncwarp();
+
+  T sum_s2_qdk2 = T(0);
+  for (int j = lane; j < ne; j += 32) {
+    const T q0 = qdk[j], q1 = qdk[ne + j], q2 = qdk[2 * ne + j];
+    const T qsq = q0 * q0 + q1 * q1 + q2 * q2;
+    sum_s2_qdk2 = detail_attn::af_fma(s_arr[j] * s_arr[j], qsq, sum_s2_qdk2);
+  }
+  sum_s2_qdk2 = detail_attn::warp_sum_af<T>(sum_s2_qdk2);
+
+  const T s_ii = s_arr[i];
+  const T qdk_i0 = qdk[i];
+  const T qdk_i1 = qdk[ne + i];
+  const T qdk_i2 = qdk[2 * ne + i];
+  T mean_in = T(0);
+  for (int j = lane; j < ne; j += 32) {
+    const T q0 = qdk[j], q1 = qdk[ne + j], q2 = qdk[2 * ne + j];
+    const T qsq = q0 * q0 + q1 * q1 + q2 * q2;
+    const T c0 = dqk[j], c1 = dqk[ne + j], c2 = dqk[2 * ne + j];
+    const T dqc2 = c0 * c0 + c1 * c1 + c2 * c2;
+    T cross = detail_attn::af_fma(
+        c0, -s_ii * qdk_i0,
+        detail_attn::af_fma(c1, -s_ii * qdk_i1, c2 * (-s_ii * qdk_i2)));
+    if (j == i) {
+      cross = detail_attn::af_fma(c0, qdk_i0, detail_attn::af_fma(c1, qdk_i1, c2 * qdk_i2)) + cross;
+    }
+    const T inn = lz[j] + (T(1) - T(2) * s_arr[j]) * qsq + sum_s2_qdk2 + dqc2 + T(2) * cross;
+    lz[j] = inn;
+    mean_in = detail_attn::af_fma(s_arr[j], inn, mean_in);
+  }
+  mean_in = detail_attn::warp_sum_af<T>(mean_in);
+  for (int j = lane; j < ne; j += 32) {
+    ls_out[row_hi * ne_sz + static_cast<std::size_t>(j)] = s_arr[j] * (lz[j] - mean_in);
+  }
+}
+
+template <typename T, int kQk>
+inline std::size_t dense_v_scores_spec_smem_bytes(std::size_t ne) {
+  constexpr std::size_t kS = static_cast<std::size_t>(kQk + 1);
+  return (detail_attn::kAttnWarpsPerCta * (8 * ne + 5 * kS) +
+          2 * detail_attn::kCoopJTile * kS) *
+         sizeof(T);
+}
+
+template <typename T, bool TokenMajor, std::size_t kHd = 0>
 __global__ __launch_bounds__(128) void dense_v_sparse_add_to_hm_kernel(
     std::size_t tok_off,
     std::size_t tok_sub,
     std::size_t ne,
     std::size_t H,
-    std::size_t hd,
+    std::size_t hd_rt,
     const T* __restrict__ v_a,
     ConstDeviceJetView<T> v_5p,
     T* __restrict__ v_hm_out,
     T* __restrict__ saved_v_val) {
+  const std::size_t hd = (kHd > 0) ? kHd : hd_rt;
   const std::size_t D = 3 * ne;
   const std::size_t n_pl = D + 2;
   const std::size_t p = static_cast<std::size_t>(blockIdx.x);
@@ -14510,23 +15206,23 @@ __global__ __launch_bounds__(128) void dense_v_sparse_add_to_hm_kernel(
     }
   }
 
-  for (std::size_t c = static_cast<std::size_t>(threadIdx.x); c < d_a; c += 128) {
+  for (std::size_t c = static_cast<std::size_t>(threadIdx.x); c < d_a; c += blockDim.x) {
     T val = detail_attn::af_ldg(src_row + c);
     if (add_row != nullptr) val += detail_attn::af_ldg(add_row + c);
     if (p == 0 && saved_v_val != nullptr) saved_v_val[tok * d_a + c] = val;
-    const std::size_t h = c / hd;
+    const std::size_t h = (kHd > 0) ? (c / kHd) : (c / hd);
     const std::size_t d = c - h * hd;
     v_hm_out[(((b * H + h) * ne + j) * n_pl + p) * hd + d] = val;
   }
 }
 
-template <typename T, bool TokenMajor, bool AccumOut>
+template <typename T, bool TokenMajor, bool AccumOut, std::size_t kHd = 0>
 __global__ __launch_bounds__(64) void dense_v_val_lap_kernel(
     std::size_t bh_off,
     std::size_t bh_sub,
     std::size_t ne,
     std::size_t H,
-    std::size_t hd,
+    std::size_t hd_rt,
     const T* __restrict__ v_hm,
     const T* __restrict__ sv_hm,
     const T* __restrict__ dqk_c_s,
@@ -14538,6 +15234,7 @@ __global__ __launch_bounds__(64) void dense_v_val_lap_kernel(
     T* __restrict__ a_val_lap_out,
     T* __restrict__ saved_attn_out,
     T* __restrict__ saved_attended) {
+  const std::size_t hd = (kHd > 0) ? kHd : hd_rt;
   const std::size_t i = static_cast<std::size_t>(blockIdx.x);
   const std::size_t bh_loc = static_cast<std::size_t>(blockIdx.y);
   if (i >= ne || bh_loc >= bh_sub) return;
@@ -14557,7 +15254,28 @@ __global__ __launch_bounds__(64) void dense_v_val_lap_kernel(
   const T* sqdk = s_qdk + row_hi * 3 * ne;
   const T* ls_row = ls + row_hi * ne;
 
-  for (std::size_t d = static_cast<std::size_t>(threadIdx.x); d < hd; d += 64) {
+  const T* dqc_use = dqc_s;
+  const T* sqdk_use = sqdk;
+  const T* ls_use = ls_row;
+  if constexpr (kHd > 0) {
+    extern __shared__ unsigned char smem_raw[];
+    T* s_dqc = reinterpret_cast<T*>(smem_raw);
+    T* s_sqdk = s_dqc + 3 * ne;
+    T* s_ls = s_sqdk + 3 * ne;
+    for (std::size_t idx = static_cast<std::size_t>(threadIdx.x); idx < 3 * ne; idx += blockDim.x) {
+      s_dqc[idx] = detail_attn::af_ldg(dqc_s + idx);
+      s_sqdk[idx] = detail_attn::af_ldg(sqdk + idx);
+    }
+    for (std::size_t idx = static_cast<std::size_t>(threadIdx.x); idx < ne; idx += blockDim.x) {
+      s_ls[idx] = detail_attn::af_ldg(ls_row + idx);
+    }
+    __syncthreads();
+    dqc_use = s_dqc;
+    sqdk_use = s_sqdk;
+    ls_use = s_ls;
+  }
+
+  for (std::size_t d = static_cast<std::size_t>(threadIdx.x); d < hd; d += blockDim.x) {
     const T o_val = detail_attn::af_ldg(sv_bhi + d);
     T o_lap = detail_attn::af_ldg(sv_bhi + (D + 1) * hd + d);
     T dq0 = T(0), dq1 = T(0), dq2 = T(0);
@@ -14566,11 +15284,11 @@ __global__ __launch_bounds__(64) void dense_v_val_lap_kernel(
     for (std::size_t j = 0; j < ne; ++j) {
       const T* vj = v_bh + j * n_pl * hd;
       const T vj0 = detail_attn::af_ldg(vj + d);
-      o_lap = detail_attn::af_fma(detail_attn::af_ldg(ls_row + j), vj0, o_lap);
+      o_lap = detail_attn::af_fma((kHd > 0) ? ls_use[j] : detail_attn::af_ldg(ls_use + j), vj0, o_lap);
 
-      const T wq0 = detail_attn::af_ldg(dqc_s + 0 * ne + j);
-      const T wq1 = detail_attn::af_ldg(dqc_s + 1 * ne + j);
-      const T wq2 = detail_attn::af_ldg(dqc_s + 2 * ne + j);
+      const T wq0 = (kHd > 0) ? dqc_use[0 * ne + j] : detail_attn::af_ldg(dqc_use + 0 * ne + j);
+      const T wq1 = (kHd > 0) ? dqc_use[1 * ne + j] : detail_attn::af_ldg(dqc_use + 1 * ne + j);
+      const T wq2 = (kHd > 0) ? dqc_use[2 * ne + j] : detail_attn::af_ldg(dqc_use + 2 * ne + j);
       dq0 = detail_attn::af_fma(wq0, vj0, dq0);
       dq1 = detail_attn::af_fma(wq1, vj0, dq1);
       dq2 = detail_attn::af_fma(wq2, vj0, dq2);
@@ -14581,9 +15299,9 @@ __global__ __launch_bounds__(64) void dense_v_val_lap_kernel(
       cross_q = detail_attn::af_fma(wq2, detail_attn::af_ldg(vj + (pi0 + 2) * hd + d), cross_q);
 
       const std::size_t pj0 = 1 + 3 * j;
-      const T wk0 = detail_attn::af_ldg(sqdk + 0 * ne + j);
-      const T wk1 = detail_attn::af_ldg(sqdk + 1 * ne + j);
-      const T wk2 = detail_attn::af_ldg(sqdk + 2 * ne + j);
+      const T wk0 = (kHd > 0) ? sqdk_use[0 * ne + j] : detail_attn::af_ldg(sqdk_use + 0 * ne + j);
+      const T wk1 = (kHd > 0) ? sqdk_use[1 * ne + j] : detail_attn::af_ldg(sqdk_use + 1 * ne + j);
+      const T wk2 = (kHd > 0) ? sqdk_use[2 * ne + j] : detail_attn::af_ldg(sqdk_use + 2 * ne + j);
       cross_k = detail_attn::af_fma(
           wk0,
           detail_attn::af_ldg(vj + (pj0 + 0) * hd + d) -
@@ -14629,18 +15347,19 @@ __global__ __launch_bounds__(64) void dense_v_val_lap_kernel(
   }
 }
 
-template <typename T, bool TokenMajor, bool AccumOut>
+template <typename T, bool TokenMajor, bool AccumOut, std::size_t kHd = 0>
 __global__ __launch_bounds__(128) void dense_v_grad_finalize_kernel(
     std::size_t tok_off,
     std::size_t tok_sub,
     std::size_t ne,
     std::size_t H,
-    std::size_t hd,
+    std::size_t hd_rt,
     const T* __restrict__ v_hm,
     const T* __restrict__ sv_hm,
     const T* __restrict__ s_qdk,
     const T* __restrict__ do_q_diag,
     T* __restrict__ out_buf) {
+  const std::size_t hd = (kHd > 0) ? kHd : hd_rt;
   const std::size_t D = 3 * ne;
   const std::size_t n_pl = D + 2;
   const std::size_t ec = static_cast<std::size_t>(blockIdx.x);
@@ -14656,8 +15375,8 @@ __global__ __launch_bounds__(128) void dense_v_grad_finalize_kernel(
 
   T* dst = TokenMajor ? (out_buf + (tok * n_pl + 1 + ec) * d_a)
                       : (out_buf + ((b * n_pl + 1 + ec) * ne + i) * d_a);
-  for (std::size_t c_out = static_cast<std::size_t>(threadIdx.x); c_out < d_a; c_out += 128) {
-    const std::size_t h = c_out / hd;
+  for (std::size_t c_out = static_cast<std::size_t>(threadIdx.x); c_out < d_a; c_out += blockDim.x) {
+    const std::size_t h = (kHd > 0) ? (c_out / kHd) : (c_out / hd);
     const std::size_t d = c_out - h * hd;
     const std::size_t bh = b * H + h;
     const std::size_t row_hi = bh * ne + i;
@@ -14939,6 +15658,42 @@ inline void launch_dense_v_scores(CudaContext& ctx,
                                   T* saved_probs) {
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  if (qk_dim == 32 || qk_dim == 48 || qk_dim == 64) {
+    const unsigned int i_blocks = static_cast<unsigned int>(
+        (ne + detail_attn::kAttnWarpsPerCta - 1) / detail_attn::kAttnWarpsPerCta);
+    const std::size_t max_b_sub = std::max<std::size_t>(1, 32768 / std::max<std::size_t>(H, 1));
+    auto launch_spec = [&](auto qk_tag, auto cid_tag) -> bool {
+      constexpr int kQk = decltype(qk_tag)::value;
+      constexpr int kCid = decltype(cid_tag)::value;
+      const std::size_t smem = dense_v_scores_spec_smem_bytes<T, kQk>(ne);
+      if (smem + 1024 > max_smem) return false;
+      const std::size_t ws = 8 * ne + 5 * static_cast<std::size_t>(kQk + 1);
+      detail_attn::configure_attn_kernel_smem<kCid, T>(
+          ctx.device_id(), dense_v_sparse_scores_jet_spec_kernel<T, kQk>, smem, def_smem,
+          ctx.stream());
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
+        dense_v_sparse_scores_jet_spec_kernel<T, kQk>
+            <<<grid, detail_attn::kAttnThreads, smem, ctx.stream()>>>(
+                b0, b_sub, ne, H, q_5p, k_5p, b_hm_all, h_tot, bias_col0, s_buf, dqk_c_s_buf,
+                s_qdk_buf, ls_buf, saved_probs, ws);
+      }
+      return true;
+    };
+    if (qk_dim == 32 &&
+        launch_spec(std::integral_constant<int, 32>{}, std::integral_constant<int, 130>{})) {
+      return;
+    }
+    if (qk_dim == 48 &&
+        launch_spec(std::integral_constant<int, 48>{}, std::integral_constant<int, 131>{})) {
+      return;
+    }
+    if (qk_dim == 64 &&
+        launch_spec(std::integral_constant<int, 64>{}, std::integral_constant<int, 132>{})) {
+      return;
+    }
+  }
   int warps = 4;
   std::size_t smem = static_cast<std::size_t>(warps) * 8 * ne * sizeof(T);
   if (smem > max_smem) {
@@ -15397,6 +16152,232 @@ __global__ __launch_bounds__(256) void dense_v_tm_val_lap_finish_c256_kernel(
   if (saved_attended != nullptr) saved_attended[tok * 256 + c] = av;
 }
 
+// =============================================================================
+// General Zero-Transpose Fused FP32 Dense-V Engine (`d_a in {64, 96, 128, 256}`, `ne <= 48`):
+// Eliminates `V_hm`, `S_V_hm`, `dense_v_sparse_add_to_hm`, cuBLAS `S @ V_hm`, & `grad_finalize`!
+// =============================================================================
+template <int kDa>
+__global__ __launch_bounds__(kDa) void dense_v_tm_val_lap_add_spec_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    const float* __restrict__ v_a_tm,
+    ConstDeviceJetView<float> v_5p,
+    float* __restrict__ v_val_out,
+    float* __restrict__ v_lap_out,
+    float* __restrict__ saved_v_val) {
+  const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
+  if (tok >= B_c * ne) return;
+  const std::size_t b = tok / ne;
+  const std::size_t j = tok - b * ne;
+  const std::size_t D = 3 * ne;
+  const std::size_t n_pl = D + 2;
+  const int c = static_cast<int>(threadIdx.x);
+  const float vv = __ldg(v_a_tm + (tok * n_pl + 0) * kDa + c) +
+                   __ldg(v_5p.val_ptr(b) + j * kDa + c);
+  const float vl = __ldg(v_a_tm + (tok * n_pl + D + 1) * kDa + c) +
+                   __ldg(v_5p.lap_ptr(b) + j * kDa + c);
+  v_val_out[tok * kDa + c] = vv;
+  v_lap_out[tok * kDa + c] = vl;
+  if (saved_v_val != nullptr) saved_v_val[tok * kDa + c] = vv;
+}
+
+template <int kDa>
+__global__ __launch_bounds__(kDa) void dense_v_tm_val_base_spec_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t H,
+    std::size_t hd,
+    const float* __restrict__ s_buf,
+    const float* __restrict__ dqk_c_s,
+    const float* __restrict__ ls_buf,
+    const float* __restrict__ v_val,
+    const float* __restrict__ v_lap,
+    float* __restrict__ o_val_out,
+    float* __restrict__ o_lap_acc_out,
+    float* __restrict__ do_q_diag_out,
+    float* __restrict__ saved_attn_out) {
+  const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
+  if (tok >= B_c * ne) return;
+  const std::size_t b = tok / ne;
+  const std::size_t i = tok - b * ne;
+  const int c = static_cast<int>(threadIdx.x);
+  const std::size_t h = static_cast<std::size_t>(c) / hd;
+
+  extern __shared__ float sm_vb[];
+  const std::size_t hn = H * ne;
+  float* s_s = sm_vb;
+  float* s_ls = s_s + hn;
+  float* s_dqc = s_ls + hn;  // [H, 3, ne]
+  for (std::size_t idx = static_cast<std::size_t>(c); idx < hn; idx += kDa) {
+    const std::size_t hh = idx / ne;
+    const std::size_t jj = idx - hh * ne;
+    const std::size_t row = (b * H + hh) * ne + i;
+    s_s[idx] = __ldg(s_buf + row * ne + jj);
+    s_ls[idx] = __ldg(ls_buf + row * ne + jj);
+  }
+  const std::size_t h3n = 3 * hn;
+  for (std::size_t idx = static_cast<std::size_t>(c); idx < h3n; idx += kDa) {
+    const std::size_t hh = idx / (3 * ne);
+    const std::size_t rem = idx - hh * (3 * ne);
+    const std::size_t row = (b * H + hh) * ne + i;
+    s_dqc[idx] = __ldg(dqk_c_s + row * 3 * ne + rem);
+  }
+  __syncthreads();
+
+  const float* s_row = s_s + h * ne;
+  const float* ls_row = s_ls + h * ne;
+  const float* dqc = s_dqc + h * 3 * ne;
+  const float* vv_b = v_val + b * ne * kDa + c;
+  const float* vl_b = v_lap + b * ne * kDa + c;
+
+  float ov = 0.0f, ol = 0.0f, dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f;
+  for (std::size_t j = 0; j < ne; ++j) {
+    const float sij = s_row[j];
+    const float vj = __ldg(vv_b + j * kDa);
+    const float vlj = __ldg(vl_b + j * kDa);
+    ov = fmaf(sij, vj, ov);
+    ol = fmaf(sij, vlj, fmaf(ls_row[j], vj, ol));
+    dq0 = fmaf(dqc[0 * ne + j], vj, dq0);
+    dq1 = fmaf(dqc[1 * ne + j], vj, dq1);
+    dq2 = fmaf(dqc[2 * ne + j], vj, dq2);
+  }
+  o_val_out[tok * kDa + c] = ov;
+  o_lap_acc_out[tok * kDa + c] = ol;
+  do_q_diag_out[(tok * 3 + 0) * kDa + c] = dq0;
+  do_q_diag_out[(tok * 3 + 1) * kDa + c] = dq1;
+  do_q_diag_out[(tok * 3 + 2) * kDa + c] = dq2;
+  if (saved_attn_out != nullptr) saved_attn_out[tok * kDa + c] = ov;
+}
+
+template <int kDa, int kMaxNe, bool AccumOut>
+__global__ __launch_bounds__(kDa) void dense_v_tm_fused_sv_grad_spec_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t H,
+    std::size_t hd,
+    const float* __restrict__ s_buf,
+    const float* __restrict__ dqk_c_s,
+    const float* __restrict__ s_qdk,
+    const float* __restrict__ v_a_tm,
+    ConstDeviceJetView<float> v_5p,
+    const float* __restrict__ v_val,
+    const float* __restrict__ o_val,
+    const float* __restrict__ do_q_diag,
+    float* __restrict__ o_lap_acc,
+    float* __restrict__ out_buf) {
+  const std::size_t D = 3 * ne;
+  const std::size_t n_pl = D + 2;
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t ec = static_cast<std::size_t>(blockIdx.y);
+  if (ec >= D || b >= B_c) return;
+
+  const std::size_t e = ec / 3;
+  const std::size_t ax = ec - e * 3;
+  const int c = static_cast<int>(threadIdx.x);
+  const std::size_t h = static_cast<std::size_t>(c) / hd;
+
+  extern __shared__ float sm_dv[];
+  const std::size_t hnn = H * ne * ne;
+  const std::size_t hn = H * ne;
+  float* s_S = sm_dv;
+  float* s_qdk_e = s_S + hnn;
+  float* s_dqk_e = s_qdk_e + hn;
+
+  const float* s_b = s_buf + b * hnn;
+  for (std::size_t idx = static_cast<std::size_t>(c); idx < hnn; idx += kDa) {
+    s_S[idx] = __ldg(s_b + idx);
+  }
+  for (std::size_t idx = static_cast<std::size_t>(c); idx < hn; idx += kDa) {
+    const std::size_t hh = idx / ne;
+    const std::size_t ii = idx - hh * ne;
+    const std::size_t row_hi = (b * H + hh) * ne + ii;
+    s_qdk_e[idx] = __ldg(s_qdk + (row_hi * 3 + ax) * ne + e);
+    const std::size_t row_he = (b * H + hh) * ne + e;
+    s_dqk_e[idx] = __ldg(dqk_c_s + (row_he * 3 + ax) * ne + ii);
+  }
+  __syncthreads();
+
+  float vj[kMaxNe];
+  const std::size_t base_v = (b * ne * n_pl + (1 + ec)) * kDa + static_cast<std::size_t>(c);
+  const std::size_t stride_v = n_pl * kDa;
+  const int ne_i = static_cast<int>(ne);
+  const int e_i = static_cast<int>(e);
+  const float v5 = __ldg(v_5p.grad_ptr(b, ax) + e * kDa + c);
+  float vj_e = 0.0f;
+  float cq = 0.0f;
+  const float* dqk_h = s_dqk_e + h * ne;
+#pragma unroll
+  for (int j = 0; j < kMaxNe; ++j) {
+    if (j < ne_i) {
+      float v = __ldg(v_a_tm + base_v + static_cast<std::size_t>(j) * stride_v);
+      if (j == e_i) {
+        v += v5;
+        vj_e = v;
+      }
+      vj[j] = v;
+      cq = fmaf(dqk_h[j], v, cq);
+    } else {
+      vj[j] = 0.0f;
+    }
+  }
+  const float cross_q = 2.0f * cq;
+  const float v_val_e = __ldg(v_val + (b * ne + e) * kDa + c);
+  const float do_q_e = __ldg(do_q_diag + ((b * ne + e) * 3 + ax) * kDa + c);
+  const int i_stagger = static_cast<int>(ec % ne);
+
+  for (int i0 = 0; i0 < ne_i; ++i0) {
+    const int i = (i0 + i_stagger < ne_i) ? (i0 + i_stagger) : (i0 + i_stagger - ne_i);
+    const float* s_row = s_S + (h * ne + static_cast<std::size_t>(i)) * ne;
+    float sv = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kMaxNe; ++j) {
+      if (j < ne_i) sv = fmaf(s_row[j], vj[j], sv);
+    }
+    const float sq = s_qdk_e[h * ne + static_cast<std::size_t>(i)];
+    const std::size_t tok = b * ne + static_cast<std::size_t>(i);
+    const bool is_diag = (i == e_i);
+    const float lap_d = fmaf(2.0f * sq, vj_e - sv, is_diag ? cross_q : 0.0f);
+    atomicAdd(o_lap_acc + tok * kDa + c, lap_d);
+
+    const float oi = __ldg(o_val + tok * kDa + c);
+    float gx = fmaf(sq, v_val_e - oi, sv);
+    if (is_diag) gx += do_q_e;
+
+    float* dst = out_buf + (tok * n_pl + (1 + ec)) * kDa + c;
+    if constexpr (AccumOut) {
+      *dst += gx;
+    } else {
+      *dst = gx;
+    }
+  }
+}
+
+template <int kDa, bool AccumOut>
+__global__ __launch_bounds__(kDa) void dense_v_tm_val_lap_finish_spec_kernel(
+    std::size_t B_c,
+    std::size_t ne,
+    const float* __restrict__ o_val,
+    const float* __restrict__ o_lap_acc,
+    float* __restrict__ out_buf,
+    float* __restrict__ saved_attended) {
+  const std::size_t tok = static_cast<std::size_t>(blockIdx.x);
+  if (tok >= B_c * ne) return;
+  const std::size_t D = 3 * ne;
+  const std::size_t n_pl = D + 2;
+  const int c = static_cast<int>(threadIdx.x);
+  float* dst_v = out_buf + (tok * n_pl + 0) * kDa + c;
+  float* dst_l = out_buf + (tok * n_pl + D + 1) * kDa + c;
+  float av = __ldg(o_val + tok * kDa + c);
+  float al = __ldg(o_lap_acc + tok * kDa + c);
+  if constexpr (AccumOut) {
+    av += *dst_v;
+    al += *dst_l;
+  }
+  *dst_v = av;
+  *dst_l = al;
+  if (saved_attended != nullptr) saved_attended[tok * kDa + c] = av;
+}
+
 }  // namespace detail_dense_v
 
 template <typename T>
@@ -15471,6 +16452,27 @@ inline void preconfigure_dense_v_scores_smem(const CudaContext& ctx, std::size_t
         detail_attn::sparse_qk_compact_l0_c256_kernel<T>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(l0_smem)));
   }
+  auto preconf_spec = [&](auto qk_tag) {
+    constexpr int kQk = decltype(qk_tag)::value;
+    const std::size_t s_sc = detail_dense_v::dense_v_scores_spec_smem_bytes<T, kQk>(ne);
+    if (s_sc > def_smem && s_sc + 1024 <= max_smem) {
+      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+          detail_dense_v::dense_v_sparse_scores_jet_spec_kernel<T, kQk>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s_sc)));
+    }
+    constexpr std::size_t kS = static_cast<std::size_t>(kQk + 1);
+    const std::size_t s_l0 = (detail_attn::kAttnWarpsPerCta * (2 * ne + 5 * kS) +
+                              4 * detail_attn::kCoopJTile * kS) *
+                             sizeof(T);
+    if (s_l0 > def_smem && s_l0 + 1024 <= max_smem) {
+      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+          detail_attn::sparse_qk_bias_attention_jet_tm_spec_kernel<T, kQk, kQk>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s_l0)));
+    }
+  };
+  preconf_spec(std::integral_constant<int, 32>{});
+  preconf_spec(std::integral_constant<int, 48>{});
+  preconf_spec(std::integral_constant<int, 64>{});
 }
 
 /// General exact Dense-V Attention Jet (`TokenMajor == true`: `[B_c, ne, D+2, d_a]`,
@@ -15512,15 +16514,72 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
       ctx, B_c, ne, H, qk_dim, q_5p, k_5p, b_hm_all, h_tot, bias_col0, s_buf, dqk_c_s_buf,
       s_qdk_buf, ls_buf, saved_probs);
 
+  const std::size_t d_a = H * hd;
+  // Fast zero-transpose fused FP32 engine for `d_a in {64, 96, 128, 256}` & `ne <= 48`:
+  // eliminates `V_hm`, `S_V_hm`, `dense_v_sparse_add_to_hm`, cuBLAS `S @ V_hm`, and `grad_finalize`!
+  if constexpr (std::is_same_v<T, float> && TokenMajor) {
+    const std::size_t def_smem = ctx.props().shared_mem_per_block;
+    const std::size_t smem_sv = (H * nn + 2 * H * ne) * sizeof(float);
+    const std::size_t smem_vb = 5 * H * ne * sizeof(float);
+    const bool da_ok = (d_a == 64 || d_a == 96 || d_a == 128 || d_a == 256);
+    if (da_ok && ne <= 48 && v_a_and_sv_scratch != out_buf && smem_sv <= def_smem &&
+        smem_vb <= def_smem) {
+      float* v_val = ctx.arena().alloc<float>(bn * d_a);
+      float* v_lap = ctx.arena().alloc<float>(bn * d_a);
+      float* o_val = ctx.arena().alloc<float>(bn * d_a);
+      float* o_lap_acc = ctx.arena().alloc<float>(bn * d_a);
+      float* do_q_diag = ctx.arena().alloc<float>(bn * 3 * d_a);
+      const dim3 sv_grid(static_cast<unsigned int>(B_c), static_cast<unsigned int>(D));
+      auto launch_zero_trans = [&](auto da_tag) {
+        constexpr int kDa = decltype(da_tag)::value;
+        detail_dense_v::dense_v_tm_val_lap_add_spec_kernel<kDa>
+            <<<static_cast<unsigned int>(bn), kDa, 0, ctx.stream()>>>(
+                B_c, ne, v_a_and_sv_scratch, v_5p, v_val, v_lap, saved_v_val);
+        detail_dense_v::dense_v_tm_val_base_spec_kernel<kDa>
+            <<<static_cast<unsigned int>(bn), kDa, smem_vb, ctx.stream()>>>(
+                B_c, ne, H, hd, s_buf, dqk_c_s_buf, ls_buf, v_val, v_lap, o_val, o_lap_acc,
+                do_q_diag, saved_attn_out);
+        auto run_sv = [&](auto max_ne_tag) {
+          constexpr int kMaxNe = decltype(max_ne_tag)::value;
+          detail_dense_v::dense_v_tm_fused_sv_grad_spec_kernel<kDa, kMaxNe, AccumOut>
+              <<<sv_grid, kDa, smem_sv, ctx.stream()>>>(
+                  B_c, ne, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, v_a_and_sv_scratch, v_5p, v_val,
+                  o_val, do_q_diag, o_lap_acc, out_buf);
+        };
+        if (ne <= 16) run_sv(std::integral_constant<int, 16>{});
+        else if (ne <= 24) run_sv(std::integral_constant<int, 24>{});
+        else if (ne <= 32) run_sv(std::integral_constant<int, 32>{});
+        else run_sv(std::integral_constant<int, 48>{});
+        detail_dense_v::dense_v_tm_val_lap_finish_spec_kernel<kDa, AccumOut>
+            <<<static_cast<unsigned int>(bn), kDa, 0, ctx.stream()>>>(
+                B_c, ne, o_val, o_lap_acc, out_buf, saved_attended);
+      };
+      if (d_a == 64) launch_zero_trans(std::integral_constant<int, 64>{});
+      else if (d_a == 96) launch_zero_trans(std::integral_constant<int, 96>{});
+      else if (d_a == 128) launch_zero_trans(std::integral_constant<int, 128>{});
+      else launch_zero_trans(std::integral_constant<int, 256>{});
+      return;
+    }
+  }
+
   T* v_hm = ctx.arena().alloc<T>(bh_tot * ne * n_pl * hd);
   constexpr std::size_t kMaxGridY = 32768;
-  for (std::size_t tok0 = 0; tok0 < bn; tok0 += kMaxGridY) {
-    const std::size_t tok_sub = std::min<std::size_t>(kMaxGridY, bn - tok0);
-    const dim3 grid(static_cast<unsigned int>(n_pl), static_cast<unsigned int>(tok_sub));
-    detail_dense_v::dense_v_sparse_add_to_hm_kernel<T, TokenMajor>
-        <<<grid, 128, 0, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, v_a_and_sv_scratch, v_5p, v_hm,
-                                         saved_v_val);
-  }
+  const unsigned int da_threads =
+      (d_a <= 32) ? 32u : ((d_a <= 64) ? 64u : ((d_a <= 96) ? 96u : 128u));
+  auto run_add_to_hm = [&](auto hd_tag) {
+    constexpr std::size_t kHd = decltype(hd_tag)::value;
+    for (std::size_t tok0 = 0; tok0 < bn; tok0 += kMaxGridY) {
+      const std::size_t tok_sub = std::min<std::size_t>(kMaxGridY, bn - tok0);
+      const dim3 grid(static_cast<unsigned int>(n_pl), static_cast<unsigned int>(tok_sub));
+      detail_dense_v::dense_v_sparse_add_to_hm_kernel<T, TokenMajor, kHd>
+          <<<grid, da_threads, 0, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, v_a_and_sv_scratch, v_5p,
+                                                  v_hm, saved_v_val);
+    }
+  };
+  if (hd == 32) run_add_to_hm(std::integral_constant<std::size_t, 32>{});
+  else if (hd == 48) run_add_to_hm(std::integral_constant<std::size_t, 48>{});
+  else if (hd == 64) run_add_to_hm(std::integral_constant<std::size_t, 64>{});
+  else run_add_to_hm(std::integral_constant<std::size_t, 0>{});
 
   T* sv_hm = v_a_and_sv_scratch;  // Safe reuse: `v_hm` now holds complete `V(g + a)`!
   blas::gemm_strided_batched<T>(
@@ -15529,22 +16588,41 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
       sv_hm, n_pl * hd, static_cast<long long>(ne * n_pl * hd), bh_tot);
 
   T* do_q_diag = ctx.arena().alloc<T>(bh_tot * ne * 3 * hd);
-  for (std::size_t bh0 = 0; bh0 < bh_tot; bh0 += kMaxGridY) {
-    const std::size_t bh_sub = std::min<std::size_t>(kMaxGridY, bh_tot - bh0);
-    const dim3 grid(static_cast<unsigned int>(ne), static_cast<unsigned int>(bh_sub));
-    detail_dense_v::dense_v_val_lap_kernel<T, TokenMajor, AccumOut>
-        <<<grid, 64, 0, ctx.stream()>>>(bh0, bh_sub, ne, H, hd, v_hm, sv_hm, dqk_c_s_buf, s_qdk_buf,
-                                        ls_buf, do_q_diag, out_buf, bn, nullptr, saved_attn_out,
-                                        saved_attended);
-  }
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t vl_smem = 7 * ne * sizeof(T);
+  const bool use_vl_smem = (vl_smem <= def_smem);
+  auto run_val_lap = [&](auto hd_tag) {
+    constexpr std::size_t kHd = decltype(hd_tag)::value;
+    const unsigned int vl_threads = (kHd == 32) ? 32u : 64u;
+    const std::size_t smem_use = (kHd > 0) ? vl_smem : 0;
+    for (std::size_t bh0 = 0; bh0 < bh_tot; bh0 += kMaxGridY) {
+      const std::size_t bh_sub = std::min<std::size_t>(kMaxGridY, bh_tot - bh0);
+      const dim3 grid(static_cast<unsigned int>(ne), static_cast<unsigned int>(bh_sub));
+      detail_dense_v::dense_v_val_lap_kernel<T, TokenMajor, AccumOut, kHd>
+          <<<grid, vl_threads, smem_use, ctx.stream()>>>(
+              bh0, bh_sub, ne, H, hd, v_hm, sv_hm, dqk_c_s_buf, s_qdk_buf, ls_buf, do_q_diag,
+              out_buf, bn, nullptr, saved_attn_out, saved_attended);
+    }
+  };
+  if (use_vl_smem && hd == 32) run_val_lap(std::integral_constant<std::size_t, 32>{});
+  else if (use_vl_smem && hd == 48) run_val_lap(std::integral_constant<std::size_t, 48>{});
+  else if (use_vl_smem && hd == 64) run_val_lap(std::integral_constant<std::size_t, 64>{});
+  else run_val_lap(std::integral_constant<std::size_t, 0>{});
 
-  for (std::size_t tok0 = 0; tok0 < bn; tok0 += kMaxGridY) {
-    const std::size_t tok_sub = std::min<std::size_t>(kMaxGridY, bn - tok0);
-    const dim3 grid(static_cast<unsigned int>(D), static_cast<unsigned int>(tok_sub));
-    detail_dense_v::dense_v_grad_finalize_kernel<T, TokenMajor, AccumOut>
-        <<<grid, 128, 0, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, v_hm, sv_hm, s_qdk_buf,
-                                         do_q_diag, out_buf);
-  }
+  auto run_grad_fin = [&](auto hd_tag) {
+    constexpr std::size_t kHd = decltype(hd_tag)::value;
+    for (std::size_t tok0 = 0; tok0 < bn; tok0 += kMaxGridY) {
+      const std::size_t tok_sub = std::min<std::size_t>(kMaxGridY, bn - tok0);
+      const dim3 grid(static_cast<unsigned int>(D), static_cast<unsigned int>(tok_sub));
+      detail_dense_v::dense_v_grad_finalize_kernel<T, TokenMajor, AccumOut, kHd>
+          <<<grid, da_threads, 0, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, v_hm, sv_hm, s_qdk_buf,
+                                                  do_q_diag, out_buf);
+    }
+  };
+  if (hd == 32) run_grad_fin(std::integral_constant<std::size_t, 32>{});
+  else if (hd == 48) run_grad_fin(std::integral_constant<std::size_t, 48>{});
+  else if (hd == 64) run_grad_fin(std::integral_constant<std::size_t, 64>{});
+  else run_grad_fin(std::integral_constant<std::size_t, 0>{});
 }
 
 /// Fused exact TC-256 (`3x-FP16` FP32 / `Ozaki-II` FP64) `W_aa + tanh_res + RMSNorm (+ W_qa / W_olr)`

@@ -2309,6 +2309,80 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
                                  true, false);
     verify_multiref_case<float>(ctx, ch3_open, o3_dv_all, 3, 2e-4, 2e-3, "CH3-9e-R16-dv+all-F32",
                                 true, false);
+
+    // Specialized QK32/V32 (S1/S3) & QK48/V48 (S2) fused attention + zero-transpose dense_v:
+    auto make_scaled_cfg = [](std::size_t w, std::size_t H, std::size_t hd, std::size_t qk,
+                              bool use_wo, std::size_t dets = 4) {
+      NodusFormerConfig c;
+      c.attn_mode = "dense_v";
+      c.determinants = dets;
+      c.num_layers = 2;
+      c.embed_dim = w;
+      c.num_heads = H;
+      c.qk_dim = qk;
+      c.heads_dim = hd;
+      c.mlp_hidden_dims = {w};
+      c.dense_steps = {1};
+      c.use_layer_norm = true;
+      c.lowrank_rank = 16;
+      c.use_attn_out_proj = use_wo;
+      c.use_neural_pair_jastrow = true;
+      c.pair_jastrow_ctx_dim = 16;
+      c.pair_jastrow_hidden_dim = 48;
+      c.jastrow = JastrowKind::kSimpleEE;
+      c.feature_layer.rescale_inputs = true;
+      return c;
+    };
+
+    const auto cfg_s1 = make_scaled_cfg(64, 2, 32, 32, false);
+    verify_multiref_case<double>(ctx, o3_24e, cfg_s1, 2, 1e-11, 1e-10, "O3-S1-QK32-F64", true, true);
+    verify_multiref_case<float>(ctx, o3_24e, cfg_s1, 2, 2e-4, 2e-3, "O3-S1-QK32-F32", true, true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, o3_24e, cfg_s1, 2, 2e-4, 2e-3, "O3-S1-QK32-TC", true, true);
+    }
+
+    const auto cfg_s2 = make_scaled_cfg(96, 2, 48, 48, true);
+    verify_multiref_case<double>(ctx, o3_24e, cfg_s2, 2, 1e-11, 1e-10, "O3-S2-QK48+Wo-F64", true, true);
+    verify_multiref_case<float>(ctx, o3_24e, cfg_s2, 2, 2e-4, 2e-3, "O3-S2-QK48+Wo-F32", true, true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, o3_24e, cfg_s2, 2, 2e-4, 2e-3, "O3-S2-QK48+Wo-TC", true, true);
+    }
+
+    const auto cfg_s3 = make_scaled_cfg(128, 4, 32, 32, false);
+    verify_multiref_case<double>(ctx, ch3_open, cfg_s3, 3, 1e-11, 1e-10, "CH3-S3-QK32-H4-F64", true, false);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, ch3_open, cfg_s3, 3, 2e-4, 2e-3, "CH3-S3-QK32-H4-TC", true, false);
+    }
+
+    // 42e Benzene (C6H6) exercises `32 < ne <= 48` (`kMaxNe = 48`) zero-transpose FP32 dense_v + QK48!
+    SystemSpec c6h6_42e;
+    c6h6_42e.ndim = 3;
+    c6h6_42e.atoms = {
+        Atom("C", 6, {0.0, 2.63144860, 0.0}),
+        Atom("C", 6, {-2.27890135, 1.31572431, 0.0}),
+        Atom("C", 6, {-2.27890135, -1.31572431, 0.0}),
+        Atom("C", 6, {0.0, -2.63144860, 0.0}),
+        Atom("C", 6, {2.27890135, -1.31572431, 0.0}),
+        Atom("C", 6, {2.27890135, 1.31572431, 0.0}),
+        Atom("H", 1, {-4.04725653, 2.33668464, 0.0}),
+        Atom("H", 1, {-4.04725653, -2.33668464, 0.0}),
+        Atom("H", 1, {0.0, -4.67336930, 0.0}),
+        Atom("H", 1, {4.04725653, -2.33668464, 0.0}),
+        Atom("H", 1, {4.04725653, 2.33668464, 0.0}),
+        Atom("H", 1, {0.0, 4.67336930, 0.0}),
+    };
+    c6h6_42e.nspins = {21, 21};
+    const auto cfg_c6h6_s2 = make_scaled_cfg(96, 2, 48, 48, false, 4);
+    verify_multiref_case<double>(ctx, c6h6_42e, cfg_c6h6_s2, 2, 1e-11, 1e-10, "C6H6-42e-S2-QK48-F64",
+                                 false, false);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, c6h6_42e, cfg_c6h6_s2, 2, 5e-4, 5e-3, "C6H6-42e-S2-QK48-TC",
+                                  false, false);
+    }
   }
 
   // 11e) Cyclic multi-det SCF orbital-MSE pretraining (`kdet_scf = 4`, `K = 6` -> `k % 4`)

@@ -7683,6 +7683,11 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
   const std::size_t rank = cfg_.lowrank_rank;
   const T inv_sqrt_qk = static_cast<T>(1.0 / std::sqrt(static_cast<double>(cfg_.qk_dim)));
   const T* P = d_params_.data();
+  const bool use_attn_fwd_fast =
+      ((cfg_.qk_dim == 32 && cfg_.heads_dim == 32) ||
+       (cfg_.qk_dim == 48 && cfg_.heads_dim == 48) ||
+       (cfg_.qk_dim == 64 && cfg_.heads_dim == 64)) &&
+      nf_valgrad_fast::can_use_attn_fwd_smem<T>(ctx, ne, cfg_.qk_dim, cfg_.heads_dim);
 
   const bool env_1e_iso_or_null =
       (lay_.env_1e_spec.cfg.kind == net::EnvelopeKind::kIsotropic ||
@@ -7825,11 +7830,18 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
           blas::gemm<T>(ctx, g, ConstDeviceMatrixView<T>(w_l0_qkv, d_g, l0_cols),
                         DeviceMatrixView<T>(qkv_buf, B_c * ne, l0_cols));
           T* l0_dst = lay_.attn_l0.has_out_proj ? tmp_attn_o.data() : a.data();
-          biased_attention_primal_strided_kernel<T, true>
-              <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                  B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
-                  qkv_buf + 2 * d_qk, b_u_all_ptr, h_tot, 0, l0_dst, false, nullptr, l0_cols,
-                  l0_cols, l0_cols);
+          if (use_attn_fwd_fast) {
+            nf_valgrad_fast::launch_attn_fwd_smem<T>(
+                ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
+                qkv_buf + 2 * d_qk, l0_cols, l0_cols, l0_cols, b_u_all_ptr, h_tot, 0, l0_dst,
+                false, nullptr, /*bias_head_major=*/false);
+          } else {
+            biased_attention_primal_strided_kernel<T, true>
+                <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                    B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
+                    qkv_buf + 2 * d_qk, b_u_all_ptr, h_tot, 0, l0_dst, false, nullptr, l0_cols,
+                    l0_cols, l0_cols);
+          }
           if (lay_.attn_l0.has_out_proj) {
             blas::gemm<T>(ctx, tmp_attn_o,
                           ConstDeviceMatrixView<T>(P + lay_.attn_l0.o_w.off_w, d_a, d_a), a);
@@ -7852,19 +7864,33 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
                           dn_cols);
           }
           if (da.has_out_proj) {
-            biased_attention_primal_strided_kernel<T, true>
-                <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                    B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
-                    qkv_buf + 2 * d_qk, b_u_all_ptr, h_tot, (1 + d_idx) * H, tmp_attn_o.data(),
-                    false, nullptr, dn_cols, dn_cols, dn_cols);
+            if (use_attn_fwd_fast) {
+              nf_valgrad_fast::launch_attn_fwd_smem<T>(
+                  ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
+                  qkv_buf + 2 * d_qk, dn_cols, dn_cols, dn_cols, b_u_all_ptr, h_tot,
+                  (1 + d_idx) * H, tmp_attn_o.data(), false, nullptr, /*bias_head_major=*/false);
+            } else {
+              biased_attention_primal_strided_kernel<T, true>
+                  <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                      B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
+                      qkv_buf + 2 * d_qk, b_u_all_ptr, h_tot, (1 + d_idx) * H, tmp_attn_o.data(),
+                      false, nullptr, dn_cols, dn_cols, dn_cols);
+            }
             blas::gemm<T>(ctx, tmp_attn_o, ConstDeviceMatrixView<T>(P + da.o_w.off_w, d_a, d_a), a,
                           T(1), T(1));
           } else {
-            biased_attention_primal_strided_kernel<T, true>
-                <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                    B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
-                    qkv_buf + 2 * d_qk, b_u_all_ptr, h_tot, (1 + d_idx) * H, a.data(), true,
-                    nullptr, dn_cols, dn_cols, dn_cols);
+            if (use_attn_fwd_fast) {
+              nf_valgrad_fast::launch_attn_fwd_smem<T>(
+                  ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
+                  qkv_buf + 2 * d_qk, dn_cols, dn_cols, dn_cols, b_u_all_ptr, h_tot,
+                  (1 + d_idx) * H, a.data(), true, nullptr, /*bias_head_major=*/false);
+            } else {
+              biased_attention_primal_strided_kernel<T, true>
+                  <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                      B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, qkv_buf, qkv_buf + d_qk,
+                      qkv_buf + 2 * d_qk, b_u_all_ptr, h_tot, (1 + d_idx) * H, a.data(), true,
+                      nullptr, dn_cols, dn_cols, dn_cols);
+            }
           }
 
           const auto& dm = lay_.dense_mlp[d_idx];
@@ -10353,6 +10379,11 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             nf_attn_fast::linear_tc_c256<T>(ctx, m_rows, d_a, src_tm, w_mat, d_a, dst_tm)) {
           return;
         }
+        if (d_a >= 96 &&
+            nf_attn_fast::linear_tc<T>(ctx, m_rows, d_a, d_a, src_tm, d_a, w_mat, d_a, dst_tm,
+                                       d_a)) {
+          return;
+        }
         blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, m_rows, d_a, d_a,
                       T(1), src_tm, d_a, w_mat, d_a, T(0), dst_tm, d_a);
       };
@@ -11701,10 +11732,15 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
         (l2_int > 0) ? static_cast<std::size_t>(l2_int) : (32ull * 1024ull * 1024ull);
     const bool any_dv_batch = std::any_of(lay_.dense_attn.begin(), lay_.dense_attn.end(),
                                           [](const auto& da) { return da.is_dense_v; });
-    const bool fast_fp32_dv_c256 =
-        any_dv_batch && std::is_same_v<T, float> && (lay_.many_body_dim == 256) && (ne <= 32);
+    const std::size_t d_a_b = lay_.many_body_dim;
+    const bool fast_fp32_dv_zero_trans =
+        any_dv_batch && std::is_same_v<T, float> &&
+        ((d_a_b == 256 && ne <= 32) ||
+         ((d_a_b == 64 || d_a_b == 96 || d_a_b == 128) && ne <= 48 &&
+          (cfg_.num_heads * ne * ne + 2 * cfg_.num_heads * ne) * sizeof(float) <=
+              ctx.props().shared_mem_per_block));
     const std::size_t bytes_per_walker_a =
-        ((any_dv_batch && !fast_fp32_dv_c256) ? 2ull : 1ull) * ne * (D + 2) * lay_.many_body_dim *
+        ((any_dv_batch && !fast_fp32_dv_zero_trans) ? 2ull : 1ull) * ne * (D + 2) * d_a_b *
         sizeof(T);
     // Keep `a_tm` L2-resident (immune to caller `set_chunk_sizes(512)`!) while preserving full SM
     // saturation in 1e/QKV/Slater/NJ kernels:
@@ -11967,6 +12003,11 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
   const std::size_t n_dense = lay_.dense_steps.size();
   const T inv_sqrt_qk = static_cast<T>(1.0 / std::sqrt(static_cast<double>(cfg_.qk_dim)));
   const T* P = d_params_.data();
+  const bool use_pg_attn_fwd_fast =
+      ((cfg_.qk_dim == 32 && cfg_.heads_dim == 32) ||
+       (cfg_.qk_dim == 48 && cfg_.heads_dim == 48) ||
+       (cfg_.qk_dim == 64 && cfg_.heads_dim == 64)) &&
+      nf_valgrad_fast::can_use_attn_fwd_smem<T>(ctx, ne, cfg_.qk_dim, cfg_.heads_dim);
   auto view = [&](DeviceBuffer<T>& buf, std::size_t rows, std::size_t cols) {
     return DeviceMatrixView<T>(buf.data() + offset * rows * cols, B_c * rows, cols);
   };
@@ -12174,10 +12215,17 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
         blas::gemm<T>(ctx, g_cur, ConstDeviceMatrixView<T>(P + a0.k_w.off_w, d_g, d_qk), k0);
         blas::gemm<T>(ctx, g_cur, ConstDeviceMatrixView<T>(P + a0.v_w.off_w, d_g, d_a), v0);
         T* l0_dst = a0.has_out_proj ? a0_attn_out.data() : a0_prenorm.data();
-        biased_attention_primal_strided_kernel<T, true>
-            <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q0.data(), k0.data(), v0.data(),
-                b_u_all_ptr, h_tot, 0, l0_dst, false, p0_probs);
+        if (use_pg_attn_fwd_fast) {
+          nf_valgrad_fast::launch_attn_fwd_smem<T>(
+              ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q0.data(), k0.data(), v0.data(), d_qk,
+              d_qk, d_a, b_u_all_ptr, h_tot, 0, l0_dst, false, p0_probs,
+              /*bias_head_major=*/false);
+        } else {
+          biased_attention_primal_strided_kernel<T, true>
+              <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                  B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q0.data(), k0.data(), v0.data(),
+                  b_u_all_ptr, h_tot, 0, l0_dst, false, p0_probs);
+        }
         if (a0.has_out_proj) {
           blas::gemm<T>(ctx, a0_attn_out, ConstDeviceMatrixView<T>(P + a0.o_w.off_w, d_a, d_a),
                         a0_prenorm);
@@ -12214,20 +12262,36 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
                                             a_cur.size() * sizeof(T), cudaMemcpyDeviceToDevice,
                                             ctx.stream()));
         if (da.has_out_proj) {
-          biased_attention_primal_strided_kernel<T, true>
-              <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                  B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
-                  dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot, (1 + d_idx) * H,
-                  da_attn_out[d_idx].data(), false, dp_probs[d_idx]);
+          if (use_pg_attn_fwd_fast) {
+            nf_valgrad_fast::launch_attn_fwd_smem<T>(
+                ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                dk_mat[d_idx].data(), dv_mat[d_idx].data(), d_qk, d_qk, d_a, b_u_all_ptr, h_tot,
+                (1 + d_idx) * H, da_attn_out[d_idx].data(), false, dp_probs[d_idx],
+                /*bias_head_major=*/false);
+          } else {
+            biased_attention_primal_strided_kernel<T, true>
+                <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                    B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                    dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot,
+                    (1 + d_idx) * H, da_attn_out[d_idx].data(), false, dp_probs[d_idx]);
+          }
           blas::gemm<T>(ctx, da_attn_out[d_idx],
                         ConstDeviceMatrixView<T>(P + da.o_w.off_w, d_a, d_a),
                         da_after_attn[d_idx], T(1), T(1));
         } else {
-          biased_attention_primal_strided_kernel<T, true>
-              <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                  B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
-                  dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot, (1 + d_idx) * H,
-                  da_after_attn[d_idx].data(), true, dp_probs[d_idx]);
+          if (use_pg_attn_fwd_fast) {
+            nf_valgrad_fast::launch_attn_fwd_smem<T>(
+                ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                dk_mat[d_idx].data(), dv_mat[d_idx].data(), d_qk, d_qk, d_a, b_u_all_ptr, h_tot,
+                (1 + d_idx) * H, da_after_attn[d_idx].data(), true, dp_probs[d_idx],
+                /*bias_head_major=*/false);
+          } else {
+            biased_attention_primal_strided_kernel<T, true>
+                <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                    B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                    dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot,
+                    (1 + d_idx) * H, da_after_attn[d_idx].data(), true, dp_probs[d_idx]);
+          }
         }
 
         const auto& dm = lay_.dense_mlp[d_idx];
@@ -12831,6 +12895,11 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
   const T inv_sqrt_qk = static_cast<T>(1.0 / std::sqrt(static_cast<double>(cfg_.qk_dim)));
   const T* P = d_params_.data();
   const bool need_grad = (d_grad_params_acc != nullptr);
+  const bool use_pg_attn_fwd_fast =
+      ((cfg_.qk_dim == 32 && cfg_.heads_dim == 32) ||
+       (cfg_.qk_dim == 48 && cfg_.heads_dim == 48) ||
+       (cfg_.qk_dim == 64 && cfg_.heads_dim == 64)) &&
+      nf_valgrad_fast::can_use_attn_fwd_smem<T>(ctx, ne, cfg_.qk_dim, cfg_.heads_dim);
 
   const std::size_t n_upairs = (ne * (ne - 1)) / 2;
   T* d_ae = (na > 0) ? ctx.arena().alloc<T>(B_c * ne * na * 3) : nullptr;
@@ -12954,10 +13023,17 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
         blas::gemm<T>(ctx, g_cur, ConstDeviceMatrixView<T>(P + a0.k_w.off_w, d_g, d_qk), k0);
         blas::gemm<T>(ctx, g_cur, ConstDeviceMatrixView<T>(P + a0.v_w.off_w, d_g, d_a), v0);
         T* l0_dst = a0.has_out_proj ? a0_attn_out.data() : a0_prenorm.data();
-        biased_attention_primal_strided_kernel<T, true>
-            <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q0.data(), k0.data(), v0.data(),
-                b_u_all_ptr, h_tot, 0, l0_dst, false, p0_probs);
+        if (use_pg_attn_fwd_fast) {
+          nf_valgrad_fast::launch_attn_fwd_smem<T>(
+              ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q0.data(), k0.data(), v0.data(), d_qk,
+              d_qk, d_a, b_u_all_ptr, h_tot, 0, l0_dst, false, p0_probs,
+              /*bias_head_major=*/false);
+        } else {
+          biased_attention_primal_strided_kernel<T, true>
+              <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                  B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q0.data(), k0.data(), v0.data(),
+                  b_u_all_ptr, h_tot, 0, l0_dst, false, p0_probs);
+        }
         if (a0.has_out_proj) {
           blas::gemm<T>(ctx, a0_attn_out, ConstDeviceMatrixView<T>(P + a0.o_w.off_w, d_a, d_a),
                         a0_prenorm);
@@ -12994,20 +13070,36 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
                                             a_cur.size() * sizeof(T), cudaMemcpyDeviceToDevice,
                                             ctx.stream()));
         if (da.has_out_proj) {
-          biased_attention_primal_strided_kernel<T, true>
-              <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                  B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
-                  dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot, (1 + d_idx) * H,
-                  da_attn_out[d_idx].data(), false, dp_probs[d_idx]);
+          if (use_pg_attn_fwd_fast) {
+            nf_valgrad_fast::launch_attn_fwd_smem<T>(
+                ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                dk_mat[d_idx].data(), dv_mat[d_idx].data(), d_qk, d_qk, d_a, b_u_all_ptr, h_tot,
+                (1 + d_idx) * H, da_attn_out[d_idx].data(), false, dp_probs[d_idx],
+                /*bias_head_major=*/false);
+          } else {
+            biased_attention_primal_strided_kernel<T, true>
+                <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                    B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                    dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot,
+                    (1 + d_idx) * H, da_attn_out[d_idx].data(), false, dp_probs[d_idx]);
+          }
           blas::gemm<T>(ctx, da_attn_out[d_idx],
                         ConstDeviceMatrixView<T>(P + da.o_w.off_w, d_a, d_a),
                         da_after_attn[d_idx], T(1), T(1));
         } else {
-          biased_attention_primal_strided_kernel<T, true>
-              <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
-                  B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
-                  dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot, (1 + d_idx) * H,
-                  da_after_attn[d_idx].data(), true, dp_probs[d_idx]);
+          if (use_pg_attn_fwd_fast) {
+            nf_valgrad_fast::launch_attn_fwd_smem<T>(
+                ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                dk_mat[d_idx].data(), dv_mat[d_idx].data(), d_qk, d_qk, d_a, b_u_all_ptr, h_tot,
+                (1 + d_idx) * H, da_after_attn[d_idx].data(), true, dp_probs[d_idx],
+                /*bias_head_major=*/false);
+          } else {
+            biased_attention_primal_strided_kernel<T, true>
+                <<<attn_warp_blks, 128, smem_attn_p, ctx.stream()>>>(
+                    B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, dq_mat[d_idx].data(),
+                    dk_mat[d_idx].data(), dv_mat[d_idx].data(), b_u_all_ptr, h_tot,
+                    (1 + d_idx) * H, da_after_attn[d_idx].data(), true, dp_probs[d_idx]);
+          }
         }
 
         const auto& dm = lay_.dense_mlp[d_idx];
