@@ -350,6 +350,27 @@ void test_landscape_device_kernels(CudaContext& ctx) {
   }
   resamp_e /= static_cast<double>(r);
   CHECK_NEAR(resamp_e, st_op1.energy_is, 0.05, "systematic resampler unbiased Born energy mean");
+
+  // 3d. kl_rel underflow guard: walker with base_w == 0.0 jumping to large p must yield huge positive KL:
+  {
+    constexpr std::size_t Bu = 8;
+    std::vector<double> u_la0(Bu, 0.0);
+    std::vector<double> u_la1(Bu, 0.0);
+    std::vector<double> u_E(Bu, -2.5);
+    std::vector<double> u_base(Bu, 1.0 / static_cast<double>(Bu - 1));
+    u_base[0] = 0.0;        // underflowed base weight
+    u_la1[0] = 2.0;         // jumps to large probability p[0] > 0.5
+    DeviceBuffer<double> d_u0(Bu), d_u1(Bu), d_uE(Bu), d_ub(Bu);
+    d_u0.upload(u_la0.data(), Bu, ctx.stream());
+    d_u1.upload(u_la1.data(), Bu, ctx.stream());
+    d_uE.upload(u_E.data(), Bu, ctx.stream());
+    d_ub.upload(u_base.data(), Bu, ctx.stream());
+    const auto st_uf = detail::compute_off_policy_weights_cuda<double>(
+        ctx, Bu, d_u1.data(), d_u0.data(), d_uE.data(), 2.0, /*logr_clip=*/0.0,
+        /*tempered_logw_clip=*/0.0, d_ub.data(), 1.0, nullptr, nullptr);
+    CHECK(st_uf.finite, "kl_rel underflow guard remains finite");
+    CHECK(st_uf.kl_rel > 100.0, "kl_rel underflow guard preserves huge positive KL penalty");
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -498,6 +519,65 @@ void test_tempered_born_mcmc(int gpu_id) {
       const auto st = tr.step();
       CHECK(st.finite, "single_electron se_fn + tempered_mcmc finite");
     }
+  }
+
+  // Verify ESS controller does NOT latch permanently at alpha=2.0 during t < T_anneal:
+  {
+    auto cfg = make_tiny_config("he", "spring", 128, 12);
+    cfg.optim.landscape.tempered_mcmc = true;
+    cfg.optim.landscape.alpha_init = 2.0;  // starts right at 2.0 inside anneal window
+    cfg.optim.landscape.alpha_min = 1.4;
+    cfg.optim.landscape.ess_target_start = 0.35;
+    cfg.optim.landscape.ess_target_end = 0.85;
+    cfg.optim.landscape.alpha_anneal_frac = 0.75;  // T_anneal = 9
+    cfg.optim.landscape.alpha_ctrl_gain = 0.25;
+    GpuTrainer<float> tr(cfg, make_tiny_opts(gpu_id, 93));
+    tr.initialize();
+    tr.burn_in(2);
+    double min_alpha_seen = 2.0;
+    for (int s = 0; s < 12; ++s) {
+      const auto st = tr.step();
+      CHECK(st.finite, "alpha=2.0 recovery finite");
+      const auto& lt = tr.landscape_telemetry();
+      if (s < 9) {
+        min_alpha_seen = std::min(min_alpha_seen, lt.last_mcmc_alpha);
+      } else {
+        CHECK_NEAR(lt.last_mcmc_alpha, 2.0, 1e-12, "alpha=2.0 recovery still anneals to exact 2.0");
+      }
+    }
+    CHECK(min_alpha_seen < 1.95, "ESS controller recovers below alpha=2.0 during anneal window");
+  }
+
+  // Verify evaluate_energy() uses unclipped exact Born weights (independent of logw_clip):
+  {
+    auto cfg1 = make_tiny_config("he", "spring", 128, 10);
+    cfg1.optim.landscape.tempered_mcmc = true;
+    cfg1.optim.landscape.alpha_init = 1.3;
+    cfg1.optim.landscape.alpha_min = 1.2;
+    cfg1.optim.landscape.alpha_anneal_frac = 0.8;
+    cfg1.optim.landscape.logw_clip = 0.25;  // aggressive training clip
+
+    auto cfg2 = cfg1;
+    cfg2.optim.landscape.logw_clip = 0.0;   // unclipped
+
+    GpuTrainer<double> tr1(cfg1, make_tiny_opts(gpu_id, 94, CudaPrecision::kFp64));
+    GpuTrainer<double> tr2(cfg2, make_tiny_opts(gpu_id, 94, CudaPrecision::kFp64));
+    tr1.initialize();
+    tr2.initialize();
+    tr1.burn_in(2);
+    tr2.burn_in(2);
+    // Run 1 tempered step to put walkers at alpha < 2.0, then match params & walkers exactly:
+    tr1.step();
+    tr2.step();
+    const auto w1 = tr1.download_walkers();
+    const auto p1 = tr1.download_params();
+    tr2.upload_walkers(w1.data(), w1.size());
+    tr2.upload_params(p1.data(), p1.size());
+    // Both trainers have identical walkers, identical params, identical last_mcmc_alpha (1.3):
+    const auto [e_eval1, v_eval1] = tr1.evaluate_energy();
+    const auto [e_eval2, v_eval2] = tr2.evaluate_energy();
+    CHECK_NEAR(e_eval1, e_eval2, 1e-12, "evaluate_energy ignores training logw_clip (exact Born)");
+    CHECK_NEAR(v_eval1, v_eval2, 1e-12, "evaluate_energy variance ignores training logw_clip");
   }
 }
 
@@ -699,12 +779,39 @@ void test_off_policy_rejuv_and_ema(int gpu_id) {
     GpuTrainer<float> tr(cfg, make_tiny_opts(gpu_id, 505));
     tr.initialize();
     tr.burn_in(4);
+    int min_exec_on_rollback = 999;
+    std::int64_t prev_rb = 0;
     for (int s = 0; s < 10; ++s) {
       const auto st = tr.step();
       CHECK(st.finite, "OP-NP energy rollback stays finite");
+      const auto& lt = tr.landscape_telemetry();
+      if (lt.total_off_policy_rollbacks > prev_rb) {
+        min_exec_on_rollback = std::min(min_exec_on_rollback, lt.last_off_policy_steps_executed);
+        prev_rb = lt.total_off_policy_rollbacks;
+      }
     }
     CHECK(tr.landscape_telemetry().total_off_policy_rollbacks > 0,
           "OP-NP must trigger energy-degradation rollback on overshoot");
+    CHECK(min_exec_on_rollback < 4,
+          "OP-NP rollback decrements last_off_policy_steps_executed accurately");
+  }
+  {
+    // Verify SPRING high-momentum velocity reset on OP-NP energy-degradation rollback:
+    auto cfg = make_tiny_config("he", "spring", 128, 12);
+    cfg.optim.lr.rate = 0.25;
+    cfg.optim.spring.momentum.mu = 0.99;
+    cfg.optim.spring.momentum.mu_init = 0.99;
+    cfg.optim.landscape.off_policy_steps = 4;
+    cfg.optim.landscape.off_policy_ess_min = 0.05;
+    cfg.optim.landscape.off_policy_kl_max = 10.0;
+    cfg.optim.landscape.off_policy_se_mult = 0.0;
+    GpuTrainer<float> tr(cfg, make_tiny_opts(gpu_id, 506));
+    tr.initialize();
+    tr.burn_in(4);
+    for (int s = 0; s < 8; ++s) {
+      const auto st = tr.step();
+      CHECK(st.finite, "SPRING OP-NP rollback with velocity reset stays finite");
+    }
   }
 
   // 6c. Combined stack (#2 + #7 + #8 + FS-coupled adaptive rejuvenation + EMA eval):

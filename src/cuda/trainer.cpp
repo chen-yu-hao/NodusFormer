@@ -2008,12 +2008,14 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
   double alpha_t = 2.0;
   double ess_target_t = 1.0;
+  bool in_anneal_window = false;
   bool tempered_active_this_step = false;
   if (allow_landscape && lcfg.tempered_mcmc) {
     const std::int64_t T_tot = std::max<std::int64_t>(landscape_horizon_, 1);
     const std::int64_t T_anneal = static_cast<std::int64_t>(
         std::floor(lcfg.alpha_anneal_frac * static_cast<double>(T_tot)));
     if (T_anneal > 0 && t_ < T_anneal) {
+      in_anneal_window = true;
       alpha_t = std::clamp(landscape_telemetry_.current_alpha, lcfg.alpha_min, 2.0);
       const double tau =
           std::clamp(static_cast<double>(t_) / static_cast<double>(T_anneal), 0.0, 1.0);
@@ -2050,6 +2052,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
   train::TrainStepStats st;
   bool grad_cached = false;
   bool rolled_back = false;
+  const T* ema_sampling_log_abs = nullptr;
 
   if (spinor_wf_ && rel_engine_) {
     // 2A. Spinor ZORA-SOC / SO-ECP Local Energy + Complex TV Outlier Clipping:
@@ -2300,6 +2303,13 @@ train::TrainStepStats GpuTrainer<T>::step() {
     double prev_energy_is = 0.0;
     double base_ess_norm = 1.0;
     double op_last_ess_rel = 1.0;
+    double prev_op_ess_rel = 1.0;
+    double max_step_fs = 0.0;
+    double prev_max_step_fs = 0.0;
+    double min_rnc_ess = 1.0;
+    double prev_min_rnc_ess = 1.0;
+    ferminet::opt::OptimizerStepStats last_good_opt{};
+    ferminet::opt::OptimizerStepStats prev_good_opt{};
     int executed_inner_steps = 0;
 
     if (!tempered_active_this_step) {
@@ -2378,6 +2388,9 @@ train::TrainStepStats GpuTrainer<T>::step() {
               d_op_log_abs0_.data(), d_log_abs_.data(), B * sizeof(T),
               cudaMemcpyDeviceToDevice, ctx_.stream()));
         }
+        if (need_landscape_log_abs) {
+          ema_sampling_log_abs = (K_inner > 1) ? d_op_log_abs0_.data() : d_log_abs_.data();
+        }
         if (tempered_active_this_step) {
           if (d_is_weights_.size() < B) d_is_weights_.resize(B, false, ctx_.stream());
           if (d_is_weights_f64_.size() < B) d_is_weights_f64_.resize(B, false, ctx_.stream());
@@ -2403,6 +2416,11 @@ train::TrainStepStats GpuTrainer<T>::step() {
                 d_is_base_weights_f64_.data(), d_is_weights_f64_.data(), B * sizeof(double),
                 cudaMemcpyDeviceToDevice, ctx_.stream()));
           }
+        } else if (in_anneal_window) {
+          // Skip IS weights at exact alpha=2.0 (ESS_norm == 1.0), but keep the ESS controller
+          // active so alpha_t does not latch permanently at 2.0 during t_ < T_anneal:
+          landscape_telemetry_.current_alpha = std::clamp(
+              2.0 + lcfg.alpha_ctrl_gain * (ess_target_t - 1.0), lcfg.alpha_min, 2.0);
         }
       } else {
         if (d_is_weights_.size() < B) d_is_weights_.resize(B, false, ctx_.stream());
@@ -2424,6 +2442,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
             (op_stats.ess_rel < lcfg.off_policy_ess_min) || (op_stats.ess_norm < abs_ess_floor);
         const bool kl_exceeded = (op_stats.kl_rel > lcfg.off_policy_kl_max);
 
+        prev_op_ess_rel = op_last_ess_rel;
         op_last_ess_rel = op_stats.ess_rel;
         if (non_finite || energy_degraded || ess_dropped || kl_exceeded) {
           ++landscape_telemetry_.total_off_policy_early_stops;
@@ -2432,7 +2451,12 @@ train::TrainStepStats GpuTrainer<T>::step() {
                 wf_->d_params(), d_op_prev_params_.data(), P * sizeof(T),
                 cudaMemcpyDeviceToDevice, ctx_.stream()));
             sampler_state_.invalidate_cache();
-            if (non_finite) reset_optimizer_velocity();
+            reset_optimizer_velocity();
+            if (executed_inner_steps > 0) --executed_inner_steps;
+            max_step_fs = prev_max_step_fs;
+            min_rnc_ess = prev_min_rnc_ess;
+            op_last_ess_rel = prev_op_ess_rel;
+            st.opt = prev_good_opt;
             ++landscape_telemetry_.total_off_policy_rollbacks;
           }
           break;
@@ -2481,6 +2505,11 @@ train::TrainStepStats GpuTrainer<T>::step() {
               cudaMemcpyDeviceToDevice, ctx_.stream()));
           sampler_state_.invalidate_cache();
           reset_optimizer_velocity();
+          if (executed_inner_steps > 0) --executed_inner_steps;
+          max_step_fs = prev_max_step_fs;
+          min_rnc_ess = prev_min_rnc_ess;
+          op_last_ess_rel = prev_op_ess_rel;
+          st.opt = prev_good_opt;
           ++landscape_telemetry_.total_off_policy_rollbacks;
         } else if (cfg_.optim.reset_if_nan && has_good_snapshot_) {
           rollback_to_good_snapshot("non-finite local energy");
@@ -2934,7 +2963,6 @@ train::TrainStepStats GpuTrainer<T>::step() {
         sampler_state_.invalidate_cache();
       }
 
-      executed_inner_steps = inner_m + 1;
       const bool opt_nan = st.opt.nan_rolled_back || !std::isfinite(st.opt.step_norm);
       if (opt_nan) {
         if (inner_m > 0 && P > 0 && d_op_prev_params_.size() == P) {
@@ -2942,6 +2970,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
               wf_->d_params(), d_op_prev_params_.data(), P * sizeof(T),
               cudaMemcpyDeviceToDevice, ctx_.stream()));
           sampler_state_.invalidate_cache();
+          reset_optimizer_velocity();
+          st.opt = last_good_opt;
           ++landscape_telemetry_.total_off_policy_rollbacks;
         } else if (cfg_.optim.reset_if_nan && has_good_snapshot_) {
           rollback_to_good_snapshot("non-finite optimizer update");
@@ -2950,29 +2980,40 @@ train::TrainStepStats GpuTrainer<T>::step() {
         total_update_ms += ms_since(t_u0);
         break;
       }
+      ++executed_inner_steps;
+      prev_good_opt = last_good_opt;
+      last_good_opt = st.opt;
+      prev_max_step_fs = max_step_fs;
+      prev_min_rnc_ess = min_rnc_ess;
+      {
+        double inner_fs = 0.0;
+        if (std::isfinite(st.opt.oos_fs_norm) && st.opt.oos_fs_norm > 0.0) {
+          inner_fs = std::max(inner_fs, st.opt.oos_fs_norm);
+        }
+        if (std::isfinite(st.opt.fs_norm_sq) && st.opt.fs_norm_sq > 0.0) {
+          inner_fs = std::max(inner_fs, std::sqrt(st.opt.fs_norm_sq));
+        }
+        if (inner_fs == 0.0 && opt_type_ == "kfac" && std::isfinite(st.opt.step_norm) &&
+            st.opt.step_norm > 0.0) {
+          inner_fs = st.opt.step_norm;
+        }
+        max_step_fs = std::max(max_step_fs, inner_fs);
+        if (st.opt.rnc.ess > 0.0 && std::isfinite(st.opt.rnc.ess)) {
+          min_rnc_ess = std::min(min_rnc_ess, st.opt.rnc.ess);
+        }
+      }
       total_update_ms += ms_since(t_u0);
     }
 
-    landscape_telemetry_.last_off_policy_steps_executed = std::max(executed_inner_steps, 1);
+    landscape_telemetry_.last_off_policy_steps_executed = executed_inner_steps;
 
     // FS-coupled adaptive MCMC rejuvenation check for the next step:
-    if (allow_landscape && !rolled_back && lcfg.adaptive_rejuv_fs_thresh > 0.0 &&
-        lcfg.adaptive_rejuv_extra_steps > 0) {
-      double step_fs = 0.0;
-      if (std::isfinite(st.opt.oos_fs_norm) && st.opt.oos_fs_norm > 0.0) {
-        step_fs = std::max(step_fs, st.opt.oos_fs_norm);
-      }
-      if (std::isfinite(st.opt.fs_norm_sq) && st.opt.fs_norm_sq > 0.0) {
-        step_fs = std::max(step_fs, std::sqrt(st.opt.fs_norm_sq));
-      }
-      if (step_fs == 0.0 && opt_type_ == "kfac" && std::isfinite(st.opt.step_norm) &&
-          st.opt.step_norm > 0.0) {
-        step_fs = st.opt.step_norm;
-      }
-      const bool fs_triggered = (step_fs > lcfg.adaptive_rejuv_fs_thresh);
+    if (allow_landscape && !rolled_back && executed_inner_steps > 0 &&
+        lcfg.adaptive_rejuv_fs_thresh > 0.0 && lcfg.adaptive_rejuv_extra_steps > 0) {
+      const bool fs_triggered = (max_step_fs > lcfg.adaptive_rejuv_fs_thresh);
       const bool ess_triggered =
           (K_inner > 1 && op_last_ess_rel < lcfg.off_policy_ess_min) ||
-          (st.opt.rnc.ess > 0.0 && st.opt.rnc.ess < 0.85);
+          (min_rnc_ess < 0.85);
       if (fs_triggered || ess_triggered) {
         pending_extra_mcmc_steps_ = lcfg.adaptive_rejuv_extra_steps;
         ++landscape_telemetry_.total_adaptive_rejuv_triggers;
@@ -3029,7 +3070,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
     ema_host_dirty_ = true;
     if (lcfg.ema_eval_every > 0 &&
         (!landscape_telemetry_.has_ema_energy || (t_ % lcfg.ema_eval_every == 0))) {
-      const auto [e_ema, v_ema] = evaluate_ema_energy();
+      const auto [e_ema, v_ema] = evaluate_ema_energy_impl(ema_sampling_log_abs);
       (void)v_ema;
       if (std::isfinite(e_ema)) {
         landscape_telemetry_.last_ema_energy = e_ema;
@@ -3119,13 +3160,12 @@ std::pair<double, double> GpuTrainer<T>::evaluate_energy() {
   if (walkers_tempered) {
     DeviceArenaScope scope(ctx_.arena());
     T* d_la_eval = ctx_.arena().alloc<T>(B);
-    T* d_w_eval = ctx_.arena().alloc<T>(B);
     ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_,
                      opts_.seed ^ 0xEEEEULL, static_cast<std::uint64_t>(t_), d_E_L_.data(),
                      nullptr, d_la_eval, nullptr, nullptr, se_fn_);
     const detail::ImportanceWeightStats wstats = detail::compute_tempered_born_weights_cuda<T>(
         ctx_, B, d_la_eval, d_E_L_.data(), 2.0 - landscape_telemetry_.last_mcmc_alpha,
-        cfg_.optim.landscape.logw_clip, d_w_eval);
+        /*logw_clip=*/0.0, nullptr);
     return {wstats.energy_is, wstats.energy_var};
   }
 
@@ -3138,6 +3178,11 @@ std::pair<double, double> GpuTrainer<T>::evaluate_energy() {
 
 template <typename T>
 std::pair<double, double> GpuTrainer<T>::evaluate_ema_energy() {
+  return evaluate_ema_energy_impl(nullptr);
+}
+
+template <typename T>
+std::pair<double, double> GpuTrainer<T>::evaluate_ema_energy_impl(const T* d_sampling_log_abs) {
   initialize();
   const std::size_t B = cfg_.batch_size;
   const std::size_t P = wf_->num_params();
@@ -3161,14 +3206,17 @@ std::pair<double, double> GpuTrainer<T>::evaluate_ema_energy() {
   } ham_guard(ham_.get());
 
   DeviceArenaScope scope(ctx_.arena());
-  T* d_sign_tmp = ctx_.arena().alloc<T>(B);
-  T* d_la_cur = ctx_.arena().alloc<T>(B);
+  const T* d_la_sampling = d_sampling_log_abs;
+  if (d_la_sampling == nullptr) {
+    T* d_sign_tmp = ctx_.arena().alloc<T>(B);
+    T* d_la_cur = ctx_.arena().alloc<T>(B);
+    // Self-contained public path: evaluate current-param `ln|Psi_cur(R)|` as sampling density:
+    wf_->eval_log_psi_batch(ctx_, B, d_R_.data(), d_sign_tmp, d_la_cur);
+    d_la_sampling = d_la_cur;
+  }
   T* d_la_ema = ctx_.arena().alloc<T>(B);
   T* d_E_ema = ctx_.arena().alloc<T>(B);
   T* d_saved_params = ctx_.arena().alloc<T>(P);
-
-  // Evaluate current-param `ln|Psi_cur(R)|` so importance weights map |Psi_cur|^{alpha} -> |Psi_ema|^2:
-  wf_->eval_log_psi_batch(ctx_, B, d_R_.data(), d_sign_tmp, d_la_cur);
 
   // Swap `wf_->d_params()` <- `d_ema_params_` (FP64 -> T) with RAII restore guard:
   T* d_wf_p = wf_->d_params();
@@ -3194,8 +3242,8 @@ std::pair<double, double> GpuTrainer<T>::evaluate_ema_energy() {
   const double logr_clip =
       (cfg_.optim.landscape.logw_clip > 0.0) ? std::max(cfg_.optim.landscape.logw_clip, 6.0) : 0.0;
   const detail::ImportanceWeightStats wstats = detail::compute_off_policy_weights_cuda<T>(
-      ctx_, B, d_la_ema, d_la_cur, d_E_ema, landscape_telemetry_.last_mcmc_alpha,
-      logr_clip, cfg_.optim.landscape.logw_clip, nullptr, 1.0, nullptr, nullptr);
+      ctx_, B, d_la_ema, d_la_sampling, d_E_ema, landscape_telemetry_.last_mcmc_alpha,
+      logr_clip, /*tempered_logw_clip=*/0.0, nullptr, 1.0, nullptr, nullptr);
   return {wstats.energy_is, wstats.energy_var};
 }
 

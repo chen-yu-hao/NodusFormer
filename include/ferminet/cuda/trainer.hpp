@@ -232,6 +232,7 @@ class GpuTrainer {
   ferminet::opt::CheckpointPayload make_checkpoint_payload();
   void log_step(const train::TrainStepStats& st);
   void sync_ema_params_to_host() const noexcept;
+  std::pair<double, double> evaluate_ema_energy_impl(const T* d_sampling_log_abs);
 
   ferminet::opt::FermiNetConfig cfg_;
   GpuTrainerOptions opts_;

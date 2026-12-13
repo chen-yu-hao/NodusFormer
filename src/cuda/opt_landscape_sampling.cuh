@@ -434,10 +434,8 @@ __global__ void softmax_and_stats_kernel(std::size_t B,
     if (p > 0.0) {
       loc_kl += p * log(B_dbl * p);
       if (base_w_opt != nullptr) {
-        const double p0 = base_w_opt[b];
-        if (p0 > 1.0e-300) {
-          loc_kl_rel += p * log(p / p0);
-        }
+        const double p0 = fmax(base_w_opt[b], 1.0e-300);
+        loc_kl_rel += p * (log(p) - log(p0));
       }
       if (E_L_opt != nullptr) {
         const double ev = static_cast<double>(E_L_opt[b]);
