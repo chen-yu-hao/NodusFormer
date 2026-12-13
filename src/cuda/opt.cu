@@ -6640,8 +6640,9 @@ std::vector<double> compute_history_geodesic_weights_host(std::size_t H_cur,
 double eval_two_way_damping_host(double lambda_0,
                                  double energy_var,
                                  const ferminet::opt::Round2OptConfig& r2,
-                                 ferminet::opt::Round2AdaptiveState& st) noexcept {
-  return round2_detail::eval_two_way_damping_host(lambda_0, energy_var, r2, st);
+                                 ferminet::opt::Round2AdaptiveState& st,
+                                 bool hold_rprog_unity) noexcept {
+  return round2_detail::eval_two_way_damping_host(lambda_0, energy_var, r2, st, hold_rprog_unity);
 }
 
 double eval_snr_trust_region_nc_host(std::int64_t step,
@@ -11420,24 +11421,45 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const double last_ms_lambda_backup = last_ms_lambda_;
 
   const std::int64_t t = step_;
+  ferminet::opt::Round2OptConfig r2_eff = cfg_.round2;
+  ferminet::opt::RobustOptConfig rob_eff = cfg_.robust;
+  if (lc_ov_.active) {
+    r2_eff.history_len = lc_ov_.use_history ? lc_ov_.history_len : 0;
+    r2_eff.history_gamma = lc_ov_.history_gamma;
+    r2_eff.history_sigma_fs = lc_ov_.history_sigma_fs;
+    r2_eff.gauge_weight = lc_ov_.use_history ? lc_ov_.gauge_weight : 0.0;
+    r2_eff.two_way_damping = lc_ov_.use_two_way_damping;
+    r2_eff.damping_min = lc_ov_.damping_min;
+    r2_eff.damping_max = lc_ov_.damping_max;
+    r2_eff.snr_trust_region = lc_ov_.use_snr_tr;
+    r2_eff.nc_min = lc_ov_.nc_min;
+    r2_eff.nc_max = lc_ov_.nc_max;
+    r2_eff.snr_polish_frac = 0.0;
+    rob_eff.ps_clip = lc_ov_.use_ps_clip;
+    rob_eff.ps_clip_c_o = lc_ov_.ps_clip_c_o;
+    rob_eff.ps_clip_c_e = lc_ov_.ps_clip_c_e;
+  }
+
   const auto sgdr =
-      ferminet::opt::eval_sgdr_schedule(t, cfg_.robust.total_iterations, cfg_.robust);
+      ferminet::opt::eval_sgdr_schedule(t, rob_eff.total_iterations, rob_eff);
   const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult;
-  const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
+  const double alpha_raw = lc_ov_.active ? lc_ov_.alpha_eff : cfg_.alpha.eval(t);
+  const double alpha_t = std::clamp(alpha_raw, 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
   double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
   const bool bypass_ratchet =
-      cfg_.round2.two_way_damping &&
+      r2_eff.two_way_damping &&
       (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
   const double lam_sched = ferminet::opt::compute_damping(
       cfg_.damping, t, 0.0, clipped_variance, bypass_ratchet ? nullptr : &adaptive_var_);
   const double lam_t =
       (damping_override_ > 0.0)
           ? damping_override_
-          : (cfg_.round2.two_way_damping
-                 ? round2_detail::eval_two_way_damping_host(lam_sched, clipped_variance,
-                                                            cfg_.round2, r2_state_)
+          : (r2_eff.two_way_damping
+                 ? round2_detail::eval_two_way_damping_host(
+                       lam_sched, clipped_variance, r2_eff, r2_state_,
+                       lc_ov_.active && lc_ov_.hold_rprog_unity)
                  : lam_sched);
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
@@ -11461,11 +11483,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const unsigned int r_blk = static_cast<unsigned int>((r + kBlockThreads - 1) / kBlockThreads);
 
   // Round-2 #R1 History-QGT + Rank-1 Mean-Score Gauge Lock setup:
-  const bool use_r2_hist = (cfg_.round2.history_len > 0) && (r > 0) && (P > 0);
-  const bool use_r2_gauge = (cfg_.round2.gauge_weight > 0.0) && (r > 0) && (P > 0);
+  const bool use_r2_hist = (r2_eff.history_len > 0) && (r > 0) && (P > 0);
+  const bool use_r2_gauge = (r2_eff.gauge_weight > 0.0) && (r > 0) && (P > 0);
   const bool use_r2_aug = use_r2_hist || use_r2_gauge;
   const std::size_t hist_keep_prev =
-      (cfg_.round2.history_len > 1) ? static_cast<std::size_t>(cfg_.round2.history_len - 1) : 0;
+      (r2_eff.history_len > 1) ? static_cast<std::size_t>(r2_eff.history_len - 1) : 0;
   const std::size_t hist_ring_cap = (hist_keep_prev > 0) ? (hist_keep_prev + 1) : 0;
   if (use_r2_hist && hist_ring_cap > 0) {
     if (hist_cap_slots_ != hist_ring_cap || hist_slot_r_ != r ||
@@ -11496,10 +11518,10 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       (!use_r2_aug && !reuse_scores && curv_.blocks_disjoint_ && P > 0 && r > 0);
   const bool has_sub_cb = static_cast<bool>(sub_log_psi_fn) || static_cast<bool>(hooks.sub_multi_fn);
   const bool has_oos_cb = static_cast<bool>(oos_log_psi_fn) || static_cast<bool>(hooks.oos_multi_fn);
-  const bool need_snr_cos = (t > 0 && cfg_.round2.snr_trust_region);
+  const bool need_snr_cos = (t > 0 && r2_eff.snr_trust_region);
   const bool need_uprev =
-      (t > 0 && (mu_t != 0.0 || cfg_.use_geodesic || cfg_.robust.prime_momentum ||
-                 cfg_.round2.snr_trust_region));
+      (t > 0 && (mu_t != 0.0 || cfg_.use_geodesic || rob_eff.prime_momentum ||
+                 r2_eff.snr_trust_region));
   const bool need_geo_norms =
       cfg_.use_geodesic && has_sub_cb && (t >= std::max<std::int64_t>(cfg_.geodesic_warmup_steps, 1));
   const bool use_explicit_oos =
@@ -11859,7 +11881,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
 
     // Optional PS-Clip Huber-IRLS weighting applied directly to `U_cur` & `d_mu_eig` BEFORE
     // committing into the history ring buffer and assembling `A_tot` (prevents outlier pollution!):
-    if (cfg_.robust.ps_clip) {
+    if (rob_eff.ps_clip) {
       std::vector<double> h_gdiag(r, 0.0);
       std::vector<T> h_sub_el_t;
       {
@@ -11887,7 +11909,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       }
       const auto ps = robust_detail::compute_ps_clip_weights_host(
           nullptr, h_s.data(), h_sub_el.empty() ? nullptr : h_sub_el.data(), r,
-          cfg_.robust.ps_clip_c_o, cfg_.robust.ps_clip_c_e, cfg_.robust.ps_clip_ess_min);
+          rob_eff.ps_clip_c_o, rob_eff.ps_clip_c_e, rob_eff.ps_clip_ess_min);
       ps_clip_ess_ratio = ps.ess_ratio;
       if (ps.any_downweighted) {
         r2_cur_ps_clipped = true;
@@ -11923,7 +11945,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       cum_fs_ages[m + 1] = hist_slot_fs_[sidx];
     }
     const std::vector<double> r2_betas = round2_detail::compute_history_geodesic_weights_host(
-        H_cur, cum_fs_ages.data(), cfg_.round2.history_gamma, cfg_.round2.history_sigma_fs);
+        H_cur, cum_fs_ages.data(), r2_eff.history_gamma, r2_eff.history_sigma_fs);
     r2_sqrt_beta0 = std::sqrt(std::max(r2_betas[0], 1.0e-12));
 
     // Assemble whitened `d_A_r [R_tot, P]` from current + history slots + optional gauge lock row:
@@ -11935,7 +11957,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
           d_U_slot, d_m_inv_sqrt, sb, r, P, d_A_r + k * r * P);
     }
     if (use_r2_gauge) {
-      const double gauge_scale = std::sqrt(std::max(cfg_.round2.gauge_weight / alpha_t, 0.0));
+      const double gauge_scale = std::sqrt(std::max(r2_eff.gauge_weight / alpha_t, 0.0));
       round2_detail::r2_write_gauge_row_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
           d_mu_eig, d_m_inv_sqrt, gauge_scale, P, d_A_r + R_eff * P);
     }
@@ -12031,7 +12053,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
 
   // #1. Optional PS-Clip Huber-IRLS weighting on subsample (`s_m = sqrt(r * G_{w,mm})`):
   //     (When `use_r2_aug`, PS-Clip was already applied directly to `U_cur` & `d_mu_eig` above!)
-  if (cfg_.robust.ps_clip && r > 0 && !use_r2_aug) {
+  if (rob_eff.ps_clip && r > 0 && !use_r2_aug) {
     double* d_gdiag = ctx.arena().alloc<double>(r);
     robust_detail::extract_gram_diag_f64_kernel<T>
         <<<r_blk, kBlockThreads, 0, ctx.stream()>>>(d_G_w, r, d_gdiag);
@@ -12056,7 +12078,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     }
     const auto ps = robust_detail::compute_ps_clip_weights_host(
         nullptr, h_s.data(), h_sub_el.empty() ? nullptr : h_sub_el.data(), r,
-        cfg_.robust.ps_clip_c_o, cfg_.robust.ps_clip_c_e, cfg_.robust.ps_clip_ess_min);
+        rob_eff.ps_clip_c_o, rob_eff.ps_clip_c_e, rob_eff.ps_clip_ess_min);
     ps_clip_ess_ratio = ps.ess_ratio;
 
     if (ps.any_downweighted) {
@@ -12371,12 +12393,22 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
 
   // Trap C: Cosine-annealed / Round-2 #R3 Directional-SNR `nc_t` + OOS empirical Fubini-Study TR:
   const double nc_base = cfg_.norm_anneal.eval(t);
-  const double nc_t =
-      (nc_override_ > 0.0)
-          ? nc_override_
-          : (cfg_.round2.snr_trust_region
-                 ? round2_detail::eval_snr_trust_region_nc_host(t, nc_base, cfg_.round2, r2_state_)
-                 : nc_base);
+  double nc_t = nc_base;
+  if (nc_override_ > 0.0) {
+    nc_t = nc_override_;
+  } else if (lc_ov_.active && lc_ov_.hold_rprog_unity && !r2_eff.snr_trust_region) {
+    nc_t = std::min(nc_base, lc_ov_.nc_max);
+  } else if (r2_eff.snr_trust_region) {
+    nc_t = round2_detail::eval_snr_trust_region_nc_host(t, nc_base, r2_eff, r2_state_);
+    if (lc_ov_.active && lc_ov_.in_polish) {
+      constexpr double kPi = 3.141592653589793238462643383279502884;
+      const double nc_lo = std::max(r2_eff.nc_min, 1.0e-12);
+      const double nc_hi = std::max(r2_eff.nc_max, nc_lo);
+      const double tau = std::clamp(lc_ov_.polish_progress, 0.0, 1.0);
+      const double nc_cap = nc_lo + (nc_hi - nc_lo) * 0.5 * (1.0 + std::cos(kPi * tau));
+      nc_t = std::min(nc_t, nc_cap);
+    }
+  }
   const double u_norm_sq = h_sc[0];
   const double w1_norm_sq = h_sc[1];
   const double v_raw_norm_sq = h_sc[2];
@@ -12929,7 +12961,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       std::swap(d_ekfac_diag_ema_, d_ekfac_ema_backup_);
     }
     // Round-2 #R3: update Directional-SNR trust-region EMA state on committed step:
-    if (cfg_.round2.snr_trust_region) {
+    if (r2_eff.snr_trust_region) {
       double cos_t = std::numeric_limits<double>::quiet_NaN();
       if (need_snr_cos && h_sc[0] > 1.0e-30 && h_sc[10] > 1.0e-30) {
         cos_t = h_sc[9] / std::sqrt(h_sc[0] * h_sc[10]);
@@ -12938,8 +12970,8 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
           (q_fs_oos > 0.0 && q_feff > 0.0)
               ? (std::sqrt(q_fs_oos) / std::max(std::sqrt(q_feff), 1.0e-12))
               : 0.0;
-      const double r_spike_cur = cfg_.round2.two_way_damping ? r2_state_.last_r_spike : 1.0;
-      round2_detail::update_snr_trust_region_host(cos_t, kappa_oos, r_spike_cur, cfg_.round2,
+      const double r_spike_cur = r2_eff.two_way_damping ? r2_state_.last_r_spike : 1.0;
+      round2_detail::update_snr_trust_region_host(cos_t, kappa_oos, r_spike_cur, r2_eff,
                                                   r2_state_);
     }
     // Round-2 #R1: commit current unwhitened eigenbasis slot & accumulate geodesic FS travel:
@@ -13041,12 +13073,15 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
   const auto sgdr =
       ferminet::opt::eval_sgdr_schedule(t, cfg_.robust.total_iterations, cfg_.robust);
   const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult;
-  const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
+  const double alpha_raw = lc_ov_.active ? lc_ov_.alpha_eff : cfg_.alpha.eval(t);
+  const double alpha_t = std::clamp(alpha_raw, 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
   double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
   const bool use_prime = cfg_.robust.prime_momentum && r > 0;
-  const bool use_ps_clip = cfg_.robust.ps_clip && r > 0;
+  const bool use_ps_clip = (lc_ov_.active ? lc_ov_.use_ps_clip : cfg_.robust.ps_clip) && r > 0;
+  const double ps_c_o = lc_ov_.active ? lc_ov_.ps_clip_c_o : cfg_.robust.ps_clip_c_o;
+  const double ps_c_e = lc_ov_.active ? lc_ov_.ps_clip_c_e : cfg_.robust.ps_clip_c_e;
 
   // Lazy Kronecker covariance & eigenbasis refresh:
   const bool eig_missing = !curv_.eigenbases_ready();
@@ -13246,7 +13281,7 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
       }
       const auto ps = robust_detail::compute_ps_clip_weights_host(
           nullptr, h_s.data(), h_sub_el.empty() ? nullptr : h_sub_el.data(), r,
-          cfg_.robust.ps_clip_c_o, cfg_.robust.ps_clip_c_e, cfg_.robust.ps_clip_ess_min);
+          ps_c_o, ps_c_e, cfg_.robust.ps_clip_ess_min);
       ps_clip_ess_ratio_m = ps.ess_ratio;
 
       if (ps.any_downweighted) {

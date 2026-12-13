@@ -251,6 +251,11 @@ py::dict step_stats_dict(const train::TrainStepStats& s) {
     d["max_chi_excl"] = s.core_hole_max_chi_excl;
     d["lam"] = s.core_hole_lam;
   }
+  if (s.lifecycle_phase >= 0) {
+    d["lifecycle_phase"] = s.lifecycle_phase;
+    d["lifecycle_phase_name"] = std::string(
+        opt::lifecycle_phase_name(static_cast<opt::LifecyclePhase>(s.lifecycle_phase)));
+  }
   return d;
 }
 
@@ -4068,8 +4073,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              std::vector<train::TrainStepStats> h;
              { py::gil_scoped_release g; h = t.run(n); }
              std::vector<double> e, v, ms, sp, se, sv, s2;
-             std::vector<double> eh, nchi, veh, vln, mex, lamv;
+             std::vector<double> eh, nchi, veh, vln, mex, lamv, lph;
              bool any_ch = false;
+             bool any_lc = false;
              for (const auto& s : h) {
                e.push_back(s.energy);
                v.push_back(s.variance);
@@ -4085,6 +4091,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                vln.push_back(s.core_hole_var_lam_n);
                mex.push_back(s.core_hole_max_chi_excl);
                lamv.push_back(s.core_hole_lam);
+               if (s.lifecycle_phase >= 0) any_lc = true;
+               lph.push_back(static_cast<double>(s.lifecycle_phase));
              }
              py::dict d;
              d["energy"] = vec_to_np(e);
@@ -4101,6 +4109,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                d["var_lam_n"] = vec_to_np(vln);
                d["max_chi_excl"] = vec_to_np(mex);
                d["lam"] = vec_to_np(lamv);
+             }
+             if (any_lc) {
+               d["lifecycle_phase"] = vec_to_np(lph);
              }
              return d;
            }, py::arg("num_steps") = -1)
@@ -4120,6 +4131,23 @@ PYBIND11_MODULE(ferminet_cpp, m) {
       .def("restore_checkpoint", &cuda::CudaTrainerRunner::restore_checkpoint, py::arg("path"))
       .def_property_readonly("step_index", &cuda::CudaTrainerRunner::current_step)
       .def_property_readonly("num_params", &cuda::CudaTrainerRunner::num_params)
+      .def_property_readonly("lifecycle_phase_name",
+                             &cuda::CudaTrainerRunner::lifecycle_phase_name)
+      .def_property_readonly("lifecycle_transitions", [](const cuda::CudaTrainerRunner& t) {
+        py::list out;
+        for (const auto& ev : t.lifecycle_transitions()) {
+          py::dict d;
+          d["step"] = ev.step;
+          d["from_phase"] = std::string(opt::lifecycle_phase_name(ev.from_phase));
+          d["to_phase"] = std::string(opt::lifecycle_phase_name(ev.to_phase));
+          d["reason"] = ev.reason;
+          d["vpe"] = ev.vpe;
+          d["fs_ema"] = ev.fs_ema;
+          d["alpha_eff"] = ev.alpha_eff;
+          out.append(std::move(d));
+        }
+        return out;
+      })
       .def_property_readonly("system", &cuda::CudaTrainerRunner::system, py::return_value_policy::copy)
       .def_property_readonly("device_name", &cuda::CudaTrainerRunner::device_name)
       .def_property_readonly("precision", [](const cuda::CudaTrainerRunner& t) {

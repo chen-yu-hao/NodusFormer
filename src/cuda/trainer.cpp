@@ -1122,16 +1122,17 @@ void GpuTrainer<T>::build_optimizer() {
     d_E_eff_.resize(B, true, ctx_.stream());
   }
   const auto& lcfg = oc.landscape;
+  const bool want_lifecycle = (opt_type_ == "lifecycle_ekspring") || oc.lifecycle.enabled;
   const bool need_ekspring_log_abs =
       (cfg_.system.states < 2) &&
       (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
-       opt_type_ == "adam_ekspring") &&
+       opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring") &&
       oc.ekspring.use_geodesic &&
       (oc.ekspring.geodesic_guard.min_ess > 0.0 || oc.ekspring.geodesic_guard.max_defect > 0.0);
   const auto& r2cfg = oc.round2;
   const bool need_landscape_log_abs =
       (cfg_.system.states < 2) && !spinor_wf_ &&
-      (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1 || r2cfg.pt_active() ||
+      (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1 || r2cfg.pt_active() || want_lifecycle ||
        (oc.ema_decay > 0.0 && lcfg.ema_eval_every > 0));
   const bool use_second_order =
       (cfg_.system.states < 2) && !spinor_wf_ && !anchor_eval_ && !maxmin_eval_ && !overlap_eval_ &&
@@ -1168,7 +1169,7 @@ void GpuTrainer<T>::build_optimizer() {
   last_pt_rungs_ = 0;
   last_pt_rung_alphas_.clear();
   if (!spinor_wf_ && (cfg_.system.states < 2)) {
-    if (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1 || r2cfg.pt_active()) {
+    if (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1 || r2cfg.pt_active() || want_lifecycle) {
       d_is_weights_.resize(B, false, ctx_.stream());
       d_is_weights_f64_.resize(B, false, ctx_.stream());
     }
@@ -1246,7 +1247,7 @@ void GpuTrainer<T>::build_optimizer() {
     d_sub_O_.resize(r * P, false, ctx_.stream());
     d_sub_idx_.resize(r, false, ctx_.stream());
   } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
-             opt_type_ == "adam_ekspring") {
+             opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring") {
     if (spinor_wf_) {
       throw std::invalid_argument(
           "GpuTrainer: EK-SPRING targets real scalar wavefunctions; use kfac, spring, adam, or lamb for 2c spinors");
@@ -1260,7 +1261,7 @@ void GpuTrainer<T>::build_optimizer() {
     ekspring_ =
         std::make_unique<opt::GpuEkSpringOptimizer<T>>(cfg_, blocks, P, &ctx_, wf_->d_params());
     ekspring_->set_rng_seed(opts_.seed);
-    if (oc.robust.ps_clip) {
+    if (oc.robust.ps_clip || want_lifecycle) {
       d_ps_energy_w_.resize(B, false, ctx_.stream());
     }
     const std::size_t r =
@@ -1296,8 +1297,24 @@ void GpuTrainer<T>::build_optimizer() {
     }
   } else if (opt_type_ != "none") {
     throw std::invalid_argument(
-        "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam_ekspring, adam, lamb, none}; got: " +
+        "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam_ekspring, lifecycle_ekspring, adam, lamb, none}; got: " +
         oc.optimizer);
+  }
+  lifecycle_restored_from_ckpt_ = false;
+  if (want_lifecycle && ekspring_ && !spinor_wf_ && (cfg_.system.states < 2) &&
+      !anchor_eval_ && !maxmin_eval_ && !overlap_eval_) {
+    ferminet::opt::LifecycleOptConfig lfc = oc.lifecycle;
+    lfc.enabled = true;
+    const std::size_t r_sub =
+        std::min<std::size_t>(B, std::max<std::size_t>(1, oc.ekspring.subsample_size));
+    const std::int64_t init_horizon =
+        (lfc.total_iterations > 0) ? lfc.total_iterations : std::max<std::int64_t>(oc.iterations, 1);
+    const std::size_t free_vram = ctx_.free_and_total_vram().first;
+    lifecycle_ctrl_.initialize(
+        lfc, static_cast<int>(sys_.num_electrons()), init_horizon, oc.ekspring.alpha.alpha,
+        r_sub, P, sizeof(T), free_vram);
+  } else {
+    lifecycle_ctrl_.disable();
   }
   sgdr_best_ema_energy_ = std::numeric_limits<double>::infinity();
   sgdr_has_best_ = false;
@@ -1462,6 +1479,7 @@ void GpuTrainer<T>::initialize() {
     schema.has_bp_so_2e = cfg_.observables.bp_so_2e;
     schema.has_breit_pauli = cfg_.observables.breit_pauli;
     schema.has_core_hole = (core_hole_eval_ != nullptr);
+    schema.has_lifecycle = lifecycle_ctrl_.enabled();
     if (symm_obs_ && symm_obs_->num_static_ops() > 0) {
       schema.has_symmetry = true;
       for (const auto& op : symm_obs_->static_ops()) {
@@ -1898,6 +1916,9 @@ void GpuTrainer<T>::round2_set_horizon(std::int64_t horizon) {
 
 template <typename T>
 bool GpuTrainer<T>::homotopy_deformed_at_step(std::int64_t step_t) const noexcept {
+  if (lifecycle_ctrl_.enabled()) {
+    return (lifecycle_ctrl_.phase() == ferminet::opt::LifecyclePhase::Escape);
+  }
   const auto& lc = cfg_.optim.landscape;
   if (!lc.homotopy) return false;
   const bool allow_l =
@@ -2214,12 +2235,22 @@ train::TrainStepStats GpuTrainer<T>::step() {
   const bool allow_landscape =
       !spinor_wf_ && (cfg_.system.states < 2) && !overlap_eval_ && !anchor_eval_ &&
       !maxmin_eval_ && (opt_type_ != "none");
+  const bool lifecycle_active =
+      lifecycle_ctrl_.enabled() && allow_landscape && (ekspring_ != nullptr);
+  const ferminet::opt::LifecycleStepControl lc_ctrl =
+      lifecycle_active ? lifecycle_ctrl_.current_control() : ferminet::opt::LifecycleStepControl{};
 
   double alpha_t = 2.0;
   double ess_target_t = 1.0;
   bool in_anneal_window = false;
   bool tempered_active_this_step = false;
-  if (allow_landscape && lcfg.tempered_mcmc) {
+  if (lifecycle_active) {
+    alpha_t = lc_ctrl.mcmc_alpha;
+    ess_target_t = lc_ctrl.temp_ess_target;
+    in_anneal_window = lc_ctrl.temp_in_ctrl_window;
+    tempered_active_this_step = lc_ctrl.tempered_active;
+    landscape_telemetry_.current_alpha = alpha_t;
+  } else if (allow_landscape && lcfg.tempered_mcmc) {
     const std::int64_t T_tot = std::max<std::int64_t>(landscape_horizon_, 1);
     const std::int64_t T_anneal = static_cast<std::int64_t>(
         std::floor(lcfg.alpha_anneal_frac * static_cast<double>(T_tot)));
@@ -2534,7 +2565,11 @@ train::TrainStepStats GpuTrainer<T>::step() {
     }
 
     // 2B. Adiabatic Electronic Homotopy Continuation (`Homotopy-VMC`: s_t / sqrt(r_ij^2 + eps_t^2)):
-    if (allow_landscape && lcfg.homotopy) {
+    if (lifecycle_active) {
+      ham_->set_vee_homotopy(lc_ctrl.vee_scale, lc_ctrl.vee_soft_eps);
+      landscape_telemetry_.last_vee_scale = lc_ctrl.vee_scale;
+      landscape_telemetry_.last_vee_soft_eps = lc_ctrl.vee_soft_eps;
+    } else if (allow_landscape && lcfg.homotopy) {
       const std::int64_t T_tot = std::max<std::int64_t>(landscape_horizon_, 1);
       const double T_hom = lcfg.homotopy_frac * static_cast<double>(T_tot);
       double s_t = 1.0;
@@ -2554,7 +2589,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
       landscape_telemetry_.last_vee_soft_eps = 0.0;
     }
     // Round-2 #R3: re-anchor two-way dual-EMA damping baseline `v_0` on homotopy completion:
-    {
+    if (!lifecycle_active) {
       const bool deformed_now = homotopy_deformed_at_step(t_);
       if (prev_step_was_homotopy_deformed_ && !deformed_now) {
         if (spring_) spring_->reanchor_two_way_damping();
@@ -2585,11 +2620,16 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
     const bool need_grad_w = (opt_type_ == "adam" || opt_type_ == "lamb" || opt_type_ == "kfac" ||
                               opt_type_ == "kspring" || opt_type_ == "ekspring" ||
-                              opt_type_ == "proximal_ekspring" || opt_type_ == "adam_ekspring");
+                              opt_type_ == "proximal_ekspring" || opt_type_ == "adam_ekspring" ||
+                              opt_type_ == "lifecycle_ekspring");
     const bool need_spring_eps = (opt_type_ == "spring" && !spring_use_sharded_);
     const bool use_ek_ps_clip_e =
-        cfg_.optim.robust.ps_clip &&
-        (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring");
+        (lifecycle_active ? lc_ctrl.use_ps_clip : cfg_.optim.robust.ps_clip) &&
+        (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+         opt_type_ == "lifecycle_ekspring");
+    const double ek_ps_clip_c_e =
+        lifecycle_active ? lc_ctrl.ps_clip_c_e : cfg_.optim.robust.ps_clip_c_e;
+    bool tempered_is_finite_this_step = true;
 
     std::vector<double> ms_state_energies;
     double symm_pen_mean = 0.0;
@@ -2719,16 +2759,18 @@ train::TrainStepStats GpuTrainer<T>::step() {
         } else if (tempered_active_this_step) {
           if (d_is_weights_.size() < B) d_is_weights_.resize(B, false, ctx_.stream());
           if (d_is_weights_f64_.size() < B) d_is_weights_f64_.resize(B, false, ctx_.stream());
+          const double eff_logw_clip = lifecycle_active ? lc_ctrl.temp_logw_clip : lcfg.logw_clip;
           const detail::ImportanceWeightStats is_stats =
               detail::compute_tempered_born_weights_cuda<T>(
-                  ctx_, B, d_log_abs_.data(), d_opt_energy, 2.0 - alpha_t, lcfg.logw_clip,
+                  ctx_, B, d_log_abs_.data(), d_opt_energy, 2.0 - alpha_t, eff_logw_clip,
                   d_is_weights_.data(), d_is_weights_f64_.data());
           use_is_weights = true;
           base_ess_norm = is_stats.ess_norm;
           prev_energy_is = is_stats.energy_is;
           landscape_telemetry_.last_is_ess_norm = is_stats.ess_norm;
           landscape_telemetry_.last_is_kl = is_stats.kl_div;
-          if (is_stats.finite) {
+          tempered_is_finite_this_step = is_stats.finite;
+          if (!lifecycle_active && is_stats.finite) {
             landscape_telemetry_.current_alpha = std::clamp(
                 alpha_t + lcfg.alpha_ctrl_gain * (ess_target_t - is_stats.ess_norm),
                 lcfg.alpha_min, 2.0);
@@ -2741,7 +2783,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
                 d_is_base_weights_f64_.data(), d_is_weights_f64_.data(), B * sizeof(double),
                 cudaMemcpyDeviceToDevice, ctx_.stream()));
           }
-        } else if (in_anneal_window) {
+        } else if (!lifecycle_active && in_anneal_window) {
           // Skip IS weights at exact alpha=2.0 (ESS_norm == 1.0), but keep the ESS controller
           // active so alpha_t does not latch permanently at 2.0 during t_ < T_anneal:
           landscape_telemetry_.current_alpha = std::clamp(
@@ -2806,7 +2848,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
       if (use_ek_ps_clip_e) {
         if (d_ps_energy_w_.size() != B) d_ps_energy_w_.resize(B, false, ctx_.stream());
         opt::compute_ps_clip_energy_weights_gpu<T>(
-            ctx_, B, d_opt_energy, cfg_.optim.robust.ps_clip_c_e, d_ps_energy_w_.data(),
+            ctx_, B, d_opt_energy, ek_ps_clip_c_e, d_ps_energy_w_.data(),
             &ps_base_mean, &ps_base_var,
             use_is_weights ? d_is_weights_f64_.data() : nullptr);
         d_clip_weights_in = d_ps_energy_w_.data();
@@ -3233,7 +3275,16 @@ train::TrainStepStats GpuTrainer<T>::step() {
                                                lstats.energy_mean, lstats.energy_var);
         sampler_state_.invalidate_cache();
       } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
-                 opt_type_ == "adam_ekspring") {
+                 opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring") {
+        if (lifecycle_active) {
+          ekspring_->set_lifecycle_overrides(
+              /*active=*/true, lc_ctrl.use_history, lc_ctrl.history_len, lc_ctrl.alpha_eff,
+              lc_ctrl.gauge_weight, lc_ctrl.use_ps_clip, lc_ctrl.use_two_way_damping,
+              lc_ctrl.hold_rprog_unity, lc_ctrl.damping_min, lc_ctrl.use_snr_tr,
+              lc_ctrl.nc_min, lc_ctrl.nc_max, lc_ctrl.in_polish, lc_ctrl.polish_progress,
+              lc_ctrl.damping_max, lc_ctrl.history_gamma, lc_ctrl.history_sigma_fs,
+              lc_ctrl.ps_clip_c_o, lc_ctrl.ps_clip_c_e);
+        }
         const auto& ecfg = ekspring_->config();
         // Force a covariance batch when eigenbases are missing (same-optimizer checkpoint restore does
         // not serialize Kronecker EMAs), so `update_eigenbases()` never runs on all-zero factors.
@@ -3795,6 +3846,55 @@ train::TrainStepStats GpuTrainer<T>::step() {
     }
     st.energy_time_ms = total_energy_ms;
     st.update_time_ms = total_update_ms;
+    if (lifecycle_active) {
+      st.lifecycle_phase = static_cast<int>(lc_ctrl.phase);
+      const bool step_finite =
+          std::isfinite(st.energy) && std::isfinite(st.variance) &&
+          !st.opt.nan_rolled_back && std::isfinite(st.opt.step_norm) && !rolled_back;
+      ferminet::opt::LifecycleStepObservation lobs{};
+      lobs.step = t_;
+      lobs.energy_mean = st.energy;
+      lobs.energy_var = st.variance;
+      double step_fs = 0.0;
+      if (std::isfinite(st.opt.oos_fs_norm) && st.opt.oos_fs_norm > 0.0) {
+        step_fs = st.opt.oos_fs_norm;
+      } else if (std::isfinite(st.opt.step_norm) && st.opt.step_norm > 0.0) {
+        step_fs = st.opt.step_norm;
+      }
+      lobs.step_fs_norm = step_fs;
+      lobs.cos_ema = st.opt.r2_cos_ema;
+      lobs.is_ess_norm = landscape_telemetry_.last_is_ess_norm;
+      lobs.is_stats_finite = tempered_is_finite_this_step;
+      lobs.finite = step_finite;
+
+      const auto lres = lifecycle_ctrl_.observe_step(lobs);
+      if (lres.request_flush_history && ekspring_) {
+        ekspring_->flush_history();
+      }
+      if (lres.request_reanchor_r3 && ekspring_) {
+        ekspring_->reset_two_way_damping_anchor();
+      }
+      if (lres.request_reset_tempered_alpha) {
+        landscape_telemetry_.current_alpha = 2.0;
+      }
+      if (lres.transitioned) {
+        if (lres.event.from_phase == ferminet::opt::LifecyclePhase::Escape && ham_) {
+          ham_->set_vee_homotopy(1.0, 0.0);
+          landscape_telemetry_.last_vee_scale = 1.0;
+          landscape_telemetry_.last_vee_soft_eps = 0.0;
+        }
+        if (opts_.verbose) {
+          std::printf(
+              "[lifecycle] step=%lld %s -> %s (vpe=%.4e, fs_ema=%.4e, alpha=%.3f, reason=%s)\n",
+              static_cast<long long>(lres.event.step),
+              ferminet::opt::lifecycle_phase_name(lres.event.from_phase),
+              ferminet::opt::lifecycle_phase_name(lres.event.to_phase),
+              lres.event.vpe, lres.event.fs_ema, lres.event.alpha_eff,
+              lres.event.reason.c_str());
+          std::fflush(stdout);
+        }
+      }
+    }
   }
 
   st.step = t_;
@@ -3859,6 +3959,13 @@ std::vector<train::TrainStepStats> GpuTrainer<T>::run(
   }
   if (num_steps > 0 && t_ == 0 && cfg_.optim.iterations == 1000000) {
     landscape_horizon_ = num_steps;
+  }
+  if (lifecycle_ctrl_.enabled() && cfg_.optim.lifecycle.total_iterations <= 0) {
+    if (num_steps > 0) {
+      lifecycle_ctrl_.set_horizon(lifecycle_ctrl_.session_step() + num_steps);
+    } else if (!lifecycle_restored_from_ckpt_ && n > 0) {
+      lifecycle_ctrl_.set_horizon(lifecycle_ctrl_.session_step() + n);
+    }
   }
   std::vector<train::TrainStepStats> hist;
   hist.reserve(static_cast<std::size_t>(std::min<std::int64_t>(n, 1 << 20)));
@@ -4253,6 +4360,13 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   const bool saved_prev_tempered = prev_step_was_tempered_;
   const double saved_vee_s = ham_ ? ham_->vee_scale() : 1.0;
   const double saved_vee_eps = ham_ ? ham_->vee_soft_eps() : 0.0;
+  const auto saved_lifecycle = lifecycle_ctrl_;
+  const bool saved_lc_restored = lifecycle_restored_from_ckpt_;
+  const auto saved_ek_r2_state =
+      ekspring_ ? ekspring_->round2_state() : ferminet::opt::Round2AdaptiveState{};
+  const auto saved_ek_lc_ov =
+      ekspring_ ? ekspring_->lifecycle_overrides()
+                : typename opt::GpuEkSpringOptimizer<T>::LifecycleOverrides{};
   pending_restore_burn_in_ = 0;
   pending_restore_warmup_steps_ = 0;
   auto restore = [&] {
@@ -4296,7 +4410,13 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
     if (curvature) *curvature = std::move(*saved_curvature);
     if (spring_) spring_->upload_state(ctx_, saved_spring);
     if (kspring_) kspring_->upload_state(ctx_, saved_kspring);
-    if (ekspring_) ekspring_->upload_state(ctx_, saved_ekspring);
+    if (ekspring_) {
+      ekspring_->upload_state(ctx_, saved_ekspring);
+      ekspring_->set_round2_state(saved_ek_r2_state);
+      ekspring_->set_lifecycle_overrides_struct(saved_ek_lc_ov);
+    }
+    lifecycle_ctrl_ = saved_lifecycle;
+    lifecycle_restored_from_ckpt_ = saved_lc_restored;
     if (saved_progressive) ekspring_->upload_progressive_adam_state(ctx_, *saved_progressive);
     if (second_order_ && saved_second_order) {
       second_order_->set_state(*saved_second_order);
@@ -4383,6 +4503,7 @@ void GpuTrainer<T>::log_step(const train::TrainStepStats& st) {
     row.core_hole_var_lam_n = st.core_hole_var_lam_n;
     row.core_hole_max_chi_excl = st.core_hole_max_chi_excl;
     row.core_hole_lam = st.core_hole_lam;
+    row.lifecycle_phase = st.lifecycle_phase;
     csv_->write_row(row, false);
   }
   if (opts_.verbose && opts_.print_every > 0 && st.step % opts_.print_every == 0) {
@@ -4421,6 +4542,21 @@ void GpuTrainer<T>::log_step(const train::TrainStepStats& st) {
       }
       if (cfg_.optim.round2.snr_trust_region) {
         std::printf(" | cos=%.2f nc=%.2e", st.opt.r2_cos_ema, st.opt.norm_constraint);
+      }
+    }
+    if (lifecycle_ctrl_.enabled() && st.lifecycle_phase >= 0) {
+      const auto ph = static_cast<ferminet::opt::LifecyclePhase>(st.lifecycle_phase);
+      std::printf(" | ph=%s", ferminet::opt::lifecycle_phase_name(ph));
+      if (ph == ferminet::opt::LifecyclePhase::Escape) {
+        std::printf(" s=%.2f", landscape_telemetry_.last_vee_scale);
+      } else if (ph == ferminet::opt::LifecyclePhase::PlateauBreak) {
+        std::printf(" ta=%.2f ess=%.2f h=%d", landscape_telemetry_.last_mcmc_alpha,
+                    landscape_telemetry_.last_is_ess_norm, st.opt.r2_history_slots);
+      } else if (st.opt.r2_history_slots > 0) {
+        std::printf(" h=%d a=%.2f nc=%.2e", st.opt.r2_history_slots, st.opt.alpha,
+                    st.opt.norm_constraint);
+      } else if (ph != ferminet::opt::LifecyclePhase::Probe) {
+        std::printf(" nc=%.2e", st.opt.norm_constraint);
       }
     }
     std::printf(" | %7.2f ms (mcmc %.2f, E_L %.2f, opt %.2f)\n", st.step_time_ms, st.mcmc_time_ms,
@@ -4605,6 +4741,27 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     rm[3] = st.adaptive_var.ref_energy_var;
     rm[4] = st.adaptive_var.initialized ? 1.0 : 0.0;
     p.opt_tensors["robust_meta"] = std::move(rm);
+    {
+      const auto& r2s = ekspring_->round2_state();
+      core::Tensor<double> r2m({11}, false);
+      r2m[0] = r2s.v_fast;
+      r2m[1] = r2s.v_slow;
+      r2m[2] = r2s.v_0;
+      r2m[3] = static_cast<double>(r2s.var_steps);
+      r2m[4] = r2s.last_r_spike;
+      r2m[5] = r2s.last_r_prog;
+      r2m[6] = r2s.initialized ? 1.0 : 0.0;
+      r2m[7] = r2s.cos_ema;
+      r2m[8] = r2s.cos_initialized ? 1.0 : 0.0;
+      r2m[9] = r2s.nc_dyn;
+      r2m[10] = r2s.nc_initialized ? 1.0 : 0.0;
+      p.opt_tensors["round2_meta"] = std::move(r2m);
+    }
+    if (lifecycle_ctrl_.enabled()) {
+      p.extra_tensors["lifecycle/state"] = lifecycle_ctrl_.serialize();
+      auto lct = lifecycle_ctrl_.serialize_transitions();
+      if (!lct.empty()) p.extra_tensors["lifecycle/transitions"] = std::move(lct);
+    }
     if (opt_type_ == "adam_ekspring") {
       const auto ast = ekspring_->download_progressive_adam_state(ctx_);
       put("adam_ek_mu", ast.mu);
@@ -4772,6 +4929,22 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       }
       st.step = opt_step;
       ekspring_->upload_state(ctx_, st);
+      if (auto it = p.opt_tensors.find("round2_meta");
+          it != p.opt_tensors.end() && it->second.size() >= 11) {
+        ferminet::opt::Round2AdaptiveState r2s{};
+        r2s.v_fast = it->second[0];
+        r2s.v_slow = it->second[1];
+        r2s.v_0 = it->second[2];
+        r2s.var_steps = static_cast<int>(std::llround(it->second[3]));
+        r2s.last_r_spike = it->second[4];
+        r2s.last_r_prog = it->second[5];
+        r2s.initialized = (it->second[6] > 0.5);
+        r2s.cos_ema = it->second[7];
+        r2s.cos_initialized = (it->second[8] > 0.5);
+        r2s.nc_dyn = it->second[9];
+        r2s.nc_initialized = (it->second[10] > 0.5);
+        ekspring_->set_round2_state(r2s);
+      }
       if (opt_type_ == "adam_ekspring" &&
           p.opt_tensors.find("adam_ek_mu") != p.opt_tensors.end()) {
         auto ast = ekspring_->download_progressive_adam_state(ctx_);
@@ -4784,6 +4957,37 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
           ast.last_prog_w = it->second[2];
         }
         ekspring_->upload_progressive_adam_state(ctx_, ast);
+      }
+    }
+  }
+  if (lifecycle_ctrl_.enabled()) {
+    auto it_lc = p.extra_tensors.find("lifecycle/state");
+    if (it_lc != p.extra_tensors.end() && lifecycle_ctrl_.deserialize(it_lc->second)) {
+      if (auto it_tr = p.extra_tensors.find("lifecycle/transitions");
+          it_tr != p.extra_tensors.end()) {
+        lifecycle_ctrl_.deserialize_transitions(it_tr->second);
+      }
+      lifecycle_restored_from_ckpt_ = true;
+      const auto lc_ctrl = lifecycle_ctrl_.current_control();
+      landscape_telemetry_.current_alpha = lc_ctrl.mcmc_alpha;
+      if (ekspring_) {
+        ekspring_->set_lifecycle_overrides(
+            /*active=*/true, lc_ctrl.use_history, lc_ctrl.history_len, lc_ctrl.alpha_eff,
+            lc_ctrl.gauge_weight, lc_ctrl.use_ps_clip, lc_ctrl.use_two_way_damping,
+            lc_ctrl.hold_rprog_unity, lc_ctrl.damping_min, lc_ctrl.use_snr_tr,
+            lc_ctrl.nc_min, lc_ctrl.nc_max, lc_ctrl.in_polish, lc_ctrl.polish_progress,
+            lc_ctrl.damping_max, lc_ctrl.history_gamma, lc_ctrl.history_sigma_fs,
+            lc_ctrl.ps_clip_c_o, lc_ctrl.ps_clip_c_e);
+      }
+    } else {
+      // External / non-lifecycle checkpoint (e.g. converged 81k-step ekspring ckpt):
+      // probe fresh from session_step 0 so PROBE auto-detects converged regime cleanly!
+      lifecycle_ctrl_.reset_to_probe();
+      lifecycle_restored_from_ckpt_ = false;
+      landscape_telemetry_.current_alpha = 2.0;
+      if (ekspring_) {
+        ekspring_->clear_lifecycle_overrides();
+        ekspring_->reset_two_way_damping_anchor();
       }
     }
   }
@@ -5006,6 +5210,15 @@ bool CudaTrainerRunner::is_spinor() const noexcept {
 
 bool CudaTrainerRunner::has_core_hole() const noexcept {
   return f64_ ? f64_->has_core_hole() : f32_->has_core_hole();
+}
+
+std::string CudaTrainerRunner::lifecycle_phase_name() const {
+  return f64_ ? f64_->lifecycle_phase_name() : f32_->lifecycle_phase_name();
+}
+
+const std::vector<ferminet::opt::LifecycleTransitionEvent>&
+CudaTrainerRunner::lifecycle_transitions() const noexcept {
+  return f64_ ? f64_->lifecycle_transitions() : f32_->lifecycle_transitions();
 }
 
 core::Tensor<double> CudaTrainerRunner::download_walkers() {

@@ -10,6 +10,7 @@
 
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
+#include "ferminet/opt/lifecycle_controller.hpp"
 #include "ferminet/opt/optimizers.hpp"
 #include "ferminet/system.hpp"
 
@@ -412,7 +413,7 @@ struct SecondOrderConfig {
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
-  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"`
+  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"|"lifecycle_ekspring"`
   int max_vmap_batch_size = 0;
   double clip_local_energy = 5.0;
   bool clip_median = false;
@@ -432,6 +433,7 @@ struct OptimConfig {
   AdamEkSpringConfig adam_ekspring{};
   RobustOptConfig robust{};
   Round2OptConfig round2{};
+  LifecycleOptConfig lifecycle{};
   SecondOrderConfig second_order{};
   WqmcConfig wqmc{};
   VmcOverlapConfig vmc_overlap{};

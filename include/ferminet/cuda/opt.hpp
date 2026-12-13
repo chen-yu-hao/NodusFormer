@@ -54,7 +54,8 @@ std::vector<double> compute_history_geodesic_weights_host(std::size_t H_cur,
 double eval_two_way_damping_host(double lambda_0,
                                  double energy_var,
                                  const ferminet::opt::Round2OptConfig& r2,
-                                 ferminet::opt::Round2AdaptiveState& st) noexcept;
+                                 ferminet::opt::Round2AdaptiveState& st,
+                                 bool hold_rprog_unity = false) noexcept;
 
 /// Round-2 #R3 pure host helper: directional-SNR adaptive trust-region `nc_t`.
 double eval_snr_trust_region_nc_host(std::int64_t step,
@@ -969,7 +970,97 @@ class GpuEkSpringOptimizer {
       r2_state_.var_steps = std::max(1, cfg_.round2.snr_warmup_steps);
     }
   }
+  /// Full fresh `#R3` re-anchor (e.g. upon exiting deformed-V_ee `ESCAPE` into exact-H `DESCENT`):
+  /// clears stale deformed-V_ee variance EMAs, `cos_ema`, and `nc_dyn` so exact-H warmup starts clean.
+  void reset_two_way_damping_anchor() noexcept {
+    r2_state_ = ferminet::opt::Round2AdaptiveState{};
+  }
   const ferminet::opt::Round2AdaptiveState& round2_state() const noexcept { return r2_state_; }
+  void set_round2_state(const ferminet::opt::Round2AdaptiveState& st) noexcept { r2_state_ = st; }
+
+  /// Runtime overrides set by `LifecycleController` (zero overhead when `active == false`).
+  struct LifecycleOverrides {
+    bool active = false;
+    bool use_history = false;
+    int history_len = 0;
+    double alpha_eff = 0.20;
+    double gauge_weight = 0.0;
+    bool use_ps_clip = false;
+    bool use_two_way_damping = false;
+    bool hold_rprog_unity = false;
+    double damping_min = 3.0e-4;
+    bool use_snr_tr = false;
+    double nc_min = 2.0e-4;
+    double nc_max = 2.5e-3;
+    bool in_polish = false;
+    double polish_progress = 0.0;
+    double damping_max = 5.0e-2;
+    double history_gamma = 0.80;
+    double history_sigma_fs = 0.12;
+    double ps_clip_c_o = 8.0;
+    double ps_clip_c_e = 6.0;
+  };
+
+  void set_lifecycle_overrides(bool active,
+                               bool use_history,
+                               int history_len,
+                               double alpha_eff,
+                               double gauge_weight,
+                               bool use_ps_clip,
+                               bool use_two_way_damping,
+                               bool hold_rprog_unity,
+                               double damping_min,
+                               bool use_snr_tr,
+                               double nc_min,
+                               double nc_max,
+                               bool in_polish,
+                               double polish_progress,
+                               double damping_max = 5.0e-2,
+                               double history_gamma = 0.80,
+                               double history_sigma_fs = 0.12,
+                               double ps_clip_c_o = 8.0,
+                               double ps_clip_c_e = 6.0) noexcept {
+    const bool prev_hist = lc_ov_.active && lc_ov_.use_history && (lc_ov_.history_len > 0);
+    const bool next_hist = active && use_history && (history_len > 0);
+    if (prev_hist != next_hist) {
+      flush_history();
+    }
+    lc_ov_.active = active;
+    lc_ov_.use_history = use_history;
+    lc_ov_.history_len = use_history ? std::max(0, history_len) : 0;
+    lc_ov_.alpha_eff = alpha_eff;
+    lc_ov_.gauge_weight = use_history ? std::max(0.0, gauge_weight) : 0.0;
+    lc_ov_.use_ps_clip = use_ps_clip;
+    lc_ov_.use_two_way_damping = use_two_way_damping;
+    lc_ov_.hold_rprog_unity = hold_rprog_unity;
+    lc_ov_.damping_min = damping_min;
+    lc_ov_.use_snr_tr = use_snr_tr;
+    lc_ov_.nc_min = nc_min;
+    lc_ov_.nc_max = nc_max;
+    lc_ov_.in_polish = in_polish;
+    lc_ov_.polish_progress = polish_progress;
+    lc_ov_.damping_max = damping_max;
+    lc_ov_.history_gamma = history_gamma;
+    lc_ov_.history_sigma_fs = history_sigma_fs;
+    lc_ov_.ps_clip_c_o = ps_clip_c_o;
+    lc_ov_.ps_clip_c_e = ps_clip_c_e;
+  }
+
+  void clear_lifecycle_overrides() noexcept {
+    if (lc_ov_.active && lc_ov_.use_history && lc_ov_.history_len > 0) {
+      flush_history();
+    }
+    lc_ov_ = LifecycleOverrides{};
+  }
+  const LifecycleOverrides& lifecycle_overrides() const noexcept { return lc_ov_; }
+  void set_lifecycle_overrides_struct(const LifecycleOverrides& ov) noexcept {
+    set_lifecycle_overrides(ov.active, ov.use_history, ov.history_len, ov.alpha_eff,
+                            ov.gauge_weight, ov.use_ps_clip, ov.use_two_way_damping,
+                            ov.hold_rprog_unity, ov.damping_min, ov.use_snr_tr, ov.nc_min,
+                            ov.nc_max, ov.in_polish, ov.polish_progress, ov.damping_max,
+                            ov.history_gamma, ov.history_sigma_fs, ov.ps_clip_c_o,
+                            ov.ps_clip_c_e);
+  }
   void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
   const ferminet::opt::EkSpringConfig& config() const noexcept { return cfg_; }
@@ -1025,6 +1116,30 @@ class GpuEkSpringOptimizer {
   }
   double current_base_nc() const noexcept {
     const double base = cfg_.norm_anneal.eval(step_);
+    if (lc_ov_.active) {
+      if (lc_ov_.hold_rprog_unity && !lc_ov_.use_snr_tr) {
+        return std::min(base, lc_ov_.nc_max);
+      }
+      if (lc_ov_.use_snr_tr) {
+        ferminet::opt::Round2OptConfig r2_eff = cfg_.round2;
+        r2_eff.snr_trust_region = true;
+        r2_eff.nc_min = lc_ov_.nc_min;
+        r2_eff.nc_max = lc_ov_.nc_max;
+        r2_eff.snr_polish_frac = 0.0;
+        auto r2s = r2_state_;
+        double nc_eff = eval_snr_trust_region_nc_host(step_, base, r2_eff, r2s);
+        if (lc_ov_.in_polish) {
+          constexpr double kPi = 3.141592653589793238462643383279502884;
+          const double lo = std::max(r2_eff.nc_min, 1.0e-12);
+          const double hi = std::max(r2_eff.nc_max, lo);
+          const double tau = std::clamp(lc_ov_.polish_progress, 0.0, 1.0);
+          const double cap = lo + (hi - lo) * 0.5 * (1.0 + std::cos(kPi * tau));
+          nc_eff = std::min(nc_eff, cap);
+        }
+        return nc_eff;
+      }
+      return base;
+    }
     if (cfg_.round2.snr_trust_region) {
       auto r2s = r2_state_;
       return eval_snr_trust_region_nc_host(step_, base, cfg_.round2, r2s);
@@ -1033,14 +1148,21 @@ class GpuEkSpringOptimizer {
   }
   double current_base_damping(double clipped_variance = 0.0) const noexcept {
     auto av = adaptive_var_;
+    const bool two_way = lc_ov_.active ? lc_ov_.use_two_way_damping : cfg_.round2.two_way_damping;
     const bool bypass_ratchet =
-        cfg_.round2.two_way_damping &&
-        (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+        two_way && (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
     const double base = ferminet::opt::compute_damping(
         cfg_.damping, step_, 0.0, clipped_variance, bypass_ratchet ? nullptr : &av);
-    if (cfg_.round2.two_way_damping && clipped_variance > 0.0) {
+    if (two_way && clipped_variance > 0.0) {
+      ferminet::opt::Round2OptConfig r2_eff = cfg_.round2;
+      if (lc_ov_.active) {
+        r2_eff.two_way_damping = true;
+        r2_eff.damping_min = lc_ov_.damping_min;
+        r2_eff.damping_max = lc_ov_.damping_max;
+      }
       auto r2s = r2_state_;
-      return eval_two_way_damping_host(base, clipped_variance, cfg_.round2, r2s);
+      return eval_two_way_damping_host(
+          base, clipped_variance, r2_eff, r2s, lc_ov_.active && lc_ov_.hold_rprog_unity);
     }
     return base;
   }
@@ -1124,6 +1246,9 @@ class GpuEkSpringOptimizer {
 
   // Round-2 #R3 two-way damping & directional-SNR trust region state:
   ferminet::opt::Round2AdaptiveState r2_state_{};
+
+  // Full-Lifecycle Auto-Phase runtime overrides (`active == false` -> 100% default-off parity):
+  LifecycleOverrides lc_ov_{};
 };
 
 /// Compute `B`-walker energy Huber-IRLS weights on device (for EK-SPRING full-batch

@@ -90,6 +90,7 @@ struct TrainStepStats {
   double core_hole_var_lam_n = 0.0;
   double core_hole_max_chi_excl = 0.0;
   double core_hole_lam = 0.0;
+  int lifecycle_phase = -1;  ///< `0..5` when `lifecycle_ekspring` / `optim.lifecycle.enabled` active; `-1` otherwise
   bool finite = true;
 };
 

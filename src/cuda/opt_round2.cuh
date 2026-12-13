@@ -55,11 +55,14 @@ inline std::vector<double> compute_history_geodesic_weights_host(
 inline double eval_two_way_damping_host(double lambda_0,
                                         double energy_var,
                                         const ferminet::opt::Round2OptConfig& r2,
-                                        ferminet::opt::Round2AdaptiveState& st) noexcept {
+                                        ferminet::opt::Round2AdaptiveState& st,
+                                        bool hold_rprog_unity = false) noexcept {
   const double lam_lo = std::max(r2.damping_min, 1.0e-30);
   const double lam_hi = std::max(r2.damping_max, lam_lo);
+  const double eff_lo = hold_rprog_unity ? std::max(lam_lo, lambda_0) : lam_lo;
+  const double eff_hi = std::max(lam_hi, eff_lo);
   if (!std::isfinite(energy_var) || energy_var <= 0.0) {
-    return std::clamp(lambda_0, lam_lo, lam_hi);
+    return std::clamp(lambda_0, eff_lo, eff_hi);
   }
   constexpr double kBetaFast = 0.90;
   constexpr double kBetaSlow = 0.99;
@@ -77,12 +80,16 @@ inline double eval_two_way_damping_host(double lambda_0,
       st.v_0 = st.v_slow;
     }
   }
-  const double r_spike = std::clamp(st.v_fast / std::max(st.v_slow, 1.0e-30), 0.5, 25.0);
-  const double r_prog = std::clamp(st.v_slow / std::max(st.v_0, 1.0e-30), 0.01, 1.0);
+  const double r_spike = hold_rprog_unity
+                             ? std::clamp(st.v_fast / std::max(st.v_slow, 1.0e-30), 1.0, 25.0)
+                             : std::clamp(st.v_fast / std::max(st.v_slow, 1.0e-30), 0.5, 25.0);
+  const double r_prog = hold_rprog_unity
+                            ? 1.0
+                            : std::clamp(st.v_slow / std::max(st.v_0, 1.0e-30), 0.01, 1.0);
   st.last_r_spike = r_spike;
   st.last_r_prog = r_prog;
   const double lam = lambda_0 * std::pow(r_spike, 0.75) * std::pow(r_prog, 0.35);
-  return std::clamp(lam, lam_lo, lam_hi);
+  return std::clamp(lam, eff_lo, eff_hi);
 }
 
 inline double eval_snr_trust_region_nc_host(std::int64_t step,

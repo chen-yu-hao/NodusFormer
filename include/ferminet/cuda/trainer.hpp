@@ -23,6 +23,7 @@
 #include "ferminet/cuda/spinor.hpp"
 #include "ferminet/cuda/symmetry.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
+#include "ferminet/opt/lifecycle_controller.hpp"
 
 #if !defined(__CUDACC__)
 #include "ferminet/cuda/excited.hpp"
@@ -205,6 +206,13 @@ class GpuTrainer {
   bool has_core_hole() const noexcept { return core_hole_eval_ != nullptr; }
   const opt::SecondOrderState* second_order_state() const noexcept {
     return second_order_ ? &second_order_->state() : nullptr;
+  }
+  const ferminet::opt::LifecycleController& lifecycle_controller() const noexcept {
+    return lifecycle_ctrl_;
+  }
+  std::string lifecycle_phase_name() const { return std::string(lifecycle_ctrl_.phase_name()); }
+  const std::vector<ferminet::opt::LifecycleTransitionEvent>& lifecycle_transitions() const noexcept {
+    return lifecycle_ctrl_.transitions();
   }
 
   core::Tensor<double> download_walkers();
@@ -401,6 +409,10 @@ class GpuTrainer {
   int last_pt_rungs_ = 0;
   std::vector<double> last_pt_rung_alphas_;
 
+  // Full-Lifecycle Auto-Phase EK-SPRING controller (`optim.lifecycle.*` / `lifecycle_ekspring`):
+  ferminet::opt::LifecycleController lifecycle_ctrl_{};
+  bool lifecycle_restored_from_ckpt_ = false;
+
   std::int64_t t_ = 0;
   int pending_restore_burn_in_ = 0;
   int pending_restore_warmup_steps_ = 0;
@@ -466,6 +478,8 @@ class CudaTrainerRunner {
   CudaPrecision precision() const noexcept { return precision_; }
   bool is_spinor() const noexcept;
   bool has_core_hole() const noexcept;
+  std::string lifecycle_phase_name() const;
+  const std::vector<ferminet::opt::LifecycleTransitionEvent>& lifecycle_transitions() const noexcept;
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);
