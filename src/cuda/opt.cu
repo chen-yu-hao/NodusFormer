@@ -8636,6 +8636,8 @@ void GpuSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
     FERMINET_CUDA_CHECK(cudaMemsetAsync(d_phi_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
   }
   prime_mu_ = -1.0;
+  pending_prime_mu_ = -1.0;
+  has_pending_prime_mu_ = false;
 }
 
 namespace {
@@ -8734,23 +8736,30 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
     T* const* d_deltas_out,
     T* const* d_phis_out,
     T* d_precond_grad_out,
-    T* d_g_1x_out) {
+    T* d_g_1x_out,
+    const T* d_raw_local_energy) {
   const std::size_t B = d_O_inout.rows();
   const std::size_t P = d_O_inout.cols();
   const std::size_t M = specs.size();
   std::vector<SecondOrderCandidateOut> results(M);
+  has_pending_prime_mu_ = false;
+  pending_prime_mu_ = -1.0;
   if (!initialized_ || d_phi_.size() != P) {
     init(ctx, P, d_params);
   }
   if (B == 0 || P == 0) return results;
 
   const std::int64_t t = step_;
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale;
-  const double mu_t = cfg_.momentum.eval(t);
-  const bool any_mom = std::any_of(specs.begin(), specs.end(),
-                                   [mu_t](const SecondOrderCandidateSpec& s) {
-                                     return s.include_momentum && (mu_t != 0.0);
-                                   });
+  const auto sgdr =
+      ferminet::opt::eval_sgdr_schedule(t, cfg_.robust.total_iterations, cfg_.robust);
+  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult;
+  double mu_t = cfg_.momentum.eval(t);
+  const bool use_prime = cfg_.robust.prime_momentum && B > 0;
+  const bool any_spec_mom = std::any_of(specs.begin(), specs.end(),
+                                        [](const SecondOrderCandidateSpec& s) {
+                                          return s.include_momentum;
+                                        });
+  const bool any_mom = any_spec_mom && (mu_t != 0.0 || (use_prime && t > 0));
   const bool use_gauge = (cfg_.gram.mean_score_weight > 0.0);
 
   if (d_eps_bar != d_eps_bar_b_.data()) {
@@ -8830,7 +8839,7 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
     d_scalars_.download(&gram_trace, 1, ctx.stream());
     ctx.synchronize();
   }
-  const double gram_trace_mean = ferminet::opt::compute_intensive_gram_trace_mean(gram_trace, B, false);
+  double gram_trace_mean = ferminet::opt::compute_intensive_gram_trace_mean(gram_trace, B, false);
 
   // 3. Center & scale `d_O_inout` IN-PLACE into `O_tilde`:
   {
@@ -8874,14 +8883,213 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
   d_o_bar_phi_f64_.resize(B, false, ctx.stream());
   d_backproj_pk_.resize(2 * P, false, ctx.stream());
 
-  {
-    const unsigned int bb_blk = static_cast<unsigned int>((B * B + kBlockThreads - 1) / kBlockThreads);
+  // Optional #1 PS-Clip / Huber-IRLS algebraic O(B^2) re-centering (keeps `d_O_inout` untouched
+  // so SLM's `apply_o_bar_basis` stays exact on base weights `p_b`!):
+  const unsigned int bb_blk = static_cast<unsigned int>((B * B + kBlockThreads - 1) / kBlockThreads);
+  double ps_clip_ess_ratio = 1.0;
+  bool ps_clip_reweighted = false;
+  double* d_ps_q = nullptr;
+  double* d_ps_u = nullptr;
+  const T* d_mu_active = d_mu_.data();
+
+  if (cfg_.robust.ps_clip && B > 0) {
+    double* d_gdiag = ctx.arena().alloc<double>(B);
+    robust_detail::extract_gram_diag_f64_kernel<T>
+        <<<b_blk, kBlockThreads, 0, ctx.stream()>>>(d_G_t_.data(), B, d_gdiag);
+    std::vector<double> h_gdiag(B, 0.0);
+    std::vector<T> h_wt(B), h_el_t(B);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_gdiag.data(), d_gdiag, B * sizeof(double),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_wt.data(), d_weights_b_.data(), B * sizeof(T),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    if (d_raw_local_energy != nullptr) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_el_t.data(), d_raw_local_energy, B * sizeof(T),
+                                          cudaMemcpyDeviceToHost, ctx.stream()));
+    } else {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_el_t.data(), d_eps_bar_b_.data(), B * sizeof(T),
+                                          cudaMemcpyDeviceToHost, ctx.stream()));
+    }
+    ctx.synchronize();
+
+    std::vector<double> h_p(B, 0.0), h_s(B, 0.0), h_el(B, 0.0);
+    for (std::size_t b = 0; b < B; ++b) {
+      h_p[b] = static_cast<double>(h_wt[b]);
+      h_s[b] = (h_p[b] > 1.0e-30 && h_gdiag[b] > 0.0) ? std::sqrt(h_gdiag[b] / h_p[b]) : 0.0;
+      if (d_raw_local_energy != nullptr) {
+        h_el[b] = static_cast<double>(h_el_t[b]);
+      } else {
+        h_el[b] = (h_p[b] > 1.0e-30) ? (static_cast<double>(h_el_t[b]) / std::sqrt(h_p[b])) : 0.0;
+      }
+    }
+
+    const auto ps = robust_detail::compute_ps_clip_weights_host(
+        h_p.data(), h_s.data(), h_el.data(), B, cfg_.robust.ps_clip_c_o, cfg_.robust.ps_clip_c_e,
+        cfg_.robust.ps_clip_ess_min);
+    ps_clip_ess_ratio = ps.ess_ratio;
+
+    if (ps.any_downweighted) {
+      ps_clip_reweighted = true;
+      d_ps_q = ctx.arena().alloc<double>(B);
+      d_ps_u = ctx.arena().alloc<double>(B);
+      double* d_ps_wshift = ctx.arena().alloc<double>(B);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ps_q, ps.q.data(), B * sizeof(double),
+                                          cudaMemcpyHostToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ps_u, ps.u.data(), B * sizeof(double),
+                                          cudaMemcpyHostToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ps_wshift, ps.w_shift.data(), B * sizeof(double),
+                                          cudaMemcpyHostToDevice, ctx.stream()));
+
+      symmetrize_promote_gram_f64_kernel<T><<<bb_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_G_t_.data(), d_G_f64_.data(), d_G_chol_f64_.data(), B, 0.0);
+
+      if (use_gauge) {
+        T* d_mu_eff = ctx.arena().alloc<T>(P);
+        DeviceArenaScope gm_scope(ctx.arena());
+        double* d_gc_wshift = ctx.arena().alloc<double>(B);
+        blas::gemv<double>(ctx, blas::Transpose::kNoTrans, B, B, 1.0, d_G_f64_.data(), B,
+                           d_ps_wshift, 0.0, d_gc_wshift);
+        robust_detail::add_f64_to_t_vec_kernel<T><<<b_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_proj_bk_.data() + B, d_gc_wshift, B, d_proj_bk_.data() + B);
+
+        T* d_wshift_t = ctx.arena().alloc<T>(B);
+        T* d_ot_wshift = ctx.arena().alloc<T>(P);
+        cast_vec_kernel<double, T>
+            <<<b_blk, kBlockThreads, 0, ctx.stream()>>>(d_ps_wshift, d_wshift_t, B);
+        col_dots_1or2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_O_inout, d_wshift_t, nullptr, d_ot_wshift, nullptr);
+        robust_detail::ps_clip_update_mu_gauge_kernel<T>
+            <<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_mu_.data(), d_D_.data(), d_ot_wshift, P,
+                                                        d_mu_eff);
+        d_mu_active = d_mu_eff;
+      }
+
+      robust_detail::ps_clip_scale_gram_f64_kernel<<<bb_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_G_f64_.data(), d_ps_q, B);
+      {
+        DeviceArenaScope rc_scope(ctx.arena());
+        double* d_gqu = ctx.arena().alloc<double>(B);
+        double* d_utgqu = ctx.arena().alloc<double>(1);
+        blas::gemv<double>(ctx, blas::Transpose::kNoTrans, B, B, 1.0, d_G_f64_.data(), B, d_ps_u,
+                           0.0, d_gqu);
+        const unsigned int nb_b = calc_reduce_blocks(B);
+        double* d_part_b = ctx.arena().alloc<double>(nb_b);
+        dot_partials_f64_kernel<double>
+            <<<nb_b, kBlockThreads, 0, ctx.stream()>>>(d_ps_u, d_gqu, B, d_part_b);
+        reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_part_b, nb_b, 1,
+                                                                          d_utgqu);
+        robust_detail::ps_clip_recenter_gram_f64_kernel<<<bb_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_G_f64_.data(), nullptr, d_ps_u, d_gqu, d_utgqu, B, 0.0);
+        double h_utgqu = 0.0;
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_utgqu, d_utgqu, sizeof(double),
+                                            cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
+        double tr_q = 0.0;
+        for (std::size_t b = 0; b < B; ++b) tr_q += ps.q[b] * ps.q[b] * h_gdiag[b];
+        gram_trace = std::max(tr_q - h_utgqu, 0.0);
+        gram_trace_mean = ferminet::opt::compute_intensive_gram_trace_mean(gram_trace, B, false);
+      }
+
+      if (any_mom) {
+        robust_detail::ps_clip_apply_proj_q_vec_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+            d_proj_bk_.data(), d_ps_q, d_ps_u, B, d_proj_bk_.data());
+      }
+      if (use_gauge) {
+        robust_detail::ps_clip_apply_proj_q_vec_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+            d_proj_bk_.data() + B, d_ps_q, d_ps_u, B, d_proj_bk_.data() + B);
+      }
+
+      if (d_raw_local_energy != nullptr) {
+        std::vector<double> h_eps_new;
+        double mean_ps = 0.0, var_ps = 0.0;
+        robust_detail::compute_reweighted_eps_bar_host(
+            h_el.data(), ps.p_tilde.data(), B, cfg_.clip_local_energy, cfg_.clip_from_median,
+            cfg_.center_at_clipped_energy, h_eps_new, mean_ps, var_ps);
+        if constexpr (std::is_same_v<T, double>) {
+          d_eps_bar_b_.upload(h_eps_new.data(), B, ctx.stream());
+        } else {
+          std::vector<float> h_eps_f(B);
+          for (std::size_t b = 0; b < B; ++b) h_eps_f[b] = static_cast<float>(h_eps_new[b]);
+          d_eps_bar_b_.upload(h_eps_f.data(), B, ctx.stream());
+        }
+      } else {
+        robust_detail::ps_clip_apply_proj_q_vec_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+            d_eps_bar_b_.data(), d_ps_q, d_ps_u, B, d_eps_bar_b_.data());
+      }
+
+      if (P > 0) {
+        robust_detail::ps_clip_recompute_spring_ema_kernel<T>
+            <<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                ConstDeviceMatrixView<T>(d_O_inout.data(), B, P, d_O_inout.ld()), d_D_.data(),
+                d_ps_q, d_ps_wshift, cfg_.precond.ema_decay, d_ema_backup_.data(),
+                d_diag_ema_.data());
+      }
+    }
+  }
+
+  if (!ps_clip_reweighted) {
     symmetrize_promote_gram_f64_kernel<T><<<bb_blk, kBlockThreads, 0, ctx.stream()>>>(
         d_G_t_.data(), d_G_f64_.data(), d_G_chol_f64_.data(), B, 0.0);
   }
   blas::syevd_device<double>(ctx, ConstDeviceMatrixView<double>(d_G_f64_.data(), B, B, B),
                              d_eigvals_f64_.data(),
                              DeviceMatrixView<double>(d_G_chol_f64_.data(), B, B, B));
+
+  // Optional #3 PRIME-SR adaptive momentum (reuses the already-computed FP64 eigendecomposition;
+  // stored in `pending_prime_mu_` so `reject_step()` preserves `prime_mu_` bit-for-bit!):
+  double prime_rho_range = 0.0;
+  double prime_cos_theta = 0.0;
+  double prime_d_eff = 0.0;
+  if (use_prime && any_spec_mom) {
+    std::vector<double> h_sigma(B, 0.0);
+    d_eigvals_f64_.download(h_sigma.data(), B, ctx.stream());
+    ctx.synchronize();
+    for (double& sv : h_sigma) sv = (std::isfinite(sv) && sv > 0.0) ? sv : 0.0;
+
+    const double base_prime_mu =
+        (prime_mu_ < 0.0) ? std::clamp(mu_t, 0.0, cfg_.robust.prime_mu_max) : prime_mu_;
+    double prev_d_norm_sq = 0.0;
+    double h_dots[3]{0.0, 0.0, 0.0};
+    std::vector<double> h_vt_oprev(B, 0.0);
+    if (P > 0 && any_mom) {
+      DeviceArenaScope pr_scope(ctx.arena());
+      const unsigned int nb_p = calc_reduce_blocks(P);
+      double* d_part_p = ctx.arena().alloc<double>(2 * nb_p);
+      spring_phi_norms_partials_kernel<T>
+          <<<nb_p, kBlockThreads, 0, ctx.stream()>>>(d_phi_.data(), d_D_.data(), P, d_part_p);
+      reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_part_p, nb_p, 1,
+                                                                        d_scalars_.data());
+      robust_detail::vec_pair_dots_f64_kernel<T, T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+          d_proj_bk_.data(), d_eps_bar_b_.data(), B, d_scalars_.data() + 1);
+      double* d_oprev_f64 = ctx.arena().alloc<double>(B);
+      double* d_vt_oprev = ctx.arena().alloc<double>(B);
+      cast_vec_kernel<T, double>
+          <<<b_blk, kBlockThreads, 0, ctx.stream()>>>(d_proj_bk_.data(), d_oprev_f64, B);
+      blas::gemv<double>(ctx, blas::Transpose::kTrans, B, B, 1.0, d_G_chol_f64_.data(), B,
+                         d_oprev_f64, 0.0, d_vt_oprev);
+      double h_pr[4]{0.0, 0.0, 0.0, 0.0};
+      d_scalars_.download(h_pr, 4, ctx.stream());
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_vt_oprev.data(), d_vt_oprev, B * sizeof(double),
+                                          cudaMemcpyDeviceToHost, ctx.stream()));
+      ctx.synchronize();
+      prev_d_norm_sq = h_pr[0];
+      h_dots[0] = h_pr[1];
+      h_dots[1] = h_pr[2];
+      h_dots[2] = h_pr[3];
+    }
+    const double lam_ref =
+        (cfg_.robust.ms_sr && last_ms_lambda_ > 0.0)
+            ? last_ms_lambda_
+            : std::max(specs[M / 2].damping, 1.0e-30);
+    const auto pr = robust_detail::compute_prime_sr_momentum_host(
+        h_sigma, h_vt_oprev, prev_d_norm_sq, h_dots[0], h_dots[1], h_dots[2], lam_ref,
+        base_prime_mu, cfg_.robust);
+    mu_t = pr.mu_new;
+    pending_prime_mu_ = pr.mu_new;
+    has_pending_prime_mu_ = true;
+    prime_rho_range = pr.rho_range;
+    prime_cos_theta = pr.cos_theta;
+    prime_d_eff = pr.d_eff;
+  }
 
   // Optional WD target vector (shared across candidates that enable WD):
   const bool need_any_wd =
@@ -8911,6 +9119,10 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
       double* d_qw_f64 = ctx.arena().alloc<double>(B);
       mul_sqrt_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_D_.data(), d_w_wd, d_tmp_p, P);
       launch_row_dots_2vec<T>(ctx, d_O_inout, d_tmp_p, nullptr, T(0), d_qw_t, nullptr);
+      if (ps_clip_reweighted) {
+        robust_detail::ps_clip_apply_proj_q_vec_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+            d_qw_t, d_ps_q, d_ps_u, B, d_qw_t);
+      }
       cast_vec_kernel<T, double><<<b_blk, kBlockThreads, 0, ctx.stream()>>>(d_qw_t, d_qw_f64, B);
       blas::gemv<double>(ctx, blas::Transpose::kTrans, B, B, 1.0, d_G_chol_f64_.data(), B,
                          d_qw_f64, 0.0, d_vt_qwd_f64);
@@ -8959,10 +9171,22 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
       d_scalars_.download(&u_re_re, 1, ctx.stream());
     }
 
-    // Back-project `[dual_c, u_re]` through `O_tilde^T`:
-    col_dots_1or2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-        d_O_inout, d_dual_bk_.data(), use_gauge ? (d_dual_bk_.data() + B) : nullptr,
-        d_backproj_pk_.data(), use_gauge ? (d_backproj_pk_.data() + P) : nullptr);
+    // Back-project `[dual_c, u_re]` through `O_tilde^(p~)^T`:
+    if (ps_clip_reweighted) {
+      DeviceArenaScope bp_ps_scope(ctx.arena());
+      T* d_dual_bp = ctx.arena().alloc<T>(k_rhs * B);
+      robust_detail::ps_clip_apply_q_proj_T_rows_kernel<T>
+          <<<static_cast<unsigned int>(k_rhs), kBlockThreads, 0, ctx.stream()>>>(
+              ConstDeviceMatrixView<T>(d_dual_bk_.data(), k_rhs, B, B), d_ps_q, d_ps_u,
+              DeviceMatrixView<T>(d_dual_bp, k_rhs, B, B));
+      col_dots_1or2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_O_inout, d_dual_bp, use_gauge ? (d_dual_bp + B) : nullptr,
+          d_backproj_pk_.data(), use_gauge ? (d_backproj_pk_.data() + P) : nullptr);
+    } else {
+      col_dots_1or2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_O_inout, d_dual_bk_.data(), use_gauge ? (d_dual_bk_.data() + B) : nullptr,
+          d_backproj_pk_.data(), use_gauge ? (d_backproj_pk_.data() + P) : nullptr);
+    }
 
     double gauge_denom = 1.0;
     double gauge_alpha_norm_sq = 0.0;
@@ -8971,7 +9195,7 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
       const unsigned int nb = calc_reduce_blocks(P);
       double* d_part = ctx.arena().alloc<double>(2 * nb);
       spring_assemble_phi_and_gauge_partials_kernel<T><<<nb, kBlockThreads, 0, ctx.stream()>>>(
-          d_phi_.data(), d_D_inv_sqrt_.data(), d_mu_.data(), d_backproj_pk_.data(),
+          d_phi_.data(), d_D_inv_sqrt_.data(), d_mu_active, d_backproj_pk_.data(),
           d_backproj_pk_.data() + P, P, mu_m, use_gauge, d_work_p1_.data(), d_work_p2_.data(),
           d_part);
       if (use_gauge) {
@@ -9032,12 +9256,20 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
         blas::gemv<double>(ctx, blas::Transpose::kNoTrans, B, B, 1.0, d_G_chol_f64_.data(), B,
                            d_z_wd, 0.0, d_cw_f64);
         cast_vec_kernel<double, T><<<b_blk, kBlockThreads, 0, ctx.stream()>>>(d_cw_f64, d_cw_t, B);
+        const T* d_cw_bp = d_cw_t;
+        if (ps_clip_reweighted) {
+          T* d_cw_mapped = ctx.arena().alloc<T>(B);
+          robust_detail::ps_clip_apply_q_proj_T_rows_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+              ConstDeviceMatrixView<T>(d_cw_t, 1, B, B), d_ps_q, d_ps_u,
+              DeviceMatrixView<T>(d_cw_mapped, 1, B, B));
+          d_cw_bp = d_cw_mapped;
+        }
         col_dots_1or2_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_O_inout, d_cw_t, nullptr, d_ot_cw, nullptr);
+            d_O_inout, d_cw_bp, nullptr, d_ot_cw, nullptr);
         compute_nullspace_sub_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
             d_w_wd, d_D_inv_sqrt_.data(), d_ot_cw, P, d_v_wd);
         if (use_gauge) {
-          const double rhs_wd = dot_fp64_to_host<T>(ctx, P, d_mu_.data(), d_v_wd, d_scalars_);
+          const double rhs_wd = dot_fp64_to_host<T>(ctx, P, d_mu_active, d_v_wd, d_scalars_);
           const double alpha_wd = rhs_wd / gauge_denom;
           blas::axpy<T>(ctx, P, static_cast<T>(-alpha_wd), d_work_p2_.data(), d_v_wd);
         }
@@ -9084,6 +9316,10 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
     out.stats.phi_norm_sq = phi_norm_sq;
     out.stats.gram_trace_mean = gram_trace_mean;
     out.stats.gauge_alpha_norm_sq = gauge_alpha_norm_sq;
+    out.stats.ps_clip_ess_ratio = ps_clip_ess_ratio;
+    out.stats.prime_rho_range = prime_rho_range;
+    out.stats.prime_cos_theta = prime_cos_theta;
+    out.stats.prime_d_eff = prime_d_eff;
     out.stats.nan_rolled_back = !out.valid;
   }
 
@@ -9126,12 +9362,19 @@ void GpuSpringOptimizer<T>::commit_candidate(CudaContext& ctx,
     if (d_phi_next != nullptr) {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_phi_.data(), d_phi_next, P * sizeof(T),
                                           cudaMemcpyDeviceToDevice, ctx.stream()));
+      if (has_pending_prime_mu_) prime_mu_ = pending_prime_mu_;
     } else if (velocity_damp_if_null == 0.0) {
       FERMINET_CUDA_CHECK(cudaMemsetAsync(d_phi_.data(), 0, P * sizeof(T), ctx.stream()));
+      prime_mu_ = -1.0;
     } else if (velocity_damp_if_null != 1.0) {
       blas::scal<T>(ctx, P, static_cast<T>(velocity_damp_if_null), d_phi_.data());
+      if (has_pending_prime_mu_) prime_mu_ = pending_prime_mu_;
+    } else if (has_pending_prime_mu_) {
+      prime_mu_ = pending_prime_mu_;
     }
   }
+  has_pending_prime_mu_ = false;
+  pending_prime_mu_ = -1.0;
   if (advance_step) ++step_;
 }
 
@@ -9143,6 +9386,8 @@ void GpuSpringOptimizer<T>::reject_step(CudaContext& ctx, bool rollback_ema, boo
                                         num_params_ * sizeof(double), cudaMemcpyDeviceToDevice,
                                         ctx.stream()));
   }
+  has_pending_prime_mu_ = false;
+  pending_prime_mu_ = -1.0;
   if (advance_step) ++step_;
 }
 
@@ -9154,6 +9399,8 @@ void GpuSpringOptimizer<T>::upload_state(CudaContext& ctx,
   step_ = host_state.step;
   adaptive_var_ = host_state.adaptive_var;
   prime_mu_ = host_state.prime_mu;
+  pending_prime_mu_ = -1.0;
+  has_pending_prime_mu_ = false;
   last_ms_lambda_ = host_state.last_ms_lambda;
   d_diag_ema_.upload(host_state.diag_fisher_ema.data(), P, ctx.stream());
   if constexpr (std::is_same_v<T, double>) {
@@ -12394,6 +12641,8 @@ void GpuEkSpringOptimizer<T>::reset_velocity(CudaContext& ctx) {
         cudaMemsetAsync(d_velocity_.data(), 0, num_params_ * sizeof(T), ctx.stream()));
   }
   prime_mu_ = -1.0;
+  pending_prime_mu_ = -1.0;
+  has_pending_prime_mu_ = false;
 }
 
 template <typename T>
@@ -12409,12 +12658,15 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
     const std::vector<SecondOrderCandidateSpec>& specs,
     T* const* d_deltas_out,
     T* const* d_vels_out,
-    T* d_precond_grad_out) {
+    T* d_precond_grad_out,
+    const T* d_sub_local_energy) {
   ctx.bind_device();
   const std::size_t P = d_O_sub_r_x_p.cols();
   const std::size_t r = d_O_sub_r_x_p.rows();
   const std::size_t M = specs.size();
   std::vector<SecondOrderCandidateOut> results(M);
+  has_pending_prime_mu_ = false;
+  pending_prime_mu_ = -1.0;
   if (!initialized_ || d_velocity_.size() != P) {
     init(ctx, P, d_params);
   }
@@ -12425,11 +12677,15 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
   if (d_ekfac_ema_backup_.size() != P) d_ekfac_ema_backup_.resize(P, false, ctx.stream());
 
   const std::int64_t t = step_;
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale;
+  const auto sgdr =
+      ferminet::opt::eval_sgdr_schedule(t, cfg_.robust.total_iterations, cfg_.robust);
+  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult;
   const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
-  const double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
+  double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
+  const bool use_prime = cfg_.robust.prime_momentum && r > 0;
+  const bool use_ps_clip = cfg_.robust.ps_clip && r > 0;
 
   // Lazy Kronecker covariance & eigenbasis refresh:
   const bool eig_missing = !curv_.eigenbases_ready();
@@ -12543,12 +12799,48 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
   GpuSpdFactorF64 gw_factor;
   gw_factor.attach(d_gw_sym_.data(), d_gw_factor_.data(), d_gw_eigs_.data());
 
-  for (std::size_t m = 0; m < M; ++m) {
+  const unsigned int rr_blk = static_cast<unsigned int>((r * r + kBlockThreads - 1) / kBlockThreads);
+  std::vector<double> h_sub_el;
+  if (use_ps_clip && d_sub_local_energy != nullptr) {
+    std::vector<T> h_sub_el_t(r);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_sub_el_t.data(), d_sub_local_energy, r * sizeof(T),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    h_sub_el.resize(r);
+    for (std::size_t i = 0; i < r; ++i) h_sub_el[i] = static_cast<double>(h_sub_el_t[i]);
+  }
+
+  // Evaluate the reference candidate FIRST when PRIME-SR or PS-Clip is active so PRIME-SR
+  // computes a single consistent adaptive `mu_t` across candidates and EKFAC EMA backup is
+  // protected once using the reference damping:
+  std::vector<std::size_t> mom_indices;
+  for (std::size_t i = 0; i < M; ++i) {
+    if (specs[i].include_momentum) mom_indices.push_back(i);
+  }
+  const std::size_t m_ref =
+      !mom_indices.empty() ? mom_indices[mom_indices.size() / 2] : (M / 2);
+  std::vector<std::size_t> m_order;
+  m_order.reserve(M);
+  if ((use_prime || use_ps_clip) && M > 0) {
+    m_order.push_back(m_ref);
+    for (std::size_t i = 0; i < M; ++i) {
+      if (i != m_ref) m_order.push_back(i);
+    }
+  } else {
+    for (std::size_t i = 0; i < M; ++i) m_order.push_back(i);
+  }
+
+  double prime_rho_range = 0.0;
+  double prime_cos_theta = 0.0;
+  double prime_d_eff = 0.0;
+
+  for (std::size_t ord = 0; ord < M; ++ord) {
+    const std::size_t m = m_order[ord];
     const SecondOrderCandidateSpec& spec = specs[m];
     const double lam_m = spec.damping;
     const double id_w_m = std::max(lam_m + cfg_.l2_reg, 1.0e-30);
-    const double mu_m = (spec.include_momentum && t > 0) ? mu_t : 0.0;
-    const bool need_uprev_m = (mu_m != 0.0);
+    const bool eval_prime_now = use_prime && (m == m_ref) && spec.include_momentum;
+    const bool need_uprev_m = spec.include_momentum && (t > 0) && (mu_t != 0.0 || eval_prime_now);
 
     if (cfg_.use_pi_damping) {
       curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w_m, d_m_cross);
@@ -12571,7 +12863,140 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
     }
 
     fast_gram_aat<T>(ctx, d_A_work, r, P, P, T(0), d_G_w, r, /*mirror_lower=*/false);
-    gw_factor.factor(ctx, d_G_w, r, rho_t, cfg_.solver, d_info_, /*upper_only=*/true);
+
+    DeviceArenaScope cand_m_scope(ctx.arena());
+    double ps_clip_ess_ratio_m = 1.0;
+    bool ps_clip_reweighted_m = false;
+    double* d_ps_q = nullptr;
+    double* d_ps_u = nullptr;
+    if (use_ps_clip) {
+      double* d_gdiag = ctx.arena().alloc<double>(r);
+      robust_detail::extract_gram_diag_f64_kernel<T>
+          <<<r_blk, kBlockThreads, 0, ctx.stream()>>>(d_G_w, r, d_gdiag);
+      std::vector<double> h_gdiag(r, 0.0);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_gdiag.data(), d_gdiag, r * sizeof(double),
+                                          cudaMemcpyDeviceToHost, ctx.stream()));
+      ctx.synchronize();
+
+      std::vector<double> h_s(r, 0.0);
+      for (std::size_t i = 0; i < r; ++i) {
+        h_s[i] = (h_gdiag[i] > 0.0) ? std::sqrt(static_cast<double>(r) * h_gdiag[i]) : 0.0;
+      }
+      const auto ps = robust_detail::compute_ps_clip_weights_host(
+          nullptr, h_s.data(), h_sub_el.empty() ? nullptr : h_sub_el.data(), r,
+          cfg_.robust.ps_clip_c_o, cfg_.robust.ps_clip_c_e, cfg_.robust.ps_clip_ess_min);
+      ps_clip_ess_ratio_m = ps.ess_ratio;
+
+      if (ps.any_downweighted) {
+        ps_clip_reweighted_m = true;
+        d_ps_q = ctx.arena().alloc<double>(r);
+        d_ps_u = ctx.arena().alloc<double>(r);
+        double* d_ps_wshift = ctx.arena().alloc<double>(r);
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ps_q, ps.q.data(), r * sizeof(double),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ps_u, ps.u.data(), r * sizeof(double),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_ps_wshift, ps.w_shift.data(), r * sizeof(double),
+                                            cudaMemcpyHostToDevice, ctx.stream()));
+
+        symmetrize_promote_upper_gram_f64_kernel<T><<<rr_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_G_w, d_gw_sym_.data(), d_gw_factor_.data(), r, 0.0);
+        robust_detail::ps_clip_scale_gram_f64_kernel<<<rr_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_gw_sym_.data(), d_ps_q, r);
+        {
+          DeviceArenaScope rc_scope(ctx.arena());
+          double* d_gqu = ctx.arena().alloc<double>(r);
+          double* d_utgqu = ctx.arena().alloc<double>(1);
+          blas::gemv<double>(ctx, blas::Transpose::kNoTrans, r, r, 1.0, d_gw_sym_.data(), r,
+                             d_ps_u, 0.0, d_gqu);
+          const unsigned int nb_r = calc_reduce_blocks(r);
+          double* d_part_r = ctx.arena().alloc<double>(nb_r);
+          dot_partials_f64_kernel<double>
+              <<<nb_r, kBlockThreads, 0, ctx.stream()>>>(d_ps_u, d_gqu, r, d_part_r);
+          reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_part_r, nb_r, 1,
+                                                                            d_utgqu);
+          robust_detail::ps_clip_recenter_gram_f64_kernel<<<rr_blk, kBlockThreads, 0, ctx.stream()>>>(
+              d_gw_sym_.data(), nullptr, d_ps_u, d_gqu, d_utgqu, r, 0.0);
+        }
+
+        robust_detail::ps_clip_apply_proj_q_vec_kernel<double>
+            <<<1, kBlockThreads, 0, ctx.stream()>>>(d_ar_g_f64, d_ps_q, d_ps_u, r, d_ar_g_f64);
+        if (need_uprev_m) {
+          robust_detail::ps_clip_apply_proj_q_vec_kernel<double>
+              <<<1, kBlockThreads, 0, ctx.stream()>>>(d_ar_uprev_f64, d_ps_q, d_ps_u, r,
+                                                      d_ar_uprev_f64);
+        }
+        if (m == m_ref && P > 0) {
+          robust_detail::ps_clip_recompute_ekfac_ema_mat_kernel<T>
+              <<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+                  ConstDeviceMatrixView<T>(d_A_work, r, P, P), d_m_inv_sqrt, d_ps_q, d_ps_wshift,
+                  beta_ek, d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data());
+        }
+      }
+    }
+
+    if (eval_prime_now) {
+      if (!ps_clip_reweighted_m) {
+        symmetrize_promote_upper_gram_f64_kernel<T><<<rr_blk, kBlockThreads, 0, ctx.stream()>>>(
+            d_G_w, d_gw_sym_.data(), d_gw_factor_.data(), r, rho_t);
+      }
+      gw_factor.r = r;
+      gw_factor.diag_reg = std::max(rho_t, 1.0e-30);
+      gw_factor.finish_eigh_fallback(ctx);
+
+      std::vector<double> h_sigma_gw(r, 0.0);
+      d_gw_eigs_.download(h_sigma_gw.data(), r, ctx.stream());
+      ctx.synchronize();
+      for (double& sv : h_sigma_gw) sv = (std::isfinite(sv) && sv > 0.0) ? sv : 0.0;
+
+      const double base_prime_mu =
+          (prime_mu_ < 0.0) ? std::clamp(cfg_.momentum.eval(t), 0.0, cfg_.robust.prime_mu_max)
+                            : prime_mu_;
+      double prev_u_sq = 0.0;
+      double h_dots[3]{0.0, 0.0, 0.0};
+      std::vector<double> h_vt_aprev(r, 0.0);
+      if (t > 0 && P > 0) {
+        DeviceArenaScope pr_scope(ctx.arena());
+        const unsigned int nb_p = calc_reduce_blocks(P);
+        double* d_part_p = ctx.arena().alloc<double>(nb_p);
+        dot_partials_f64_kernel<T>
+            <<<nb_p, kBlockThreads, 0, ctx.stream()>>>(d_u_prev, nullptr, P, d_part_p);
+        reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(d_part_p, nb_p, 1,
+                                                                          d_scalars_.data());
+        robust_detail::vec_pair_dots_f64_kernel<double, double>
+            <<<1, kBlockThreads, 0, ctx.stream()>>>(d_ar_uprev_f64, d_ar_g_f64, r,
+                                                    d_scalars_.data() + 1);
+        double* d_vt_aprev = ctx.arena().alloc<double>(r);
+        blas::gemv<double>(ctx, blas::Transpose::kTrans, r, r, 1.0, d_gw_factor_.data(), r,
+                           d_ar_uprev_f64, 0.0, d_vt_aprev);
+        double h_pr[4]{0.0, 0.0, 0.0, 0.0};
+        d_scalars_.download(h_pr, 4, ctx.stream());
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_vt_aprev.data(), d_vt_aprev, r * sizeof(double),
+                                            cudaMemcpyDeviceToHost, ctx.stream()));
+        ctx.synchronize();
+        prev_u_sq = h_pr[0];
+        h_dots[0] = h_pr[1];
+        h_dots[1] = h_pr[2];
+        h_dots[2] = h_pr[3];
+      }
+      const double rho_ref =
+          (cfg_.robust.ms_sr && last_ms_lambda_ > 0.0) ? last_ms_lambda_ : rho_t;
+      const auto pr = robust_detail::compute_prime_sr_momentum_host(
+          h_sigma_gw, h_vt_aprev, prev_u_sq, h_dots[0], h_dots[1], h_dots[2], rho_ref,
+          base_prime_mu, cfg_.robust);
+      pending_prime_mu_ = pr.mu_new;
+      has_pending_prime_mu_ = true;
+      mu_t = (t == 0) ? 0.0 : pr.mu_new;
+      prime_rho_range = pr.rho_range;
+      prime_cos_theta = pr.cos_theta;
+      prime_d_eff = pr.d_eff;
+    } else if (ps_clip_reweighted_m) {
+      gw_factor.factor_from_sym_f64(ctx, r, rho_t, cfg_.solver, d_info_);
+    } else {
+      gw_factor.factor(ctx, d_G_w, r, rho_t, cfg_.solver, d_info_, /*upper_only=*/true);
+    }
+
+    const double mu_m = (spec.include_momentum && t > 0) ? mu_t : 0.0;
 
     const double c_gain = (cfg_.momentum_gain_mode == ferminet::opt::MomentumGainMode::UnitEma)
                               ? (rho_t * (1.0 - mu_m))
@@ -12584,12 +13009,21 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
         d_ar_g_f64, s_g, d_ar_uprev_f64, mu_m, r, d_rhs1_f64);
     gw_factor.solve_vec_f64(ctx, d_rhs1_f64, d_w1, d_info_);
 
+    const T* d_w1_bp = d_w1;
+    if (ps_clip_reweighted_m && r > 0) {
+      T* d_w1_mapped = ctx.arena().alloc<T>(r);
+      robust_detail::ps_clip_apply_q_proj_T_rows_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(
+          ConstDeviceMatrixView<T>(d_w1, 1, r, r), d_ps_q, d_ps_u,
+          DeviceMatrixView<T>(d_w1_mapped, 1, r, r));
+      d_w1_bp = d_w1_mapped;
+    }
+
     double h_sc[4]{0.0, 0.0, 0.0, 0.0};  // [u_norm_sq, w1_norm_sq, v_raw_norm_sq, bad_flag]
     {
       DeviceArenaScope bp_scope(ctx.arena());
       double* d_u_part = ctx.arena().alloc<double>(std::max<unsigned int>(p_blk, 1u));
       ekspring_mat_backproj_combine_uk_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-          ConstDeviceMatrixView<T>(d_A_work, r, P, P), d_w1, d_u_prev, mu_m, d_g_tilde, s_g,
+          ConstDeviceMatrixView<T>(d_A_work, r, P, P), d_w1_bp, d_u_prev, mu_m, d_g_tilde, s_g,
           d_m_inv_sqrt, d_u_unw, d_u_part);
       reduce_finalize_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
           d_u_part, p_blk, 1, d_scalars_.data());
@@ -12677,6 +13111,10 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
     out.stats.step_norm = step_norm * std::abs(spec.scale_mult);
     out.stats.fs_norm_sq = ar_uk_sq;
     out.stats.precond_norm_sq = q_metric;
+    out.stats.ps_clip_ess_ratio = ps_clip_ess_ratio_m;
+    out.stats.prime_rho_range = prime_rho_range;
+    out.stats.prime_cos_theta = prime_cos_theta;
+    out.stats.prime_d_eff = prime_d_eff;
     out.stats.nan_rolled_back = !out.valid;
   }
 
@@ -12698,22 +13136,31 @@ void GpuEkSpringOptimizer<T>::commit_candidate(CudaContext& ctx,
     if (d_vel_next != nullptr) {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_velocity_.data(), d_vel_next, P * sizeof(T),
                                           cudaMemcpyDeviceToDevice, ctx.stream()));
+      if (has_pending_prime_mu_) prime_mu_ = pending_prime_mu_;
     } else if (velocity_damp_if_null == 0.0) {
       FERMINET_CUDA_CHECK(cudaMemsetAsync(d_velocity_.data(), 0, P * sizeof(T), ctx.stream()));
+      prime_mu_ = -1.0;
     } else if (velocity_damp_if_null != 1.0) {
       blas::scal<T>(ctx, P, static_cast<T>(velocity_damp_if_null), d_velocity_.data());
+      if (has_pending_prime_mu_) prime_mu_ = pending_prime_mu_;
+    } else if (has_pending_prime_mu_) {
+      prime_mu_ = pending_prime_mu_;
     }
     if (d_ekfac_diag_ema_.size() == P && d_ekfac_ema_backup_.size() == P) {
       std::swap(d_ekfac_diag_ema_, d_ekfac_ema_backup_);
       ++ekfac_step_;
     }
   }
+  has_pending_prime_mu_ = false;
+  pending_prime_mu_ = -1.0;
   if (advance_step) ++step_;
 }
 
 template <typename T>
 void GpuEkSpringOptimizer<T>::reject_step(CudaContext& ctx, bool advance_step) {
   (void)ctx;
+  has_pending_prime_mu_ = false;
+  pending_prime_mu_ = -1.0;
   if (advance_step) ++step_;
 }
 
@@ -12726,6 +13173,8 @@ void GpuEkSpringOptimizer<T>::upload_state(CudaContext& ctx,
   ekfac_step_ = host_state.ekfac_step;
   adaptive_var_ = host_state.adaptive_var;
   prime_mu_ = host_state.prime_mu;
+  pending_prime_mu_ = -1.0;
+  has_pending_prime_mu_ = false;
   last_ms_lambda_ = host_state.last_ms_lambda;
   if (P > 0) {
     std::vector<T> tmp(P);
@@ -13584,7 +14033,8 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
                                           double c_e,
                                           T* d_weights_out,
                                           double* unweighted_mean_out,
-                                          double* unweighted_var_out) {
+                                          double* unweighted_var_out,
+                                          const double* d_base_weights_f64) {
   if (B == 0 || d_local_energy == nullptr || d_weights_out == nullptr) {
     if (unweighted_mean_out != nullptr) *unweighted_mean_out = 0.0;
     if (unweighted_var_out != nullptr) *unweighted_var_out = 0.0;
@@ -13593,17 +14043,48 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
   std::vector<T> h_el_t(B);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_el_t.data(), d_local_energy, B * sizeof(T),
                                       cudaMemcpyDeviceToHost, ctx.stream()));
+  std::vector<double> h_p_raw;
+  if (d_base_weights_f64 != nullptr) {
+    h_p_raw.resize(B);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_p_raw.data(), d_base_weights_f64, B * sizeof(double),
+                                        cudaMemcpyDeviceToHost, ctx.stream()));
+  }
   ctx.synchronize();
+
+  // Normalize base weights `p_b` (`1/B` when `d_base_weights_f64 == nullptr`):
+  std::vector<double> h_p(B, 1.0 / static_cast<double>(B));
+  bool has_base_w = false;
+  if (d_base_weights_f64 != nullptr) {
+    double p_sum = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      if (std::isfinite(h_p_raw[b]) && h_p_raw[b] > 0.0) {
+        h_p[b] = h_p_raw[b];
+        p_sum += h_p_raw[b];
+      } else {
+        h_p[b] = 0.0;
+      }
+    }
+    if (p_sum > 1.0e-30) {
+      const double inv_p = 1.0 / p_sum;
+      for (double& pb : h_p) pb *= inv_p;
+      has_base_w = true;
+    } else {
+      std::fill(h_p.begin(), h_p.end(), 1.0 / static_cast<double>(B));
+    }
+  }
+
   std::vector<double> h_el(B);
   double mean = 0.0;
   bool all_fin = true;
   for (std::size_t b = 0; b < B; ++b) {
     const double e = static_cast<double>(h_el_t[b]);
     h_el[b] = e;
-    if (!std::isfinite(e)) all_fin = false;
-    mean += e;
+    if (!std::isfinite(e)) {
+      if (!has_base_w || h_p[b] > 0.0) all_fin = false;
+    } else {
+      mean += h_p[b] * e;
+    }
   }
-  mean /= static_cast<double>(B);
   if (unweighted_mean_out != nullptr) {
     *unweighted_mean_out = all_fin ? mean : std::numeric_limits<double>::quiet_NaN();
   }
@@ -13613,14 +14094,17 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
     } else {
       double v = 0.0;
       for (std::size_t b = 0; b < B; ++b) {
-        const double d = h_el[b] - mean;
-        v += d * d;
+        if (h_p[b] > 0.0) {
+          const double d = h_el[b] - mean;
+          v += h_p[b] * d * d;
+        }
       }
-      *unweighted_var_out = v / static_cast<double>(B);
+      *unweighted_var_out = v;
     }
   }
   const auto ps = robust_detail::compute_ps_clip_weights_host(
-      nullptr, nullptr, h_el.data(), B, /*c_o=*/0.0, c_e, /*ess_min=*/0.0);
+      has_base_w ? h_p.data() : nullptr, nullptr, h_el.data(), B, /*c_o=*/0.0, c_e,
+      /*ess_min=*/0.0);
   std::vector<T> h_w(B);
   for (std::size_t b = 0; b < B; ++b) h_w[b] = static_cast<T>(ps.p_tilde[b]);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_weights_out, h_w.data(), B * sizeof(T),
@@ -13633,9 +14117,11 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
 // =============================================================================
 
 template double compute_ps_clip_energy_weights_gpu<float>(CudaContext&, std::size_t, const float*,
-                                                          double, float*, double*, double*);
+                                                          double, float*, double*, double*,
+                                                          const double*);
 template double compute_ps_clip_energy_weights_gpu<double>(CudaContext&, std::size_t, const double*,
-                                                           double, double*, double*, double*);
+                                                           double, double*, double*, double*,
+                                                           const double*);
 
 template void build_spherical_isotropy_target_gpu<float>(CudaContext&, const float*,
                                                          const std::vector<ParamBlockMeta>&,

@@ -190,6 +190,7 @@ class GpuTrainer {
   std::size_t num_params() const noexcept { return wf_ ? wf_->num_params() : 0; }
   std::int64_t current_step() const noexcept { return t_; }
   int sgdr_restores_count() const noexcept { return sgdr_restores_count_; }
+  bool sgdr_has_best() const noexcept { return sgdr_has_best_; }
   double sgdr_best_ema_energy() const noexcept { return sgdr_best_ema_energy_; }
   double mcmc_width() const noexcept;
   const std::string& save_dir() const noexcept { return save_dir_; }
@@ -232,6 +233,7 @@ class GpuTrainer {
   void run_pending_restore_warmup();
   void reset_optimizer_velocity();
   void sgdr_set_horizon(std::int64_t horizon);
+  bool homotopy_deformed_at_step(std::int64_t step_t) const noexcept;
   void sgdr_begin_step_check();
   void sgdr_end_step_update(const train::TrainStepStats& st, bool rolled_back);
   void save_good_snapshot();

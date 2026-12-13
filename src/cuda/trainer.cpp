@@ -1870,6 +1870,19 @@ void GpuTrainer<T>::sgdr_set_horizon(std::int64_t horizon) {
 }
 
 template <typename T>
+bool GpuTrainer<T>::homotopy_deformed_at_step(std::int64_t step_t) const noexcept {
+  const auto& lc = cfg_.optim.landscape;
+  if (!lc.homotopy) return false;
+  const bool allow_l =
+      !spinor_wf_ && (cfg_.system.states < 2) && !overlap_eval_ && !anchor_eval_ &&
+      !maxmin_eval_ && (opt_type_ != "none");
+  if (!allow_l) return false;
+  const std::int64_t T_tot = std::max<std::int64_t>(landscape_horizon_, 1);
+  const double T_hom = lc.homotopy_frac * static_cast<double>(T_tot);
+  return (T_hom > 0.0 && static_cast<double>(step_t) < T_hom);
+}
+
+template <typename T>
 void GpuTrainer<T>::sgdr_begin_step_check() {
   const auto& rc = cfg_.optim.robust;
   if (rc.sgdr_cycles < 2 || spinor_wf_ || (!spring_ && !ekspring_) || opt_type_ == "adam_ekspring") {
@@ -1920,6 +1933,13 @@ template <typename T>
 void GpuTrainer<T>::sgdr_end_step_update(const train::TrainStepStats& st, bool rolled_back) {
   const auto& rc = cfg_.optim.robust;
   if (rc.sgdr_cycles < 2 || spinor_wf_ || (!spring_ && !ekspring_) || opt_type_ == "adam_ekspring") {
+    return;
+  }
+  // Cross-track (A): Defer SGDR cycle EMA & best-basin snapshot tracking while homotopy is
+  // deforming V_ee (t_ < T_hom) so deformed energies never falsely beat exact ground-state energies!
+  if (homotopy_deformed_at_step(t_)) {
+    sgdr_cycle_ema_init_ = false;
+    sgdr_cycle_steps_ = 0;
     return;
   }
   const std::size_t P = wf_->num_params();
@@ -2642,7 +2662,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
         if (d_ps_energy_w_.size() != B) d_ps_energy_w_.resize(B, false, ctx_.stream());
         opt::compute_ps_clip_energy_weights_gpu<T>(
             ctx_, B, d_opt_energy, cfg_.optim.robust.ps_clip_c_e, d_ps_energy_w_.data(),
-            &ps_base_mean, &ps_base_var);
+            &ps_base_mean, &ps_base_var,
+            use_is_weights ? d_is_weights_f64_.data() : nullptr);
         d_clip_weights_in = d_ps_energy_w_.data();
       }
       const GpuLossStats lstats = clipper_->clip_and_weight(
@@ -2876,7 +2897,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
             const auto cands = spring_->prepare_and_generate_candidates_inplace(
                 ctx_, wf_->d_params(), d_spring_O_.matrix_view(B, P), d_spring_eps_bar_.data(),
                 lstats.energy_mean, lstats.energy_var, d_spring_w, specs, d_deltas.data(),
-                d_phis.data());
+                d_phis.data(), nullptr, nullptr, d_opt_energy);
             const auto dec = second_order_->evaluate_and_decide_cs_tr(
                 ctx_, B, P, wf_->d_params(), d_log_abs_.data(), d_opt_energy, d_w_active,
                 d_deltas_c.data(), cands, so_lp, so_en);
@@ -2916,7 +2937,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
             const auto cands = spring_->prepare_and_generate_candidates_inplace(
                 ctx_, wf_->d_params(), d_spring_O_.matrix_view(B, P), d_spring_eps_bar_.data(),
                 lstats.energy_mean, lstats.energy_var, d_spring_w, specs, d_deltas.data(),
-                d_phis.data(), d_precond_grad, nullptr);
+                d_phis.data(), d_precond_grad, nullptr, d_opt_energy);
 
             std::vector<const T*> basis_vecs;
             basis_vecs.reserve(fb_idx + 2);
@@ -3439,7 +3460,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
             }
             const auto cands = ekspring_->prepare_and_generate_candidates(
                 ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B, ek_energy_mean,
-                lstats.clipped_energy_var, specs, d_deltas.data(), d_vels.data());
+                lstats.clipped_energy_var, specs, d_deltas.data(), d_vels.data(), nullptr,
+                hooks.d_sub_local_energy);
             const auto dec = second_order_->evaluate_and_decide_cs_tr(
                 ctx_, B, P, wf_->d_params(), d_log_abs_.data(), d_opt_energy, d_w_active,
                 d_deltas_c.data(), cands, so_lp, so_en);
@@ -3476,7 +3498,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
             const auto cands = ekspring_->prepare_and_generate_candidates(
                 ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B, ek_energy_mean,
-                lstats.clipped_energy_var, specs, d_deltas.data(), d_vels.data(), d_precond_grad);
+                lstats.clipped_energy_var, specs, d_deltas.data(), d_vels.data(), d_precond_grad,
+                hooks.d_sub_local_energy);
 
             std::vector<const T*> basis_vecs;
             basis_vecs.reserve(n_md + 2);

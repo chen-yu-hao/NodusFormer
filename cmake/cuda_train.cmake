@@ -98,6 +98,13 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   set_tests_properties(test_cuda_second_order PROPERTIES TIMEOUT 900)
 endif()
 
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_cross_track_optimizers.cpp")
+  add_executable(test_cuda_cross_track_optimizers tests/test_cuda_cross_track_optimizers.cpp)
+  target_link_libraries(test_cuda_cross_track_optimizers PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_cross_track_optimizers COMMAND test_cuda_cross_track_optimizers)
+  set_tests_properties(test_cuda_cross_track_optimizers PROPERTIES TIMEOUT 600)
+endif()
+
 if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
   add_test(NAME test_cuda_lapnet_jaqmc COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py" F32 F64)

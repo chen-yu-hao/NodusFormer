@@ -598,10 +598,15 @@ class GpuSpringOptimizer {
     nc_override_ = -1.0;
   }
   const T* d_phi_ptr() const noexcept { return d_phi_.data(); }
-  double current_effective_lr() const noexcept { return cfg_.lr.eval(step_) * cfg_.step_scale; }
+  double current_effective_lr() const noexcept {
+    const auto sgdr =
+        ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
+    return cfg_.lr.eval(step_) * cfg_.step_scale * sgdr.lr_mult;
+  }
   double current_base_nc() const noexcept { return cfg_.norm_constraint; }
   double current_base_damping(double gram_trace_mean = 0.0, double variance = 0.0) const noexcept {
-    return ferminet::opt::compute_damping(cfg_.damping, step_, gram_trace_mean, variance, nullptr);
+    auto av = adaptive_var_;
+    return ferminet::opt::compute_damping(cfg_.damping, step_, gram_trace_mean, variance, &av);
   }
 
   /// Prepare SPRING preconditioner, overwrite `d_O_inout` with `O_tilde`, eigendecompose `G_c` ONCE,
@@ -619,7 +624,8 @@ class GpuSpringOptimizer {
       T* const* d_deltas_out,
       T* const* d_phis_out,
       T* d_precond_grad_out = nullptr,
-      T* d_g_1x_out = nullptr);
+      T* d_g_1x_out = nullptr,
+      const T* d_raw_local_energy = nullptr);
 
   /// Exact centered weighted tangent projection `Y [B, k] = O_tilde * (D^{1/2} V^T)` from already
   /// transformed `d_O_tilde [B, P]` and row-major basis `d_V_k_x_p [k, P]`.
@@ -674,6 +680,8 @@ class GpuSpringOptimizer {
   bool initialized_ = false;
   ferminet::opt::AdaptiveVarState adaptive_var_{};
   double prime_mu_ = -1.0;
+  double pending_prime_mu_ = -1.0;
+  bool has_pending_prime_mu_ = false;
   double last_ms_lambda_ = 0.0;
   std::uint64_t rng_seed_ = 0;
 
@@ -949,7 +957,11 @@ class GpuEkSpringOptimizer {
     nc_override_ = -1.0;
   }
   const T* d_velocity_ptr() const noexcept { return d_velocity_.data(); }
-  double current_effective_lr() const noexcept { return cfg_.lr.eval(step_) * cfg_.step_scale; }
+  double current_effective_lr() const noexcept {
+    const auto sgdr =
+        ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
+    return cfg_.lr.eval(step_) * cfg_.step_scale * sgdr.lr_mult;
+  }
   double current_base_nc() const noexcept { return cfg_.norm_anneal.eval(step_); }
   double current_base_damping(double clipped_variance = 0.0) const noexcept {
     auto av = adaptive_var_;
@@ -971,7 +983,8 @@ class GpuEkSpringOptimizer {
       const std::vector<SecondOrderCandidateSpec>& specs,
       T* const* d_deltas_out,
       T* const* d_vels_out,
-      T* d_precond_grad_out = nullptr);
+      T* d_precond_grad_out = nullptr,
+      const T* d_sub_local_energy = nullptr);
 
   /// Commit an accepted candidate step `d_params_inout += d_delta`, update `d_velocity_`, and swap ping-pong EMA.
   void commit_candidate(CudaContext& ctx,
@@ -1013,6 +1026,8 @@ class GpuEkSpringOptimizer {
   double nat_fs_ratio_ema_ = -1.0;
   double last_prog_w_ = 0.0;
   double prime_mu_ = -1.0;
+  double pending_prime_mu_ = -1.0;
+  bool has_pending_prime_mu_ = false;
   double last_ms_lambda_ = 0.0;
   std::uint64_t rng_seed_ = 0;
   DeviceBuffer<double> d_prog_adam_mu_;
@@ -1023,9 +1038,11 @@ class GpuEkSpringOptimizer {
   double nc_override_ = -1.0;
 };
 
-/// Compute `B`-walker energy Huber-IRLS weights `w_b^E` on device (for EK-SPRING full-batch
-/// `GpuLossClipper` gradient weighting when `optim.robust.ps_clip = true`). Returns `ESS(w)/B`,
-/// and optionally writes exact unweighted Born `(mean, var)` in FP64 with zero extra PCIe copies.
+/// Compute `B`-walker energy Huber-IRLS weights on device (for EK-SPRING full-batch
+/// `GpuLossClipper` gradient weighting when `optim.robust.ps_clip = true`).
+/// When `d_base_weights_f64 != nullptr` (e.g. tempered-Born or off-policy `p_b`), composes
+/// `w_total_b = (p_b * w_b^E) / sum_j (p_j * w_j^E)` and writes the exact unbiased `p_b`-weighted
+/// Born `(mean, var)` to `unweighted_mean_out` / `unweighted_var_out`. Returns `ESS(w_total)/B`.
 template <typename T>
 double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
                                           std::size_t B,
@@ -1033,6 +1050,7 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
                                           double c_e,
                                           T* d_weights_out,
                                           double* unweighted_mean_out = nullptr,
-                                          double* unweighted_var_out = nullptr);
+                                          double* unweighted_var_out = nullptr,
+                                          const double* d_base_weights_f64 = nullptr);
 
 }  // namespace ferminet::cuda::opt

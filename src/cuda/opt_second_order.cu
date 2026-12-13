@@ -345,7 +345,21 @@ bool compute_correlated_stage1_host(std::size_t B,
     ess_out = 0.0;
     return false;
   }
-  return ess_out >= ess_min;
+  double ess_base = 1.0;
+  if (p_base != nullptr) {
+    double sum_p2 = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      const double pb = p_base[b];
+      if (std::isfinite(pb) && pb > 0.0) sum_p2 += pb * pb;
+    }
+    if (sum_p2 > 0.0) {
+      ess_base = std::min(1.0, 1.0 / (static_cast<double>(B) * sum_p2));
+    }
+  }
+  // When `p_base` is uniform (`ess_base == 1.0`), `eff_ess_min == ess_min` identically.
+  // Under tempered MCMC (`ess_base < 1.0`), gate relative to `ess_base` with an absolute floor.
+  const double eff_ess_min = std::max(std::min(0.15, ess_min), ess_min * ess_base);
+  return ess_out >= eff_ess_min;
 }
 
 bool compute_correlated_stage2_host(std::size_t B,
