@@ -240,6 +240,7 @@ class GpuTrainer {
   void run_pending_restore_warmup();
   void reset_optimizer_velocity();
   void sgdr_set_horizon(std::int64_t horizon);
+  void round2_set_horizon(std::int64_t horizon);
   bool homotopy_deformed_at_step(std::int64_t step_t) const noexcept;
   void sgdr_begin_step_check();
   void sgdr_end_step_update(const train::TrainStepStats& st, bool rolled_back);

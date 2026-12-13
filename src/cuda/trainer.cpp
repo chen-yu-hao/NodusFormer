@@ -1307,6 +1307,7 @@ void GpuTrainer<T>::build_optimizer() {
   sgdr_last_cycle_ = -1;
   sgdr_restores_count_ = 0;
   sgdr_set_horizon((oc.robust.total_iterations > 0) ? oc.robust.total_iterations : oc.iterations);
+  round2_set_horizon((oc.round2.total_iterations > 0) ? oc.round2.total_iterations : oc.iterations);
 
   second_order_.reset();
   if (use_second_order) {
@@ -1886,6 +1887,13 @@ void GpuTrainer<T>::sgdr_set_horizon(std::int64_t horizon) {
   sgdr_horizon_ = (horizon > 0) ? horizon : cfg_.optim.iterations;
   if (spring_) spring_->set_total_iterations(sgdr_horizon_);
   if (ekspring_) ekspring_->set_total_iterations(sgdr_horizon_);
+}
+
+template <typename T>
+void GpuTrainer<T>::round2_set_horizon(std::int64_t horizon) {
+  const std::int64_t r2_h = (horizon > 0) ? horizon : cfg_.optim.iterations;
+  if (spring_) spring_->set_round2_total_iterations(r2_h);
+  if (ekspring_) ekspring_->set_round2_total_iterations(r2_h);
 }
 
 template <typename T>
@@ -3843,9 +3851,11 @@ std::vector<train::TrainStepStats> GpuTrainer<T>::run(
   initialize();
   const std::int64_t n =
       (num_steps >= 0) ? num_steps : std::max<std::int64_t>(cfg_.optim.iterations - t_, 0);
-  if ((cfg_.optim.robust.total_iterations <= 0 || cfg_.optim.round2.total_iterations <= 0) &&
-      num_steps > 0) {
+  if (cfg_.optim.robust.total_iterations <= 0 && num_steps > 0) {
     sgdr_set_horizon(t_ + num_steps);
+  }
+  if (cfg_.optim.round2.total_iterations <= 0 && num_steps > 0) {
+    round2_set_horizon(t_ + num_steps);
   }
   if (num_steps > 0 && t_ == 0 && cfg_.optim.iterations == 1000000) {
     landscape_horizon_ = num_steps;

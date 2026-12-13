@@ -604,6 +604,8 @@ class GpuSpringOptimizer {
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
   void set_total_iterations(std::int64_t total_iters) noexcept {
     cfg_.robust.total_iterations = total_iters;
+  }
+  void set_round2_total_iterations(std::int64_t total_iters) noexcept {
     cfg_.round2.total_iterations = total_iters;
   }
   void reanchor_two_way_damping() noexcept {
@@ -639,8 +641,11 @@ class GpuSpringOptimizer {
   double current_base_nc() const noexcept { return cfg_.norm_constraint; }
   double current_base_damping(double gram_trace_mean = 0.0, double variance = 0.0) const noexcept {
     auto av = adaptive_var_;
-    const double base =
-        ferminet::opt::compute_damping(cfg_.damping, step_, gram_trace_mean, variance, &av);
+    const bool bypass_ratchet =
+        cfg_.round2.two_way_damping &&
+        (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+    const double base = ferminet::opt::compute_damping(
+        cfg_.damping, step_, gram_trace_mean, variance, bypass_ratchet ? nullptr : &av);
     if (cfg_.round2.two_way_damping && variance > 0.0) {
       auto r2s = r2_state_;
       return eval_two_way_damping_host(base, variance, cfg_.round2, r2s);
@@ -948,6 +953,8 @@ class GpuEkSpringOptimizer {
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
   void set_total_iterations(std::int64_t total_iters) noexcept {
     cfg_.robust.total_iterations = total_iters;
+  }
+  void set_round2_total_iterations(std::int64_t total_iters) noexcept {
     cfg_.round2.total_iterations = total_iters;
   }
   void flush_history() noexcept {
@@ -1026,8 +1033,11 @@ class GpuEkSpringOptimizer {
   }
   double current_base_damping(double clipped_variance = 0.0) const noexcept {
     auto av = adaptive_var_;
-    const double base =
-        ferminet::opt::compute_damping(cfg_.damping, step_, 0.0, clipped_variance, &av);
+    const bool bypass_ratchet =
+        cfg_.round2.two_way_damping &&
+        (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+    const double base = ferminet::opt::compute_damping(
+        cfg_.damping, step_, 0.0, clipped_variance, bypass_ratchet ? nullptr : &av);
     if (cfg_.round2.two_way_damping && clipped_variance > 0.0) {
       auto r2s = r2_state_;
       return eval_two_way_damping_host(base, clipped_variance, cfg_.round2, r2s);

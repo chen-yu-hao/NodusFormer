@@ -7016,8 +7016,11 @@ ferminet::opt::OptimizerStepStats GpuSpringOptimizer<T>::finish_gram_and_update(
   // Persistent `AdaptiveVarState` fix (honors optional CS-LM-TR damping override & Round-2 #R3):
   const double gram_trace_mean =
       ferminet::opt::compute_intensive_gram_trace_mean(gram_trace, B, false);
-  const double damping_sched =
-      ferminet::opt::compute_damping(cfg_.damping, t, gram_trace_mean, variance, &adaptive_var_);
+  const bool bypass_ratchet =
+      cfg_.round2.two_way_damping &&
+      (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+  const double damping_sched = ferminet::opt::compute_damping(
+      cfg_.damping, t, gram_trace_mean, variance, bypass_ratchet ? nullptr : &adaptive_var_);
   const double damping_base =
       (damping_override_ > 0.0)
           ? damping_override_
@@ -11424,8 +11427,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
   double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
-  const double lam_sched =
-      ferminet::opt::compute_damping(cfg_.damping, t, 0.0, clipped_variance, &adaptive_var_);
+  const bool bypass_ratchet =
+      cfg_.round2.two_way_damping &&
+      (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+  const double lam_sched = ferminet::opt::compute_damping(
+      cfg_.damping, t, 0.0, clipped_variance, bypass_ratchet ? nullptr : &adaptive_var_);
   const double lam_t =
       (damping_override_ > 0.0)
           ? damping_override_
@@ -13487,6 +13493,7 @@ void GpuEkSpringOptimizer<T>::commit_candidate(CudaContext& ctx,
   const std::size_t P = num_params_;
   if (P > 0 && d_delta != nullptr) {
     blas::axpy<T>(ctx, P, T(1), d_delta, d_params_inout);
+    flush_history();
   }
   if (P > 0) {
     if (d_vel_next != nullptr) {
@@ -13496,6 +13503,8 @@ void GpuEkSpringOptimizer<T>::commit_candidate(CudaContext& ctx,
     } else if (velocity_damp_if_null == 0.0) {
       FERMINET_CUDA_CHECK(cudaMemsetAsync(d_velocity_.data(), 0, P * sizeof(T), ctx.stream()));
       prime_mu_ = -1.0;
+      r2_state_.cos_initialized = false;
+      r2_state_.cos_ema = 0.0;
     } else if (velocity_damp_if_null != 1.0) {
       blas::scal<T>(ctx, P, static_cast<T>(velocity_damp_if_null), d_velocity_.data());
       if (has_pending_prime_mu_) prime_mu_ = pending_prime_mu_;
@@ -13838,8 +13847,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
   const double lam_adam_floor =
       (adam_cfg.adam_damping > 0.0) ? adam_cfg.adam_damping : lam_ek_floor;
   const double lam_floor_t = (1.0 - w_prev_sq) * lam_ek_floor + w_prev_sq * lam_adam_floor;
-  const double lam_base_raw =
-      ferminet::opt::compute_damping(cfg_.damping, t, 0.0, clipped_variance, &adaptive_var_);
+  const bool bypass_ratchet =
+      cfg_.round2.two_way_damping &&
+      (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive);
+  const double lam_base_raw = ferminet::opt::compute_damping(
+      cfg_.damping, t, 0.0, clipped_variance, bypass_ratchet ? nullptr : &adaptive_var_);
   const double lam_base =
       cfg_.round2.two_way_damping
           ? round2_detail::eval_two_way_damping_host(lam_base_raw, clipped_variance, cfg_.round2,

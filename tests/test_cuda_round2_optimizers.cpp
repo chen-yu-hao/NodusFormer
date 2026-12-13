@@ -959,6 +959,168 @@ void test_r3_two_way_damping_and_snr_tr(int gpu_id) {
   }
 }
 
+// -----------------------------------------------------------------------------
+// Test 5: Audit-Fix Regressions (Adaptive ratchet bypass, Horizon decoupling, commit_candidate flush)
+// -----------------------------------------------------------------------------
+void test_r2_audit_fixes(int gpu_id) {
+  std::printf("[round2-5] Audit fixes: Adaptive ratchet bypass, horizon decoupling & commit_candidate flush...\n");
+  CudaContext ctx(gpu_id, 64ULL << 20);
+
+  std::vector<ParamBlockMeta> blocks;
+  {
+    ParamBlockMeta b0{};
+    b0.name = "dense0";
+    b0.kfac_type = ParamBlockType::DenseKronecker;
+    b0.offset = 0;
+    b0.size = 28;
+    b0.in_dim = 6;
+    b0.out_dim = 4;
+    b0.has_bias = true;
+    b0.bias_offset = 24;
+    b0.shape = {6, 4};
+    blocks.push_back(b0);
+
+    ParamBlockMeta b1{};
+    b1.name = "diag1";
+    b1.kfac_type = ParamBlockType::Diagonal;
+    b1.offset = 28;
+    b1.size = 8;
+    b1.in_dim = 8;
+    b1.out_dim = 1;
+    b1.shape = {8};
+    blocks.push_back(b1);
+  }
+  constexpr std::size_t P = 36;
+  constexpr std::size_t r = 16;
+  constexpr std::size_t B_kfac = 32;
+
+  std::mt19937_64 rng(987654ULL);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  std::vector<double> h_O(r * P), h_g(P), h_A(49, 0.0), h_G(16, 0.0), h_D(8, 0.5), p0(P, 0.1);
+  for (double& x : h_O) x = nd(rng);
+  for (double& x : h_g) x = 0.05 * nd(rng);
+  for (std::size_t i = 0; i < 7; ++i) h_A[i * 7 + i] = 1.0;
+  for (std::size_t i = 0; i < 4; ++i) h_G[i * 4 + i] = 1.0;
+
+  DeviceBuffer<double> d_p, d_O, d_g, d_A, d_G, d_D, d_delta;
+  d_p.upload(p0.data(), P, ctx.stream());
+  d_O.upload(h_O.data(), h_O.size(), ctx.stream());
+  d_g.upload(h_g.data(), h_g.size(), ctx.stream());
+  d_A.upload(h_A.data(), h_A.size(), ctx.stream());
+  d_G.upload(h_G.data(), h_G.size(), ctx.stream());
+  d_D.upload(h_D.data(), h_D.size(), ctx.stream());
+  d_delta.resize(P, true, ctx.stream());
+
+  std::vector<GpuKfacBlockInput<double>> kin(2);
+  kin[0].d_A = d_A.data(); kin[0].d_G = d_G.data(); kin[0].batch_scale = 1.0;
+  kin[1].d_diag = d_D.data(); kin[1].batch_scale = 1.0;
+
+  // Fix 1: Default DampingMode::Adaptive + two_way_damping=true MUST bypass one-way ratchet!
+  {
+    fopt::EkSpringConfig c{};
+    c.damping.mode = fopt::DampingMode::Adaptive;
+    c.damping.damping = 1.0e-3;
+    c.damping.damping_min = 5.0e-4;
+    c.damping.damping_max = 1.0;
+    c.damping.damping_decay = 0.0;
+    c.cov_update_every = 1000;
+    c.eig_update_every = 1000;
+    c.use_oos_trust_region = false;
+    c.use_geodesic = false;
+    c.round2.two_way_damping = true;
+    c.round2.damping_min = 1.0e-4;
+    c.round2.damping_max = 5.0e-2;
+    c.round2.snr_warmup_steps = 5;
+
+    GpuEkSpringOptimizer<double> opt(c, blocks, P, &ctx, d_p.data());
+    auto run_var = [&](double v) {
+      return opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin,
+                                     B_kfac, -2.5, v);
+    };
+
+    // Warmup at var=1.0:
+    double lam_base = 0.0;
+    for (int i = 0; i < 8; ++i) lam_base = run_var(1.0).damping;
+    CHECK(std::abs(lam_base - 1.0e-3) < 1e-5,
+          "Adaptive + two_way_damping baseline damping == 1e-3");
+
+    // Dip to var=0.2 (would permanently trap old one-way ref_energy_var ratchet at 0.2!), then spike to 20.0:
+    // Analytically: v_fast ~ 0.365 -> 2.33, v_slow ~ 0.888 -> 1.08 => r_spike ~ 2.16, lam_spike ~ 1.78e-3.
+    // Old buggy double-counted Adaptive ratchet would blow up by sqrt(20/0.2)=10x to ~1.78e-2!
+    for (int i = 0; i < 15; ++i) (void)run_var(0.2);
+    const double lam_spike = run_var(20.0).damping;
+    CHECK(lam_spike > 1.5e-3 && lam_spike < 3.0e-3,
+          "Adaptive + two_way_damping brakes cleanly (~1.78e-3) without double-counting Adaptive ratchet");
+
+    // Return to var=1.0 -> MUST relax back cleanly to ~1e-3 (old ratchet would stay >= sqrt(5)*1e-3 = 2.24e-3!):
+    double lam_relaxed = lam_spike;
+    for (int i = 0; i < 120; ++i) lam_relaxed = run_var(1.0).damping;
+    CHECK(lam_relaxed < 1.25e-3,
+          "Adaptive + two_way_damping relaxes cleanly back to ~1e-3 (zero permanent one-way ratchet!)");
+    CHECK(opt.current_base_damping(1.0) < 1.25e-3,
+          "current_base_damping() also bypasses Adaptive one-way ratchet");
+
+    // Steady 100x decay (var=0.01) -> drops cleanly BELOW cfg.damping.damping_min (5e-4) toward 1e-4:
+    double lam_prog = lam_relaxed;
+    for (int i = 0; i < 350; ++i) lam_prog = run_var(0.01).damping;
+    CHECK(lam_prog < 3.8e-4 && lam_prog >= 1.0e-4,
+          "Adaptive + two_way_damping unlocks sharper damping below cfg.damping.damping_min toward round2.damping_min");
+  }
+
+  // Fix 2: Horizon decoupling between `robust.total_iterations` and `round2.total_iterations`:
+  {
+    fopt::EkSpringConfig c{};
+    c.robust.total_iterations = 500;
+    c.round2.total_iterations = 200;
+    GpuEkSpringOptimizer<double> opt(c, blocks, P, &ctx, d_p.data());
+    opt.set_total_iterations(900);
+    CHECK(opt.config().robust.total_iterations == 900 &&
+              opt.config().round2.total_iterations == 200,
+          "set_total_iterations() does not clobber round2.total_iterations");
+    opt.set_round2_total_iterations(350);
+    CHECK(opt.config().robust.total_iterations == 900 &&
+              opt.config().round2.total_iterations == 350,
+          "set_round2_total_iterations() does not clobber robust.total_iterations");
+
+    fopt::SpringConfig sc{};
+    sc.robust.total_iterations = 500;
+    sc.round2.total_iterations = 200;
+    GpuSpringOptimizer<double> sopt(sc, blocks);
+    sopt.set_total_iterations(900);
+    CHECK(sopt.config().robust.total_iterations == 900 &&
+              sopt.config().round2.total_iterations == 200,
+          "GpuSpringOptimizer::set_total_iterations() preserves round2.total_iterations");
+    sopt.set_round2_total_iterations(350);
+    CHECK(sopt.config().robust.total_iterations == 900 &&
+              sopt.config().round2.total_iterations == 350,
+          "GpuSpringOptimizer::set_round2_total_iterations() preserves robust.total_iterations");
+  }
+
+  // Fix 3: `commit_candidate()` flushes history ring buffer & resets `cos_initialized` on velocity zero:
+  {
+    fopt::EkSpringConfig c{};
+    c.cov_update_every = 100;
+    c.eig_update_every = 100;
+    c.use_oos_trust_region = false;
+    c.use_geodesic = false;
+    c.round2.history_len = 4;
+    c.round2.snr_trust_region = true;
+
+    GpuEkSpringOptimizer<double> opt(c, blocks, P, &ctx, d_p.data());
+    d_p.upload(p0.data(), P, ctx.stream());
+    opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    CHECK(opt.history_slot_count() == 2, "2 committed steps populate 2 history slots before commit_candidate");
+    CHECK(opt.round2_state().cos_initialized, "step 1 initializes directional-SNR cos_ema");
+
+    opt.commit_candidate(ctx, d_p.data(), d_delta.data(), nullptr, /*velocity_damp_if_null=*/0.0, true);
+    CHECK(opt.history_slot_count() == 0,
+          "commit_candidate() flushes history ring buffer to avoid stale pre-CS/SLM rows");
+    CHECK(!opt.round2_state().cos_initialized && opt.round2_state().cos_ema == 0.0,
+          "commit_candidate() resets cos_initialized & cos_ema when velocity is zeroed");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -968,6 +1130,7 @@ int main() {
   test_r1_history_and_gauge_lock(gpu_id);
   test_r2_pt_tempering(gpu_id);
   test_r3_two_way_damping_and_snr_tr(gpu_id);
+  test_r2_audit_fixes(gpu_id);
 
   if (g_fail == 0) {
     std::printf("=== ALL ROUND-2 OPTIMIZER TESTS PASSED ===\n");
