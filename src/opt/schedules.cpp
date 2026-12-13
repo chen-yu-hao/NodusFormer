@@ -152,8 +152,10 @@ double compute_damping(const DampingConfig& cfg,
     case DampingMode::Adaptive:
     case DampingMode::DofBudget: {
       const double brake = compute_adaptive_var_brake(cfg, step, energy_variance, adaptive_state);
-      return clamp_val(cfg.damping * brake * decay_fac,
-                       cfg.damping_min, cfg.damping_max);
+      // Clamp deterministic decayed base damping to `[damping_min, damping_max]` before applying
+      // `brake` so variance-rebound braking stays active even after late damping reaches `damping_min`.
+      const double base_lam = clamp_val(cfg.damping * decay_fac, cfg.damping_min, cfg.damping_max);
+      return clamp_val(base_lam * brake, cfg.damping_min, cfg.damping_max);
     }
   }
   return cfg.damping;

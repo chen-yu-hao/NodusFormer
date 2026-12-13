@@ -1844,7 +1844,10 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
     fcfg.optim.ekspring.use_pi_damping = true;
     fcfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::UnitEma;
     fcfg.optim.ekspring.damping.mode = DampingMode::Adaptive;
+    fcfg.optim.ekspring.damping.damping = 1.0e-3;
     fcfg.optim.ekspring.damping.damping_min = 5.0e-4;
+    fcfg.optim.ekspring.damping.damping_decay = 0.0;
+    fcfg.optim.ekspring.lr_damping_coscale = 0.0;
     fcfg.optim.ekspring.use_oos_trust_region = false;
     fcfg.optim.ekspring.norm_anneal = {1.0e-3, 1.0e-3, 10000};
     fcfg.sync_subconfigs();
@@ -2026,11 +2029,16 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
   const auto init_f32 = to_vec_T<float>(init_p);
 
   for (SolverType solver : {SolverType::Cholesky, SolverType::Eigh}) {
-    EkSpringConfig cfg;  // Universal v3 defaults: Raw, !use_pi_damping, ResidualCompensated, Adaptive(1e-3, min=1e-4)
+    EkSpringConfig cfg;  // Universal v3 co-scaling defaults (TM + pi + UnitEma + Adaptive(5e-4, min=2e-5, dec=1.5) + coscale=0.45)
     if (solver == SolverType::Eigh) {
-      cfg.damping.mode = DampingMode::DofBudget;  // Also verify DofBudget GPU/CPU parity & Eigh path!
+      // Also verify FloorKfac + pi + ResidualCompensated (d_ek = ek/mj) + DofBudget + Eigh CPU/GPU parity!
+      cfg.ekfac_mode = EkfacMode::FloorKfac;
+      cfg.use_pi_damping = true;
+      cfg.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+      cfg.damping.mode = DampingMode::DofBudget;
+      cfg.lr_damping_coscale = 0.0;
     }
-    cfg.lr = {0.05, 1.0, 10000.0};
+    cfg.lr = {0.05, 1.0, 100000.0};
     cfg.subsample_size = r;
     cfg.cov_update_every = 1;
     cfg.eig_update_every = 25;
@@ -2056,9 +2064,17 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
     GpuEkSpringOptimizer<float> opt_gpu32(cfg, blocks, P, &ctx, d_p32.data());
     GpuKfacStats<float> stats32(ctx, blocks, P);
 
+    // Jump Cholesky default co-scaling run into late-stage t=50000 on steps 4..7 so both
+    // cold-start (t=0..3) AND deep co-scaling (lam ~ 3.4e-5, coscale ~ 0.30, spike brake) are verified!
     // 8 steps including a variance rebound spike at steps 4..5 and recovery at 6..7:
     const double step_vars[8] = {1.0, 0.9, 0.8, 0.8, 12.0, 12.0, 0.8, 0.8};
     for (int step = 0; step < 8; ++step) {
+      if (solver == SolverType::Cholesky && step == 4) {
+        opt_cpu.state().step = 50000;
+        opt_gpu64_a.set_step_count(50000);
+        opt_gpu64_flip.set_step_count(50000);
+        opt_gpu32.set_step_count(50000);
+      }
       opt_cpu.estimator().begin_batch();
       stats64.zero_batch(ctx);
       stats32.zero_batch(ctx);
@@ -2174,6 +2190,8 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
           step_vars[step], false, d_Ooos32.matrix_view(r, P));
 
       REQUIRE_TRUE(std::abs(st_a.damping - st_cpu.damping) < 1.0e-12, "v3 GPU/CPU damping parity");
+      REQUIRE_TRUE(std::abs(st_a.learning_rate - st_cpu.learning_rate) < 1.0e-14,
+                   "v3 GPU/CPU co-scaled eff_lr parity");
       REQUIRE_TRUE(std::abs(st_a.alpha - st_cpu.alpha) < 1.0e-12, "v3 GPU/CPU adaptive alpha parity");
       REQUIRE_TRUE(std::abs(st_a.step_norm - st_cpu.step_norm) < 1.0e-11, "v3 GPU/CPU step_norm parity");
       REQUIRE_TRUE(!st_32.nan_rolled_back && std::isfinite(st_32.step_norm), "v3 FP32 step finite");
@@ -2198,10 +2216,15 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
     REQUIRE_TRUE(err_deff < 1.0e-11 && err_dof < 1.0e-12, "v3 GPU/CPU last_deff & dof_damping parity");
 
     // Path 2A vs Path 2B (reusable_subsample_scores) exact parity & NaN rollback + state round-trip
-    // (explicitly exercising DofBudget so dof_damping rollback & legacy v2 init are also verified!):
+    // (explicitly exercising FloorKfac + ResKacz + DofBudget so d_ek=ek/mj, dof_damping rollback
+    // and legacy v2 init are all verified across Path 2A and Path 2B!):
     if (solver == SolverType::Cholesky) {
       EkSpringConfig c2 = cfg;
+      c2.ekfac_mode = EkfacMode::FloorKfac;
+      c2.use_pi_damping = true;
+      c2.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
       c2.damping.mode = DampingMode::DofBudget;
+      c2.lr_damping_coscale = 0.0;
       c2.use_oos_trust_region = false;
       DeviceBuffer<double> d_pa, d_pb;
       d_pa.upload(init_p.data(), P, ctx.stream());

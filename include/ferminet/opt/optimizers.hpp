@@ -560,16 +560,17 @@ enum class MomentumGainMode {
 struct EkSpringConfig {
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
+  double lr_damping_coscale = 0.45;  ///< Universal v3 co-scaling exponent `theta`: `eff_lr *= decay_fac^theta`
 
   std::size_t subsample_size = 128;
   SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
   AlphaScheduleConfig alpha{0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
 
   MomentumScheduleConfig momentum{0.92, 0.0, 200};
-  MomentumGainMode momentum_gain_mode = MomentumGainMode::ResidualCompensated;
-  double kaczmarz_comp_cap = 0.5;  ///< Universal v3 compensation cap `eta_c in [0, 0.9]`
+  MomentumGainMode momentum_gain_mode = MomentumGainMode::UnitEma;
+  double kaczmarz_comp_cap = 0.5;  ///< Optional `ResidualCompensated` cap `eta_c in [0, 0.9]`
 
-  DampingConfig damping{1.0e-3, DampingMode::Adaptive, 1.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95, 0.08};
+  DampingConfig damping{5.0e-4, DampingMode::Adaptive, 2.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95, 0.08};
   double l2_reg = 0.0;
 
   double cov_ema_decay = 0.95;
@@ -590,8 +591,8 @@ struct EkSpringConfig {
     if (t < e && (t == 2 || t == 4 || t == 8 || t == 16)) return true;
     return (t % e) == 0;
   }
-  EkfacMode ekfac_mode = EkfacMode::Raw;
-  bool use_pi_damping = false;
+  EkfacMode ekfac_mode = EkfacMode::TraceMatched;
+  bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 
   CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};

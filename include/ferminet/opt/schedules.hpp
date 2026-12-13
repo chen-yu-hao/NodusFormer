@@ -76,6 +76,25 @@ double compute_adaptive_var_brake(const DampingConfig& cfg,
                                   double energy_variance,
                                   AdaptiveVarState* adaptive_state) noexcept;
 
+/// Compute deterministic learning-rate co-scaling factor `decay_fac(t)^coscale_exp` coupled
+/// to damping decay (decoupled from `var_brake` so variance spikes never raise the learning rate).
+/// Returns `1.0` when `coscale_exp <= 0`, `damping_decay <= 0`, `damping_delay <= 0`, or when
+/// `cfg.mode` is not `Adaptive`/`Decay`.
+inline double compute_lr_damping_coscale(const DampingConfig& cfg,
+                                         std::int64_t step,
+                                         double coscale_exp) noexcept {
+  if (coscale_exp <= 0.0 || cfg.damping <= 0.0 || cfg.damping_decay <= 0.0 ||
+      cfg.damping_delay <= 0.0 ||
+      (cfg.mode != DampingMode::Adaptive && cfg.mode != DampingMode::Decay)) {
+    return 1.0;
+  }
+  const double t = static_cast<double>(step < 0 ? 0 : step);
+  const double raw_fac = std::pow(1.0 + t / cfg.damping_delay, -cfg.damping_decay);
+  const double min_fac = std::min(std::max(cfg.damping_min / cfg.damping, 1.0e-6), 1.0);
+  const double decay_fac = std::min(std::max(raw_fac, min_fac), 1.0);
+  return std::pow(decay_fac, coscale_exp);
+}
+
 /// Evaluate damping `lambda_t` according to `cfg.mode` (`preconditioners.py:375-413`,
 /// `spring.py:569-572`, `ekspring.py:1084-1133`).
 double compute_damping(const DampingConfig& cfg,

@@ -8148,6 +8148,7 @@ __global__ void ekfac_sbatch_and_ema_pingpong_kernel(ConstDeviceMatrixView<T> U_
 
 template <typename T>
 __global__ void ekspring_compute_m_and_proj_vecs_kernel(const double* diag_eig,
+                                                        const double* ekfac_hat,
                                                         const double* m_cross,
                                                         const T* g_eig,
                                                         const T* v_eig,
@@ -8167,12 +8168,13 @@ __global__ void ekspring_compute_m_and_proj_vecs_kernel(const double* diag_eig,
   double d_ek_unb_i = 0.0;
   if (j < P) {
     const double deig = diag_eig[j];
+    const double ek_val = (ekfac_hat != nullptr) ? ekfac_hat[j] : deig;
     const double mj = fmax(deig + (use_pi_damping ? m_cross[j] : id_w), 1.0e-30);
     const double s = sqrt(mj);
     const double inv_s = 1.0 / s;
-    const double d_ek = fmin(fmax(deig / mj, 0.0), 1.0);
+    const double d_ek = fmin(fmax(ek_val / mj, 0.0), 1.0);
     d_ek_i = d_ek;
-    d_ek_unb_i = fmin(fmax(deig / fmax(deig + unbraked_id_w, 1.0e-30), 0.0), 1.0);
+    d_ek_unb_i = fmin(fmax(ek_val / fmax(deig + unbraked_id_w, 1.0e-30), 0.0), 1.0);
     m_inv_sqrt_out[j] = static_cast<T>(inv_s);
     g_tilde_out[j] = static_cast<T>(static_cast<double>(g_eig[j]) * inv_s);
     const double up = has_v_prev ? (static_cast<double>(v_eig[j]) * s) : 0.0;
@@ -8551,12 +8553,13 @@ __global__ void slab_amg_finalize_m_kernel(const KronDesc* kron_descs,
       }
     }
 
+    const double ek_val = use_ekfac ? ekfac_hat_blk[idx] : diag_eig;
     const double mj = fmax(diag_eig + m_cross, 1.0e-30);
     const double sq = sqrt(mj);
     const double inv_sq = 1.0 / sq;
-    const double d_ek = fmin(fmax(diag_eig / mj, 0.0), 1.0);
+    const double d_ek = fmin(fmax(ek_val / mj, 0.0), 1.0);
     d_ek_i = d_ek;
-    d_ek_unb_i = fmin(fmax(diag_eig / fmax(diag_eig + unbraked_id_w, 1.0e-30), 0.0), 1.0);
+    d_ek_unb_i = fmin(fmax(ek_val / fmax(diag_eig + unbraked_id_w, 1.0e-30), 0.0), 1.0);
     const std::size_t col = col0_blk + idx;
     m_inv_sqrt_packed[col] = static_cast<T>(inv_sq);
     g_tilde_packed[col] = static_cast<T>(static_cast<double>(g_eig_packed[col]) * inv_sq);
@@ -8874,6 +8877,7 @@ __global__ void nonkron_finalize_m_kernel(const std::uint32_t* nonkron_indices,
                                           std::size_t nnk,
                                           std::size_t total_kron,
                                           const double* diag_eig_global,
+                                          const double* ekfac_hat_global,
                                           const double* m_cross_global,
                                           double unbraked_id_w,
                                           bool has_v_prev,
@@ -8891,12 +8895,13 @@ __global__ void nonkron_finalize_m_kernel(const std::uint32_t* nonkron_indices,
   if (q < nnk) {
     const std::size_t p_idx = static_cast<std::size_t>(nonkron_indices[q]);
     const double deig = diag_eig_global[p_idx];
+    const double ek_val = (ekfac_hat_global != nullptr) ? ekfac_hat_global[p_idx] : deig;
     const double mj = fmax(deig + m_cross_global[p_idx], 1.0e-30);
     const double sq = sqrt(mj);
     const double inv_sq = 1.0 / sq;
-    const double d_ek = fmin(fmax(deig / mj, 0.0), 1.0);
+    const double d_ek = fmin(fmax(ek_val / mj, 0.0), 1.0);
     d_ek_i = d_ek;
-    d_ek_unb_i = fmin(fmax(deig / fmax(deig + unbraked_id_w, 1.0e-30), 0.0), 1.0);
+    d_ek_unb_i = fmin(fmax(ek_val / fmax(deig + unbraked_id_w, 1.0e-30), 0.0), 1.0);
     const std::size_t col = total_kron + q;
     m_inv_sqrt_packed[col] = static_cast<T>(inv_sq);
     g_tilde_packed[col] = static_cast<T>(static_cast<double>(g_eig_packed[col]) * inv_sq);
@@ -10148,7 +10153,9 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const double dof_damping_backup = dof_damping_;
 
   const std::int64_t t = step_;
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale;
+  const double eff_lr =
+      cfg_.lr.eval(t) * cfg_.step_scale *
+      ferminet::opt::compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
   const double alpha_cfg = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double rho_cfg = (1.0 - alpha_cfg) / alpha_cfg;
   const double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
@@ -10481,9 +10488,9 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       }
       double* d_deff_nk_2x = ctx.arena().alloc<double>(2 * std::max<unsigned int>(nk_blk, 1u));
       nonkron_finalize_m_kernel<T><<<nk_blk, kBlockThreads, 0, ctx.stream()>>>(
-          curv_.d_nonkron_indices_.data(), nnk, curv_.total_kron_elems_, d_deig_g, d_mcross_g,
-          unbraked_id_w, (t > 0), d_g_eig_packed, d_v_eig_packed, d_m_inv_sqrt, d_g_tilde, d_u_prev,
-          d_u_prev_ek, d_deff_nk_2x);
+          curv_.d_nonkron_indices_.data(), nnk, curv_.total_kron_elems_, d_deig_g,
+          cfg_.use_ekfac ? d_ekhat_g : nullptr, d_mcross_g, unbraked_id_w, (t > 0), d_g_eig_packed,
+          d_v_eig_packed, d_m_inv_sqrt, d_g_tilde, d_u_prev, d_u_prev_ek, d_deff_nk_2x);
       reduce_add_scalar2_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
           d_deff_nk_2x, nk_blk, d_scalars_.data() + 9);
 
@@ -10558,8 +10565,9 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       double* d_deff_p_2x = ctx.arena().alloc<double>(2 * std::max<unsigned int>(p_blk, 1u));
       if (P > 0) {
         ekspring_compute_m_and_proj_vecs_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-            d_diag_eig, d_m_cross, d_g_eig, d_v_eig, id_w, unbraked_id_w, cfg_.use_pi_damping,
-            (t > 0), P, d_m_inv_sqrt, d_g_tilde, d_u_prev, d_u_prev_ek, d_deff_p_2x);
+            d_diag_eig, cfg_.use_ekfac ? d_ekfac_hat : nullptr, d_m_cross, d_g_eig, d_v_eig, id_w,
+            unbraked_id_w, cfg_.use_pi_damping, (t > 0), P, d_m_inv_sqrt, d_g_tilde, d_u_prev,
+            d_u_prev_ek, d_deff_p_2x);
         reduce_add_scalar2_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
             d_deff_p_2x, p_blk, d_scalars_.data() + 9);
       }
@@ -11466,7 +11474,9 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
   const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale;
+  const double eff_lr =
+      cfg_.lr.eval(t) * cfg_.step_scale *
+      ferminet::opt::compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
   const double nc_max = cfg_.norm_anneal.eval(t);
   const double r_max = (nc_max > 0.0) ? std::sqrt(nc_max) : 0.0;
 
@@ -11567,8 +11577,8 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
     curv_.project_2vecs_to_eigenbasis(ctx, d_grad_all, need_uprev ? d_velocity_.data() : nullptr,
                                       d_g_eig, d_v_eig);
     ekspring_compute_m_and_proj_vecs_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
-        d_diag_eig, d_m_cross, d_g_eig, d_v_eig, id_w, id_w, cfg_.use_pi_damping, need_uprev, P,
-        d_m_inv_sqrt, d_g_tilde, d_u_prev, nullptr, nullptr);
+        d_diag_eig, nullptr, d_m_cross, d_g_eig, d_v_eig, id_w, id_w, cfg_.use_pi_damping,
+        need_uprev, P, d_m_inv_sqrt, d_g_tilde, d_u_prev, nullptr, nullptr);
   }
 
   // Helper: exact `F_eff` quadratic form `v^T ((1-alpha) M_k + alpha O_r^T O_r) v`:

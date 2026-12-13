@@ -931,7 +931,9 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   const double dof_damping_backup = state_.dof_damping;
 
   const std::int64_t t = state_.step;
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale;
+  const double eff_lr =
+      cfg_.lr.eval(t) * cfg_.step_scale *
+      compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
   const double alpha_cfg = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double rho_cfg = (1.0 - alpha_cfg) / alpha_cfg;
   const double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
@@ -1047,14 +1049,15 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   double cur_deff_unbraked = 0.0;
   for (std::size_t j = 0; j < P; ++j) {
     const double deig = diag_eig[j];
+    const double ek_val = cfg_.use_ekfac ? ekfac_hat[j] : deig;
     const double mj = std::max(deig + m_cross[j], 1.0e-30);
     m_diag[j] = mj;
     m_sqrt[j] = std::sqrt(mj);
     m_inv_sqrt[j] = 1.0 / m_sqrt[j];
-    const double de = std::clamp(deig / mj, 0.0, 1.0);
+    const double de = std::clamp(ek_val / mj, 0.0, 1.0);
     d_ek[j] = de;
     cur_deff += de;
-    cur_deff_unbraked += std::clamp(deig / std::max(deig + unbraked_id_w, 1.0e-30), 0.0, 1.0);
+    cur_deff_unbraked += std::clamp(ek_val / std::max(deig + unbraked_id_w, 1.0e-30), 0.0, 1.0);
   }
 
   // Whitened subsample rows `A_r = U_proj * diag(m_diag^{-1/2})` and `G_w = A_r * A_r^T` (`[m_tot, m_tot]`):

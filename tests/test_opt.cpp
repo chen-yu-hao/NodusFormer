@@ -1457,6 +1457,8 @@ void test_config_checkpoint_and_stats() {
     rcfg.apply_cli_override("optim.ekspring.damping_mode=dof_budget");
     rcfg.apply_cli_override("optim.ekspring.damping_thermal_budget=0.10");
     rcfg.apply_cli_override("optim.ekspring.kaczmarz_comp_cap=0.6");
+    rcfg.apply_cli_override("optim.ekspring.step_scale=0.75");
+    rcfg.apply_cli_override("optim.ekspring.lr_damping_coscale=0.42");
     rcfg.apply_cli_override("optim.ekspring.damping_decay=0.5");
     rcfg.apply_cli_override("optim.ekspring.damping_delay=25000");
     rcfg.apply_cli_override("optim.ekspring.damping_max=50.0");
@@ -1475,6 +1477,8 @@ void test_config_checkpoint_and_stats() {
                      rcfg3.optim.ekspring.damping.mode == DampingMode::DofBudget &&
                      std::abs(rcfg3.optim.ekspring.damping.thermal_budget - 0.10) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.kaczmarz_comp_cap - 0.6) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.step_scale - 0.75) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.lr_damping_coscale - 0.42) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_decay - 0.5) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_delay - 25000.0) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_max - 50.0) < 1e-12 &&
@@ -1503,6 +1507,16 @@ void test_config_checkpoint_and_stats() {
     bool rejected_tb = false;
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_tb = true; }
     REQUIRE_TRUE(rejected_tb, "validate() must reject thermal_budget <= 0 in dof_budget mode");
+    bad_v3.optim.ekspring.damping.mode = DampingMode::Adaptive;
+    bad_v3.optim.ekspring.lr_damping_coscale = -0.1;
+    bool rejected_cs = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_cs = true; }
+    REQUIRE_TRUE(rejected_cs, "validate() must reject lr_damping_coscale < 0");
+    bad_v3.optim.ekspring.lr_damping_coscale = 0.45;
+    bad_v3.optim.ekspring.step_scale = 0.0;
+    bool rejected_ss = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_ss = true; }
+    REQUIRE_TRUE(rejected_ss, "validate() must reject step_scale <= 0");
 
     // Streaming `.npy` appender +CsvStatsWriter:
     const std::string npy_stream = tmp_dir + "/energy_matrix.npy";
@@ -1780,18 +1794,77 @@ void test_npy_and_npz_hardening() {
 }
 
 void test_ekspring_v3_universal() {
-  // Verify universal v3 defaults:
+  // Verify universal v3 co-scaling defaults (v3_spec.md Section 6.2):
   {
     EkSpringConfig dcfg;
-    REQUIRE_TRUE(dcfg.ekfac_mode == EkfacMode::Raw && !dcfg.use_pi_damping &&
-                     dcfg.momentum_gain_mode == MomentumGainMode::ResidualCompensated &&
+    REQUIRE_TRUE(dcfg.ekfac_mode == EkfacMode::TraceMatched && dcfg.use_pi_damping &&
+                     dcfg.momentum_gain_mode == MomentumGainMode::UnitEma &&
                      dcfg.damping.mode == DampingMode::Adaptive &&
-                     std::abs(dcfg.damping.damping - 1.0e-3) < 1e-15 &&
-                     std::abs(dcfg.damping.damping_min - 1.0e-4) < 1e-15 &&
-                     std::abs(dcfg.damping.damping_decay) < 1e-15 &&
-                     std::abs(dcfg.damping.thermal_budget - 0.08) < 1e-12 &&
+                     std::abs(dcfg.damping.damping - 5.0e-4) < 1e-15 &&
+                     std::abs(dcfg.damping.damping_min - 2.0e-5) < 1e-15 &&
+                     std::abs(dcfg.damping.damping_decay - 1.5) < 1e-15 &&
+                     std::abs(dcfg.damping.damping_delay - 10000.0) < 1e-12 &&
+                     std::abs(dcfg.lr_damping_coscale - 0.45) < 1e-12 &&
                      std::abs(dcfg.kaczmarz_comp_cap - 0.5) < 1e-12,
-                 "EK-SPRING v3 universal default config check");
+                 "EK-SPRING v3 universal co-scaling default config check");
+  }
+
+  // 0. Universal LR-damping co-scaling edge cases & late-stage var_brake non-deadzone:
+  {
+    DampingConfig dc{5.0e-4, DampingMode::Adaptive, 2.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95, 0.08};
+    REQUIRE_NEAR(compute_lr_damping_coscale(dc, 0, 0.45), 1.0, 1e-15, "coscale t=0 -> 1.0");
+    REQUIRE_NEAR(compute_lr_damping_coscale(dc, 50000, 0.0), 1.0, 1e-15, "coscale exp=0 -> 1.0");
+    DampingConfig dc_nodec = dc;
+    dc_nodec.damping_decay = 0.0;
+    REQUIRE_NEAR(compute_lr_damping_coscale(dc_nodec, 50000, 0.45), 1.0, 1e-15, "coscale decay=0 -> 1.0");
+    DampingConfig dc_fixed = dc;
+    dc_fixed.mode = DampingMode::Fixed;
+    REQUIRE_NEAR(compute_lr_damping_coscale(dc_fixed, 50000, 0.45), 1.0, 1e-15, "coscale fixed -> 1.0");
+    // Exact mid-training value at t = 22800:
+    const double fac_22k = std::pow(1.0 + 22800.0 / 10000.0, -1.5);
+    REQUIRE_NEAR(compute_lr_damping_coscale(dc, 22800, 0.45), std::pow(fac_22k, 0.45), 1e-15,
+                 "coscale exact mid-training formula");
+    // Exact floor clamp at huge t = 1e9:
+    const double floor_cs = std::pow(2.0e-5 / 5.0e-4, 0.45);
+    REQUIRE_NEAR(compute_lr_damping_coscale(dc, 1000000000LL, 0.45), floor_cs, 1e-15,
+                 "coscale floor clamp at (damping_min/damping)^theta");
+
+    // Late-stage var_brake MUST NOT hit a dead-zone at t = 200,000 (where raw 5e-4 * 21^-1.5 = 5.2e-6 < 2e-5)!
+    AdaptiveVarState avs;
+    (void)compute_damping(dc, 0, 0.0, 1.0, &avs);
+    for (int s = 1; s <= 100; ++s) (void)compute_damping(dc, 200000 + s, 0.0, 1.0, &avs);
+    const double lam_floor = compute_damping(dc, 200101, 0.0, 1.0, &avs);
+    REQUIRE_NEAR(lam_floor, 2.0e-5, 1e-15, "late base damping sits at damping_min=2e-5");
+    double lam_spiked = lam_floor;
+    for (int s = 1; s <= 80; ++s) lam_spiked = compute_damping(dc, 200101 + s, 0.0, 9.0, &avs);
+    REQUIRE_TRUE(lam_spiked > 5.5e-5 && lam_spiked < 6.1e-5,
+                 "late var_brake on 9x spike at t=200k must brake immediately (~3x * 2e-5 = 6e-5)");
+
+    // Verify var_brake > 1 does NOT raise eff_lr in EkSpringOptimizer!
+    const std::size_t P = 16, r = 8;
+    std::vector<ParamBlockMeta> blks(1);
+    blks[0].name = "diag";
+    blks[0].kfac_type = ParamBlockType::Diagonal;
+    blks[0].size = P;
+    EkSpringConfig c_calm;
+    c_calm.subsample_size = r;
+    c_calm.use_geodesic = false;
+    c_calm.use_oos_trust_region = false;
+    EkSpringOptimizer opt_calm(c_calm, blks, P), opt_spiky(c_calm, blks, P);
+    opt_calm.state().step = 20000;
+    opt_spiky.state().step = 20000;
+    std::vector<double> th_c(P, 0.0), th_s(P, 0.0), g(P, 0.01);
+    core::Tensor<double> O({r, P}, false);
+    for (std::size_t i = 0; i < r * P; ++i) O.data()[i] = 0.05 * std::sin(0.17 * static_cast<double>(i + 1));
+    OptimizerStepStats st_c{}, st_s{};
+    for (int k = 0; k < 25; ++k) {
+      const double v_s = (k < 5) ? 1.0 : 100.0;
+      st_c = opt_calm.step_from_subsample(th_c.data(), g.data(), O.matrix_view(), {}, 64, false, -5.0, 1.0);
+      st_s = opt_spiky.step_from_subsample(th_s.data(), g.data(), O.matrix_view(), {}, 64, false, -5.0, v_s);
+    }
+    REQUIRE_TRUE(st_s.damping > 5.0 * st_c.damping, "variance spike engages var_brake on damping");
+    REQUIRE_NEAR(st_s.learning_rate, st_c.learning_rate, 1e-15,
+                 "co-scaled eff_lr must be 100% decoupled from var_brake");
   }
 
   // 1. Exact spectral DC gain on nullspace, matched signal, stiff cross-layer spike, and
@@ -1966,7 +2039,10 @@ void test_ekspring_v3_universal() {
     wf_a.get_params(pa.data());
     wf_b.get_params(pb.data());
 
-    EkSpringConfig cfg;  // v3 defaults: Raw + use_pi_damping=false + ResidualCompensated + DofBudget
+    EkSpringConfig cfg;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = false;
+    cfg.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
     cfg.subsample_size = r;
     cfg.use_geodesic = false;
     cfg.use_oos_trust_region = false;
@@ -1988,7 +2064,28 @@ void test_ekspring_v3_universal() {
     std::printf("  [EK-SPRING v3 Gauge]    60x kfac_diag spike invariance: params=%.3e | vel=%.3e\n",
                 gauge_err, vel_err);
     REQUIRE_TRUE(gauge_err == 0.0 && vel_err == 0.0,
-                 "v3 Raw + no_pi must be bit-identical under 60x kfac_diag gauge inflation");
+                 "Raw + no_pi must be bit-identical under 60x kfac_diag gauge inflation");
+
+    // Verify `d_ek = ek / mj` hygiene fix under FloorKfac & TraceMatched:
+    // inflating kfac_diag 60x must DECREASE last_deff = sum(ek / (diag_eig + lam)), NOT inflate it toward P!
+    for (EkfacMode em : {EkfacMode::FloorKfac, EkfacMode::TraceMatched}) {
+      EkSpringConfig fcfg = cfg;
+      fcfg.ekfac_mode = em;
+      fcfg.use_pi_damping = false;
+      fcfg.damping = {1.0e-3, DampingMode::Fixed, 1e-5, 100.0, 0.0, 10000.0, 1e-3, 0.95, 0.08};
+      std::vector<double> pf1(P, 0.0), pf60(P, 0.0);
+      EkSpringOptimizer of1(fcfg, wf_a.param_blocks(), P, pf1.data());
+      EkSpringOptimizer of60(fcfg, wf_a.param_blocks(), P, pf60.data());
+      of1.step_from_subsample(pf1.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2);
+      of60.step_from_subsample(pf60.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2);
+      for (std::size_t j = 0; j < P; ++j) of60.state().kfac_diag[j] = 60.0 * of60.state().kfac_diag[j] + 10.0;
+      of1.step_from_subsample(pf1.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2,
+                              nullptr, nullptr, nullptr, true);
+      of60.step_from_subsample(pf60.data(), grad.data(), O_sub.matrix_view(), {}, B, false, -5.0, 0.2,
+                               nullptr, nullptr, nullptr, true);
+      REQUIRE_TRUE(of60.state().last_deff < 0.2 * of1.state().last_deff,
+                   "d_ek = ek / mj hygiene: 60x kfac_diag inflation must reduce last_deff, not inflate it");
+    }
   }
 
   // 3. DofBudget scale invariance (O -> 10*O => dof_damping -> 100x) + rapid cold-start ramp +
@@ -2001,6 +2098,10 @@ void test_ekspring_v3_universal() {
     blks[0].size = P;
 
     EkSpringConfig cfg;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = false;
+    cfg.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+    cfg.lr_damping_coscale = 0.0;
     cfg.subsample_size = r;
     cfg.lr = {0.05, 0.0, 100000.0};
     cfg.damping = {1.0e-3, DampingMode::DofBudget, 1.0e-6, 1000.0, 0.0, 10000.0, 1.0e-3, 0.90, 0.08};
