@@ -1498,6 +1498,7 @@ void test_config_checkpoint_and_stats() {
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_cap = true; }
     REQUIRE_TRUE(rejected_cap, "validate() must reject kaczmarz_comp_cap >= 1.0");
     bad_v3.optim.ekspring.kaczmarz_comp_cap = 0.5;
+    bad_v3.optim.ekspring.damping.mode = DampingMode::DofBudget;
     bad_v3.optim.ekspring.damping.thermal_budget = 0.0;
     bool rejected_tb = false;
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_tb = true; }
@@ -1784,9 +1785,11 @@ void test_ekspring_v3_universal() {
     EkSpringConfig dcfg;
     REQUIRE_TRUE(dcfg.ekfac_mode == EkfacMode::Raw && !dcfg.use_pi_damping &&
                      dcfg.momentum_gain_mode == MomentumGainMode::ResidualCompensated &&
-                     dcfg.damping.mode == DampingMode::DofBudget &&
+                     dcfg.damping.mode == DampingMode::Adaptive &&
+                     std::abs(dcfg.damping.damping - 1.0e-3) < 1e-15 &&
+                     std::abs(dcfg.damping.damping_min - 1.0e-4) < 1e-15 &&
+                     std::abs(dcfg.damping.damping_decay) < 1e-15 &&
                      std::abs(dcfg.damping.thermal_budget - 0.08) < 1e-12 &&
-                     std::abs(dcfg.damping.damping_min - 1.0e-5) < 1e-15 &&
                      std::abs(dcfg.kaczmarz_comp_cap - 0.5) < 1e-12,
                  "EK-SPRING v3 universal default config check");
   }

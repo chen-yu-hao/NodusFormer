@@ -569,7 +569,7 @@ struct EkSpringConfig {
   MomentumGainMode momentum_gain_mode = MomentumGainMode::ResidualCompensated;
   double kaczmarz_comp_cap = 0.5;  ///< Universal v3 compensation cap `eta_c in [0, 0.9]`
 
-  DampingConfig damping{1.0e-3, DampingMode::DofBudget, 1.0e-5, 100.0, 0.0, 10000.0, 1.0e-3, 0.95, 0.08};
+  DampingConfig damping{1.0e-3, DampingMode::Adaptive, 1.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95, 0.08};
   double l2_reg = 0.0;
 
   double cov_ema_decay = 0.95;

@@ -2026,7 +2026,10 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
   const auto init_f32 = to_vec_T<float>(init_p);
 
   for (SolverType solver : {SolverType::Cholesky, SolverType::Eigh}) {
-    EkSpringConfig cfg;  // Universal v3 defaults: Raw, !use_pi_damping, ResidualCompensated, DofBudget
+    EkSpringConfig cfg;  // Universal v3 defaults: Raw, !use_pi_damping, ResidualCompensated, Adaptive(1e-3, min=1e-4)
+    if (solver == SolverType::Eigh) {
+      cfg.damping.mode = DampingMode::DofBudget;  // Also verify DofBudget GPU/CPU parity & Eigh path!
+    }
     cfg.lr = {0.05, 1.0, 10000.0};
     cfg.subsample_size = r;
     cfg.cov_update_every = 1;
@@ -2194,9 +2197,11 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
     REQUIRE_TRUE(err_fp32 < 5.0e-4, "v3 GPU FP32 vs CPU param parity violated");
     REQUIRE_TRUE(err_deff < 1.0e-11 && err_dof < 1.0e-12, "v3 GPU/CPU last_deff & dof_damping parity");
 
-    // Path 2A vs Path 2B (reusable_subsample_scores) exact parity & NaN rollback + state round-trip:
+    // Path 2A vs Path 2B (reusable_subsample_scores) exact parity & NaN rollback + state round-trip
+    // (explicitly exercising DofBudget so dof_damping rollback & legacy v2 init are also verified!):
     if (solver == SolverType::Cholesky) {
       EkSpringConfig c2 = cfg;
+      c2.damping.mode = DampingMode::DofBudget;
       c2.use_oos_trust_region = false;
       DeviceBuffer<double> d_pa, d_pb;
       d_pa.upload(init_p.data(), P, ctx.stream());
