@@ -2625,7 +2625,11 @@ void fast_gram_aat(CudaContext& ctx,
       blas::syrk<T>(ctx, blas::Transpose::kNoTrans, N, K, T(1), d_A, lda, beta, d_C, ldc);
       return;
     }
-    if (N <= 512 || K <= 2 * N) {
+    // When only the upper triangle is requested, the blocked path avoids
+    // computing the unused lower triangle for the tall-K case.  Keep the
+    // dense GEMM when mirroring is required because every output entry is
+    // observable to the caller.
+    if (N <= 1 || mirror_lower || K <= 2 * N) {
       blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, N, N, K, T(1), d_A, lda,
                     d_A, lda, beta, d_C, ldc);
       return;

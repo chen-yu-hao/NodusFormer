@@ -7308,14 +7308,21 @@ void eval_rmsnorm_vjp_helper(CudaContext& ctx,
 }
 
 template <typename T>
-T* build_packed_pair_weights(CudaContext& ctx,
-                             DeviceArena& arena,
-                             const net::NodusFormerWavefunction::Layout& lay,
-                             std::size_t H,
-                             const T* P,
-                             std::size_t& h_tot_out) {
+const T* build_packed_pair_weights(CudaContext& ctx,
+                                    DeviceArena& arena,
+                                    const net::NodusFormerWavefunction::Layout& lay,
+                                    std::size_t H,
+                                    const T* P,
+                                    std::size_t& h_tot_out) {
   const std::size_t n_pair_layers = 1 + lay.dense_attn.size();
   h_tot_out = n_pair_layers * H;
+  if (n_pair_layers == 1) {
+    // The single attention layer already stores pair_w contiguously as
+    // [kPairFeatDim, H].  Reuse it directly instead of packing an identical
+    // copy into the arena on every evaluation.
+    h_tot_out = H;
+    return P + lay.attn_l0.pair_w.off_w;
+  }
   T* pair_w_cat = arena.alloc<T>(kPairFeatDim * h_tot_out);
   if (n_pair_layers <= 16) {
     PairWeightOffsets offs{};
@@ -7738,7 +7745,7 @@ void GpuNodusFormer<T>::eval_log_psi_chunk_impl(CudaContext& ctx,
                  ctx.stream()>>>(B_c, ne, n_upairs, d_R_c, d_spins_.data(), pair_f_u.data(),
                                  nullptr);
           std::size_t packed_h_tot = 0;
-          T* pair_w_cat = build_packed_pair_weights<T>(ctx, arena, lay_, H, P, packed_h_tot);
+          const T* pair_w_cat = build_packed_pair_weights<T>(ctx, arena, lay_, H, P, packed_h_tot);
           blas::gemm<T>(ctx, pair_f_u,
                         ConstDeviceMatrixView<T>(pair_w_cat, kPairFeatDim, packed_h_tot), b_u_all);
         }
@@ -8425,7 +8432,7 @@ void GpuNodusFormer<T>::eval_val_grad_chunk_impl(CudaContext& ctx,
   prof.mark("1. 1e_feat + embed");
 
   std::size_t h_tot = 0;
-  T* pair_w_cat = nullptr;
+  const T* pair_w_cat = nullptr;
   T* pair_f_u_ptr = nullptr;
   T* pair_d1_u_ptr = nullptr;
   if (n_upairs > 0) {
@@ -10243,7 +10250,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                    ctx.stream()>>>(B_c, ne, n_upairs, d_R_c, d_spins_.data(), d_metric_c,
                                    pair_rbf_8p_u);
             std::size_t packed_h_tot = 0;
-            T* pair_w_cat =
+            const T* pair_w_cat =
                 build_packed_pair_weights<T>(ctx, ctx.arena(), lay_, H, P, packed_h_tot);
             linear(pair_rbf_8p_u,
                    ConstDeviceMatrixView<T>(pair_w_cat, kPairFeatDim, packed_h_tot), nullptr,
@@ -10254,7 +10261,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
           DeviceArenaScope bias_build_scope(ctx.arena());
           if (n_upairs > 0) {
             std::size_t packed_h_tot = 0;
-            T* pair_w_cat =
+            const T* pair_w_cat =
                 build_packed_pair_weights<T>(ctx, ctx.arena(), lay_, H, P, packed_h_tot);
             nf_attn_fast::launch_build_fused_bias_8p_head_major<T>(
                 ctx, B_c, ne, packed_h_tot, d_R_c, d_spins_.data(), d_metric_c, pair_w_cat,
@@ -12113,7 +12120,7 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
     std::size_t h_tot = 0;
     const T* b_u_all_ptr = nullptr;
     if (n_upairs > 0 && cfg_.num_layers > 0) {
-      T* pair_w_cat = build_packed_pair_weights<T>(ctx, ctx.arena(), lay_, H, P, h_tot);
+      const T* pair_w_cat = build_packed_pair_weights<T>(ctx, ctx.arena(), lay_, H, P, h_tot);
       DeviceMatrixView<T> b_u_all = make_device_arena_matrix<T>(ctx.arena(), B_c * n_upairs, h_tot);
       blas::gemm<T>(ctx, pair_f_u, ConstDeviceMatrixView<T>(pair_w_cat, kPairFeatDim, h_tot),
                     b_u_all);
@@ -12893,7 +12900,7 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
     std::size_t h_tot = 0;
     const T* b_u_all_ptr = nullptr;
     if (n_upairs > 0 && cfg_.num_layers > 0) {
-      T* pair_w_cat = build_packed_pair_weights<T>(ctx, ctx.arena(), lay_, H, P, h_tot);
+      const T* pair_w_cat = build_packed_pair_weights<T>(ctx, ctx.arena(), lay_, H, P, h_tot);
       DeviceMatrixView<T> b_u_all = make_device_arena_matrix<T>(ctx.arena(), B_c * n_upairs, h_tot);
       blas::gemm<T>(ctx, pair_f_u, ConstDeviceMatrixView<T>(pair_w_cat, kPairFeatDim, h_tot),
                     b_u_all);
