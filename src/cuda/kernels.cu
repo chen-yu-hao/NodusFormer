@@ -383,6 +383,17 @@ __global__ void kfac_bias_border_scatter_kernel(const T* col_mean,
 }
 
 template <typename T>
+__global__ void scale_contiguous_walkers_kernel(const T* src,
+                                                 const T* walker_weights,
+                                                 std::size_t elements_per_walker,
+                                                 T* dst) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elements_per_walker) return;
+  const std::size_t offset = blockIdx.y * elements_per_walker + i;
+  dst[offset] = walker_weights[blockIdx.y] * src[offset];
+}
+
+template <typename T>
 __global__ void scale_walker_rows_kernel(ConstDeviceMatrixView<T> src,
                                          const T* walker_weights,
                                          std::size_t B,
@@ -2263,10 +2274,18 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
     ConstDeviceMatrixView<T> dY_param = dY_bt_x_cout;
     if (d_walker_weights != nullptr) {
       T* d_dy_w = ctx.arena().alloc<T>(BT * Cout);
-      const std::size_t total = BT * Cout;
-      scale_walker_rows_kernel<T>
-          <<<static_cast<unsigned int>((total + 255) / 256), 256, 0, ctx.stream()>>>(
-              dY_bt_x_cout, d_walker_weights, batch_walkers, num_tokens, d_dy_w);
+      const std::size_t width = num_tokens * Cout;
+      if (dY_bt_x_cout.ld() == Cout && width >= 256 && batch_walkers <= 65535) {
+        // Assign a contiguous slice to each walker without per-element 64-bit division.
+        const dim3 grid(static_cast<unsigned int>((width + 255) / 256),
+                        static_cast<unsigned int>(batch_walkers));
+        scale_contiguous_walkers_kernel<T><<<grid, 256, 0, ctx.stream()>>>(
+            dY_bt_x_cout.data(), d_walker_weights, width, d_dy_w);
+      } else {
+        scale_walker_rows_kernel<T>
+            <<<static_cast<unsigned int>((BT * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
+                dY_bt_x_cout, d_walker_weights, batch_walkers, num_tokens, d_dy_w);
+      }
       dY_param = ConstDeviceMatrixView<T>(d_dy_w, BT, Cout, Cout);
     }
     if (!dW.empty()) {

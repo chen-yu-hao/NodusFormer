@@ -684,6 +684,7 @@ void GpuTrainer<T>::build_wavefunction() {
       nf.pair_jastrow_hidden_dim = static_cast<std::size_t>(nc.nodusformer.pair_jastrow_hidden_dim);
       nf.pair_jastrow_scale = nc.nodusformer.pair_jastrow_scale;
       nf.pair_jastrow_r0 = nc.nodusformer.pair_jastrow_r0;
+      nf.pair_jastrow_cutoff = nc.nodusformer.pair_jastrow_cutoff;
       nf.attn_mode = nc.nodusformer.attn_mode;
       nf.use_attn_out_proj = nc.nodusformer.use_attn_out_proj;
       nf.use_det_weights = nc.nodusformer.use_det_weights;

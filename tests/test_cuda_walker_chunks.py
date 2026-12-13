@@ -158,6 +158,10 @@ if __name__ == '__main__':
     check_ekspring_benchmark()
     check_fir_nodusformer_caps()
     for precision in ('F32', 'F64'):
+        # Warp attention with a dense residual, strided GA input and a short final chunk.
+        check('NodusFormer', 10, dict(num_layers=2, num_heads=4, heads_dim=64, qk_dim=8,
+                                       embed_dim=256, mlp_hidden_dims=[256], dense_steps=[1],
+                                       use_layer_norm=True, lowrank_rank=8, determinants=2), precision)
         check('FermiNet', 33, dict(hidden_dims=[(48, 8)], determinants=2), precision)
         check('Psiformer', 33, dict(num_layers=1, num_heads=2, heads_dim=24, mlp_hidden_dims=[48],
                                      determinants=2), precision)

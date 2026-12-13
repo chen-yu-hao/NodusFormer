@@ -11,6 +11,7 @@
 #include "ferminet/core/arena.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/net/nodusformer.hpp"
+#include "ferminet/net/pair_damping.hpp"
 #include "ferminet/ham/ecp.hpp"
 
 using namespace ferminet;
@@ -761,6 +762,8 @@ void test_multiref_upgrades() {
     c.use_det_weights = true;
     c.envelope_sigma_min = 0.05;
     verify_multiref_variant("dense_v_wo_detw_smin_be", be, c, r_be, true, true, true);
+    c.pair_jastrow_cutoff = 2.0;
+    verify_multiref_variant("local_dense_v_be", be, c, r_be, true, true, true);
   }
 
   // (c) hybrid (d=0,1 dense_v; d=2 dense_q) + W_o + det_log_weights + sigma_min + no LN + no NJ!
@@ -882,6 +885,19 @@ void test_multiref_upgrades() {
 }  // namespace
 
 int main() {
+  const PairDamping<double> radial(3.5, 2.0);
+  for (double u : {0.01, 1.0, 3.9}) {
+    const double h = 1e-5;
+    const auto r = radial.eval(0.2, u);
+    const auto left = radial.eval(0.2, u - h);
+    const auto right = radial.eval(0.2, u + h);
+    if (std::abs((right.value - left.value) / (2 * h) - r.first) > 1e-8 ||
+        std::abs((right.first - left.first) / (2 * h) - r.second) > 1e-7) return 1;
+  }
+  for (double u : {4.0, 4.1}) {
+    const auto r = radial.eval(0.2, u);
+    if (r.value != 0.0 || r.first != 0.0 || r.second != 0.0) return 1;
+  }
   // 1. Li (3e open-shell)
   {
     SystemSpec sys;

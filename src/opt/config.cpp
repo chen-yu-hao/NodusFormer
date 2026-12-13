@@ -551,6 +551,9 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (is_nodusformer_cfg) {
     const auto& nf = network.nodusformer;
+    if (!std::isfinite(nf.pair_jastrow_cutoff) || nf.pair_jastrow_cutoff < 0.0) {
+      throw std::invalid_argument("network.nodusformer.pair_jastrow_cutoff must be finite and >= 0");
+    }
     if (!eq_ci(nf.attn_mode, "dense_q") && !eq_ci(nf.attn_mode, "dense_v") &&
         !eq_ci(nf.attn_mode, "hybrid")) {
       throw std::invalid_argument(
@@ -1279,6 +1282,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.nodusformer.pair_jastrow_hidden_dim") cfg.network.nodusformer.pair_jastrow_hidden_dim = as_int();
   else if (key == "network.nodusformer.pair_jastrow_scale") cfg.network.nodusformer.pair_jastrow_scale = as_dbl();
   else if (key == "network.nodusformer.pair_jastrow_r0") cfg.network.nodusformer.pair_jastrow_r0 = as_dbl();
+  else if (key == "network.nodusformer.pair_jastrow_cutoff") cfg.network.nodusformer.pair_jastrow_cutoff = as_dbl();
   else if (key == "network.nodusformer.attn_mode") {
     std::string mode = raw_val;
     std::transform(mode.begin(), mode.end(), mode.begin(),
@@ -1802,6 +1806,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"pair_jastrow_hidden_dim\": " << network.nodusformer.pair_jastrow_hidden_dim
     << ", \"pair_jastrow_scale\": " << network.nodusformer.pair_jastrow_scale
     << ", \"pair_jastrow_r0\": " << network.nodusformer.pair_jastrow_r0
+    << ", \"pair_jastrow_cutoff\": " << network.nodusformer.pair_jastrow_cutoff
     << ", \"attn_mode\": " << json_escape(network.nodusformer.attn_mode)
     << ", \"use_attn_out_proj\": " << (network.nodusformer.use_attn_out_proj ? "true" : "false")
     << ", \"use_det_weights\": " << (network.nodusformer.use_det_weights ? "true" : "false")

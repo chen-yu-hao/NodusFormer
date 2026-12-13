@@ -456,6 +456,10 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
     std::size_t reused_walkers = 0;
     std::size_t replayed_backbones = 0;
     std::size_t refactored_matrices = 0;
+    std::size_t se_rebuilt_walkers = 0;
+    std::size_t se_reused_walkers = 0;
+    std::size_t se_updated_walkers = 0;
+    std::size_t se_fallback_moves = 0;
   };
   CheckpointStats checkpoint_stats() const noexcept { return checkpoint_stats_; }
 
