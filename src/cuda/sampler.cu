@@ -541,23 +541,42 @@ __global__ void wrap_walkers_to_cell_kernel(std::size_t total_elecs,
   walkers_b_x_d[3 * idx + 2] = static_cast<T>(r[2]);
 }
 
+__device__ __forceinline__ double walker_alpha_dev(const double* d_alpha_per_walker,
+                                                   std::size_t b,
+                                                   double default_alpha) {
+  if (d_alpha_per_walker == nullptr) return default_alpha;
+  const double a = d_alpha_per_walker[b];
+  return (isfinite(a) && a > 0.0) ? a : default_alpha;
+}
+
+__device__ __forceinline__ double walker_width_dev(double base_width,
+                                                   const double* d_alpha_per_walker,
+                                                   std::size_t b) {
+  if (d_alpha_per_walker == nullptr) return base_width;
+  const double a = d_alpha_per_walker[b];
+  return (isfinite(a) && a > 0.0) ? (base_width * sqrt(2.0 / a)) : base_width;
+}
+
 template <typename T>
 __global__ void init_lp_from_psi_kernel(std::size_t B,
                                         double sampling_alpha,
+                                        const double* d_alpha_per_walker,
                                         const T* sign_in,
                                         const T* log_abs_in,
                                         double* lp_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B) return;
+  const double alpha_b = walker_alpha_dev(d_alpha_per_walker, b, sampling_alpha);
   const double s = static_cast<double>(sign_in[b]);
   const double la = static_cast<double>(log_abs_in[b]);
-  lp_out[b] = (s == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (sampling_alpha * la);
+  lp_out[b] = (s == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (alpha_b * la);
 }
 
 template <typename T>
 __global__ void propose_rwmh_padded_blocks_kernel(std::size_t B,
                                                   int ne,
                                                   double width,
+                                                  const double* d_alpha_per_walker,
                                                   int legacy_blocks,
                                                   int sub_idx,
                                                   bool pbc_enabled,
@@ -569,6 +588,7 @@ __global__ void propose_rwmh_padded_blocks_kernel(std::size_t B,
                                                   T* R_prop_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B) return;
+  const double w_b = walker_width_dev(width, d_alpha_per_walker, b);
 
   double lat[9] = {0.0}, inv[9] = {0.0};
   if (pbc_enabled) {
@@ -591,7 +611,7 @@ __global__ void propose_rwmh_padded_blocks_kernel(std::size_t B,
   for (int j = 0; j < blk_elems; ++j) {
     const double z = rng.normal();
     if (start_d + j < D) {
-      x2[start_d + j] = static_cast<T>(static_cast<double>(x1[start_d + j]) + width * z);
+      x2[start_d + j] = static_cast<T>(static_cast<double>(x1[start_d + j]) + w_b * z);
     }
   }
   if (pbc_enabled) {
@@ -616,6 +636,7 @@ __global__ void propose_rwmh_substep_1e_kernel(std::size_t B,
                                                int ne,
                                                int natoms,
                                                double width,
+                                               const double* d_alpha_per_walker,
                                                bool legacy_harmonic,
                                                bool sig1_cached,
                                                const std::uint8_t* active_mask_ne,
@@ -668,7 +689,8 @@ __global__ void propose_rwmh_substep_1e_kernel(std::size_t B,
   };
   const bool active = (active_mask_ne == nullptr) || (active_mask_ne[i] != 0);
 
-  double sigma = width;
+  const double w_b = walker_width_dev(width, d_alpha_per_walker, b);
+  double sigma = w_b;
   if (sig1_cached && sig1_b_x_ne_out != nullptr) {
     sigma = sig1_b_x_ne_out[idx];
   } else {
@@ -680,7 +702,7 @@ __global__ void propose_rwmh_substep_1e_kernel(std::size_t B,
                                true, scale_mode, c_core, s_min, s_max, softmin_beta,
                                pbc_enabled, lat, inv);
     }
-    sigma = width * s_i;
+    sigma = w_b * s_i;
     if (sig1_b_x_ne_out != nullptr) sig1_b_x_ne_out[idx] = sigma;
   }
 
@@ -717,6 +739,7 @@ __global__ __launch_bounds__(128) void accept_rwmh_substep_warp_kernel(
     int natoms,
     double width,
     double sampling_alpha,
+    const double* d_alpha_per_walker,
     bool legacy_harmonic,
     bool asymmetric,
     const std::uint8_t* active_mask_ne,
@@ -774,6 +797,9 @@ __global__ __launch_bounds__(128) void accept_rwmh_substep_warp_kernel(
     double* sig1 = (sig1_b_x_ne != nullptr) ? (sig1_b_x_ne + b * static_cast<std::size_t>(ne)) : nullptr;
     double* sig2 = (sig2_scr_opt != nullptr) ? (sig2_scr_opt + b * static_cast<std::size_t>(ne)) : nullptr;
 
+    const double alpha_b = walker_alpha_dev(d_alpha_per_walker, b, sampling_alpha);
+    const double w_b = walker_width_dev(width, d_alpha_per_walker, b);
+
     double lp_1 = 0.0;
     double lp_2 = 0.0;
     int s1_ok_i = 0;
@@ -782,7 +808,7 @@ __global__ __launch_bounds__(128) void accept_rwmh_substep_warp_kernel(
       lp_1 = lp_curr[b];
       const double s2_sign = static_cast<double>(sign_prop[b]);
       const double la_2 = static_cast<double>(log_abs_prop[b]);
-      lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (sampling_alpha * la_2);
+      lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (alpha_b * la_2);
       s1_ok_i = lp_is_safe_dev(lp_1) ? 1 : 0;
       s2_ok_i = lp_is_safe_dev(lp_2) ? 1 : 0;
     }
@@ -813,7 +839,7 @@ __global__ __launch_bounds__(128) void accept_rwmh_substep_warp_kernel(
                                                       true, scale_mode, c_core, s_min, s_max,
                                                       softmin_beta, pbc_enabled, lat, inv);
         const double sig_fwd = sig1[i];
-        const double sig_rev = width * s_rev;
+        const double sig_rev = w_b * s_rev;
         if (iter < 4) sig_rev_reg[iter] = sig_rev;
         else if (sig2 != nullptr) sig2[i] = sig_rev;
 
@@ -974,12 +1000,18 @@ __global__ __launch_bounds__(128) void ghmc_shock_apply_warp_kernel(
 
 __global__ void save_log_psi_prev_from_lp_kernel(std::size_t B,
                                                  double inv_sampling_alpha,
+                                                 const double* d_alpha_per_walker,
                                                  const double* lp_curr,
                                                  double* log_psi_prev_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B) return;
   const double lp = lp_curr[b];
-  log_psi_prev_out[b] = lp_is_safe_dev(lp) ? (inv_sampling_alpha * lp) : (0.0 / 0.0);
+  double inv_a = inv_sampling_alpha;
+  if (d_alpha_per_walker != nullptr) {
+    const double a = d_alpha_per_walker[b];
+    if (isfinite(a) && a > 0.0) inv_a = 1.0 / a;
+  }
+  log_psi_prev_out[b] = lp_is_safe_dev(lp) ? (inv_a * lp) : (0.0 / 0.0);
 }
 
 // =============================================================================
@@ -994,6 +1026,7 @@ __global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
     int natoms,
     double width,
     double sampling_alpha,
+    const double* d_alpha_per_walker,
     bool use_nuclear_scale,
     int scale_mode,
     double c_core,
@@ -1047,6 +1080,8 @@ __global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
   double* sig1 = sig1_out + b * static_cast<std::size_t>(ne);
   double* ds1 = ds1_out + b * static_cast<std::size_t>(D);
 
+  const double alpha_b = walker_alpha_dev(d_alpha_per_walker, b, sampling_alpha);
+  const double w_b = walker_width_dev(width, d_alpha_per_walker, b);
   const bool use_fp = use_nuclear_scale && natoms > 0 && unr_metric_drift && (!is_barker);
   bool f1_ok_lane = true;
   double u2_loc = 0.0;
@@ -1061,13 +1096,13 @@ __global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
     const double s_i = local_scale_and_log_grad_1e_dev(
         r_e, natoms, coords_ptr, extra_ptr, use_smem, use_nuclear_scale, scale_mode, c_core,
         s_min, s_max, softmin_beta, pbc_enabled, lat, inv, use_fp, g_log_s);
-    const double sig_i = width * s_i;
+    const double sig_i = w_b * s_i;
     s1_b[i] = s_i;
     sig1[i] = sig_i;
 
     double raw_f[3];
     for (int k = 0; k < 3; ++k) {
-      const double fv = sampling_alpha * static_cast<double>(g1[3 * i + k]);
+      const double fv = alpha_b * static_cast<double>(g1[3 * i + k]);
       double f_safe = 0.0;
       if (force_elem_is_safe_dev(fv)) {
         f_safe = fv;
@@ -1106,7 +1141,7 @@ __global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
   if (lane == 0) {
     const double s_sign = static_cast<double>(sign_curr[b]);
     const double la = static_cast<double>(log_abs_curr[b]);
-    const double lp = (s_sign == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (sampling_alpha * la);
+    const double lp = (s_sign == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (alpha_b * la);
     lp_out[b] = lp;
     state_ok_out[b] = (lp_is_safe_dev(lp) && f1_ok) ? 1 : 0;
   }
@@ -1307,6 +1342,7 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
     int natoms,
     double width,
     double sampling_alpha,
+    const double* d_alpha_per_walker,
     bool use_nuclear_scale,
     int scale_mode,
     double c_core,
@@ -1388,6 +1424,8 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
     double* ds2 = ds2_b_x_d_scr + b * static_cast<std::size_t>(D);
     double* p_out = (!kIsBarker && use_ghmc) ? (p_out_b_x_d_scr + b * static_cast<std::size_t>(D)) : nullptr;
 
+    const double alpha_b = walker_alpha_dev(d_alpha_per_walker, b, sampling_alpha);
+    const double w_b = walker_width_dev(width, d_alpha_per_walker, b);
     const bool use_fp = (!kIsBarker) && use_nuclear_scale && natoms > 0 && unr_metric_drift;
     bool force2_finite_lane = true;
     double u2_loc = 0.0;
@@ -1405,13 +1443,13 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
                                    c_core, s_min, s_max, softmin_beta, pbc_enabled, lat, inv,
                                    use_fp, g_log_s)
                              : 1.0;
-      const double sig_i = width * s_i;
+      const double sig_i = w_b * s_i;
       s2[i] = s_i;
       sig2[i] = sig_i;
 
       double raw_f[3];
       for (int k = 0; k < 3; ++k) {
-        const double fv = sampling_alpha * static_cast<double>(g2[3 * i + k]);
+        const double fv = alpha_b * static_cast<double>(g2[3 * i + k]);
         if (!force_elem_is_safe_dev(fv)) {
           force2_finite_lane = false;
           raw_f[k] = 0.0;
@@ -1495,7 +1533,7 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
       const bool state_1_ok = (state_ok_curr[b] != 0);
       const double s2_sign = static_cast<double>(sign_prop[b]);
       const double la_2 = static_cast<double>(log_abs_prop[b]);
-      const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (sampling_alpha * la_2);
+      const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (alpha_b * la_2);
       const bool state_2_ok = lp_is_safe_dev(lp_2) && force2_finite;
 
       const double lq_fwd = lq_fwd_in[b];
@@ -1740,6 +1778,7 @@ __global__ void propose_se_1e_kernel(std::size_t B,
                                      int K,
                                      int natoms,
                                      double width,
+                                     const double* d_alpha_per_walker,
                                      bool legacy_harmonic,
                                      bool compute_sig_y,
                                      bool use_nuclear_scale,
@@ -1792,6 +1831,7 @@ __global__ void propose_se_1e_kernel(std::size_t B,
       static_cast<double>(R_curr[off_e + 1]),
       static_cast<double>(R_curr[off_e + 2]),
   };
+  const double w_b = walker_width_dev(width, d_alpha_per_walker, b);
   double s_x = 1.0;
   if (legacy_harmonic && natoms > 0) {
     s_x = legacy_harmonic_scale_1e_dev(r_x, natoms, coords_ptr);
@@ -1800,7 +1840,7 @@ __global__ void propose_se_1e_kernel(std::size_t B,
                              true, scale_mode, c_core, s_min, s_max, softmin_beta,
                              pbc_enabled, lat, inv);
   }
-  const double sig_x = width * s_x;
+  const double sig_x = w_b * s_x;
   if (j == 0) d_sig_x_out[b] = sig_x;
 
   DevPhiloxStream rng(seed, step_tag, b);
@@ -1829,7 +1869,7 @@ __global__ void propose_se_1e_kernel(std::size_t B,
                                true, scale_mode, c_core, s_min, s_max, softmin_beta,
                                pbc_enabled, lat, inv);
     }
-    d_sig_y_out[idx] = width * s_y;
+    d_sig_y_out[idx] = w_b * s_y;
   }
 }
 
@@ -1838,6 +1878,7 @@ __global__ void accept_se_mh_kernel(std::size_t B,
                                     int ne,
                                     int e,
                                     double sampling_alpha,
+                                    const double* d_alpha_per_walker,
                                     bool legacy_harmonic,
                                     bool asymmetric,
                                     bool pbc_enabled,
@@ -1859,10 +1900,11 @@ __global__ void accept_se_mh_kernel(std::size_t B,
   std::uint64_t acc_flag = 0ULL;
 
   if (b < B) {
+    const double alpha_b = walker_alpha_dev(d_alpha_per_walker, b, sampling_alpha);
     const double lp_1 = lp_curr[b];
     const double s2_sign = static_cast<double>(d_sign_cand[b]);
     const double la_2 = static_cast<double>(d_log_abs_cand[b]);
-    const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (sampling_alpha * la_2);
+    const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (alpha_b * la_2);
     const bool state_1_ok = lp_is_safe_dev(lp_1);
     const bool state_2_ok = lp_is_safe_dev(lp_2);
 
@@ -1927,6 +1969,7 @@ __global__ void se_mtm_select_and_propose_rev_kernel(std::size_t B,
                                                      int natoms,
                                                      double width,
                                                      double sampling_alpha,
+                                                     const double* d_alpha_per_walker,
                                                      bool legacy_harmonic,
                                                      bool use_nuclear_scale,
                                                      int scale_mode,
@@ -1982,12 +2025,14 @@ __global__ void se_mtm_select_and_propose_rev_kernel(std::size_t B,
       static_cast<double>(R_curr[off_e + 2]),
   };
 
+  const double alpha_b = walker_alpha_dev(d_alpha_per_walker, b, sampling_alpha);
+  const double w_b = walker_width_dev(width, d_alpha_per_walker, b);
   const std::size_t bk0 = b * static_cast<std::size_t>(K);
   auto eval_lw_y = [&](int j) -> double {
     const std::size_t idx = bk0 + static_cast<std::size_t>(j);
     const double s_j = static_cast<double>(d_sign_cand[idx]);
     const double la_j = static_cast<double>(d_log_abs_cand[idx]);
-    const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (sampling_alpha * la_j);
+    const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (alpha_b * la_j);
     if (!lp_is_safe_dev(lp_j)) return -1.0 / 0.0;
     double diff[3] = {
         r_x[0] - static_cast<double>(d_y_cand[idx * 3 + 0]),
@@ -2027,7 +2072,7 @@ __global__ void se_mtm_select_and_propose_rev_kernel(std::size_t B,
       d_x_star_out[(bkm1 + static_cast<std::size_t>(j)) * 3 + 0] = R_curr[off_e + 0];
       d_x_star_out[(bkm1 + static_cast<std::size_t>(j)) * 3 + 1] = R_curr[off_e + 1];
       d_x_star_out[(bkm1 + static_cast<std::size_t>(j)) * 3 + 2] = R_curr[off_e + 2];
-      d_sig_xstar_out[bkm1 + static_cast<std::size_t>(j)] = width;
+      d_sig_xstar_out[bkm1 + static_cast<std::size_t>(j)] = w_b;
     }
     return;
   }
@@ -2088,7 +2133,7 @@ __global__ void se_mtm_select_and_propose_rev_kernel(std::size_t B,
                                 true, scale_mode, c_core, s_min, s_max, softmin_beta,
                                 pbc_enabled, lat, inv);
     }
-    d_sig_xstar_out[xidx] = width * s_xs;
+    d_sig_xstar_out[xidx] = w_b * s_xs;
   }
 }
 
@@ -2098,6 +2143,7 @@ __global__ void accept_se_mtm_kernel(std::size_t B,
                                      int e,
                                      int K,
                                      double sampling_alpha,
+                                     const double* d_alpha_per_walker,
                                      bool legacy_harmonic,
                                      bool pbc_enabled,
                                      const double* lat_9,
@@ -2144,11 +2190,12 @@ __global__ void accept_se_mtm_kernel(std::size_t B,
         static_cast<double>(d_y_sel[3 * b + 2]),
     };
 
+    const double alpha_b = walker_alpha_dev(d_alpha_per_walker, b, sampling_alpha);
     const double lp_1 = lp_curr[b];
     const bool state_1_ok = lp_is_safe_dev(lp_1);
     const double s_sel = static_cast<double>(d_sign_sel[b]);
     const double la_sel = static_cast<double>(d_log_abs_sel[b]);
-    const double lp_ysel = (s_sel == 0.0 || !isfinite(la_sel)) ? (-1.0 / 0.0) : (sampling_alpha * la_sel);
+    const double lp_ysel = (s_sel == 0.0 || !isfinite(la_sel)) ? (-1.0 / 0.0) : (alpha_b * la_sel);
     const bool sel_safe = lp_is_safe_dev(lp_ysel);
 
     const std::size_t bkm1 = b * static_cast<std::size_t>(K - 1);
@@ -2157,7 +2204,7 @@ __global__ void accept_se_mtm_kernel(std::size_t B,
         const std::size_t idx = bkm1 + static_cast<std::size_t>(j);
         const double s_j = static_cast<double>(d_sign_star[idx]);
         const double la_j = static_cast<double>(d_log_abs_star[idx]);
-        const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (sampling_alpha * la_j);
+        const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (alpha_b * la_j);
         if (!lp_is_safe_dev(lp_j)) return -1.0 / 0.0;
         double diff[3] = {
             y_sel[0] - static_cast<double>(d_x_star[idx * 3 + 0]),
@@ -2372,7 +2419,8 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
                                             bool reuse_cached_psi,
                                             const GpuValGradBatchFn<T>& custom_val_grad_fn,
                                             const GpuSingleElectronBatchFn<T>& se_fn,
-                                            double sampling_alpha) const {
+                                            double sampling_alpha,
+                                            const double* d_alpha_per_walker) const {
   vmc::SamplerDiagnostics diag{};
   if (batch_size == 0 || impl_->ne == 0) return diag;
   const double alpha =
@@ -2432,7 +2480,8 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
   const std::size_t smem_atoms = atom_smem_bytes_smp(impl_->natoms);
 
   init_lp_from_psi_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, alpha, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr);
+      batch_size, alpha, d_alpha_per_walker, state.d_sign.data(), state.d_log_abs.data(),
+      d_lp_curr);
 
   // Moving-node cross-step GHMC momentum shock absorber (zero host sync!)
   if (use_ghmc && state.momentum_valid && !reuse_cached_psi) {
@@ -2504,14 +2553,15 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
       if (opts_.legacy_padded_blocks && scfg.blocks > 1) {
         propose_rwmh_padded_blocks_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-            batch_size, impl_->ne, width, std::max(scfg.blocks, 1), sub,
+            batch_size, impl_->ne, width, d_alpha_per_walker, std::max(scfg.blocks, 1), sub,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             base_seed, sub_tag, d_walkers_b_x_d, d_R_prop);
       } else {
         const bool sig1_cached = can_reuse_sig1 && (sub > 0);
         const std::size_t smem_prop = sig1_cached ? 0ULL : smem_a;
         propose_rwmh_substep_1e_kernel<T><<<e_blocks, kThreads, smem_prop, ctx.stream()>>>(
-            batch_size, impl_->ne, impl_->natoms, width, use_legacy_harmonic, sig1_cached, d_mask,
+            batch_size, impl_->ne, impl_->natoms, width, d_alpha_per_walker, use_legacy_harmonic,
+            sig1_cached, d_mask,
             scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
             scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
@@ -2522,7 +2572,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
       log_psi_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop);
 
       accept_rwmh_substep_warp_kernel<T><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-          batch_size, impl_->ne, impl_->natoms, width, alpha,
+          batch_size, impl_->ne, impl_->natoms, width, alpha, d_alpha_per_walker,
           use_legacy_harmonic, asym, d_mask,
           static_cast<int>(scale_cfg.scale_mode),
           scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
@@ -2598,7 +2648,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
       const std::uint64_t sub_tag = chain_tag * 1048576ULL + static_cast<std::uint64_t>(sub);
 
       propose_se_1e_kernel<T><<<bk_blocks, kThreads, smem_a, ctx.stream()>>>(
-          batch_size, impl_->ne, e, K_try, impl_->natoms, width,
+          batch_size, impl_->ne, e, K_try, impl_->natoms, width, d_alpha_per_walker,
           use_legacy_harmonic, (asym || K_try > 1),
           scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
           scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
@@ -2611,14 +2661,14 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
       if (K_try == 1) {
         accept_se_mh_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-            batch_size, impl_->ne, e, alpha, use_legacy_harmonic, asym,
+            batch_size, impl_->ne, e, alpha, d_alpha_per_walker, use_legacy_harmonic, asym,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             base_seed, sub_tag,
             d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
             d_y_cand, d_sign_cand, d_log_abs_cand, d_sig_x, d_sig_y, d_counter_dst);
       } else {
         se_mtm_select_and_propose_rev_kernel<T><<<w_blocks, kThreads, smem_a, ctx.stream()>>>(
-            batch_size, impl_->ne, e, K_try, impl_->natoms, width, alpha,
+            batch_size, impl_->ne, e, K_try, impl_->natoms, width, alpha, d_alpha_per_walker,
             use_legacy_harmonic, scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
             scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
@@ -2632,7 +2682,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
               d_gw, d_ge, d_gq_rev, d_mg_rev, d_x_star, d_sign_star, d_log_abs_star);
 
         accept_se_mtm_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-            batch_size, impl_->ne, e, K_try, alpha, use_legacy_harmonic,
+            batch_size, impl_->ne, e, K_try, alpha, d_alpha_per_walker, use_legacy_harmonic,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             base_seed, sub_tag,
             d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
@@ -2687,7 +2737,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
     const std::size_t smem_a = eff_scale_.use_nuclear_scale ? smem_atoms : 0ULL;
     init_mala_state_warp_kernel<T><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-        batch_size, impl_->ne, impl_->natoms, width, alpha,
+        batch_size, impl_->ne, impl_->natoms, width, alpha, d_alpha_per_walker,
         eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
         eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
         scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker, eff_metric_drift_,
@@ -2722,7 +2772,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
       if (!scfg.unr_use_barker) {
         accept_mala_substep_warp_kernel<T, false><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-            batch_size, impl_->ne, impl_->natoms, width, alpha,
+            batch_size, impl_->ne, impl_->natoms, width, alpha, d_alpha_per_walker,
             eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
             eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
             scfg.unr_a, scfg.unr_max_global_drift_norm, eff_metric_drift_,
@@ -2738,7 +2788,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             d_counter_dst);
       } else {
         accept_mala_substep_warp_kernel<T, true><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-            batch_size, impl_->ne, impl_->natoms, width, alpha,
+            batch_size, impl_->ne, impl_->natoms, width, alpha, d_alpha_per_walker,
             eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
             eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
             scfg.unr_a, scfg.unr_max_global_drift_norm, eff_metric_drift_,
@@ -2798,7 +2848,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
   if (use_ghmc) {
     save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
-        batch_size, inv_alpha, d_lp_curr, state.d_log_psi_prev.data());
+        batch_size, inv_alpha, d_alpha_per_walker, d_lp_curr, state.d_log_psi_prev.data());
     state.has_prev_log_psi = true;
   }
 

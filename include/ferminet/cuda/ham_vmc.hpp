@@ -321,7 +321,8 @@ class GpuSampler {
                                bool reuse_cached_psi = false,
                                const GpuValGradBatchFn<T>& custom_val_grad_fn = {},
                                const GpuSingleElectronBatchFn<T>& se_fn = {},
-                               double sampling_alpha = 2.0) const;
+                               double sampling_alpha = 2.0,
+                               const double* d_alpha_per_walker = nullptr) const;
 
  private:
   struct Impl;

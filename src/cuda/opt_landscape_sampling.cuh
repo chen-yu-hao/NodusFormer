@@ -65,6 +65,69 @@ void systematic_resample_indices_cuda(CudaContext& ctx,
                                       double u0,
                                       std::size_t* d_indices_out);
 
+/// Telemetry from one Round-2 #R2 parallel-tempering replica-exchange sweep.
+struct PtSwapStats {
+  std::size_t attempted = 0;
+  std::size_t accepted = 0;
+  double accept_rate = 0.0;
+};
+
+/// Round-2 #R2 zero-extra-`log_psi` replica exchange between adjacent temperature rungs
+/// (`parity = 0` pairs `(0<->1, 2<->3, ...)`, `parity = 1` pairs `(1<->2, 3<->4, ...)`),
+/// swapping `(R, sign, log_abs [, grad_r] [, log_psi_prev])` and resampling GHMC momentum on
+/// swapped walkers. Preserves 100% exact detailed balance across all rungs.
+template <typename T>
+PtSwapStats pt_replica_exchange_cuda(CudaContext& ctx,
+                                     std::size_t B,
+                                     std::size_t D,
+                                     int L,
+                                     const double* h_rung_alphas_L,
+                                     int parity,
+                                     std::size_t shift_k,
+                                     std::uint64_t rng_seed,
+                                     std::uint64_t step_tag,
+                                     T* d_R_b_x_d,
+                                     T* d_sign_b,
+                                     T* d_log_abs_b,
+                                     T* d_grad_r_b_x_d = nullptr,
+                                     double* d_log_psi_prev = nullptr,
+                                     double* d_momentum_b_x_d = nullptr);
+
+/// Round-2 #R2 exact inverse-variance stratified Born weights across `L` PT rungs:
+///   - Within each rung `ell`, computes self-normalized importance weights `q_{ell, k}` (exact
+///     uniform `1/M` on cold rung `alpha_0 = 2.0` when on-policy) and `ESS_ell`.
+///   - Combines rungs via `lambda_ell = ESS_ell / sum_j ESS_j` -> `p_{ell, k} = lambda_ell * q_{ell, k}`,
+///     strictly guaranteeing `ESS(p) = sum_ell ESS_ell >= B / L` (when cold rung is finite & on-policy).
+///   - Supports optional off-policy composition (`d_log_abs_ref0 != nullptr`).
+template <typename T>
+ImportanceWeightStats compute_pt_stratified_weights_cuda(
+    CudaContext& ctx,
+    std::size_t B,
+    int L,
+    const double* h_rung_alphas_L,
+    const T* d_log_abs_cur,
+    const T* d_E_L_cur,
+    double pt_logw_clip,
+    T* d_weights_out,
+    double* d_weights_f64_out = nullptr,
+    const T* d_log_abs_ref0 = nullptr,
+    double off_policy_logr_clip = 0.0,
+    const double* d_base_weights_f64 = nullptr,
+    double base_ess_norm = 1.0);
+
+/// Round-2 #R2 subsample rank fix: draws `r_cold = min(max(r/2, 1), M)` strictly unique walkers
+/// uniformly WITHOUT replacement from cold rung 0 (`[0, M)`) + `r - r_cold` importance-resampled
+/// walkers from hot rungs `[M, B)`. Optionally also draws `r_oos` disjoint OOS indices.
+void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
+                                          std::size_t B,
+                                          int L,
+                                          std::size_t r,
+                                          const double* d_weights_f64,
+                                          std::uint64_t rng_seed,
+                                          std::size_t* d_sub_indices_out,
+                                          std::size_t r_oos = 0,
+                                          std::size_t* d_oos_indices_out = nullptr);
+
 #if defined(__CUDACC__)
 
 namespace landscape_kernels {
@@ -577,6 +640,343 @@ __global__ void systematic_resample_search_kernel(std::size_t B,
   indices_out[k] = lo;
 }
 
+// -----------------------------------------------------------------------------
+// Round-2 #R2: Zero-Extra-Eval PT Replica Exchange, Stratified Born & Subsample
+// -----------------------------------------------------------------------------
+
+struct PtAlphas16 {
+  double a[16];
+};
+
+__device__ __forceinline__ std::uint64_t pt_splitmix64_dev(std::uint64_t x) {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ double pt_u01_dev(std::uint64_t bits) {
+  // Open interval (0, 1) with 53-bit precision
+  return (static_cast<double>(bits >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+
+__device__ __forceinline__ std::size_t pt_feistel_perm_dev(std::size_t x,
+                                                           std::size_t M,
+                                                           unsigned int half_bits,
+                                                           std::uint64_t half_mask,
+                                                           std::uint64_t key) {
+  if (M <= 1) return 0;
+  std::uint64_t v = static_cast<std::uint64_t>(x);
+  do {
+    std::uint64_t L = (v >> half_bits) & half_mask;
+    std::uint64_t R = v & half_mask;
+#pragma unroll
+    for (int round = 0; round < 4; ++round) {
+      const std::uint64_t f =
+          pt_splitmix64_dev(R ^ (key + static_cast<std::uint64_t>(round) * 0x9E3779B97F4A7C15ULL)) &
+          half_mask;
+      const std::uint64_t next_R = L ^ f;
+      L = R;
+      R = next_R;
+    }
+    v = (L << half_bits) | R;
+  } while (v >= static_cast<std::uint64_t>(M));
+  return static_cast<std::size_t>(v);
+}
+
+template <typename T>
+__global__ void pt_replica_exchange_kernel(std::size_t M,
+                                           std::size_t D,
+                                           int num_pairs,
+                                           int parity,
+                                           std::size_t shift_k,
+                                           PtAlphas16 alphas,
+                                           std::uint64_t rng_seed,
+                                           std::uint64_t step_tag,
+                                           T* R_b_x_d,
+                                           T* sign_b,
+                                           T* log_abs_b,
+                                           T* grad_r_b_x_d,
+                                           double* log_psi_prev,
+                                           double* momentum_b_x_d,
+                                           unsigned long long* acc_count_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = static_cast<std::size_t>(num_pairs) * M;
+  if (idx >= total) return;
+
+  const int p = static_cast<int>(idx / M);
+  const std::size_t k = idx % M;
+  const int ell = parity + 2 * p;
+  const std::size_t i = static_cast<std::size_t>(ell) * M + k;
+  const std::size_t j = static_cast<std::size_t>(ell + 1) * M + ((k + shift_k) % M);
+
+  const double s_i = static_cast<double>(sign_b[i]);
+  const double la_i = static_cast<double>(log_abs_b[i]);
+  const double s_j = static_cast<double>(sign_b[j]);
+  const double la_j = static_cast<double>(log_abs_b[j]);
+  const bool valid = (s_i != 0.0) && isfinite(la_i) && (s_j != 0.0) && isfinite(la_j);
+
+  const double d_alpha = alphas.a[ell] - alphas.a[ell + 1];
+  const double log_acc = d_alpha * (la_j - la_i);
+
+  const std::uint64_t h0 =
+      pt_splitmix64_dev(rng_seed ^ (step_tag * 0x9E3779B97F4A7C15ULL) ^
+                        (static_cast<std::uint64_t>(idx) * 0xBF58476D1CE4E5B9ULL));
+  const double u = pt_u01_dev(h0);
+  const bool accept = valid && isfinite(log_acc) && (log_acc >= 0.0 || log(u) < log_acc);
+  if (!accept) return;
+
+  T* Ri = R_b_x_d + i * D;
+  T* Rj = R_b_x_d + j * D;
+  for (std::size_t d = 0; d < D; ++d) {
+    const T tmp = Ri[d];
+    Ri[d] = Rj[d];
+    Rj[d] = tmp;
+  }
+  {
+    const T tmp_s = sign_b[i];
+    sign_b[i] = sign_b[j];
+    sign_b[j] = tmp_s;
+    const T tmp_la = log_abs_b[i];
+    log_abs_b[i] = log_abs_b[j];
+    log_abs_b[j] = tmp_la;
+  }
+  if (grad_r_b_x_d != nullptr) {
+    T* gi = grad_r_b_x_d + i * D;
+    T* gj = grad_r_b_x_d + j * D;
+    for (std::size_t d = 0; d < D; ++d) {
+      const T tmp = gi[d];
+      gi[d] = gj[d];
+      gj[d] = tmp;
+    }
+  }
+  if (log_psi_prev != nullptr) {
+    const double tmp_lp = log_psi_prev[i];
+    log_psi_prev[i] = log_psi_prev[j];
+    log_psi_prev[j] = tmp_lp;
+  }
+  if (momentum_b_x_d != nullptr) {
+    // Resample fresh stationary N(0, 1) GHMC momentum on both swapped walkers (exact detailed balance!)
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    double* mi = momentum_b_x_d + i * D;
+    double* mj = momentum_b_x_d + j * D;
+    std::uint64_t st = h0 ^ 0x47484D4353574150ULL;
+    for (std::size_t d = 0; d < D; ++d) {
+      st = pt_splitmix64_dev(st);
+      const double u1 = pt_u01_dev(st);
+      st = pt_splitmix64_dev(st);
+      const double u2 = pt_u01_dev(st);
+      const double r_bm = sqrt(-2.0 * log(u1));
+      const double ang = kTwoPi * u2;
+      mi[d] = r_bm * cos(ang);
+      mj[d] = r_bm * sin(ang);
+    }
+  }
+  atomicAdd(acc_count_out, 1ULL);
+}
+
+template <typename T>
+__global__ void pt_stratified_combine_and_stats_kernel(std::size_t B,
+                                                       std::size_t M,
+                                                       int L,
+                                                       const double* logw_in,
+                                                       const T* E_L_opt,
+                                                       const double* base_w_opt,
+                                                       T* w_t_out,
+                                                       double* w_f64_out,
+                                                       double* stats_9_out) {
+  __shared__ double s_max[16];
+  __shared__ double s_sum[16];
+  __shared__ double s_ess[16];
+  __shared__ double s_lam[16];
+  __shared__ double s_valid;
+  __shared__ double s_mean_e;
+
+  const unsigned int tid = threadIdx.x;
+
+  // 1. Per-rung softmax normalizers & exact within-rung ESS_ell:
+  for (int ell = 0; ell < L; ++ell) {
+    const std::size_t base = static_cast<std::size_t>(ell) * M;
+    double loc_max = -1.0 / 0.0;
+    for (std::size_t k = tid; k < M; k += blockDim.x) {
+      const double lw = logw_in[base + k];
+      if (isfinite(lw)) loc_max = fmax(loc_max, lw);
+    }
+    const double r_max = block_max_f64_ls(loc_max);
+    if (tid == 0u) s_max[ell] = r_max;
+    __syncthreads();
+
+    double loc_sum = 0.0;
+    if (isfinite(s_max[ell])) {
+      for (std::size_t k = tid; k < M; k += blockDim.x) {
+        const double lw = logw_in[base + k];
+        if (isfinite(lw)) loc_sum += exp(lw - s_max[ell]);
+      }
+    }
+    const double r_sum = block_sum_f64_ls(loc_sum);
+    if (tid == 0u) s_sum[ell] = r_sum;
+    __syncthreads();
+
+    double loc_q2 = 0.0;
+    const bool ok_r = isfinite(s_max[ell]) && isfinite(s_sum[ell]) && (s_sum[ell] > 0.0);
+    if (ok_r) {
+      const double inv_s = 1.0 / s_sum[ell];
+      for (std::size_t k = tid; k < M; k += blockDim.x) {
+        const double lw = logw_in[base + k];
+        if (isfinite(lw)) {
+          const double q = exp(lw - s_max[ell]) * inv_s;
+          loc_q2 += q * q;
+        }
+      }
+    }
+    const double r_q2 = block_sum_f64_ls(loc_q2);
+    if (tid == 0u) {
+      s_ess[ell] = (ok_r && r_q2 > 0.0 && isfinite(r_q2)) ? (1.0 / r_q2) : 0.0;
+    }
+    __syncthreads();
+  }
+
+  // 2. Inverse-variance convex combination weights `lambda_ell = ESS_ell / sum_j ESS_j`:
+  if (tid == 0u) {
+    double tot_ess = 0.0;
+    for (int ell = 0; ell < L; ++ell) tot_ess += s_ess[ell];
+    if (tot_ess > 0.0 && isfinite(tot_ess)) {
+      const double inv_e = 1.0 / tot_ess;
+      for (int ell = 0; ell < L; ++ell) s_lam[ell] = s_ess[ell] * inv_e;
+      s_valid = 1.0;
+    } else {
+      for (int ell = 0; ell < L; ++ell) s_lam[ell] = 0.0;
+      s_valid = 0.0;
+    }
+  }
+  __syncthreads();
+
+  const bool valid_w = (s_valid > 0.5);
+  const double inv_B = (B > 0) ? (1.0 / static_cast<double>(B)) : 0.0;
+  const double B_dbl = static_cast<double>(B);
+
+  // 3. Emit exact normalized weights `p_{ell, k} = lambda_ell * q_{ell, k}` & first-pass stats:
+  double loc_p2 = 0.0;
+  double loc_kl = 0.0;
+  double loc_kl_rel = 0.0;
+  double loc_e = 0.0;
+  double loc_bad_e = 0.0;
+  for (std::size_t b = tid; b < B; b += blockDim.x) {
+    double p = inv_B;
+    if (valid_w) {
+      const int ell = static_cast<int>(b / M);
+      const double lw = logw_in[b];
+      if (s_lam[ell] > 0.0 && isfinite(lw) && s_sum[ell] > 0.0) {
+        p = s_lam[ell] * (exp(lw - s_max[ell]) / s_sum[ell]);
+      } else {
+        p = 0.0;
+      }
+    }
+    if (w_t_out != nullptr) w_t_out[b] = static_cast<T>(p);
+    if (w_f64_out != nullptr) w_f64_out[b] = p;
+
+    loc_p2 += p * p;
+    if (p > 0.0) {
+      loc_kl += p * log(B_dbl * p);
+      if (base_w_opt != nullptr) {
+        const double p0 = fmax(base_w_opt[b], 1.0e-300);
+        loc_kl_rel += p * (log(p) - log(p0));
+      }
+      if (E_L_opt != nullptr) {
+        const double ev = static_cast<double>(E_L_opt[b]);
+        if (isfinite(ev)) {
+          loc_e += p * ev;
+        } else {
+          loc_bad_e += 1.0;
+        }
+      }
+    }
+  }
+
+  const double sum_p2 = block_sum_f64_ls(loc_p2);
+  const double sum_kl = block_sum_f64_ls(loc_kl);
+  const double sum_kl_rel = block_sum_f64_ls(loc_kl_rel);
+  const double mean_e = block_sum_f64_ls(loc_e);
+  const double bad_e = block_sum_f64_ls(loc_bad_e);
+  if (tid == 0u) s_mean_e = mean_e;
+  __syncthreads();
+
+  // 4. Second pass: exact weighted variance & IS standard error:
+  double loc_var = 0.0;
+  double loc_se2 = 0.0;
+  if (E_L_opt != nullptr) {
+    const double em = s_mean_e;
+    for (std::size_t b = tid; b < B; b += blockDim.x) {
+      double p = inv_B;
+      if (valid_w) {
+        const int ell = static_cast<int>(b / M);
+        const double lw = logw_in[b];
+        p = (s_lam[ell] > 0.0 && isfinite(lw) && s_sum[ell] > 0.0)
+                ? (s_lam[ell] * (exp(lw - s_max[ell]) / s_sum[ell]))
+                : 0.0;
+      }
+      if (p > 0.0) {
+        const double ev = static_cast<double>(E_L_opt[b]);
+        if (isfinite(ev)) {
+          const double d = ev - em;
+          loc_var += p * d * d;
+          loc_se2 += (p * p) * (d * d);
+        }
+      }
+    }
+  }
+  const double sum_var = block_sum_f64_ls(loc_var);
+  const double sum_se2 = block_sum_f64_ls(loc_se2);
+
+  if (tid == 0u) {
+    stats_9_out[0] = (valid_w && sum_p2 > 0.0) ? (1.0 / (B_dbl * sum_p2)) : 0.0;
+    stats_9_out[1] = fmax(sum_kl, 0.0);
+    stats_9_out[2] = (base_w_opt != nullptr) ? fmax(sum_kl_rel, 0.0) : fmax(sum_kl, 0.0);
+    stats_9_out[3] = mean_e;
+    stats_9_out[4] = fmax(sum_var, 0.0);
+    stats_9_out[5] = sqrt(fmax(sum_se2, 0.0));
+    stats_9_out[6] = valid_w ? 1.0 : 0.0;
+    stats_9_out[7] = bad_e;
+    stats_9_out[8] = 1.0;
+  }
+}
+
+__global__ void pt_cold_unique_indices_kernel(std::size_t M,
+                                              std::size_t start_rank,
+                                              std::size_t count,
+                                              unsigned int half_bits,
+                                              std::uint64_t half_mask,
+                                              std::uint64_t key,
+                                              std::size_t* indices_out) {
+  const std::size_t k = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= count || M == 0) return;
+  const std::size_t rank = (start_rank + k) % M;
+  indices_out[k] = pt_feistel_perm_dev(rank, M, half_bits, half_mask, key);
+}
+
+__global__ void systematic_resample_offset_search_kernel(std::size_t n_hot,
+                                                         std::size_t offset,
+                                                         std::size_t r_hot,
+                                                         const double* cdf_hot,
+                                                         double u0,
+                                                         std::size_t* indices_out) {
+  const std::size_t k = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= r_hot || n_hot == 0) return;
+
+  const double target = (u0 + static_cast<double>(k)) / static_cast<double>(r_hot);
+  std::size_t lo = 0;
+  std::size_t hi = n_hot - 1;
+  while (lo < hi) {
+    const std::size_t mid = lo + ((hi - lo) >> 1);
+    if (cdf_hot[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  indices_out[k] = offset + lo;
+}
+
 }  // namespace landscape_kernels
 
 template <typename T>
@@ -750,6 +1150,243 @@ void systematic_resample_indices_cuda(CudaContext& ctx,
   const unsigned int r_blocks = static_cast<unsigned int>((r + 255) / 256);
   landscape_kernels::systematic_resample_search_kernel<<<r_blocks, 256, 0, ctx.stream()>>>(
       B, r, d_cdf, u_safe, d_indices_out);
+}
+
+template <typename T>
+PtSwapStats pt_replica_exchange_cuda(CudaContext& ctx,
+                                     std::size_t B,
+                                     std::size_t D,
+                                     int L,
+                                     const double* h_rung_alphas_L,
+                                     int parity,
+                                     std::size_t shift_k,
+                                     std::uint64_t rng_seed,
+                                     std::uint64_t step_tag,
+                                     T* d_R_b_x_d,
+                                     T* d_sign_b,
+                                     T* d_log_abs_b,
+                                     T* d_grad_r_b_x_d,
+                                     double* d_log_psi_prev,
+                                     double* d_momentum_b_x_d) {
+  PtSwapStats out{};
+  if (B == 0 || L < 2 || L > 16 || (B % static_cast<std::size_t>(L)) != 0 ||
+      h_rung_alphas_L == nullptr) {
+    return out;
+  }
+  const int p_eff = (L == 2) ? 0 : (parity & 1);
+  const int num_pairs = (L - 1 - p_eff >= 0) ? ((L - 1 - p_eff + 1) / 2) : 0;
+  if (num_pairs <= 0) return out;
+
+  const std::size_t M = B / static_cast<std::size_t>(L);
+  const std::size_t total_swaps = static_cast<std::size_t>(num_pairs) * M;
+  landscape_kernels::PtAlphas16 alphas{};
+  for (int ell = 0; ell < L; ++ell) alphas.a[ell] = h_rung_alphas_L[ell];
+
+  DeviceArenaScope scope(ctx.arena());
+  unsigned long long* d_acc = ctx.arena().alloc_zero<unsigned long long>(1, ctx.stream());
+  constexpr unsigned int kThreads = 256;
+  const unsigned int blocks = static_cast<unsigned int>((total_swaps + kThreads - 1) / kThreads);
+  landscape_kernels::pt_replica_exchange_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
+      M, D, num_pairs, p_eff, shift_k % M, alphas, rng_seed, step_tag, d_R_b_x_d, d_sign_b,
+      d_log_abs_b, d_grad_r_b_x_d, d_log_psi_prev, d_momentum_b_x_d, d_acc);
+
+  unsigned long long h_acc = 0ULL;
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_acc, d_acc, sizeof(unsigned long long),
+                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+  out.attempted = total_swaps;
+  out.accepted = static_cast<std::size_t>(h_acc);
+  out.accept_rate =
+      (total_swaps > 0) ? (static_cast<double>(out.accepted) / static_cast<double>(total_swaps)) : 0.0;
+  return out;
+}
+
+template <typename T>
+ImportanceWeightStats compute_pt_stratified_weights_cuda(
+    CudaContext& ctx,
+    std::size_t B,
+    int L,
+    const double* h_rung_alphas_L,
+    const T* d_log_abs_cur,
+    const T* d_E_L_cur,
+    double pt_logw_clip,
+    T* d_weights_out,
+    double* d_weights_f64_out,
+    const T* d_log_abs_ref0,
+    double off_policy_logr_clip,
+    const double* d_base_weights_f64,
+    double base_ess_norm) {
+  ImportanceWeightStats out{};
+  if (B == 0 || L < 2 || L > 16 || (B % static_cast<std::size_t>(L)) != 0 ||
+      h_rung_alphas_L == nullptr) {
+    return out;
+  }
+  const std::size_t M = B / static_cast<std::size_t>(L);
+  std::size_t m_pow2 = 1;
+  while (m_pow2 < M) m_pow2 <<= 1;
+
+  DeviceArenaScope scope(ctx.arena());
+  double* d_logw = ctx.arena().alloc<double>(B);
+  double* d_move_raw = ctx.arena().alloc<double>(M);
+  double* d_move_sort =
+      (d_log_abs_ref0 != nullptr || pt_logw_clip > 0.0) ? ctx.arena().alloc<double>(m_pow2) : nullptr;
+  double* d_temp_raw = (d_log_abs_ref0 != nullptr) ? ctx.arena().alloc<double>(M) : nullptr;
+  double* d_temp_sort =
+      (d_log_abs_ref0 != nullptr && pt_logw_clip > 0.0) ? ctx.arena().alloc<double>(m_pow2) : nullptr;
+  double* d_meds = ctx.arena().alloc_zero<double>(2, ctx.stream());
+  unsigned int* d_nfins = ctx.arena().alloc_zero<unsigned int>(2, ctx.stream());
+  double* d_stats = ctx.arena().alloc<double>(9);
+
+  constexpr unsigned int kThreads = 256;
+  const unsigned int p2_blocks = static_cast<unsigned int>((m_pow2 + kThreads - 1) / kThreads);
+  const unsigned int m_blocks = static_cast<unsigned int>((M + kThreads - 1) / kThreads);
+
+  for (int ell = 0; ell < L; ++ell) {
+    const std::size_t base = static_cast<std::size_t>(ell) * M;
+    const double delta_alpha = 2.0 - h_rung_alphas_L[ell];
+    const bool has_temp = (std::fabs(delta_alpha) > 1.0e-12);
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_nfins, 0, 2 * sizeof(unsigned int), ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_meds, 0, 2 * sizeof(double), ctx.stream()));
+
+    if (d_log_abs_ref0 == nullptr) {
+      const bool do_clip = has_temp && (pt_logw_clip > 0.0);
+      landscape_kernels::prep_tempered_logw_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
+          M, m_pow2, d_log_abs_cur + base, has_temp ? delta_alpha : 0.0, d_move_raw,
+          do_clip ? d_move_sort : nullptr, d_nfins + 0);
+      if (do_clip) {
+        landscape_kernels::run_bitonic_sort_f64(ctx, d_move_sort, m_pow2);
+        landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
+            d_move_sort, d_nfins + 0, d_meds + 0);
+      }
+      landscape_kernels::clip_and_combine_logw_kernel<<<m_blocks, kThreads, 0, ctx.stream()>>>(
+          M, d_move_raw, do_clip ? (d_meds + 0) : nullptr, do_clip ? pt_logw_clip : 0.0,
+          /*symmetric_clip=*/false, nullptr, nullptr, 0.0, d_logw + base);
+    } else {
+      const bool do_temp_clip = has_temp && (pt_logw_clip > 0.0);
+      landscape_kernels::prep_off_policy_logr_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
+          M, m_pow2, d_log_abs_cur + base, d_log_abs_ref0 + base, delta_alpha, has_temp, d_move_raw,
+          d_move_sort, d_temp_raw, do_temp_clip ? d_temp_sort : nullptr, d_nfins + 0, d_nfins + 1);
+      landscape_kernels::run_bitonic_sort_f64(ctx, d_move_sort, m_pow2);
+      landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
+          d_move_sort, d_nfins + 0, d_meds + 0);
+      if (do_temp_clip) {
+        landscape_kernels::run_bitonic_sort_f64(ctx, d_temp_sort, m_pow2);
+        landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
+            d_temp_sort, d_nfins + 1, d_meds + 1);
+      }
+      landscape_kernels::clip_and_combine_logw_kernel<<<m_blocks, kThreads, 0, ctx.stream()>>>(
+          M, d_move_raw, d_meds + 0, off_policy_logr_clip, /*symmetric_clip=*/true,
+          has_temp ? d_temp_raw : nullptr, do_temp_clip ? (d_meds + 1) : nullptr, pt_logw_clip,
+          d_logw + base);
+    }
+  }
+
+  landscape_kernels::pt_stratified_combine_and_stats_kernel<T><<<1, kThreads, 0, ctx.stream()>>>(
+      B, M, L, d_logw, d_E_L_cur, d_base_weights_f64, d_weights_out, d_weights_f64_out, d_stats);
+
+  double* h_stage = ctx.staging_ptr<double>(9);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+      h_stage, d_stats, 9 * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+
+  out.ess_norm = h_stage[0];
+  out.ess_rel = (d_base_weights_f64 != nullptr && base_ess_norm > 1.0e-12)
+                    ? (h_stage[0] / base_ess_norm)
+                    : h_stage[0];
+  out.kl_div = h_stage[1];
+  out.kl_rel = h_stage[2];
+  out.energy_is = h_stage[3];
+  out.energy_var = h_stage[4];
+  out.energy_se = h_stage[5];
+  out.logw_median = 0.0;
+  out.num_finite = B;
+  const bool valid_w = (h_stage[6] > 0.5);
+  const bool no_bad_e = (h_stage[7] < 0.5);
+  out.finite = valid_w && no_bad_e && std::isfinite(out.ess_norm) && std::isfinite(out.ess_rel) &&
+               std::isfinite(out.kl_div) && std::isfinite(out.kl_rel) &&
+               std::isfinite(out.energy_is) && std::isfinite(out.energy_var) &&
+               std::isfinite(out.energy_se);
+  return out;
+}
+
+void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
+                                          std::size_t B,
+                                          int L,
+                                          std::size_t r,
+                                          const double* d_weights_f64,
+                                          std::uint64_t rng_seed,
+                                          std::size_t* d_sub_indices_out,
+                                          std::size_t r_oos,
+                                          std::size_t* d_oos_indices_out) {
+  if (B == 0 || r == 0 || d_weights_f64 == nullptr || d_sub_indices_out == nullptr) return;
+  const auto mix64 = [](std::uint64_t x) -> std::uint64_t {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+  };
+  const double u0 =
+      (static_cast<double>(mix64(rng_seed ^ 0x55AA33CCULL) >> 11) + 0.5) / 9007199254740992.0;
+
+  if (L < 2 || (B % static_cast<std::size_t>(L)) != 0) {
+    systematic_resample_indices_cuda(ctx, B, r, d_weights_f64, u0, d_sub_indices_out);
+    if (d_oos_indices_out != nullptr && r_oos > 0) {
+      systematic_resample_indices_cuda(ctx, B, r_oos, d_weights_f64, std::fmod(u0 + 0.5, 1.0),
+                                       d_oos_indices_out);
+    }
+    return;
+  }
+
+  const std::size_t M = B / static_cast<std::size_t>(L);
+  const std::size_t n_hot = B - M;
+  const std::size_t r_cold = std::min(M, std::max<std::size_t>(r / 2, 1));
+  const std::size_t r_hot = r - r_cold;
+
+  unsigned int half_bits = 1;
+  while ((1ULL << (2u * half_bits)) < static_cast<std::uint64_t>(M)) ++half_bits;
+  const std::uint64_t half_mask = (1ULL << half_bits) - 1ULL;
+  const std::uint64_t perm_key = mix64(rng_seed ^ 0xC01DCAFE12345678ULL);
+
+  // 1. Strictly unique cold-rung indices `[0, M)` without replacement:
+  if (r_cold > 0) {
+    const unsigned int cb = static_cast<unsigned int>((r_cold + 255) / 256);
+    landscape_kernels::pt_cold_unique_indices_kernel<<<cb, 256, 0, ctx.stream()>>>(
+        M, 0, r_cold, half_bits, half_mask, perm_key, d_sub_indices_out);
+  }
+
+  // 2. Importance-resampled hot-rung indices `[M, B)`:
+  DeviceArenaScope scope(ctx.arena());
+  double* d_cdf_hot = nullptr;
+  const bool need_hot_cdf = (r_hot > 0) || (d_oos_indices_out != nullptr && r_oos > 0);
+  if (need_hot_cdf && n_hot > 0) {
+    d_cdf_hot = ctx.arena().alloc<double>(n_hot);
+    landscape_kernels::build_cdf_f64_kernel<<<1, 256, 0, ctx.stream()>>>(
+        n_hot, d_weights_f64 + M, d_cdf_hot);
+  }
+  if (r_hot > 0 && n_hot > 0) {
+    const double u_safe = std::clamp(u0, 1.0e-9, 1.0 - 1.0e-9);
+    const unsigned int hb = static_cast<unsigned int>((r_hot + 255) / 256);
+    landscape_kernels::systematic_resample_offset_search_kernel<<<hb, 256, 0, ctx.stream()>>>(
+        n_hot, M, r_hot, d_cdf_hot, u_safe, d_sub_indices_out + r_cold);
+  }
+
+  // 3. Optional disjoint OOS indices (remaining unique cold walkers + hot systematic shifted by 0.5):
+  if (d_oos_indices_out != nullptr && r_oos > 0) {
+    const std::size_t rem_cold = (M > r_cold) ? (M - r_cold) : 0;
+    const std::size_t r_oos_cold = std::min(rem_cold, std::max<std::size_t>(r_oos / 2, 1));
+    const std::size_t r_oos_hot = r_oos - r_oos_cold;
+    if (r_oos_cold > 0) {
+      const unsigned int ocb = static_cast<unsigned int>((r_oos_cold + 255) / 256);
+      landscape_kernels::pt_cold_unique_indices_kernel<<<ocb, 256, 0, ctx.stream()>>>(
+          M, r_cold, r_oos_cold, half_bits, half_mask, perm_key, d_oos_indices_out);
+    }
+    if (r_oos_hot > 0 && n_hot > 0) {
+      const double u_oos = std::clamp(std::fmod(u0 + 0.5, 1.0), 1.0e-9, 1.0 - 1.0e-9);
+      const unsigned int ohb = static_cast<unsigned int>((r_oos_hot + 255) / 256);
+      landscape_kernels::systematic_resample_offset_search_kernel<<<ohb, 256, 0, ctx.stream()>>>(
+          n_hot, M, r_oos_hot, d_cdf_hot, u_oos, d_oos_indices_out + r_oos_cold);
+    }
+  }
 }
 
 #endif  // defined(__CUDACC__)

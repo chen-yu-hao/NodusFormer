@@ -68,6 +68,12 @@ struct LandscapeTelemetry {
   std::int64_t total_adaptive_rejuv_triggers = 0;
   double last_ema_energy = 0.0;
   bool has_ema_energy = false;
+  // Round-2 #R2 PT-Tempering telemetry:
+  double pt_gamma = 1.0;
+  double last_pt_swap_rate = 0.0;
+  double pt_min_alpha = 2.0;
+  std::int64_t pt_total_swaps_accepted = 0;
+  std::int64_t pt_total_swaps_attempted = 0;
 };
 
 namespace detail {
@@ -228,7 +234,8 @@ class GpuTrainer {
                        bool should_adapt,
                        bool reuse_cached_psi,
                        double* spin_pmove_out = nullptr,
-                       double sampling_alpha = 2.0);
+                       double sampling_alpha = 2.0,
+                       const double* d_alpha_per_walker = nullptr);
   void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
   void run_pending_restore_warmup();
   void reset_optimizer_velocity();
@@ -383,6 +390,15 @@ class GpuTrainer {
   std::int64_t landscape_horizon_ = 0;
   int pending_extra_mcmc_steps_ = 0;
   bool prev_step_was_tempered_ = false;
+  bool prev_step_was_homotopy_deformed_ = false;
+
+  // Round-2 #R2 PT-Tempering persistent buffers & state:
+  DeviceBuffer<double> d_pt_alphas_f64_;
+  double pt_gamma_ = 1.0;
+  bool prev_step_was_pt_ = false;
+  bool last_pt_active_ = false;
+  int last_pt_rungs_ = 0;
+  std::vector<double> last_pt_rung_alphas_;
 
   std::int64_t t_ = 0;
   int pending_restore_burn_in_ = 0;

@@ -47,8 +47,69 @@ struct OptimizerStepStats {
   double prime_d_eff = 0.0;
   double ms_sr_lambda_bar = 0.0;
   double fs_sgld_radius = 0.0;
+  int r2_history_slots = 0;
+  double r2_cos_ema = 0.0;
+  double r2_r_spike = 1.0;
+  double r2_r_prog = 1.0;
   bool nan_rolled_back = false;
   RncDiagnostics rnc{};
+};
+
+/// Configuration for Round-2 surgical CUDA breakthroughs (all strictly OFF by default -> 100% parity):
+///   #R1. History-EK-SPRING (geodesic-decayed sliding-window QGT) + Rank-1 Mean-Score Gauge Lock
+///   #R2. PT-Tempering (zero-extra-eval multi-rung parallel tempering + stratified Born weights)
+///   #R3. SNR-2Way-TR (two-way fast/slow dual-EMA damping + directional-SNR & OOS trust region)
+struct Round2OptConfig {
+  // #R1: History-EK-SPRING + Rank-1 Mean-Score Gauge Lock
+  int history_len = 0;                ///< 0 = off; >= 1 enables sliding-window History-EK-SPRING
+  double history_gamma = 0.80;        ///< Geometric per-step decay gamma in (0, 1]
+  double history_sigma_fs = 0.12;     ///< Cumulative FS travel decay scale sigma_FS > 0
+  double gauge_weight = 0.0;          ///< Rank-1 mean-score gauge lock weight gamma_gauge (>= 0; 0 = off)
+
+  // #R2: Zero-Extra-Eval Multi-Rung Parallel Tempering + Inverse-Variance Stratified Born
+  int pt_rungs = 0;                   ///< <= 1 disables PT-Tempering; >= 2 splits B into L geometric rungs
+  double pt_gamma_init = 0.90;        ///< Initial geometric rung ratio alpha_l = 2 * gamma^l
+  double pt_gamma_min = 0.70;         ///< Minimum adaptive gamma_pt
+  double pt_target_swap = 0.40;       ///< Target adjacent-rung swap acceptance A_swap^*
+  double pt_ctrl_gain = 0.05;         ///< Feedback controller gain on gamma_pt
+  double pt_anneal_frac = 0.85;       ///< Fraction of horizon before annealing gamma_pt -> 1.0
+  double pt_logw_clip = 6.0;          ///< Median-relative upper log-weight clip on hot rungs (<= 0 disables)
+
+  // #R3: Two-Way Dual-EMA Damping + Directional-SNR Adaptive Trust Region (SNR-2Way-TR)
+  bool two_way_damping = false;       ///< Enable two-way fast/slow dual-EMA damping
+  double damping_min = 1.0e-4;        ///< Lower floor on two-way damping lambda_t
+  double damping_max = 5.0e-2;        ///< Upper ceiling on two-way damping lambda_t
+  bool snr_trust_region = false;      ///< Enable directional-persistence SNR + OOS adaptive nc_t
+  double nc_min = 2.0e-4;             ///< Lower bound on SNR trust-region norm_constraint
+  double nc_max = 4.0e-3;             ///< Upper bound on SNR trust-region norm_constraint
+  double snr_c_lo = 0.05;             ///< Lower cosine persistence threshold
+  double snr_c_hi = 0.60;             ///< Upper cosine persistence threshold
+  double snr_oos_cap = 2.0;           ///< OOS distortion ratio triggering 0.85 contraction
+  double snr_polish_frac = 0.20;      ///< Final cosine-cap polish fraction down to nc_min
+  int snr_warmup_steps = 5;           ///< Warmup steps before anchoring v_0 for two-way damping
+  std::int64_t total_iterations = 0;  ///< Schedule horizon (<= 0 auto-resolved from optim.iterations / run)
+
+  bool history_active() const noexcept { return history_len > 0 || gauge_weight > 0.0; }
+  bool pt_active() const noexcept { return pt_rungs >= 2; }
+  bool any_enabled() const noexcept {
+    return history_active() || pt_active() || two_way_damping || snr_trust_region;
+  }
+};
+
+/// Persistent state for #R3 Two-Way Dual-EMA Damping & Directional-SNR Adaptive Trust Region.
+struct Round2AdaptiveState {
+  double v_fast = 0.0;
+  double v_slow = 0.0;
+  double v_0 = 0.0;
+  int var_steps = 0;
+  double last_r_spike = 1.0;
+  double last_r_prog = 1.0;
+  bool initialized = false;
+
+  double cos_ema = 0.0;
+  bool cos_initialized = false;
+  double nc_dyn = 0.0;
+  bool nc_initialized = false;
 };
 
 /// Configuration for orthogonal zero-extra-E_L-cost robust/adaptive SR breakthroughs
@@ -543,6 +604,7 @@ struct SpringConfig {
 
   RncConfig rnc{};
   RobustOptConfig robust{};
+  Round2OptConfig round2{};
 };
 
 struct SpringState {
@@ -782,6 +844,7 @@ struct EkSpringConfig {
   std::int64_t geodesic_warmup_steps = 100;
   RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
   RobustOptConfig robust{};
+  Round2OptConfig round2{};
 };
 
 struct EkSpringState {

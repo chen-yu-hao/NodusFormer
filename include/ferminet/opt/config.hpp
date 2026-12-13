@@ -431,6 +431,7 @@ struct OptimConfig {
   EkSpringConfig ekspring{};
   AdamEkSpringConfig adam_ekspring{};
   RobustOptConfig robust{};
+  Round2OptConfig round2{};
   SecondOrderConfig second_order{};
   WqmcConfig wqmc{};
   VmcOverlapConfig vmc_overlap{};

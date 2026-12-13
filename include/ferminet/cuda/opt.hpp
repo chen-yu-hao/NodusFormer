@@ -44,6 +44,31 @@ struct SecondOrderCandidateOut {
   bool valid = false;
 };
 
+/// Round-2 #R1 pure host helper: geodesic-decayed history slot weights (sum == 1.0 strictly).
+std::vector<double> compute_history_geodesic_weights_host(std::size_t H_cur,
+                                                          const double* cum_fs_ages,
+                                                          double gamma,
+                                                          double sigma_fs);
+
+/// Round-2 #R3 pure host helper: two-way fast/slow dual-EMA damping.
+double eval_two_way_damping_host(double lambda_0,
+                                 double energy_var,
+                                 const ferminet::opt::Round2OptConfig& r2,
+                                 ferminet::opt::Round2AdaptiveState& st) noexcept;
+
+/// Round-2 #R3 pure host helper: directional-SNR adaptive trust-region `nc_t`.
+double eval_snr_trust_region_nc_host(std::int64_t step,
+                                     double base_nc,
+                                     const ferminet::opt::Round2OptConfig& r2,
+                                     ferminet::opt::Round2AdaptiveState& st) noexcept;
+
+/// Round-2 #R3 pure host helper: update directional-SNR trust-region EMA state.
+void update_snr_trust_region_host(double cos_t,
+                                  double kappa_oos,
+                                  double r_spike,
+                                  const ferminet::opt::Round2OptConfig& r2,
+                                  ferminet::opt::Round2AdaptiveState& st) noexcept;
+
 // =============================================================================
 // 1. VRAM-Resident GPU Adam & LAMB Optimizers (`T = float` & `double`)
 // =============================================================================
@@ -579,7 +604,15 @@ class GpuSpringOptimizer {
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
   void set_total_iterations(std::int64_t total_iters) noexcept {
     cfg_.robust.total_iterations = total_iters;
+    cfg_.round2.total_iterations = total_iters;
   }
+  void reanchor_two_way_damping() noexcept {
+    if (r2_state_.initialized) {
+      r2_state_.v_0 = std::max(r2_state_.v_slow, 1.0e-30);
+      r2_state_.var_steps = std::max(1, cfg_.round2.snr_warmup_steps);
+    }
+  }
+  const ferminet::opt::Round2AdaptiveState& round2_state() const noexcept { return r2_state_; }
   void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
   const ferminet::opt::SpringConfig& config() const noexcept { return cfg_; }
@@ -606,7 +639,13 @@ class GpuSpringOptimizer {
   double current_base_nc() const noexcept { return cfg_.norm_constraint; }
   double current_base_damping(double gram_trace_mean = 0.0, double variance = 0.0) const noexcept {
     auto av = adaptive_var_;
-    return ferminet::opt::compute_damping(cfg_.damping, step_, gram_trace_mean, variance, &av);
+    const double base =
+        ferminet::opt::compute_damping(cfg_.damping, step_, gram_trace_mean, variance, &av);
+    if (cfg_.round2.two_way_damping && variance > 0.0) {
+      auto r2s = r2_state_;
+      return eval_two_way_damping_host(base, variance, cfg_.round2, r2s);
+    }
+    return base;
   }
 
   /// Prepare SPRING preconditioner, overwrite `d_O_inout` with `O_tilde`, eigendecompose `G_c` ONCE,
@@ -679,6 +718,7 @@ class GpuSpringOptimizer {
   std::size_t num_params_ = 0;
   bool initialized_ = false;
   ferminet::opt::AdaptiveVarState adaptive_var_{};
+  ferminet::opt::Round2AdaptiveState r2_state_{};
   double prime_mu_ = -1.0;
   double pending_prime_mu_ = -1.0;
   bool has_pending_prime_mu_ = false;
@@ -908,7 +948,21 @@ class GpuEkSpringOptimizer {
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
   void set_total_iterations(std::int64_t total_iters) noexcept {
     cfg_.robust.total_iterations = total_iters;
+    cfg_.round2.total_iterations = total_iters;
   }
+  void flush_history() noexcept {
+    hist_head_ = 0;
+    hist_count_ = 0;
+    hist_slot_fs_.clear();
+  }
+  std::size_t history_slot_count() const noexcept { return hist_count_; }
+  void reanchor_two_way_damping() noexcept {
+    if (r2_state_.initialized) {
+      r2_state_.v_0 = std::max(r2_state_.v_slow, 1.0e-30);
+      r2_state_.var_steps = std::max(1, cfg_.round2.snr_warmup_steps);
+    }
+  }
+  const ferminet::opt::Round2AdaptiveState& round2_state() const noexcept { return r2_state_; }
   void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
   const ferminet::opt::EkSpringConfig& config() const noexcept { return cfg_; }
@@ -962,10 +1016,23 @@ class GpuEkSpringOptimizer {
         ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
     return cfg_.lr.eval(step_) * cfg_.step_scale * sgdr.lr_mult;
   }
-  double current_base_nc() const noexcept { return cfg_.norm_anneal.eval(step_); }
+  double current_base_nc() const noexcept {
+    const double base = cfg_.norm_anneal.eval(step_);
+    if (cfg_.round2.snr_trust_region) {
+      auto r2s = r2_state_;
+      return eval_snr_trust_region_nc_host(step_, base, cfg_.round2, r2s);
+    }
+    return base;
+  }
   double current_base_damping(double clipped_variance = 0.0) const noexcept {
     auto av = adaptive_var_;
-    return ferminet::opt::compute_damping(cfg_.damping, step_, 0.0, clipped_variance, &av);
+    const double base =
+        ferminet::opt::compute_damping(cfg_.damping, step_, 0.0, clipped_variance, &av);
+    if (cfg_.round2.two_way_damping && clipped_variance > 0.0) {
+      auto r2s = r2_state_;
+      return eval_two_way_damping_host(base, clipped_variance, cfg_.round2, r2s);
+    }
+    return base;
   }
 
   /// Project subsample scores into Kronecker eigenbasis ONCE and generate `specs.size()` multi-damping
@@ -1036,6 +1103,17 @@ class GpuEkSpringOptimizer {
   // Optional CS-LM-TR dynamic overrides (`<= 0` = disabled):
   double damping_override_ = -1.0;
   double nc_override_ = -1.0;
+
+  // Round-2 #R1 sliding-window history-QGT ring buffer (unwhitened centered eigenbasis projections):
+  DeviceBuffer<T> d_hist_U_;
+  std::size_t hist_cap_slots_ = 0;
+  std::size_t hist_slot_r_ = 0;
+  std::size_t hist_head_ = 0;
+  std::size_t hist_count_ = 0;
+  std::vector<double> hist_slot_fs_;
+
+  // Round-2 #R3 two-way damping & directional-SNR trust region state:
+  ferminet::opt::Round2AdaptiveState r2_state_{};
 };
 
 /// Compute `B`-walker energy Huber-IRLS weights on device (for EK-SPRING full-batch

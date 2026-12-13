@@ -1128,9 +1128,10 @@ void GpuTrainer<T>::build_optimizer() {
        opt_type_ == "adam_ekspring") &&
       oc.ekspring.use_geodesic &&
       (oc.ekspring.geodesic_guard.min_ess > 0.0 || oc.ekspring.geodesic_guard.max_defect > 0.0);
+  const auto& r2cfg = oc.round2;
   const bool need_landscape_log_abs =
       (cfg_.system.states < 2) && !spinor_wf_ &&
-      (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1 ||
+      (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1 || r2cfg.pt_active() ||
        (oc.ema_decay > 0.0 && lcfg.ema_eval_every > 0));
   const bool use_second_order =
       (cfg_.system.states < 2) && !spinor_wf_ && !anchor_eval_ && !maxmin_eval_ && !overlap_eval_ &&
@@ -1149,18 +1150,35 @@ void GpuTrainer<T>::build_optimizer() {
           ? std::clamp(lcfg.alpha_init, lcfg.alpha_min, 2.0)
           : 2.0;
   landscape_telemetry_.last_mcmc_alpha = 2.0;
+  landscape_telemetry_.pt_gamma =
+      (r2cfg.pt_active() && opt_type_ != "none")
+          ? std::clamp(r2cfg.pt_gamma_init, r2cfg.pt_gamma_min, 0.995)
+          : 1.0;
+  landscape_telemetry_.pt_min_alpha =
+      (r2cfg.pt_active() && opt_type_ != "none")
+          ? (2.0 * std::pow(landscape_telemetry_.pt_gamma, r2cfg.pt_rungs - 1))
+          : 2.0;
   landscape_horizon_ = std::max<std::int64_t>(oc.iterations, 1);
   pending_extra_mcmc_steps_ = 0;
   prev_step_was_tempered_ = false;
+  prev_step_was_homotopy_deformed_ = false;
+  pt_gamma_ = landscape_telemetry_.pt_gamma;
+  prev_step_was_pt_ = false;
+  last_pt_active_ = false;
+  last_pt_rungs_ = 0;
+  last_pt_rung_alphas_.clear();
   if (!spinor_wf_ && (cfg_.system.states < 2)) {
-    if (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1) {
+    if (lcfg.tempered_mcmc || lcfg.off_policy_steps > 1 || r2cfg.pt_active()) {
       d_is_weights_.resize(B, false, ctx_.stream());
       d_is_weights_f64_.resize(B, false, ctx_.stream());
+    }
+    if (r2cfg.pt_active()) {
+      d_pt_alphas_f64_.resize(B, false, ctx_.stream());
     }
     if (lcfg.off_policy_steps > 1) {
       d_op_log_abs0_.resize(B, false, ctx_.stream());
       if (P > 0) d_op_prev_params_.resize(P, false, ctx_.stream());
-      if (lcfg.tempered_mcmc) {
+      if (lcfg.tempered_mcmc || r2cfg.pt_active()) {
         d_is_base_weights_f64_.resize(B, false, ctx_.stream());
       }
     }
@@ -1745,7 +1763,8 @@ double GpuTrainer<T>::run_mcmc_step(std::uint64_t step_idx,
                                     bool should_adapt,
                                     bool reuse_cached_psi,
                                     double* spin_pmove_out,
-                                    double sampling_alpha) {
+                                    double sampling_alpha,
+                                    const double* d_alpha_per_walker) {
   if (spin_pmove_out != nullptr) *spin_pmove_out = 0.0;
   if (spinor_wf_ && spinor_sampler_) {
     const std::size_t B = cfg_.batch_size;
@@ -1765,7 +1784,7 @@ double GpuTrainer<T>::run_mcmc_step(std::uint64_t step_idx,
   const vmc::SamplerDiagnostics d =
       sampler_->step(ctx_, cfg_.batch_size, d_R_.data(), sampler_state_, log_psi_fn_, jet_fn_,
                      opts_.seed, step_idx, should_adapt, reuse_cached_psi, val_grad_fn_, se_fn_,
-                     alpha);
+                     alpha, d_alpha_per_walker);
   landscape_telemetry_.last_mcmc_alpha = alpha;
   return d.pmove;
 }
@@ -2183,6 +2202,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
   const std::size_t P = wf_->num_params();
 
   const auto& lcfg = cfg_.optim.landscape;
+  const auto& r2cfg = cfg_.optim.round2;
   const bool allow_landscape =
       !spinor_wf_ && (cfg_.system.states < 2) && !overlap_eval_ && !anchor_eval_ &&
       !maxmin_eval_ && (opt_type_ != "none");
@@ -2210,22 +2230,104 @@ train::TrainStepStats GpuTrainer<T>::step() {
     }
   }
 
-  // 1. VRAM-resident MCMC sweep (with optional tempered-Born alpha_t & FS-coupled rejuvenation):
+  // Round-2 #R2 Multi-Rung Parallel Tempering setup (`alpha_ell = 2.0 * gamma_t^ell`, alpha_0 = 2.0):
+  const int pt_L = (allow_landscape && r2cfg.pt_active() &&
+                    (B % static_cast<std::size_t>(r2cfg.pt_rungs) == 0))
+                       ? r2cfg.pt_rungs
+                       : 0;
+  bool pt_in_ctrl_window = false;
+  bool pt_active_this_step = false;
+  double pt_gamma_t = 1.0;
+  std::vector<double> h_pt_rung_alphas;
+  if (pt_L >= 2) {
+    const std::int64_t T_tot = std::max<std::int64_t>(landscape_horizon_, 1);
+    const std::int64_t T_anneal = static_cast<std::int64_t>(
+        std::floor(r2cfg.pt_anneal_frac * static_cast<double>(T_tot)));
+    if (T_anneal > 0 && t_ < T_anneal) {
+      pt_in_ctrl_window = true;
+      pt_gamma_t = std::clamp(pt_gamma_, r2cfg.pt_gamma_min, 0.995);
+      pt_active_this_step = (pt_gamma_t < 1.0 - 1.0e-12);
+    } else if (r2cfg.pt_anneal_frac < 1.0) {
+      const double span = std::max<double>(static_cast<double>(T_tot - T_anneal), 1.0);
+      const double tau = std::clamp(static_cast<double>(t_ - T_anneal) / span, 0.0, 1.0);
+      if (tau < 0.8) {
+        constexpr double kPi = 3.14159265358979323846;
+        const double g0 = std::clamp(pt_gamma_, r2cfg.pt_gamma_min, 0.995);
+        pt_gamma_t = g0 + (1.0 - g0) * 0.5 * (1.0 - std::cos(kPi * (tau / 0.8)));
+        pt_active_this_step = (pt_gamma_t < 1.0 - 1.0e-6);
+      } else {
+        pt_gamma_t = 1.0;
+        pt_active_this_step = false;
+      }
+    }
+    if (pt_active_this_step) {
+      h_pt_rung_alphas.resize(static_cast<std::size_t>(pt_L), 2.0);
+      const std::size_t M = B / static_cast<std::size_t>(pt_L);
+      std::vector<double> h_walker_alphas(B, 2.0);
+      double gp = 1.0;
+      for (int ell = 0; ell < pt_L; ++ell) {
+        h_pt_rung_alphas[static_cast<std::size_t>(ell)] = 2.0 * gp;
+        std::fill(h_walker_alphas.begin() + static_cast<std::ptrdiff_t>(ell * M),
+                  h_walker_alphas.begin() + static_cast<std::ptrdiff_t>((ell + 1) * M), 2.0 * gp);
+        gp *= pt_gamma_t;
+      }
+      if (d_pt_alphas_f64_.size() != B) d_pt_alphas_f64_.resize(B, false, ctx_.stream());
+      d_pt_alphas_f64_.upload(h_walker_alphas.data(), B, ctx_.stream());
+    }
+  }
+
+  // 1. VRAM-resident MCMC sweep (with optional tempered-Born / PT-Tempering & FS-coupled rejuvenation):
   const auto t_m0 = Clock::now();
   double spin_pmove = 0.0;
+  const double* d_pt_alpha_ptr = pt_active_this_step ? d_pt_alphas_f64_.data() : nullptr;
   const double pmove = run_mcmc_step(
-      step_idx, /*should_adapt=*/true, sampler_state_.cache_valid, &spin_pmove, alpha_t);
+      step_idx, /*should_adapt=*/true, sampler_state_.cache_valid, &spin_pmove, alpha_t,
+      d_pt_alpha_ptr);
   int extra_rejuv = allow_landscape ? pending_extra_mcmc_steps_ : 0;
   pending_extra_mcmc_steps_ = 0;
-  if (allow_landscape && prev_step_was_tempered_ && !tempered_active_this_step) {
-    // Re-equilibrate onto exact Born |Psi|^2 when transitioning out of tempered sampling:
+  if (allow_landscape && ((prev_step_was_tempered_ && !tempered_active_this_step) ||
+                          (prev_step_was_pt_ && !pt_active_this_step))) {
+    // Re-equilibrate onto exact Born |Psi|^2 when transitioning out of tempered / PT sampling:
     extra_rejuv = std::max(extra_rejuv, 1);
   }
   prev_step_was_tempered_ = tempered_active_this_step;
+  prev_step_was_pt_ = pt_active_this_step;
   for (int rx = 0; rx < extra_rejuv; ++rx) {
     run_mcmc_step(step_idx ^ (0x9E3779B97F4A7C15ULL + static_cast<std::uint64_t>(rx + 1)),
-                  /*should_adapt=*/false, /*reuse_cached_psi=*/true, nullptr, alpha_t);
+                  /*should_adapt=*/false, /*reuse_cached_psi=*/true, nullptr, alpha_t,
+                  d_pt_alpha_ptr);
   }
+  // Zero-extra-`log_psi` replica exchange across adjacent PT rungs (using cached `sampler_state_`):
+  if (pt_active_this_step && sampler_state_.cache_valid) {
+    const std::size_t M = B / static_cast<std::size_t>(pt_L);
+    core::PCG64 pt_rng = core::PCG64::for_walker(opts_.seed ^ 0x50545357ULL, step_idx, 0);
+    const std::size_t shift_k = static_cast<std::size_t>(pt_rng.bounded_u64(M));
+    const int parity = (pt_L == 2) ? 0 : static_cast<int>(step_idx & 1ULL);
+    const detail::PtSwapStats sw = detail::pt_replica_exchange_cuda<T>(
+        ctx_, B, sample_coord_dim_, pt_L, h_pt_rung_alphas.data(), parity, shift_k,
+        opts_.seed ^ 0x50544558ULL, step_idx, d_R_.data(), sampler_state_.d_sign.data(),
+        sampler_state_.d_log_abs.data(),
+        sampler_state_.grad_cache_valid ? sampler_state_.d_grad_r.data() : nullptr,
+        sampler_state_.has_prev_log_psi ? sampler_state_.d_log_psi_prev.data() : nullptr,
+        sampler_state_.momentum_valid ? sampler_state_.d_momentum.data() : nullptr);
+    landscape_telemetry_.pt_gamma = pt_gamma_t;
+    landscape_telemetry_.pt_min_alpha = h_pt_rung_alphas.back();
+    landscape_telemetry_.last_pt_swap_rate = sw.accept_rate;
+    landscape_telemetry_.pt_total_swaps_attempted += static_cast<std::int64_t>(sw.attempted);
+    landscape_telemetry_.pt_total_swaps_accepted += static_cast<std::int64_t>(sw.accepted);
+    if (pt_in_ctrl_window && sw.attempted > 0) {
+      pt_gamma_ = std::clamp(
+          pt_gamma_ + r2cfg.pt_ctrl_gain * (r2cfg.pt_target_swap - sw.accept_rate),
+          r2cfg.pt_gamma_min, 0.995);
+    }
+  } else {
+    landscape_telemetry_.pt_gamma = 1.0;
+    landscape_telemetry_.pt_min_alpha = 2.0;
+    landscape_telemetry_.last_pt_swap_rate = 0.0;
+  }
+  last_pt_active_ = pt_active_this_step;
+  last_pt_rungs_ = pt_active_this_step ? pt_L : 0;
+  last_pt_rung_alphas_ = pt_active_this_step ? h_pt_rung_alphas : std::vector<double>{};
   if (spinor_wf_) ctx_.synchronize();
   const double mcmc_ms = ms_since(t_m0);
 
@@ -2443,6 +2545,15 @@ train::TrainStepStats GpuTrainer<T>::step() {
       landscape_telemetry_.last_vee_scale = 1.0;
       landscape_telemetry_.last_vee_soft_eps = 0.0;
     }
+    // Round-2 #R3: re-anchor two-way dual-EMA damping baseline `v_0` on homotopy completion:
+    {
+      const bool deformed_now = homotopy_deformed_at_step(t_);
+      if (prev_step_was_homotopy_deformed_ && !deformed_now) {
+        if (spring_) spring_->reanchor_two_way_damping();
+        if (ekspring_) ekspring_->reanchor_two_way_damping();
+      }
+      prev_step_was_homotopy_deformed_ = deformed_now;
+    }
 
     // 2B+3B. VRAM-resident Local Energy + Optional Tempered-Born / Off-Policy Multi-Step Inner Loop:
     const bool single_state = (cfg_.system.states < 2);
@@ -2456,7 +2567,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
         (ekspring_->config().geodesic_guard.min_ess > 0.0 ||
          ekspring_->config().geodesic_guard.max_defect > 0.0);
     const bool need_landscape_log_abs =
-        single_state && (tempered_active_this_step || K_inner > 1 ||
+        single_state && (tempered_active_this_step || pt_active_this_step || K_inner > 1 ||
                          (cfg_.optim.ema_decay > 0.0 && lcfg.ema_eval_every > 0));
     if ((need_landscape_log_abs || second_order_ != nullptr) && d_log_abs_.size() < B) {
       d_log_abs_.resize(B, false, ctx_.stream());
@@ -2496,7 +2607,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
     ferminet::opt::OptimizerStepStats prev_good_opt{};
     int executed_inner_steps = 0;
 
-    if (!tempered_active_this_step) {
+    if (!tempered_active_this_step && !pt_active_this_step) {
       landscape_telemetry_.last_is_ess_norm = 1.0;
       landscape_telemetry_.last_is_kl = 0.0;
     }
@@ -2577,7 +2688,27 @@ train::TrainStepStats GpuTrainer<T>::step() {
         if (need_landscape_log_abs) {
           ema_sampling_log_abs = (K_inner > 1) ? d_op_log_abs0_.data() : d_log_abs_.data();
         }
-        if (tempered_active_this_step) {
+        if (pt_active_this_step) {
+          if (d_is_weights_.size() < B) d_is_weights_.resize(B, false, ctx_.stream());
+          if (d_is_weights_f64_.size() < B) d_is_weights_f64_.resize(B, false, ctx_.stream());
+          const detail::ImportanceWeightStats is_stats =
+              detail::compute_pt_stratified_weights_cuda<T>(
+                  ctx_, B, pt_L, h_pt_rung_alphas.data(), d_log_abs_.data(), d_opt_energy,
+                  r2cfg.pt_logw_clip, d_is_weights_.data(), d_is_weights_f64_.data());
+          use_is_weights = true;
+          base_ess_norm = is_stats.ess_norm;
+          prev_energy_is = is_stats.energy_is;
+          landscape_telemetry_.last_is_ess_norm = is_stats.ess_norm;
+          landscape_telemetry_.last_is_kl = is_stats.kl_div;
+          if (K_inner > 1) {
+            if (d_is_base_weights_f64_.size() < B) {
+              d_is_base_weights_f64_.resize(B, false, ctx_.stream());
+            }
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+                d_is_base_weights_f64_.data(), d_is_weights_f64_.data(), B * sizeof(double),
+                cudaMemcpyDeviceToDevice, ctx_.stream()));
+          }
+        } else if (tempered_active_this_step) {
           if (d_is_weights_.size() < B) d_is_weights_.resize(B, false, ctx_.stream());
           if (d_is_weights_f64_.size() < B) d_is_weights_f64_.resize(B, false, ctx_.stream());
           const detail::ImportanceWeightStats is_stats =
@@ -2612,11 +2743,17 @@ train::TrainStepStats GpuTrainer<T>::step() {
         if (d_is_weights_.size() < B) d_is_weights_.resize(B, false, ctx_.stream());
         if (d_is_weights_f64_.size() < B) d_is_weights_f64_.resize(B, false, ctx_.stream());
         const detail::ImportanceWeightStats op_stats =
-            detail::compute_off_policy_weights_cuda<T>(
-                ctx_, B, d_log_abs_.data(), d_op_log_abs0_.data(), d_opt_energy, alpha_t,
-                lcfg.off_policy_logr_clip, lcfg.logw_clip,
-                tempered_active_this_step ? d_is_base_weights_f64_.data() : nullptr,
-                base_ess_norm, d_is_weights_.data(), d_is_weights_f64_.data());
+            pt_active_this_step
+                ? detail::compute_pt_stratified_weights_cuda<T>(
+                      ctx_, B, pt_L, h_pt_rung_alphas.data(), d_log_abs_.data(), d_opt_energy,
+                      r2cfg.pt_logw_clip, d_is_weights_.data(), d_is_weights_f64_.data(),
+                      d_op_log_abs0_.data(), lcfg.off_policy_logr_clip,
+                      d_is_base_weights_f64_.data(), base_ess_norm)
+                : detail::compute_off_policy_weights_cuda<T>(
+                      ctx_, B, d_log_abs_.data(), d_op_log_abs0_.data(), d_opt_energy, alpha_t,
+                      lcfg.off_policy_logr_clip, lcfg.logw_clip,
+                      tempered_active_this_step ? d_is_base_weights_f64_.data() : nullptr,
+                      base_ess_norm, d_is_weights_.data(), d_is_weights_f64_.data());
         total_energy_ms += ms_since(t_e0);
 
         const bool non_finite = !op_stats.finite;
@@ -3016,8 +3153,13 @@ train::TrainStepStats GpuTrainer<T>::step() {
                                      nullptr, need_cov ? &kfac_stats_ : nullptr);
           core::PCG64 sub_rng = core::PCG64::for_walker(
               opts_.seed + step_idx, static_cast<std::uint64_t>(kspring_->step_count()), 0x15F5ULL);
-          detail::systematic_resample_indices_cuda(
-              ctx_, B, r, d_is_weights_f64_.data(), sub_rng.uniform_01(), d_sub_idx_.data());
+          if (pt_active_this_step) {
+            detail::pt_stratified_subsample_indices_cuda(
+                ctx_, B, pt_L, r, d_is_weights_f64_.data(), sub_rng.next_u64(), d_sub_idx_.data());
+          } else {
+            detail::systematic_resample_indices_cuda(
+                ctx_, B, r, d_is_weights_f64_.data(), sub_rng.uniform_01(), d_sub_idx_.data());
+          }
           detail::gather_walker_rows_cuda<T>(ctx_, r, D, d_R_.data(), d_sub_idx_.data(), d_sub_R_.data());
           wf_->eval_param_grad_batch(ctx_, r, d_sub_R_.data(), nullptr, nullptr, d_sub_O_.data());
         } else if (r >= B) {
@@ -3102,20 +3244,30 @@ train::TrainStepStats GpuTrainer<T>::step() {
                                      nullptr, need_cov ? &kfac_stats_ : nullptr);
           core::PCG64 sub_rng = core::PCG64::for_walker(
               base_seed, static_cast<std::uint64_t>(ekspring_->step_count()), 0xE459ULL);
-          const double u0 = sub_rng.uniform_01();
-          detail::systematic_resample_indices_cuda(
-              ctx_, B, r, d_is_weights_f64_.data(), u0, d_sub_idx_.data());
-          detail::gather_walker_rows_cuda<T>(ctx_, r, D, d_R_.data(), d_sub_idx_.data(), d_sub_R_.data());
-          d_sub_R_eval = d_sub_R_.data();
           if (ecfg.use_oos_trust_region && B > r) {
             const std::size_t oos_target =
                 (ecfg.oos_subsample_size > 0) ? ecfg.oos_subsample_size : r;
             r_oos = std::min(oos_target, B - r);
             if (d_oos_idx_.size() < r_oos) d_oos_idx_.resize(r_oos, false, ctx_.stream());
             if (d_oos_R_.size() < r_oos * D) d_oos_R_.resize(r_oos * D, false, ctx_.stream());
-            const double u_oos = std::fmod(u0 + 0.5, 1.0);
+          }
+          if (pt_active_this_step) {
+            detail::pt_stratified_subsample_indices_cuda(
+                ctx_, B, pt_L, r, d_is_weights_f64_.data(), sub_rng.next_u64(), d_sub_idx_.data(),
+                r_oos, (r_oos > 0) ? d_oos_idx_.data() : nullptr);
+          } else {
+            const double u0 = sub_rng.uniform_01();
             detail::systematic_resample_indices_cuda(
-                ctx_, B, r_oos, d_is_weights_f64_.data(), u_oos, d_oos_idx_.data());
+                ctx_, B, r, d_is_weights_f64_.data(), u0, d_sub_idx_.data());
+            if (r_oos > 0) {
+              const double u_oos = std::fmod(u0 + 0.5, 1.0);
+              detail::systematic_resample_indices_cuda(
+                  ctx_, B, r_oos, d_is_weights_f64_.data(), u_oos, d_oos_idx_.data());
+            }
+          }
+          detail::gather_walker_rows_cuda<T>(ctx_, r, D, d_R_.data(), d_sub_idx_.data(), d_sub_R_.data());
+          d_sub_R_eval = d_sub_R_.data();
+          if (r_oos > 0) {
             detail::gather_walker_rows_cuda<T>(ctx_, r_oos, D, d_R_.data(), d_oos_idx_.data(),
                                                d_oos_R_.data());
           }
@@ -3691,7 +3843,8 @@ std::vector<train::TrainStepStats> GpuTrainer<T>::run(
   initialize();
   const std::int64_t n =
       (num_steps >= 0) ? num_steps : std::max<std::int64_t>(cfg_.optim.iterations - t_, 0);
-  if (cfg_.optim.robust.total_iterations <= 0 && num_steps > 0) {
+  if ((cfg_.optim.robust.total_iterations <= 0 || cfg_.optim.round2.total_iterations <= 0) &&
+      num_steps > 0) {
     sgdr_set_horizon(t_ + num_steps);
   }
   if (num_steps > 0 && t_ == 0 && cfg_.optim.iterations == 1000000) {
@@ -3750,7 +3903,19 @@ std::pair<double, double> GpuTrainer<T>::evaluate_energy() {
     return {ls.energy_mean, ls.energy_var};
   }
 
-  // Ensure exact Born |Psi|^2 evaluation even if walkers were sampled at tempered alpha < 2.0:
+  // Ensure exact Born |Psi|^2 evaluation even if walkers were sampled under PT or tempered alpha < 2.0:
+  if (last_pt_active_ && last_pt_rungs_ >= 2 &&
+      last_pt_rung_alphas_.size() == static_cast<std::size_t>(last_pt_rungs_)) {
+    DeviceArenaScope scope(ctx_.arena());
+    T* d_la_eval = ctx_.arena().alloc<T>(B);
+    ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_,
+                     opts_.seed ^ 0xEEEEULL, static_cast<std::uint64_t>(t_), d_E_L_.data(),
+                     nullptr, d_la_eval, nullptr, nullptr, se_fn_);
+    const detail::ImportanceWeightStats wstats = detail::compute_pt_stratified_weights_cuda<T>(
+        ctx_, B, last_pt_rungs_, last_pt_rung_alphas_.data(), d_la_eval, d_E_L_.data(),
+        /*pt_logw_clip=*/0.0, nullptr);
+    return {wstats.energy_is, wstats.energy_var};
+  }
   const bool walkers_tempered = (landscape_telemetry_.last_mcmc_alpha < 2.0 - 1.0e-12);
   if (walkers_tempered) {
     DeviceArenaScope scope(ctx_.arena());
@@ -3836,9 +4001,15 @@ std::pair<double, double> GpuTrainer<T>::evaluate_ema_energy_impl(const T* d_sam
 
   const double logr_clip =
       (cfg_.optim.landscape.logw_clip > 0.0) ? std::max(cfg_.optim.landscape.logw_clip, 6.0) : 0.0;
-  const detail::ImportanceWeightStats wstats = detail::compute_off_policy_weights_cuda<T>(
-      ctx_, B, d_la_ema, d_la_sampling, d_E_ema, landscape_telemetry_.last_mcmc_alpha,
-      logr_clip, /*tempered_logw_clip=*/0.0, nullptr, 1.0, nullptr, nullptr);
+  const detail::ImportanceWeightStats wstats =
+      (last_pt_active_ && last_pt_rungs_ >= 2 &&
+       last_pt_rung_alphas_.size() == static_cast<std::size_t>(last_pt_rungs_))
+          ? detail::compute_pt_stratified_weights_cuda<T>(
+                ctx_, B, last_pt_rungs_, last_pt_rung_alphas_.data(), d_la_ema, d_E_ema,
+                /*pt_logw_clip=*/0.0, nullptr, nullptr, d_la_sampling, logr_clip)
+          : detail::compute_off_policy_weights_cuda<T>(
+                ctx_, B, d_la_ema, d_la_sampling, d_E_ema, landscape_telemetry_.last_mcmc_alpha,
+                logr_clip, /*tempered_logw_clip=*/0.0, nullptr, 1.0, nullptr, nullptr);
   return {wstats.energy_is, wstats.energy_var};
 }
 
@@ -4230,6 +4401,18 @@ void GpuTrainer<T>::log_step(const train::TrainStepStats& st) {
         std::printf(" | op=%d", landscape_telemetry_.last_off_policy_steps_executed);
       }
     }
+    if (cfg_.optim.round2.any_enabled()) {
+      if (cfg_.optim.round2.pt_active()) {
+        std::printf(" | pt_g=%.2f sw=%.2f ess=%.2f", landscape_telemetry_.pt_gamma,
+                    landscape_telemetry_.last_pt_swap_rate, landscape_telemetry_.last_is_ess_norm);
+      }
+      if (cfg_.optim.round2.history_len > 0) {
+        std::printf(" | h=%d", st.opt.r2_history_slots);
+      }
+      if (cfg_.optim.round2.snr_trust_region) {
+        std::printf(" | cos=%.2f nc=%.2e", st.opt.r2_cos_ema, st.opt.norm_constraint);
+      }
+    }
     std::printf(" | %7.2f ms (mcmc %.2f, E_L %.2f, opt %.2f)\n", st.step_time_ms, st.mcmc_time_ms,
                 st.energy_time_ms, st.update_time_ms);
     std::fflush(stdout);
@@ -4497,8 +4680,19 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   sgdr_restores_count_ = 0;
   pending_extra_mcmc_steps_ = 0;
   prev_step_was_tempered_ = false;
+  prev_step_was_homotopy_deformed_ = false;
+  prev_step_was_pt_ = false;
+  last_pt_active_ = false;
+  last_pt_rungs_ = 0;
+  last_pt_rung_alphas_.clear();
+  pt_gamma_ = cfg_.optim.round2.pt_active()
+                  ? std::clamp(cfg_.optim.round2.pt_gamma_init, cfg_.optim.round2.pt_gamma_min, 0.995)
+                  : 1.0;
+  landscape_telemetry_.pt_gamma = pt_gamma_;
+  landscape_telemetry_.last_pt_swap_rate = 0.0;
   landscape_telemetry_.last_mcmc_alpha = 2.0;
   landscape_telemetry_.has_ema_energy = false;
+  if (ekspring_) ekspring_->flush_history();
   t_ = r.t_init;
 
   if (r.opt_state_compatible) {

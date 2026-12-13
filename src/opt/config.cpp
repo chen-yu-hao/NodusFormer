@@ -369,6 +369,10 @@ void FermiNetConfig::sync_subconfigs() noexcept {
   if (r_synced.total_iterations <= 0) r_synced.total_iterations = optim.iterations;
   optim.spring.robust = r_synced;
   optim.ekspring.robust = r_synced;
+  Round2OptConfig r2_synced = optim.round2;
+  if (r2_synced.total_iterations <= 0) r2_synced.total_iterations = optim.iterations;
+  optim.spring.round2 = r2_synced;
+  optim.ekspring.round2 = r2_synced;
 }
 
 void FermiNetConfig::validate(std::size_t num_ranks) const {
@@ -908,6 +912,96 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     }
     if (lc.ema_eval_every < 0) {
       throw std::invalid_argument("optim.landscape.ema_eval_every must be >= 0");
+    }
+  }
+
+  // Round-2 breakthroughs (`optim.round2`):
+  if (optim.round2.any_enabled()) {
+    const auto& r2 = optim.round2;
+    if (r2.history_len < 0 || r2.history_len > 16) {
+      throw std::invalid_argument("optim.round2.history_len must be in [0, 16]");
+    }
+    if (!std::isfinite(r2.history_gamma) || r2.history_gamma <= 0.0 || r2.history_gamma > 1.0) {
+      throw std::invalid_argument("optim.round2.history_gamma must be in (0, 1]");
+    }
+    if (!std::isfinite(r2.history_sigma_fs) || r2.history_sigma_fs <= 0.0) {
+      throw std::invalid_argument("optim.round2.history_sigma_fs must be finite and > 0");
+    }
+    if (!std::isfinite(r2.gauge_weight) || r2.gauge_weight < 0.0) {
+      throw std::invalid_argument("optim.round2.gauge_weight must be finite and >= 0");
+    }
+    if (r2.pt_rungs < 0 || r2.pt_rungs > 16) {
+      throw std::invalid_argument("optim.round2.pt_rungs must be in [0, 16]");
+    }
+    if (r2.pt_rungs >= 2) {
+      if ((batch_size % static_cast<std::size_t>(r2.pt_rungs)) != 0) {
+        throw std::invalid_argument("batch_size must be divisible by optim.round2.pt_rungs");
+      }
+      if (optim.landscape.tempered_mcmc) {
+        throw std::invalid_argument(
+            "optim.round2.pt_rungs >= 2 cannot be combined with optim.landscape.tempered_mcmc=true");
+      }
+      if (!std::isfinite(r2.pt_gamma_min) || r2.pt_gamma_min <= 0.0 || r2.pt_gamma_min >= 1.0) {
+        throw std::invalid_argument("optim.round2.pt_gamma_min must be in (0, 1)");
+      }
+      if (!std::isfinite(r2.pt_gamma_init) || r2.pt_gamma_init < r2.pt_gamma_min ||
+          r2.pt_gamma_init > 0.995) {
+        throw std::invalid_argument("optim.round2.pt_gamma_init must be in [pt_gamma_min, 0.995]");
+      }
+      if (!std::isfinite(r2.pt_target_swap) || r2.pt_target_swap <= 0.0 ||
+          r2.pt_target_swap >= 1.0) {
+        throw std::invalid_argument("optim.round2.pt_target_swap must be in (0, 1)");
+      }
+      if (!std::isfinite(r2.pt_ctrl_gain) || r2.pt_ctrl_gain < 0.0) {
+        throw std::invalid_argument("optim.round2.pt_ctrl_gain must be finite and >= 0");
+      }
+      if (!std::isfinite(r2.pt_anneal_frac) || r2.pt_anneal_frac <= 0.0 ||
+          r2.pt_anneal_frac > 1.0) {
+        throw std::invalid_argument("optim.round2.pt_anneal_frac must be in (0, 1]");
+      }
+      if (!std::isfinite(r2.pt_logw_clip) || r2.pt_logw_clip < 0.0) {
+        throw std::invalid_argument("optim.round2.pt_logw_clip must be finite and >= 0");
+      }
+    }
+    if (!std::isfinite(r2.damping_min) || !std::isfinite(r2.damping_max) ||
+        r2.damping_min <= 0.0 || r2.damping_min > r2.damping_max) {
+      throw std::invalid_argument("optim.round2.damping_{min,max} must satisfy 0 < min <= max");
+    }
+    if (!std::isfinite(r2.nc_min) || !std::isfinite(r2.nc_max) || r2.nc_min <= 0.0 ||
+        r2.nc_min > r2.nc_max) {
+      throw std::invalid_argument("optim.round2.nc_{min,max} must satisfy 0 < min <= max");
+    }
+    if (!std::isfinite(r2.snr_c_lo) || !std::isfinite(r2.snr_c_hi) ||
+        r2.snr_c_lo >= r2.snr_c_hi || r2.snr_c_lo < -1.0 || r2.snr_c_hi > 1.0) {
+      throw std::invalid_argument("optim.round2.snr_c_{lo,hi} must satisfy -1 <= lo < hi <= 1");
+    }
+    if (!std::isfinite(r2.snr_oos_cap) || r2.snr_oos_cap <= 0.0) {
+      throw std::invalid_argument("optim.round2.snr_oos_cap must be finite and > 0");
+    }
+    if (!std::isfinite(r2.snr_polish_frac) || r2.snr_polish_frac < 0.0 ||
+        r2.snr_polish_frac > 1.0) {
+      throw std::invalid_argument("optim.round2.snr_polish_frac must be in [0, 1]");
+    }
+    if (r2.snr_warmup_steps < 1) {
+      throw std::invalid_argument("optim.round2.snr_warmup_steps must be >= 1");
+    }
+    const bool is_ek_opt = (optim.optimizer == "ekspring" ||
+                            optim.optimizer == "proximal_ekspring" ||
+                            optim.optimizer == "adam_ekspring");
+    if ((r2.history_active() || r2.snr_trust_region) && !is_ek_opt) {
+      throw std::invalid_argument(
+          "optim.round2.{history_len,gauge_weight,snr_trust_region} require optim.optimizer in "
+          "{ekspring, proximal_ekspring, adam_ekspring}");
+    }
+    if (r2.two_way_damping && !is_ek_opt && optim.optimizer != "spring") {
+      throw std::invalid_argument(
+          "optim.round2.two_way_damping requires optim.optimizer in "
+          "{spring, ekspring, proximal_ekspring, adam_ekspring}");
+    }
+    if ((r2.history_active() || r2.pt_active() || r2.two_way_damping || r2.snr_trust_region) &&
+        (network.spinor || network.complex_output || system.states >= 2)) {
+      throw std::invalid_argument(
+          "optim.round2.* requires real single-state scalar wavefunctions");
     }
   }
 }
@@ -1739,6 +1833,29 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.landscape.adaptive_rejuv_fs_thresh") cfg.optim.landscape.adaptive_rejuv_fs_thresh = as_dbl();
   else if (key == "optim.landscape.adaptive_rejuv_extra_steps") cfg.optim.landscape.adaptive_rejuv_extra_steps = as_int();
   else if (key == "optim.landscape.ema_eval_every") cfg.optim.landscape.ema_eval_every = as_int();
+  else if (key == "optim.round2.history_len") cfg.optim.round2.history_len = as_int();
+  else if (key == "optim.round2.history_gamma") cfg.optim.round2.history_gamma = as_dbl();
+  else if (key == "optim.round2.history_sigma_fs") cfg.optim.round2.history_sigma_fs = as_dbl();
+  else if (key == "optim.round2.gauge_weight") cfg.optim.round2.gauge_weight = as_dbl();
+  else if (key == "optim.round2.pt_rungs") cfg.optim.round2.pt_rungs = as_int();
+  else if (key == "optim.round2.pt_gamma_init") cfg.optim.round2.pt_gamma_init = as_dbl();
+  else if (key == "optim.round2.pt_gamma_min") cfg.optim.round2.pt_gamma_min = as_dbl();
+  else if (key == "optim.round2.pt_target_swap") cfg.optim.round2.pt_target_swap = as_dbl();
+  else if (key == "optim.round2.pt_ctrl_gain") cfg.optim.round2.pt_ctrl_gain = as_dbl();
+  else if (key == "optim.round2.pt_anneal_frac") cfg.optim.round2.pt_anneal_frac = as_dbl();
+  else if (key == "optim.round2.pt_logw_clip") cfg.optim.round2.pt_logw_clip = as_dbl();
+  else if (key == "optim.round2.two_way_damping") cfg.optim.round2.two_way_damping = as_bool();
+  else if (key == "optim.round2.damping_min") cfg.optim.round2.damping_min = as_dbl();
+  else if (key == "optim.round2.damping_max") cfg.optim.round2.damping_max = as_dbl();
+  else if (key == "optim.round2.snr_trust_region") cfg.optim.round2.snr_trust_region = as_bool();
+  else if (key == "optim.round2.nc_min") cfg.optim.round2.nc_min = as_dbl();
+  else if (key == "optim.round2.nc_max") cfg.optim.round2.nc_max = as_dbl();
+  else if (key == "optim.round2.snr_c_lo") cfg.optim.round2.snr_c_lo = as_dbl();
+  else if (key == "optim.round2.snr_c_hi") cfg.optim.round2.snr_c_hi = as_dbl();
+  else if (key == "optim.round2.snr_oos_cap") cfg.optim.round2.snr_oos_cap = as_dbl();
+  else if (key == "optim.round2.snr_polish_frac") cfg.optim.round2.snr_polish_frac = as_dbl();
+  else if (key == "optim.round2.snr_warmup_steps") cfg.optim.round2.snr_warmup_steps = as_int();
+  else if (key == "optim.round2.total_iterations") cfg.optim.round2.total_iterations = as_i64();
   else if (key == "optim.vmc_overlap.overlap_penalty") cfg.optim.vmc_overlap.overlap_penalty = as_dbl();
   else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = as_dbl_vec();
   else if (key.rfind("optim.symmetry.", 0) == 0) {
@@ -2297,6 +2414,32 @@ std::string FermiNetConfig::to_json() const {
       << ", \"adaptive_rejuv_fs_thresh\": " << lc.adaptive_rejuv_fs_thresh
       << ", \"adaptive_rejuv_extra_steps\": " << lc.adaptive_rejuv_extra_steps
       << ", \"ema_eval_every\": " << lc.ema_eval_every << "},\n";
+  }
+  {
+    const auto& r2 = optim.round2;
+    o << "    \"round2\": {\"history_len\": " << r2.history_len
+      << ", \"history_gamma\": " << r2.history_gamma
+      << ", \"history_sigma_fs\": " << r2.history_sigma_fs
+      << ", \"gauge_weight\": " << r2.gauge_weight
+      << ", \"pt_rungs\": " << r2.pt_rungs
+      << ", \"pt_gamma_init\": " << r2.pt_gamma_init
+      << ", \"pt_gamma_min\": " << r2.pt_gamma_min
+      << ", \"pt_target_swap\": " << r2.pt_target_swap
+      << ", \"pt_ctrl_gain\": " << r2.pt_ctrl_gain
+      << ", \"pt_anneal_frac\": " << r2.pt_anneal_frac
+      << ", \"pt_logw_clip\": " << r2.pt_logw_clip
+      << ", \"two_way_damping\": " << (r2.two_way_damping ? "true" : "false")
+      << ", \"damping_min\": " << r2.damping_min
+      << ", \"damping_max\": " << r2.damping_max
+      << ", \"snr_trust_region\": " << (r2.snr_trust_region ? "true" : "false")
+      << ", \"nc_min\": " << r2.nc_min
+      << ", \"nc_max\": " << r2.nc_max
+      << ", \"snr_c_lo\": " << r2.snr_c_lo
+      << ", \"snr_c_hi\": " << r2.snr_c_hi
+      << ", \"snr_oos_cap\": " << r2.snr_oos_cap
+      << ", \"snr_polish_frac\": " << r2.snr_polish_frac
+      << ", \"snr_warmup_steps\": " << r2.snr_warmup_steps
+      << ", \"total_iterations\": " << r2.total_iterations << "},\n";
   }
   o << "    \"symmetry\": ";
   write_symmetry_subconfig_json(o, optim.symmetry);
