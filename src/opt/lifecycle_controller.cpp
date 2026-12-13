@@ -9,8 +9,22 @@ namespace ferminet::opt {
 namespace {
 
 constexpr double kPi = 3.141592653589793238462643383279502884;
-constexpr double kSerializeVersion = 1.0;
-constexpr std::size_t kSerializeHeaderSize = 36;
+constexpr double kSerializeVersion = 2.0;
+constexpr std::size_t kSerializeHeaderSize = 37;
+constexpr std::int64_t kMaxProbeSamples = 1000000;
+
+double finite_or(double v, double fallback) noexcept {
+  return std::isfinite(v) ? v : fallback;
+}
+
+double safe_clamp(double v, double lo, double hi, double fallback) noexcept {
+  return std::clamp(finite_or(v, fallback), lo, hi);
+}
+
+std::int64_t safe_i64(double v, std::int64_t lo, std::int64_t fallback) noexcept {
+  if (!std::isfinite(v)) return std::max(lo, fallback);
+  return std::max(lo, static_cast<std::int64_t>(std::llround(v)));
+}
 
 double compute_median(std::vector<double> vals, double fallback) noexcept {
   vals.erase(std::remove_if(vals.begin(), vals.end(),
@@ -94,9 +108,11 @@ void LifecycleController::initialize(const LifecycleOptConfig& cfg,
   enabled_ = cfg.enabled;
   n_electrons_ = std::max(1, n_electrons);
   base_alpha_ = std::clamp(base_alpha, 1.0e-4, 0.99);
-  capped_history_len_ = compute_capped_history_len(
+  local_history_cap_ = compute_capped_history_len(
       cfg_.history_len, subsample_size, num_params, scalar_bytes,
       cfg_.history_vram_budget_gib, free_vram_bytes);
+  has_local_history_cap_ = true;
+  capped_history_len_ = local_history_cap_;
   total_steps_ = std::max<std::int64_t>(
       1, (cfg_.total_iterations > 0) ? cfg_.total_iterations : total_steps);
   reset_to_probe();
@@ -132,6 +148,7 @@ void LifecycleController::reset_to_probe() noexcept {
   vpe_descent_start_ = 0.0;
   vpe_enter_steady_ = 0.0;
   steady_confirm_count_ = 0;
+  downshift_confirm_count_ = 0;
   escape_duration_ = escape_steps();
   alpha_ramp_step_ = 0;
   reset_plateau_windows();
@@ -333,6 +350,7 @@ void LifecycleController::enter_phase(LifecyclePhase next_phase,
   phase_ = next_phase;
   steps_in_phase_ = 0;
   consec_nonfinite_ = 0;
+  downshift_confirm_count_ = 0;
 
   LifecycleTransitionEvent ev{};
   ev.step = global_step;
@@ -562,17 +580,26 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
   // Phase 3: STEADY_HISTORY -> Safety Downshift OR PLATEAU_BREAK
   // ---------------------------------------------------------------------------
   if (phase_ == LifecyclePhase::SteadyHistory) {
-    // 1. Safety downshift to DESCENT on basin breakout / destabilization:
+    // 1. Safety downshift to DESCENT on sustained basin breakout / destabilization:
+    const double safe_vpe_ref = std::max(vpe_enter_steady_, cfg_.steady_vpe_thresh);
     const bool vpe_blown =
-        vpe_ema_init_ && (vpe_fast_ > cfg_.downshift_vpe_mult * std::max(vpe_enter_steady_, 1.0e-4));
+        vpe_ema_init_ && (vpe_fast_ > cfg_.downshift_vpe_mult * safe_vpe_ref);
     const bool fs_blown =
         fs_ema_init_ && (fs_ema_ > cfg_.downshift_fs_mult * cfg_.steady_fs_thresh);
     const bool nan_blown = (consec_nonfinite_ >= 3);
 
-    if ((steps_in_phase_ >= cfg_.downshift_grace_steps && obs.finite && (vpe_blown || fs_blown)) ||
-        nan_blown) {
+    if (steps_in_phase_ >= cfg_.downshift_grace_steps && obs.finite && (vpe_blown || fs_blown)) {
+      ++downshift_confirm_count_;
+    } else if (obs.finite) {
+      downshift_confirm_count_ = 0;
+    }
+    const bool metric_blown =
+        (downshift_confirm_count_ >= std::max(1, cfg_.downshift_confirm_steps));
+
+    if (metric_blown || nan_blown) {
       vpe_descent_start_ = std::max(vpe_fast_, 1.0e-6);
       steady_confirm_count_ = 0;
+      downshift_confirm_count_ = 0;
       reset_plateau_windows();
       res.request_flush_history = true;
       const std::string rsn =
@@ -624,15 +651,23 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
   // Phase 4: PLATEAU_BREAK -> Safety Downshift OR return to STEADY_HISTORY
   // ---------------------------------------------------------------------------
   if (phase_ == LifecyclePhase::PlateauBreak) {
+    const double safe_vpe_ref = std::max(vpe_enter_steady_, cfg_.steady_vpe_thresh);
     const bool vpe_blown =
-        vpe_ema_init_ &&
-        (vpe_fast_ > cfg_.plateau_downshift_vpe_mult * std::max(vpe_enter_steady_, 1.0e-4));
+        vpe_ema_init_ && (vpe_fast_ > cfg_.plateau_downshift_vpe_mult * safe_vpe_ref);
     const bool nan_blown = (consec_nonfinite_ >= 3);
-    if ((obs.finite && vpe_blown) || nan_blown) {
+    if (obs.finite && vpe_blown) {
+      ++downshift_confirm_count_;
+    } else if (obs.finite) {
+      downshift_confirm_count_ = 0;
+    }
+    const bool metric_blown =
+        (downshift_confirm_count_ >= std::max(1, cfg_.downshift_confirm_steps));
+    if (metric_blown || nan_blown) {
       temp_alpha_ = 2.0;
       temp_alpha_anneal_start_ = 2.0;
       vpe_descent_start_ = std::max(vpe_fast_, 1.0e-6);
       steady_confirm_count_ = 0;
+      downshift_confirm_count_ = 0;
       reset_plateau_windows();
       res.request_flush_history = true;
       res.request_reset_tempered_alpha = true;
@@ -658,8 +693,15 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
     const double safe_ref = std::max(vpe_enter_steady_, cfg_.steady_vpe_thresh);
     const bool vpe_blown =
         vpe_ema_init_ && (vpe_fast_ > cfg_.plateau_downshift_vpe_mult * safe_ref);
-    if ((obs.finite && vpe_blown) || consec_nonfinite_ >= 3) {
+    if (obs.finite && vpe_blown) {
+      ++downshift_confirm_count_;
+    } else if (obs.finite) {
+      downshift_confirm_count_ = 0;
+    }
+    if (downshift_confirm_count_ >= std::max(1, cfg_.downshift_confirm_steps) ||
+        consec_nonfinite_ >= 3) {
       polish_use_history_ = false;
+      downshift_confirm_count_ = 0;
       res.request_flush_history = true;
     }
   }
@@ -704,62 +746,83 @@ core::Tensor<double> LifecycleController::serialize() const {
   t[31] = static_cast<double>(curr_win_.count);
   t[32] = curr_win_.mean;
   t[33] = curr_win_.m2;
-  t[34] = static_cast<double>(n_pv);
-  t[35] = static_cast<double>(n_pf);
+  t[34] = static_cast<double>(downshift_confirm_count_);
+  t[35] = static_cast<double>(n_pv);
+  t[36] = static_cast<double>(n_pf);
   for (std::size_t i = 0; i < n_pv; ++i) t[kSerializeHeaderSize + i] = probe_vpe_samples_[i];
   for (std::size_t i = 0; i < n_pf; ++i) t[kSerializeHeaderSize + n_pv + i] = probe_fs_samples_[i];
   return t;
 }
 
 bool LifecycleController::deserialize(const core::Tensor<double>& t) {
-  if (t.size() < kSerializeHeaderSize) return false;
-  if (!std::isfinite(t[0]) || std::llround(t[0]) != static_cast<long long>(kSerializeVersion)) {
+  if (t.size() < 36 || !std::isfinite(t[0])) return false;
+  const long long ver = std::llround(t[0]);
+  if (ver != 1 && ver != static_cast<long long>(kSerializeVersion)) return false;
+
+  const std::size_t hdr_size = (ver >= 2) ? kSerializeHeaderSize : 36;
+  if (t.size() < hdr_size) return false;
+  const std::size_t idx_npv = (ver >= 2) ? 35 : 34;
+  const std::size_t idx_npf = (ver >= 2) ? 36 : 35;
+  if (!std::isfinite(t[idx_npv]) || !std::isfinite(t[idx_npf])) return false;
+  const auto n_pv_raw = static_cast<std::int64_t>(std::llround(t[idx_npv]));
+  const auto n_pf_raw = static_cast<std::int64_t>(std::llround(t[idx_npf]));
+  if (n_pv_raw < 0 || n_pf_raw < 0 || n_pv_raw > kMaxProbeSamples || n_pf_raw > kMaxProbeSamples) {
     return false;
   }
-  const auto n_pv_raw = static_cast<std::int64_t>(std::llround(t[34]));
-  const auto n_pf_raw = static_cast<std::int64_t>(std::llround(t[35]));
-  if (n_pv_raw < 0 || n_pf_raw < 0) return false;
   const std::size_t n_pv = static_cast<std::size_t>(n_pv_raw);
   const std::size_t n_pf = static_cast<std::size_t>(n_pf_raw);
-  if (t.size() < kSerializeHeaderSize + n_pv + n_pf) return false;
+  if (t.size() < hdr_size + n_pv + n_pf) return false;
 
-  phase_ = clamp_phase_int(static_cast<int>(std::llround(t[1])));
-  session_step_ = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(t[2])));
-  total_steps_ = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(t[3])));
-  steps_in_phase_ = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(t[4])));
-  n_electrons_ = std::max(1, static_cast<int>(std::llround(t[5])));
-  base_alpha_ = std::clamp(t[6], 1.0e-4, 0.99);
-  capped_history_len_ = std::clamp(static_cast<int>(std::llround(t[7])), 0, 16);
-  vpe_init_ = t[8];
-  fs_init_ = t[9];
-  vpe_fast_ = t[10];
-  vpe_slow_ = t[11];
-  vpe_ema_init_ = (t[12] > 0.5);
-  fs_ema_ = t[13];
-  fs_ema_init_ = (t[14] > 0.5);
-  last_cos_ema_ = std::clamp(t[15], -1.0, 1.0);
-  vpe_descent_start_ = t[16];
-  vpe_enter_steady_ = t[17];
-  steady_confirm_count_ = std::max(0, static_cast<int>(std::llround(t[18])));
-  escape_duration_ = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(t[19])));
-  alpha_ramp_step_ = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(t[20])));
-  plateau_bursts_used_ = std::max(0, static_cast<int>(std::llround(t[21])));
-  burst_duration_ = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(t[22])));
-  temp_alpha_ = std::clamp(t[23], cfg_.temp_alpha_min, 2.0);
-  temp_alpha_anneal_start_ = std::clamp(t[24], cfg_.temp_alpha_min, 2.0);
-  polish_duration_ = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(t[25])));
-  polish_use_history_ = (t[26] > 0.5);
-  consec_nonfinite_ = std::max(0, static_cast<int>(std::llround(t[27])));
-  prev_win_.count = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(t[28])));
-  prev_win_.mean = t[29];
-  prev_win_.m2 = std::max(0.0, t[30]);
-  curr_win_.count = std::max<std::int64_t>(0, static_cast<std::int64_t>(std::llround(t[31])));
-  curr_win_.mean = t[32];
-  curr_win_.m2 = std::max(0.0, t[33]);
-  probe_vpe_samples_.resize(n_pv);
-  for (std::size_t i = 0; i < n_pv; ++i) probe_vpe_samples_[i] = t[kSerializeHeaderSize + i];
-  probe_fs_samples_.resize(n_pf);
-  for (std::size_t i = 0; i < n_pf; ++i) probe_fs_samples_[i] = t[kSerializeHeaderSize + n_pv + i];
+  phase_ = clamp_phase_int(static_cast<int>(safe_i64(t[1], 0, 0)));
+  session_step_ = safe_i64(t[2], 0, 0);
+  total_steps_ = safe_i64(t[3], 1, 1);
+  steps_in_phase_ = safe_i64(t[4], 0, 0);
+  n_electrons_ = static_cast<int>(safe_i64(t[5], 1, 1));
+  base_alpha_ = safe_clamp(t[6], 1.0e-4, 0.99, 0.20);
+  const int saved_h = std::clamp(static_cast<int>(safe_i64(t[7], 0, 0)), 0, 16);
+  capped_history_len_ =
+      has_local_history_cap_ ? std::min(saved_h, local_history_cap_) : saved_h;
+  vpe_init_ = std::max(0.0, finite_or(t[8], 0.0));
+  fs_init_ = std::max(0.0, finite_or(t[9], 0.0));
+  vpe_fast_ = std::max(0.0, finite_or(t[10], vpe_init_));
+  vpe_slow_ = std::max(0.0, finite_or(t[11], vpe_fast_));
+  vpe_ema_init_ = std::isfinite(t[12]) && (t[12] > 0.5) && std::isfinite(t[10]) && std::isfinite(t[11]);
+  fs_ema_ = std::max(0.0, finite_or(t[13], fs_init_));
+  fs_ema_init_ = std::isfinite(t[14]) && (t[14] > 0.5) && std::isfinite(t[13]);
+  last_cos_ema_ = safe_clamp(t[15], -1.0, 1.0, 0.0);
+  vpe_descent_start_ = std::max(0.0, finite_or(t[16], vpe_fast_));
+  vpe_enter_steady_ = std::max(0.0, finite_or(t[17], cfg_.steady_vpe_thresh));
+  steady_confirm_count_ = static_cast<int>(safe_i64(t[18], 0, 0));
+  escape_duration_ = safe_i64(t[19], 1, escape_steps());
+  alpha_ramp_step_ = safe_i64(t[20], 0, 0);
+  plateau_bursts_used_ = static_cast<int>(safe_i64(t[21], 0, 0));
+  burst_duration_ = safe_i64(t[22], 1, plateau_burst_steps());
+  temp_alpha_ = safe_clamp(t[23], cfg_.temp_alpha_min, 2.0, 2.0);
+  temp_alpha_anneal_start_ = safe_clamp(t[24], cfg_.temp_alpha_min, 2.0, temp_alpha_);
+  polish_duration_ = safe_i64(t[25], 1, std::max<std::int64_t>(1, polish_steps()));
+  polish_use_history_ = std::isfinite(t[26]) && (t[26] > 0.5) && (capped_history_len_ > 0);
+  consec_nonfinite_ = static_cast<int>(safe_i64(t[27], 0, 0));
+  prev_win_.count = safe_i64(t[28], 0, 0);
+  prev_win_.mean = finite_or(t[29], 0.0);
+  prev_win_.m2 = std::max(0.0, finite_or(t[30], 0.0));
+  if (!std::isfinite(t[29]) || !std::isfinite(t[30])) prev_win_.reset();
+  curr_win_.count = safe_i64(t[31], 0, 0);
+  curr_win_.mean = finite_or(t[32], 0.0);
+  curr_win_.m2 = std::max(0.0, finite_or(t[33], 0.0));
+  if (!std::isfinite(t[32]) || !std::isfinite(t[33])) curr_win_.reset();
+  downshift_confirm_count_ = (ver >= 2) ? static_cast<int>(safe_i64(t[34], 0, 0)) : 0;
+  probe_vpe_samples_.clear();
+  probe_vpe_samples_.reserve(n_pv);
+  for (std::size_t i = 0; i < n_pv; ++i) {
+    const double v = t[hdr_size + i];
+    if (std::isfinite(v) && v >= 0.0) probe_vpe_samples_.push_back(v);
+  }
+  probe_fs_samples_.clear();
+  probe_fs_samples_.reserve(n_pf);
+  for (std::size_t i = 0; i < n_pf; ++i) {
+    const double v = t[hdr_size + n_pv + i];
+    if (std::isfinite(v) && v >= 0.0) probe_fs_samples_.push_back(v);
+  }
   return true;
 }
 
@@ -785,13 +848,13 @@ void LifecycleController::deserialize_transitions(const core::Tensor<double>& t)
   transitions_.reserve(n);
   for (std::size_t i = 0; i < n; ++i) {
     LifecycleTransitionEvent ev{};
-    ev.step = static_cast<std::int64_t>(std::llround(t(i, 0)));
-    ev.from_phase = clamp_phase_int(static_cast<int>(std::llround(t(i, 1))));
-    ev.to_phase = clamp_phase_int(static_cast<int>(std::llround(t(i, 2))));
+    ev.step = safe_i64(t(i, 0), 0, 0);
+    ev.from_phase = clamp_phase_int(static_cast<int>(safe_i64(t(i, 1), 0, 0)));
+    ev.to_phase = clamp_phase_int(static_cast<int>(safe_i64(t(i, 2), 0, 0)));
     ev.reason = "restored";
-    ev.vpe = t(i, 3);
-    ev.fs_ema = t(i, 4);
-    ev.alpha_eff = t(i, 5);
+    ev.vpe = std::max(0.0, finite_or(t(i, 3), 0.0));
+    ev.fs_ema = std::max(0.0, finite_or(t(i, 4), 0.0));
+    ev.alpha_eff = safe_clamp(t(i, 5), 1.0e-4, 0.99, base_alpha_);
     transitions_.push_back(std::move(ev));
   }
 }

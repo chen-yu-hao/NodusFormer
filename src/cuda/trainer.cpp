@@ -3854,7 +3854,12 @@ train::TrainStepStats GpuTrainer<T>::step() {
       ferminet::opt::LifecycleStepObservation lobs{};
       lobs.step = t_;
       lobs.energy_mean = st.energy;
-      lobs.energy_var = st.variance;
+      // Feed outlier-robust clipped variance (same signal as #R3 and reset_if_nan) to prevent
+      // single-walker nodal Cauchy spikes from triggering false emergency downshifts:
+      lobs.energy_var =
+          (m0_lstats.clipped_energy_var > 0.0 && std::isfinite(m0_lstats.clipped_energy_var))
+              ? m0_lstats.clipped_energy_var
+              : st.variance;
       double step_fs = 0.0;
       if (std::isfinite(st.opt.oos_fs_norm) && st.opt.oos_fs_norm > 0.0) {
         step_fs = st.opt.oos_fs_norm;
@@ -4761,6 +4766,12 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
       p.extra_tensors["lifecycle/state"] = lifecycle_ctrl_.serialize();
       auto lct = lifecycle_ctrl_.serialize_transitions();
       if (!lct.empty()) p.extra_tensors["lifecycle/transitions"] = std::move(lct);
+      core::Tensor<double> lcr({4}, false);
+      lcr[0] = landscape_telemetry_.last_mcmc_alpha;
+      lcr[1] = prev_step_was_tempered_ ? 1.0 : 0.0;
+      lcr[2] = landscape_telemetry_.last_vee_scale;
+      lcr[3] = landscape_telemetry_.last_vee_soft_eps;
+      p.extra_tensors["lifecycle/runtime"] = std::move(lcr);
     }
     if (opt_type_ == "adam_ekspring") {
       const auto ast = ekspring_->download_progressive_adam_state(ctx_);
@@ -4858,7 +4869,10 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   landscape_telemetry_.pt_gamma = pt_gamma_;
   landscape_telemetry_.last_pt_swap_rate = 0.0;
   landscape_telemetry_.last_mcmc_alpha = 2.0;
+  landscape_telemetry_.last_vee_scale = 1.0;
+  landscape_telemetry_.last_vee_soft_eps = 0.0;
   landscape_telemetry_.has_ema_energy = false;
+  if (ham_) ham_->set_vee_homotopy(1.0, 0.0);
   if (ekspring_) ekspring_->flush_history();
   t_ = r.t_init;
 
@@ -4970,6 +4984,23 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       lifecycle_restored_from_ckpt_ = true;
       const auto lc_ctrl = lifecycle_ctrl_.current_control();
       landscape_telemetry_.current_alpha = lc_ctrl.mcmc_alpha;
+      if (auto it_rt = p.extra_tensors.find("lifecycle/runtime");
+          it_rt != p.extra_tensors.end() && it_rt->second.size() >= 4) {
+        const double saved_alpha =
+            std::isfinite(it_rt->second[0]) ? std::clamp(it_rt->second[0], 0.1, 2.0) : 2.0;
+        landscape_telemetry_.last_mcmc_alpha = saved_alpha;
+        prev_step_was_tempered_ =
+            (std::isfinite(it_rt->second[1]) && it_rt->second[1] > 0.5) ||
+            (saved_alpha < 2.0 - 1.0e-12);
+      } else {
+        landscape_telemetry_.last_mcmc_alpha = lc_ctrl.mcmc_alpha;
+        prev_step_was_tempered_ = lc_ctrl.tempered_active;
+      }
+      if (ham_) {
+        ham_->set_vee_homotopy(lc_ctrl.vee_scale, lc_ctrl.vee_soft_eps);
+      }
+      landscape_telemetry_.last_vee_scale = lc_ctrl.vee_scale;
+      landscape_telemetry_.last_vee_soft_eps = lc_ctrl.vee_soft_eps;
       if (ekspring_) {
         ekspring_->set_lifecycle_overrides(
             /*active=*/true, lc_ctrl.use_history, lc_ctrl.history_len, lc_ctrl.alpha_eff,
@@ -4985,6 +5016,11 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       lifecycle_ctrl_.reset_to_probe();
       lifecycle_restored_from_ckpt_ = false;
       landscape_telemetry_.current_alpha = 2.0;
+      landscape_telemetry_.last_mcmc_alpha = 2.0;
+      prev_step_was_tempered_ = false;
+      if (ham_) ham_->set_vee_homotopy(1.0, 0.0);
+      landscape_telemetry_.last_vee_scale = 1.0;
+      landscape_telemetry_.last_vee_soft_eps = 0.0;
       if (ekspring_) {
         ekspring_->clear_lifecycle_overrides();
         ekspring_->reset_two_way_damping_anchor();

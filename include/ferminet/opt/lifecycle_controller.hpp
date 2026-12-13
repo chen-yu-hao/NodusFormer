@@ -39,7 +39,7 @@ struct LifecycleOptConfig {
   // Phase 1: ESCAPE (Adiabatic Mode-A V_ee Over-Repulsion Homotopy)
   bool allow_homotopy = true;
   int homotopy_min_electrons = 6;
-  double homotopy_max_vpe = 3.5;          ///< Avoid deforming extreme unpretrained cusp explosions
+  double homotopy_max_vpe = 500.0;        ///< Reject true numerical explosions (>=500 Ha^2/e); covers RHF-pretrained C/N/O/F >=6e
   double homotopy_vee_scale_init = 1.5;   ///< Cosine s0 -> 1.0 over escape_steps
   double escape_frac = 0.20;              ///< Target escape fraction before [min, max] clamp
   int escape_min_steps = 250;
@@ -70,6 +70,7 @@ struct LifecycleOptConfig {
 
   // Safety downshift (STEADY_HISTORY / PLATEAU_BREAK -> DESCENT)
   int downshift_grace_steps = 50;
+  int downshift_confirm_steps = 3;        ///< Consecutive steps of vpe_blown/fs_blown required before downshift
   double downshift_vpe_mult = 4.0;
   double downshift_fs_mult = 2.5;
   double plateau_downshift_vpe_mult = 5.0;
@@ -241,6 +242,7 @@ class LifecycleController {
   double vpe_descent_start() const noexcept { return vpe_descent_start_; }
   double vpe_enter_steady() const noexcept { return vpe_enter_steady_; }
   int steady_confirm_count() const noexcept { return steady_confirm_count_; }
+  int downshift_confirm_count() const noexcept { return downshift_confirm_count_; }
   int plateau_bursts_used() const noexcept { return plateau_bursts_used_; }
   double current_temp_alpha() const noexcept { return temp_alpha_; }
   bool polish_use_history() const noexcept { return polish_use_history_; }
@@ -294,6 +296,8 @@ class LifecycleController {
   int n_electrons_ = 1;
   double base_alpha_ = 0.20;
   int capped_history_len_ = 4;
+  int local_history_cap_ = 16;
+  bool has_local_history_cap_ = false;
 
   std::int64_t session_step_ = 0;
   std::int64_t total_steps_ = 1000;
@@ -317,6 +321,7 @@ class LifecycleController {
   double vpe_descent_start_ = 0.0;
   double vpe_enter_steady_ = 0.0;
   int steady_confirm_count_ = 0;
+  int downshift_confirm_count_ = 0;
   std::int64_t escape_duration_ = 250;
   std::int64_t alpha_ramp_step_ = 0;
 

@@ -431,10 +431,9 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   if (optim.second_order.any_enabled()) {
     const auto& so = optim.second_order;
     if (optim.optimizer != "spring" && optim.optimizer != "ekspring" &&
-        optim.optimizer != "proximal_ekspring" && optim.optimizer != "adam_ekspring" &&
-        optim.optimizer != "lifecycle_ekspring") {
+        optim.optimizer != "proximal_ekspring" && optim.optimizer != "adam_ekspring") {
       throw std::invalid_argument(
-          "optim.second_order.{cs_tr,slm} requires optim.optimizer in {spring, ekspring, proximal_ekspring, adam_ekspring, lifecycle_ekspring}");
+          "optim.second_order.{cs_tr,slm} requires optim.optimizer in {spring, ekspring, proximal_ekspring, adam_ekspring}");
     }
     if (optim.objective != "vmc" || system.states >= 2 || network.complex_output || network.spinor ||
         optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
@@ -1030,6 +1029,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument(
           "optim.lifecycle / lifecycle_ekspring cannot be combined with optim.round2.pt_rungs >= 2");
     }
+    if (optim.second_order.any_enabled()) {
+      throw std::invalid_argument(
+          "optim.lifecycle / lifecycle_ekspring cannot be combined with optim.second_order.{cs_tr,slm}");
+    }
     if (lf.probe_steps < 1) {
       throw std::invalid_argument("optim.lifecycle.probe_steps must be >= 1");
     }
@@ -1052,7 +1055,7 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     }
     if (lf.min_descent_steps < 0 || lf.steady_confirm_steps < 1 ||
         lf.steady_min_remaining_steps < 0 || lf.min_steady_steps < 0 ||
-        lf.downshift_grace_steps < 0) {
+        lf.downshift_grace_steps < 0 || lf.downshift_confirm_steps < 1) {
       throw std::invalid_argument("optim.lifecycle phase step counts invalid");
     }
     if (!std::isfinite(lf.descent_damping_min) || !std::isfinite(lf.descent_damping_max) ||
@@ -1996,6 +1999,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.lifecycle.steady_nc_max") cfg.optim.lifecycle.steady_nc_max = as_dbl();
   else if (key == "optim.lifecycle.min_steady_steps") cfg.optim.lifecycle.min_steady_steps = as_int();
   else if (key == "optim.lifecycle.downshift_grace_steps") cfg.optim.lifecycle.downshift_grace_steps = as_int();
+  else if (key == "optim.lifecycle.downshift_confirm_steps") cfg.optim.lifecycle.downshift_confirm_steps = as_int();
   else if (key == "optim.lifecycle.downshift_vpe_mult") cfg.optim.lifecycle.downshift_vpe_mult = as_dbl();
   else if (key == "optim.lifecycle.downshift_fs_mult") cfg.optim.lifecycle.downshift_fs_mult = as_dbl();
   else if (key == "optim.lifecycle.plateau_downshift_vpe_mult") cfg.optim.lifecycle.plateau_downshift_vpe_mult = as_dbl();
@@ -2643,6 +2647,7 @@ std::string FermiNetConfig::to_json() const {
       << ", \"steady_nc_max\": " << lf.steady_nc_max
       << ", \"min_steady_steps\": " << lf.min_steady_steps
       << ", \"downshift_grace_steps\": " << lf.downshift_grace_steps
+      << ", \"downshift_confirm_steps\": " << lf.downshift_confirm_steps
       << ", \"downshift_vpe_mult\": " << lf.downshift_vpe_mult
       << ", \"downshift_fs_mult\": " << lf.downshift_fs_mult
       << ", \"plateau_downshift_vpe_mult\": " << lf.plateau_downshift_vpe_mult
