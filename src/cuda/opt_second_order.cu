@@ -665,14 +665,19 @@ SlmSubspaceSolveOut solve_slm_eigenproblem_host(std::size_t k_eff,
            vr.data(), &mi, work.data(), &lwork, &info);
     if (info == 0) {
       for (std::size_t j = 0; j < m; ++j) {
-        if (!std::isfinite(wr[j]) || !std::isfinite(wi[j])) continue;
-        const double im_tol = 1.0e-10 * std::max(1.0, std::abs(wr[j]));
-        if (std::abs(wi[j]) > im_tol) continue;
+        // In LAPACK `dgeev_`, whenever `wi[j] != 0.0`, `(j, j+1)` form a complex-conjugate pair
+        // with `vr[:, j] = Re(v)` and `vr[:, j+1] = Im(v)`. Always advance past `j+1` so `Im(v)`
+        // is never misinterpreted as an independent real eigenvector!
+        const std::size_t j_cur = j;
+        if (wi[j_cur] != 0.0 && j_cur + 1 < m) ++j;
+        if (!std::isfinite(wr[j_cur]) || !std::isfinite(wi[j_cur])) continue;
+        const double im_tol = 1.0e-10 * std::max(1.0, std::abs(wr[j_cur]));
+        if (std::abs(wi[j_cur]) > im_tol) continue;
 
         double nrm_sq = 0.0;
         bool fin_vec = true;
         for (std::size_t r = 0; r < m; ++r) {
-          const double xr = vr[j * m + r];
+          const double xr = vr[j_cur * m + r];
           if (!std::isfinite(xr)) {
             fin_vec = false;
             break;
@@ -681,17 +686,17 @@ SlmSubspaceSolveOut solve_slm_eigenproblem_host(std::size_t k_eff,
         }
         if (!fin_vec || nrm_sq <= 0.0) continue;
         const double inv_n = 1.0 / std::sqrt(nrm_sq);
-        const double c0_abs = std::abs(vr[j * m + 0]) * inv_n;
+        const double c0_abs = std::abs(vr[j_cur * m + 0]) * inv_n;
         if (c0_abs < kMinC0Overlap) continue;
 
         const bool better =
-            !found || (wr[j] < best_eig - 1.0e-12) ||
-            (std::abs(wr[j] - best_eig) <= 1.0e-12 && c0_abs > best_c0);
+            !found || (wr[j_cur] < best_eig - 1.0e-12) ||
+            (std::abs(wr[j_cur] - best_eig) <= 1.0e-12 && c0_abs > best_c0);
         if (better) {
           found = true;
-          best_eig = wr[j];
+          best_eig = wr[j_cur];
           best_c0 = c0_abs;
-          for (std::size_t r = 0; r < m; ++r) best_vec[r] = vr[j * m + r] * inv_n;
+          for (std::size_t r = 0; r < m; ++r) best_vec[r] = vr[j_cur * m + r] * inv_n;
         }
       }
     }

@@ -8051,7 +8051,7 @@ __global__ void spring_write_candidate_kernel(const T* phi_new,
                                               double scale_1,
                                               double wd_coeff,
                                               double scale_mult,
-                                              double mom_scale,
+                                              double vel_scale,
                                               T* delta_out,
                                               T* phi_next_out) {
   const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -8063,7 +8063,7 @@ __global__ void spring_write_candidate_kernel(const T* phi_new,
   }
   delta_out[j] = static_cast<T>(scale_mult * delta);
   if (phi_next_out != nullptr) {
-    phi_next_out[j] = static_cast<T>(scale_mult * mom_scale * ph);
+    phi_next_out[j] = static_cast<T>(vel_scale * ph);
   }
 }
 
@@ -8275,6 +8275,9 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
           d_params, d_wd_mask_.data(), d_anchor_params_.data(), use_anchor, P, d_w_wd);
     }
     if (cfg_.weight_decay_mode != ferminet::opt::WeightDecayMode::Decoupled) {
+      // Allocate `d_vt_qwd_f64` in outer `cand_scope` BEFORE opening `wd_prep_scope` so it persists
+      // across the candidate loop below!
+      d_vt_qwd_f64 = ctx.arena().alloc<double>(B);
       DeviceArenaScope wd_prep_scope(ctx.arena());
       T* d_tmp_p = ctx.arena().alloc<T>(P);
       T* d_qw_t = ctx.arena().alloc<T>(B);
@@ -8282,7 +8285,6 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
       mul_sqrt_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_D_.data(), d_w_wd, d_tmp_p, P);
       launch_row_dots_2vec<T>(ctx, d_O_inout, d_tmp_p, nullptr, T(0), d_qw_t, nullptr);
       cast_vec_kernel<T, double><<<b_blk, kBlockThreads, 0, ctx.stream()>>>(d_qw_t, d_qw_f64, B);
-      d_vt_qwd_f64 = ctx.arena().alloc<double>(B);
       blas::gemv<double>(ctx, blas::Transpose::kTrans, B, B, 1.0, d_G_chol_f64_.data(), B,
                          d_qw_f64, 0.0, d_vt_qwd_f64);
     }
@@ -8417,10 +8419,12 @@ std::vector<SecondOrderCandidateOut> GpuSpringOptimizer<T>::prepare_and_generate
 
     const double scale_1 = -eff_lr * tr.trust_scale;
     const double mom_scale = cfg_.constrain_momentum ? tr.trust_scale : 1.0;
+    const double vel_scale =
+        cfg_.constrain_momentum ? std::min(1.0, spec.scale_mult * mom_scale) : mom_scale;
     T* d_phi_dst = (d_phis_out != nullptr) ? d_phis_out[m] : nullptr;
     spring_write_candidate_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
         d_work_p1_.data(), use_wd_m ? d_v_wd : nullptr, P, scale_1,
-        use_wd_m ? wd_coeff_base : 0.0, spec.scale_mult, mom_scale, d_deltas_out[m], d_phi_dst);
+        use_wd_m ? wd_coeff_base : 0.0, spec.scale_mult, vel_scale, d_deltas_out[m], d_phi_dst);
 
     int h_bad = (!std::isfinite(loss_re) || !std::isfinite(tr.step_norm)) ? 1 : 0;
     if (h_bad == 0 && P > 0) {
@@ -11597,10 +11601,12 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
                              : 1.0;
 
     const bool use_wd_m = need_any_wd && spec.apply_wd && (wd_coeff_base > 0.0);
+    const double vel_scale =
+        cfg_.constrain_momentum ? std::min(1.0, spec.scale_mult * s_buf) : s_buf;
     T* d_vel_dst = (d_vels_out != nullptr) ? d_vels_out[m] : nullptr;
     spring_write_candidate_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
         d_v_raw, use_wd_m ? d_w_wd : nullptr, P, scale_1,
-        use_wd_m ? wd_coeff_base : 0.0, spec.scale_mult, s_buf, d_deltas_out[m], d_vel_dst);
+        use_wd_m ? wd_coeff_base : 0.0, spec.scale_mult, vel_scale, d_deltas_out[m], d_vel_dst);
 
     const bool fin_ok = std::isfinite(loss_re) && std::isfinite(scale_1) &&
                         std::isfinite(v_raw_norm_sq) && (h_sc[3] < 0.5) &&

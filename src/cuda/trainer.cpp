@@ -1255,6 +1255,11 @@ void GpuTrainer<T>::build_optimizer() {
       throw std::invalid_argument(
           "GpuTrainer: optim.second_order.{cs_tr,slm} requires spring or ekspring/adam_ekspring");
     }
+    if (spring_ && spring_use_sharded_) {
+      throw std::invalid_argument(
+          "GpuTrainer: optim.second_order.{cs_tr,slm} with SPRING requires dense scores "
+          "(B*P*sizeof(T) <= spring_max_dense_bytes); use optim.optimizer=ekspring for huge B*P");
+    }
     second_order_ = std::make_unique<opt::GpuSecondOrderController<T>>(oc.second_order);
     if (spring_) {
       second_order_->initialize(spring_->current_base_nc(), spring_->current_base_damping());
@@ -3027,9 +3032,12 @@ train::TrainStepStats GpuTrainer<T>::step() {
             st.opt.fs_norm_sq = slm_dec.alpha_norm * slm_dec.alpha_norm;
             st.opt.nan_rolled_back = false;
           } else if (!need_fb_cand) {
+            // `prepare_and_generate_candidates` already updated KFAC covariance EMA for this batch;
+            // pass empty `kfac_inputs` so `step_progressive_adam` does not double-count it.
             st.opt = ekspring_->step_progressive_adam(
-                ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
-                lstats.energy_mean, lstats.clipped_energy_var, cfg_.optim.adam_ekspring,
+                ctx_, wf_->d_params(), d_grad_.data(), scores,
+                std::vector<opt::GpuKfacBlockInput<T>>{}, B, lstats.energy_mean,
+                lstats.clipped_energy_var, cfg_.optim.adam_ekspring,
                 /*skip_eigen_refresh=*/true, r_oos, opt::GpuLogPsiAtParamsFn<T>{}, hooks);
           } else if (cands[n_md].valid) {
             ekspring_->commit_candidate(ctx_, wf_->d_params(), d_deltas[n_md], d_vel_fb);
@@ -3831,6 +3839,16 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
         }
         ekspring_->upload_progressive_adam_state(ctx_, ast);
       }
+    }
+  }
+  if (second_order_) {
+    if (spring_) {
+      spring_->clear_dynamic_overrides();
+      second_order_->reset_dynamic_state(spring_->current_base_nc(), spring_->current_base_damping());
+    } else if (ekspring_) {
+      ekspring_->clear_dynamic_overrides();
+      second_order_->reset_dynamic_state(ekspring_->current_base_nc(),
+                                         ekspring_->current_base_damping());
     }
   }
   const bool has_kfac_curv = (!spinor_wf_) && (kfac_ || kspring_ || ekspring_);

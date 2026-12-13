@@ -375,6 +375,28 @@ void test_slm_math_and_gpu_step(CudaContext& ctx) {
   CHECK(sol_sym.eff_alpha_norm <= 0.15 + 1.0e-12,
         "SLM step radius must obey r_max cap");
 
+  // 3C-ii. Almost-defective 2x2 Jordan block with tiny conjugate imaginary part (`wi = 1e-11 <= im_tol`):
+  //   Q * [[-1, 1], [-1e-22, -1]] * Q^T has true eigenvector Re(v) = Q[:,0] = (0.3, s) (`alpha = s/0.3 > 0`),
+  //   whereas Im(v) ~ Q[:,1] = (s, -0.3) has larger |c0| = s > 0.3 but residual 1.0 (NOT an eigenvector!).
+  //   Verify `dgeev_` skips `vr[:, j+1] = Im(v)` and selects the true eigenvector `Re(v)`!
+  {
+    const double c = 0.3;
+    const double s = std::sqrt(1.0 - c * c);
+    // J = [[-1, 1], [-1e-22, -1]]; A = Q * J * Q^T where Q = [[c, s], [s, -c]] (orthogonal symmetric)
+    const double j00 = -1.0, j01 = 1.0, j10 = -1.0e-22, j11 = -1.0;
+    const double qj00 = c * j00 + s * j10, qj01 = c * j01 + s * j11;
+    const double qj10 = s * j00 - c * j10, qj11 = s * j01 - c * j11;
+    std::vector<double> dH_jordan = {
+        qj00 * c + qj01 * s, qj00 * s - qj01 * c,
+        qj10 * c + qj11 * s, qj10 * s - qj11 * c,
+    };
+    const auto sol_j = solve_slm_eigenproblem_host(1, dH_jordan.data(), 0.0, 0.0, 100.0);
+    CHECK(sol_j.valid && !sol_j.used_sym_fallback, "Near-real Jordan pair must solve via dgeev_");
+    const double expected_alpha = s / c;
+    CHECK(std::abs(sol_j.alpha_eff[0] - expected_alpha) < 1.0e-6,
+          "dgeev_ must select Re(v) and NEVER misinterpret Im(v) as an eigenvector");
+  }
+
   // 3D. GPU `run_slm_step` on a genuine 1D Hermitian quantum harmonic oscillator:
   //     H = -0.5 d^2/dx^2 + 0.5 x^2,  log|Psi(theta; x)| = -0.5*th0*x^2 - th1*x - 0.1*th2*x^4
   //     Exact ground state: (1.0, 0.0, 0.0), E0 = 0.5 Ha!
@@ -568,6 +590,83 @@ void test_velocity_consistency_and_parity(CudaContext& ctx) {
   }
   CHECK(max_par_p < 1e-11 && max_par_phi < 1e-11,
         "SPRING candidate commit must match step_from_centered_energy_inplace to < 1e-11");
+
+  // 4B. SPRING Nullspace Weight Decay (`weight_decay > 0`, exercises `d_vt_qwd_f64` arena lifetime
+  //     across multiple candidates!) + velocity-cap check for `scale_mult = 2.0`:
+  {
+    ferminet::opt::SpringConfig wd_cfg = scfg;
+    wd_cfg.weight_decay = 0.05;
+    wd_cfg.weight_decay_mode = ferminet::opt::WeightDecayMode::Nullspace;
+    ParamBlockMeta blk;
+    blk.name = "mlp/0";
+    blk.offset = 0;
+    blk.size = P;
+    blk.in_dim = 4;
+    blk.out_dim = 6;
+    blk.has_bias = false;
+    blk.weight_decay = true;
+    blk.kfac_type = ParamBlockType::DenseKronecker;
+    blk.shape = {4, 6};
+    std::vector<ParamBlockMeta> blocks = {blk};
+
+    DeviceBuffer<double> dp_ref, dO_ref, dp_cand, dO_cand;
+    dp_ref.upload(h_params.data(), P, ctx.stream());
+    dO_ref.upload(h_O.data(), B * P, ctx.stream());
+    dp_cand.upload(h_params.data(), P, ctx.stream());
+    dO_cand.upload(h_O.data(), B * P, ctx.stream());
+
+    GpuSpringOptimizer<double> wd_ref(wd_cfg, blocks);
+    wd_ref.init(ctx, P, dp_ref.data());
+    wd_ref.step_from_centered_energy_inplace(ctx, dp_ref.data(), dO_ref.matrix_view(B, P),
+                                             d_eps.data(), -2.0, 0.1, nullptr);
+    std::vector<double> p_wd_ref(P);
+    dp_ref.download(p_wd_ref.data(), P, ctx.stream());
+    ctx.synchronize();
+
+    GpuSpringOptimizer<double> wd_cand(wd_cfg, blocks);
+    wd_cand.init(ctx, P, dp_cand.data());
+    DeviceBuffer<double> d_d0, d_d1, d_d2, d_ph0, d_ph1, d_ph2;
+    d_d0.resize(P, false, ctx.stream());
+    d_d1.resize(P, false, ctx.stream());
+    d_d2.resize(P, false, ctx.stream());
+    d_ph0.resize(P, false, ctx.stream());
+    d_ph1.resize(P, false, ctx.stream());
+    d_ph2.resize(P, false, ctx.stream());
+    double* dd_arr[3] = {d_d0.data(), d_d1.data(), d_d2.data()};
+    double* dp_arr[3] = {d_ph0.data(), d_ph1.data(), d_ph2.data()};
+    // 3 candidates (index 1 matches exact ref; index 0 tests `scale_mult = 2.0` velocity cap!):
+    std::vector<SecondOrderCandidateSpec> wd_specs = {
+        SecondOrderCandidateSpec{wd_cfg.damping.damping, wd_cfg.norm_constraint, 2.0, true, true},
+        SecondOrderCandidateSpec{wd_cfg.damping.damping, wd_cfg.norm_constraint, 1.0, true, true},
+        SecondOrderCandidateSpec{wd_cfg.damping.damping * 4.0, wd_cfg.norm_constraint, 1.0, true, true},
+    };
+    const auto wd_out = wd_cand.prepare_and_generate_candidates_inplace(
+        ctx, dp_cand.data(), dO_cand.matrix_view(B, P), d_eps.data(), -2.0, 0.1, nullptr,
+        wd_specs, dd_arr, dp_arr);
+    CHECK(wd_out[0].valid && wd_out[1].valid && wd_out[2].valid,
+          "All 3 Nullspace WD SPRING candidates must be valid");
+    wd_cand.commit_candidate(ctx, dp_cand.data(), d_d1.data(), d_ph1.data());
+
+    std::vector<double> p_wd_cand(P), phi0_h(P), phi1_h(P);
+    dp_cand.download(p_wd_cand.data(), P, ctx.stream());
+    d_ph0.download(phi0_h.data(), P, ctx.stream());
+    d_ph1.download(phi1_h.data(), P, ctx.stream());
+    ctx.synchronize();
+
+    double max_wd_err = 0.0;
+    double n0_sq = 0.0, n1_sq = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      max_wd_err = std::max(max_wd_err, std::abs(p_wd_cand[j] - p_wd_ref[j]));
+      n0_sq += phi0_h[j] * phi0_h[j];
+      n1_sq += phi1_h[j] * phi1_h[j];
+    }
+    CHECK(max_wd_err < 1e-11,
+          "SPRING Nullspace WD multi-candidate commit must match step_from_centered_energy_inplace to < 1e-11");
+    // Velocity norm for scale_mult=2.0 must never exceed unscaled ||phi_new|| (bounded by phi_norm_sq):
+    CHECK(n0_sq <= wd_out[0].stats.phi_norm_sq * (1.0 + 1e-12),
+          "scale_mult=2.0 stored velocity must be capped at <= 1.0 * ||phi_new||");
+    (void)n1_sq;
+  }
 }
 
 // -----------------------------------------------------------------------------
