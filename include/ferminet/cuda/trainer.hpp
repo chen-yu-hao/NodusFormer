@@ -17,6 +17,7 @@
 #include "ferminet/cuda/ham_vmc.hpp"
 #include "ferminet/cuda/net.hpp"
 #include "ferminet/cuda/opt.hpp"
+#include "ferminet/cuda/opt_second_order.hpp"
 #include "ferminet/cuda/relativistic.hpp"
 #include "ferminet/cuda/runtime.hpp"
 #include "ferminet/cuda/spinor.hpp"
@@ -195,6 +196,9 @@ class GpuTrainer {
   CudaPrecision precision() const noexcept { return opts_.precision; }
   bool is_spinor() const noexcept { return spinor_wf_ != nullptr; }
   bool has_core_hole() const noexcept { return core_hole_eval_ != nullptr; }
+  const opt::SecondOrderState* second_order_state() const noexcept {
+    return second_order_ ? &second_order_->state() : nullptr;
+  }
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);
@@ -307,6 +311,7 @@ class GpuTrainer {
   std::unique_ptr<opt::GpuSpringOptimizer<T>> spring_;
   std::unique_ptr<opt::GpuKSpringOptimizer<T>> kspring_;
   std::unique_ptr<opt::GpuEkSpringOptimizer<T>> ekspring_;
+  std::unique_ptr<opt::GpuSecondOrderController<T>> second_order_;
   bool spring_use_sharded_ = false;
 
   // Persistent VRAM buffers (zero per-step cudaMalloc / PCIe copy):

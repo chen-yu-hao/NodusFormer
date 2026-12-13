@@ -421,6 +421,58 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   if (optim.spring.gram.mode == GramMode::Nystrom && optim.spring.rnc.order > 1) {
     throw std::invalid_argument("spring.gram.mode='nystrom' cannot be combined with rnc.order > 1");
   }
+  if (optim.second_order.any_enabled()) {
+    const auto& so = optim.second_order;
+    if (optim.optimizer != "spring" && optim.optimizer != "ekspring" &&
+        optim.optimizer != "proximal_ekspring" && optim.optimizer != "adam_ekspring") {
+      throw std::invalid_argument(
+          "optim.second_order.{cs_tr,slm} requires optim.optimizer in {spring, ekspring, proximal_ekspring, adam_ekspring}");
+    }
+    if (optim.objective != "vmc" || system.states >= 2 || network.complex_output || network.spinor ||
+        optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
+      throw std::invalid_argument(
+          "optim.second_order.{cs_tr,slm} requires real single-state VMC (states <= 1, no spinor/complex/anchor)");
+    }
+    if (so.cs_every < 1 || so.cs_every > 100) {
+      throw std::invalid_argument("optim.second_order.cs_every must be in [1, 100]");
+    }
+    if (so.cs_ess_min <= 0.0 || so.cs_ess_min > 1.0) {
+      throw std::invalid_argument("optim.second_order.cs_ess_min must be in (0, 1]");
+    }
+    if (so.cs_ucb_kappa < 0.0) {
+      throw std::invalid_argument("optim.second_order.cs_ucb_kappa must be >= 0");
+    }
+    if (so.cs_nc_min <= 0.0 || so.cs_nc_max < so.cs_nc_min) {
+      throw std::invalid_argument("optim.second_order.cs_nc_{min,max} must satisfy 0 < min <= max");
+    }
+    if (so.cs_damping_min <= 0.0 || so.cs_damping_max < so.cs_damping_min || so.cs_damping_factor <= 1.0) {
+      throw std::invalid_argument("optim.second_order.cs_damping_{min,max,factor} invalid");
+    }
+    if (so.slm_every < 1) {
+      throw std::invalid_argument("optim.second_order.slm_every must be >= 1");
+    }
+    if (so.slm_dim < 1 || so.slm_dim > 8) {
+      throw std::invalid_argument("optim.second_order.slm_dim must be in [1, 8]");
+    }
+    if (so.slm_fd_eps < 0.0 || so.slm_log_psi_fd_eps < 0.0) {
+      throw std::invalid_argument("optim.second_order.slm_*_fd_eps must be >= 0");
+    }
+    if (so.slm_diag_shift <= 0.0 || so.slm_shift_min <= 0.0 || so.slm_shift_max < so.slm_shift_min) {
+      throw std::invalid_argument("optim.second_order.slm_diag_shift / shift_{min,max} must be > 0");
+    }
+    if (so.slm_xi < 0.0 || so.slm_xi > 1.0) {
+      throw std::invalid_argument("optim.second_order.slm_xi must be in [0, 1]");
+    }
+    if (so.slm_max_radius <= 0.0) {
+      throw std::invalid_argument("optim.second_order.slm_max_radius must be > 0");
+    }
+    if (so.slm_ess_min <= 0.0 || so.slm_ess_min > 1.0 || so.slm_ucb_kappa < 0.0) {
+      throw std::invalid_argument("optim.second_order.slm_{ess_min,ucb_kappa} invalid");
+    }
+    if (so.slm_svd_tol <= 0.0 || so.slm_svd_tol >= 1.0) {
+      throw std::invalid_argument("optim.second_order.slm_svd_tol must be in (0, 1)");
+    }
+  }
 
   // Relativistic & two-component spinor cross-field validation (`ferminet/train.py::_check_relativistic_config`):
   const auto& rc = system.relativistic;
@@ -1596,6 +1648,32 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.robust.sgdr_ema_alpha") cfg.optim.robust.sgdr_ema_alpha = as_dbl();
   else if (key == "optim.robust.sgdr_eval_warmup") cfg.optim.robust.sgdr_eval_warmup = as_int();
   else if (key == "optim.robust.total_iterations") cfg.optim.robust.total_iterations = as_i64();
+  else if (key == "optim.second_order.cs_tr") cfg.optim.second_order.cs_tr = as_bool();
+  else if (key == "optim.second_order.cs_every") cfg.optim.second_order.cs_every = as_int();
+  else if (key == "optim.second_order.cs_warmup_steps") cfg.optim.second_order.cs_warmup_steps = as_int();
+  else if (key == "optim.second_order.cs_ess_min") cfg.optim.second_order.cs_ess_min = as_dbl();
+  else if (key == "optim.second_order.cs_ucb_kappa") cfg.optim.second_order.cs_ucb_kappa = as_dbl();
+  else if (key == "optim.second_order.cs_nc_min") cfg.optim.second_order.cs_nc_min = as_dbl();
+  else if (key == "optim.second_order.cs_nc_max") cfg.optim.second_order.cs_nc_max = as_dbl();
+  else if (key == "optim.second_order.cs_damping_min") cfg.optim.second_order.cs_damping_min = as_dbl();
+  else if (key == "optim.second_order.cs_damping_max") cfg.optim.second_order.cs_damping_max = as_dbl();
+  else if (key == "optim.second_order.cs_damping_factor") cfg.optim.second_order.cs_damping_factor = as_dbl();
+  else if (key == "optim.second_order.cs_use_scale_candidates") cfg.optim.second_order.cs_use_scale_candidates = as_bool();
+  else if (key == "optim.second_order.slm") cfg.optim.second_order.slm = as_bool();
+  else if (key == "optim.second_order.slm_every") cfg.optim.second_order.slm_every = as_int();
+  else if (key == "optim.second_order.slm_dim") cfg.optim.second_order.slm_dim = as_int();
+  else if (key == "optim.second_order.slm_fd_eps") cfg.optim.second_order.slm_fd_eps = as_dbl();
+  else if (key == "optim.second_order.slm_log_psi_fd_eps") cfg.optim.second_order.slm_log_psi_fd_eps = as_dbl();
+  else if (key == "optim.second_order.slm_diag_shift") cfg.optim.second_order.slm_diag_shift = as_dbl();
+  else if (key == "optim.second_order.slm_shift_min") cfg.optim.second_order.slm_shift_min = as_dbl();
+  else if (key == "optim.second_order.slm_shift_max") cfg.optim.second_order.slm_shift_max = as_dbl();
+  else if (key == "optim.second_order.slm_xi") cfg.optim.second_order.slm_xi = as_dbl();
+  else if (key == "optim.second_order.slm_max_radius") cfg.optim.second_order.slm_max_radius = as_dbl();
+  else if (key == "optim.second_order.slm_ess_min") cfg.optim.second_order.slm_ess_min = as_dbl();
+  else if (key == "optim.second_order.slm_ucb_kappa") cfg.optim.second_order.slm_ucb_kappa = as_dbl();
+  else if (key == "optim.second_order.slm_mad_clip") cfg.optim.second_order.slm_mad_clip = as_dbl();
+  else if (key == "optim.second_order.slm_svd_tol") cfg.optim.second_order.slm_svd_tol = as_dbl();
+  else if (key == "optim.second_order.slm_warmup_steps") cfg.optim.second_order.slm_warmup_steps = as_int();
   else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
   else if (key == "optim.basis_anchor.target_state") cfg.optim.basis_anchor.target_state = as_int();
   else if (key == "optim.basis_anchor.basis") cfg.optim.basis_anchor.basis = raw_val;
@@ -2131,6 +2209,35 @@ std::string FermiNetConfig::to_json() const {
     << ", \"sgdr_ema_alpha\": " << optim.robust.sgdr_ema_alpha
     << ", \"sgdr_eval_warmup\": " << optim.robust.sgdr_eval_warmup
     << ", \"total_iterations\": " << optim.robust.total_iterations << "},\n";
+  {
+    const auto& so = optim.second_order;
+    o << "    \"second_order\": {\"cs_tr\": " << (so.cs_tr ? "true" : "false")
+      << ", \"cs_every\": " << so.cs_every
+      << ", \"cs_warmup_steps\": " << so.cs_warmup_steps
+      << ", \"cs_ess_min\": " << so.cs_ess_min
+      << ", \"cs_ucb_kappa\": " << so.cs_ucb_kappa
+      << ", \"cs_nc_min\": " << so.cs_nc_min
+      << ", \"cs_nc_max\": " << so.cs_nc_max
+      << ", \"cs_damping_min\": " << so.cs_damping_min
+      << ", \"cs_damping_max\": " << so.cs_damping_max
+      << ", \"cs_damping_factor\": " << so.cs_damping_factor
+      << ", \"cs_use_scale_candidates\": " << (so.cs_use_scale_candidates ? "true" : "false")
+      << ", \"slm\": " << (so.slm ? "true" : "false")
+      << ", \"slm_every\": " << so.slm_every
+      << ", \"slm_dim\": " << so.slm_dim
+      << ", \"slm_fd_eps\": " << so.slm_fd_eps
+      << ", \"slm_log_psi_fd_eps\": " << so.slm_log_psi_fd_eps
+      << ", \"slm_diag_shift\": " << so.slm_diag_shift
+      << ", \"slm_shift_min\": " << so.slm_shift_min
+      << ", \"slm_shift_max\": " << so.slm_shift_max
+      << ", \"slm_xi\": " << so.slm_xi
+      << ", \"slm_max_radius\": " << so.slm_max_radius
+      << ", \"slm_ess_min\": " << so.slm_ess_min
+      << ", \"slm_ucb_kappa\": " << so.slm_ucb_kappa
+      << ", \"slm_mad_clip\": " << so.slm_mad_clip
+      << ", \"slm_svd_tol\": " << so.slm_svd_tol
+      << ", \"slm_warmup_steps\": " << so.slm_warmup_steps << "},\n";
+  }
   o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false")
     << ", \"target_state\": " << optim.basis_anchor.target_state
     << ", \"anchor_batch_size\": " << optim.basis_anchor.anchor_batch_size

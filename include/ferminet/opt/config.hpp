@@ -375,6 +375,40 @@ struct LandscapeConfig {
   }
 };
 
+struct SecondOrderConfig {
+  // #6 Correlated-Sampling Multi-Damping Trust Region (CS-LM-TR):
+  bool cs_tr = false;                     ///< Enable CS-LM-TR multi-damping correlated-sampling trust region
+  int cs_every = 4;                       ///< Run CS-LM-TR every K_cs steps (1..20)
+  int cs_warmup_steps = 0;                ///< Steps before first CS-LM-TR verification
+  double cs_ess_min = 0.70;               ///< Stage 1 normalized ESS pruning threshold
+  double cs_ucb_kappa = 0.5;              ///< UCB conservative selection weight (dE + kappa * SE)
+  double cs_nc_min = 5.0e-4;              ///< Lower bound for adapted trust-region norm_constraint
+  double cs_nc_max = 2.0e-2;              ///< Upper bound for adapted trust-region norm_constraint
+  double cs_damping_min = 1.0e-6;         ///< Lower bound for adapted damping lambda_t
+  double cs_damping_max = 1.0;            ///< Upper bound for adapted damping lambda_t
+  double cs_damping_factor = 4.0;         ///< Multiplicative candidate spread {lam/f, lam, f*lam}
+  bool cs_use_scale_candidates = false;   ///< Use step-scale {2.0, 1.0, 0.5} instead of multi-damping
+
+  // #5 Subspace-Projected Linear Method (Krylov / Multi-Damping SLM):
+  bool slm = false;                       ///< Enable periodic Subspace-Projected Linear Method
+  int slm_every = 8;                      ///< Run 1 SLM step every M_SLM steps (1 = every step)
+  int slm_dim = 5;                        ///< Compact candidate subspace dimension k (1..8)
+  double slm_fd_eps = 0.0;                ///< Directional E_L FD step (0 = auto: 2e-3 FP64 / 5e-3 FP32)
+  double slm_log_psi_fd_eps = 0.0;        ///< Centered FD step for O*V when O is unmaterialized (0 = auto)
+  double slm_diag_shift = 0.1;            ///< Initial diagonal stabilization shift a_0
+  double slm_shift_min = 1.0e-4;          ///< Minimum adaptive diagonal shift
+  double slm_shift_max = 100.0;           ///< Maximum adaptive diagonal shift
+  double slm_xi = 0.5;                    ///< Toulouse-Umrigar nonlinear rescaling parameter xi in [0, 1]
+  double slm_max_radius = 0.15;           ///< Fubini-Study step radius cap ||alpha||_2 <= r_max
+  double slm_ess_min = 0.70;              ///< Correlated-sampling ESS threshold for SLM acceptance
+  double slm_ucb_kappa = 0.5;             ///< UCB weight for 3-shift correlated-sampling selection
+  double slm_mad_clip = 5.0;              ///< Robust MAD outlier clip on dE and dE_L (<= 0 disables)
+  double slm_svd_tol = 1.0e-5;            ///< Relative singular-value drop tolerance for Y = O_bar V
+  int slm_warmup_steps = 10;              ///< Base steps before first SLM step
+
+  bool any_enabled() const noexcept { return cs_tr || slm; }
+};
+
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
@@ -397,6 +431,7 @@ struct OptimConfig {
   EkSpringConfig ekspring{};
   AdamEkSpringConfig adam_ekspring{};
   RobustOptConfig robust{};
+  SecondOrderConfig second_order{};
   WqmcConfig wqmc{};
   VmcOverlapConfig vmc_overlap{};
   SymmetrySubConfig symmetry{};

@@ -232,6 +232,10 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    if (cfg.optim.second_order.any_enabled()) {
+      throw std::invalid_argument(
+          "optim.second_order.{cs_tr,slm} requires the CUDA backend (--device=cuda with a visible GPU)");
+    }
     train::Trainer trainer(cfg, topts);
     trainer.initialize();
     const int nthr = topts.num_threads > 0 ? topts.num_threads : core::max_threads();
