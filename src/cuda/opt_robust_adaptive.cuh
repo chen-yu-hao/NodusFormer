@@ -55,7 +55,8 @@ inline PsClipWeightsResult compute_ps_clip_weights_host(const double* p_base,
                                                         std::size_t M,
                                                         double c_o,
                                                         double c_e,
-                                                        double ess_min) {
+                                                        double ess_min,
+                                                        const double* local_energy_im = nullptr) {
   PsClipWeightsResult res;
   res.p_tilde.assign(M, 0.0);
   res.q.assign(M, 1.0);
@@ -83,15 +84,25 @@ inline PsClipWeightsResult compute_ps_clip_weights_host(const double* p_base,
     for (double& pb : p) pb /= p_sum;
   }
 
-  // 1. Energy Huber weights `w_b^E`:
+  // 1. Energy Huber weights `w_b^E` (real or complex radial residual):
   if (local_energy != nullptr && c_e > 0.0) {
-    std::vector<double> e_vec(local_energy, local_energy + M);
-    const double med_e = host_median_of_finite(e_vec);
+    std::vector<double> er_vec(local_energy, local_energy + M);
+    const double med_er = host_median_of_finite(er_vec);
+    double med_ei = 0.0;
+    if (local_energy_im != nullptr) {
+      std::vector<double> ei_vec(local_energy_im, local_energy_im + M);
+      med_ei = host_median_of_finite(ei_vec);
+    }
     double tv = 0.0;
     double p_fin_sum = 0.0;
     for (std::size_t b = 0; b < M; ++b) {
-      if (std::isfinite(local_energy[b])) {
-        tv += p[b] * std::abs(local_energy[b] - med_e);
+      const bool fin = std::isfinite(local_energy[b]) &&
+                       (local_energy_im == nullptr || std::isfinite(local_energy_im[b]));
+      if (fin) {
+        const double der = local_energy[b] - med_er;
+        const double dei = (local_energy_im != nullptr) ? (local_energy_im[b] - med_ei) : 0.0;
+        const double r = (local_energy_im != nullptr) ? std::hypot(der, dei) : std::abs(der);
+        tv += p[b] * r;
         p_fin_sum += p[b];
       }
     }
@@ -99,19 +110,25 @@ inline PsClipWeightsResult compute_ps_clip_weights_host(const double* p_base,
     const double tau_e = c_e * tv;
     const double tau_e_sq = tau_e * tau_e;
     for (std::size_t b = 0; b < M; ++b) {
-      if (!std::isfinite(local_energy[b])) {
+      const bool fin = std::isfinite(local_energy[b]) &&
+                       (local_energy_im == nullptr || std::isfinite(local_energy_im[b]));
+      if (!fin) {
         res.w_energy[b] = 0.0;
       } else if (tv <= 1.0e-30) {
         // Exact eigenstate (constant E_L): zero residuals -> unit energy weights.
         res.w_energy[b] = 1.0;
       } else {
-        const double de = local_energy[b] - med_e;
-        res.w_energy[b] = std::min(1.0, tau_e_sq / std::max(de * de, 1.0e-30));
+        const double der = local_energy[b] - med_er;
+        const double dei = (local_energy_im != nullptr) ? (local_energy_im[b] - med_ei) : 0.0;
+        const double r2 = der * der + dei * dei;
+        res.w_energy[b] = std::min(1.0, tau_e_sq / std::max(r2, 1.0e-30));
       }
     }
   } else if (local_energy != nullptr) {
     for (std::size_t b = 0; b < M; ++b) {
-      res.w_energy[b] = std::isfinite(local_energy[b]) ? 1.0 : 0.0;
+      const bool fin = std::isfinite(local_energy[b]) &&
+                       (local_energy_im == nullptr || std::isfinite(local_energy_im[b]));
+      res.w_energy[b] = fin ? 1.0 : 0.0;
     }
   }
 
@@ -743,6 +760,115 @@ __global__ void add_f64_to_t_vec_kernel(const T* a, const double* b_f64, std::si
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) {
     out[i] = static_cast<T>(static_cast<double>(a[i]) + b_f64[i]);
+  }
+}
+
+/// Block-diagonal scaling `G_c <- diag(Q, Q) * G_c * diag(Q, Q)` for complex SPRING (`M = 2*B`).
+__global__ void ps_clip_scale_gram_complex_f64_kernel(double* G_f64,
+                                                      const double* q,
+                                                      std::size_t B) {
+  const std::size_t M = 2 * B;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= M * M) return;
+  const std::size_t r = idx / M;
+  const std::size_t c = idx % M;
+  const std::size_t rb = (r < B) ? r : (r - B);
+  const std::size_t cb = (c < B) ? c : (c - B);
+  G_f64[idx] *= q[rb] * q[cb];
+}
+
+/// Build row-major `[2*B, 2]` orthonormal block projector `U = [[u, 0], [0, u]]`.
+__global__ void ps_clip_build_u_complex_f64_kernel(const double* u,
+                                                   std::size_t B,
+                                                   double* U_m2) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t M = 2 * B;
+  if (i >= M) return;
+  if (i < B) {
+    U_m2[2 * i + 0] = u[i];
+    U_m2[2 * i + 1] = 0.0;
+  } else {
+    U_m2[2 * i + 0] = 0.0;
+    U_m2[2 * i + 1] = u[i - B];
+  }
+}
+
+/// Exact complex Gram re-centering `G <- (I - U U^T) G (I - U U^T)` for `U = [[u, 0], [0, u]]` (`M = 2*B`).
+__global__ void ps_clip_recenter_gram_complex_f64_kernel(double* G_f64,
+                                                         double* G_chol_f64,
+                                                         const double* u,
+                                                         const double* GU_m2,
+                                                         const double* UtGU_22,
+                                                         std::size_t B,
+                                                         double lambda_diag) {
+  const std::size_t M = 2 * B;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= M * M) return;
+  const std::size_t r = idx / M;
+  const std::size_t c = idx % M;
+  const std::size_t a = (r < B) ? 0 : 1;
+  const std::size_t b = (c < B) ? 0 : 1;
+  const double ur = u[r - a * B];
+  const double uc = u[c - b * B];
+  const double val = G_f64[idx] - ur * GU_m2[2 * c + a] - GU_m2[2 * r + b] * uc +
+                     ur * uc * UtGU_22[2 * a + b];
+  G_f64[idx] = val;
+  if (G_chol_f64 != nullptr) {
+    G_chol_f64[idx] = (r == c) ? (val + lambda_diag) : val;
+  }
+}
+
+/// Recompute clean Huber-IRLS diagonal Fisher EMA in complex SPRING (`O_tilde_mp = [O_re; O_im]`).
+template <typename T>
+__global__ void ps_clip_recompute_spring_complex_ema_kernel(ConstDeviceMatrixView<T> O_tilde_mp,
+                                                            std::size_t B,
+                                                            const T* d_D,
+                                                            const double* q,
+                                                            const double* w_shift,
+                                                            double gamma_f,
+                                                            const double* ema_backup,
+                                                            double* ema_inout) {
+  const std::size_t j = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t P = O_tilde_mp.cols();
+  const std::size_t ld = O_tilde_mp.ld();
+  if (j >= P) return;
+
+  const T* col_re = O_tilde_mp.data() + j;
+  const T* col_im = O_tilde_mp.data() + B * ld + j;
+  double s_sq_re = 0.0, s_mean_re = 0.0;
+  double s_sq_im = 0.0, s_mean_im = 0.0;
+  for (std::size_t i = 0; i < B; ++i) {
+    const double qi = q[i];
+    const double wi = w_shift[i];
+    const double vr = static_cast<double>(col_re[i * ld]);
+    const double vi = static_cast<double>(col_im[i * ld]);
+    const double qvr = qi * vr;
+    const double qvi = qi * vi;
+    s_sq_re = fma(qvr, qvr, s_sq_re);
+    s_mean_re = fma(wi, vr, s_mean_re);
+    s_sq_im = fma(qvi, qvi, s_sq_im);
+    s_mean_im = fma(wi, vi, s_mean_im);
+  }
+  const double dj = static_cast<double>(d_D[j]);
+  const double m2_new = fmax(dj * (s_sq_re - s_mean_re * s_mean_re), 0.0) +
+                        fmax(dj * (s_sq_im - s_mean_im * s_mean_im), 0.0);
+  ema_inout[j] = gamma_f * ema_backup[j] + (1.0 - gamma_f) * m2_new;
+}
+
+/// Pack `[w_shift; 0]` and `[0; w_shift]` for complex PS-Clip gauge shift (`M = 2*B`).
+__global__ void ps_clip_pack_wshift_complex_f64_kernel(const double* w_shift,
+                                                       std::size_t B,
+                                                       double* w_re_2b,
+                                                       double* w_im_2b) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t M = 2 * B;
+  if (i >= M) return;
+  if (i < B) {
+    w_re_2b[i] = w_shift[i];
+    w_im_2b[i] = 0.0;
+  } else {
+    w_re_2b[i] = 0.0;
+    w_im_2b[i] = w_shift[i - B];
   }
 }
 

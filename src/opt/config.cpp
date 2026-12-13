@@ -720,6 +720,15 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (rb.sgdr_eval_warmup < 1) {
       throw std::invalid_argument("optim.robust.sgdr_eval_warmup must be >= 1");
     }
+    if (rb.any_enabled() && optim.optimizer != "spring" && optim.optimizer != "ekspring" &&
+        optim.optimizer != "proximal_ekspring") {
+      throw std::invalid_argument(
+          "optim.robust.* is only supported with optim.optimizer in {'spring', 'ekspring', 'proximal_ekspring'}");
+    }
+    if (use_complex && (rb.ms_sr || rb.prime_momentum || rb.fs_sgld || rb.sgdr_cycles >= 2)) {
+      throw std::invalid_argument(
+          "Complex wavefunctions currently support optim.robust.ps_clip only (ms_sr/prime_momentum/fs_sgld/sgdr require real wavefunctions)");
+    }
   }
 
   // Core-hole projector validation (`optim.core_hole`):

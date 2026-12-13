@@ -595,7 +595,8 @@ class GpuSpringOptimizer {
       std::function<void(ConstDeviceMatrixView<T> d_vecs_b_x_k, DeviceMatrixView<T> d_out_p_x_k)>
           multiply_o_tilde_T_fn,
       const T* d_raw_local_energy = nullptr,
-      ConstDeviceMatrixView<T> d_O_tilde_opt = {});
+      ConstDeviceMatrixView<T> d_O_tilde_opt = {},
+      std::function<void(const double* d_ps_q, const double* d_ps_wshift)> recompute_ema_fn = {});
 
   ferminet::opt::SpringConfig cfg_;
   std::vector<ParamBlockMeta> blocks_;
@@ -902,12 +903,15 @@ class GpuEkSpringOptimizer {
 };
 
 /// Compute `B`-walker energy Huber-IRLS weights `w_b^E` on device (for EK-SPRING full-batch
-/// `GpuLossClipper` gradient weighting when `optim.robust.ps_clip = true`). Returns `ESS(w)/B`.
+/// `GpuLossClipper` gradient weighting when `optim.robust.ps_clip = true`). Returns `ESS(w)/B`,
+/// and optionally writes exact unweighted Born `(mean, var)` in FP64 with zero extra PCIe copies.
 template <typename T>
 double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
                                           std::size_t B,
                                           const T* d_local_energy,
                                           double c_e,
-                                          T* d_weights_out);
+                                          T* d_weights_out,
+                                          double* unweighted_mean_out = nullptr,
+                                          double* unweighted_var_out = nullptr);
 
 }  // namespace ferminet::cuda::opt
