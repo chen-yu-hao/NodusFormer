@@ -1326,6 +1326,7 @@ void verify_checkpoint_reuse_suite(CudaContext& ctx) {
                                                    (i & 1) ? 0.4 : -0.4});
     }
     NodusFormerConfig cfg;
+    cfg.attn_mode = "dense_q";
     cfg.determinants = 16;
     cfg.num_layers = 4;
     cfg.embed_dim = 256;
@@ -1364,6 +1365,7 @@ void verify_checkpoint_reuse_suite(CudaContext& ctx) {
         Atom("H", 1, {0.0, +1.75, +2.32}), Atom("H", 1, {0.0, -1.75, +2.32}),
     };
     NodusFormerConfig cfg;
+    cfg.attn_mode = "dense_q";
     cfg.determinants = 4;
     cfg.num_layers = 4;
     cfg.embed_dim = 64;
@@ -1945,8 +1947,7 @@ void verify_multiref_case(CudaContext& ctx,
   //    after warmup (val_grad bypasses graph capture for non-isotropic envelopes).
   if (test_graph_mutation && n_states == 1) {
     std::vector<double> p2 = params;
-    if (cfg.qk_dim == 64 && std::is_same_v<T, float> &&
-        ctx.matmul_precision() == ferminet::cuda::MatmulPrecision::kPedanticFp32) {
+    if (cfg.qk_dim == 64 && std::is_same_v<T, float>) {
       // Isolate Q/K replay from the near-node O3 determinant under a global perturbation.
       const auto perturb_qk = [&](const auto& layer) {
         for (const auto& w : {layer.q_w, layer.k_w})
@@ -2410,6 +2411,8 @@ static void run_o3_jet(CudaContext& ctx, bool benchmark) {
   sys.nspins = {12, 12};
   NodusFormerConfig cfg;
   cfg.determinants = 4;
+  cfg.qk_dim = 8;
+  cfg.lowrank_rank = 16;
   cfg.attn_mode = "hybrid";
   cfg.use_attn_out_proj = true;
   cfg.use_det_weights = true;
