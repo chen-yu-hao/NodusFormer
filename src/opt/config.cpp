@@ -1041,8 +1041,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
         !std::isfinite(lf.probe_steady_fs_thresh) || lf.probe_steady_fs_thresh <= 0.0 ||
         !std::isfinite(lf.descent_rel_vpe_thresh) || lf.descent_rel_vpe_thresh <= 0.0 ||
         !std::isfinite(lf.descent_rel_vpe_ratio) || lf.descent_rel_vpe_ratio <= 0.0 ||
+        !std::isfinite(lf.steady_vpe_ratio_min) || lf.steady_vpe_ratio_min < 0.0 ||
+        lf.steady_vpe_ratio_min > 2.0 ||
         !std::isfinite(lf.steady_cos_max) || lf.steady_cos_max <= 0.0) {
-      throw std::invalid_argument("optim.lifecycle threshold parameters must be finite and > 0");
+      throw std::invalid_argument("optim.lifecycle threshold parameters must be finite and valid");
     }
     if (lf.homotopy_min_electrons < 1 || !std::isfinite(lf.homotopy_max_vpe) ||
         lf.homotopy_max_vpe <= 0.0 || !std::isfinite(lf.homotopy_vee_scale_init) ||
@@ -1053,8 +1055,9 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
         lf.escape_min_steps < 1 || lf.escape_max_steps < lf.escape_min_steps) {
       throw std::invalid_argument("optim.lifecycle escape schedule parameters invalid");
     }
-    if (lf.min_descent_steps < 0 || lf.steady_confirm_steps < 1 ||
-        lf.steady_min_remaining_steps < 0 || lf.min_steady_steps < 0 ||
+    if (lf.min_descent_steps < 0 || lf.max_descent_dwell_steps < 0 ||
+        lf.steady_confirm_steps < 1 || lf.steady_min_remaining_steps < 0 ||
+        lf.min_steady_steps < 0 || lf.max_steady_dwell_steps < 0 ||
         lf.downshift_grace_steps < 0 || lf.downshift_confirm_steps < 1) {
       throw std::invalid_argument("optim.lifecycle phase step counts invalid");
     }
@@ -1107,9 +1110,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
         lf.polish_hist_fs_max <= 0.0) {
       throw std::invalid_argument("optim.lifecycle polish parameters invalid");
     }
-    if (!std::isfinite(lf.ps_clip_c_o) || lf.ps_clip_c_o < 0.0 ||
+    if (lf.ps_clip_min_electrons < 1 ||
+        !std::isfinite(lf.ps_clip_c_o) || lf.ps_clip_c_o < 0.0 ||
         !std::isfinite(lf.ps_clip_c_e) || lf.ps_clip_c_e < 0.0) {
-      throw std::invalid_argument("optim.lifecycle ps_clip_{c_o,c_e} must be finite and >= 0");
+      throw std::invalid_argument("optim.lifecycle ps_clip parameters invalid");
     }
   }
 }
@@ -1971,7 +1975,8 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.lifecycle.probe_steady_fs_thresh") cfg.optim.lifecycle.probe_steady_fs_thresh = as_dbl();
   else if (key == "optim.lifecycle.descent_rel_vpe_thresh") cfg.optim.lifecycle.descent_rel_vpe_thresh = as_dbl();
   else if (key == "optim.lifecycle.descent_rel_vpe_ratio") cfg.optim.lifecycle.descent_rel_vpe_ratio = as_dbl();
-  else if (key == "optim.lifecycle.steady_cos_max") cfg.optim.lifecycle.steady_cos_max = as_dbl();
+  else if (key == "optim.lifecycle.steady_vpe_ratio_min") cfg.optim.lifecycle.steady_vpe_ratio_min = as_dbl();
+  else if (key == "optim.lifecycle.steady_cos_max" || key == "optim.lifecycle.steady_cos_thresh") cfg.optim.lifecycle.steady_cos_max = as_dbl();
   else if (key == "optim.lifecycle.allow_homotopy") cfg.optim.lifecycle.allow_homotopy = as_bool();
   else if (key == "optim.lifecycle.homotopy_min_electrons") cfg.optim.lifecycle.homotopy_min_electrons = as_int();
   else if (key == "optim.lifecycle.homotopy_max_vpe") cfg.optim.lifecycle.homotopy_max_vpe = as_dbl();
@@ -1980,6 +1985,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.lifecycle.escape_min_steps") cfg.optim.lifecycle.escape_min_steps = as_int();
   else if (key == "optim.lifecycle.escape_max_steps") cfg.optim.lifecycle.escape_max_steps = as_int();
   else if (key == "optim.lifecycle.min_descent_steps") cfg.optim.lifecycle.min_descent_steps = as_int();
+  else if (key == "optim.lifecycle.max_descent_dwell_steps") cfg.optim.lifecycle.max_descent_dwell_steps = as_int();
   else if (key == "optim.lifecycle.steady_confirm_steps") cfg.optim.lifecycle.steady_confirm_steps = as_int();
   else if (key == "optim.lifecycle.steady_min_remaining_steps") cfg.optim.lifecycle.steady_min_remaining_steps = as_int();
   else if (key == "optim.lifecycle.descent_damping_min") cfg.optim.lifecycle.descent_damping_min = as_dbl();
@@ -1998,6 +2004,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.lifecycle.steady_nc_min") cfg.optim.lifecycle.steady_nc_min = as_dbl();
   else if (key == "optim.lifecycle.steady_nc_max") cfg.optim.lifecycle.steady_nc_max = as_dbl();
   else if (key == "optim.lifecycle.min_steady_steps") cfg.optim.lifecycle.min_steady_steps = as_int();
+  else if (key == "optim.lifecycle.max_steady_dwell_steps") cfg.optim.lifecycle.max_steady_dwell_steps = as_int();
   else if (key == "optim.lifecycle.downshift_grace_steps") cfg.optim.lifecycle.downshift_grace_steps = as_int();
   else if (key == "optim.lifecycle.downshift_confirm_steps") cfg.optim.lifecycle.downshift_confirm_steps = as_int();
   else if (key == "optim.lifecycle.downshift_vpe_mult") cfg.optim.lifecycle.downshift_vpe_mult = as_dbl();
@@ -2022,6 +2029,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.lifecycle.polish_hist_vpe_max") cfg.optim.lifecycle.polish_hist_vpe_max = as_dbl();
   else if (key == "optim.lifecycle.polish_hist_fs_max") cfg.optim.lifecycle.polish_hist_fs_max = as_dbl();
   else if (key == "optim.lifecycle.use_ps_clip") cfg.optim.lifecycle.use_ps_clip = as_bool();
+  else if (key == "optim.lifecycle.ps_clip_min_electrons") cfg.optim.lifecycle.ps_clip_min_electrons = as_int();
   else if (key == "optim.lifecycle.ps_clip_c_o") cfg.optim.lifecycle.ps_clip_c_o = as_dbl();
   else if (key == "optim.lifecycle.ps_clip_c_e") cfg.optim.lifecycle.ps_clip_c_e = as_dbl();
   else if (key == "optim.lifecycle.total_iterations") cfg.optim.lifecycle.total_iterations = as_i64();
@@ -2619,6 +2627,7 @@ std::string FermiNetConfig::to_json() const {
       << ", \"probe_steady_fs_thresh\": " << lf.probe_steady_fs_thresh
       << ", \"descent_rel_vpe_thresh\": " << lf.descent_rel_vpe_thresh
       << ", \"descent_rel_vpe_ratio\": " << lf.descent_rel_vpe_ratio
+      << ", \"steady_vpe_ratio_min\": " << lf.steady_vpe_ratio_min
       << ", \"steady_cos_max\": " << lf.steady_cos_max
       << ", \"allow_homotopy\": " << (lf.allow_homotopy ? "true" : "false")
       << ", \"homotopy_min_electrons\": " << lf.homotopy_min_electrons
@@ -2628,6 +2637,7 @@ std::string FermiNetConfig::to_json() const {
       << ", \"escape_min_steps\": " << lf.escape_min_steps
       << ", \"escape_max_steps\": " << lf.escape_max_steps
       << ", \"min_descent_steps\": " << lf.min_descent_steps
+      << ", \"max_descent_dwell_steps\": " << lf.max_descent_dwell_steps
       << ", \"steady_confirm_steps\": " << lf.steady_confirm_steps
       << ", \"steady_min_remaining_steps\": " << lf.steady_min_remaining_steps
       << ", \"descent_damping_min\": " << lf.descent_damping_min
@@ -2646,6 +2656,7 @@ std::string FermiNetConfig::to_json() const {
       << ", \"steady_nc_min\": " << lf.steady_nc_min
       << ", \"steady_nc_max\": " << lf.steady_nc_max
       << ", \"min_steady_steps\": " << lf.min_steady_steps
+      << ", \"max_steady_dwell_steps\": " << lf.max_steady_dwell_steps
       << ", \"downshift_grace_steps\": " << lf.downshift_grace_steps
       << ", \"downshift_confirm_steps\": " << lf.downshift_confirm_steps
       << ", \"downshift_vpe_mult\": " << lf.downshift_vpe_mult
@@ -2670,6 +2681,7 @@ std::string FermiNetConfig::to_json() const {
       << ", \"polish_hist_vpe_max\": " << lf.polish_hist_vpe_max
       << ", \"polish_hist_fs_max\": " << lf.polish_hist_fs_max
       << ", \"use_ps_clip\": " << (lf.use_ps_clip ? "true" : "false")
+      << ", \"ps_clip_min_electrons\": " << lf.ps_clip_min_electrons
       << ", \"ps_clip_c_o\": " << lf.ps_clip_c_o
       << ", \"ps_clip_c_e\": " << lf.ps_clip_c_e
       << ", \"total_iterations\": " << lf.total_iterations << "},\n";

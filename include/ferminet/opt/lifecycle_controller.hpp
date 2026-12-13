@@ -30,11 +30,12 @@ struct LifecycleOptConfig {
 
   // Scale-invariant physical regime thresholds (variance per electron VPE [Ha^2/e] & FS step norm):
   double steady_vpe_thresh = 0.035;       ///< VPE threshold separating converged vs from-scratch
-  double steady_fs_thresh = 0.018;        ///< FS norm EMA threshold for DESCENT -> STEADY_HISTORY
+  double steady_fs_thresh = 0.025;        ///< FS norm EMA threshold for DESCENT -> STEADY_HISTORY
   double probe_steady_fs_thresh = 0.035;  ///< FS norm median threshold at PROBE exit for converged ckpt
   double descent_rel_vpe_thresh = 0.08;   ///< Secondary VPE ceiling if VPE fell sharply from descent start
   double descent_rel_vpe_ratio = 0.15;    ///< Required relative VPE drop vs descent start for secondary ceiling
-  double steady_cos_max = 0.35;           ///< Max |cos_ema| for DESCENT -> STEADY_HISTORY
+  double steady_vpe_ratio_min = 0.90;     ///< Variance deceleration gate: vpe_fast >= ratio_min * vpe_slow
+  double steady_cos_max = 0.35;           ///< Deprecated/ignored (momentum cos_ema ~ mu_t ~ 0.92-0.99); kept for CLI/JSON compatibility
 
   // Phase 1: ESCAPE (Adiabatic Mode-A V_ee Over-Repulsion Homotopy)
   bool allow_homotopy = true;
@@ -47,6 +48,7 @@ struct LifecycleOptConfig {
 
   // Phase 2: DESCENT (Path 2A + safe-clamped #R3)
   int min_descent_steps = 250;
+  int max_descent_dwell_steps = 1000;     ///< Long-horizon cap for eff_min_descent = clamp(T/10, min, max)
   int steady_confirm_steps = 50;          ///< Hysteresis consecutive steps before DESCENT -> STEADY_HISTORY
   int steady_min_remaining_steps = 200;   ///< Minimum steps remaining before POLISH to enter STEADY_HISTORY
   double descent_damping_min = 3.0e-4;
@@ -67,6 +69,7 @@ struct LifecycleOptConfig {
   double steady_nc_min = 2.0e-4;
   double steady_nc_max = 2.0e-3;
   int min_steady_steps = 250;
+  int max_steady_dwell_steps = 800;       ///< Long-horizon cap for eff_min_steady = clamp(T/15, min, max)
 
   // Safety downshift (STEADY_HISTORY / PLATEAU_BREAK -> DESCENT)
   int downshift_grace_steps = 50;
@@ -80,7 +83,7 @@ struct LifecycleOptConfig {
   int plateau_window = 200;               ///< Adjacent non-overlapping Welford window width W
   double plateau_z = 0.5;                 ///< Plateau trigger: E_curr - E_prev >= -plateau_z * SE_diff
   int max_plateau_bursts = 3;
-  double plateau_burst_frac = 0.15;       ///< Target burst fraction before [min, max] clamp
+  double plateau_burst_frac = 0.12;       ///< Target burst fraction before [min, max] clamp
   int plateau_burst_min_steps = 250;
   int plateau_burst_max_steps = 800;
   double temp_alpha_init = 1.85;
@@ -97,8 +100,9 @@ struct LifecycleOptConfig {
   double polish_hist_vpe_max = 0.05;
   double polish_hist_fs_max = 0.025;
 
-  // Robust PS-Clip (default ON with gentle 8/6 thresholds across all phases)
+  // Robust PS-Clip (default ON for >=6e molecules; disabled on <=4e to preserve crisp nuclear cusps)
   bool use_ps_clip = true;
+  int ps_clip_min_electrons = 6;
   double ps_clip_c_o = 8.0;
   double ps_clip_c_e = 6.0;
 
@@ -247,6 +251,8 @@ class LifecycleController {
   double current_temp_alpha() const noexcept { return temp_alpha_; }
   bool polish_use_history() const noexcept { return polish_use_history_; }
   std::int64_t escape_steps() const noexcept;
+  std::int64_t effective_min_descent_steps() const noexcept;
+  std::int64_t effective_min_steady_steps() const noexcept;
   std::int64_t plateau_burst_steps() const noexcept;
   std::int64_t polish_steps() const noexcept;
   const std::vector<LifecycleTransitionEvent>& transitions() const noexcept { return transitions_; }

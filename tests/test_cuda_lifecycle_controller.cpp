@@ -71,12 +71,22 @@ void test_lifecycle_config_and_validation() {
         "default homotopy_max_vpe == 500.0 (covers RHF >=6e C/N/O/F systems)");
   CHECK(cfg.optim.lifecycle.downshift_confirm_steps == 3,
         "default downshift_confirm_steps == 3");
+  CHECK(std::abs(cfg.optim.lifecycle.steady_fs_thresh - 0.025) < 1e-12,
+        "default steady_fs_thresh == 0.025");
+  CHECK(std::abs(cfg.optim.lifecycle.steady_vpe_ratio_min - 0.90) < 1e-12,
+        "default steady_vpe_ratio_min == 0.90");
+  CHECK(cfg.optim.lifecycle.ps_clip_min_electrons == 6,
+        "default ps_clip_min_electrons == 6");
+  CHECK(std::abs(cfg.optim.lifecycle.plateau_burst_frac - 0.12) < 1e-12,
+        "default plateau_burst_frac == 0.12");
 
   // Override all key `optim.lifecycle.*` knobs and verify JSON round-trip:
   cfg.apply_cli_override("optim.lifecycle.probe_steps=16");
   cfg.apply_cli_override("optim.lifecycle.steady_vpe_thresh=0.04");
   cfg.apply_cli_override("optim.lifecycle.steady_fs_thresh=0.02");
   cfg.apply_cli_override("optim.lifecycle.probe_steady_fs_thresh=0.03");
+  cfg.apply_cli_override("optim.lifecycle.steady_vpe_ratio_min=0.88");
+  cfg.apply_cli_override("optim.lifecycle.steady_cos_thresh=0.40");  // backward-compatible alias
   cfg.apply_cli_override("optim.lifecycle.allow_homotopy=true");
   cfg.apply_cli_override("optim.lifecycle.homotopy_min_electrons=8");
   cfg.apply_cli_override("optim.lifecycle.homotopy_max_vpe=400.0");
@@ -85,8 +95,11 @@ void test_lifecycle_config_and_validation() {
   cfg.apply_cli_override("optim.lifecycle.escape_min_steps=200");
   cfg.apply_cli_override("optim.lifecycle.escape_max_steps=850");
   cfg.apply_cli_override("optim.lifecycle.min_descent_steps=220");
+  cfg.apply_cli_override("optim.lifecycle.max_descent_dwell_steps=950");
   cfg.apply_cli_override("optim.lifecycle.steady_confirm_steps=40");
+  cfg.apply_cli_override("optim.lifecycle.max_steady_dwell_steps=750");
   cfg.apply_cli_override("optim.lifecycle.downshift_confirm_steps=4");
+  cfg.apply_cli_override("optim.lifecycle.ps_clip_min_electrons=8");
   cfg.apply_cli_override("optim.lifecycle.history_len=6");
   cfg.apply_cli_override("optim.lifecycle.history_vram_budget_gib=5.5");
   cfg.apply_cli_override("optim.lifecycle.history_alpha_target=0.42");
@@ -113,6 +126,11 @@ void test_lifecycle_config_and_validation() {
   CHECK(rt.optim.lifecycle.probe_steps == 16, "JSON round-trip probe_steps");
   CHECK(std::abs(rt.optim.lifecycle.steady_vpe_thresh - 0.04) < 1e-12, "round-trip steady_vpe_thresh");
   CHECK(std::abs(rt.optim.lifecycle.steady_fs_thresh - 0.02) < 1e-12, "round-trip steady_fs_thresh");
+  CHECK(std::abs(rt.optim.lifecycle.steady_vpe_ratio_min - 0.88) < 1e-12, "round-trip steady_vpe_ratio_min");
+  CHECK(std::abs(rt.optim.lifecycle.steady_cos_max - 0.40) < 1e-12, "round-trip steady_cos_thresh alias");
+  CHECK(rt.optim.lifecycle.max_descent_dwell_steps == 950 && rt.optim.lifecycle.max_steady_dwell_steps == 750,
+        "round-trip max_{descent,steady}_dwell_steps");
+  CHECK(rt.optim.lifecycle.ps_clip_min_electrons == 8, "round-trip ps_clip_min_electrons");
   CHECK(rt.optim.lifecycle.homotopy_min_electrons == 8, "round-trip homotopy_min_electrons");
   CHECK(std::abs(rt.optim.lifecycle.homotopy_max_vpe - 400.0) < 1e-12, "round-trip homotopy_max_vpe");
   CHECK(std::abs(rt.optim.lifecycle.homotopy_vee_scale_init - 1.45) < 1e-12, "round-trip vee_scale_init");
@@ -186,6 +204,16 @@ void test_lifecycle_config_and_validation() {
     expect_throw(b, "validate rejects downshift_confirm_steps < 1");
   }
   {
+    auto b = cfg;
+    b.optim.lifecycle.steady_vpe_ratio_min = -0.1;
+    expect_throw(b, "validate rejects steady_vpe_ratio_min < 0");
+  }
+  {
+    auto b = cfg;
+    b.optim.lifecycle.ps_clip_min_electrons = 0;
+    expect_throw(b, "validate rejects ps_clip_min_electrons < 1");
+  }
+  {
     auto b = def_cfg;
     b.optim.optimizer = "kfac";
     b.optim.lifecycle.enabled = true;
@@ -249,15 +277,27 @@ void test_lifecycle_state_machine() {
     CHECK(h_tight == 1, "VRAM cap honors free_vram/3 safeguard on constrained GPU");
   }
 
-  // 2b. Long-horizon escape_steps cap (20,000 steps -> capped at 900, never wastes 4k-5k steps!):
+  // 2b. Long-horizon caps (20k steps -> escape=900, descent_dwell=1000, steady_dwell=800, burst=800, polish=3000)
+  //     and electron-gated PS-Clip (N_e=4 -> OFF, N_e>=6 -> ON):
   {
     fopt::LifecycleOptConfig cfg{};
     cfg.enabled = true;
-    fopt::LifecycleController ctrl;
-    ctrl.initialize(cfg, /*n_electrons=*/12, /*total_steps=*/20000, 0.20, 128, 800000, 4);
-    CHECK(ctrl.escape_steps() == 900, "20k-step horizon caps escape_steps at 900");
-    CHECK(ctrl.plateau_burst_steps() == 800, "20k-step horizon caps plateau_burst_steps at 800");
-    CHECK(ctrl.polish_steps() == 3000, "20k-step horizon gives 15% = 3000 polish steps");
+    fopt::LifecycleController ctrl20k, ctrl2k, ctrl4e, ctrl6e;
+    ctrl20k.initialize(cfg, /*n_electrons=*/12, /*total_steps=*/20000, 0.20, 128, 800000, 4);
+    ctrl2k.initialize(cfg, /*n_electrons=*/12, /*total_steps=*/2000, 0.20, 128, 800000, 4);
+    ctrl4e.initialize(cfg, /*n_electrons=*/4, /*total_steps=*/15000, 0.20, 128, 270000, 4);
+    ctrl6e.initialize(cfg, /*n_electrons=*/6, /*total_steps=*/15000, 0.20, 128, 270000, 4);
+    CHECK(ctrl20k.escape_steps() == 900, "20k-step horizon caps escape_steps at 900");
+    CHECK(ctrl20k.effective_min_descent_steps() == 1000, "20k-step horizon caps eff_min_descent at 1000");
+    CHECK(ctrl20k.effective_min_steady_steps() == 800, "20k-step horizon caps eff_min_steady at 800");
+    CHECK(ctrl20k.plateau_burst_steps() == 800, "20k-step horizon caps plateau_burst_steps at 800");
+    CHECK(ctrl20k.polish_steps() == 3000, "20k-step horizon gives 15% = 3000 polish steps");
+    CHECK(ctrl2k.effective_min_descent_steps() == 250 && ctrl2k.effective_min_steady_steps() == 250,
+          "2k-step horizon uses base min_{descent,steady}_steps == 250");
+    CHECK(!ctrl4e.current_control().use_ps_clip,
+          "N_e=4 disables PS-Clip to preserve crisp nuclear cusps");
+    CHECK(ctrl6e.current_control().use_ps_clip && ctrl20k.current_control().use_ps_clip,
+          "N_e>=6 enables PS-Clip(8,6)");
   }
 
   // 2c. Probe classification — already-converged 42e Benzene checkpoint (with 1 outlier spike!):
@@ -454,35 +494,53 @@ void test_lifecycle_state_machine() {
     CHECK(reanchored_on_exit, "ESCAPE -> DESCENT requests #R3 v_0 re-anchor");
     CHECK(std::abs(ctrl.current_control().vee_scale - 1.0) < 1e-15, "DESCENT has exact V_ee = 1.0");
 
-    // DESCENT: verify min_descent_steps & hysteresis (49 quiet steps + 1 spike resets counter!):
+    // DESCENT: verify eff_min_descent (400 on T=4000), variance-deceleration gate,
+    // high-momentum cos_ema=0.96 compatibility, and hysteresis (49 quiet steps + 1 spike resets counter!):
+    CHECK(ctrl.effective_min_descent_steps() == 400, "4000-step horizon gives eff_min_descent == 400");
     std::int64_t gstep = 12 + esc_expected;
-    for (int k = 0; k < 250; ++k) {
-      // Moderate active-descent vpe (0.20 > 0.08) during first 250 steps:
-      ctrl.observe_step({gstep++, -75.8, ne * 0.20, 0.030, 0.25, 1.0, true, true});
+    for (int k = 0; k < 400; ++k) {
+      // Active-descent vpe (0.20 > 0.08) during first 400 steps with realistic momentum cos_ema=0.96:
+      ctrl.observe_step({gstep++, -75.8, ne * 0.20, 0.030, 0.96, 1.0, true, true});
     }
     CHECK(ctrl.phase() == fopt::LifecyclePhase::Descent && ctrl.steady_confirm_count() == 0,
           "still in DESCENT during active descent");
-    // Now quiet down until vpe_slow & fs_ema settle and accumulate exactly 49 confirm steps:
+
+    // Verify variance-deceleration holdback: while variance is plunging exponentially
+    // (vpe_fast < 0.90 * vpe_slow), DESCENT MUST hold back even once vpe_slow <= 0.035 & fs_ema <= 0.025!
+    bool observed_plunge_holdback = false;
+    for (int k = 0; k < 200; ++k) {
+      const double plunging_vpe = 0.030 * std::exp(-0.025 * static_cast<double>(k));
+      ctrl.observe_step({gstep++, -75.85 - 1e-4 * k, ne * plunging_vpe, 0.008, 0.96, 1.0, true, true});
+      if (ctrl.vpe_slow() <= 0.035 && ctrl.fs_ema() <= 0.025 &&
+          ctrl.vpe_fast() < 0.90 * ctrl.vpe_slow()) {
+        CHECK(ctrl.phase() == fopt::LifecyclePhase::Descent && ctrl.steady_confirm_count() == 0,
+              "variance-deceleration gate holds DESCENT while vpe_fast < 0.90 * vpe_slow");
+        observed_plunge_holdback = true;
+      }
+    }
+    CHECK(observed_plunge_holdback, "exercised plunging-variance holdback regime");
+
+    // Now settle at flat low variance with realistic momentum cos_ema = 0.96 (mu = 0.92..0.99)!
+    // Must accumulate 49 consecutive confirm steps cleanly despite cos_ema = 0.96:
     int safety_iters = 0;
     while (ctrl.steady_confirm_count() < 49 && safety_iters < 400) {
-      ctrl.observe_step({gstep++, -75.9, ne * 0.01, 0.010, 0.10, 1.0, true, true});
+      ctrl.observe_step({gstep++, -75.9, ne * 0.01, 0.010, 0.96, 1.0, true, true});
       ++safety_iters;
     }
     CHECK(ctrl.phase() == fopt::LifecyclePhase::Descent && ctrl.steady_confirm_count() == 49,
-          "49 consecutive quiet steps still wait for 50th confirmation step");
-    // Inject a high |cos_ema| = 0.60 step -> must reset confirmation counter to 0!
-    ctrl.observe_step({gstep++, -75.9, ne * 0.01, 0.010, 0.60, 1.0, true, true});
+          "49 consecutive quiet steps accumulate cleanly even at cos_ema=0.96");
+    // Inject a transient FS spike (fs_ema > 0.025) -> must reset confirmation counter to 0!
+    ctrl.observe_step({gstep++, -75.9, ne * 0.01, 0.50, 0.96, 1.0, true, true});
     CHECK(ctrl.phase() == fopt::LifecyclePhase::Descent && ctrl.steady_confirm_count() == 0,
-          "hysteresis resets steady_confirm_count to 0 on transient violation");
-
-    // Now feed 50 clean quiet steps -> must enter STEADY_HISTORY!
+          "hysteresis resets steady_confirm_count to 0 on transient FS violation");
+    // Let fs_ema relax back below 0.025 and feed 50 clean quiet steps at cos_ema = 0.96 -> STEADY_HISTORY!
     bool flushed_on_enter = false;
-    for (int k = 0; k < 50; ++k) {
-      const auto r = ctrl.observe_step({gstep++, -75.9, ne * 0.01, 0.010, 0.10, 1.0, true, true});
+    for (int k = 0; k < 200 && ctrl.phase() == fopt::LifecyclePhase::Descent; ++k) {
+      const auto r = ctrl.observe_step({gstep++, -75.9, ne * 0.01, 0.010, 0.96, 1.0, true, true});
       if (r.transitioned) flushed_on_enter = r.request_flush_history;
     }
     CHECK(ctrl.phase() == fopt::LifecyclePhase::SteadyHistory,
-          "50 consecutive quiet steps transition DESCENT -> STEADY_HISTORY");
+          "50 consecutive quiet steps transition DESCENT -> STEADY_HISTORY even at cos_ema=0.96");
     CHECK(flushed_on_enter, "DESCENT -> STEADY_HISTORY flushes history cleanly");
 
     // Check smooth alpha ramp 0.20 -> 0.45 over 100 steps in STEADY_HISTORY:
@@ -603,6 +661,56 @@ void test_lifecycle_state_machine() {
     CHECK(saw_exact_born_end_of_burst, "last 25% of PLATEAU_BREAK anneals smoothly back to alpha == 2.0");
     CHECK(saw_return_steady, "PLATEAU_BREAK returns cleanly to STEADY_HISTORY on completion");
     CHECK(saw_polish, "final 15% enters POLISH cleanly");
+  }
+
+  // 2g. Full 20,000-step synthetic trajectory replay (ZERO overrides, realistic cos_ema=0.95, 12e RHF):
+  //     walks ALL 6 phases: PROBE -> ESCAPE -> DESCENT -> STEADY_HISTORY -> PLATEAU_BREAK -> STEADY_HISTORY -> POLISH!
+  {
+    fopt::LifecycleOptConfig cfg{};
+    cfg.enabled = true;
+    fopt::LifecycleController ctrl;
+    const int ne = 12;
+    const std::int64_t T = 20000;
+    ctrl.initialize(cfg, ne, T, 0.20, 128, 311000, 4);
+
+    std::vector<fopt::LifecyclePhase> seq;
+    seq.push_back(ctrl.phase());
+    for (std::int64_t t = 0; t < T; ++t) {
+      const auto c = ctrl.current_control();
+      CHECK(c.use_ps_clip, "12e 20k replay keeps PS-Clip ON");
+      double vpe = 0.010;
+      double fs = 0.005;
+      double e = -75.920 + 0.0005 * ((t % 2 == 0) ? 1.0 : -1.0);
+      if (t < 12) {
+        vpe = 30.0;  // realistic STO-3G HF C2 initial VPE
+        fs = 0.068;
+        e = -74.5;
+      } else if (t < 912) {
+        vpe = 30.0 * std::exp(-0.007 * static_cast<double>(t - 12));
+        fs = 0.030;
+        e = -75.0 - 0.0008 * static_cast<double>(t - 12);
+      } else if (t < 2000) {
+        vpe = 0.045 * std::exp(-0.002 * static_cast<double>(t - 912)) + 0.012;
+        fs = 0.012;
+        e = -75.85 - 0.00006 * static_cast<double>(t - 912);
+      }
+      const double sim_ess = c.tempered_active ? 0.68 : 1.0;
+      const auto r = ctrl.observe_step({t, e, ne * vpe, fs, 0.95, sim_ess, true, true});
+      if (r.transitioned) seq.push_back(r.event.to_phase);
+    }
+    CHECK(seq.size() >= 7, "20k-step replay traverses all 6 phases + return to steady");
+    if (seq.size() >= 7) {
+      CHECK(seq[0] == fopt::LifecyclePhase::Probe &&
+                seq[1] == fopt::LifecyclePhase::Escape &&
+                seq[2] == fopt::LifecyclePhase::Descent &&
+                seq[3] == fopt::LifecyclePhase::SteadyHistory &&
+                seq[4] == fopt::LifecyclePhase::PlateauBreak &&
+                seq[5] == fopt::LifecyclePhase::SteadyHistory &&
+                seq.back() == fopt::LifecyclePhase::Polish,
+            "20k-step replay follows exact PROBE->ESCAPE->DESCENT->STEADY->PLATEAU->STEADY->POLISH sequence");
+    }
+    CHECK(ctrl.plateau_bursts_used() >= 2 && ctrl.plateau_bursts_used() <= 3,
+          "20k-step stalled replay fires 2-3 spaced PLATEAU_BREAK bursts before POLISH");
   }
 }
 
@@ -816,6 +924,7 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     cfg.optim.lifecycle.steady_confirm_steps = 3;
     cfg.optim.lifecycle.steady_vpe_thresh = 50.0;
     cfg.optim.lifecycle.steady_fs_thresh = 0.5;
+    cfg.optim.lifecycle.steady_vpe_ratio_min = 0.0;  // tiny 60-step test has rapid variance drop
     cfg.optim.lifecycle.probe_steady_fs_thresh = 1e-4;  // force probe not to skip to steady directly
     cfg.optim.lifecycle.steady_cos_max = 1.0;
     cfg.optim.lifecycle.steady_min_remaining_steps = 10;
@@ -885,6 +994,7 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     cfg.optim.lifecycle.steady_confirm_steps = 3;
     cfg.optim.lifecycle.steady_vpe_thresh = 50.0;
     cfg.optim.lifecycle.steady_fs_thresh = 0.5;
+    cfg.optim.lifecycle.steady_vpe_ratio_min = 0.0;  // tiny 45-step test has rapid variance drop
     cfg.optim.lifecycle.probe_steady_fs_thresh = 1e-4;
     cfg.optim.lifecycle.steady_cos_max = 1.0;
     cfg.optim.lifecycle.steady_min_remaining_steps = 8;
@@ -905,6 +1015,8 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     }
     CHECK(!saw_escape && saw_descent && saw_steady && saw_polish,
           "4e no-pretrain skips ESCAPE and traverses PROBE -> DESCENT -> STEADY_HISTORY -> POLISH");
+    CHECK(!tr.lifecycle_controller().current_control().use_ps_clip,
+          "4e Be disables PS-Clip automatically (n_electrons=4 < ps_clip_min_electrons=6)");
   }
 
   // 4d. External converged ekspring checkpoint resume -> immediate STEADY -> PLATEAU_BREAK -> POLISH

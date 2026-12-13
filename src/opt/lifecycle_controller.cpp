@@ -170,6 +170,18 @@ std::int64_t LifecycleController::escape_steps() const noexcept {
   return std::clamp(raw, lo, hi);
 }
 
+std::int64_t LifecycleController::effective_min_descent_steps() const noexcept {
+  const std::int64_t lo = std::max<std::int64_t>(0, cfg_.min_descent_steps);
+  const std::int64_t hi = std::max<std::int64_t>(lo, cfg_.max_descent_dwell_steps);
+  return std::clamp(total_steps_ / 10, lo, hi);
+}
+
+std::int64_t LifecycleController::effective_min_steady_steps() const noexcept {
+  const std::int64_t lo = std::max<std::int64_t>(0, cfg_.min_steady_steps);
+  const std::int64_t hi = std::max<std::int64_t>(lo, cfg_.max_steady_dwell_steps);
+  return std::clamp(total_steps_ / 15, lo, hi);
+}
+
 std::int64_t LifecycleController::plateau_burst_steps() const noexcept {
   const std::int64_t raw = static_cast<std::int64_t>(
       std::llround(std::clamp(cfg_.plateau_burst_frac, 0.0, 1.0) *
@@ -222,7 +234,7 @@ LifecycleStepControl LifecycleController::current_control() const noexcept {
   c.history_gamma = cfg_.history_gamma;
   c.history_sigma_fs = cfg_.history_sigma_fs;
 
-  c.use_ps_clip = cfg_.use_ps_clip;
+  c.use_ps_clip = cfg_.use_ps_clip && (n_electrons_ >= cfg_.ps_clip_min_electrons);
   c.ps_clip_c_o = cfg_.ps_clip_c_o;
   c.ps_clip_c_e = cfg_.ps_clip_c_e;
 
@@ -546,7 +558,7 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
   }
 
   // ---------------------------------------------------------------------------
-  // Phase 2: DESCENT -> STEADY_HISTORY (with hysteresis)
+  // Phase 2: DESCENT -> STEADY_HISTORY (with variance deceleration & hysteresis)
   // ---------------------------------------------------------------------------
   if (phase_ == LifecyclePhase::Descent) {
     const bool vpe_ok =
@@ -555,15 +567,15 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
          (vpe_slow_ <= cfg_.descent_rel_vpe_thresh &&
           vpe_slow_ <= cfg_.descent_rel_vpe_ratio * std::max(vpe_descent_start_, 1.0e-12)));
     const bool fs_ok = fs_ema_init_ && (fs_ema_ <= cfg_.steady_fs_thresh);
-    const bool cos_ok = (std::abs(last_cos_ema_) <= cfg_.steady_cos_max);
+    const bool decel_ok = vpe_ema_init_ && (vpe_fast_ >= cfg_.steady_vpe_ratio_min * vpe_slow_);
 
-    if (obs.finite && vpe_ok && fs_ok && cos_ok) {
+    if (obs.finite && vpe_ok && fs_ok && decel_ok) {
       ++steady_confirm_count_;
     } else {
       steady_confirm_count_ = 0;
     }
 
-    if (steps_in_phase_ >= cfg_.min_descent_steps &&
+    if (steps_in_phase_ >= effective_min_descent_steps() &&
         steady_confirm_count_ >= std::max(1, cfg_.steady_confirm_steps) &&
         remaining_before_polish >= cfg_.steady_min_remaining_steps) {
       vpe_enter_steady_ = std::max(vpe_slow_, 1.0e-4);
@@ -627,7 +639,7 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
               (e_diff >= (-cfg_.plateau_z * se_diff - 1.0e-15));
           const std::int64_t b_steps = plateau_burst_steps();
           if (plateau_fired && cfg_.allow_plateau_break &&
-              steps_in_phase_ >= cfg_.min_steady_steps &&
+              steps_in_phase_ >= effective_min_steady_steps() &&
               plateau_bursts_used_ < cfg_.max_plateau_bursts &&
               remaining_before_polish >= b_steps) {
             ++plateau_bursts_used_;
