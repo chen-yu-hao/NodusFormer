@@ -1126,9 +1126,12 @@ void GpuTrainer<T>::build_optimizer() {
        opt_type_ == "adam_ekspring") &&
       oc.ekspring.use_geodesic &&
       (oc.ekspring.geodesic_guard.min_ess > 0.0 || oc.ekspring.geodesic_guard.max_defect > 0.0);
+  const bool use_second_order =
+      (cfg_.system.states < 2) && !spinor_wf_ && !anchor_eval_ && !maxmin_eval_ && !overlap_eval_ &&
+      oc.second_order.any_enabled();
   if ((cfg_.system.states < 2) &&
       (has_local_penalties() || symm_obs_ != nullptr || s2_eval_ != nullptr ||
-       need_ekspring_log_abs)) {
+       need_ekspring_log_abs || use_second_order)) {
     if (has_local_penalties() || symm_obs_ != nullptr || s2_eval_ != nullptr) {
       d_sign_.resize(B, true, ctx_.stream());
     }
@@ -1244,6 +1247,20 @@ void GpuTrainer<T>::build_optimizer() {
     throw std::invalid_argument(
         "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam_ekspring, adam, lamb, none}; got: " +
         oc.optimizer);
+  }
+
+  second_order_.reset();
+  if (use_second_order) {
+    if (!spring_ && !ekspring_) {
+      throw std::invalid_argument(
+          "GpuTrainer: optim.second_order.{cs_tr,slm} requires spring or ekspring/adam_ekspring");
+    }
+    second_order_ = std::make_unique<opt::GpuSecondOrderController<T>>(oc.second_order);
+    if (spring_) {
+      second_order_->initialize(spring_->current_base_nc(), spring_->current_base_damping());
+    } else if (ekspring_) {
+      second_order_->initialize(ekspring_->current_base_nc(), ekspring_->current_base_damping());
+    }
   }
 }
 
@@ -1781,6 +1798,16 @@ void GpuTrainer<T>::reset_optimizer_velocity() {
     ekspring_->reset_velocity(ctx_);
     if (opt_type_ == "adam_ekspring") ekspring_->reset_progressive_adam(ctx_);
   }
+  if (second_order_) {
+    if (spring_) {
+      spring_->clear_dynamic_overrides();
+      second_order_->reset_dynamic_state(spring_->current_base_nc(), spring_->current_base_damping());
+    } else if (ekspring_) {
+      ekspring_->clear_dynamic_overrides();
+      second_order_->reset_dynamic_state(ekspring_->current_base_nc(),
+                                         ekspring_->current_base_damping());
+    }
+  }
 }
 
 template <typename T>
@@ -2189,7 +2216,9 @@ train::TrainStepStats GpuTrainer<T>::step() {
     } else {
       ham_->eval_batch(ctx_, B, d_R_.data(), jet_fn_, log_psi_fn_, opts_.seed ^ 0xE1E1ULL, step_idx,
                        d_E_L_.data(), need_psi_cache ? d_sign_.data() : nullptr,
-                       (need_psi_cache || need_ekspring_log_abs) ? d_log_abs_.data() : nullptr,
+                       (need_psi_cache || need_ekspring_log_abs || second_order_ != nullptr)
+                           ? d_log_abs_.data()
+                           : nullptr,
                        cache_g ? d_grad_r_scalar_.data() : nullptr,
                        nullptr, se_fn_);
       grad_cached = cache_g;
@@ -2303,11 +2332,208 @@ train::TrainStepStats GpuTrainer<T>::step() {
                            lstats.energy_var);
       sampler_state_.invalidate_cache();
     } else if (opt_type_ == "spring") {
+      auto make_so_callbacks = [&]() {
+        GpuWavefunction<T>* wf_mut = wf_.get();
+        const T* d_R_ptr = d_R_.data();
+        const GpuLocalEnergy<T>* ham_ptr = ham_.get();
+        const auto& jet_ref = jet_fn_;
+        const auto& lp_ref = log_psi_fn_;
+        const auto& se_ref = se_fn_;
+        const std::uint64_t e_seed = opts_.seed ^ 0xE1E1ULL;
+        const bool with_pen = single_state && has_local_penalties();
+        GpuSymmetryPenalty<T>* sp_ptr = symm_penalty_.get();
+        GpuS2Evaluator<T>* s2_ptr = s2_eval_.get();
+        GpuCoreHoleProjector<T>* ch_ptr = core_hole_eval_.get();
+        const double spin_e = cfg_.optim.spin_energy;
+        const double ch_lam = ch_ptr ? core_hole_schedule_.value(t_) : 0.0;
+        const std::uint64_t sp_seed = opts_.seed ^ 0x5757ULL;
+        const std::uint64_t ch_seed = opts_.seed ^ 0x0C0EULL;
+
+        opt::SecondOrderLogPsiMultiFn<T> so_lp =
+            [wf_mut, d_R_ptr, B, P](CudaContext& c, std::size_t num_pts,
+                                    const T* const* d_p_list, T* const* d_lp_list) {
+              if (num_pts == 0) return;
+              DeviceArenaScope sc(c.arena());
+              T* d_sign_tmp = c.arena().alloc<T>(B);
+              T* d_wf_p = wf_mut->d_params();
+              T* d_saved = c.arena().alloc<T>(P);
+              FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_saved, d_wf_p, P * sizeof(T),
+                                                  cudaMemcpyDeviceToDevice, c.stream()));
+              struct Guard {
+                T* dst; const T* src; std::size_t bytes; cudaStream_t s; bool on;
+                ~Guard() noexcept {
+                  if (on) (void)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s);
+                }
+              } g{d_wf_p, d_saved, P * sizeof(T), c.stream(), true};
+              for (std::size_t k = 0; k < num_pts; ++k) {
+                FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_p_list[k], P * sizeof(T),
+                                                    cudaMemcpyDeviceToDevice, c.stream()));
+                wf_mut->eval_log_psi_batch(c, B, d_R_ptr, d_sign_tmp, d_lp_list[k]);
+              }
+              g.on = false;
+              FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_saved, P * sizeof(T),
+                                                  cudaMemcpyDeviceToDevice, c.stream()));
+            };
+
+        opt::SecondOrderEnergyMultiFn<T> so_en =
+            [wf_mut, ham_ptr, d_R_ptr, B, P, &jet_ref, &lp_ref, &se_ref, e_seed, step_idx,
+             with_pen, sp_ptr, s2_ptr, ch_ptr, spin_e, ch_lam, sp_seed, ch_seed](
+                CudaContext& c, std::size_t num_pts, const T* const* d_p_list,
+                T* const* d_E_list) {
+              if (num_pts == 0) return;
+              DeviceArenaScope sc(c.arena());
+              T* d_wf_p = wf_mut->d_params();
+              T* d_saved = c.arena().alloc<T>(P);
+              T* d_s_tmp = with_pen ? c.arena().alloc<T>(B) : nullptr;
+              T* d_l_tmp = with_pen ? c.arena().alloc<T>(B) : nullptr;
+              double* d_ch_n = (with_pen && ch_ptr) ? c.arena().alloc<double>(B) : nullptr;
+              double* d_ch_ex = (with_pen && ch_ptr) ? c.arena().alloc<double>(B) : nullptr;
+              FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_saved, d_wf_p, P * sizeof(T),
+                                                  cudaMemcpyDeviceToDevice, c.stream()));
+              struct Guard {
+                T* dst; const T* src; std::size_t bytes; cudaStream_t s; bool on;
+                ~Guard() noexcept {
+                  if (on) (void)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s);
+                }
+              } g{d_wf_p, d_saved, P * sizeof(T), c.stream(), true};
+              for (std::size_t k = 0; k < num_pts; ++k) {
+                FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_p_list[k], P * sizeof(T),
+                                                    cudaMemcpyDeviceToDevice, c.stream()));
+                ham_ptr->eval_batch(c, B, d_R_ptr, jet_ref, lp_ref, e_seed, step_idx, d_E_list[k],
+                                    d_s_tmp, d_l_tmp, nullptr, nullptr, se_ref);
+                if (with_pen) {
+                  if (sp_ptr) {
+                    sp_ptr->eval_batch(c, *wf_mut, B, d_R_ptr, d_s_tmp, d_l_tmp, sp_seed, step_idx,
+                                       nullptr, d_E_list[k]);
+                  }
+                  if (spin_e != 0.0 && s2_ptr) {
+                    s2_ptr->eval_batch(c, *wf_mut, B, d_R_ptr, d_s_tmp, d_l_tmp, nullptr, spin_e,
+                                       d_E_list[k]);
+                  }
+                  if (ch_ptr) {
+                    ch_ptr->eval_batch(c, B, d_R_ptr, d_s_tmp, d_l_tmp, lp_ref, ch_seed, step_idx,
+                                       ch_lam, d_ch_n, nullptr, d_ch_ex, d_E_list[k], nullptr,
+                                       se_ref);
+                  }
+                }
+              }
+              g.on = false;
+              FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_saved, P * sizeof(T),
+                                                  cudaMemcpyDeviceToDevice, c.stream()));
+            };
+        return std::make_pair(std::move(so_lp), std::move(so_en));
+      };
+
+      const bool do_slm = second_order_ && second_order_->should_run_slm(t_);
+      const bool do_cs = second_order_ && !do_slm && second_order_->should_run_cs_tr(t_);
+      if (second_order_ && second_order_->cs_tr_enabled()) {
+        spring_->set_dynamic_overrides(
+            second_order_->current_lambda(spring_->current_base_damping(0.0, lstats.energy_var)),
+            second_order_->current_nc(spring_->current_base_nc()));
+      }
+
       if (!spring_use_sharded_) {
         wf_->eval_param_grad_batch(ctx_, B, d_R_.data(), nullptr, nullptr, d_spring_O_.data());
-        st.opt = spring_->step_from_centered_energy_inplace(
-            ctx_, wf_->d_params(), d_spring_O_.matrix_view(B, P), d_spring_eps_bar_.data(),
-            lstats.energy_mean, lstats.energy_var, d_uniform_w_b_.data());
+        if (do_cs) {
+          DeviceArenaScope so_scope(ctx_.arena());
+          auto [so_lp, so_en] = make_so_callbacks();
+          const auto specs = second_order_->build_cs_tr_specs(
+              spring_->current_base_damping(0.0, lstats.energy_var), spring_->current_base_nc());
+          const std::size_t M = specs.size();
+          T* d_deltas_buf = ctx_.arena().alloc<T>(M * P);
+          T* d_phis_buf = ctx_.arena().alloc<T>(M * P);
+          std::vector<T*> d_deltas(M), d_phis(M);
+          std::vector<const T*> d_deltas_c(M);
+          for (std::size_t m = 0; m < M; ++m) {
+            d_deltas[m] = d_deltas_buf + m * P;
+            d_deltas_c[m] = d_deltas[m];
+            d_phis[m] = d_phis_buf + m * P;
+          }
+          const auto cands = spring_->prepare_and_generate_candidates_inplace(
+              ctx_, wf_->d_params(), d_spring_O_.matrix_view(B, P), d_spring_eps_bar_.data(),
+              lstats.energy_mean, lstats.energy_var, d_uniform_w_b_.data(), specs, d_deltas.data(),
+              d_phis.data());
+          const auto dec = second_order_->evaluate_and_decide_cs_tr(
+              ctx_, B, P, wf_->d_params(), d_log_abs_.data(), d_opt_energy, nullptr,
+              d_deltas_c.data(), cands, so_lp, so_en);
+          if (dec.accepted && dec.winner_idx >= 0) {
+            const std::size_t wi = static_cast<std::size_t>(dec.winner_idx);
+            spring_->commit_candidate(ctx_, wf_->d_params(), d_deltas[wi], d_phis[wi]);
+            st.opt = cands[wi].stats;
+            st.opt.norm_constraint = dec.new_nc;
+          } else {
+            spring_->reject_step(ctx_, /*rollback_ema=*/true);
+            st.opt = cands[M / 2].stats;
+            st.opt.step_norm = 0.0;
+            st.opt.nan_rolled_back = false;
+            st.opt.damping = dec.new_lambda;
+            st.opt.norm_constraint = dec.new_nc;
+          }
+          spring_->set_dynamic_overrides(dec.new_lambda, dec.new_nc);
+        } else if (do_slm) {
+          DeviceArenaScope so_scope(ctx_.arena());
+          auto [so_lp, so_en] = make_so_callbacks();
+          const double ref_lam =
+              second_order_->current_lambda(spring_->current_base_damping(0.0, lstats.energy_var));
+          const double ref_nc = second_order_->current_nc(spring_->current_base_nc());
+          const auto specs =
+              second_order_->build_slm_basis_specs(ref_lam, ref_nc, /*include_base_fallback=*/true);
+          const std::size_t M = specs.size();
+          const std::size_t fb_idx = M - 1;
+          T* d_deltas_buf = ctx_.arena().alloc<T>(M * P);
+          T* d_phi_fb = ctx_.arena().alloc<T>(P);
+          T* d_precond_grad = ctx_.arena().alloc<T>(P);
+          T* d_slm_delta = ctx_.arena().alloc<T>(P);
+          std::vector<T*> d_deltas(M), d_phis(M, nullptr);
+          for (std::size_t m = 0; m < M; ++m) d_deltas[m] = d_deltas_buf + m * P;
+          d_phis[fb_idx] = d_phi_fb;
+
+          const auto cands = spring_->prepare_and_generate_candidates_inplace(
+              ctx_, wf_->d_params(), d_spring_O_.matrix_view(B, P), d_spring_eps_bar_.data(),
+              lstats.energy_mean, lstats.energy_var, d_uniform_w_b_.data(), specs, d_deltas.data(),
+              d_phis.data(), d_precond_grad, nullptr);
+
+          std::vector<const T*> basis_vecs;
+          basis_vecs.reserve(fb_idx + 2);
+          for (std::size_t m = 0; m < fb_idx; ++m) {
+            if (cands[m].valid) basis_vecs.push_back(d_deltas[m]);
+          }
+          basis_vecs.push_back(spring_->d_phi_ptr());
+          basis_vecs.push_back(d_precond_grad);
+
+          const auto o_tilde_view = d_spring_O_.matrix_view(B, P);
+          const opt::GpuSpringOptimizer<T>* sp_const = spring_.get();
+          opt::SecondOrderApplyOBarBasisFn<T> exact_obar_fn =
+              [sp_const, o_tilde_view](CudaContext& c, ConstDeviceMatrixView<T> d_V,
+                                       DeviceMatrixView<T> d_Y) {
+                sp_const->apply_o_bar_basis(c, o_tilde_view, d_V, d_Y);
+              };
+
+          const auto slm_dec = second_order_->run_slm_step(
+              ctx_, B, P, wf_->d_params(), d_log_abs_.data(), d_opt_energy, nullptr, basis_vecs,
+              so_lp, so_en, exact_obar_fn, d_slm_delta);
+
+          if (slm_dec.accepted) {
+            spring_->commit_candidate(ctx_, wf_->d_params(), d_slm_delta, nullptr,
+                                      /*velocity_damp_if_null=*/0.5);
+            st.opt = cands[fb_idx].stats;
+            st.opt.damping = slm_dec.a_diag_used;
+            st.opt.step_norm = slm_dec.alpha_norm;
+            st.opt.fs_norm_sq = slm_dec.alpha_norm * slm_dec.alpha_norm;
+            st.opt.nan_rolled_back = false;
+          } else if (cands[fb_idx].valid) {
+            spring_->commit_candidate(ctx_, wf_->d_params(), d_deltas[fb_idx], d_phi_fb);
+            st.opt = cands[fb_idx].stats;
+          } else {
+            spring_->reject_step(ctx_, /*rollback_ema=*/true);
+            st.opt = cands[fb_idx].stats;
+            st.opt.nan_rolled_back = true;
+          }
+        } else {
+          st.opt = spring_->step_from_centered_energy_inplace(
+              ctx_, wf_->d_params(), d_spring_O_.matrix_view(B, P), d_spring_eps_bar_.data(),
+              lstats.energy_mean, lstats.energy_var, d_uniform_w_b_.data());
+        }
       } else {
         const std::size_t shard_cols = std::min<std::size_t>(
             P, std::max<std::size_t>(65536, (4ULL << 30) / std::max<std::size_t>(1, B * sizeof(T))));
@@ -2652,7 +2878,169 @@ train::TrainStepStats GpuTrainer<T>::step() {
         hooks.reusable_subsample_scores = scores;
       }
 
-      if (opt_type_ == "adam_ekspring") {
+      const bool do_slm = second_order_ && second_order_->should_run_slm(t_);
+      const bool do_cs = second_order_ && !do_slm && second_order_->should_run_cs_tr(t_);
+      if (second_order_ && second_order_->cs_tr_enabled()) {
+        ekspring_->set_dynamic_overrides(
+            second_order_->current_lambda(ekspring_->current_base_damping(lstats.clipped_energy_var)),
+            second_order_->current_nc(ekspring_->current_base_nc()));
+      }
+
+      if (do_cs || do_slm) {
+        DeviceArenaScope so_scope(ctx_.arena());
+        const T* d_R_ptr = d_R_.data();
+        const GpuLocalEnergy<T>* ham_ptr = ham_.get();
+        const auto& jet_ref = jet_fn_;
+        const auto& lp_ref = log_psi_fn_;
+        const auto& se_ref = se_fn_;
+        const std::uint64_t e_seed = opts_.seed ^ 0xE1E1ULL;
+        const bool with_pen = single_state && has_local_penalties();
+        GpuSymmetryPenalty<T>* sp_ptr = symm_penalty_.get();
+        GpuS2Evaluator<T>* s2_ptr = s2_eval_.get();
+        GpuCoreHoleProjector<T>* ch_ptr = core_hole_eval_.get();
+        const double spin_e = cfg_.optim.spin_energy;
+        const double ch_lam = ch_ptr ? core_hole_schedule_.value(t_) : 0.0;
+        const std::uint64_t sp_seed = opts_.seed ^ 0x5757ULL;
+        const std::uint64_t ch_seed = opts_.seed ^ 0x0C0EULL;
+
+        opt::SecondOrderLogPsiMultiFn<T> so_lp = make_multi_log_psi_fn(d_R_ptr, B);
+        opt::SecondOrderEnergyMultiFn<T> so_en =
+            [wf_mut, ham_ptr, d_R_ptr, B, P, &jet_ref, &lp_ref, &se_ref, e_seed, step_idx,
+             with_pen, sp_ptr, s2_ptr, ch_ptr, spin_e, ch_lam, sp_seed, ch_seed](
+                CudaContext& c, std::size_t num_pts, const T* const* d_p_list,
+                T* const* d_E_list) {
+              if (num_pts == 0) return;
+              DeviceArenaScope sc(c.arena());
+              T* d_wf_p = wf_mut->d_params();
+              T* d_saved = c.arena().alloc<T>(P);
+              T* d_s_tmp = with_pen ? c.arena().alloc<T>(B) : nullptr;
+              T* d_l_tmp = with_pen ? c.arena().alloc<T>(B) : nullptr;
+              double* d_ch_n = (with_pen && ch_ptr) ? c.arena().alloc<double>(B) : nullptr;
+              double* d_ch_ex = (with_pen && ch_ptr) ? c.arena().alloc<double>(B) : nullptr;
+              FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_saved, d_wf_p, P * sizeof(T),
+                                                  cudaMemcpyDeviceToDevice, c.stream()));
+              struct Guard {
+                T* dst; const T* src; std::size_t bytes; cudaStream_t s; bool on;
+                ~Guard() noexcept {
+                  if (on) (void)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s);
+                }
+              } g{d_wf_p, d_saved, P * sizeof(T), c.stream(), true};
+              for (std::size_t k = 0; k < num_pts; ++k) {
+                FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_p_list[k], P * sizeof(T),
+                                                    cudaMemcpyDeviceToDevice, c.stream()));
+                ham_ptr->eval_batch(c, B, d_R_ptr, jet_ref, lp_ref, e_seed, step_idx, d_E_list[k],
+                                    d_s_tmp, d_l_tmp, nullptr, nullptr, se_ref);
+                if (with_pen) {
+                  if (sp_ptr) {
+                    sp_ptr->eval_batch(c, *wf_mut, B, d_R_ptr, d_s_tmp, d_l_tmp, sp_seed, step_idx,
+                                       nullptr, d_E_list[k]);
+                  }
+                  if (spin_e != 0.0 && s2_ptr) {
+                    s2_ptr->eval_batch(c, *wf_mut, B, d_R_ptr, d_s_tmp, d_l_tmp, nullptr, spin_e,
+                                       d_E_list[k]);
+                  }
+                  if (ch_ptr) {
+                    ch_ptr->eval_batch(c, B, d_R_ptr, d_s_tmp, d_l_tmp, lp_ref, ch_seed, step_idx,
+                                       ch_lam, d_ch_n, nullptr, d_ch_ex, d_E_list[k], nullptr,
+                                       se_ref);
+                  }
+                }
+              }
+              g.on = false;
+              FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_saved, P * sizeof(T),
+                                                  cudaMemcpyDeviceToDevice, c.stream()));
+            };
+
+        if (do_cs) {
+          const auto specs = second_order_->build_cs_tr_specs(
+              ekspring_->current_base_damping(lstats.clipped_energy_var),
+              ekspring_->current_base_nc());
+          const std::size_t M = specs.size();
+          T* d_deltas_buf = ctx_.arena().alloc<T>(M * P);
+          T* d_vels_buf = ctx_.arena().alloc<T>(M * P);
+          std::vector<T*> d_deltas(M), d_vels(M);
+          std::vector<const T*> d_deltas_c(M);
+          for (std::size_t m = 0; m < M; ++m) {
+            d_deltas[m] = d_deltas_buf + m * P;
+            d_deltas_c[m] = d_deltas[m];
+            d_vels[m] = d_vels_buf + m * P;
+          }
+          const auto cands = ekspring_->prepare_and_generate_candidates(
+              ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B, lstats.energy_mean,
+              lstats.clipped_energy_var, specs, d_deltas.data(), d_vels.data());
+          const auto dec = second_order_->evaluate_and_decide_cs_tr(
+              ctx_, B, P, wf_->d_params(), d_log_abs_.data(), d_opt_energy, nullptr,
+              d_deltas_c.data(), cands, so_lp, so_en);
+          if (dec.accepted && dec.winner_idx >= 0) {
+            const std::size_t wi = static_cast<std::size_t>(dec.winner_idx);
+            ekspring_->commit_candidate(ctx_, wf_->d_params(), d_deltas[wi], d_vels[wi]);
+            st.opt = cands[wi].stats;
+            st.opt.norm_constraint = dec.new_nc;
+          } else {
+            ekspring_->reject_step(ctx_);
+            st.opt = cands[M / 2].stats;
+            st.opt.step_norm = 0.0;
+            st.opt.nan_rolled_back = false;
+            st.opt.damping = dec.new_lambda;
+            st.opt.norm_constraint = dec.new_nc;
+          }
+          ekspring_->set_dynamic_overrides(dec.new_lambda, dec.new_nc);
+        } else {
+          // SLM step on EK-SPRING / Adam-EK-SPRING (uses zero-VRAM 2-pt centered FD of `log|Psi|`):
+          const double ref_lam = second_order_->current_lambda(
+              ekspring_->current_base_damping(lstats.clipped_energy_var));
+          const double ref_nc = second_order_->current_nc(ekspring_->current_base_nc());
+          const bool need_fb_cand = (opt_type_ != "adam_ekspring");
+          const auto specs = second_order_->build_slm_basis_specs(ref_lam, ref_nc, need_fb_cand);
+          const std::size_t M = specs.size();
+          const std::size_t n_md = need_fb_cand ? (M - 1) : M;
+          T* d_deltas_buf = ctx_.arena().alloc<T>(M * P);
+          T* d_vel_fb = need_fb_cand ? ctx_.arena().alloc<T>(P) : nullptr;
+          T* d_precond_grad = ctx_.arena().alloc<T>(P);
+          T* d_slm_delta = ctx_.arena().alloc<T>(P);
+          std::vector<T*> d_deltas(M), d_vels(M, nullptr);
+          for (std::size_t m = 0; m < M; ++m) d_deltas[m] = d_deltas_buf + m * P;
+          if (need_fb_cand) d_vels[n_md] = d_vel_fb;
+
+          const auto cands = ekspring_->prepare_and_generate_candidates(
+              ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B, lstats.energy_mean,
+              lstats.clipped_energy_var, specs, d_deltas.data(), d_vels.data(), d_precond_grad);
+
+          std::vector<const T*> basis_vecs;
+          basis_vecs.reserve(n_md + 2);
+          for (std::size_t m = 0; m < n_md; ++m) {
+            if (cands[m].valid) basis_vecs.push_back(d_deltas[m]);
+          }
+          basis_vecs.push_back(ekspring_->d_velocity_ptr());
+          basis_vecs.push_back(d_precond_grad);
+
+          const auto slm_dec = second_order_->run_slm_step(
+              ctx_, B, P, wf_->d_params(), d_log_abs_.data(), d_opt_energy, nullptr, basis_vecs,
+              so_lp, so_en, opt::SecondOrderApplyOBarBasisFn<T>{}, d_slm_delta);
+
+          if (slm_dec.accepted) {
+            ekspring_->commit_candidate(ctx_, wf_->d_params(), d_slm_delta, nullptr,
+                                        /*velocity_damp_if_null=*/0.5);
+            st.opt = need_fb_cand ? cands[n_md].stats : cands[0].stats;
+            st.opt.damping = slm_dec.a_diag_used;
+            st.opt.step_norm = slm_dec.alpha_norm;
+            st.opt.fs_norm_sq = slm_dec.alpha_norm * slm_dec.alpha_norm;
+            st.opt.nan_rolled_back = false;
+          } else if (!need_fb_cand) {
+            st.opt = ekspring_->step_progressive_adam(
+                ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
+                lstats.energy_mean, lstats.clipped_energy_var, cfg_.optim.adam_ekspring,
+                /*skip_eigen_refresh=*/true, r_oos, opt::GpuLogPsiAtParamsFn<T>{}, hooks);
+          } else if (cands[n_md].valid) {
+            ekspring_->commit_candidate(ctx_, wf_->d_params(), d_deltas[n_md], d_vel_fb);
+            st.opt = cands[n_md].stats;
+          } else {
+            ekspring_->reject_step(ctx_);
+            st.opt = cands[n_md].stats;
+            st.opt.nan_rolled_back = true;
+          }
+        }
+      } else if (opt_type_ == "adam_ekspring") {
         st.opt = ekspring_->step_progressive_adam(
             ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B,
             lstats.energy_mean, lstats.clipped_energy_var, cfg_.optim.adam_ekspring,
@@ -2983,6 +3371,7 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   ferminet::opt::KSpringState saved_kspring;
   ferminet::opt::EkSpringState saved_ekspring;
   std::optional<ferminet::opt::AdamEkSpringState> saved_progressive;
+  std::optional<opt::SecondOrderState> saved_second_order;
   if (adam_) saved_adam = adam_->download_state(ctx_);
   if (lamb_) saved_adam = lamb_->download_state(ctx_);
   if (spring_) saved_spring = spring_->download_state(ctx_);
@@ -2991,6 +3380,7 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   if (opt_type_ == "adam_ekspring") {
     saved_progressive = ekspring_->download_progressive_adam_state(ctx_);
   }
+  if (second_order_) saved_second_order = second_order_->state();
 
   const bool prev_verbose = opts_.verbose;
   const bool prev_write = opts_.write_outputs;
@@ -3031,6 +3421,11 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
     if (kspring_) kspring_->upload_state(ctx_, saved_kspring);
     if (ekspring_) ekspring_->upload_state(ctx_, saved_ekspring);
     if (saved_progressive) ekspring_->upload_progressive_adam_state(ctx_, *saved_progressive);
+    if (second_order_ && saved_second_order) {
+      second_order_->set_state(*saved_second_order);
+      if (spring_) spring_->clear_dynamic_overrides();
+      if (ekspring_) ekspring_->clear_dynamic_overrides();
+    }
     ctx_.synchronize();
   };
   try {
