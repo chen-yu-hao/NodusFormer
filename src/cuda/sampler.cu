@@ -543,6 +543,7 @@ __global__ void wrap_walkers_to_cell_kernel(std::size_t total_elecs,
 
 template <typename T>
 __global__ void init_lp_from_psi_kernel(std::size_t B,
+                                        double sampling_alpha,
                                         const T* sign_in,
                                         const T* log_abs_in,
                                         double* lp_out) {
@@ -550,7 +551,7 @@ __global__ void init_lp_from_psi_kernel(std::size_t B,
   if (b >= B) return;
   const double s = static_cast<double>(sign_in[b]);
   const double la = static_cast<double>(log_abs_in[b]);
-  lp_out[b] = (s == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (2.0 * la);
+  lp_out[b] = (s == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (sampling_alpha * la);
 }
 
 template <typename T>
@@ -715,6 +716,7 @@ __global__ __launch_bounds__(128) void accept_rwmh_substep_warp_kernel(
     int ne,
     int natoms,
     double width,
+    double sampling_alpha,
     bool legacy_harmonic,
     bool asymmetric,
     const std::uint8_t* active_mask_ne,
@@ -780,7 +782,7 @@ __global__ __launch_bounds__(128) void accept_rwmh_substep_warp_kernel(
       lp_1 = lp_curr[b];
       const double s2_sign = static_cast<double>(sign_prop[b]);
       const double la_2 = static_cast<double>(log_abs_prop[b]);
-      lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (2.0 * la_2);
+      lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (sampling_alpha * la_2);
       s1_ok_i = lp_is_safe_dev(lp_1) ? 1 : 0;
       s2_ok_i = lp_is_safe_dev(lp_2) ? 1 : 0;
     }
@@ -971,12 +973,13 @@ __global__ __launch_bounds__(128) void ghmc_shock_apply_warp_kernel(
 }
 
 __global__ void save_log_psi_prev_from_lp_kernel(std::size_t B,
+                                                 double inv_sampling_alpha,
                                                  const double* lp_curr,
                                                  double* log_psi_prev_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= B) return;
   const double lp = lp_curr[b];
-  log_psi_prev_out[b] = lp_is_safe_dev(lp) ? (0.5 * lp) : (0.0 / 0.0);
+  log_psi_prev_out[b] = lp_is_safe_dev(lp) ? (inv_sampling_alpha * lp) : (0.0 / 0.0);
 }
 
 // =============================================================================
@@ -990,6 +993,7 @@ __global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
     int ne,
     int natoms,
     double width,
+    double sampling_alpha,
     bool use_nuclear_scale,
     int scale_mode,
     double c_core,
@@ -1063,7 +1067,7 @@ __global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
 
     double raw_f[3];
     for (int k = 0; k < 3; ++k) {
-      const double fv = 2.0 * static_cast<double>(g1[3 * i + k]);
+      const double fv = sampling_alpha * static_cast<double>(g1[3 * i + k]);
       double f_safe = 0.0;
       if (force_elem_is_safe_dev(fv)) {
         f_safe = fv;
@@ -1102,7 +1106,7 @@ __global__ __launch_bounds__(128) void init_mala_state_warp_kernel(
   if (lane == 0) {
     const double s_sign = static_cast<double>(sign_curr[b]);
     const double la = static_cast<double>(log_abs_curr[b]);
-    const double lp = (s_sign == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (2.0 * la);
+    const double lp = (s_sign == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : (sampling_alpha * la);
     lp_out[b] = lp;
     state_ok_out[b] = (lp_is_safe_dev(lp) && f1_ok) ? 1 : 0;
   }
@@ -1302,6 +1306,7 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
     int ne,
     int natoms,
     double width,
+    double sampling_alpha,
     bool use_nuclear_scale,
     int scale_mode,
     double c_core,
@@ -1406,7 +1411,7 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
 
       double raw_f[3];
       for (int k = 0; k < 3; ++k) {
-        const double fv = 2.0 * static_cast<double>(g2[3 * i + k]);
+        const double fv = sampling_alpha * static_cast<double>(g2[3 * i + k]);
         if (!force_elem_is_safe_dev(fv)) {
           force2_finite_lane = false;
           raw_f[k] = 0.0;
@@ -1490,7 +1495,7 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
       const bool state_1_ok = (state_ok_curr[b] != 0);
       const double s2_sign = static_cast<double>(sign_prop[b]);
       const double la_2 = static_cast<double>(log_abs_prop[b]);
-      const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (2.0 * la_2);
+      const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (sampling_alpha * la_2);
       const bool state_2_ok = lp_is_safe_dev(lp_2) && force2_finite;
 
       const double lq_fwd = lq_fwd_in[b];
@@ -1832,6 +1837,7 @@ template <typename T>
 __global__ void accept_se_mh_kernel(std::size_t B,
                                     int ne,
                                     int e,
+                                    double sampling_alpha,
                                     bool legacy_harmonic,
                                     bool asymmetric,
                                     bool pbc_enabled,
@@ -1856,7 +1862,7 @@ __global__ void accept_se_mh_kernel(std::size_t B,
     const double lp_1 = lp_curr[b];
     const double s2_sign = static_cast<double>(d_sign_cand[b]);
     const double la_2 = static_cast<double>(d_log_abs_cand[b]);
-    const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (2.0 * la_2);
+    const double lp_2 = (s2_sign == 0.0 || !isfinite(la_2)) ? (-1.0 / 0.0) : (sampling_alpha * la_2);
     const bool state_1_ok = lp_is_safe_dev(lp_1);
     const bool state_2_ok = lp_is_safe_dev(lp_2);
 
@@ -1920,6 +1926,7 @@ __global__ void se_mtm_select_and_propose_rev_kernel(std::size_t B,
                                                      int K,
                                                      int natoms,
                                                      double width,
+                                                     double sampling_alpha,
                                                      bool legacy_harmonic,
                                                      bool use_nuclear_scale,
                                                      int scale_mode,
@@ -1980,7 +1987,7 @@ __global__ void se_mtm_select_and_propose_rev_kernel(std::size_t B,
     const std::size_t idx = bk0 + static_cast<std::size_t>(j);
     const double s_j = static_cast<double>(d_sign_cand[idx]);
     const double la_j = static_cast<double>(d_log_abs_cand[idx]);
-    const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (2.0 * la_j);
+    const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (sampling_alpha * la_j);
     if (!lp_is_safe_dev(lp_j)) return -1.0 / 0.0;
     double diff[3] = {
         r_x[0] - static_cast<double>(d_y_cand[idx * 3 + 0]),
@@ -2090,6 +2097,7 @@ __global__ void accept_se_mtm_kernel(std::size_t B,
                                      int ne,
                                      int e,
                                      int K,
+                                     double sampling_alpha,
                                      bool legacy_harmonic,
                                      bool pbc_enabled,
                                      const double* lat_9,
@@ -2140,7 +2148,7 @@ __global__ void accept_se_mtm_kernel(std::size_t B,
     const bool state_1_ok = lp_is_safe_dev(lp_1);
     const double s_sel = static_cast<double>(d_sign_sel[b]);
     const double la_sel = static_cast<double>(d_log_abs_sel[b]);
-    const double lp_ysel = (s_sel == 0.0 || !isfinite(la_sel)) ? (-1.0 / 0.0) : (2.0 * la_sel);
+    const double lp_ysel = (s_sel == 0.0 || !isfinite(la_sel)) ? (-1.0 / 0.0) : (sampling_alpha * la_sel);
     const bool sel_safe = lp_is_safe_dev(lp_ysel);
 
     const std::size_t bkm1 = b * static_cast<std::size_t>(K - 1);
@@ -2149,7 +2157,7 @@ __global__ void accept_se_mtm_kernel(std::size_t B,
         const std::size_t idx = bkm1 + static_cast<std::size_t>(j);
         const double s_j = static_cast<double>(d_sign_star[idx]);
         const double la_j = static_cast<double>(d_log_abs_star[idx]);
-        const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (2.0 * la_j);
+        const double lp_j = (s_j == 0.0 || !isfinite(la_j)) ? (-1.0 / 0.0) : (sampling_alpha * la_j);
         if (!lp_is_safe_dev(lp_j)) return -1.0 / 0.0;
         double diff[3] = {
             y_sel[0] - static_cast<double>(d_x_star[idx * 3 + 0]),
@@ -2363,9 +2371,13 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
                                             bool should_adapt,
                                             bool reuse_cached_psi,
                                             const GpuValGradBatchFn<T>& custom_val_grad_fn,
-                                            const GpuSingleElectronBatchFn<T>& se_fn) const {
+                                            const GpuSingleElectronBatchFn<T>& se_fn,
+                                            double sampling_alpha) const {
   vmc::SamplerDiagnostics diag{};
   if (batch_size == 0 || impl_->ne == 0) return diag;
+  const double alpha =
+      (std::isfinite(sampling_alpha) && sampling_alpha > 0.0) ? sampling_alpha : 2.0;
+  const double inv_alpha = (alpha == 2.0) ? 0.5 : (1.0 / alpha);
 
   const std::size_t D = static_cast<std::size_t>(3 * impl_->ne);
   if (state.d_sign.size() < batch_size || state.d_log_abs.size() < batch_size ||
@@ -2420,7 +2432,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
   const std::size_t smem_atoms = atom_smem_bytes_smp(impl_->natoms);
 
   init_lp_from_psi_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr);
+      batch_size, alpha, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr);
 
   // Moving-node cross-step GHMC momentum shock absorber (zero host sync!)
   if (use_ghmc && state.momentum_valid && !reuse_cached_psi) {
@@ -2510,7 +2522,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
       log_psi_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop);
 
       accept_rwmh_substep_warp_kernel<T><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-          batch_size, impl_->ne, impl_->natoms, width,
+          batch_size, impl_->ne, impl_->natoms, width, alpha,
           use_legacy_harmonic, asym, d_mask,
           static_cast<int>(scale_cfg.scale_mode),
           scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
@@ -2599,14 +2611,14 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
       if (K_try == 1) {
         accept_se_mh_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-            batch_size, impl_->ne, e, use_legacy_harmonic, asym,
+            batch_size, impl_->ne, e, alpha, use_legacy_harmonic, asym,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             base_seed, sub_tag,
             d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
             d_y_cand, d_sign_cand, d_log_abs_cand, d_sig_x, d_sig_y, d_counter_dst);
       } else {
         se_mtm_select_and_propose_rev_kernel<T><<<w_blocks, kThreads, smem_a, ctx.stream()>>>(
-            batch_size, impl_->ne, e, K_try, impl_->natoms, width,
+            batch_size, impl_->ne, e, K_try, impl_->natoms, width, alpha,
             use_legacy_harmonic, scale_cfg.use_nuclear_scale, static_cast<int>(scale_cfg.scale_mode),
             scale_cfg.c_core, scale_cfg.s_min, scale_cfg.s_max, scale_cfg.softmin_beta,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
@@ -2620,7 +2632,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
               d_gw, d_ge, d_gq_rev, d_mg_rev, d_x_star, d_sign_star, d_log_abs_star);
 
         accept_se_mtm_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
-            batch_size, impl_->ne, e, K_try, use_legacy_harmonic,
+            batch_size, impl_->ne, e, K_try, alpha, use_legacy_harmonic,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             base_seed, sub_tag,
             d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
@@ -2675,7 +2687,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
     const std::size_t smem_a = eff_scale_.use_nuclear_scale ? smem_atoms : 0ULL;
     init_mala_state_warp_kernel<T><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-        batch_size, impl_->ne, impl_->natoms, width,
+        batch_size, impl_->ne, impl_->natoms, width, alpha,
         eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
         eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
         scfg.unr_a, scfg.unr_max_global_drift_norm, scfg.unr_use_barker, eff_metric_drift_,
@@ -2710,7 +2722,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
       if (!scfg.unr_use_barker) {
         accept_mala_substep_warp_kernel<T, false><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-            batch_size, impl_->ne, impl_->natoms, width,
+            batch_size, impl_->ne, impl_->natoms, width, alpha,
             eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
             eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
             scfg.unr_a, scfg.unr_max_global_drift_norm, eff_metric_drift_,
@@ -2726,7 +2738,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             d_counter_dst);
       } else {
         accept_mala_substep_warp_kernel<T, true><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
-            batch_size, impl_->ne, impl_->natoms, width,
+            batch_size, impl_->ne, impl_->natoms, width, alpha,
             eff_scale_.use_nuclear_scale, static_cast<int>(eff_scale_.scale_mode),
             eff_scale_.c_core, eff_scale_.s_min, eff_scale_.s_max, eff_scale_.softmin_beta,
             scfg.unr_a, scfg.unr_max_global_drift_norm, eff_metric_drift_,
@@ -2786,7 +2798,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
   if (use_ghmc) {
     save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
-        batch_size, d_lp_curr, state.d_log_psi_prev.data());
+        batch_size, inv_alpha, d_lp_curr, state.d_log_psi_prev.data());
     state.has_prev_log_psi = true;
   }
 
@@ -3051,46 +3063,100 @@ __global__ void normalize_weights_and_mean_kernel(std::size_t B,
   }
 }
 
-__global__ void compute_clip_center_and_tv_kernel(std::size_t B,
-                                                  std::size_t N_pow2,
-                                                  bool clip_from_median,
-                                                  bool has_smc_weights,
-                                                  const double* e_f64,
-                                                  const double* w_norm,
-                                                  const double* w_sum_in,
-                                                  const double* mean_in,
-                                                  const DevSortItem* sorted_e,
-                                                  double* var_out,
-                                                  double* tv_out,
-                                                  double* clip_center_out,
-                                                  DevSortItem* abs_dev_sort_out) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const double mean_v = *mean_in;
-
-  double center = mean_v;
-  if (clip_from_median) {
-    if (!has_smc_weights || !(*w_sum_in > 0.0)) {
+// 1-block parallel tiled weighted median (replaces O(B)-per-thread loop in compute_clip_center_and_tv_kernel).
+__global__ void compute_clip_center_kernel(std::size_t B,
+                                           bool clip_from_median,
+                                           bool has_smc_weights,
+                                           const double* w_sum_in,
+                                           const double* mean_in,
+                                           const DevSortItem* sorted_e,
+                                           double* clip_center_out) {
+  if (!clip_from_median) {
+    if (threadIdx.x == 0) *clip_center_out = *mean_in;
+    return;
+  }
+  const double ws = *w_sum_in;
+  if (!has_smc_weights || !(ws > 0.0) || !isfinite(ws)) {
+    if (threadIdx.x == 0) {
       const double pos = 0.5 * static_cast<double>(B - 1);
       const std::size_t lo = static_cast<std::size_t>(floor(pos));
       const std::size_t hi = static_cast<std::size_t>(ceil(pos));
       const double frac = pos - static_cast<double>(lo);
-      center = (1.0 - frac) * sorted_e[lo].val + frac * sorted_e[hi].val;
-    } else {
-      double cdf = 0.0;
-      const double ws = *w_sum_in;
-      center = sorted_e[B - 1].val;
-      for (std::size_t i = 0; i < B; ++i) {
-        cdf += sorted_e[i].w / ws;
-        if (cdf >= 0.5) {
-          center = sorted_e[i].val;
-          break;
-        }
+      *clip_center_out = (1.0 - frac) * sorted_e[lo].val + frac * sorted_e[hi].val;
+    }
+    return;
+  }
+
+  __shared__ double s_warp_tot[8];
+  __shared__ double s_warp_off[8];
+  __shared__ int s_found_idx;
+
+  const unsigned int tid = threadIdx.x;
+  const unsigned int lane = tid & 31u;
+  const unsigned int wid = tid >> 5;
+  const double inv_ws = 1.0 / ws;
+  double running_cdf = 0.0;
+
+  for (std::size_t base = 0; base < B; base += 256) {
+    const std::size_t idx = base + tid;
+    double v = (idx < B) ? (sorted_e[idx].w * inv_ws) : 0.0;
+
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const double up = __shfl_up_sync(kFullWarpMask, v, off);
+      if (lane >= static_cast<unsigned int>(off)) v += up;
+    }
+    if (lane == 31u) s_warp_tot[wid] = v;
+    if (tid == 0) s_found_idx = 256;
+    __syncthreads();
+
+    if (tid == 0) {
+      double acc = 0.0;
+      for (int w = 0; w < 8; ++w) {
+        s_warp_off[w] = acc;
+        acc += s_warp_tot[w];
       }
     }
+    __syncthreads();
+
+    const double cdf_i = running_cdf + s_warp_off[wid] + v;
+    const double tile_total = s_warp_off[7] + s_warp_tot[7];
+
+    const bool hit = (idx < B) && (cdf_i >= 0.5);
+    const unsigned int hit_mask = __ballot_sync(kFullWarpMask, hit);
+    if (hit_mask != 0u && lane == 0u) {
+      const int first_in_warp = static_cast<int>(wid * 32u) + (__ffs(static_cast<int>(hit_mask)) - 1);
+      atomicMin(&s_found_idx, first_in_warp);
+    }
+    __syncthreads();
+
+    if (s_found_idx < 256) {
+      if (tid == 0) {
+        *clip_center_out = sorted_e[base + static_cast<std::size_t>(s_found_idx)].val;
+      }
+      return;
+    }
+    running_cdf += tile_total;
+    __syncthreads();
   }
-  if (idx == 0) {
-    *clip_center_out = center;
+
+  if (tid == 0) {
+    *clip_center_out = sorted_e[B - 1].val;
   }
+}
+
+__global__ void compute_clip_center_and_tv_kernel(std::size_t B,
+                                                  std::size_t N_pow2,
+                                                  const double* e_f64,
+                                                  const double* w_norm,
+                                                  const double* mean_in,
+                                                  const double* clip_center_in,
+                                                  double* var_out,
+                                                  double* tv_out,
+                                                  DevSortItem* abs_dev_sort_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const double mean_v = *mean_in;
+  const double center = *clip_center_in;
 
   double var_c = 0.0;
   double tv_c = 0.0;
@@ -3249,10 +3315,13 @@ GpuLossStats GpuLossClipper<T>::clip_and_weight(CudaContext& ctx,
   normalize_weights_and_mean_kernel<<<b_blocks, kThreads, 0, ctx.stream()>>>(
       batch_size, d_e_f64, d_w_norm, d_w_sum, d_mean);
 
+  compute_clip_center_kernel<<<1, kThreads, 0, ctx.stream()>>>(
+      batch_size, cfg_.clip_from_median, d_smc_weights != nullptr,
+      d_w_sum, d_mean, d_sort, d_clip_center);
+
   compute_clip_center_and_tv_kernel<<<p2_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, n_pow2, cfg_.clip_from_median, d_smc_weights != nullptr,
-      d_e_f64, d_w_norm, d_w_sum, d_mean, d_sort,
-      d_var, d_tv, d_clip_center, d_abs_sort);
+      batch_size, n_pow2, d_e_f64, d_w_norm, d_mean, d_clip_center,
+      d_var, d_tv, d_abs_sort);
 
   if (cfg_.clip_local_energy > 0.0 && cfg_.use_p95_cap && d_abs_sort != nullptr) {
     run_device_bitonic_sort(ctx, d_abs_sort, n_pow2);

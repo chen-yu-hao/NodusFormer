@@ -739,6 +739,62 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument("optim.core_hole: no electrons in the hole spin channel");
     }
   }
+
+  // Landscape-deforming & distribution-escaping methods (`optim.landscape`):
+  {
+    const auto& lc = optim.landscape;
+    if (!std::isfinite(lc.alpha_min) || lc.alpha_min <= 0.0 || lc.alpha_min > 2.0) {
+      throw std::invalid_argument("optim.landscape.alpha_min must be in (0.0, 2.0]");
+    }
+    if (!std::isfinite(lc.alpha_init) || lc.alpha_init < lc.alpha_min || lc.alpha_init > 2.0) {
+      throw std::invalid_argument("optim.landscape.alpha_init must be in [alpha_min, 2.0]");
+    }
+    if (!std::isfinite(lc.ess_target_start) || lc.ess_target_start <= 0.0 || lc.ess_target_start > 1.0 ||
+        !std::isfinite(lc.ess_target_end) || lc.ess_target_end <= 0.0 || lc.ess_target_end > 1.0) {
+      throw std::invalid_argument("optim.landscape.{ess_target_start,ess_target_end} must be in (0.0, 1.0]");
+    }
+    if (!std::isfinite(lc.alpha_anneal_frac) || lc.alpha_anneal_frac <= 0.0 || lc.alpha_anneal_frac > 1.0) {
+      throw std::invalid_argument("optim.landscape.alpha_anneal_frac must be in (0.0, 1.0]");
+    }
+    if (!std::isfinite(lc.alpha_ctrl_gain) || lc.alpha_ctrl_gain < 0.0) {
+      throw std::invalid_argument("optim.landscape.alpha_ctrl_gain must be >= 0");
+    }
+    if (!std::isfinite(lc.logw_clip) || lc.logw_clip < 0.0) {
+      throw std::invalid_argument("optim.landscape.logw_clip must be >= 0");
+    }
+    if (!std::isfinite(lc.vee_scale_init) || lc.vee_scale_init < 0.0) {
+      throw std::invalid_argument("optim.landscape.vee_scale_init must be finite and >= 0");
+    }
+    if (!std::isfinite(lc.vee_soft_eps_init) || lc.vee_soft_eps_init < 0.0) {
+      throw std::invalid_argument("optim.landscape.vee_soft_eps_init must be finite and >= 0");
+    }
+    if (!std::isfinite(lc.homotopy_frac) || lc.homotopy_frac < 0.0 || lc.homotopy_frac > 1.0) {
+      throw std::invalid_argument("optim.landscape.homotopy_frac must be in [0.0, 1.0]");
+    }
+    if (lc.off_policy_steps < 1 || lc.off_policy_steps > 16) {
+      throw std::invalid_argument("optim.landscape.off_policy_steps must be in [1, 16]");
+    }
+    if (!std::isfinite(lc.off_policy_ess_min) || lc.off_policy_ess_min < 0.0 || lc.off_policy_ess_min > 1.0) {
+      throw std::invalid_argument("optim.landscape.off_policy_ess_min must be in [0.0, 1.0]");
+    }
+    if (!std::isfinite(lc.off_policy_kl_max) || lc.off_policy_kl_max < 0.0) {
+      throw std::invalid_argument("optim.landscape.off_policy_kl_max must be >= 0");
+    }
+    if (!std::isfinite(lc.off_policy_logr_clip) || lc.off_policy_logr_clip < 0.0) {
+      throw std::invalid_argument("optim.landscape.off_policy_logr_clip must be >= 0");
+    }
+    if (!std::isfinite(lc.off_policy_se_mult) || lc.off_policy_se_mult < 0.0) {
+      throw std::invalid_argument("optim.landscape.off_policy_se_mult must be >= 0");
+    }
+    if (!std::isfinite(lc.adaptive_rejuv_fs_thresh) || lc.adaptive_rejuv_fs_thresh < 0.0 ||
+        lc.adaptive_rejuv_extra_steps < 0) {
+      throw std::invalid_argument(
+          "optim.landscape.{adaptive_rejuv_fs_thresh,adaptive_rejuv_extra_steps} must be >= 0");
+    }
+    if (lc.ema_eval_every < 0) {
+      throw std::invalid_argument("optim.landscape.ema_eval_every must be >= 0");
+    }
+  }
 }
 
 // =============================================================================
@@ -1495,6 +1551,26 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.core_hole.chi_file") cfg.optim.core_hole.chi_file = raw_val;
   else if (key == "optim.core_hole.basis") cfg.optim.core_hole.basis = raw_val;
   else if (key == "optim.core_hole.pretrain_delta_scf") cfg.optim.core_hole.pretrain_delta_scf = as_bool();
+  else if (key == "optim.landscape.tempered_mcmc") cfg.optim.landscape.tempered_mcmc = as_bool();
+  else if (key == "optim.landscape.alpha_init") cfg.optim.landscape.alpha_init = as_dbl();
+  else if (key == "optim.landscape.alpha_min") cfg.optim.landscape.alpha_min = as_dbl();
+  else if (key == "optim.landscape.ess_target_start") cfg.optim.landscape.ess_target_start = as_dbl();
+  else if (key == "optim.landscape.ess_target_end") cfg.optim.landscape.ess_target_end = as_dbl();
+  else if (key == "optim.landscape.alpha_anneal_frac") cfg.optim.landscape.alpha_anneal_frac = as_dbl();
+  else if (key == "optim.landscape.alpha_ctrl_gain") cfg.optim.landscape.alpha_ctrl_gain = as_dbl();
+  else if (key == "optim.landscape.logw_clip") cfg.optim.landscape.logw_clip = as_dbl();
+  else if (key == "optim.landscape.homotopy") cfg.optim.landscape.homotopy = as_bool();
+  else if (key == "optim.landscape.vee_scale_init") cfg.optim.landscape.vee_scale_init = as_dbl();
+  else if (key == "optim.landscape.vee_soft_eps_init") cfg.optim.landscape.vee_soft_eps_init = as_dbl();
+  else if (key == "optim.landscape.homotopy_frac") cfg.optim.landscape.homotopy_frac = as_dbl();
+  else if (key == "optim.landscape.off_policy_steps") cfg.optim.landscape.off_policy_steps = as_int();
+  else if (key == "optim.landscape.off_policy_ess_min") cfg.optim.landscape.off_policy_ess_min = as_dbl();
+  else if (key == "optim.landscape.off_policy_kl_max") cfg.optim.landscape.off_policy_kl_max = as_dbl();
+  else if (key == "optim.landscape.off_policy_logr_clip") cfg.optim.landscape.off_policy_logr_clip = as_dbl();
+  else if (key == "optim.landscape.off_policy_se_mult") cfg.optim.landscape.off_policy_se_mult = as_dbl();
+  else if (key == "optim.landscape.adaptive_rejuv_fs_thresh") cfg.optim.landscape.adaptive_rejuv_fs_thresh = as_dbl();
+  else if (key == "optim.landscape.adaptive_rejuv_extra_steps") cfg.optim.landscape.adaptive_rejuv_extra_steps = as_int();
+  else if (key == "optim.landscape.ema_eval_every") cfg.optim.landscape.ema_eval_every = as_int();
   else if (key == "optim.vmc_overlap.overlap_penalty") cfg.optim.vmc_overlap.overlap_penalty = as_dbl();
   else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = as_dbl_vec();
   else if (key.rfind("optim.symmetry.", 0) == 0) {
@@ -1974,6 +2050,29 @@ std::string FermiNetConfig::to_json() const {
       << ", \"chi_file\": " << json_escape(ch.chi_file)
       << ", \"basis\": " << json_escape(ch.basis)
       << ", \"pretrain_delta_scf\": " << (ch.pretrain_delta_scf ? "true" : "false") << "},\n";
+  }
+  {
+    const auto& lc = optim.landscape;
+    o << "    \"landscape\": {\"tempered_mcmc\": " << (lc.tempered_mcmc ? "true" : "false")
+      << ", \"alpha_init\": " << lc.alpha_init
+      << ", \"alpha_min\": " << lc.alpha_min
+      << ", \"ess_target_start\": " << lc.ess_target_start
+      << ", \"ess_target_end\": " << lc.ess_target_end
+      << ", \"alpha_anneal_frac\": " << lc.alpha_anneal_frac
+      << ", \"alpha_ctrl_gain\": " << lc.alpha_ctrl_gain
+      << ", \"logw_clip\": " << lc.logw_clip
+      << ", \"homotopy\": " << (lc.homotopy ? "true" : "false")
+      << ", \"vee_scale_init\": " << lc.vee_scale_init
+      << ", \"vee_soft_eps_init\": " << lc.vee_soft_eps_init
+      << ", \"homotopy_frac\": " << lc.homotopy_frac
+      << ", \"off_policy_steps\": " << lc.off_policy_steps
+      << ", \"off_policy_ess_min\": " << lc.off_policy_ess_min
+      << ", \"off_policy_kl_max\": " << lc.off_policy_kl_max
+      << ", \"off_policy_logr_clip\": " << lc.off_policy_logr_clip
+      << ", \"off_policy_se_mult\": " << lc.off_policy_se_mult
+      << ", \"adaptive_rejuv_fs_thresh\": " << lc.adaptive_rejuv_fs_thresh
+      << ", \"adaptive_rejuv_extra_steps\": " << lc.adaptive_rejuv_extra_steps
+      << ", \"ema_eval_every\": " << lc.ema_eval_every << "},\n";
   }
   o << "    \"symmetry\": ";
   write_symmetry_subconfig_json(o, optim.symmetry);

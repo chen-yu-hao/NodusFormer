@@ -1,4 +1,5 @@
 #include "ferminet/cuda/trainer.hpp"
+#include "opt_landscape_sampling.cuh"
 
 #include <cmath>
 
@@ -267,5 +268,17 @@ template void gather_walker_rows_cuda<double>(CudaContext&,
                                               const double*,
                                               const std::size_t*,
                                               double*);
+
+template ImportanceWeightStats compute_tempered_born_weights_cuda<float>(
+    CudaContext&, std::size_t, const float*, const float*, double, double, float*, double*);
+template ImportanceWeightStats compute_tempered_born_weights_cuda<double>(
+    CudaContext&, std::size_t, const double*, const double*, double, double, double*, double*);
+
+template ImportanceWeightStats compute_off_policy_weights_cuda<float>(
+    CudaContext&, std::size_t, const float*, const float*, const float*, double, double, double,
+    const double*, double, float*, double*);
+template ImportanceWeightStats compute_off_policy_weights_cuda<double>(
+    CudaContext&, std::size_t, const double*, const double*, const double*, double, double, double,
+    const double*, double, double*, double*);
 
 }  // namespace ferminet::cuda::detail

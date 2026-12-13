@@ -4105,6 +4105,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              return d;
            }, py::arg("num_steps") = -1)
       .def("evaluate_energy", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; return t.evaluate_energy(); })
+      .def("evaluate_ema_energy", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; return t.evaluate_ema_energy(); })
       .def("evaluate_core_hole", [](cuda::CudaTrainerRunner& t) {
              ham::CoreHoleBatchSummary s;
              { py::gil_scoped_release g; s = t.evaluate_core_hole(); }

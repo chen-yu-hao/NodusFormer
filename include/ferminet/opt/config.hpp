@@ -337,6 +337,44 @@ struct CoreHoleConfig {
   bool pretrain_delta_scf = true;        ///< Pretrain on Delta-SCF core-hole determinant
 };
 
+struct LandscapeConfig {
+  // #2 Adaptive Tempered-Born Importance Sampling ("Looking Elsewhere" |Psi|^alpha-MCMC):
+  bool tempered_mcmc = false;
+  double alpha_init = 1.6;
+  double alpha_min = 1.2;
+  double ess_target_start = 0.35;
+  double ess_target_end = 0.90;
+  double alpha_anneal_frac = 0.80;
+  double alpha_ctrl_gain = 0.10;
+  double logw_clip = 4.0;
+
+  // #8 Adiabatic Electronic Homotopy Continuation (Homotopy-VMC: Over-Repulsion & Soft-V_ee):
+  bool homotopy = false;
+  double vee_scale_init = 1.0;
+  double vee_soft_eps_init = 0.0;
+  double homotopy_frac = 0.25;
+
+  // #7 Exact Off-Policy Multi-Step Importance-Reweighted Natural Proximal VMC (OP-NP):
+  int off_policy_steps = 1;
+  double off_policy_ess_min = 0.60;
+  double off_policy_kl_max = 0.25;
+  double off_policy_logr_clip = 2.5;
+  double off_policy_se_mult = 1.0;
+
+  // FS-coupled adaptive MCMC rejuvenation:
+  double adaptive_rejuv_fs_thresh = 0.0;
+  int adaptive_rejuv_extra_steps = 0;
+
+  // Parameter EMA evaluation cadence (0 = legacy ewmean alias, >0 = evaluate true E_L(ema_params)):
+  int ema_eval_every = 0;
+
+  bool any_active() const noexcept {
+    return tempered_mcmc || homotopy || off_policy_steps > 1 ||
+           (adaptive_rejuv_fs_thresh > 0.0 && adaptive_rejuv_extra_steps > 0) ||
+           ema_eval_every > 0;
+  }
+};
+
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
@@ -364,6 +402,7 @@ struct OptimConfig {
   BasisAnchorConfig basis_anchor{};
   MaxMinAnchorConfig maxmin_anchor{};
   CoreHoleConfig core_hole{};
+  LandscapeConfig landscape{};
 };
 
 struct LogConfig {
