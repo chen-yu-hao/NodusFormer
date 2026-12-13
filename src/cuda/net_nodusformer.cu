@@ -10103,7 +10103,8 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
   const bool narrow_olr = n_olr_total == 64 && any_dense_v && cfg_.use_attn_out_proj &&
                           compact_projected_q && H == 4 && cfg_.qk_dim == 8;
   const bool fuse_olr_into_last_dense =
-      std::is_same_v<T, float> && (use_tc_c256 || (use_tc_c256_general && dense_steps_valid)) &&
+      std::is_same_v<T, float> &&
+      (use_tc_c256 || (use_tc_c256_general && dense_steps_valid)) &&
       use_spin_ec_lr && (rank == 16) &&
       (narrow_olr || (n_olr_total >= 128 && n_olr_total % 128 == 0)) &&
       (K_tile == k_tot);
@@ -11628,10 +11629,8 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
     const bool ozaki_fp64 =
         std::is_same_v<T, double> && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx);
     // The fused Dense-V path streams derivative tiles, so the entire Jet need not fit L2.
-    const bool stream_tiles = fast_fp32_dv_c256 && ctx.matmul_precision() == MatmulPrecision::kDefaultFp32 &&
-                              cfg_.num_heads == 4 && cfg_.qk_dim == 8 && cfg_.use_attn_out_proj;
-    const std::size_t target_l2 = stream_tiles ? 2 * l2_bytes :
-        (ozaki_fp64 ? (l2_bytes * 5) / 4 : (l2_bytes * 13) / 20);
+    const std::size_t target_l2 =
+        ozaki_fp64 ? (l2_bytes * 5) / 4 : (l2_bytes * 13) / 20;
     const std::size_t raw_l2 =
         std::max<std::size_t>(2, target_l2 / std::max<std::size_t>(1, bytes_per_walker_a));
     std::size_t pow2_l2 = 1;

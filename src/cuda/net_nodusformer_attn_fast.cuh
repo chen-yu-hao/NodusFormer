@@ -10491,10 +10491,15 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
                                                        const T* vwa0,
                                                        T* v_a_tm_out,
                                                        ProjectedV<T>* factors) {
-  DeviceArenaScope tmp_scope(ctx.arena());
   const std::size_t D = 3 * ne;
   const std::size_t bn = B_c * ne;
   const std::size_t bd = B_c * D;
+  // Keep this allocation alive after the helper returns; the fused consumer
+  // reads it after the helper's temporary scope is released.
+  T* factor_storage = factors
+      ? ctx.arena().alloc<T>(10 * bn * 256 + 8 * bd * 256)
+      : nullptr;
+  DeviceArenaScope tmp_scope(ctx.arena());
 
   T* w_v0_sc = ctx.arena().alloc<T>(256 * 256);
   detail_attn::scale_rows_matrix_kernel<T>
@@ -10504,8 +10509,9 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
   blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 256, 256, 256, T(1),
                 w_o0, 256, w_v0_sc, 256, T(0), M0, 256);
 
-  // Reuse the caller's projection scratch for 34 planes, live through S @ V.
-  T* V0M = factors ? v_a_tm_out : ctx.arena().alloc<T>(34 * bn * 256);
+  // Keep structured factors disjoint from a_tm: the fused consumer writes
+  // coordinate planes into a_tm while reading these head-major arrays.
+  T* V0M = factors ? factor_storage : ctx.arena().alloc<T>(34 * bn * 256);
   T* DV0M = V0M + 4 * bn * 256;
   T* O0M = DV0M + 4 * bd * 256;
   T* D0M = O0M + 4 * bn * 256;
