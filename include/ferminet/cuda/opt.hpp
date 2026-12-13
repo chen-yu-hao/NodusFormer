@@ -510,7 +510,8 @@ class GpuSpringOptimizer {
       const T* d_eps_bar,
       double loss_re,
       double variance,
-      const T* d_walker_weights = nullptr);
+      const T* d_walker_weights = nullptr,
+      const T* d_raw_local_energy = nullptr);
 
   /// Non-destructive step preserving `d_O` (`[B, P]`): uses a scratch `[B, P]` buffer when
   /// `B * P * sizeof(T) <= max_dense_scratch_bytes` (`4 GiB` default), or automatically tiles over
@@ -559,6 +560,10 @@ class GpuSpringOptimizer {
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
+  void set_total_iterations(std::int64_t total_iters) noexcept {
+    cfg_.robust.total_iterations = total_iters;
+  }
+  void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
   const ferminet::opt::SpringConfig& config() const noexcept { return cfg_; }
 
@@ -588,7 +593,10 @@ class GpuSpringOptimizer {
       bool use_gauge,
       std::function<void(const T* d_vec_p, T* d_out_b)> multiply_o_bar_fn,
       std::function<void(ConstDeviceMatrixView<T> d_vecs_b_x_k, DeviceMatrixView<T> d_out_p_x_k)>
-          multiply_o_tilde_T_fn);
+          multiply_o_tilde_T_fn,
+      const T* d_raw_local_energy = nullptr,
+      ConstDeviceMatrixView<T> d_O_tilde_opt = {},
+      std::function<void(const double* d_ps_q, const double* d_ps_wshift)> recompute_ema_fn = {});
 
   ferminet::opt::SpringConfig cfg_;
   std::vector<ParamBlockMeta> blocks_;
@@ -596,6 +604,10 @@ class GpuSpringOptimizer {
   std::int64_t step_ = 0;
   std::size_t num_params_ = 0;
   bool initialized_ = false;
+  ferminet::opt::AdaptiveVarState adaptive_var_{};
+  double prime_mu_ = -1.0;
+  double last_ms_lambda_ = 0.0;
+  std::uint64_t rng_seed_ = 0;
 
   // Persistent `[P]` state & scratch in VRAM:
   DeviceBuffer<T> d_phi_;                  ///< `[P]` carried Kaczmarz velocity `phi_{t-1}`
@@ -730,6 +742,7 @@ template <typename T = float>
 struct EkSpringStepHooks {
   DeviceMatrixView<T> reusable_subsample_scores{};
   const T* d_log_abs_sub0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `r` subsample walkers
+  const T* d_sub_local_energy = nullptr;    ///< Optional raw local energies `[r]` for subsample PS-Clip
   GpuLogPsiMultiParamsFn<T> oos_multi_fn{}; ///< Optional 2-pt batched OOS FD callback
   GpuLogPsiMultiParamsFn<T> sub_multi_fn{}; ///< Optional 4-pt batched geodesic FD callback
 };
@@ -813,6 +826,10 @@ class GpuEkSpringOptimizer {
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
+  void set_total_iterations(std::int64_t total_iters) noexcept {
+    cfg_.robust.total_iterations = total_iters;
+  }
+  void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
   const ferminet::opt::EkSpringConfig& config() const noexcept { return cfg_; }
   GpuKfacOptimizer<T>& curvature() noexcept { return curv_; }
@@ -878,8 +895,23 @@ class GpuEkSpringOptimizer {
   std::int64_t prog_adam_step_ = 0;
   double nat_fs_ratio_ema_ = -1.0;
   double last_prog_w_ = 0.0;
+  double prime_mu_ = -1.0;
+  double last_ms_lambda_ = 0.0;
+  std::uint64_t rng_seed_ = 0;
   DeviceBuffer<double> d_prog_adam_mu_;
   DeviceBuffer<double> d_prog_adam_nu_;
 };
+
+/// Compute `B`-walker energy Huber-IRLS weights `w_b^E` on device (for EK-SPRING full-batch
+/// `GpuLossClipper` gradient weighting when `optim.robust.ps_clip = true`). Returns `ESS(w)/B`,
+/// and optionally writes exact unweighted Born `(mean, var)` in FP64 with zero extra PCIe copies.
+template <typename T>
+double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
+                                          std::size_t B,
+                                          const T* d_local_energy,
+                                          double c_e,
+                                          T* d_weights_out,
+                                          double* unweighted_mean_out = nullptr,
+                                          double* unweighted_var_out = nullptr);
 
 }  // namespace ferminet::cuda::opt
