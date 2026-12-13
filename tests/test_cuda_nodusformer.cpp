@@ -2407,9 +2407,6 @@ static void run_o3_jet(CudaContext& ctx, bool benchmark) {
       }
       return std::sqrt(err / norm);
     };
-    std::printf("[O3 Jet chunk] log=%.6e grad=%.6e lap=%.6e\n",
-                relative_l2(B, 2 * B), relative_l2(2 * B, (D + 2) * B),
-                relative_l2((D + 2) * B, ref.size()));
     CHECK_COND(relative_l2(B, 2 * B) < 1e-4, "O3 Jet log amplitude across chunks");
     CHECK_COND(relative_l2(2 * B, (D + 2) * B) < 1e-4, "O3 Jet gradient across chunks");
     CHECK_COND(relative_l2((D + 2) * B, ref.size()) < 1e-4, "O3 Jet Laplacian across chunks");
