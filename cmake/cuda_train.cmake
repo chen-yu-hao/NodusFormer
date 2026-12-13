@@ -84,6 +84,13 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   set_tests_properties(test_cuda_robust_spring PROPERTIES TIMEOUT 600)
 endif()
 
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_landscape_sampling.cpp")
+  add_executable(test_cuda_landscape_sampling tests/test_cuda_landscape_sampling.cpp)
+  target_link_libraries(test_cuda_landscape_sampling PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_landscape_sampling COMMAND test_cuda_landscape_sampling)
+  set_tests_properties(test_cuda_landscape_sampling PROPERTIES TIMEOUT 300)
+endif()
+
 if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
   add_test(NAME test_cuda_lapnet_jaqmc COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py" F32 F64)

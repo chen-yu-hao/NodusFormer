@@ -54,6 +54,21 @@ struct GpuTrainerOptions {
   std::size_t spring_max_dense_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
 };
 
+struct LandscapeTelemetry {
+  double current_alpha = 2.0;
+  double last_mcmc_alpha = 2.0;
+  double last_is_ess_norm = 1.0;
+  double last_is_kl = 0.0;
+  double last_vee_scale = 1.0;
+  double last_vee_soft_eps = 0.0;
+  int last_off_policy_steps_executed = 1;
+  std::int64_t total_off_policy_rollbacks = 0;
+  std::int64_t total_off_policy_early_stops = 0;
+  std::int64_t total_adaptive_rejuv_triggers = 0;
+  double last_ema_energy = 0.0;
+  bool has_ema_energy = false;
+};
+
 namespace detail {
 /// Device helper blending `(1 - scf_frac) * ln|Psi_NN| + scf_frac * ln|Psi_SCF|` for HF pretraining.
 template <typename T>
@@ -150,6 +165,10 @@ class GpuTrainer {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  /// Evaluate exact Born energy & variance of `ema_params` (if initialized) via importance reweighting
+  /// on current walkers without mutating live parameters or walkers; falls back to `evaluate_energy()`.
+  std::pair<double, double> evaluate_ema_energy();
+  const LandscapeTelemetry& landscape_telemetry() const noexcept { return landscape_telemetry_; }
   ham::CoreHoleBatchSummary evaluate_core_hole();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
@@ -203,7 +222,8 @@ class GpuTrainer {
   double run_mcmc_step(std::uint64_t step_idx,
                        bool should_adapt,
                        bool reuse_cached_psi,
-                       double* spin_pmove_out = nullptr);
+                       double* spin_pmove_out = nullptr,
+                       double sampling_alpha = 2.0);
   void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
   void run_pending_restore_warmup();
   void reset_optimizer_velocity();
@@ -218,6 +238,7 @@ class GpuTrainer {
   ferminet::opt::CheckpointPayload make_checkpoint_payload();
   void log_step(const train::TrainStepStats& st);
   void sync_ema_params_to_host() const noexcept;
+  std::pair<double, double> evaluate_ema_energy_impl(const T* d_sampling_log_abs);
 
   ferminet::opt::FermiNetConfig cfg_;
   GpuTrainerOptions opts_;
@@ -345,6 +366,17 @@ class GpuTrainer {
   bool ema_initialized_ = false;
   mutable bool ema_host_dirty_ = false;
 
+  // Landscape-deforming & distribution-escaping (`optim.landscape.*`) persistent buffers & state:
+  DeviceBuffer<T> d_is_weights_;                ///< `[B]` normalized importance weights `p_b` in `T`
+  DeviceBuffer<double> d_is_weights_f64_;       ///< `[B]` normalized importance weights `p_b` in FP64
+  DeviceBuffer<double> d_is_base_weights_f64_;  ///< `[B]` base tempered weights `p_b^(0)` (when combining #2 + #7)
+  DeviceBuffer<T> d_op_log_abs0_;               ///< `[B]` saved `ln|Psi_{theta_0}(x_b)|` for OP-NP
+  DeviceBuffer<T> d_op_prev_params_;            ///< `[P]` saved `theta^{(m-1)}` for OP-NP rollback
+  LandscapeTelemetry landscape_telemetry_{};
+  std::int64_t landscape_horizon_ = 0;
+  int pending_extra_mcmc_steps_ = 0;
+  bool prev_step_was_tempered_ = false;
+
   std::int64_t t_ = 0;
   int pending_restore_burn_in_ = 0;
   int pending_restore_warmup_steps_ = 0;
@@ -390,6 +422,8 @@ class CudaTrainerRunner {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  std::pair<double, double> evaluate_ema_energy();
+  const LandscapeTelemetry& landscape_telemetry() const noexcept;
   ham::CoreHoleBatchSummary evaluate_core_hole();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,

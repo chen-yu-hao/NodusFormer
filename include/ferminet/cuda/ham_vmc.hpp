@@ -126,6 +126,16 @@ class GpuLocalEnergy {
   }
   std::size_t max_ecp_quad_batch() const noexcept { return max_ecp_quad_batch_; }
 
+  /// Adiabatic Electronic Homotopy Continuation (`Homotopy-VMC`) runtime control for e-e repulsion:
+  /// replaces `1 / r_{ij}` with `vee_scale / sqrt(r_{ij}^2 + vee_soft_eps^2)` while keeping `V_{en}`
+  /// and kinetic energy 100% exact (`(1.0, 0.0)` is the exact physical Coulomb Hamiltonian).
+  void set_vee_homotopy(double vee_scale, double vee_soft_eps = 0.0) noexcept {
+    vee_scale_ = (vee_scale >= 0.0) ? vee_scale : 1.0;
+    vee_soft_eps_ = (vee_soft_eps >= 0.0) ? vee_soft_eps : 0.0;
+  }
+  double vee_scale() const noexcept { return vee_scale_; }
+  double vee_soft_eps() const noexcept { return vee_soft_eps_; }
+
   void eval_local_potentials_batch(CudaContext& ctx,
                                    std::size_t batch_size,
                                    const T* d_R_b_x_d,
@@ -206,6 +216,8 @@ class GpuLocalEnergy {
   struct Impl;
   std::unique_ptr<Impl> impl_;
   std::size_t max_ecp_quad_batch_ = 65536;
+  double vee_scale_ = 1.0;
+  double vee_soft_eps_ = 0.0;
 
   void init_from_extracted(void* extracted_ptr);
 };
@@ -308,7 +320,8 @@ class GpuSampler {
                                bool should_adapt = true,
                                bool reuse_cached_psi = false,
                                const GpuValGradBatchFn<T>& custom_val_grad_fn = {},
-                               const GpuSingleElectronBatchFn<T>& se_fn = {}) const;
+                               const GpuSingleElectronBatchFn<T>& se_fn = {},
+                               double sampling_alpha = 2.0) const;
 
  private:
   struct Impl;
