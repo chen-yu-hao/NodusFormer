@@ -10172,9 +10172,13 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                  : (zero_scatter_lr_tm && ne <= 108 ? std::min<std::size_t>(8, k_tot)
                                                     : std::min<std::size_t>(4, k_tot)));
   const std::size_t n_olr_total = k_tot * rank;
+  const bool narrow_olr = n_olr_total == 64 && any_dense_v && cfg_.use_attn_out_proj &&
+                          compact_projected_q && H == 4 && cfg_.qk_dim == 8;
   const bool fuse_olr_into_last_dense =
-      std::is_same_v<T, float> && (use_tc_c256 || (use_tc_c256_general && dense_steps_valid)) &&
-      use_spin_ec_lr && (rank == 16) && (n_olr_total >= 128) && ((n_olr_total % 128) == 0) &&
+      std::is_same_v<T, float> &&
+      (use_tc_c256 || (use_tc_c256_general && dense_steps_valid)) &&
+      use_spin_ec_lr && (rank == 16) &&
+      (narrow_olr || (n_olr_total >= 128 && n_olr_total % 128 == 0)) &&
       (K_tile == k_tot);
   // Exact 8x FLOP-reduced factored `d0` `W_aa` on DMMA GPUs (A100/H100 FP64); on exact TC paths
   // (`3x-FP16` / `Ozaki-II`), the fused TC mega-kernel + `FuseWqa` beats SIMT `d0` by ~1.8-2x!
@@ -10530,6 +10534,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
 
           if (da.is_dense_v) {
             if (use_token_major_a) {
+              nf_attn_fast::ProjectedV<T> factors{};
               if (!v_precomputed) {
                 if (d_idx == 0 && use_compact_l0_dv_c256) {
                   nf_attn_fast::launch_assemble_a0_and_v0_compact_c256<T>(
@@ -10537,10 +10542,13 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                       cfg_.use_layer_norm ? (P + lay_.norm_a0.off) : nullptr, P + da.v_w_a.off_w,
                       a_tm, work_full_ptr);
                 } else if (d_idx == 0 && use_compact_l0_wo_c256) {
+                  const bool structured = std::is_same_v<T, float> && cfg_.use_layer_norm &&
+                      da.has_out_proj && D + 2 >= 34 && ne <= 24 &&
+                      ctx.matmul_precision() == MatmulPrecision::kDefaultFp32;
                   nf_attn_fast::launch_assemble_v0_from_l0_wo_compact_c256<T>(
                       ctx, B_c, ne, l0_compact, P + lay_.attn_l0.o_w.off_w,
                       cfg_.use_layer_norm ? (P + lay_.norm_a0.off) : nullptr, P + da.v_w_a.off_w,
-                      work_full_ptr);
+                      work_full_ptr, structured ? &factors : nullptr);
                 } else {
                   project_tm_da(a_tm, P + da.v_w_a.off_w, work_full_ptr);
                 }
@@ -10566,7 +10574,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                       fuse_vwa_now ? work_full_ptr : nullptr, w_olr0, w_olr1, b_olr0, b_olr1,
                       fuse_olr_now ? n_olr_total : 0, fuse_olr_now ? p_raw_tm_fused : nullptr, ns0,
                       ns1, saved_pd, saved_vd, saved_attn_outd, saved_attd, saved_tanhd, saved_pred,
-                      saved_postd);
+                      saved_postd, factors);
               if (fused_dv_ok) {
                 if (fuse_wqa_now) {
                   q_tm = q_tm_alt;
@@ -11693,10 +11701,8 @@ void GpuNodusFormer<T>::eval_jet_batch(CudaContext& ctx,
     const bool ozaki_fp64 =
         std::is_same_v<T, double> && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx);
     // The fused Dense-V path streams derivative tiles, so the entire Jet need not fit L2.
-    const bool stream_tiles = fast_fp32_dv_c256 && ctx.matmul_precision() == MatmulPrecision::kDefaultFp32 &&
-                              cfg_.num_heads == 4 && cfg_.qk_dim == 8 && cfg_.use_attn_out_proj;
-    const std::size_t target_l2 = stream_tiles ? 2 * l2_bytes :
-        (ozaki_fp64 ? (l2_bytes * 5) / 4 : (l2_bytes * 13) / 20);
+    const std::size_t target_l2 =
+        ozaki_fp64 ? (l2_bytes * 5) / 4 : (l2_bytes * 13) / 20;
     const std::size_t raw_l2 =
         std::max<std::size_t>(2, target_l2 / std::max<std::size_t>(1, bytes_per_walker_a));
     std::size_t pow2_l2 = 1;
