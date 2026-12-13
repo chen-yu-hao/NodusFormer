@@ -1243,7 +1243,10 @@ __global__ __launch_bounds__(128) void propose_mala_substep_warp_kernel(
   const double* ds1 = ds1_b_x_d + b * static_cast<std::size_t>(D);
   const double* mom = use_ghmc ? (mom_curr_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
   T* x2 = R_prop_out + b * static_cast<std::size_t>(D);
-  double* pin_b = p_in_b_x_d_out + b * static_cast<std::size_t>(D);
+  // Plain MALA never reads the incoming momentum.  Avoid both the global
+  // writes and the scratch allocation unless GHMC needs them for the
+  // momentum refresh/acceptance update.
+  double* pin_b = use_ghmc ? (p_in_b_x_d_out + b * static_cast<std::size_t>(D)) : nullptr;
   double* phalf_b = p_half_b_x_d_out + b * static_cast<std::size_t>(D);
 
   DevPhiloxStream rng(seed, step_tag, b);
@@ -1279,7 +1282,7 @@ __global__ __launch_bounds__(128) void propose_mala_substep_warp_kernel(
       const double pin = use_ghmc ? (gamma * mom[3 * i + k] + noise_scale * eps[k]) : eps[k];
       const double u1 = ds1[3 * i + k] * inv_sig;
       const double phalf = pin + u1;
-      pin_b[3 * i + k] = pin;
+      if (pin_b != nullptr) pin_b[3 * i + k] = pin;
       phalf_b[3 * i + k] = phalf;
       if (active) r2[k] += sig * phalf;
       pin_sq += pin * pin;
@@ -1376,7 +1379,9 @@ __global__ __launch_bounds__(128) void accept_mala_substep_warp_kernel(
     double* sig1 = sig1_b_x_ne + b * static_cast<std::size_t>(ne);
     double* ds1 = ds1_b_x_d + b * static_cast<std::size_t>(D);
     double* mom = use_ghmc ? (mom_curr_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
-    const double* pin_b = (!kIsBarker) ? (p_in_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
+    const double* pin_b = (!kIsBarker && use_ghmc)
+                              ? (p_in_b_x_d + b * static_cast<std::size_t>(D))
+                              : nullptr;
     const double* phalf_b = (!kIsBarker) ? (p_half_b_x_d + b * static_cast<std::size_t>(D)) : nullptr;
     double* s2 = s2_b_x_ne_scr + b * static_cast<std::size_t>(ne);
     double* sig2 = sig2_b_x_ne_scr + b * static_cast<std::size_t>(ne);
@@ -2660,7 +2665,9 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     double* d_s2 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
     double* d_sig2 = ctx.arena().alloc<double>(batch_size * static_cast<std::size_t>(impl_->ne));
     double* d_ds2 = ctx.arena().alloc<double>(batch_size * D);
-    double* d_p_in = (!scfg.unr_use_barker) ? ctx.arena().alloc<double>(batch_size * D) : nullptr;
+    double* d_p_in = (!scfg.unr_use_barker && use_ghmc)
+                         ? ctx.arena().alloc<double>(batch_size * D)
+                         : nullptr;
     double* d_p_half = (!scfg.unr_use_barker) ? ctx.arena().alloc<double>(batch_size * D) : nullptr;
     double* d_p_out = (!scfg.unr_use_barker && use_ghmc) ? ctx.arena().alloc<double>(batch_size * D) : nullptr;
     double* d_lq_fwd = ctx.arena().alloc<double>(batch_size);

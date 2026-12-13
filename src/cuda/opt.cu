@@ -2588,7 +2588,7 @@ void kron_amg_gemm_pair(CudaContext& ctx,
 ///   - FP64 on non-DMMA GPUs: exact Ozaki-II 15-mod INT8 TC (`~3e-16` rel L2).
 ///   - FP64 on DMMA GPUs (A100/H100): IEEE-754 FP64 DMMA (`ScopedFp64Dmma`).
 ///   - FP32 on Tensor Core GPUs (`N >= 64, K >= 256`): exact `2x-FP16` symmetric Gram (`~5e-7` rel L2).
-///   - Fallback: single `blas::gemm` (`N <= 512`), 3 blocked `blas::gemm`s (`512 < N < 2048`), or `syrk`.
+///   - Fallback: single `blas::gemm` (`N < 512`), 3 blocked `blas::gemm`s (`512 <= N < 2048`), or `syrk`.
 template <typename T>
 void fast_gram_aat(CudaContext& ctx,
                    const T* d_A,
@@ -2625,7 +2625,10 @@ void fast_gram_aat(CudaContext& ctx,
       blas::syrk<T>(ctx, blas::Transpose::kNoTrans, N, K, T(1), d_A, lda, beta, d_C, ldc);
       return;
     }
-    if (N <= 512 || K <= 2 * N) {
+    // Below N = 512, 3 blocked GEMMs read A twice and lose to a single GEMM
+    // (1.2x-4.7x slower for N <= 256 on H200). At N >= 512 with K > 2N, the
+    // 3-GEMM upper-triangular path wins by 1.18x-1.75x with or without mirroring.
+    if (N < 512 || K <= 2 * N) {
       blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kTrans, N, N, K, T(1), d_A, lda,
                     d_A, lda, beta, d_C, ldc);
       return;
