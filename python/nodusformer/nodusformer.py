@@ -24,7 +24,7 @@ Architecture
      A^(k) = A^(k)_1e(g) + P^(k)(a) @ V^(k)
 
    where ``A^(k)_1e(g)`` in R^{K x N x N} is strictly one-electron sparse,
-   ``P^(k)(a)`` in R^{K x N x R} (default ``R = 16``) is a compact dense
+   ``P^(k)(a)`` in R^{K x N x R} (default ``R = 32``) is a compact dense
    many-body factor multiplied by its one-electron envelope via an analytic
    sparse-envelope rule, and ``V^(k)`` in R^{K x R x N} is a learned orbital
    mixing basis. The analytic Forward-Laplacian rule ``_nodusformer_slogdet``
@@ -35,8 +35,8 @@ Architecture
    Runs ``num_layers`` (default 4) cheap one-electron sparse MLP layers with
    initial-embedding ``g0`` input injection and analytic RMSNorm, 1 sparse-qk
    pairwise-biased attention layer at step 0, and ``len(dense_steps)``
-   (default 3, at steps 1, 2, and 3) dense-query pairwise-biased attention +
-   ``d_a = 256`` (4 heads x 64, ``qk_dim = 8``) fused nonlinear MLP
+   (default 3, at steps 1, 2, and 3) dense-value pairwise-biased attention +
+   ``d_a = 256`` (4 heads x 64, ``qk_dim = 64``) fused nonlinear MLP
    updates.
 
 3. **Short-range-damped, bounded O(N^2) neural pair Jastrow**:
@@ -1545,10 +1545,10 @@ class NodusFormerOptions(networks.BaseNetworkOptions):
     num_heads: Number of attention heads.
     heads_dim: Value dimension per head; many-body stream width is
       ``num_heads * heads_dim`` (default 4 * 64 = 256).
-    qk_dim: Query/key dimension per head (default 8).
+    qk_dim: Query/key dimension per head (default 64).
     mlp_hidden_dims: Hidden dimensions of each 1e-sparse MLP step.
     dense_steps: Tuple of layer indices (in ``1 .. num_layers - 1``) at which
-      dense-query pair-biased attention + fused nonlinear MLP run. Defaults to
+      pair-biased attention + fused nonlinear MLP run. Defaults to
       ``(1, 2, 3)`` for ``num_layers = 4``.
     use_layer_norm: If true, apply analytic RMSNorm on the 1e and many-body
       streams.
@@ -1567,17 +1567,17 @@ class NodusFormerOptions(networks.BaseNetworkOptions):
   embed_dim: int = 256
   num_heads: int = 4
   heads_dim: int = 64
-  qk_dim: int = 8
+  qk_dim: int = 64
   mlp_hidden_dims: Tuple[int, ...] = (256,)
   dense_steps: Tuple[int, ...] = (1, 2, 3)
   use_layer_norm: bool = True
-  lowrank_rank: int = 16
+  lowrank_rank: int = 32
   use_neural_pair_jastrow: bool = True
   pair_jastrow_ctx_dim: int = 16
   pair_jastrow_hidden_dim: int = 48
   pair_jastrow_scale: float = 0.2
   pair_jastrow_r0: float = 3.5
-  attn_mode: str = 'dense_q'
+  attn_mode: str = 'dense_v'
   use_attn_out_proj: bool = False
   use_det_weights: bool = False
   envelope_sigma_min: float = 0.0
@@ -1940,17 +1940,17 @@ def make_fermi_net(
     embed_dim: int = 256,
     num_heads: int = 4,
     heads_dim: int = 64,
-    qk_dim: int = 8,
+    qk_dim: int = 64,
     mlp_hidden_dims: Tuple[int, ...] = (256,),
     dense_steps: Optional[Tuple[int, ...]] = None,
     use_layer_norm: bool = True,
-    lowrank_rank: int = 16,
+    lowrank_rank: int = 32,
     use_neural_pair_jastrow: bool = True,
     pair_jastrow_ctx_dim: int = 16,
     pair_jastrow_hidden_dim: int = 48,
     pair_jastrow_scale: float = 0.2,
     pair_jastrow_r0: float = 3.5,
-    attn_mode: str = 'dense_q',
+    attn_mode: str = 'dense_v',
     use_attn_out_proj: bool = False,
     use_det_weights: bool = False,
     envelope_sigma_min: float = 0.0,
@@ -1979,9 +1979,9 @@ def make_fermi_net(
     num_heads: Number of attention heads (default 4).
     heads_dim: Per-head value dimension; many-body width is
       ``num_heads * heads_dim`` (default 64 -> d_a=256).
-    qk_dim: Per-head query/key dimension (default 8).
+    qk_dim: Per-head query/key dimension (default 64).
     mlp_hidden_dims: Hidden layer widths of each 1e MLP step.
-    dense_steps: Indices in ``1 .. num_layers - 1`` where dense-query attention
+    dense_steps: Indices in ``1 .. num_layers - 1`` where pair-biased attention
       and fused MLP updates occur. If None, defaults to
       ``tuple(range(1, num_layers))`` (``(1, 2, 3)`` for ``num_layers = 4``).
       Out-of-range explicit indices raise ValueError.

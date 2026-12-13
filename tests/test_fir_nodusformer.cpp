@@ -992,6 +992,7 @@ void test_zero_neighbor_and_dense_equivalence() {
   // exact parity against `NodusFormerWavefunction`!
   {
     NodusFormerConfig nf_cfg;
+    nf_cfg.attn_mode = "dense_q";
     nf_cfg.determinants = 3;
     nf_cfg.num_layers = 4;
     nf_cfg.embed_dim = 16;
