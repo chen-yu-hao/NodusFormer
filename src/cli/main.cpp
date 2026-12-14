@@ -241,6 +241,18 @@ int main(int argc, char** argv) {
       throw std::invalid_argument(
           "optim.lifecycle / lifecycle_ekspring requires the CUDA backend (--device=cuda with a visible GPU)");
     }
+    if (cfg.optim.robust.any_enabled()) {
+      throw std::invalid_argument(
+          "optim.robust.* requires the CUDA backend (--device=cuda with a visible GPU)");
+    }
+    if (cfg.optim.round2.any_enabled()) {
+      throw std::invalid_argument(
+          "optim.round2.* requires the CUDA backend (--device=cuda with a visible GPU)");
+    }
+    if (cfg.optim.landscape.any_active()) {
+      throw std::invalid_argument(
+          "optim.landscape.* requires the CUDA backend (--device=cuda with a visible GPU)");
+    }
     train::Trainer trainer(cfg, topts);
     trainer.initialize();
     const int nthr = topts.num_threads > 0 ? topts.num_threads : core::max_threads();

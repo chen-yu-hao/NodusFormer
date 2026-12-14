@@ -194,6 +194,10 @@ inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
       total_w += w_cur;
       w_cur *= mult;
     }
+    const double mult_eff = (std::isfinite(total_w) && total_w > 0.0) ? mult : 1.0;
+    if (mult_eff == 1.0 && (!std::isfinite(total_w) || total_w <= 0.0)) {
+      total_w = static_cast<double>(M);
+    }
 
     std::int64_t b_start = 0;
     std::int64_t b_end = T;
@@ -203,7 +207,7 @@ inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
     std::int64_t prev_b = 0;
     for (int c = 0; c < M; ++c) {
       cum_w += w_cur;
-      w_cur *= mult;
+      w_cur *= mult_eff;
       std::int64_t next_b = (c == M - 1) ? T : static_cast<std::int64_t>(std::llround(static_cast<double>(T) * (cum_w / total_w)));
       if (T >= M) {
         const std::int64_t min_next = prev_b + 1;

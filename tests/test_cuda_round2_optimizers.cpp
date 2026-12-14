@@ -1118,6 +1118,49 @@ void test_r2_audit_fixes(int gpu_id) {
           "commit_candidate() flushes history ring buffer to avoid stale pre-CS/SLM rows");
     CHECK(!opt.round2_state().cos_initialized && opt.round2_state().cos_ema == 0.0,
           "commit_candidate() resets cos_initialized & cos_ema when velocity is zeroed");
+
+    // Regression: stepping again immediately after flush_history() / commit_candidate() must NOT
+    // access empty `hist_slot_fs_` out of bounds and must cleanly repopulate history slots
+    // (note: step t=4 triggers cold-start eig refresh + flush_history(), then t=5,6 grow to 3 slots):
+    const auto st_post1 = opt.step_from_subsample(
+        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    const auto st_post2 = opt.step_from_subsample(
+        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    const auto st_post3 = opt.step_from_subsample(
+        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, B_kfac, -2.5, 0.1);
+    CHECK(std::isfinite(st_post1.step_norm) && std::isfinite(st_post2.step_norm) &&
+              std::isfinite(st_post3.step_norm) && opt.history_slot_count() >= 2,
+          "post-flush_history steps stay finite and repopulate history ring safely");
+  }
+
+  // Fix 4: Standalone negative/NaN round2 trigger fields must not bypass validate():
+  {
+    auto bad_h = fopt::presets::make_atom("He");
+    bad_h.optim.round2.history_len = -2;
+    bool threw_h = false;
+    try { bad_h.validate(); } catch (const std::invalid_argument&) { threw_h = true; }
+    CHECK(threw_h, "validate() rejects standalone negative optim.round2.history_len");
+
+    auto bad_pt = fopt::presets::make_atom("He");
+    bad_pt.optim.round2.pt_rungs = -1;
+    bool threw_pt = false;
+    try { bad_pt.validate(); } catch (const std::invalid_argument&) { threw_pt = true; }
+    CHECK(threw_pt, "validate() rejects standalone negative optim.round2.pt_rungs");
+
+    auto bad_gw = fopt::presets::make_atom("He");
+    bad_gw.optim.round2.gauge_weight = std::numeric_limits<double>::quiet_NaN();
+    bool threw_gw = false;
+    try { bad_gw.validate(); } catch (const std::invalid_argument&) { threw_gw = true; }
+    CHECK(threw_gw, "validate() rejects standalone NaN optim.round2.gauge_weight");
+
+    // zora_so with network.spinor == false must still reject round2:
+    auto bad_so = fopt::presets::make_atom("He");
+    bad_so.system.relativistic.hamiltonian = "zora_so";
+    bad_so.optim.optimizer = "spring";
+    bad_so.optim.round2.two_way_damping = true;
+    bool threw_so = false;
+    try { bad_so.validate(); } catch (const std::invalid_argument&) { threw_so = true; }
+    CHECK(threw_so, "validate() rejects optim.round2 under zora_so spinor Hamiltonian");
   }
 }
 

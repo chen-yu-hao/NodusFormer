@@ -251,7 +251,9 @@ class GpuTrainer {
   void round2_set_horizon(std::int64_t horizon);
   bool homotopy_deformed_at_step(std::int64_t step_t) const noexcept;
   void sgdr_begin_step_check();
-  void sgdr_end_step_update(const train::TrainStepStats& st, bool rolled_back);
+  void sgdr_end_step_update(const train::TrainStepStats& st,
+                            bool rolled_back,
+                            bool step_was_homotopy_deformed);
   void save_good_snapshot();
   void rollback_to_good_snapshot(const char* reason);
   void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
@@ -397,6 +399,7 @@ class GpuTrainer {
   DeviceBuffer<T> d_op_prev_params_;            ///< `[P]` saved `theta^{(m-1)}` for OP-NP rollback
   LandscapeTelemetry landscape_telemetry_{};
   std::int64_t landscape_horizon_ = 0;
+  std::int64_t round2_horizon_ = 0;
   int pending_extra_mcmc_steps_ = 0;
   bool prev_step_was_tempered_ = false;
   bool prev_step_was_homotopy_deformed_ = false;

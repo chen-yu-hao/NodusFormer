@@ -428,58 +428,6 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   if (optim.spring.gram.mode == GramMode::Nystrom && optim.spring.rnc.order > 1) {
     throw std::invalid_argument("spring.gram.mode='nystrom' cannot be combined with rnc.order > 1");
   }
-  if (optim.second_order.any_enabled()) {
-    const auto& so = optim.second_order;
-    if (optim.optimizer != "spring" && optim.optimizer != "ekspring" &&
-        optim.optimizer != "proximal_ekspring" && optim.optimizer != "adam_ekspring") {
-      throw std::invalid_argument(
-          "optim.second_order.{cs_tr,slm} requires optim.optimizer in {spring, ekspring, proximal_ekspring, adam_ekspring}");
-    }
-    if (optim.objective != "vmc" || system.states >= 2 || network.complex_output || network.spinor ||
-        optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
-      throw std::invalid_argument(
-          "optim.second_order.{cs_tr,slm} requires real single-state VMC (states <= 1, no spinor/complex/anchor)");
-    }
-    if (so.cs_every < 1 || so.cs_every > 100) {
-      throw std::invalid_argument("optim.second_order.cs_every must be in [1, 100]");
-    }
-    if (so.cs_ess_min <= 0.0 || so.cs_ess_min > 1.0) {
-      throw std::invalid_argument("optim.second_order.cs_ess_min must be in (0, 1]");
-    }
-    if (so.cs_ucb_kappa < 0.0) {
-      throw std::invalid_argument("optim.second_order.cs_ucb_kappa must be >= 0");
-    }
-    if (so.cs_nc_min <= 0.0 || so.cs_nc_max < so.cs_nc_min) {
-      throw std::invalid_argument("optim.second_order.cs_nc_{min,max} must satisfy 0 < min <= max");
-    }
-    if (so.cs_damping_min <= 0.0 || so.cs_damping_max < so.cs_damping_min || so.cs_damping_factor <= 1.0) {
-      throw std::invalid_argument("optim.second_order.cs_damping_{min,max,factor} invalid");
-    }
-    if (so.slm_every < 1) {
-      throw std::invalid_argument("optim.second_order.slm_every must be >= 1");
-    }
-    if (so.slm_dim < 1 || so.slm_dim > 8) {
-      throw std::invalid_argument("optim.second_order.slm_dim must be in [1, 8]");
-    }
-    if (so.slm_fd_eps < 0.0 || so.slm_log_psi_fd_eps < 0.0) {
-      throw std::invalid_argument("optim.second_order.slm_*_fd_eps must be >= 0");
-    }
-    if (so.slm_diag_shift <= 0.0 || so.slm_shift_min <= 0.0 || so.slm_shift_max < so.slm_shift_min) {
-      throw std::invalid_argument("optim.second_order.slm_diag_shift / shift_{min,max} must be > 0");
-    }
-    if (so.slm_xi < 0.0 || so.slm_xi > 1.0) {
-      throw std::invalid_argument("optim.second_order.slm_xi must be in [0, 1]");
-    }
-    if (so.slm_max_radius <= 0.0) {
-      throw std::invalid_argument("optim.second_order.slm_max_radius must be > 0");
-    }
-    if (so.slm_ess_min <= 0.0 || so.slm_ess_min > 1.0 || so.slm_ucb_kappa < 0.0) {
-      throw std::invalid_argument("optim.second_order.slm_{ess_min,ucb_kappa} invalid");
-    }
-    if (so.slm_svd_tol <= 0.0 || so.slm_svd_tol >= 1.0) {
-      throw std::invalid_argument("optim.second_order.slm_svd_tol must be in (0, 1)");
-    }
-  }
 
   // Relativistic & two-component spinor cross-field validation (`ferminet/train.py::_check_relativistic_config`):
   const auto& rc = system.relativistic;
@@ -506,6 +454,68 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   const bool use_so = is_zora_so || rc.spin_orbit;
   const bool use_spinor = is_zora_so || is_so_ecp || use_so || network.spinor;
   const bool use_complex = is_zora_so || is_so_ecp || use_so || network.spinor || network.complex_output;
+  if (optim.second_order.any_enabled()) {
+    const auto& so = optim.second_order;
+    if (optim.optimizer != "spring" && optim.optimizer != "ekspring" &&
+        optim.optimizer != "proximal_ekspring" && optim.optimizer != "adam_ekspring") {
+      throw std::invalid_argument(
+          "optim.second_order.{cs_tr,slm} requires optim.optimizer in {spring, ekspring, proximal_ekspring, adam_ekspring}");
+    }
+    if (optim.objective != "vmc" || system.states >= 2 || use_complex || use_spinor ||
+        optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
+      throw std::invalid_argument(
+          "optim.second_order.{cs_tr,slm} requires real single-state VMC (states <= 1, no spinor/complex/anchor)");
+    }
+    if (so.cs_every < 1 || so.cs_every > 100 || so.cs_warmup_steps < 0) {
+      throw std::invalid_argument("optim.second_order.cs_every must be in [1, 100] and cs_warmup_steps >= 0");
+    }
+    if (!std::isfinite(so.cs_ess_min) || so.cs_ess_min <= 0.0 || so.cs_ess_min > 1.0) {
+      throw std::invalid_argument("optim.second_order.cs_ess_min must be finite and in (0, 1]");
+    }
+    if (!std::isfinite(so.cs_ucb_kappa) || so.cs_ucb_kappa < 0.0) {
+      throw std::invalid_argument("optim.second_order.cs_ucb_kappa must be finite and >= 0");
+    }
+    if (!std::isfinite(so.cs_nc_min) || !std::isfinite(so.cs_nc_max) ||
+        so.cs_nc_min <= 0.0 || so.cs_nc_max < so.cs_nc_min) {
+      throw std::invalid_argument("optim.second_order.cs_nc_{min,max} must be finite and satisfy 0 < min <= max");
+    }
+    if (!std::isfinite(so.cs_damping_min) || !std::isfinite(so.cs_damping_max) ||
+        !std::isfinite(so.cs_damping_factor) || so.cs_damping_min <= 0.0 ||
+        so.cs_damping_max < so.cs_damping_min || so.cs_damping_factor <= 1.0) {
+      throw std::invalid_argument("optim.second_order.cs_damping_{min,max,factor} invalid");
+    }
+    if (so.slm_every < 1 || so.slm_warmup_steps < 0) {
+      throw std::invalid_argument("optim.second_order.slm_every must be >= 1 and slm_warmup_steps >= 0");
+    }
+    if (so.slm_dim < 1 || so.slm_dim > 8) {
+      throw std::invalid_argument("optim.second_order.slm_dim must be in [1, 8]");
+    }
+    if (!std::isfinite(so.slm_fd_eps) || so.slm_fd_eps < 0.0 ||
+        !std::isfinite(so.slm_log_psi_fd_eps) || so.slm_log_psi_fd_eps < 0.0) {
+      throw std::invalid_argument("optim.second_order.slm_*_fd_eps must be finite and >= 0");
+    }
+    if (!std::isfinite(so.slm_diag_shift) || !std::isfinite(so.slm_shift_min) ||
+        !std::isfinite(so.slm_shift_max) || so.slm_diag_shift <= 0.0 ||
+        so.slm_shift_min <= 0.0 || so.slm_shift_max < so.slm_shift_min) {
+      throw std::invalid_argument("optim.second_order.slm_diag_shift / shift_{min,max} must be finite and > 0");
+    }
+    if (!std::isfinite(so.slm_xi) || so.slm_xi < 0.0 || so.slm_xi > 1.0) {
+      throw std::invalid_argument("optim.second_order.slm_xi must be finite and in [0, 1]");
+    }
+    if (!std::isfinite(so.slm_max_radius) || so.slm_max_radius <= 0.0) {
+      throw std::invalid_argument("optim.second_order.slm_max_radius must be finite and > 0");
+    }
+    if (!std::isfinite(so.slm_ess_min) || so.slm_ess_min <= 0.0 || so.slm_ess_min > 1.0 ||
+        !std::isfinite(so.slm_ucb_kappa) || so.slm_ucb_kappa < 0.0) {
+      throw std::invalid_argument("optim.second_order.slm_{ess_min,ucb_kappa} invalid");
+    }
+    if (!std::isfinite(so.slm_svd_tol) || so.slm_svd_tol <= 0.0 || so.slm_svd_tol >= 1.0) {
+      throw std::invalid_argument("optim.second_order.slm_svd_tol must be finite and in (0, 1)");
+    }
+    if (!std::isfinite(so.slm_mad_clip) || so.slm_mad_clip < 0.0) {
+      throw std::invalid_argument("optim.second_order.slm_mad_clip must be finite and >= 0");
+    }
+  }
   const bool net_full_det = is_zora_so || is_so_ecp || use_so || network.spinor || network.full_det;
   std::string spin_rep = rc.spin_representation;
   if (spin_rep.empty()) {
@@ -755,6 +765,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (!std::isfinite(rb.prime_beta) || rb.prime_beta <= 0.0 || rb.prime_beta > 1.0) {
       throw std::invalid_argument("optim.robust.prime_beta must be in (0, 1]");
     }
+    if (!std::isfinite(rb.prime_restart_cos) || rb.prime_restart_cos < -1.0 ||
+        rb.prime_restart_cos > 1.0) {
+      throw std::invalid_argument("optim.robust.prime_restart_cos must be finite and in [-1, 1]");
+    }
     if (!std::isfinite(rb.prime_restart_factor) || rb.prime_restart_factor < 0.0 ||
         rb.prime_restart_factor > 1.0) {
       throw std::invalid_argument("optim.robust.prime_restart_factor must be in [0, 1]");
@@ -767,8 +781,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
         rb.fs_sgld_polish_frac > 1.0) {
       throw std::invalid_argument("optim.robust.fs_sgld_polish_frac must be in [0, 1]");
     }
-    if (rb.sgdr_cycles < 0 || !std::isfinite(rb.sgdr_cycle_mult) || rb.sgdr_cycle_mult < 1.0) {
-      throw std::invalid_argument("optim.robust.sgdr_cycles >= 0 and sgdr_cycle_mult >= 1.0 required");
+    if (rb.sgdr_cycles < 0 || rb.sgdr_cycles > 64 || !std::isfinite(rb.sgdr_cycle_mult) ||
+        rb.sgdr_cycle_mult < 1.0 || rb.sgdr_cycle_mult > 10.0) {
+      throw std::invalid_argument(
+          "optim.robust.sgdr_cycles must be in [0, 64] and sgdr_cycle_mult in [1.0, 10.0]");
     }
     if (!std::isfinite(rb.sgdr_lr_min_ratio) || rb.sgdr_lr_min_ratio < 0.0 ||
         rb.sgdr_lr_min_ratio > 1.0) {
@@ -917,19 +933,20 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (lc.ema_eval_every < 0) {
       throw std::invalid_argument("optim.landscape.ema_eval_every must be >= 0");
     }
+    if (lc.any_active() &&
+        (use_spinor || use_complex || system.states >= 2 || optim.objective != "vmc" ||
+         optim.basis_anchor.enabled || optim.maxmin_anchor.enabled)) {
+      throw std::invalid_argument(
+          "optim.landscape.* requires real single-state VMC (states <= 1, no spinor/complex/anchor)");
+    }
   }
 
   // Round-2 breakthroughs (`optim.round2`):
-  if (optim.round2.any_enabled()) {
+  // Always validate trigger fields outside `any_enabled()` so negative/NaN standalone inputs cannot bypass validation.
+  {
     const auto& r2 = optim.round2;
     if (r2.history_len < 0 || r2.history_len > 16) {
       throw std::invalid_argument("optim.round2.history_len must be in [0, 16]");
-    }
-    if (!std::isfinite(r2.history_gamma) || r2.history_gamma <= 0.0 || r2.history_gamma > 1.0) {
-      throw std::invalid_argument("optim.round2.history_gamma must be in (0, 1]");
-    }
-    if (!std::isfinite(r2.history_sigma_fs) || r2.history_sigma_fs <= 0.0) {
-      throw std::invalid_argument("optim.round2.history_sigma_fs must be finite and > 0");
     }
     if (!std::isfinite(r2.gauge_weight) || r2.gauge_weight < 0.0) {
       throw std::invalid_argument("optim.round2.gauge_weight must be finite and >= 0");
@@ -937,7 +954,20 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (r2.pt_rungs < 0 || r2.pt_rungs > 16) {
       throw std::invalid_argument("optim.round2.pt_rungs must be in [0, 16]");
     }
+  }
+  if (optim.round2.any_enabled()) {
+    const auto& r2 = optim.round2;
+    if (!std::isfinite(r2.history_gamma) || r2.history_gamma <= 0.0 || r2.history_gamma > 1.0) {
+      throw std::invalid_argument("optim.round2.history_gamma must be in (0, 1]");
+    }
+    if (!std::isfinite(r2.history_sigma_fs) || r2.history_sigma_fs <= 0.0) {
+      throw std::invalid_argument("optim.round2.history_sigma_fs must be finite and > 0");
+    }
     if (r2.pt_rungs >= 2) {
+      if (optim.objective != "vmc" || optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
+        throw std::invalid_argument(
+            "optim.round2.pt_rungs >= 2 requires optim.objective == 'vmc' without anchors");
+      }
       if ((batch_size % static_cast<std::size_t>(r2.pt_rungs)) != 0) {
         throw std::invalid_argument("batch_size must be divisible by optim.round2.pt_rungs");
       }
@@ -1004,7 +1034,7 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
           "{spring, ekspring, proximal_ekspring, adam_ekspring, lifecycle_ekspring}");
     }
     if ((r2.history_active() || r2.pt_active() || r2.two_way_damping || r2.snr_trust_region) &&
-        (network.spinor || network.complex_output || system.states >= 2)) {
+        (use_spinor || use_complex || system.states >= 2)) {
       throw std::invalid_argument(
           "optim.round2.* requires real single-state scalar wavefunctions");
     }
@@ -1019,7 +1049,7 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
           "optim.lifecycle.enabled=true requires optim.optimizer in "
           "{ekspring, proximal_ekspring, lifecycle_ekspring}");
     }
-    if (optim.objective != "vmc" || network.spinor || network.complex_output ||
+    if (optim.objective != "vmc" || use_spinor || use_complex ||
         system.states >= 2 || optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
       throw std::invalid_argument(
           "optim.lifecycle / lifecycle_ekspring requires real single-state scalar VMC "
@@ -1032,6 +1062,16 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (optim.second_order.any_enabled()) {
       throw std::invalid_argument(
           "optim.lifecycle / lifecycle_ekspring cannot be combined with optim.second_order.{cs_tr,slm}");
+    }
+    if (optim.landscape.tempered_mcmc || optim.landscape.homotopy ||
+        optim.landscape.off_policy_steps > 1) {
+      throw std::invalid_argument(
+          "optim.lifecycle / lifecycle_ekspring manages homotopy and tempering automatically "
+          "and cannot be combined with manual optim.landscape.{tempered_mcmc,homotopy,off_policy_steps>1}");
+    }
+    if (optim.robust.sgdr_cycles >= 2 || optim.robust.fs_sgld) {
+      throw std::invalid_argument(
+          "optim.lifecycle / lifecycle_ekspring cannot be combined with optim.robust.{sgdr_cycles>=2,fs_sgld}");
     }
     if (lf.probe_steps < 1) {
       throw std::invalid_argument("optim.lifecycle.probe_steps must be >= 1");
@@ -1055,9 +1095,9 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
         lf.escape_min_steps < 1 || lf.escape_max_steps < lf.escape_min_steps) {
       throw std::invalid_argument("optim.lifecycle escape schedule parameters invalid");
     }
-    if (lf.min_descent_steps < 0 || lf.max_descent_dwell_steps < 0 ||
+    if (lf.min_descent_steps < 0 || lf.max_descent_dwell_steps < lf.min_descent_steps ||
         lf.steady_confirm_steps < 1 || lf.steady_min_remaining_steps < 0 ||
-        lf.min_steady_steps < 0 || lf.max_steady_dwell_steps < 0 ||
+        lf.min_steady_steps < 0 || lf.max_steady_dwell_steps < lf.min_steady_steps ||
         lf.downshift_grace_steps < 0 || lf.downshift_confirm_steps < 1) {
       throw std::invalid_argument("optim.lifecycle phase step counts invalid");
     }

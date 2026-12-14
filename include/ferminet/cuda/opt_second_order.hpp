@@ -43,6 +43,7 @@ struct CorrelatedCandidateEval {
   bool survived_stage1 = false;
   bool valid_stage2 = false;
   double ess = 0.0;                   ///< Normalized ESS = 1 / (B * sum_b w_b^2) in [1/B, 1]
+  double ess_rel = 0.0;               ///< Relative ESS = min(1, ess / ess_base) in [0, 1]
   double delta_E = 0.0;               ///< Paired zero-variance correlated energy difference
   double se = 0.0;                    ///< Paired delta-method standard error of `delta_E`
   double ucb = 0.0;                   ///< Conservative score `delta_E + kappa * se`

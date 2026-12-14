@@ -379,7 +379,7 @@ struct LandscapeConfig {
 struct SecondOrderConfig {
   // #6 Correlated-Sampling Multi-Damping Trust Region (CS-LM-TR):
   bool cs_tr = false;                     ///< Enable CS-LM-TR multi-damping correlated-sampling trust region
-  int cs_every = 4;                       ///< Run CS-LM-TR every K_cs steps (1..20)
+  int cs_every = 4;                       ///< Run CS-LM-TR every K_cs steps (1..100)
   int cs_warmup_steps = 0;                ///< Steps before first CS-LM-TR verification
   double cs_ess_min = 0.70;               ///< Stage 1 normalized ESS pruning threshold
   double cs_ucb_kappa = 0.5;              ///< UCB conservative selection weight (dE + kappa * SE)

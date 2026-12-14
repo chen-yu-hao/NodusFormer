@@ -855,6 +855,36 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
                 static_cast<long long>(so->cs_steps), static_cast<long long>(so->slm_accepts),
                 static_cast<long long>(so->slm_steps));
   }
+
+  // Regression: zero-weight walkers with non-finite energies must NOT trigger 0.0 * NaN poisoning
+  // in `compute_correlated_stage2_host`, and NaN / zora_so configs must fail `validate()`.
+  {
+    const std::vector<double> E0 = {-2.9, -2.8, std::numeric_limits<double>::quiet_NaN(), -3.0};
+    const std::vector<double> E1 = {-2.95, std::numeric_limits<double>::infinity(), -2.7, -3.05};
+    const std::vector<double> p_base = {0.5, 0.25, 0.0, 0.25};
+    const std::vector<double> w_cand = {0.5, 0.0, 0.25, 0.25};
+    CorrelatedCandidateEval ev{};
+    const bool ok = compute_correlated_stage2_host(
+        4, E0.data(), E1.data(), p_base.data(), w_cand.data(), -0.05, 0.5, ev);
+    CHECK(ok && ev.valid_stage2 && std::isfinite(ev.delta_E) && std::isfinite(ev.se),
+          "compute_correlated_stage2_host avoids 0.0 * NaN/Inf poisoning on zero-weight walkers");
+
+    auto bad_nan = ferminet::opt::presets::make_atom("He");
+    bad_nan.optim.optimizer = "spring";
+    bad_nan.optim.second_order.cs_tr = true;
+    bad_nan.optim.second_order.cs_ucb_kappa = std::numeric_limits<double>::quiet_NaN();
+    bool threw_nan = false;
+    try { bad_nan.validate(); } catch (const std::invalid_argument&) { threw_nan = true; }
+    CHECK(threw_nan, "validate() rejects NaN in optim.second_order");
+
+    auto bad_zora_so = ferminet::opt::presets::make_atom("He");
+    bad_zora_so.optim.optimizer = "spring";
+    bad_zora_so.system.relativistic.hamiltonian = "zora_so";
+    bad_zora_so.optim.second_order.cs_tr = true;
+    bool threw_zso = false;
+    try { bad_zora_so.validate(); } catch (const std::invalid_argument&) { threw_zso = true; }
+    CHECK(threw_zso, "validate() rejects optim.second_order under zora_so spinor Hamiltonian");
+  }
 }
 
 }  // namespace

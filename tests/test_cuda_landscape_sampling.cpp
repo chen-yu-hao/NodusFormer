@@ -897,6 +897,24 @@ void test_baseline_zero_regression(int gpu_id) {
     CHECK(lt.total_off_policy_rollbacks == 0, "baseline rollbacks == 0");
     CHECK(lt.total_adaptive_rejuv_triggers == 0, "baseline rejuv == 0");
   }
+
+  // Regression: high `adaptive_rejuv_fs_thresh` (>> sqrt(nc)) must NOT trigger falsely due to
+  // unscaled `fs_norm_sq` on EK-SPRING / SPRING steps:
+  {
+    auto cfg = make_tiny_config("he", "ekspring", 64, 6);
+    cfg.optim.ekspring.norm_anneal = {1.0e-3, 1.0e-3, 0};
+    cfg.optim.landscape.adaptive_rejuv_fs_thresh = 0.5;  // >> sqrt(1e-3) = 0.0316
+    cfg.optim.landscape.adaptive_rejuv_extra_steps = 1;
+    GpuTrainer<float> tr(cfg, make_tiny_opts(gpu_id, 777));
+    tr.initialize();
+    tr.burn_in(3);
+    for (int s = 0; s < 6; ++s) {
+      const auto st = tr.step();
+      CHECK(st.finite, "high-thresh adaptive rejuv control step finite");
+    }
+    CHECK(tr.landscape_telemetry().total_adaptive_rejuv_triggers == 0,
+          "adaptive_rejuv_fs_thresh=0.5 does not falsely trigger on scaled nc=1e-3 steps");
+  }
 }
 
 }  // namespace

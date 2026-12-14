@@ -182,6 +182,7 @@ bool compute_vec_norm_and_finite_gpu(CudaContext& ctx,
     norm_out = 0.0;
     return false;
   }
+  ctx.bind_device();
   DeviceArenaScope scope(ctx.arena());
   const unsigned int nb = so_reduce_blocks(n);
   double* d_part = ctx.arena().alloc<double>(nb);
@@ -209,6 +210,7 @@ template <typename T>
 std::vector<double> download_vec_f64(CudaContext& ctx, const T* d_src, std::size_t n) {
   std::vector<double> out(n, 0.0);
   if (n == 0 || d_src == nullptr) return out;
+  ctx.bind_device();
   if constexpr (std::is_same_v<T, double>) {
     FERMINET_CUDA_CHECK(
         cudaMemcpyAsync(out.data(), d_src, n * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
@@ -378,26 +380,41 @@ bool compute_correlated_stage2_host(std::size_t B,
   for (std::size_t b = 0; b < B; ++b) {
     const double pb = (p_base != nullptr) ? p_base[b] : inv_b;
     const double wb = w_cand[b];
-    if ((pb > 0.0 && !std::isfinite(E_L_0[b])) || (wb > 0.0 && !std::isfinite(E_L_cand[b])) ||
-        !std::isfinite(wb)) {
+    if (!std::isfinite(pb) || pb < 0.0 || !std::isfinite(wb) || wb < 0.0 ||
+        (pb > 0.0 && !std::isfinite(E_L_0[b])) || (wb > 0.0 && !std::isfinite(E_L_cand[b]))) {
       return false;
     }
-    e_bar += pb * E_L_0[b];
+    if (pb > 0.0) {
+      e_bar += pb * E_L_0[b];
+    }
   }
   if (!std::isfinite(e_bar)) return false;
 
-  // Exact paired zero-variance correlated energy difference:
+  // Exact paired zero-variance correlated energy difference (guarding zero-weight non-finite walkers
+  // so IEEE-754 `0.0 * NaN` / `0.0 * Inf` never poisons `dE` or `var_sum`):
   //   dE = sum_b w_b (E_L^(m)_b - E_L_b) + sum_b (w_b - p_b) (E_L_b - E_bar)
+  // Note: algebraically identical to `sum_b [ w_b * (E_L^(m)_b - e_bar) - p_b * (E_L_b - e_bar) ]`,
+  // which only accesses `E_L_0[b]` when `pb > 0` and `E_L_cand[b]` when `wb > 0` while preserving
+  // exact paired cancellation when both `pb > 0` and `wb > 0`.
   double term1 = 0.0;
   double term2 = 0.0;
   double e_cand_direct = 0.0;
   for (std::size_t b = 0; b < B; ++b) {
     const double pb = (p_base != nullptr) ? p_base[b] : inv_b;
     const double wb = w_cand[b];
-    const double diff_b = E_L_cand[b] - E_L_0[b];
-    term1 += wb * diff_b;
-    term2 += (wb - pb) * (E_L_0[b] - e_bar);
-    e_cand_direct += wb * E_L_cand[b];
+    if (pb <= 0.0 && wb <= 0.0) continue;
+    if (pb > 0.0 && wb > 0.0) {
+      const double diff_b = E_L_cand[b] - E_L_0[b];
+      term1 += wb * diff_b;
+      term2 += (wb - pb) * (E_L_0[b] - e_bar);
+      e_cand_direct += wb * E_L_cand[b];
+    } else if (wb > 0.0) {
+      term1 += wb * (E_L_cand[b] - e_bar);
+      e_cand_direct += wb * E_L_cand[b];
+    } else {
+      // pb > 0.0 && wb == 0.0
+      term2 += (-pb) * (E_L_0[b] - e_bar);
+    }
   }
   const double dE = term1 + term2;
   if (!std::isfinite(dE)) return false;
@@ -408,8 +425,16 @@ bool compute_correlated_stage2_host(std::size_t B,
   for (std::size_t b = 0; b < B; ++b) {
     const double pb = (p_base != nullptr) ? p_base[b] : inv_b;
     const double wb = w_cand[b];
-    const double diff_b = E_L_cand[b] - E_L_0[b];
-    const double z_b = wb * (diff_b - dE) + (wb - pb) * (E_L_0[b] - e_bar);
+    if (pb <= 0.0 && wb <= 0.0) continue;
+    double z_b = 0.0;
+    if (pb > 0.0 && wb > 0.0) {
+      const double diff_b = E_L_cand[b] - E_L_0[b];
+      z_b = wb * (diff_b - dE) + (wb - pb) * (E_L_0[b] - e_bar);
+    } else if (wb > 0.0) {
+      z_b = wb * ((E_L_cand[b] - e_bar) - dE);
+    } else {
+      z_b = (-pb) * (E_L_0[b] - e_bar);
+    }
     var_sum += z_b * z_b;
   }
   const double bessel = (B > 1) ? (static_cast<double>(B) / static_cast<double>(B - 1)) : 1.0;
@@ -446,7 +471,9 @@ TangentOrthonormResult orthonormalize_tangent_basis_svd(std::size_t B,
   std::vector<double> sqrt_p(B, 0.0);
   double p_norm_sq = 0.0;
   for (std::size_t i = 0; i < B; ++i) {
-    const double pi = (p_base != nullptr) ? std::max(p_base[i], 0.0) : inv_b;
+    const double pi =
+        (p_base != nullptr) ? ((std::isfinite(p_base[i]) && p_base[i] > 0.0) ? p_base[i] : 0.0)
+                            : inv_b;
     sqrt_p[i] = std::sqrt(pi);
     p_norm_sq += pi;
   }
@@ -683,7 +710,7 @@ SlmSubspaceSolveOut solve_slm_eigenproblem_host(std::size_t k_eff,
         // with `vr[:, j] = Re(v)` and `vr[:, j+1] = Im(v)`. Always advance past `j+1` so `Im(v)`
         // is never misinterpreted as an independent real eigenvector!
         const std::size_t j_cur = j;
-        if (wi[j_cur] != 0.0 && j_cur + 1 < m) ++j;
+        if (std::isfinite(wi[j_cur]) && wi[j_cur] != 0.0 && j_cur + 1 < m) ++j;
         if (!std::isfinite(wr[j_cur]) || !std::isfinite(wi[j_cur])) continue;
         const double im_tol = 1.0e-10 * std::max(1.0, std::abs(wr[j_cur]));
         if (std::abs(wi[j_cur]) > im_tol) continue;
@@ -828,8 +855,17 @@ CorrelatedBatchSummary evaluate_correlated_candidates_gpu(
       d_log_abs_0 == nullptr || d_E_L_0 == nullptr || !log_psi_multi_fn || !energy_multi_fn) {
     return summary;
   }
+  ctx.bind_device();
 
   const std::vector<double> h_p = download_normalized_weights_f64<T>(ctx, d_walker_weights, B);
+  double ess_base = 1.0;
+  {
+    double sum_p2 = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      if (std::isfinite(h_p[b]) && h_p[b] > 0.0) sum_p2 += h_p[b] * h_p[b];
+    }
+    if (sum_p2 > 0.0) ess_base = std::min(1.0, 1.0 / (static_cast<double>(B) * sum_p2));
+  }
   const std::vector<double> h_lp0 = download_vec_f64<T>(ctx, d_log_abs_0, B);
 
   DeviceArenaScope scope(ctx.arena());
@@ -871,6 +907,7 @@ CorrelatedBatchSummary evaluate_correlated_candidates_gpu(
     const bool survived = compute_correlated_stage1_host(
         B, h_lp0.data(), h_lpm.data(), h_p.data(), ess_min, cand_weights[m], ess);
     summary.evals[m].ess = ess;
+    summary.evals[m].ess_rel = std::min(1.0, ess / std::max(ess_base, 1.0e-12));
     summary.evals[m].survived_stage1 = survived;
     if (survived) {
       d_cand_E[m] = ctx.arena().alloc<T>(B);
@@ -1060,7 +1097,8 @@ CsTrDecision GpuSecondOrderController<T>::evaluate_and_decide_cs_tr(
     //   - Aggressive candidate (0) won with high linear agreement (rho > 0.75) & high ESS (> 0.85) -> EXPAND
     //   - Conservative candidate (last) won OR low gain ratio (rho < 0.25) -> TIGHTEN
     const int conservative_idx = static_cast<int>(M) - 1;
-    if (best_m == 0 && win.rho > 0.75 && win.ess > 0.85) {
+    const double win_ess_rel = (win.ess_rel > 0.0) ? win.ess_rel : win.ess;
+    if (best_m == 0 && win.rho > 0.75 && win_ess_rel > 0.85) {
       state_.nc_dyn = std::min(1.25 * state_.nc_dyn, cfg_.cs_nc_max);
       state_.lambda_dyn = std::max(state_.lambda_dyn / 1.5, cfg_.cs_damping_min);
     } else if ((M >= 2 && best_m == conservative_idx) || win.rho < 0.25) {
@@ -1117,6 +1155,7 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
     ++state_.slm_fallbacks;
     return dec;
   }
+  ctx.bind_device();
 
   const std::size_t max_k = static_cast<std::size_t>(std::clamp(cfg_.slm_dim, 1, 8));
   DeviceArenaScope scope(ctx.arena());
@@ -1197,6 +1236,7 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
       bool col_ok = true;
       std::vector<double> j_col(B, 0.0);
       for (std::size_t i = 0; i < B; ++i) {
+        if (h_p[i] <= 0.0) continue;
         const double ji = (lp_p[i] - lp_m[i]) * inv_2eps;
         if (!std::isfinite(ji)) {
           col_ok = false;
@@ -1336,8 +1376,10 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
     }
   }
 
+  // Note: `best_s >= 0` already guarantees `ev.survived_stage1 == true`, which applied the
+  // base-ESS-scaled threshold under tempered/PT MCMC (`eff_ess_min`). Do not re-gate on raw
+  // `cfg_.slm_ess_min`, which would spuriously reject all SLM steps when `ess_base < slm_ess_min`.
   if (best_s >= 0 &&
-      dec.cs.evals[static_cast<std::size_t>(best_s)].ess >= cfg_.slm_ess_min &&
       dec.cs.evals[static_cast<std::size_t>(best_s)].delta_E <
           0.5 * dec.cs.evals[static_cast<std::size_t>(best_s)].se) {
     const auto& win = dec.cs.evals[static_cast<std::size_t>(best_s)];

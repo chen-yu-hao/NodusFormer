@@ -1,6 +1,6 @@
-# Global-Minimum CUDA Optimizer Extensions (`exp/global-min-optimizers-r2`)
+# Global-Minimum CUDA Optimizer Extensions
 
-This document covers the CUDA optimizer extensions implemented and validated on branch `exp/global-min-optimizers-r2` (`c09cb99`) across 400+ NVIDIA H200 runs spanning 10 benchmark systems (4e to 42e, `P = 218k` to `1.27M` parameters, FP32 and FP64).
+This document covers the composable CUDA optimizer extensions (Tracks 1–3 and Round 2) built into NodusFormer and validated across 400+ NVIDIA H200 runs spanning 10 benchmark systems (4e to 42e, `P = 218k` to `1.27M` parameters, FP32 and FP64).
 
 > **Zero-Regression Guarantee:** All 96 flags across `optim.robust.*`, `optim.landscape.*`, `optim.second_order.*`, and `optim.round2.*` default to **OFF**. Existing `ferminet_cli` and `ferminet_cpp` configurations run with bit-for-bit default-off parity and zero extra overhead.
 
@@ -8,7 +8,7 @@ This document covers the CUDA optimizer extensions implemented and validated on 
 
 ## 1. Architecture Overview
 
-The extensions span four orthogonal tracks built directly into the native C++/CUDA engine (`src/cuda/opt.cu`, `src/cuda/opt_robust.cuh`, `src/cuda/opt_landscape_sampling.cuh`, `src/cuda/opt_second_order.cu`, `src/cuda/opt_round2.cuh`, `src/cuda/sampler.cu`, `src/cuda/trainer.{hpp,cpp,cu}`):
+The extensions span four orthogonal tracks built directly into the native C++/CUDA engine (`src/cuda/opt.cu`, `src/cuda/opt_robust_adaptive.cuh`, `src/cuda/opt_landscape_sampling.cuh`, `src/cuda/opt_second_order.cu`, `src/cuda/opt_round2.cuh`, `src/cuda/sampler.cu`, `include/ferminet/cuda/trainer.hpp`, `src/cuda/trainer.{cpp,cu}`):
 
 | Track | Config Namespace | Core Mechanisms | Primary Role | Overhead |
 |---|---|---|---|---|
@@ -291,8 +291,8 @@ ferminet_cli --preset=n2 --device=cuda --gpu=0 --precision=fp32 \
   --config.optim.robust.ms_sr=true \
   --config.optim.robust.prime_momentum=true
 
-# sp_cstr (correlated-sampling multi-damping trust region on SPRING)
-ferminet_cli --preset=c2 --device=cuda --gpu=0 --precision=fp32 \
+# sp_cstr (correlated-sampling multi-damping trust region on SPRING; supply custom C2 geometry JSON)
+ferminet_cli --config=c2.json --device=cuda --gpu=0 --precision=fp32 \
   --config.batch_size=1024 --steps=2000 --config.optim.optimizer=spring \
   --config.optim.second_order.cs_tr=true \
   --config.optim.second_order.cs_every=4
@@ -324,7 +324,7 @@ All flags below are passed to `ferminet_cli` as `--config.<key>=<value>`, set in
 
 ### 3.1 Track 1: `optim.robust.*` (27 flags)
 
-*Supported optimizers:* `spring`, `ekspring`, `proximal_ekspring` (complex/spinor wavefunctions currently support `ps_clip` only; `ms_sr`, `prime_momentum`, `fs_sgld`, and `sgdr` require real wavefunctions).
+*Supported optimizers:* `spring`, `ekspring`, `proximal_ekspring`, `lifecycle_ekspring` (complex/spinor wavefunctions currently support `ps_clip` only; `ms_sr`, `prime_momentum`, `fs_sgld`, and `sgdr` require real wavefunctions; `lifecycle_ekspring` rejects manual `sgdr_cycles >= 2` and `fs_sgld`).
 
 | Flag (`optim.robust.*`) | Type | Default | Valid Range | Safe / Recommended | Description |
 |---|---|---:|---|---|---|
@@ -340,7 +340,7 @@ All flags below are passed to `ferminet_cli` as `--config.<key>=<value>`, set in
 | `prime_c0` | double | `0.25` | `> 0` | `0.15–0.25` | Effective-dimension weight $c_0$ |
 | `prime_mu_max` | double | `0.985` | `[0, 1)` | `0.90–0.95` (`ek`) / `0.985` (`sp`) | Maximum adaptive momentum ceiling $\mu_{\max}$ |
 | `prime_beta` | double | `0.20` | `(0, 1]` | `0.20` | EMA smoothing rate $\beta_\mu$ |
-| `prime_restart_cos` | double | `-0.10` | finite | `-0.10` | FS cosine alignment threshold triggering momentum restart |
+| `prime_restart_cos` | double | `-0.10` | `[-1, 1]` | `-0.10` | FS cosine alignment threshold triggering momentum restart |
 | `prime_restart_factor` | double | `0.25` | `[0, 1]` | `0.25` | Velocity decay factor applied on FS momentum restart |
 | `fs_sgld` | bool | `false` | `{false,true}` | plateau-only (mild) | Enable Fubini-Study preconditioned Langevin noise |
 | `fs_sgld_sigma0` | double | `0.35` | `>= 0` | `0.10–0.15` (mild) | Initial FS noise radius fraction of $\sqrt{\text{nc}_t}$ |
@@ -424,7 +424,7 @@ All flags below are passed to `ferminet_cli` as `--config.<key>=<value>`, set in
 
 ### 3.4 Round 2: `optim.round2.*` (23 flags)
 
-*Supported optimizers:* Real single-state scalar wavefunctions only. `history_len`, `gauge_weight`, and `snr_trust_region` require `ekspring`, `proximal_ekspring`, or `adam_ekspring`; `two_way_damping` also supports `spring`; `pt_rungs >= 2` requires `batch_size % pt_rungs == 0` and `optim.landscape.tempered_mcmc == false`.
+*Supported optimizers:* Real single-state scalar wavefunctions only. `history_len`, `gauge_weight`, and `snr_trust_region` require `ekspring`, `proximal_ekspring`, `adam_ekspring`, or `lifecycle_ekspring`; `two_way_damping` also supports `spring`; `pt_rungs >= 2` requires `batch_size % pt_rungs == 0`, `optim.objective == "vmc"` without anchors, and `optim.landscape.tempered_mcmc == false` (mutually exclusive with `lifecycle_ekspring`).
 
 | Flag (`optim.round2.*`) | Type | Default | Valid Range | Safe / Recommended | Description |
 |---|---|---:|---|---|---|
@@ -477,51 +477,18 @@ Empirical testing across 400+ runs identified clear failure modes and incompatib
 
 ---
 
-## 5. Using or Merging Branch `exp/global-min-optimizers-r2`
-
-### Option A: Use Directly from the Isolated Worktree (Without Modifying Main Repo)
+## 5. Building and Running the CUDA Optimizer Test Suites
 
 ```bash
-WT=/home/chenyuhao/VMC/NodusFormer/experiments/opt_search/wt_round2
-
-# CLI (specify an idle GPU after checking nvidia-smi)
-"$WT/build_cuda/ferminet_cli" --preset=ch4 --device=cuda --gpu=0 --precision=fp32 \
-  --network=nodusformer --config.optim.optimizer=ekspring \
-  --config.optim.landscape.homotopy=true --config.optim.landscape.vee_scale_init=1.5 \
-  --config.optim.robust.ps_clip=true --config.optim.robust.ps_clip_c_o=8.0 \
-  --config.optim.robust.ps_clip_c_e=6.0 --steps=1000
-
-# Python (prepend isolated extension ahead of site-packages)
-PYTHONPATH="$WT/build_cuda/python:$PYTHONPATH" \
-  /home/chenyuhao/miniconda3/envs/nodusformer/bin/python -c \
-  "import ferminet_cpp as fc; print(fc.__file__)"
-```
-
-### Option B: Merge `exp/global-min-optimizers-r2` into `main` & Rebuild
-
-```bash
-cd /home/chenyuhao/VMC/NodusFormer
-
-# 1. Verify clean working tree and inspect commit range
-git status
-git log --oneline main..exp/global-min-optimizers-r2
-
-# 2. Merge into main (or into your own feature branch)
-git merge --no-ff exp/global-min-optimizers-r2
-
-# 3. Reconfigure (picks up new CUDA optimizer targets/tests) & rebuild
-export CONDA_PREFIX=/home/chenyuhao/miniconda3/envs/nodusformer
-export PATH="$CONDA_PREFIX/bin:/usr/local/cuda/bin:$PATH"
+# Configure and build with CUDA enabled:
 cmake -G Ninja -S . -B build_cuda \
   -DCMAKE_BUILD_TYPE=Release \
   -DFERMINET_ENABLE_CUDA=ON \
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
-  -DCMAKE_CUDA_ARCHITECTURES=90 \
-  -DFERMINET_PYTHON_EXECUTABLE="$CONDA_PREFIX/bin/python3"
+  -DCMAKE_CUDA_ARCHITECTURES=90
 cmake --build build_cuda -j32
 
-# 4. Run full 10-suite verification on an idle GPU (check nvidia-smi first!)
+# Run the CUDA optimizer & regression test suites (check nvidia-smi first to pick an idle GPU):
 CUDA_VISIBLE_DEVICES=<IDLE_GPU> ctest --test-dir build_cuda \
-  -R "^(test_opt|test_cuda_core|test_cuda_opt|test_cuda_ham|test_cuda_robust_spring|test_cuda_landscape_sampling|test_cuda_second_order|test_cuda_cross_track_optimizers|test_cuda_round2_optimizers|test_python_import)$" \
+  -R "^(test_opt|test_cuda_core|test_cuda_opt|test_cuda_ham|test_cuda_robust_spring|test_cuda_landscape_sampling|test_cuda_second_order|test_cuda_cross_track_optimizers|test_cuda_round2_optimizers|test_cuda_lifecycle_controller|test_python_import)$" \
   --output-on-failure
 ```

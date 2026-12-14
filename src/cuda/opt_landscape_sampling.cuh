@@ -164,6 +164,8 @@ __device__ __forceinline__ double block_sum_f64_ls(double v) {
     out = (lane < (blockDim.x >> 5)) ? s_warp[lane] : 0.0;
     out = warp_sum_f64_ls(out);
   }
+  // Prevent WAR data race when consecutive calls reuse function-scope `s_warp`.
+  __syncthreads();
   return out;
 }
 
@@ -179,6 +181,7 @@ __device__ __forceinline__ double block_max_f64_ls(double v) {
     out = (lane < (blockDim.x >> 5)) ? s_warp[lane] : (-1.0 / 0.0);
     out = warp_max_f64_ls(out);
   }
+  __syncthreads();
   return out;
 }
 
@@ -436,7 +439,7 @@ __global__ void clip_and_combine_logw_kernel(std::size_t B,
 // Single-block 256-thread exact softmax + statistics reduction (zero multi-block atomic race
 // for max/sum, handles arbitrary B with strided loops in < 5 us for B <= 4096!).
 template <typename T>
-__global__ void softmax_and_stats_kernel(std::size_t B,
+__global__ __launch_bounds__(256) void softmax_and_stats_kernel(std::size_t B,
                                          const double* logw_in,
                                          const T* E_L_opt,
                                          const double* base_w_opt,
@@ -776,7 +779,7 @@ __global__ void pt_replica_exchange_kernel(std::size_t M,
 }
 
 template <typename T>
-__global__ void pt_stratified_combine_and_stats_kernel(std::size_t B,
+__global__ __launch_bounds__(256) void pt_stratified_combine_and_stats_kernel(std::size_t B,
                                                        std::size_t M,
                                                        int L,
                                                        const double* logw_in,
@@ -990,6 +993,7 @@ ImportanceWeightStats compute_tempered_born_weights_cuda(CudaContext& ctx,
                                                          double* d_weights_f64_out) {
   ImportanceWeightStats out{};
   if (B == 0) return out;
+  ctx.bind_device();
 
   std::size_t n_pow2 = 1;
   while (n_pow2 < B) n_pow2 <<= 1;
@@ -1063,6 +1067,7 @@ ImportanceWeightStats compute_off_policy_weights_cuda(CudaContext& ctx,
                                                       double* d_weights_f64_out) {
   ImportanceWeightStats out{};
   if (B == 0) return out;
+  ctx.bind_device();
 
   std::size_t n_pow2 = 1;
   while (n_pow2 < B) n_pow2 <<= 1;
@@ -1143,6 +1148,7 @@ void systematic_resample_indices_cuda(CudaContext& ctx,
                                       double u0,
                                       std::size_t* d_indices_out) {
   if (B == 0 || r == 0 || d_weights_f64 == nullptr || d_indices_out == nullptr) return;
+  ctx.bind_device();
   const double u_safe = std::clamp(u0, 1.0e-9, 1.0 - 1.0e-9);
   DeviceArenaScope scope(ctx.arena());
   double* d_cdf = ctx.arena().alloc<double>(B);
@@ -1173,6 +1179,7 @@ PtSwapStats pt_replica_exchange_cuda(CudaContext& ctx,
       h_rung_alphas_L == nullptr) {
     return out;
   }
+  ctx.bind_device();
   const int p_eff = (L == 2) ? 0 : (parity & 1);
   const int num_pairs = (L - 1 - p_eff >= 0) ? ((L - 1 - p_eff + 1) / 2) : 0;
   if (num_pairs <= 0) return out;
@@ -1219,8 +1226,10 @@ ImportanceWeightStats compute_pt_stratified_weights_cuda(
   ImportanceWeightStats out{};
   if (B == 0 || L < 2 || L > 16 || (B % static_cast<std::size_t>(L)) != 0 ||
       h_rung_alphas_L == nullptr) {
+    out.finite = false;
     return out;
   }
+  ctx.bind_device();
   const std::size_t M = B / static_cast<std::size_t>(L);
   std::size_t m_pow2 = 1;
   while (m_pow2 < M) m_pow2 <<= 1;
@@ -1319,6 +1328,7 @@ void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
                                           std::size_t r_oos,
                                           std::size_t* d_oos_indices_out) {
   if (B == 0 || r == 0 || d_weights_f64 == nullptr || d_sub_indices_out == nullptr) return;
+  ctx.bind_device();
   const auto mix64 = [](std::uint64_t x) -> std::uint64_t {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;

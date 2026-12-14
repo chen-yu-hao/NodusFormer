@@ -108,7 +108,6 @@ inline PsClipWeightsResult compute_ps_clip_weights_host(const double* p_base,
     }
     if (p_fin_sum > 1.0e-30 && p_fin_sum < 1.0 - 1.0e-12) tv /= p_fin_sum;
     const double tau_e = c_e * tv;
-    const double tau_e_sq = tau_e * tau_e;
     for (std::size_t b = 0; b < M; ++b) {
       const bool fin = std::isfinite(local_energy[b]) &&
                        (local_energy_im == nullptr || std::isfinite(local_energy_im[b]));
@@ -120,8 +119,13 @@ inline PsClipWeightsResult compute_ps_clip_weights_host(const double* p_base,
       } else {
         const double der = local_energy[b] - med_er;
         const double dei = (local_energy_im != nullptr) ? (local_energy_im[b] - med_ei) : 0.0;
-        const double r2 = der * der + dei * dei;
-        res.w_energy[b] = std::min(1.0, tau_e_sq / std::max(r2, 1.0e-30));
+        const double r = (local_energy_im != nullptr) ? std::hypot(der, dei) : std::abs(der);
+        if (r <= tau_e) {
+          res.w_energy[b] = 1.0;
+        } else {
+          const double ratio = tau_e / r;
+          res.w_energy[b] = ratio * ratio;
+        }
       }
     }
   } else if (local_energy != nullptr) {
@@ -175,7 +179,6 @@ inline PsClipWeightsResult compute_ps_clip_weights_host(const double* p_base,
   const int max_ess_iters = (has_scores && c_o > 0.0 && med_s > 1.0e-30) ? 14 : 1;
   for (int it = 0; it < max_ess_iters; ++it) {
     const double tau_s = med_s + c_o_eff * 1.4826 * mad_s;
-    const double tau_s_sq = tau_s * tau_s;
     bool any_score_clipped = false;
     for (std::size_t b = 0; b < M; ++b) {
       if (!has_scores) {
@@ -186,7 +189,11 @@ inline PsClipWeightsResult compute_ps_clip_weights_host(const double* p_base,
         res.w_score[b] = 1.0;
       } else {
         const double sb = score_norms[b];
-        const double wo = std::min(1.0, tau_s_sq / std::max(sb * sb, 1.0e-30));
+        double wo = 1.0;
+        if (sb > tau_s) {
+          const double ratio = tau_s / sb;
+          wo = ratio * ratio;
+        }
         res.w_score[b] = wo;
         if (wo < 1.0 - 1.0e-9) any_score_clipped = true;
       }
@@ -365,7 +372,6 @@ inline std::vector<double> solve_simplex_qp_host(const std::vector<double>& Q_ro
   w[best_m] = 1.0;
 
   std::vector<double> y = w;
-  std::vector<double> w_prev = w;
   std::vector<double> grad(k, 0.0);
   double t_nes = 1.0;
 
@@ -415,7 +421,6 @@ inline std::vector<double> solve_simplex_qp_host(const std::vector<double>& Q_ro
       }
       t_nes = t_next;
     }
-    w_prev = w;
     w = std::move(w_next);
     if (diff_sq < 1.0e-26) break;
   }
@@ -664,7 +669,10 @@ __global__ void ps_clip_recompute_ekfac_ema_mat_kernel(ConstDeviceMatrixView<T> 
   if (j >= P) return;
 
   const double mis = static_cast<double>(m_inv_sqrt[j]);
-  if (mis <= 1.0e-15) return;
+  if (mis <= 1.0e-150) {
+    ema_next_out[j] = beta_ek * ema_in[j];
+    return;
+  }
   const double mj = 1.0 / (mis * mis);
   const T* col = A_r.data() + j;
   double s_sq = 0.0;
@@ -707,19 +715,20 @@ __global__ void ps_clip_recompute_ekfac_ema_slabs_kernel(const T* A_r_base,
   if (lc >= sb.K) return;
   const std::size_t col = sb.col0 + lc;
   const double mis = static_cast<double>(m_inv_sqrt_packed[col]);
-  if (mis <= 1.0e-15) return;
-  const double mj = 1.0 / (mis * mis);
-
-  const T* col_ptr = A_r_base + r * sb.col0 + lc;
-  double s_sq = 0.0;
-  double s_mean = 0.0;
-  for (std::size_t i = 0; i < r; ++i) {
-    const double v = static_cast<double>(col_ptr[i * sb.K]);
-    const double qv = q[i] * v;
-    s_sq = fma(qv, qv, s_sq);
-    s_mean = fma(w_shift[i], v, s_mean);
+  double sb_new = 0.0;
+  if (mis > 1.0e-150) {
+    const double mj = 1.0 / (mis * mis);
+    const T* col_ptr = A_r_base + r * sb.col0 + lc;
+    double s_sq = 0.0;
+    double s_mean = 0.0;
+    for (std::size_t i = 0; i < r; ++i) {
+      const double v = static_cast<double>(col_ptr[i * sb.K]);
+      const double qv = q[i] * v;
+      s_sq = fma(qv, qv, s_sq);
+      s_mean = fma(w_shift[i], v, s_mean);
+    }
+    sb_new = fmax(mj * (s_sq - s_mean * s_mean), 0.0);
   }
-  const double sb_new = fmax(mj * (s_sq - s_mean * s_mean), 0.0);
 
   std::size_t p_idx = 0;
   if (col < total_kron) {

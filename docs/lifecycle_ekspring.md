@@ -1,6 +1,6 @@
 # Full-Lifecycle Auto-Phase EK-SPRING Optimizer (`lifecycle_ekspring`)
 
-This document specifies the **single-entry, initialization-agnostic, auto-phase full-lifecycle CUDA optimizer** (`optim.optimizer = "lifecycle_ekspring"`, also toggleable via `optim.lifecycle.enabled = true` on `ekspring`) implemented on branch `exp/lifecycle-ekspring-v2` (built atop `exp/global-min-optimizers-r2 @ d0a7fdb`).
+This document specifies the **single-entry, initialization-agnostic, auto-phase full-lifecycle CUDA optimizer** (`optim.optimizer = "lifecycle_ekspring"`, also toggleable via `optim.lifecycle.enabled = true` on `ekspring` or `proximal_ekspring`), built atop the Round-2 global-minimum CUDA optimizer suite.
 
 `lifecycle_ekspring` eliminates manual per-molecule recipe selection across the entire NN-VMC training spectrum—from cold no-pretrain 4e atoms and RHF spin traps to strongly correlated multireference bond breaking (12e–16e, 10k–20k steps) and already-converged 42e / 1.27M-parameter FP64 checkpoints—using **zero manual overrides**.
 
@@ -46,7 +46,8 @@ hist = trainer.run(20000)
 
 print("Final phase:", trainer.lifecycle_phase_name)
 print("Transitions:", trainer.lifecycle_transitions)
-# hist["lifecycle_phase"] contains integer phase IDs (0..5) per step.
+# hist["lifecycle_phase"] contains numeric phase IDs (0.0..5.0 as float64) per step;
+# single-step stats from trainer.step() expose integer `lifecycle_phase` (0..5) and `lifecycle_phase_name`.
 ```
 
 ### Observability & Compatibility Constraints
@@ -57,7 +58,7 @@ print("Transitions:", trainer.lifecycle_transitions)
   ```
 - **CSV (`train_stats.csv`)**: Appends a `lifecycle_phase` integer column (`0..5`) *only* when lifecycle is enabled (`ekspring` CSV columns remain unchanged when disabled).
 - **Python**: Exposes `trainer.lifecycle_phase_name`, `trainer.lifecycle_transitions` (list of dicts with `step`, `from_phase`, `to_phase`, `reason`, `vpe`, `fs_ema`, `alpha_eff`), `step_stats["lifecycle_phase"]`, `step_stats["lifecycle_phase_name"]`, and `hist["lifecycle_phase"]`.
-- **Supported Scope**: CUDA backend only (`--device=cpu` is rejected with a clear error); real single-state scalar VMC (`states <= 1`, `objective == "vmc"`, no `spinor`/`complex_output`/excited anchors); mutually exclusive with `optim.round2.pt_rungs >= 2` and `optim.second_order.{cs_tr,slm}`.
+- **Supported Scope**: CUDA backend only (both `--device=cpu` and CPU `Trainer` reject it with a clear error); real single-state scalar VMC (`states <= 1`, `objective == "vmc"`, no `spinor`/`complex_output`/excited anchors); mutually exclusive with `optim.round2.pt_rungs >= 2`, `optim.second_order.{cs_tr,slm}`, manual `optim.landscape.{tempered_mcmc,homotopy,off_policy_steps>1}`, and `optim.robust.{sgdr_cycles>=2,fs_sgld}`.
 - **Exact Evaluation Invariant**: `evaluate_energy()` and `evaluate_ema_energy()` always evaluate at the exact physical Hamiltonian `(vee_scale = 1.0, vee_soft_eps = 0.0)` and exact Born distribution (`alpha = 2.0`, importance-reweighting walkers if called mid-`PLATEAU_BREAK`).
 
 ---
@@ -122,7 +123,7 @@ All phase transitions rely strictly on dimensionless or electron-normalized sign
 
 - **Automatic `#R1` VRAM Budget (`compute_capped_history_len`)**: Each history slot stores $r \times P \times \text{sizeof}(T)$ bytes (e.g., `128 × 1.27M × 8B = 1.211 GiB` on FP64 Benzene `S4`). The controller caps `H` to `min(history_len, floor(min(budget_gib, free_vram / 3) / slot_bytes))` (default `budget_gib = 6.0`, keeping `H = 4` on Benzene `S4` and gracefully dropping to `H = 2` or `H = 0` Path 2A on huge models or smaller GPUs).
 - **Checkpoint Round-Trip (`.npz`)**:
-  - Mid-run `lifecycle_ekspring` checkpoints persist `lifecycle/state` (v2 compact FP64 state tensor), `lifecycle/transitions`, `lifecycle/runtime` (`last_mcmc_alpha`, `prev_step_was_tempered_`, `last_vee_{scale,soft_eps}`), and `opt/round2_meta`. On restore, `deserialize()` enforces `min(saved_h, local_history_cap_)` (preventing cross-GPU OOM), sanitizes any non-finite entries, and syncs `ham_->set_vee_homotopy(...)` and `last_mcmc_alpha` immediately.
+  - Mid-run `lifecycle_ekspring` checkpoints persist `lifecycle/state` (v2 compact FP64 state tensor), `lifecycle/transitions` (restored with `reason = "restored"`), `lifecycle/runtime` (`last_mcmc_alpha`, `prev_step_was_tempered_`, `last_vee_{scale,soft_eps}`), and `opt/round2_meta`. On restore, `deserialize()` enforces `min(saved_h, local_history_cap_)` (preventing cross-GPU OOM), sanitizes any non-finite entries, and syncs `ham_->set_vee_homotopy(...)` and `last_mcmc_alpha` immediately.
   - External non-lifecycle checkpoints (e.g., an 81k-step `ekspring` checkpoint) have no `lifecycle/state` tensor, so `restore_checkpoint()` automatically resets the session counter to `session_step = 0` in `PROBE`—allowing `PROBE` to measure `vpe_init` and jump straight into `STEADY_HISTORY` on step 11.
 
 ### Key Configuration Defaults (`optim.lifecycle.*`)
@@ -171,8 +172,8 @@ Contenders compared:
 - **`BASE_ekspring`**: Default `optim.optimizer = "ekspring"`.
 - **`BASE_adam_ekspring`**: Default `optim.optimizer = "adam_ekspring"`.
 - **`STATIC_hom_psclip`**: Manually tuned `ekspring` + capped 800-step homotopy (`Mode B` on `be_nopre`, `Mode A` on `>=6e` / `h4_sq4`) + `PS-Clip(8,6)`.
-- **`NEW_lifecycle_v1`** *(archived pre-fix ablation on `wt_lifecycle @ 75457bd`)*.
-- **`NEW_lifecycle_v2`**: **Zero overrides** (`optim.optimizer = "lifecycle_ekspring"`, `optim.iterations = T`) on `wt_lifecycle_v2 @ fea9825`. **111,500 training steps across 8 runs / 34 milestones (6.89M Exact-Born samples): 0 NaNs, 0 aborts, 0 false downshifts.**
+- **`NEW_lifecycle_v1`** *(archived pre-fix v1 ablation)*.
+- **`NEW_lifecycle_v2`**: **Zero overrides** (`optim.optimizer = "lifecycle_ekspring"`, `optim.iterations = T`). **111,500 training steps across 8 runs / 34 milestones (6.89M Exact-Born samples): 0 NaNs, 0 aborts, 0 false downshifts.**
 
 ### 4.1 Executive Scorecard (Final Milestone Across All 6 Benchmarks)
 
@@ -264,44 +265,14 @@ Contenders compared:
 
 ---
 
-## 5. Running from `wt_lifecycle_v2` or Merging into Main
-
-### Run Directly from the Isolated Worktree (`wt_lifecycle_v2`)
+## 5. Building and Verifying `lifecycle_ekspring`
 
 ```bash
-# CLI binary:
-/home/chenyuhao/VMC/NodusFormer/experiments/opt_search/wt_lifecycle_v2/build_cuda/ferminet_cli \
-  --preset=ch4 --device=cuda --gpu=0 --precision=fp32 \
-  --network=nodusformer --config.optim.optimizer=lifecycle_ekspring --steps=5000
+# Build with CUDA enabled:
+cmake --build build_cuda -j32
 
-# Python extension:
-PYTHONPATH=/home/chenyuhao/VMC/NodusFormer/experiments/opt_search/wt_lifecycle_v2/build_cuda/python:$PYTHONPATH \
-  /home/chenyuhao/miniconda3/envs/nodusformer/bin/python your_script.py
-
-# Run all 12 unit & GPU integration tests (specify an idle GPU):
-export CONDA_PREFIX=/home/chenyuhao/miniconda3/envs/nodusformer
-export PATH="$CONDA_PREFIX/bin:/usr/local/cuda/bin:$PATH"
-CUDA_VISIBLE_DEVICES=0 ctest \
-  --test-dir /home/chenyuhao/VMC/NodusFormer/experiments/opt_search/wt_lifecycle_v2/build_cuda \
+# Run lifecycle & optimizer CTest suites (check nvidia-smi first to pick an idle GPU):
+CUDA_VISIBLE_DEVICES=<IDLE_GPU> ctest --test-dir build_cuda \
   -R "^(test_opt|test_core|test_cuda_core|test_cuda_opt|test_cuda_ham|test_cuda_robust_spring|test_cuda_landscape_sampling|test_cuda_second_order|test_cuda_cross_track_optimizers|test_cuda_round2_optimizers|test_cuda_lifecycle_controller|test_python_import)$" \
   --output-on-failure
-```
-
-### Merging `exp/lifecycle-ekspring-v2` into `main`
-
-Branch `exp/lifecycle-ekspring-v2` is a linear chain atop `exp/global-min-optimizers-r2 @ d0a7fdb`:
-
-```bash
-# 1. Ensure no external jobs are using root build_cuda/ and working tree is clean:
-git -C /home/chenyuhao/VMC/NodusFormer status
-
-# 2. Merge exp/lifecycle-ekspring-v2 (brings in Round-2 + lifecycle_ekspring v2 cleanly):
-git -C /home/chenyuhao/VMC/NodusFormer merge --no-ff exp/lifecycle-ekspring-v2
-
-# 3. Rebuild root build_cuda/ and run CTest suite on an idle GPU:
-export CONDA_PREFIX=/home/chenyuhao/miniconda3/envs/nodusformer
-export PATH="$CONDA_PREFIX/bin:/usr/local/cuda/bin:$PATH"
-cmake --build /home/chenyuhao/VMC/NodusFormer/build_cuda -j32
-CUDA_VISIBLE_DEVICES=0 ctest --test-dir /home/chenyuhao/VMC/NodusFormer/build_cuda \
-  -R "test_cuda_lifecycle_controller|test_cuda_round2_optimizers|test_opt" --output-on-failure
 ```

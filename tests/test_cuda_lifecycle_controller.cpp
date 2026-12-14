@@ -307,6 +307,51 @@ void test_lifecycle_state_machine() {
     const int h_tight = fopt::LifecycleController::compute_capped_history_len(
         4, 128, 1270000, 4, 6.0, 3ULL << 30);
     CHECK(h_tight == 1, "VRAM cap honors free_vram/3 safeguard on constrained GPU");
+
+    // Regression: huge budget/slot_bytes ratio (> 2^31) must NOT overflow signed 32-bit int!
+    const int h_tiny_model = fopt::LifecycleController::compute_capped_history_len(
+        4, 1, 1, 4, 16.0, 0);
+    CHECK(h_tiny_model == 4, "VRAM cap avoids 32-bit int overflow on tiny model / huge budget");
+
+    // Regression: polish_steps() must be monotonic across short budgets (no cliff at T=113):
+    fopt::LifecycleOptConfig pcfg{};
+    pcfg.enabled = true;
+    std::int64_t prev_ps = 0;
+    bool mono_ok = true;
+    for (std::int64_t T = 20; T <= 300; ++T) {
+      fopt::LifecycleController pc;
+      pc.initialize(pcfg, 12, T, 0.20, 128, 100000, 4);
+      const std::int64_t ps = pc.polish_steps();
+      if (ps < prev_ps || ps > T / 2) mono_ok = false;
+      prev_ps = ps;
+    }
+    CHECK(mono_ok, "polish_steps() is monotonic and bounded (<= 50%) across T=20..300");
+
+    // Regression: all-NaN PROBE must NOT enter ESCAPE (must fall back to DESCENT),
+    // and ESCAPE must abort to DESCENT on 3 consecutive non-finite steps:
+    {
+      fopt::LifecycleController c_nan;
+      c_nan.initialize(pcfg, 12, 2000, 0.20, 128, 100000, 4);
+      for (int t = 0; t < 12; ++t) {
+        c_nan.observe_step({t, std::numeric_limits<double>::quiet_NaN(),
+                            std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 1.0, false, false});
+      }
+      CHECK(c_nan.phase() == fopt::LifecyclePhase::Descent,
+            "all-NaN PROBE routes safely to DESCENT instead of deformed ESCAPE");
+
+      fopt::LifecycleController c_esc;
+      c_esc.initialize(pcfg, 12, 2000, 0.20, 128, 100000, 4);
+      for (int t = 0; t < 12; ++t) {
+        c_esc.observe_step({t, -75.0, 12.0 * 20.0, 0.05, 0.0, 1.0, true, true});
+      }
+      CHECK(c_esc.phase() == fopt::LifecyclePhase::Escape, "healthy 12e RHF PROBE enters ESCAPE");
+      for (int t = 12; t < 15; ++t) {
+        c_esc.observe_step({t, std::numeric_limits<double>::quiet_NaN(),
+                            std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 1.0, false, false});
+      }
+      CHECK(c_esc.phase() == fopt::LifecyclePhase::Descent,
+            "ESCAPE aborts cleanly to DESCENT after 3 consecutive non-finite steps");
+    }
   }
 
   // 2b. Long-horizon caps (20k steps -> escape=900, descent_dwell=1000, steady_dwell=800, burst=800, polish=3000)
@@ -1309,6 +1354,22 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     CHECK(std::isfinite(e_eval) && std::isfinite(v_eval), "final evaluate_energy() finite");
 
     fs::remove_all(tmp_dir, ec);
+  }
+
+  // 4e. Chunked `run(N)` with explicit `optim.iterations` must NOT shrink horizon and lock into POLISH:
+  {
+    auto cfg = make_tiny_gpu_cfg("He", 200, 64);
+    cfg.optim.optimizer = "lifecycle_ekspring";
+    cfg.optim.lifecycle.probe_steps = 4;
+    cfg.optim.lifecycle.polish_frac = 0.15;
+    cfg.optim.lifecycle.polish_min_steps = 10;
+    cfg.sync_subconfigs();
+    GpuTrainer<float> tr(cfg, opts);
+    tr.initialize();
+    tr.burn_in(3);
+    (void)tr.run(10);
+    CHECK(tr.lifecycle_controller().total_steps() == 200 && tr.lifecycle_phase_name() != "POLISH",
+          "chunked run(10) preserves explicit optim.iterations=200 horizon without premature POLISH");
   }
 }
 

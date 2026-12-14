@@ -535,7 +535,7 @@ __global__ void obc_local_potentials_kernel(std::size_t B,
     const double dy = static_cast<double>(Rw[3 * i + 1]) - static_cast<double>(Rw[3 * j + 1]);
     const double dz = static_cast<double>(Rw[3 * i + 2]) - static_cast<double>(Rw[3 * j + 2]);
     const double r2 = dx * dx + dy * dy + dz * dz;
-    const double r = (vee_soft_eps2 > 0.0) ? sqrt(r2 + vee_soft_eps2) : fmax(1e-12, sqrt(r2));
+    const double r = (vee_soft_eps2 > 0.0) ? fmax(1e-12, sqrt(r2 + vee_soft_eps2)) : fmax(1e-12, sqrt(r2));
     v_ee_lane += 1.0 / r;
   }
   const double v_ee_raw = warp_sum_f64(v_ee_lane);
@@ -1489,7 +1489,7 @@ __global__ void pbc_ewald_local_potentials_kernel(std::size_t B,
       const double dy = dw[1] + ew_shifts_3s[3 * s + 1];
       const double dz = dw[2] + ew_shifts_3s[3 * s + 2];
       const double r2 = dx * dx + dy * dy + dz * dz;
-      const double r = (vee_soft_eps2 > 0.0) ? sqrt(r2 + vee_soft_eps2) : fmax(1e-12, sqrt(r2));
+      const double r = (vee_soft_eps2 > 0.0) ? fmax(1e-12, sqrt(r2 + vee_soft_eps2)) : fmax(1e-12, sqrt(r2));
       v_ee_real_lane += erfc(gamma * r) / r;
     }
   }

@@ -616,6 +616,7 @@ class GpuSpringOptimizer {
     }
   }
   const ferminet::opt::Round2AdaptiveState& round2_state() const noexcept { return r2_state_; }
+  void set_round2_state(const ferminet::opt::Round2AdaptiveState& st) noexcept { r2_state_ = st; }
   void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
   const ferminet::opt::SpringConfig& config() const noexcept { return cfg_; }
@@ -961,7 +962,7 @@ class GpuEkSpringOptimizer {
   void flush_history() noexcept {
     hist_head_ = 0;
     hist_count_ = 0;
-    hist_slot_fs_.clear();
+    std::fill(hist_slot_fs_.begin(), hist_slot_fs_.end(), 0.0);
   }
   std::size_t history_slot_count() const noexcept { return hist_count_; }
   void reanchor_two_way_damping() noexcept {

@@ -11497,13 +11497,21 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const std::size_t hist_ring_cap = (hist_keep_prev > 0) ? (hist_keep_prev + 1) : 0;
   if (use_r2_hist && hist_ring_cap > 0) {
     if (hist_cap_slots_ != hist_ring_cap || hist_slot_r_ != r ||
-        d_hist_U_.size() != hist_ring_cap * r * P) {
+        d_hist_U_.size() != hist_ring_cap * r * P || hist_slot_fs_.size() != hist_ring_cap) {
       flush_history();
       d_hist_U_.resize(hist_ring_cap * r * P, false, ctx.stream());
       hist_cap_slots_ = hist_ring_cap;
       hist_slot_r_ = r;
       hist_slot_fs_.assign(hist_ring_cap, 0.0);
     }
+  } else if (!d_hist_U_.empty()) {
+    // Release multi-GiB history ring buffer immediately when #R1 history is disabled or downshifted.
+    d_hist_U_ = DeviceBuffer<T>{};
+    hist_cap_slots_ = 0;
+    hist_slot_r_ = 0;
+    hist_head_ = 0;
+    hist_count_ = 0;
+    hist_slot_fs_.clear();
   }
   const std::size_t n_prev_hist =
       (use_r2_hist && hist_ring_cap > 0) ? std::min(hist_count_, hist_keep_prev) : 0;
@@ -13078,7 +13086,8 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
   const std::int64_t t = step_;
   const auto sgdr =
       ferminet::opt::eval_sgdr_schedule(t, cfg_.robust.total_iterations, cfg_.robust);
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult;
+  const double eff_lr =
+      cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult * (lc_ov_.active ? lc_ov_.lr_mult : 1.0);
   const double alpha_raw = lc_ov_.active ? lc_ov_.alpha_eff : cfg_.alpha.eval(t);
   const double alpha_t = std::clamp(alpha_raw, 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
@@ -13929,13 +13938,20 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
   const std::size_t hist_ring_cap = (hist_keep_prev > 0) ? (hist_keep_prev + 1) : 0;
   if (use_r2_hist && hist_ring_cap > 0) {
     if (hist_cap_slots_ != hist_ring_cap || hist_slot_r_ != r ||
-        d_hist_U_.size() != hist_ring_cap * r * P) {
+        d_hist_U_.size() != hist_ring_cap * r * P || hist_slot_fs_.size() != hist_ring_cap) {
       flush_history();
       d_hist_U_.resize(hist_ring_cap * r * P, false, ctx.stream());
       hist_cap_slots_ = hist_ring_cap;
       hist_slot_r_ = r;
       hist_slot_fs_.assign(hist_ring_cap, 0.0);
     }
+  } else if (!d_hist_U_.empty()) {
+    d_hist_U_ = DeviceBuffer<T>{};
+    hist_cap_slots_ = 0;
+    hist_slot_r_ = 0;
+    hist_head_ = 0;
+    hist_count_ = 0;
+    hist_slot_fs_.clear();
   }
   const std::size_t n_prev_hist =
       (use_r2_hist && hist_ring_cap > 0) ? std::min(hist_count_, hist_keep_prev) : 0;

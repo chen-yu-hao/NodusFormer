@@ -92,7 +92,8 @@ int LifecycleController::compute_capped_history_len(int requested_h,
   if (budget_bytes < slot_bytes) {
     return 0;
   }
-  const int max_h = static_cast<int>(std::floor(budget_bytes / slot_bytes));
+  const double raw_h = std::floor(budget_bytes / slot_bytes);
+  const int max_h = (!std::isfinite(raw_h) || raw_h >= 16.0) ? 16 : static_cast<int>(raw_h);
   return std::clamp(std::min(requested_h, max_h), 0, 16);
 }
 
@@ -107,7 +108,7 @@ void LifecycleController::initialize(const LifecycleOptConfig& cfg,
   cfg_ = cfg;
   enabled_ = cfg.enabled;
   n_electrons_ = std::max(1, n_electrons);
-  base_alpha_ = std::clamp(base_alpha, 1.0e-4, 0.99);
+  base_alpha_ = safe_clamp(base_alpha, 1.0e-4, 0.99, 0.20);
   local_history_cap_ = compute_capped_history_len(
       cfg_.history_len, subsample_size, num_params, scalar_bytes,
       cfg_.history_vram_budget_gib, free_vram_bytes);
@@ -195,13 +196,12 @@ std::int64_t LifecycleController::polish_steps() const noexcept {
   if (total_steps_ <= 0 || cfg_.polish_frac <= 0.0) return 0;
   const std::int64_t raw = static_cast<std::int64_t>(
       std::llround(std::clamp(cfg_.polish_frac, 0.0, 1.0) * static_cast<double>(total_steps_)));
-  std::int64_t ps = std::max<std::int64_t>(cfg_.polish_min_steps, raw);
   const std::int64_t max_ps =
       std::max<std::int64_t>(0, total_steps_ - std::max(cfg_.probe_steps, 1) - 1);
-  if (ps > max_ps) {
-    ps = std::max<std::int64_t>(0, std::min<std::int64_t>(raw, max_ps));
-  }
-  return ps;
+  // Cap `polish_min_steps` proportionally to `max_ps / 3` so short budgets scale monotonically
+  // without a discontinuous jump at `total_steps_ == probe_steps + polish_min_steps + 1`.
+  const std::int64_t eff_min = std::min<std::int64_t>(cfg_.polish_min_steps, max_ps / 3);
+  return std::min<std::int64_t>(max_ps, std::max<std::int64_t>(raw, eff_min));
 }
 
 double LifecycleController::current_steady_alpha() const noexcept {
@@ -465,7 +465,10 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
   if (phase_ == LifecyclePhase::Probe) {
     const int p_req = std::max(1, cfg_.probe_steps);
     if (steps_in_phase_ >= p_req) {
-      vpe_init_ = compute_median(probe_vpe_samples_, vpe_ema_init_ ? vpe_fast_ : 1.0);
+      // If every PROBE step was non-finite (`probe_vpe_samples_` empty), avoid misclassifying a
+      // diverging start as a low-VPE RHF run by falling back to `homotopy_max_vpe` (direct DESCENT).
+      vpe_init_ = compute_median(
+          probe_vpe_samples_, vpe_ema_init_ ? vpe_fast_ : std::max(cfg_.homotopy_max_vpe, 1.0));
       fs_init_ = compute_median(probe_fs_samples_, fs_ema_init_ ? fs_ema_ : 0.05);
       if (!vpe_ema_init_) {
         vpe_fast_ = vpe_init_;
@@ -549,7 +552,7 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
   // Phase 1: ESCAPE -> DESCENT
   // ---------------------------------------------------------------------------
   if (phase_ == LifecyclePhase::Escape) {
-    if (steps_in_phase_ >= escape_duration_) {
+    if (consec_nonfinite_ >= 3 || steps_in_phase_ >= escape_duration_) {
       if (vpe_ema_init_) {
         vpe_slow_ = vpe_fast_;
       }
@@ -557,7 +560,9 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
       steady_confirm_count_ = 0;
       reset_plateau_windows();
       res.request_reanchor_r3 = true;
-      enter_phase(LifecyclePhase::Descent, obs.step, "escape_homotopy_complete", res);
+      enter_phase(LifecyclePhase::Descent, obs.step,
+                  (consec_nonfinite_ >= 3) ? "escape_nonfinite_abort" : "escape_homotopy_complete",
+                  res);
     }
     return res;
   }
@@ -572,7 +577,9 @@ LifecycleStepResult LifecycleController::observe_step(const LifecycleStepObserva
          (vpe_slow_ <= cfg_.descent_rel_vpe_thresh &&
           vpe_slow_ <= cfg_.descent_rel_vpe_ratio * std::max(vpe_descent_start_, 1.0e-12)));
     const bool fs_ok = fs_ema_init_ && (fs_ema_ <= cfg_.steady_fs_thresh);
-    const bool decel_ok = vpe_ema_init_ && (vpe_fast_ >= cfg_.steady_vpe_ratio_min * vpe_slow_);
+    const bool decel_ok =
+        vpe_ema_init_ && (vpe_fast_ >= cfg_.steady_vpe_ratio_min * vpe_slow_) &&
+        (vpe_fast_ <= cfg_.downshift_vpe_mult * std::max(vpe_slow_, cfg_.steady_vpe_thresh));
 
     if (obs.finite && vpe_ok && fs_ok && decel_ok) {
       ++steady_confirm_count_;
@@ -790,6 +797,7 @@ bool LifecycleController::deserialize(const core::Tensor<double>& t) {
   const std::size_t n_pf = static_cast<std::size_t>(n_pf_raw);
   if (t.size() < hdr_size + n_pv + n_pf) return false;
 
+  transitions_.clear();
   phase_ = clamp_phase_int(static_cast<int>(safe_i64(t[1], 0, 0)));
   session_step_ = safe_i64(t[2], 0, 0);
   total_steps_ = safe_i64(t[3], 1, 1);
@@ -822,11 +830,17 @@ bool LifecycleController::deserialize(const core::Tensor<double>& t) {
   prev_win_.count = safe_i64(t[28], 0, 0);
   prev_win_.mean = finite_or(t[29], 0.0);
   prev_win_.m2 = std::max(0.0, finite_or(t[30], 0.0));
-  if (!std::isfinite(t[29]) || !std::isfinite(t[30])) prev_win_.reset();
+  if (!std::isfinite(t[28]) || prev_win_.count == 0 || !std::isfinite(t[29]) ||
+      !std::isfinite(t[30])) {
+    prev_win_.reset();
+  }
   curr_win_.count = safe_i64(t[31], 0, 0);
   curr_win_.mean = finite_or(t[32], 0.0);
   curr_win_.m2 = std::max(0.0, finite_or(t[33], 0.0));
-  if (!std::isfinite(t[32]) || !std::isfinite(t[33])) curr_win_.reset();
+  if (!std::isfinite(t[31]) || curr_win_.count == 0 || !std::isfinite(t[32]) ||
+      !std::isfinite(t[33])) {
+    curr_win_.reset();
+  }
   downshift_confirm_count_ = (ver >= 2) ? static_cast<int>(safe_i64(t[34], 0, 0)) : 0;
   probe_vpe_samples_.clear();
   probe_vpe_samples_.reserve(n_pv);

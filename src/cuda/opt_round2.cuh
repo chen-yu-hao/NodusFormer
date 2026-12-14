@@ -300,16 +300,17 @@ __global__ void r2_mat_2dot_partials_kernel(ConstDeviceMatrixView<T> A_tot,
   }
 }
 
-/// Pack current-step geodesic `F2_bar[0..r-1]` into `R_tot`-length `F2_bar_tot` scaled by `sqrt_beta0`.
+/// Pack current-step geodesic `F2_bar[0..r-1]` into `R_tot`-length `F2_bar_tot` scaled by `scale`
+/// (typically `1 / sqrt(beta_0)` so `A_tot^T F2_tot = (sqrt(beta_0) A_0)^T (F2_bar / sqrt(beta_0))`).
 template <typename T>
 __global__ void r2_pad_scale_f2_kernel(const T* f2_cur,
                                        std::size_t r,
                                        std::size_t R_tot,
-                                       double sqrt_beta0,
+                                       double scale,
                                        T* f2_tot_out) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < R_tot) {
-    f2_tot_out[i] = (i < r) ? static_cast<T>(sqrt_beta0 * static_cast<double>(f2_cur[i])) : T(0);
+    f2_tot_out[i] = (i < r) ? static_cast<T>(scale * static_cast<double>(f2_cur[i])) : T(0);
   }
 }
 

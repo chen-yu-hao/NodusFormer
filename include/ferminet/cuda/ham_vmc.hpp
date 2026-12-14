@@ -130,8 +130,8 @@ class GpuLocalEnergy {
   /// replaces `1 / r_{ij}` with `vee_scale / sqrt(r_{ij}^2 + vee_soft_eps^2)` while keeping `V_{en}`
   /// and kinetic energy 100% exact (`(1.0, 0.0)` is the exact physical Coulomb Hamiltonian).
   void set_vee_homotopy(double vee_scale, double vee_soft_eps = 0.0) noexcept {
-    vee_scale_ = (vee_scale >= 0.0) ? vee_scale : 1.0;
-    vee_soft_eps_ = (vee_soft_eps >= 0.0) ? vee_soft_eps : 0.0;
+    vee_scale_ = (std::isfinite(vee_scale) && vee_scale >= 0.0) ? vee_scale : 1.0;
+    vee_soft_eps_ = (std::isfinite(vee_soft_eps) && vee_soft_eps >= 0.0) ? vee_soft_eps : 0.0;
   }
   double vee_scale() const noexcept { return vee_scale_; }
   double vee_soft_eps() const noexcept { return vee_soft_eps_; }
