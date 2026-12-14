@@ -88,7 +88,7 @@ flowchart TD
     P4 -->|"steps_in_phase >= burst_steps\nExact Born 2.0 + extra MCMC rejuv"| P3
     P4 -->|"3 consec steps: vpe_fast > 5*max(vpe_enter,0.035)\nFlush #R1, alpha -> 0.20, Born -> 2.0"| P2
 
-    P5["5: POLISH (Final 15%, min 100 steps)\nStrictly exact H (1,0) & exact Born (2.0)\nKeep/enable #R1 if quiet\nCosine-anneal #R3 nc_t -> nc_min=2e-4"]
+    P5["5: POLISH (Final 15%, min 100 steps)\nStrictly exact H (1,0) & exact Born (2.0)\nKeep/enable #R1 if quiet\nCosine-anneal #R3 nc_t -> nc_min=2e-4\nCosine-taper LR: 1.0 -> polish_lr_min_ratio (0.25)"]
 
     P1 -. "Global preemption at T - polish_steps" .-> P5
     P2 -. "Global preemption at T - polish_steps" .-> P5
@@ -116,7 +116,7 @@ All phase transitions rely strictly on dimensionless or electron-normalized sign
 | **`2: DESCENT`** | Exact `(1.0, 0.0)`, Born `2.0` | Path 2A (`alpha=0.20`), `#R1` OFF | Safe `#R3`: `damping [3e-4, 5e-2]`, `nc [2e-4, 2.5e-3]` | ON if `Ne >= 6` | Dwell `eff_min_descent = clamp(T/10, 250, 1000)` + `50` confirm steps |
 | **`3: STEADY_HISTORY`** | Exact `(1.0, 0.0)`, Born `2.0` | `#R1` (`H <= 4`, `gamma=0.80`, `sigma_fs=0.12`, `gauge=1.0`), smooth `alpha: 0.20 -> 0.45` over `100` steps | Full `#R3`: `damping [1.5e-4, 5e-2]`, `nc [2e-4, 2.0e-3]` | ON if `Ne >= 6` | Dwell `eff_min_steady = clamp(T/15, 250, 800)` before plateau bursts |
 | **`4: PLATEAU_BREAK`** | Exact `(1.0, 0.0)`, ESS Tempered-Born (`alpha: 1.85`, floor `1.35`, `ess_target: 0.55 -> 0.90`, final 25% cosine anneal -> `2.0`) | Keep `#R1` + Gauge Lock | Full `#R3`: `damping [1.5e-4, 5e-2]`, `nc [2e-4, 2.0e-3]` | ON if `Ne >= 6` | `clamp(round(0.12 * T), 250, 800)` (`<= 3` bursts); extra exact-Born MCMC sweep on exit |
-| **`5: POLISH`** | Strictly exact `(1.0, 0.0)` & exact Born `2.0` | Keep `#R1` if already in `STEADY`/`PLATEAU_BREAK` (or enable if `vpe_slow <= 0.05 && fs_ema <= 0.025`) | Full `#R3` with cosine-annealed `nc_t` ceiling down to `nc_min = 2e-4` | ON if `Ne >= 6` | Final `15%` (`min 100` steps) |
+| **`5: POLISH`** | Strictly exact `(1.0, 0.0)` & exact Born `2.0` | Keep `#R1` if already in `STEADY`/`PLATEAU_BREAK` (or enable if `vpe_slow <= 0.05 && fs_ema <= 0.025`) | Full `#R3` with cosine-annealed `nc_t` ceiling down to `nc_min = 2e-4` and cosine LR taper `1.0 -> polish_lr_min_ratio` (default `0.25`) | ON if `Ne >= 6` | Final `15%` (`min 100` steps) |
 
 ### VRAM Safety Cap & Checkpoint Persistence
 
@@ -127,7 +127,7 @@ All phase transitions rely strictly on dimensionless or electron-normalized sign
 
 ### Key Configuration Defaults (`optim.lifecycle.*`)
 
-All 65 fields under `optim.lifecycle.*` are CLI-settable and JSON round-trippable. Defaults require zero overrides:
+All 66 fields under `optim.lifecycle.*` are CLI-settable and JSON round-trippable. Defaults require zero overrides:
 
 | Parameter | Default | Description |
 |---|---|---|
@@ -142,7 +142,7 @@ All 65 fields under `optim.lifecycle.*` are CLI-settable and JSON round-trippabl
 | `max_plateau_bursts` / `plateau_burst_frac` / `plateau_burst_{min,max}_steps` | `3` / `0.12` / `250` / `800` | `PLATEAU_BREAK` burst budget and duration cap |
 | `downshift_grace_steps` / `downshift_confirm_steps` / `downshift_vpe_mult` / `downshift_fs_mult` | `50` / `3` / `4.0` / `2.5` | Emergency downshift grace period, confirmation count, and multipliers |
 | `ps_clip_min_electrons` / `ps_clip_c_o` / `ps_clip_c_e` | `6` / `8.0` / `6.0` | Electron-gated Huber-IRLS `PS-Clip` settings |
-| `polish_frac` / `polish_min_steps` | `0.15` / `100` | Final exact-H, exact-Born `POLISH` tail window |
+| `polish_frac` / `polish_min_steps` / `polish_lr_min_ratio` | `0.15` / `100` / `0.25` | Final exact-H, exact-Born `POLISH` tail window & cosine LR taper floor (`(0, 1]`; `1.0` disables LR taper) |
 
 *(Deprecated `steady_cos_max` / `steady_cos_thresh` keys remain accepted in CLI/JSON for backward compatibility and are ignored by the state machine.)*
 
@@ -259,7 +259,7 @@ Contenders compared:
 
 ### 4.4 Honest Limitations & Future v3 Opportunities
 
-1. **Late-Stage Drift at Fixed LR on 1.27M FP64 Benzene (`1000 → 1500`)**: Both `BASE_ekspring` (`+4.30 mHa`) and `NEW_lifecycle_v2` (`+5.99 mHa` incl. `+1.33 mHa` from 1 eval nodal spike) drifted during steps `1000..1500` when `lr = 0.005` stayed nearly constant (`lr.delay = 100000`). Adding a mild `POLISH` LR cosine taper (e.g., `1.0× → 0.5×`) or Polyak/EMA parameter averaging during `POLISH` is the cleanest next step for `v3` to lock in peak M=1,000 gains (`-6.98 mHa`).
+1. **Late-Stage Drift at Fixed LR on 1.27M FP64 Benzene (`1000 → 1500`) — Addressed via `POLISH` LR Cosine Taper**: In the initial Phase 6 v2 runs (prior to the LR taper), both `BASE_ekspring` (`+4.30 mHa`) and `NEW_lifecycle_v2` (`+5.99 mHa` incl. `+1.33 mHa` from 1 eval nodal spike) drifted during steps `1000..1500` when `lr = 0.005` stayed nearly constant (`lr.delay = 100000`) and the trust region `nc_t` was non-binding (`fs_ema ~ 3.8e-4 << sqrt(nc_min)`). `lifecycle_ekspring` now applies a smooth cosine LR multiplier `lr_mult = r_min + (1 - r_min) * 0.5 * (1 + cos(pi * polish_progress))` (`optim.lifecycle.polish_lr_min_ratio`, default `0.25`, `1.0` in phases 0..4) directly to `eff_lr` in `GpuEkSpringOptimizer<T>::step_from_subsample`, ensuring late-stage updates shrink cleanly even when `nc_t` is non-binding (while preserving 100% bit-for-bit default-off parity when lifecycle is disabled). Combining with Polyak/EMA parameter averaging during `POLISH` remains an optional future enhancement.
 2. **Slower Residual Spin Decay on 4e `h4_sq4`**: Entering `#R1` `STEADY_HISTORY` (`alpha = 0.45`) at step 1,307 halved `MedVar` (`0.00017` vs `0.00034`) but slightly slowed residual triplet elimination (`S² = 0.0168` vs `0.0002` at 15k), leaving `+0.16 mHa` relative to `BASE_ekspring` (still deep inside chemical accuracy at `+0.19 ± 0.04 mHa`). For explicit spin-pure targeting on hard spin traps (`h4_sq4`, stretched `n2_4bohr` where all unpenalized contenders retain `S² = 0.38–0.77`), pair with `optim.spin_energy > 0`.
 
 ---

@@ -11442,7 +11442,10 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
 
   const auto sgdr =
       ferminet::opt::eval_sgdr_schedule(t, rob_eff.total_iterations, rob_eff);
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult;
+  double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * sgdr.lr_mult;
+  if (lc_ov_.active) {
+    eff_lr *= lc_ov_.lr_mult;
+  }
   const double alpha_raw = lc_ov_.active ? lc_ov_.alpha_eff : cfg_.alpha.eval(t);
   const double alpha_t = std::clamp(alpha_raw, 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;

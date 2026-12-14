@@ -1107,7 +1107,8 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (!std::isfinite(lf.polish_frac) || lf.polish_frac < 0.0 || lf.polish_frac > 1.0 ||
         lf.polish_min_steps < 0 || !std::isfinite(lf.polish_hist_vpe_max) ||
         lf.polish_hist_vpe_max <= 0.0 || !std::isfinite(lf.polish_hist_fs_max) ||
-        lf.polish_hist_fs_max <= 0.0) {
+        lf.polish_hist_fs_max <= 0.0 || !std::isfinite(lf.polish_lr_min_ratio) ||
+        lf.polish_lr_min_ratio <= 0.0 || lf.polish_lr_min_ratio > 1.0) {
       throw std::invalid_argument("optim.lifecycle polish parameters invalid");
     }
     if (lf.ps_clip_min_electrons < 1 ||
@@ -2028,6 +2029,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.lifecycle.polish_min_steps") cfg.optim.lifecycle.polish_min_steps = as_int();
   else if (key == "optim.lifecycle.polish_hist_vpe_max") cfg.optim.lifecycle.polish_hist_vpe_max = as_dbl();
   else if (key == "optim.lifecycle.polish_hist_fs_max") cfg.optim.lifecycle.polish_hist_fs_max = as_dbl();
+  else if (key == "optim.lifecycle.polish_lr_min_ratio") cfg.optim.lifecycle.polish_lr_min_ratio = as_dbl();
   else if (key == "optim.lifecycle.use_ps_clip") cfg.optim.lifecycle.use_ps_clip = as_bool();
   else if (key == "optim.lifecycle.ps_clip_min_electrons") cfg.optim.lifecycle.ps_clip_min_electrons = as_int();
   else if (key == "optim.lifecycle.ps_clip_c_o") cfg.optim.lifecycle.ps_clip_c_o = as_dbl();
@@ -2680,6 +2682,7 @@ std::string FermiNetConfig::to_json() const {
       << ", \"polish_min_steps\": " << lf.polish_min_steps
       << ", \"polish_hist_vpe_max\": " << lf.polish_hist_vpe_max
       << ", \"polish_hist_fs_max\": " << lf.polish_hist_fs_max
+      << ", \"polish_lr_min_ratio\": " << lf.polish_lr_min_ratio
       << ", \"use_ps_clip\": " << (lf.use_ps_clip ? "true" : "false")
       << ", \"ps_clip_min_electrons\": " << lf.ps_clip_min_electrons
       << ", \"ps_clip_c_o\": " << lf.ps_clip_c_o

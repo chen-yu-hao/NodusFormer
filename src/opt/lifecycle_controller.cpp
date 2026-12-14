@@ -247,6 +247,7 @@ LifecycleStepControl LifecycleController::current_control() const noexcept {
   c.nc_max = cfg_.descent_nc_max;
   c.in_polish = false;
   c.polish_progress = 0.0;
+  c.lr_mult = 1.0;
 
   switch (phase_) {
     case LifecyclePhase::Probe:
@@ -333,7 +334,7 @@ LifecycleStepControl LifecycleController::current_control() const noexcept {
     }
 
     case LifecyclePhase::Polish: {
-      // Final exact-H, exact-Born polish: keep/enable #R1 if smooth, cosine-anneal nc_t -> nc_min.
+      // Final exact-H, exact-Born polish: keep/enable #R1 if smooth, cosine-anneal nc_t -> nc_min & lr -> r_min.
       c.use_history = polish_use_history_ && (capped_history_len_ > 0);
       c.history_len = c.use_history ? capped_history_len_ : 0;
       c.alpha_eff = c.use_history ? current_steady_alpha() : base_alpha_;
@@ -348,6 +349,10 @@ LifecycleStepControl LifecycleController::current_control() const noexcept {
       c.in_polish = true;
       const double denom = static_cast<double>(std::max<std::int64_t>(polish_duration_ - 1, 1));
       c.polish_progress = std::clamp(static_cast<double>(steps_in_phase_) / denom, 0.0, 1.0);
+      const double r_min = std::isfinite(cfg_.polish_lr_min_ratio)
+                               ? std::clamp(cfg_.polish_lr_min_ratio, 1.0e-12, 1.0)
+                               : 1.0;
+      c.lr_mult = r_min + (1.0 - r_min) * 0.5 * (1.0 + std::cos(kPi * c.polish_progress));
       break;
     }
   }

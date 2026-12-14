@@ -94,11 +94,12 @@ struct LifecycleOptConfig {
   double temp_ctrl_gain = 0.10;
   double temp_logw_clip = 4.0;
 
-  // Phase 5: POLISH (Final exact-H, exact-Born cosine nc_t annealing)
+  // Phase 5: POLISH (Final exact-H, exact-Born cosine nc_t & LR annealing)
   double polish_frac = 0.15;
   int polish_min_steps = 100;
   double polish_hist_vpe_max = 0.05;
   double polish_hist_fs_max = 0.025;
+  double polish_lr_min_ratio = 0.25;      ///< Cosine LR taper floor in POLISH (1.0 -> polish_lr_min_ratio)
 
   // Robust PS-Clip (default ON for >=6e molecules; disabled on <=4e to preserve crisp nuclear cusps)
   bool use_ps_clip = true;
@@ -146,6 +147,7 @@ struct LifecycleStepControl {
   double nc_max = 2.5e-3;
   bool in_polish = false;
   double polish_progress = 0.0;
+  double lr_mult = 1.0;
 };
 
 /// Scale-invariant telemetry fed into `LifecycleController::observe_step()` AFTER step `t`.

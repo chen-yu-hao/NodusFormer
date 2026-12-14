@@ -999,6 +999,7 @@ class GpuEkSpringOptimizer {
     double history_sigma_fs = 0.12;
     double ps_clip_c_o = 8.0;
     double ps_clip_c_e = 6.0;
+    double lr_mult = 1.0;
   };
 
   void set_lifecycle_overrides(bool active,
@@ -1019,7 +1020,8 @@ class GpuEkSpringOptimizer {
                                double history_gamma = 0.80,
                                double history_sigma_fs = 0.12,
                                double ps_clip_c_o = 8.0,
-                               double ps_clip_c_e = 6.0) noexcept {
+                               double ps_clip_c_e = 6.0,
+                               double lr_mult = 1.0) noexcept {
     const bool prev_hist = lc_ov_.active && lc_ov_.use_history && (lc_ov_.history_len > 0);
     const bool next_hist = active && use_history && (history_len > 0);
     if (prev_hist != next_hist) {
@@ -1044,6 +1046,7 @@ class GpuEkSpringOptimizer {
     lc_ov_.history_sigma_fs = history_sigma_fs;
     lc_ov_.ps_clip_c_o = ps_clip_c_o;
     lc_ov_.ps_clip_c_e = ps_clip_c_e;
+    lc_ov_.lr_mult = (std::isfinite(lr_mult) && lr_mult > 0.0) ? lr_mult : 1.0;
   }
 
   void clear_lifecycle_overrides() noexcept {
@@ -1059,7 +1062,7 @@ class GpuEkSpringOptimizer {
                             ov.hold_rprog_unity, ov.damping_min, ov.use_snr_tr, ov.nc_min,
                             ov.nc_max, ov.in_polish, ov.polish_progress, ov.damping_max,
                             ov.history_gamma, ov.history_sigma_fs, ov.ps_clip_c_o,
-                            ov.ps_clip_c_e);
+                            ov.ps_clip_c_e, ov.lr_mult);
   }
   void set_rng_seed(std::uint64_t seed) noexcept { rng_seed_ = seed; }
   std::size_t num_params() const noexcept { return num_params_; }
@@ -1112,7 +1115,11 @@ class GpuEkSpringOptimizer {
   double current_effective_lr() const noexcept {
     const auto sgdr =
         ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
-    return cfg_.lr.eval(step_) * cfg_.step_scale * sgdr.lr_mult;
+    double eff = cfg_.lr.eval(step_) * cfg_.step_scale * sgdr.lr_mult;
+    if (lc_ov_.active) {
+      eff *= lc_ov_.lr_mult;
+    }
+    return eff;
   }
   double current_base_nc() const noexcept {
     const double base = cfg_.norm_anneal.eval(step_);

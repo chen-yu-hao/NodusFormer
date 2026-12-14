@@ -79,6 +79,8 @@ void test_lifecycle_config_and_validation() {
         "default ps_clip_min_electrons == 6");
   CHECK(std::abs(cfg.optim.lifecycle.plateau_burst_frac - 0.12) < 1e-12,
         "default plateau_burst_frac == 0.12");
+  CHECK(std::abs(cfg.optim.lifecycle.polish_lr_min_ratio - 0.25) < 1e-12,
+        "default polish_lr_min_ratio == 0.25");
 
   // Override all key `optim.lifecycle.*` knobs and verify JSON round-trip:
   cfg.apply_cli_override("optim.lifecycle.probe_steps=16");
@@ -111,6 +113,7 @@ void test_lifecycle_config_and_validation() {
   cfg.apply_cli_override("optim.lifecycle.temp_alpha_min=1.30");
   cfg.apply_cli_override("optim.lifecycle.polish_frac=0.12");
   cfg.apply_cli_override("optim.lifecycle.polish_min_steps=90");
+  cfg.apply_cli_override("optim.lifecycle.polish_lr_min_ratio=0.35");
   cfg.apply_cli_override("optim.lifecycle.use_ps_clip=true");
   cfg.apply_cli_override("optim.lifecycle.ps_clip_c_o=7.5");
   cfg.apply_cli_override("optim.lifecycle.ps_clip_c_e=5.5");
@@ -147,6 +150,8 @@ void test_lifecycle_config_and_validation() {
   CHECK(std::abs(rt.optim.lifecycle.temp_alpha_init - 1.80) < 1e-12, "round-trip temp_alpha_init");
   CHECK(std::abs(rt.optim.lifecycle.temp_alpha_min - 1.30) < 1e-12, "round-trip temp_alpha_min");
   CHECK(rt.optim.lifecycle.polish_min_steps == 90, "round-trip polish_min_steps");
+  CHECK(std::abs(rt.optim.lifecycle.polish_lr_min_ratio - 0.35) < 1e-12,
+        "round-trip polish_lr_min_ratio");
   CHECK(std::abs(rt.optim.lifecycle.ps_clip_c_o - 7.5) < 1e-12, "round-trip ps_clip_c_o");
   CHECK(std::abs(rt.optim.lifecycle.ps_clip_c_e - 5.5) < 1e-12, "round-trip ps_clip_c_e");
   CHECK(rt.optim.lifecycle.total_iterations == 5000, "round-trip total_iterations");
@@ -245,6 +250,33 @@ void test_lifecycle_config_and_validation() {
     b.optim.lifecycle.temp_alpha_init = 1.1;
     b.optim.lifecycle.temp_alpha_min = 1.35;
     expect_throw(b, "validate rejects temp_alpha_init < temp_alpha_min");
+  }
+  {
+    auto b = cfg;
+    b.optim.lifecycle.polish_lr_min_ratio = 0.0;
+    expect_throw(b, "validate rejects polish_lr_min_ratio == 0.0");
+  }
+  {
+    auto b = cfg;
+    b.optim.lifecycle.polish_lr_min_ratio = -0.25;
+    expect_throw(b, "validate rejects polish_lr_min_ratio < 0.0");
+  }
+  {
+    auto b = cfg;
+    b.optim.lifecycle.polish_lr_min_ratio = 1.01;
+    expect_throw(b, "validate rejects polish_lr_min_ratio > 1.0");
+  }
+  {
+    auto b = cfg;
+    b.optim.lifecycle.polish_lr_min_ratio = std::numeric_limits<double>::quiet_NaN();
+    expect_throw(b, "validate rejects NaN polish_lr_min_ratio");
+  }
+  {
+    auto ok = cfg;
+    ok.optim.lifecycle.polish_lr_min_ratio = 1.0;
+    ok.validate();
+    CHECK(std::abs(ok.optim.lifecycle.polish_lr_min_ratio - 1.0) < 1e-12,
+          "validate accepts polish_lr_min_ratio == 1.0");
   }
 }
 
@@ -623,7 +655,8 @@ void test_lifecycle_state_machine() {
       const auto c2 = ctrl_rt.current_control();
       if (c1.phase != c2.phase || std::abs(c1.alpha_eff - c2.alpha_eff) > 1e-14 ||
           std::abs(c1.mcmc_alpha - c2.mcmc_alpha) > 1e-14 ||
-          std::abs(c1.polish_progress - c2.polish_progress) > 1e-14) {
+          std::abs(c1.polish_progress - c2.polish_progress) > 1e-14 ||
+          std::abs(c1.lr_mult - c2.lr_mult) > 1e-14) {
         rt_exact_match = false;
       }
       if (c1.phase == fopt::LifecyclePhase::PlateauBreak) {
@@ -675,9 +708,22 @@ void test_lifecycle_state_machine() {
 
     std::vector<fopt::LifecyclePhase> seq;
     seq.push_back(ctrl.phase());
+    bool non_polish_lr_unity = true;
+    bool polish_lr_monotonic = true;
+    double prev_polish_lr = 1.0;
+    double first_polish_lr = -1.0;
+    double last_polish_lr = -1.0;
     for (std::int64_t t = 0; t < T; ++t) {
       const auto c = ctrl.current_control();
       CHECK(c.use_ps_clip, "12e 20k replay keeps PS-Clip ON");
+      if (c.phase != fopt::LifecyclePhase::Polish) {
+        if (std::abs(c.lr_mult - 1.0) > 1e-15) non_polish_lr_unity = false;
+      } else {
+        if (first_polish_lr < 0.0) first_polish_lr = c.lr_mult;
+        if (c.lr_mult > prev_polish_lr + 1e-12) polish_lr_monotonic = false;
+        prev_polish_lr = c.lr_mult;
+        last_polish_lr = c.lr_mult;
+      }
       double vpe = 0.010;
       double fs = 0.005;
       double e = -75.920 + 0.0005 * ((t % 2 == 0) ? 1.0 : -1.0);
@@ -698,6 +744,10 @@ void test_lifecycle_state_machine() {
       const auto r = ctrl.observe_step({t, e, ne * vpe, fs, 0.95, sim_ess, true, true});
       if (r.transitioned) seq.push_back(r.event.to_phase);
     }
+    CHECK(non_polish_lr_unity, "lr_mult == 1.0 across all non-POLISH phases (0..4)");
+    CHECK(polish_lr_monotonic && std::abs(first_polish_lr - 1.0) < 1e-12 &&
+              std::abs(last_polish_lr - 0.25) < 1e-12,
+          "POLISH lr_mult monotonically tapers from 1.0 to 0.25 across 20k replay");
     CHECK(seq.size() >= 7, "20k-step replay traverses all 6 phases + return to steady");
     if (seq.size() >= 7) {
       CHECK(seq[0] == fopt::LifecyclePhase::Probe &&
@@ -711,6 +761,53 @@ void test_lifecycle_state_machine() {
     }
     CHECK(ctrl.plateau_bursts_used() >= 2 && ctrl.plateau_bursts_used() <= 3,
           "20k-step stalled replay fires 2-3 spaced PLATEAU_BREAK bursts before POLISH");
+  }
+
+  // 2h. Exact POLISH cosine LR taper curve (1.0 -> 0.625 -> 0.25 at progress 0.0 / 0.5 / 1.0)
+  //     and disabled taper when polish_lr_min_ratio == 1.0:
+  {
+    auto run_polish_curve = [](double r_min, double& lr_0, double& lr_mid, double& lr_1,
+                               bool& all_pre_unity) {
+      fopt::LifecycleOptConfig cfg{};
+      cfg.enabled = true;
+      cfg.allow_plateau_break = false;
+      cfg.probe_steps = 10;
+      cfg.polish_frac = 0.202;  // llround(0.202 * 500) = 101 -> denom = 100 -> exact 0.0 / 0.5 / 1.0
+      cfg.polish_min_steps = 101;
+      cfg.polish_lr_min_ratio = r_min;
+
+      fopt::LifecycleController ctrl;
+      ctrl.initialize(cfg, /*n_electrons=*/42, /*total_steps=*/500, 0.20, 128, 1270000, 8);
+      all_pre_unity = true;
+      lr_0 = lr_mid = lr_1 = -1.0;
+
+      for (std::int64_t t = 0; t < 500; ++t) {
+        const auto c = ctrl.current_control();
+        if (c.phase != fopt::LifecyclePhase::Polish) {
+          if (std::abs(c.lr_mult - 1.0) > 1e-15) all_pre_unity = false;
+        } else {
+          if (std::abs(c.polish_progress - 0.0) < 1e-15) lr_0 = c.lr_mult;
+          if (std::abs(c.polish_progress - 0.5) < 1e-15) lr_mid = c.lr_mult;
+          if (std::abs(c.polish_progress - 1.0) < 1e-15) lr_1 = c.lr_mult;
+        }
+        ctrl.observe_step({t, -232.226, 0.25, 0.010, 0.0, 1.0, true, true});
+      }
+    };
+
+    double lr_0 = 0.0, lr_mid = 0.0, lr_1 = 0.0;
+    bool pre_ok = false;
+    run_polish_curve(0.25, lr_0, lr_mid, lr_1, pre_ok);
+    CHECK(pre_ok, "polish_lr_min_ratio=0.25 keeps lr_mult == 1.0 before POLISH");
+    CHECK(std::abs(lr_0 - 1.0) < 1e-12, "POLISH cosine lr_mult(0.0) == 1.0");
+    CHECK(std::abs(lr_mid - 0.625) < 1e-12, "POLISH cosine lr_mult(0.5) == 0.625");
+    CHECK(std::abs(lr_1 - 0.25) < 1e-12, "POLISH cosine lr_mult(1.0) == 0.25");
+
+    double lr1_0 = 0.0, lr1_mid = 0.0, lr1_1 = 0.0;
+    bool pre1_ok = false;
+    run_polish_curve(1.0, lr1_0, lr1_mid, lr1_1, pre1_ok);
+    CHECK(pre1_ok && std::abs(lr1_0 - 1.0) < 1e-12 && std::abs(lr1_mid - 1.0) < 1e-12 &&
+              std::abs(lr1_1 - 1.0) < 1e-12,
+          "polish_lr_min_ratio=1.0 keeps lr_mult == 1.0 throughout POLISH");
   }
 }
 
@@ -843,11 +940,81 @@ void test_r3_safe_hold_and_optimizer_overrides(int gpu_id) {
   // POLISH end (polish_progress = 1.0): nc_t MUST be capped cleanly at nc_min = 2e-4!
   opt.set_lifecycle_overrides(
       /*active=*/true, /*use_history=*/true, 4, 0.45, 1.0, true, true, false, 1.5e-4, true,
-      2e-4, 2e-3, /*in_polish=*/true, /*polish_progress=*/1.0);
+      2e-4, 2e-3, /*in_polish=*/true, /*polish_progress=*/1.0, 5.0e-2, 0.80, 0.12, 8.0, 6.0,
+      /*lr_mult=*/0.25);
   const auto st_pol = opt.step_from_subsample(
       ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.05);
   CHECK(std::abs(st_pol.norm_constraint - 2e-4) < 1e-12,
         "POLISH at progress=1.0 caps nc_t cleanly to nc_min = 2e-4");
+
+  // 3c. Real GPU test: POLISH lr_mult scales step_norm & actual parameter delta linearly
+  //     when trust region nc_t is non-binding (small-gradient converged regime)!
+  {
+    std::vector<double> h_g_small(P);
+    for (std::size_t i = 0; i < P; ++i) h_g_small[i] = 1.0e-4 * h_g[i];
+    DeviceBuffer<double> d_g_small;
+    d_g_small.upload(h_g_small.data(), P, ctx.stream());
+
+    fopt::EkSpringConfig c_nb = c;
+    c_nb.lr.rate = 0.01;
+    c_nb.lr.delay = 1.0e9;
+    c_nb.lr.decay = 0.0;
+    c_nb.norm_anneal = {2.0e-4, 2.0e-4, 0};
+
+    auto run_small_grad_step = [&](bool lc_active, double progress, double lr_mult,
+                                   double& out_eff_lr_before, double& out_param_delta_norm) {
+      DeviceBuffer<double> d_p_local;
+      d_p_local.upload(p0.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<double> opt_local(c_nb, blocks, P, &ctx, d_p_local.data());
+      if (lc_active) {
+        opt_local.set_lifecycle_overrides(
+            /*active=*/true, /*use_history=*/true, 4, 0.45, 1.0, false, true, false, 1.5e-4, true,
+            2.0e-4, 2.0e-3, /*in_polish=*/true, progress, 5.0e-2, 0.80, 0.12, 8.0, 6.0, lr_mult);
+      }
+      out_eff_lr_before = opt_local.current_effective_lr();
+      const auto st = opt_local.step_from_subsample(
+          ctx, d_p_local.data(), d_g_small.data(), d_O.matrix_view(r, P), kin, 32, -2.0, 0.05);
+      std::vector<double> p_after(P, 0.0);
+      d_p_local.download(p_after.data(), P, ctx.stream());
+      ctx.synchronize();
+      double d2 = 0.0;
+      for (std::size_t i = 0; i < P; ++i) {
+        const double diff = p_after[i] - p0[i];
+        d2 += diff * diff;
+      }
+      out_param_delta_norm = std::sqrt(d2);
+      return st;
+    };
+
+    double lr_off = 0.0, dp_off = 0.0;
+    double lr_100 = 0.0, dp_100 = 0.0;
+    double lr_0625 = 0.0, dp_0625 = 0.0;
+    double lr_025 = 0.0, dp_025 = 0.0;
+    const auto st_off = run_small_grad_step(false, 0.0, 1.0, lr_off, dp_off);
+    const auto st_100 = run_small_grad_step(true, 0.0, 1.0, lr_100, dp_100);
+    const auto st_0625 = run_small_grad_step(true, 0.5, 0.625, lr_0625, dp_0625);
+    const auto st_025 = run_small_grad_step(true, 1.0, 0.25, lr_025, dp_025);
+
+    CHECK(std::abs(st_100.trust_scale - 1.0) < 1e-12 &&
+              std::abs(st_0625.trust_scale - 1.0) < 1e-12 &&
+              std::abs(st_025.trust_scale - 1.0) < 1e-12,
+          "small-gradient POLISH test operates strictly in non-binding nc_t regime (trust_scale == 1.0)");
+    CHECK(st_100.step_norm > 0.0 && dp_100 > 0.0,
+          "non-binding small-gradient POLISH step is strictly nonzero");
+    CHECK(std::abs(lr_off - 0.01) < 1e-12 && std::abs(st_off.learning_rate - 0.01) < 1e-12 &&
+              std::abs(lr_100 - 0.01) < 1e-12 && std::abs(st_100.learning_rate - 0.01) < 1e-12 &&
+              std::abs(lr_0625 - 0.00625) < 1e-12 &&
+              std::abs(st_0625.learning_rate - 0.00625) < 1e-12 &&
+              std::abs(lr_025 - 0.0025) < 1e-12 &&
+              std::abs(st_025.learning_rate - 0.0025) < 1e-12,
+          "POLISH lr_mult scales current_effective_lr() and OptimizerStepStats::learning_rate exactly");
+    CHECK(std::abs((st_0625.step_norm / st_100.step_norm) - 0.625) < 1e-10 &&
+              std::abs((st_025.step_norm / st_100.step_norm) - 0.25) < 1e-10,
+          "non-binding step_from_subsample step_norm scales linearly by lr_mult (0.625 / 0.25)");
+    CHECK(std::abs((dp_0625 / dp_100) - 0.625) < 1e-10 &&
+              std::abs((dp_025 / dp_100) - 0.25) < 1e-10,
+          "non-binding GPU parameter update norm ||dtheta||_2 scales linearly by lr_mult (0.625 / 0.25)");
+  }
 }
 
 // -----------------------------------------------------------------------------

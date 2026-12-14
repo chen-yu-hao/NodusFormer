@@ -3283,7 +3283,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
               lc_ctrl.hold_rprog_unity, lc_ctrl.damping_min, lc_ctrl.use_snr_tr,
               lc_ctrl.nc_min, lc_ctrl.nc_max, lc_ctrl.in_polish, lc_ctrl.polish_progress,
               lc_ctrl.damping_max, lc_ctrl.history_gamma, lc_ctrl.history_sigma_fs,
-              lc_ctrl.ps_clip_c_o, lc_ctrl.ps_clip_c_e);
+              lc_ctrl.ps_clip_c_o, lc_ctrl.ps_clip_c_e, lc_ctrl.lr_mult);
         }
         const auto& ecfg = ekspring_->config();
         // Force a covariance batch when eigenbases are missing (same-optimizer checkpoint restore does
@@ -5008,7 +5008,7 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
             lc_ctrl.hold_rprog_unity, lc_ctrl.damping_min, lc_ctrl.use_snr_tr,
             lc_ctrl.nc_min, lc_ctrl.nc_max, lc_ctrl.in_polish, lc_ctrl.polish_progress,
             lc_ctrl.damping_max, lc_ctrl.history_gamma, lc_ctrl.history_sigma_fs,
-            lc_ctrl.ps_clip_c_o, lc_ctrl.ps_clip_c_e);
+            lc_ctrl.ps_clip_c_o, lc_ctrl.ps_clip_c_e, lc_ctrl.lr_mult);
       }
     } else {
       // External / non-lifecycle checkpoint (e.g. converged 81k-step ekspring ckpt):
