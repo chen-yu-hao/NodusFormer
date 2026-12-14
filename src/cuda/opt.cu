@@ -10153,9 +10153,6 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const double dof_damping_backup = dof_damping_;
 
   const std::int64_t t = step_;
-  const double eff_lr =
-      cfg_.lr.eval(t) * cfg_.step_scale *
-      ferminet::opt::compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
   const double alpha_cfg = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double rho_cfg = (1.0 - alpha_cfg) / alpha_cfg;
   const double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
@@ -10174,7 +10171,16 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
 
   double lam_t = 0.0;
   double unbraked_id_w = 0.0;
-  if (cfg_.damping.mode == ferminet::opt::DampingMode::DofBudget) {
+  double lr_coscale = 1.0;
+  const std::size_t B_eff = (full_batch_walkers > 0) ? full_batch_walkers : r;
+  if (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive) {
+    const auto dres = ferminet::opt::compute_coscaled_adaptive_damping(
+        cfg_.damping, t, clipped_variance, B_eff, cfg_.damping_noise_floor_scale,
+        cfg_.lr_damping_coscale, &adaptive_var_);
+    lam_t = dres.lam;
+    lr_coscale = dres.lr_coscale;
+    unbraked_id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
+  } else if (cfg_.damping.mode == ferminet::opt::DampingMode::DofBudget) {
     if (dof_damping_ <= 0.0 || !std::isfinite(dof_damping_)) {
       dof_damping_ = cfg_.damping.damping;
     }
@@ -10184,8 +10190,11 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     unbraked_id_w = std::max(dof_damping_ + cfg_.l2_reg, 1.0e-30);
   } else {
     lam_t = ferminet::opt::compute_damping(cfg_.damping, t, 0.0, clipped_variance, &adaptive_var_);
+    lr_coscale =
+        ferminet::opt::compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
     unbraked_id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
   }
+  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * lr_coscale;
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
   // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup).
@@ -11474,9 +11483,6 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
   const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
-  const double eff_lr =
-      cfg_.lr.eval(t) * cfg_.step_scale *
-      ferminet::opt::compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
   const double nc_max = cfg_.norm_anneal.eval(t);
   const double r_max = (nc_max > 0.0) ? std::sqrt(nc_max) : 0.0;
 
@@ -11489,8 +11495,22 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
   const double lam_adam_floor =
       (adam_cfg.adam_damping > 0.0) ? adam_cfg.adam_damping : lam_ek_floor;
   const double lam_floor_t = (1.0 - w_prev_sq) * lam_ek_floor + w_prev_sq * lam_adam_floor;
-  const double lam_base =
-      ferminet::opt::compute_damping(cfg_.damping, t, 0.0, clipped_variance, &adaptive_var_);
+  const std::size_t B_eff = (full_batch_walkers > 0) ? full_batch_walkers : r;
+  double lam_base = 0.0;
+  double lr_coscale = 1.0;
+  if (cfg_.damping.mode == ferminet::opt::DampingMode::Adaptive) {
+    const auto dres = ferminet::opt::compute_coscaled_adaptive_damping(
+        cfg_.damping, t, clipped_variance, B_eff, cfg_.damping_noise_floor_scale,
+        cfg_.lr_damping_coscale, &adaptive_var_);
+    lam_base = dres.lam;
+    lr_coscale = dres.lr_coscale;
+  } else {
+    lam_base =
+        ferminet::opt::compute_damping(cfg_.damping, t, 0.0, clipped_variance, &adaptive_var_);
+    lr_coscale =
+        ferminet::opt::compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
+  }
+  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * lr_coscale;
   const double lam_t = std::max(lam_base, lam_floor_t);
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 

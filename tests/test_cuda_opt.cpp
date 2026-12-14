@@ -1848,6 +1848,7 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
     fcfg.optim.ekspring.damping.damping_min = 5.0e-4;
     fcfg.optim.ekspring.damping.damping_decay = 0.0;
     fcfg.optim.ekspring.lr_damping_coscale = 0.0;
+    fcfg.optim.ekspring.damping_noise_floor_scale = 0.0;
     fcfg.optim.ekspring.use_oos_trust_region = false;
     fcfg.optim.ekspring.norm_anneal = {1.0e-3, 1.0e-3, 10000};
     fcfg.sync_subconfigs();
@@ -2064,17 +2065,19 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
     GpuEkSpringOptimizer<float> opt_gpu32(cfg, blocks, P, &ctx, d_p32.data());
     GpuKfacStats<float> stats32(ctx, blocks, P);
 
-    // Jump Cholesky default co-scaling run into late-stage t=50000 on steps 4..7 so both
-    // cold-start (t=0..3) AND deep co-scaling (lam ~ 3.4e-5, coscale ~ 0.30, spike brake) are verified!
-    // 8 steps including a variance rebound spike at steps 4..5 and recovery at 6..7:
-    const double step_vars[8] = {1.0, 0.9, 0.8, 0.8, 12.0, 12.0, 0.8, 0.8};
+    // Jump Cholesky default co-scaling run into late-stage O3 regime (t=30000, B=4096, V=0.23 ->
+    // noise floor lam_base=1.50e-4, coscale=0.58) on steps 4..7, with 10x variance spike on steps 5..6!
+    const double step_vars[8] = {0.23, 0.23, 0.23, 0.23, 0.23, 2.30, 2.30, 0.23};
+    double lr_t30k_calm = 0.0;
     for (int step = 0; step < 8; ++step) {
+      const bool late_o3_regime = (solver == SolverType::Cholesky && step >= 4);
       if (solver == SolverType::Cholesky && step == 4) {
-        opt_cpu.state().step = 50000;
-        opt_gpu64_a.set_step_count(50000);
-        opt_gpu64_flip.set_step_count(50000);
-        opt_gpu32.set_step_count(50000);
+        opt_cpu.state().step = 30000;
+        opt_gpu64_a.set_step_count(30000);
+        opt_gpu64_flip.set_step_count(30000);
+        opt_gpu32.set_step_count(30000);
       }
+      const std::size_t step_B = late_o3_regime ? 4096 : B;
       opt_cpu.estimator().begin_batch();
       stats64.zero_batch(ctx);
       stats32.zero_batch(ctx);
@@ -2115,7 +2118,7 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
       }
 
       const auto st_cpu = opt_cpu.step_from_subsample(
-          p_cpu.data(), grad_step.data(), O_sub.matrix_view(), {}, B, true,
+          p_cpu.data(), grad_step.data(), O_sub.matrix_view(), {}, step_B, !late_o3_regime,
           -5.0, step_vars[step], nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
 
       auto feed = [&](auto& gs, auto tag) {
@@ -2154,11 +2157,12 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
       d_Osub64.upload(O_sub.data(), r * P, ctx.stream());
       d_Osub64_b.upload(O_sub.data(), r * P, ctx.stream());
       d_Ooos64.upload(O_oos.data(), r * P, ctx.stream());
-      const auto v64 = stats64.views(1.0);
+      const std::vector<GpuKfacBlockInput<double>> empty_v64;
+      const auto v64 = late_o3_regime ? empty_v64 : stats64.views(1.0);
 
       // Path 2A (packed slab):
       const auto st_a = opt_gpu64_a.step_from_subsample(
-          ctx, d_p64_a.data(), d_g64.data(), d_Osub64.matrix_view(r, P), v64, B, -5.0,
+          ctx, d_p64_a.data(), d_g64.data(), d_Osub64.matrix_view(r, P), v64, step_B, -5.0,
           step_vars[step], false, d_Ooos64.matrix_view(r, P));
 
       // Path 2B (in-place reusable_subsample_scores -> exercises dense path, no explicit OOS):
@@ -2173,7 +2177,7 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
         }
       }
       const auto st_flip = opt_gpu64_flip.step_from_subsample(
-          ctx, d_p64_flip.data(), d_g64.data(), d_Osub64.matrix_view(r, P), v64, B, -5.0,
+          ctx, d_p64_flip.data(), d_g64.data(), d_Osub64.matrix_view(r, P), v64, step_B, -5.0,
           step_vars[step], step == 1, d_Ooos64.matrix_view(r, P));
 
       // FP32 Path 2A:
@@ -2184,10 +2188,24 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
       d_g32.upload(g32.data(), P, ctx.stream());
       d_Osub32.upload(Os32.data(), r * P, ctx.stream());
       d_Ooos32.upload(Oo32.data(), r * P, ctx.stream());
-      const auto v32 = stats32.views(1.0);
+      const std::vector<GpuKfacBlockInput<float>> empty_v32;
+      const auto v32 = late_o3_regime ? empty_v32 : stats32.views(1.0);
       const auto st_32 = opt_gpu32.step_from_subsample(
-          ctx, d_p32.data(), d_g32.data(), d_Osub32.matrix_view(r, P), v32, B, -5.0,
+          ctx, d_p32.data(), d_g32.data(), d_Osub32.matrix_view(r, P), v32, step_B, -5.0,
           step_vars[step], false, d_Ooos32.matrix_view(r, P));
+
+      if (solver == SolverType::Cholesky && step == 4) {
+        const double expect_o3 = 0.020 * std::sqrt(0.23 / 4096.0);
+        REQUIRE_TRUE(std::abs(st_cpu.damping - expect_o3) < 1.0e-12,
+                     "v3 O3@30k noise floor damping exact (~1.50e-4)");
+        lr_t30k_calm = st_cpu.learning_rate;
+      }
+      if (solver == SolverType::Cholesky && step == 5) {
+        REQUIRE_TRUE(st_a.damping > 1.05 * (0.020 * std::sqrt(0.23 / 4096.0)),
+                     "v3 O3@30k variance spike engages var_brake on GPU");
+        REQUIRE_TRUE(st_a.learning_rate <= lr_t30k_calm,
+                     "v3 O3@30k variance spike must never raise co-scaled eff_lr on GPU");
+      }
 
       REQUIRE_TRUE(std::abs(st_a.damping - st_cpu.damping) < 1.0e-12, "v3 GPU/CPU damping parity");
       REQUIRE_TRUE(std::abs(st_a.learning_rate - st_cpu.learning_rate) < 1.0e-14,

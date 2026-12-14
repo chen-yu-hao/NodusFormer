@@ -410,6 +410,9 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (ec.lr_damping_coscale < 0.0) {
       throw std::invalid_argument("optim.ekspring.lr_damping_coscale must be >= 0");
     }
+    if (ec.damping_noise_floor_scale < 0.0) {
+      throw std::invalid_argument("optim.ekspring.damping_noise_floor_scale must be >= 0");
+    }
     if (ec.kaczmarz_comp_cap < 0.0 || ec.kaczmarz_comp_cap >= 1.0) {
       throw std::invalid_argument("optim.ekspring.kaczmarz_comp_cap must be in [0, 1)");
     }
@@ -1444,6 +1447,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
   else if (key == "optim.ekspring.step_scale") cfg.optim.ekspring.step_scale = as_dbl();
   else if (key == "optim.ekspring.lr_damping_coscale") cfg.optim.ekspring.lr_damping_coscale = as_dbl();
+  else if (key == "optim.ekspring.damping_noise_floor_scale") cfg.optim.ekspring.damping_noise_floor_scale = as_dbl();
   else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
   else if (key == "optim.ekspring.alpha_mode") cfg.optim.ekspring.alpha.mode = parse_alpha_mode(raw_val);
   else if (key == "optim.ekspring.alpha_min") cfg.optim.ekspring.alpha.alpha_min = as_dbl();
@@ -1951,6 +1955,7 @@ std::string FermiNetConfig::to_json() const {
   o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
     << ", \"step_scale\": " << optim.ekspring.step_scale
     << ", \"lr_damping_coscale\": " << optim.ekspring.lr_damping_coscale
+    << ", \"damping_noise_floor_scale\": " << optim.ekspring.damping_noise_floor_scale
     << ", \"alpha\": " << optim.ekspring.alpha.alpha
     << ", \"alpha_mode\": " << json_escape(alpha_mode_str(optim.ekspring.alpha.mode))
     << ", \"alpha_min\": " << optim.ekspring.alpha.alpha_min

@@ -931,9 +931,6 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   const double dof_damping_backup = state_.dof_damping;
 
   const std::int64_t t = state_.step;
-  const double eff_lr =
-      cfg_.lr.eval(t) * cfg_.step_scale *
-      compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
   const double alpha_cfg = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double rho_cfg = (1.0 - alpha_cfg) / alpha_cfg;
   const double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
@@ -953,7 +950,16 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
 
   double lam_t = 0.0;
   double unbraked_id_w = 0.0;
-  if (cfg_.damping.mode == DampingMode::DofBudget) {
+  double lr_coscale = 1.0;
+  const std::size_t B_eff = (full_batch_walkers > 0) ? full_batch_walkers : r;
+  if (cfg_.damping.mode == DampingMode::Adaptive) {
+    const auto dres = compute_coscaled_adaptive_damping(
+        cfg_.damping, t, clipped_variance, B_eff, cfg_.damping_noise_floor_scale,
+        cfg_.lr_damping_coscale, &state_.adaptive_var);
+    lam_t = dres.lam;
+    lr_coscale = dres.lr_coscale;
+    unbraked_id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
+  } else if (cfg_.damping.mode == DampingMode::DofBudget) {
     if (state_.dof_damping <= 0.0 || !std::isfinite(state_.dof_damping)) {
       state_.dof_damping = cfg_.damping.damping;
     }
@@ -964,8 +970,10 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     unbraked_id_w = std::max(state_.dof_damping + cfg_.l2_reg, 1.0e-30);
   } else {
     lam_t = compute_damping(cfg_.damping, t, 0.0, clipped_variance, &state_.adaptive_var);
+    lr_coscale = compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
     unbraked_id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
   }
+  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * lr_coscale;
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
   // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup).

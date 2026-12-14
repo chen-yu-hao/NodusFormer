@@ -1459,6 +1459,7 @@ void test_config_checkpoint_and_stats() {
     rcfg.apply_cli_override("optim.ekspring.kaczmarz_comp_cap=0.6");
     rcfg.apply_cli_override("optim.ekspring.step_scale=0.75");
     rcfg.apply_cli_override("optim.ekspring.lr_damping_coscale=0.42");
+    rcfg.apply_cli_override("optim.ekspring.damping_noise_floor_scale=0.025");
     rcfg.apply_cli_override("optim.ekspring.damping_decay=0.5");
     rcfg.apply_cli_override("optim.ekspring.damping_delay=25000");
     rcfg.apply_cli_override("optim.ekspring.damping_max=50.0");
@@ -1479,6 +1480,7 @@ void test_config_checkpoint_and_stats() {
                      std::abs(rcfg3.optim.ekspring.kaczmarz_comp_cap - 0.6) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.step_scale - 0.75) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.lr_damping_coscale - 0.42) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.damping_noise_floor_scale - 0.025) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_decay - 0.5) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_delay - 25000.0) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_max - 50.0) < 1e-12 &&
@@ -1513,6 +1515,11 @@ void test_config_checkpoint_and_stats() {
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_cs = true; }
     REQUIRE_TRUE(rejected_cs, "validate() must reject lr_damping_coscale < 0");
     bad_v3.optim.ekspring.lr_damping_coscale = 0.45;
+    bad_v3.optim.ekspring.damping_noise_floor_scale = -0.01;
+    bool rejected_nf = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_nf = true; }
+    REQUIRE_TRUE(rejected_nf, "validate() must reject damping_noise_floor_scale < 0");
+    bad_v3.optim.ekspring.damping_noise_floor_scale = 0.020;
     bad_v3.optim.ekspring.step_scale = 0.0;
     bool rejected_ss = false;
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_ss = true; }
@@ -1805,6 +1812,7 @@ void test_ekspring_v3_universal() {
                      std::abs(dcfg.damping.damping_decay - 1.5) < 1e-15 &&
                      std::abs(dcfg.damping.damping_delay - 10000.0) < 1e-12 &&
                      std::abs(dcfg.lr_damping_coscale - 0.45) < 1e-12 &&
+                     std::abs(dcfg.damping_noise_floor_scale - 0.020) < 1e-12 &&
                      std::abs(dcfg.kaczmarz_comp_cap - 0.5) < 1e-12,
                  "EK-SPRING v3 universal co-scaling default config check");
   }
@@ -1840,7 +1848,61 @@ void test_ekspring_v3_universal() {
     REQUIRE_TRUE(lam_spiked > 5.5e-5 && lam_spiked < 6.1e-5,
                  "late var_brake on 9x spike at t=200k must brake immediately (~3x * 2e-5 = 6e-5)");
 
-    // Verify var_brake > 1 does NOT raise eff_lr in EkSpringOptimizer!
+    // Section 6.3 batch- & variance-invariant noise floor (`compute_coscaled_adaptive_damping`):
+    // (a) c_sigma = 0 reproduces time-only compute_damping + compute_lr_damping_coscale bit-for-bit!
+    {
+      AdaptiveVarState av_ref, av_zero;
+      const std::int64_t steps[4] = {0, 22800, 50000, 200000};
+      const double vars[4] = {1.0, 0.25, 4.0, 0.05};
+      for (int i = 0; i < 4; ++i) {
+        const double lam_ref = compute_damping(dc, steps[i], 0.0, vars[i], &av_ref);
+        const double cs_ref = compute_lr_damping_coscale(dc, steps[i], 0.45);
+        const auto res = compute_coscaled_adaptive_damping(dc, steps[i], vars[i], 4096, 0.0, 0.45, &av_zero);
+        REQUIRE_TRUE(res.lam == lam_ref && res.lr_coscale == cs_ref,
+                     "c_sigma=0 must reproduce time-only co-scaling bit-for-bit");
+      }
+    }
+    // (b) O3 @ 31k (V=0.2294, B=4096, c_sigma=0.020) hits exact 1.50e-4 (s=0.58),
+    //     C2H4 @ 30k (V=0.025) stays bit-identical to c_sigma=0, cold-start caps at lam_0 (s=1.0),
+    //     and 4x larger B halves lam_noise!
+    {
+      AdaptiveVarState av_o3{0.2294, 0.2294, true};
+      const auto r_o3 = compute_coscaled_adaptive_damping(dc, 31000, 0.2294, 4096, 0.020, 0.45, &av_o3);
+      const double expect_o3 = 0.020 * std::sqrt(0.2294 / 4096.0);
+      REQUIRE_NEAR(r_o3.lam_base, expect_o3, 1e-15, "O3@31k noise floor exact formula (~1.50e-4)");
+      REQUIRE_NEAR(r_o3.lam, expect_o3, 1e-15, "O3@31k calm damping equals lam_base");
+      REQUIRE_NEAR(r_o3.lr_coscale, std::pow(expect_o3 / 5.0e-4, 0.45), 1e-15, "O3@31k coscale ~0.58");
+
+      AdaptiveVarState av_b4{0.2294, 0.2294, true};
+      const auto r_b4 = compute_coscaled_adaptive_damping(dc, 31000, 0.2294, 16384, 0.020, 0.45, &av_b4);
+      REQUIRE_NEAR(r_b4.lam_base, 0.5 * expect_o3, 1e-15, "4x batch size halves lam_noise exactly");
+
+      AdaptiveVarState av_c2{0.025, 0.025, true};
+      const auto r_c2 = compute_coscaled_adaptive_damping(dc, 30000, 0.025, 4096, 0.020, 0.45, &av_c2);
+      REQUIRE_TRUE(r_c2.lr_coscale == compute_lr_damping_coscale(dc, 30000, 0.45),
+                   "C2H4@30k (lam_noise < lam_time) must be bit-identical to c_sigma=0");
+
+      AdaptiveVarState av_cold;
+      const auto r_cold0 = compute_coscaled_adaptive_damping(dc, 0, 50.0, 4096, 0.020, 0.45, &av_cold);
+      const auto r_cold1 = compute_coscaled_adaptive_damping(dc, 1000, 50.0, 4096, 0.020, 0.45, &av_cold);
+      REQUIRE_NEAR(r_cold0.lam_base, 5.0e-4, 1e-15, "cold start t=0 caps lam_base at lam_0");
+      REQUIRE_NEAR(r_cold0.lr_coscale, 1.0, 1e-15, "cold start t=0 keeps lr_coscale=1.0");
+      REQUIRE_NEAR(r_cold1.lam_base, 5.0e-4, 1e-15, "high-V early step caps lam_base at lam_0");
+      REQUIRE_NEAR(r_cold1.lr_coscale, 1.0, 1e-15, "high-V early step never boosts lr_coscale > 1.0");
+
+      // Variance spike monotonicity: 100x spike brakes damping immediately, NEVER raises lam_base or lr_coscale!
+      AdaptiveVarState av_calm{0.2294, 0.2294, true}, av_spk{0.2294, 0.2294, true};
+      CoscaledDampingResult rc{}, rs{};
+      for (int s = 0; s < 30; ++s) {
+        rc = compute_coscaled_adaptive_damping(dc, 31000 + s, 0.2294, 4096, 0.020, 0.45, &av_calm);
+        rs = compute_coscaled_adaptive_damping(dc, 31000 + s, 22.94, 4096, 0.020, 0.45, &av_spk);
+      }
+      REQUIRE_TRUE(rs.lam > 5.0 * rc.lam, "noise-floored adaptive damping still brakes on variance spike");
+      REQUIRE_TRUE(rs.lam_base == rc.lam_base && rs.lr_coscale == rc.lr_coscale,
+                   "ref_energy_var monotonicity: spike must NEVER raise lam_base or lr_coscale");
+    }
+
+    // Verify var_brake > 1 does NOT raise eff_lr in EkSpringOptimizer (O3 regime B=4096, V=0.23)!
     const std::size_t P = 16, r = 8;
     std::vector<ParamBlockMeta> blks(1);
     blks[0].name = "diag";
@@ -1851,17 +1913,19 @@ void test_ekspring_v3_universal() {
     c_calm.use_geodesic = false;
     c_calm.use_oos_trust_region = false;
     EkSpringOptimizer opt_calm(c_calm, blks, P), opt_spiky(c_calm, blks, P);
-    opt_calm.state().step = 20000;
-    opt_spiky.state().step = 20000;
+    opt_calm.state().step = 30000;
+    opt_spiky.state().step = 30000;
     std::vector<double> th_c(P, 0.0), th_s(P, 0.0), g(P, 0.01);
     core::Tensor<double> O({r, P}, false);
     for (std::size_t i = 0; i < r * P; ++i) O.data()[i] = 0.05 * std::sin(0.17 * static_cast<double>(i + 1));
     OptimizerStepStats st_c{}, st_s{};
     for (int k = 0; k < 25; ++k) {
-      const double v_s = (k < 5) ? 1.0 : 100.0;
-      st_c = opt_calm.step_from_subsample(th_c.data(), g.data(), O.matrix_view(), {}, 64, false, -5.0, 1.0);
-      st_s = opt_spiky.step_from_subsample(th_s.data(), g.data(), O.matrix_view(), {}, 64, false, -5.0, v_s);
+      const double v_s = (k < 5) ? 0.23 : 23.0;
+      st_c = opt_calm.step_from_subsample(th_c.data(), g.data(), O.matrix_view(), {}, 4096, false, -5.0, 0.23);
+      st_s = opt_spiky.step_from_subsample(th_s.data(), g.data(), O.matrix_view(), {}, 4096, false, -5.0, v_s);
     }
+    REQUIRE_NEAR(st_c.damping, 0.020 * std::sqrt(0.23 / 4096.0), 1e-12,
+                 "EkSpringOptimizer calm O3@30k damping hits noise floor");
     REQUIRE_TRUE(st_s.damping > 5.0 * st_c.damping, "variance spike engages var_brake on damping");
     REQUIRE_NEAR(st_s.learning_rate, st_c.learning_rate, 1e-15,
                  "co-scaled eff_lr must be 100% decoupled from var_brake");
