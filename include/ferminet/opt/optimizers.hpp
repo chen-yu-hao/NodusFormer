@@ -560,8 +560,8 @@ enum class MomentumGainMode {
 struct EkSpringConfig {
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
-  double lr_damping_coscale = 0.45;           ///< Universal v3 co-scaling exponent `theta`: `eff_lr *= (lam_base/lam_0)^theta`
-  double damping_noise_floor_scale = 0.020;   ///< Batch-/variance-invariant noise floor `c_sigma * sqrt(ref_var / B)`
+  double lr_damping_coscale = 0.60;          ///< Universal v3 co-scaling exponent `theta`: `eff_lr *= (lam_base/lam_0)^theta`
+  double damping_noise_floor_scale = 0.0;    ///< Optional batch-/variance-invariant noise floor `c_sigma * sqrt(ref_var / B)`
 
   std::size_t subsample_size = 128;
   SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;

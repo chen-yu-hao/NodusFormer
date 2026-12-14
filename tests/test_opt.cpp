@@ -1801,7 +1801,7 @@ void test_npy_and_npz_hardening() {
 }
 
 void test_ekspring_v3_universal() {
-  // Verify universal v3 co-scaling defaults (v3_spec.md Section 6.2):
+  // Verify universal v3 co-scaling defaults (v3_spec.md Section 6.4):
   {
     EkSpringConfig dcfg;
     REQUIRE_TRUE(dcfg.ekfac_mode == EkfacMode::TraceMatched && dcfg.use_pi_damping &&
@@ -1811,8 +1811,8 @@ void test_ekspring_v3_universal() {
                      std::abs(dcfg.damping.damping_min - 2.0e-5) < 1e-15 &&
                      std::abs(dcfg.damping.damping_decay - 1.5) < 1e-15 &&
                      std::abs(dcfg.damping.damping_delay - 10000.0) < 1e-12 &&
-                     std::abs(dcfg.lr_damping_coscale - 0.45) < 1e-12 &&
-                     std::abs(dcfg.damping_noise_floor_scale - 0.020) < 1e-12 &&
+                     std::abs(dcfg.lr_damping_coscale - 0.60) < 1e-12 &&
+                     std::abs(dcfg.damping_noise_floor_scale - 0.0) < 1e-15 &&
                      std::abs(dcfg.kaczmarz_comp_cap - 0.5) < 1e-12,
                  "EK-SPRING v3 universal co-scaling default config check");
   }
@@ -1902,7 +1902,7 @@ void test_ekspring_v3_universal() {
                    "ref_energy_var monotonicity: spike must NEVER raise lam_base or lr_coscale");
     }
 
-    // Verify var_brake > 1 does NOT raise eff_lr in EkSpringOptimizer (O3 regime B=4096, V=0.23)!
+    // Verify var_brake > 1 does NOT raise eff_lr in EkSpringOptimizer (universal v3 defaults: theta=0.60, c_sigma=0)!
     const std::size_t P = 16, r = 8;
     std::vector<ParamBlockMeta> blks(1);
     blks[0].name = "diag";
@@ -1924,8 +1924,11 @@ void test_ekspring_v3_universal() {
       st_c = opt_calm.step_from_subsample(th_c.data(), g.data(), O.matrix_view(), {}, 4096, false, -5.0, 0.23);
       st_s = opt_spiky.step_from_subsample(th_s.data(), g.data(), O.matrix_view(), {}, 4096, false, -5.0, v_s);
     }
-    REQUIRE_NEAR(st_c.damping, 0.020 * std::sqrt(0.23 / 4096.0), 1e-12,
-                 "EkSpringOptimizer calm O3@30k damping hits noise floor");
+    const double decay_30024 = std::pow(1.0 + 30024.0 / 10000.0, -1.5);
+    REQUIRE_NEAR(st_c.damping, 5.0e-4 * decay_30024, 1e-12,
+                 "EkSpringOptimizer calm t=30024 damping matches exact universal decay");
+    REQUIRE_NEAR(st_c.learning_rate, c_calm.lr.eval(30024) * std::pow(decay_30024, 0.60), 1e-15,
+                 "EkSpringOptimizer calm t=30024 eff_lr matches exact theta=0.60 co-scaling");
     REQUIRE_TRUE(st_s.damping > 5.0 * st_c.damping, "variance spike engages var_brake on damping");
     REQUIRE_NEAR(st_s.learning_rate, st_c.learning_rate, 1e-15,
                  "co-scaled eff_lr must be 100% decoupled from var_brake");

@@ -2030,7 +2030,7 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
   const auto init_f32 = to_vec_T<float>(init_p);
 
   for (SolverType solver : {SolverType::Cholesky, SolverType::Eigh}) {
-    EkSpringConfig cfg;  // Universal v3 co-scaling defaults (TM + pi + UnitEma + Adaptive(5e-4, min=2e-5, dec=1.5) + coscale=0.45)
+    EkSpringConfig cfg;  // Universal v3 co-scaling defaults (TM + pi + UnitEma + Adaptive(5e-4, min=2e-5, dec=1.5) + coscale=0.60)
     if (solver == SolverType::Eigh) {
       // Also verify FloorKfac + pi + ResidualCompensated (d_ek = ek/mj) + DofBudget + Eigh CPU/GPU parity!
       cfg.ekfac_mode = EkfacMode::FloorKfac;
@@ -2065,8 +2065,8 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
     GpuEkSpringOptimizer<float> opt_gpu32(cfg, blocks, P, &ctx, d_p32.data());
     GpuKfacStats<float> stats32(ctx, blocks, P);
 
-    // Jump Cholesky default co-scaling run into late-stage O3 regime (t=30000, B=4096, V=0.23 ->
-    // noise floor lam_base=1.50e-4, coscale=0.58) on steps 4..7, with 10x variance spike on steps 5..6!
+    // Jump Cholesky default co-scaling run into late-stage t=30000 (lam_base=6.25e-5, coscale=4^-0.9=0.287)
+    // on steps 4..7, with 10x variance spike on steps 5..6!
     const double step_vars[8] = {0.23, 0.23, 0.23, 0.23, 0.23, 2.30, 2.30, 0.23};
     double lr_t30k_calm = 0.0;
     for (int step = 0; step < 8; ++step) {
@@ -2195,16 +2195,20 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
           step_vars[step], false, d_Ooos32.matrix_view(r, P));
 
       if (solver == SolverType::Cholesky && step == 4) {
-        const double expect_o3 = 0.020 * std::sqrt(0.23 / 4096.0);
-        REQUIRE_TRUE(std::abs(st_cpu.damping - expect_o3) < 1.0e-12,
-                     "v3 O3@30k noise floor damping exact (~1.50e-4)");
+        const double expect_lam = 5.0e-4 * std::pow(4.0, -1.5);
+        const double expect_lr = cfg.lr.eval(30000) * std::pow(4.0, -1.5 * 0.60);
+        REQUIRE_TRUE(std::abs(st_cpu.damping - expect_lam) < 1.0e-12,
+                     "v3 t=30k default damping exact (6.25e-5)");
+        REQUIRE_TRUE(std::abs(st_cpu.learning_rate - expect_lr) < 1.0e-14,
+                     "v3 t=30k default theta=0.60 co-scaled eff_lr exact");
         lr_t30k_calm = st_cpu.learning_rate;
       }
       if (solver == SolverType::Cholesky && step == 5) {
-        REQUIRE_TRUE(st_a.damping > 1.05 * (0.020 * std::sqrt(0.23 / 4096.0)),
-                     "v3 O3@30k variance spike engages var_brake on GPU");
+        const double expect_lam = 5.0e-4 * std::pow(1.0 + 30001.0 / 10000.0, -1.5);
+        REQUIRE_TRUE(st_a.damping > 1.05 * expect_lam,
+                     "v3 t=30k variance spike engages var_brake on GPU");
         REQUIRE_TRUE(st_a.learning_rate <= lr_t30k_calm,
-                     "v3 O3@30k variance spike must never raise co-scaled eff_lr on GPU");
+                     "v3 t=30k variance spike must never raise co-scaled eff_lr on GPU");
       }
 
       REQUIRE_TRUE(std::abs(st_a.damping - st_cpu.damping) < 1.0e-12, "v3 GPU/CPU damping parity");
