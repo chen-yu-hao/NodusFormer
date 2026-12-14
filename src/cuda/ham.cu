@@ -510,6 +510,8 @@ __global__ void obc_local_potentials_kernel(std::size_t B,
                                             const DevGenErfAtom* gen_erf_atoms,
                                             const DevGenErfTerm* gen_erf_terms,
                                             double v_ii_obc,
+                                            double vee_scale,
+                                            double vee_soft_eps2,
                                             double* v_tot_f64_out,
                                             T* v_tot_t_out,
                                             T* v_ee_t_out,
@@ -532,10 +534,12 @@ __global__ void obc_local_potentials_kernel(std::size_t B,
     const double dx = static_cast<double>(Rw[3 * i + 0]) - static_cast<double>(Rw[3 * j + 0]);
     const double dy = static_cast<double>(Rw[3 * i + 1]) - static_cast<double>(Rw[3 * j + 1]);
     const double dz = static_cast<double>(Rw[3 * i + 2]) - static_cast<double>(Rw[3 * j + 2]);
-    const double r = fmax(1e-12, sqrt(dx * dx + dy * dy + dz * dz));
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    const double r = (vee_soft_eps2 > 0.0) ? fmax(1e-12, sqrt(r2 + vee_soft_eps2)) : fmax(1e-12, sqrt(r2));
     v_ee_lane += 1.0 / r;
   }
-  const double v_ee = warp_sum_f64(v_ee_lane);
+  const double v_ee_raw = warp_sum_f64(v_ee_lane);
+  const double v_ee = (vee_scale == 1.0) ? v_ee_raw : (vee_scale * v_ee_raw);
 
   // 2. Electron-nuclear + LocalECP + PH_loc + GenErf
   double v_ei_lane = 0.0;
@@ -625,6 +629,8 @@ __global__ void obc_local_potentials_cta_smem_kernel(std::size_t B,
                                                      const DevGenErfAtom* __restrict__ gen_erf_atoms,
                                                      const DevGenErfTerm* __restrict__ gen_erf_terms,
                                                      double v_ii_obc,
+                                                     double vee_scale,
+                                                     double vee_soft_eps2,
                                                      double* __restrict__ v_tot_f64_out,
                                                      T* __restrict__ v_tot_t_out,
                                                      T* __restrict__ v_ee_t_out,
@@ -677,7 +683,8 @@ __global__ void obc_local_potentials_cta_smem_kernel(std::size_t B,
           const double dy = static_cast<double>(s_R[3 * i + 1]) - static_cast<double>(s_R[3 * j + 1]);
           const double dz = static_cast<double>(s_R[3 * i + 2]) - static_cast<double>(s_R[3 * j + 2]);
           const double r2 = dx * dx + dy * dy + dz * dz;
-          v_ee_thr += (r2 > 1.0e-24) ? rsqrt(r2) : 1.0e12;
+          const double r2_eff = (vee_soft_eps2 > 0.0) ? (r2 + vee_soft_eps2) : r2;
+          v_ee_thr += (r2_eff > 1.0e-24) ? rsqrt(r2_eff) : 1.0e12;
         }
       } else {
         const int cols = ne;
@@ -700,7 +707,8 @@ __global__ void obc_local_potentials_cta_smem_kernel(std::size_t B,
           const double dy = static_cast<double>(s_R[3 * i + 1]) - static_cast<double>(s_R[3 * j + 1]);
           const double dz = static_cast<double>(s_R[3 * i + 2]) - static_cast<double>(s_R[3 * j + 2]);
           const double r2 = dx * dx + dy * dy + dz * dz;
-          v_ee_thr += (r2 > 1.0e-24) ? rsqrt(r2) : 1.0e12;
+          const double r2_eff = (vee_soft_eps2 > 0.0) ? (r2 + vee_soft_eps2) : r2;
+          v_ee_thr += (r2_eff > 1.0e-24) ? rsqrt(r2_eff) : 1.0e12;
         }
       }
     }
@@ -773,6 +781,7 @@ __global__ void obc_local_potentials_cta_smem_kernel(std::size_t B,
         v_ei += __shfl_down_sync(kFullWarpMask, v_ei, offset);
       }
       if (lane == 0) {
+        if (vee_scale != 1.0) v_ee *= vee_scale;
         const double v_tot = v_ee + v_ei + v_ii_obc;
         if (v_tot_f64_out != nullptr) v_tot_f64_out[walker_id] = v_tot;
         if (v_tot_t_out != nullptr) v_tot_t_out[walker_id] = static_cast<T>(v_tot);
@@ -1417,6 +1426,8 @@ __global__ void pbc_ewald_local_potentials_kernel(std::size_t B,
                                                   double ph_inv_dr,
                                                   const DevGenErfAtom* gen_erf_atoms,
                                                   const DevGenErfTerm* gen_erf_terms,
+                                                  double vee_scale,
+                                                  double vee_soft_eps2,
                                                   double* v_tot_f64_out,
                                                   T* v_tot_t_out,
                                                   T* v_ee_t_out,
@@ -1477,7 +1488,8 @@ __global__ void pbc_ewald_local_potentials_kernel(std::size_t B,
       const double dx = dw[0] + ew_shifts_3s[3 * s + 0];
       const double dy = dw[1] + ew_shifts_3s[3 * s + 1];
       const double dz = dw[2] + ew_shifts_3s[3 * s + 2];
-      const double r = fmax(1e-12, sqrt(dx * dx + dy * dy + dz * dz));
+      const double r2 = dx * dx + dy * dy + dz * dz;
+      const double r = (vee_soft_eps2 > 0.0) ? fmax(1e-12, sqrt(r2 + vee_soft_eps2)) : fmax(1e-12, sqrt(r2));
       v_ee_real_lane += erfc(gamma * r) / r;
     }
   }
@@ -1567,7 +1579,8 @@ __global__ void pbc_ewald_local_potentials_kernel(std::size_t B,
     }
   }
 
-  const double v_ee = v_ee_const + warp_sum_f64(v_ee_rec_lane + v_ee_real_lane);
+  const double v_ee_raw = v_ee_const + warp_sum_f64(v_ee_rec_lane + v_ee_real_lane);
+  const double v_ee = (vee_scale == 1.0) ? v_ee_raw : (vee_scale * v_ee_raw);
   const double v_ei = v_ei_const + warp_sum_f64(v_ei_rec_lane + v_ei_real_lane);
   if (lane == 0) {
     const double v_tot = v_ii + v_ei + v_ee;
@@ -3963,7 +3976,8 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
           impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
           impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
-          impl_->v_ii_obc, d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+          impl_->v_ii_obc, vee_scale_, vee_soft_eps_ * vee_soft_eps_,
+          d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
     } else {
       obc_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
           batch_size, impl_->ne, impl_->na, d_R_b_x_d,
@@ -3973,7 +3987,8 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
           impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
           impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
-          impl_->v_ii_obc, d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+          impl_->v_ii_obc, vee_scale_, vee_soft_eps_ * vee_soft_eps_,
+          d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
     }
     if (impl_->fde.enabled) {
       impl_->fde.eval(ctx, batch_size, impl_->ne, d_R_b_x_d,
@@ -3994,6 +4009,7 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
         impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
         impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
         impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+        vee_scale_, vee_soft_eps_ * vee_soft_eps_,
         nullptr, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
   }
 }
@@ -4397,7 +4413,8 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
           impl_->n_ph_atoms, impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
           impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
-          impl_->v_ii_obc, d_v_loc_f64, nullptr, nullptr, nullptr);
+          impl_->v_ii_obc, vee_scale_, vee_soft_eps_ * vee_soft_eps_,
+          d_v_loc_f64, nullptr, nullptr, nullptr);
       if (impl_->fde.enabled) {
         impl_->fde.eval(ctx, batch_size, impl_->ne, d_R_b_x_d,
                         /*include_const_energy=*/true, /*accumulate=*/true,
@@ -4417,6 +4434,7 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
           impl_->d_ph_atoms.data(), impl_->d_ph_v_loc_padded.data(),
           impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
           impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
+          vee_scale_, vee_soft_eps_ * vee_soft_eps_,
           d_v_loc_f64, nullptr, nullptr, nullptr);
     }
   }
