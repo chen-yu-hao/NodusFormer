@@ -10723,8 +10723,10 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const double cur_deff = h_sc[9];
   const double cur_deff_unbraked = h_sc[10];
 
-  // Trap C: Cosine-annealed `nc_t` + OOS empirical Fubini-Study trust region:
-  const double nc_t = cfg_.norm_anneal.eval(t);
+  // Trap C: Cosine-annealed `nc_t` (co-scaled by `lr_coscale^2` so outlier `msq` ceiling
+  // `nc_t / eff_lr^2 = nc_raw / (lr_sched * step_scale)^2` stays invariant to co-scaling) +
+  // OOS empirical Fubini-Study trust region:
+  const double nc_t = cfg_.norm_anneal.eval(t) * (lr_coscale * lr_coscale);
   const double u_norm_sq = h_sc[0];
   const double w1_norm_sq = h_sc[1];
   const double v_raw_norm_sq = h_sc[2];
@@ -11483,8 +11485,6 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
   const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
-  const double nc_max = cfg_.norm_anneal.eval(t);
-  const double r_max = (nc_max > 0.0) ? std::sqrt(nc_max) : 0.0;
 
   // 1. Progressive damping floor: stays at EK-SPRING's `min_damping` (5e-4) during early/mid
   //    high-SNR descent and ramps quadratically (`w_prev^2`) to `adam_cfg.adam_damping` (1e-3)
@@ -11511,6 +11511,8 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
         ferminet::opt::compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
   }
   const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * lr_coscale;
+  const double nc_max = cfg_.norm_anneal.eval(t) * (lr_coscale * lr_coscale);
+  const double r_max = (nc_max > 0.0) ? std::sqrt(nc_max) : 0.0;
   const double lam_t = std::max(lam_base, lam_floor_t);
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 

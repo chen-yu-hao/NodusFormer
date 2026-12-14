@@ -2102,7 +2102,7 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
       rng.fill_normal(d_jd.data(), d_jd.size(), 0.0, 0.25);
       rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.3);
       rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.3);
-      rng.fill_normal(grad_step.data(), P, 0.0, 0.06);
+      rng.fill_normal(grad_step.data(), P, 0.0, (solver == SolverType::Cholesky && step == 6) ? 1.5 : 0.06);
 
       for (std::size_t b = 0; b < B; ++b) {
         opt_cpu.estimator().accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true,
@@ -2209,6 +2209,16 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
                      "v3 t=30k variance spike engages var_brake on GPU");
         REQUIRE_TRUE(st_a.learning_rate <= lr_t30k_calm,
                      "v3 t=30k variance spike must never raise co-scaled eff_lr on GPU");
+      }
+      if (solver == SolverType::Cholesky && step == 6) {
+        const double cs_30002 = compute_lr_damping_coscale(cfg.damping, 30002, cfg.lr_damping_coscale);
+        const double expect_nc = cfg.norm_anneal.eval(30002) * cs_30002 * cs_30002;
+        REQUIRE_TRUE(st_cpu.trust_scale < 0.8 && st_a.trust_scale < 0.8,
+                     "v3 t=30k outlier spike must trigger co-scaled trust-region clip on CPU & GPU");
+        REQUIRE_TRUE(std::abs(st_a.norm_constraint - expect_nc) < 1.0e-15 &&
+                         std::abs(st_a.trust_scale - st_cpu.trust_scale) < 1.0e-12 &&
+                         std::abs(st_a.step_norm - std::sqrt(expect_nc)) < 1.0e-12,
+                     "v3 t=30k co-scaled trust-region radius & CPU/GPU parity exact");
       }
 
       REQUIRE_TRUE(std::abs(st_a.damping - st_cpu.damping) < 1.0e-12, "v3 GPU/CPU damping parity");

@@ -1163,8 +1163,10 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> v_raw(P, 0.0);
   estimator_.lift_from_eigenbasis(u_unwhitened.data(), v_raw.data());
 
-  // Trap C: Cosine-annealed `nc_t` + OOS empirical Fubini-Study trust region + decoupled anti-windup:
-  const double nc_t = cfg_.norm_anneal.eval(t);
+  // Trap C: Cosine-annealed `nc_t` (co-scaled by `lr_coscale^2` so outlier `msq` ceiling
+  // `nc_t / eff_lr^2 = nc_raw / (lr_sched * step_scale)^2` stays invariant to co-scaling) +
+  // OOS empirical Fubini-Study trust region + decoupled anti-windup:
+  const double nc_t = cfg_.norm_anneal.eval(t) * (lr_coscale * lr_coscale);
   const double u_norm_sq = core::linalg::dot(P, u_k.data(), u_k.data());
   // Exact identity `A_r u_k = rho_t w_1`!
   const double ar_uk_sq = (rho_t * rho_t) * core::linalg::dot(m_tot, w1.data(), w1.data());

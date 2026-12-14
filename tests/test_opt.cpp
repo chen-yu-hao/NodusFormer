@@ -1932,6 +1932,28 @@ void test_ekspring_v3_universal() {
     REQUIRE_TRUE(st_s.damping > 5.0 * st_c.damping, "variance spike engages var_brake on damping");
     REQUIRE_NEAR(st_s.learning_rate, st_c.learning_rate, 1e-15,
                  "co-scaled eff_lr must be 100% decoupled from var_brake");
+
+    // Section 6.5 trust-region co-scaling (`nc_eff = nc_raw * lr_coscale^2`):
+    // At t=50,000 (lr_coscale ~ 0.199), an outlier gradient spike must clip at the exact
+    // invariant `msq` ceiling (`nc_raw / lr_sched^2`) rather than inflating 25x!
+    EkSpringConfig c_tr;
+    c_tr.subsample_size = r;
+    c_tr.use_geodesic = false;
+    c_tr.use_oos_trust_region = false;
+    c_tr.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+    EkSpringOptimizer opt_tr(c_tr, blks, P);
+    opt_tr.state().step = 50000;
+    std::vector<double> th_tr(P, 0.0), g_spike(P, 2.0);
+    const auto st_tr =
+        opt_tr.step_from_subsample(th_tr.data(), g_spike.data(), O.matrix_view(), {}, 4096, false, -5.0, 0.2);
+    const double cs_50k = compute_lr_damping_coscale(c_tr.damping, 50000, c_tr.lr_damping_coscale);
+    const double expect_nc = 1.0e-3 * cs_50k * cs_50k;
+    REQUIRE_NEAR(st_tr.norm_constraint, expect_nc, 1e-18,
+                 "t=50k norm_constraint must be co-scaled by lr_coscale^2");
+    REQUIRE_TRUE(st_tr.trust_scale < 0.5 && st_tr.buffer_scale < 0.5,
+                 "t=50k outlier gradient must trigger trust-region & buffer anti-windup clipping");
+    REQUIRE_NEAR(st_tr.step_norm, std::sqrt(expect_nc), 1e-12,
+                 "t=50k clipped step_norm must equal sqrt(nc_raw) * lr_coscale");
   }
 
   // 1. Exact spectral DC gain on nullspace, matched signal, stiff cross-layer spike, and
