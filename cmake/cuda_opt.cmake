@@ -3,6 +3,7 @@
 # ------------------------------------------------------------------------------
 add_library(ferminet_cuda_opt STATIC
   src/cuda/opt.cu
+  src/cuda/opt_second_order.cu
 )
 
 target_link_libraries(ferminet_cuda_opt PUBLIC

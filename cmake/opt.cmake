@@ -9,6 +9,7 @@ add_library(ferminet_opt STATIC
   src/opt/kfac.cpp
   src/opt/optimizers.cpp
   src/opt/config.cpp
+  src/opt/lifecycle_controller.cpp
   src/opt/stats.cpp
   src/opt/checkpoint.cpp
 )

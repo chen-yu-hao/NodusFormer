@@ -10,6 +10,7 @@
 
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
+#include "ferminet/opt/lifecycle_controller.hpp"
 #include "ferminet/opt/optimizers.hpp"
 #include "ferminet/system.hpp"
 
@@ -337,10 +338,82 @@ struct CoreHoleConfig {
   bool pretrain_delta_scf = true;        ///< Pretrain on Delta-SCF core-hole determinant
 };
 
+struct LandscapeConfig {
+  // #2 Adaptive Tempered-Born Importance Sampling ("Looking Elsewhere" |Psi|^alpha-MCMC):
+  bool tempered_mcmc = false;
+  double alpha_init = 1.6;
+  double alpha_min = 1.2;
+  double ess_target_start = 0.35;
+  double ess_target_end = 0.90;
+  double alpha_anneal_frac = 0.80;
+  double alpha_ctrl_gain = 0.10;
+  double logw_clip = 4.0;
+
+  // #8 Adiabatic Electronic Homotopy Continuation (Homotopy-VMC: Over-Repulsion & Soft-V_ee):
+  bool homotopy = false;
+  double vee_scale_init = 1.0;
+  double vee_soft_eps_init = 0.0;
+  double homotopy_frac = 0.25;
+
+  // #7 Exact Off-Policy Multi-Step Importance-Reweighted Natural Proximal VMC (OP-NP):
+  int off_policy_steps = 1;
+  double off_policy_ess_min = 0.60;
+  double off_policy_kl_max = 0.25;
+  double off_policy_logr_clip = 2.5;
+  double off_policy_se_mult = 1.0;
+
+  // FS-coupled adaptive MCMC rejuvenation:
+  double adaptive_rejuv_fs_thresh = 0.0;
+  int adaptive_rejuv_extra_steps = 0;
+
+  // Parameter EMA evaluation cadence (0 = legacy ewmean alias, >0 = evaluate true E_L(ema_params)):
+  int ema_eval_every = 0;
+
+  bool any_active() const noexcept {
+    return tempered_mcmc || homotopy || off_policy_steps > 1 ||
+           (adaptive_rejuv_fs_thresh > 0.0 && adaptive_rejuv_extra_steps > 0) ||
+           ema_eval_every > 0;
+  }
+};
+
+struct SecondOrderConfig {
+  // #6 Correlated-Sampling Multi-Damping Trust Region (CS-LM-TR):
+  bool cs_tr = false;                     ///< Enable CS-LM-TR multi-damping correlated-sampling trust region
+  int cs_every = 4;                       ///< Run CS-LM-TR every K_cs steps (1..20)
+  int cs_warmup_steps = 0;                ///< Steps before first CS-LM-TR verification
+  double cs_ess_min = 0.70;               ///< Stage 1 normalized ESS pruning threshold
+  double cs_ucb_kappa = 0.5;              ///< UCB conservative selection weight (dE + kappa * SE)
+  double cs_nc_min = 5.0e-4;              ///< Lower bound for adapted trust-region norm_constraint
+  double cs_nc_max = 2.0e-2;              ///< Upper bound for adapted trust-region norm_constraint
+  double cs_damping_min = 1.0e-6;         ///< Lower bound for adapted damping lambda_t
+  double cs_damping_max = 1.0;            ///< Upper bound for adapted damping lambda_t
+  double cs_damping_factor = 4.0;         ///< Multiplicative candidate spread {lam/f, lam, f*lam}
+  bool cs_use_scale_candidates = false;   ///< Use step-scale {2.0, 1.0, 0.5} instead of multi-damping
+
+  // #5 Subspace-Projected Linear Method (Krylov / Multi-Damping SLM):
+  bool slm = false;                       ///< Enable periodic Subspace-Projected Linear Method
+  int slm_every = 8;                      ///< Run 1 SLM step every M_SLM steps (1 = every step)
+  int slm_dim = 5;                        ///< Compact candidate subspace dimension k (1..8)
+  double slm_fd_eps = 0.0;                ///< Directional E_L FD step (0 = auto: 2e-3 FP64 / 5e-3 FP32)
+  double slm_log_psi_fd_eps = 0.0;        ///< Centered FD step for O*V when O is unmaterialized (0 = auto)
+  double slm_diag_shift = 0.1;            ///< Initial diagonal stabilization shift a_0
+  double slm_shift_min = 1.0e-4;          ///< Minimum adaptive diagonal shift
+  double slm_shift_max = 100.0;           ///< Maximum adaptive diagonal shift
+  double slm_xi = 0.5;                    ///< Toulouse-Umrigar nonlinear rescaling parameter xi in [0, 1]
+  double slm_max_radius = 0.15;           ///< Fubini-Study step radius cap ||alpha||_2 <= r_max
+  double slm_ess_min = 0.70;              ///< Correlated-sampling ESS threshold for SLM acceptance
+  double slm_ucb_kappa = 0.5;             ///< UCB weight for 3-shift correlated-sampling selection
+  double slm_mad_clip = 5.0;              ///< Robust MAD outlier clip on dE and dE_L (<= 0 disables)
+  double slm_svd_tol = 1.0e-5;            ///< Relative singular-value drop tolerance for Y = O_bar V
+  int slm_warmup_steps = 10;              ///< Base steps before first SLM step
+
+  bool any_enabled() const noexcept { return cs_tr || slm; }
+};
+
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
-  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"`
+  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"|"lifecycle_ekspring"`
   int max_vmap_batch_size = 0;
   double clip_local_energy = 5.0;
   bool clip_median = false;
@@ -358,12 +431,17 @@ struct OptimConfig {
   KSpringConfig kspring{};
   EkSpringConfig ekspring{};
   AdamEkSpringConfig adam_ekspring{};
+  RobustOptConfig robust{};
+  Round2OptConfig round2{};
+  LifecycleOptConfig lifecycle{};
+  SecondOrderConfig second_order{};
   WqmcConfig wqmc{};
   VmcOverlapConfig vmc_overlap{};
   SymmetrySubConfig symmetry{};
   BasisAnchorConfig basis_anchor{};
   MaxMinAnchorConfig maxmin_anchor{};
   CoreHoleConfig core_hole{};
+  LandscapeConfig landscape{};
 };
 
 struct LogConfig {

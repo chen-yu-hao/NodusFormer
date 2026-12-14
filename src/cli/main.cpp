@@ -180,6 +180,7 @@ int main(int argc, char** argv) {
                (cfg.system.states <= 16) && (!rel_active || cfg.system.states <= 1) &&
                (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
                 opt_lc == "ekspring" || opt_lc == "proximal_ekspring" || opt_lc == "adam_ekspring" ||
+                opt_lc == "lifecycle_ekspring" ||
                 opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none"));
     if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {
@@ -232,6 +233,14 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    if (cfg.optim.second_order.any_enabled()) {
+      throw std::invalid_argument(
+          "optim.second_order.{cs_tr,slm} requires the CUDA backend (--device=cuda with a visible GPU)");
+    }
+    if (cfg.optim.lifecycle.enabled || to_lower(cfg.optim.optimizer) == "lifecycle_ekspring") {
+      throw std::invalid_argument(
+          "optim.lifecycle / lifecycle_ekspring requires the CUDA backend (--device=cuda with a visible GPU)");
+    }
     train::Trainer trainer(cfg, topts);
     trainer.initialize();
     const int nthr = topts.num_threads > 0 ? topts.num_threads : core::max_threads();

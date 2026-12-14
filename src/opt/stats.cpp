@@ -141,7 +141,7 @@ void CsvStatsWriter::open(const std::string& csv_path,
         "kspring_feff_norm_sq", "kspring_fs_norm_sq", "kspring_rnc_alpha",
         "kspring_rnc_ess", "kspring_rnc_defect"});
   } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "proximal_ekspring" ||
-             schema_.optimizer == "adam_ekspring") {
+             schema_.optimizer == "adam_ekspring" || schema_.optimizer == "lifecycle_ekspring") {
     columns_.insert(columns_.end(), {
         "ekspring_damping", "ekspring_alpha", "ekspring_momentum", "ekspring_lr",
         "ekspring_clip_scale", "ekspring_buf_scale", "ekspring_nc",
@@ -183,6 +183,9 @@ void CsvStatsWriter::open(const std::string& csv_path,
   }
   if (schema_.has_core_hole) {
     columns_.insert(columns_.end(), {"e_h", "n_chi", "var_e_h", "var_lam_n", "max_chi_excl", "lam"});
+  }
+  if (schema_.has_lifecycle) {
+    columns_.push_back("lifecycle_phase");
   }
 
   bool exists_nonempty = false;
@@ -228,7 +231,7 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
          << ',' << r.opt.trust_scale << ',' << r.opt.precond_norm_sq << ',' << r.opt.fs_norm_sq
          << ',' << r.opt.rnc.step_fraction << ',' << r.opt.rnc.ess << ',' << r.opt.rnc.defect;
   } else if (schema_.optimizer == "ekspring" || schema_.optimizer == "proximal_ekspring" ||
-             schema_.optimizer == "adam_ekspring") {
+             schema_.optimizer == "adam_ekspring" || schema_.optimizer == "lifecycle_ekspring") {
     ofs_ << ',' << r.opt.damping << ',' << r.opt.alpha << ',' << r.opt.momentum
          << ',' << r.opt.learning_rate << ',' << r.opt.trust_scale << ',' << r.opt.buffer_scale
          << ',' << r.opt.norm_constraint << ',' << r.opt.precond_norm_sq
@@ -270,6 +273,9 @@ void CsvStatsWriter::write_row(const TrainStatsRow& r, bool flush_now) {
   if (schema_.has_core_hole) {
     ofs_ << ',' << r.core_hole_e_h << ',' << r.core_hole_n_chi << ',' << r.core_hole_var_e_h
          << ',' << r.core_hole_var_lam_n << ',' << r.core_hole_max_chi_excl << ',' << r.core_hole_lam;
+  }
+  if (schema_.has_lifecycle) {
+    ofs_ << ',' << r.lifecycle_phase;
   }
   ofs_ << '\n';
   if (flush_now) ofs_.flush();
