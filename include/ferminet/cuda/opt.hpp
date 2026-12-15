@@ -824,6 +824,7 @@ class GpuEkSpringOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
+  void flush_ring() noexcept;
   void reset_velocity(CudaContext& ctx);
   void scale_velocity(CudaContext& ctx, double factor);
 
@@ -870,6 +871,10 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<T> d_velocity_;
   DeviceBuffer<double> d_grad_ema_;           ///< `[P]` primal FP64 gradient EMA (`MomentumGainMode::GradEma`)
   bool grad_ema_initialized_ = false;
+  DeviceBuffer<double> d_grad_long_ema_;      ///< `[P]` primal FP64 long-window gradient EMA (`use_js_shrinkage`)
+  double js_var_factor_ = 0.0;
+  DeviceBuffer<std::uint32_t> d_js_block_id_;     ///< `[P]` global param -> block id (`0..blocks_.size()`)
+  DeviceBuffer<std::uint32_t> d_js_nk_block_id_;  ///< `[nnk]` nonkron packed slot -> block id (`0..blocks_.size()`)
   DeviceBuffer<double> d_kfac_diag_;
   DeviceBuffer<double> d_ekfac_diag_ema_;
   DeviceBuffer<double> d_ekfac_ema_backup_;  ///< Ping-pong next-EMA buffer (zero backup/rollback copy!)
@@ -878,10 +883,23 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
 
-  // Persistent `[r, r]` FP64 SPD factorization buffers (zero per-step `cudaMalloc`/`cudaFree`!):
+  // Persistent `[R, R]` FP64 SPD factorization buffers (zero per-step `cudaMalloc`/`cudaFree`!):
   DeviceBuffer<double> d_gw_sym_;
   DeviceBuffer<double> d_gw_factor_;
   DeviceBuffer<double> d_gw_eigs_;
+
+  // Multi-step whitened ring buffer (`P1c`: BF16 `__nv_bfloat16` bits for `T=float`, FP64 for `T=double`):
+  using RingElemT = std::conditional_t<std::is_same_v<T, float>, std::uint16_t, double>;
+  DeviceBuffer<RingElemT> d_ring_A_;          ///< `[K * r, ring_ld_]` row-major contiguous ring
+  DeviceBuffer<double> d_ring_G_raw_;         ///< `[K * r, K * r]` persistent raw FP64 Gram
+  std::size_t ring_len_ = 0;
+  std::size_t ring_next_slot_ = 0;
+  std::size_t ring_r_ = 0;
+  std::size_t ring_P_ = 0;
+  std::size_t ring_ld_ = 0;
+  bool ring_packed_ = false;
+  double ring_last_id_w_ = -1.0;
+  double last_step_fs_norm_ = 0.0;
 
   // Universal Progressive FS-Matched Adam-EK-SPRING state (`optim.optimizer = "adam_ekspring"`):
   std::int64_t prog_adam_step_ = 0;

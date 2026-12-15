@@ -42,6 +42,11 @@ enum class SolverType {
 std::vector<double> build_weight_decay_mask(const std::vector<ParamBlockMeta>& blocks,
                                             std::size_t num_params);
 
+/// Build flat parameter-to-block-index map `ids[0..P-1]` in `0 .. blocks.size()`
+/// (`blocks.size()` denotes any uncovered parameters), matching `KfacCurvatureEstimator` ownership.
+std::vector<std::uint32_t> build_param_block_ids(const std::vector<ParamBlockMeta>& blocks,
+                                                 std::size_t num_params);
+
 /// Compute 1-step cubic Newton-Schulz constant-Frobenius-norm sphere-tangent isotropy target
 /// `g_sph_out[0..P-1]` (`preconditioners.py:171-234`).
 /// Guarantees `<g_sph(W), W>_F == 0` identically on every 2D+ active weight matrix!

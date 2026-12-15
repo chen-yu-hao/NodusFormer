@@ -2527,6 +2527,251 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
     REQUIRE_TRUE(st_dl.grad_ema_initialized && st_dl.grad_ema.size() == Pt &&
                      max_abs_diff(st_dl.grad_ema.data(), opt_c.state().grad_ema.data(), Pt) < 1e-11,
                  "Tier-0 GPU/CPU grad_ema parity & download_state check");
+
+    // -------------------------------------------------------------------------
+    // Tier-1 GPU Parity: P1c BF16/FP64 Ring-EK-SPRING (K=4, wrap-around, non-mult-8 P=259)
+    //                    + V2 Block Positive-Part James-Stein + Geodesic Guard
+    // -------------------------------------------------------------------------
+    EkSpringConfig r1_cfg = tcfg;
+    r1_cfg.cov_warmup_steps = 0;
+    r1_cfg.cov_update_every = 100;
+    r1_cfg.eig_update_every = 100;
+    r1_cfg.ring_slots = 4;
+    r1_cfg.ring_decay = 0.85;
+    r1_cfg.ring_reset_fs_norm = 10.0;
+    r1_cfg.use_js_shrinkage = true;
+    r1_cfg.js_ema_decay = 0.90;
+    r1_cfg.js_min_weight = 0.15;
+    r1_cfg.js_tau_int = 1.0;
+
+    std::vector<double> rp_cpu = tp_init;
+    DeviceBuffer<double> d_ra, d_rb, d_rf;
+    d_ra.upload(tp_init.data(), Pt, ctx.stream());
+    d_rb.upload(tp_init.data(), Pt, ctx.stream());
+    d_rf.upload(tp_init.data(), Pt, ctx.stream());
+    std::vector<float> rp_init32 = to_vec_T<float>(tp_init);
+    DeviceBuffer<float> d_r32;
+    d_r32.upload(rp_init32.data(), Pt, ctx.stream());
+
+    EkSpringOptimizer rc_cpu(r1_cfg, tblks, Pt, rp_cpu.data());
+    GpuEkSpringOptimizer<double> rg_a(r1_cfg, tblks, Pt, &ctx, d_ra.data());
+    GpuEkSpringOptimizer<double> rg_b(r1_cfg, tblks, Pt, &ctx, d_rb.data());
+    GpuEkSpringOptimizer<double> rg_f(r1_cfg, tblks, Pt, &ctx, d_rf.data());
+    GpuEkSpringOptimizer<float> rg_32(r1_cfg, tblks, Pt, &ctx, d_r32.data());
+    GpuKfacStats<double> rs64(ctx, tblks, Pt);
+    GpuKfacStats<float> rs32(ctx, tblks, Pt);
+    rs64.zero_batch(ctx);
+    rs32.zero_batch(ctx);
+
+    // Warm up curvature once so eigenbasis stays frozen across all 6 ring steps (tests L=1..4 & wrap!):
+    {
+      core::PCG64 rrng(20261216);
+      core::Tensor<double> X0({B * 2, 6}, false), dY0({B * 2, 8}, false), W0({6, 8}, false);
+      core::Tensor<double> X2({B, 12}, false), dY2({B, 8}, false), W2({12, 8}, false);
+      core::Tensor<double> ae0({B * 2, 3}, false), du0({B * 2, 12}, false), Wq({3, 12}, false);
+      core::Tensor<double> ae1({B * 2, 3}, false), du1({B * 2, 12}, false);
+      core::Tensor<double> d_ss({B, 16}, false), d_jd({B, 10}, false), d_j1({B, 1}, false);
+      rrng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
+      rrng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.3);
+      rrng.fill_normal(W0.data(), W0.size(), 0.0, 0.2);
+      rrng.fill_normal(X2.data(), X2.size(), 0.0, 0.5);
+      rrng.fill_normal(dY2.data(), dY2.size(), 0.0, 0.3);
+      rrng.fill_normal(W2.data(), W2.size(), 0.0, 0.2);
+      rrng.fill_normal(ae0.data(), ae0.size(), 0.0, 0.4);
+      rrng.fill_normal(du0.data(), du0.size(), 0.0, 0.3);
+      rrng.fill_normal(ae1.data(), ae1.size(), 0.0, 0.4);
+      rrng.fill_normal(du1.data(), du1.size(), 0.0, 0.3);
+      rrng.fill_normal(Wq.data(), Wq.size(), 0.0, 0.2);
+      rrng.fill_normal(d_ss.data(), d_ss.size(), 0.0, 0.4);
+      rrng.fill_normal(d_jd.data(), d_jd.size(), 0.0, 0.4);
+      for (std::size_t b = 0; b < B; ++b) d_j1(b, 0) = 15.0 + 0.05 * rrng.normal();
+
+      rc_cpu.estimator().begin_batch();
+      for (std::size_t b = 0; b < B; ++b) {
+        rc_cpu.estimator().accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true,
+                                            dY0.matrix_view().row_slice(2 * b, 2));
+        rc_cpu.estimator().accumulate_diagonal(1, d_ss.matrix_view().row_ptr(b), nullptr, 16);
+        rc_cpu.estimator().accumulate_dense(2, X2.matrix_view().row_slice(b, 1), false,
+                                            dY2.matrix_view().row_slice(b, 1));
+        rc_cpu.estimator().accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2),
+                                                        du0.matrix_view().row_slice(2 * b, 2));
+        rc_cpu.estimator().accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2),
+                                                        du1.matrix_view().row_slice(2 * b, 2));
+        rc_cpu.estimator().accumulate_diagonal(4, d_jd.matrix_view().row_ptr(b), nullptr, 10);
+        rc_cpu.estimator().accumulate_diagonal(5, d_j1.matrix_view().row_ptr(b), nullptr, 1);
+      }
+      rc_cpu.warmup_curvature(B, true);
+
+      auto feed_r = [&](auto& gs, auto tag) {
+        using S = decltype(tag);
+        auto up = [&](const double* ptr, std::size_t sz) {
+          DeviceBuffer<S> buf;
+          const auto v = to_vec_T<S>(std::vector<double>(ptr, ptr + sz));
+          buf.upload(v.data(), sz, ctx.stream());
+          return buf;
+        };
+        auto dX0 = up(X0.data(), X0.size()), ddY0 = up(dY0.data(), dY0.size()), dW0 = up(W0.data(), W0.size());
+        auto dX2 = up(X2.data(), X2.size()), ddY2 = up(dY2.data(), dY2.size()), dW2 = up(W2.data(), W2.size());
+        auto dae0 = up(ae0.data(), ae0.size()), ddu0 = up(du0.data(), du0.size()), dWq = up(Wq.data(), Wq.size());
+        auto dae1 = up(ae1.data(), ae1.size()), ddu1 = up(du1.data(), du1.size());
+        auto ddss = up(d_ss.data(), d_ss.size()), ddjd = up(d_jd.data(), d_jd.size()), ddj1 = up(d_j1.data(), d_j1.size());
+        cuda_linear_vjp_batched<S>(ctx, dX0.matrix_view(B * 2, 6), B, 2, dW0.matrix_view(6, 8),
+                                   ddY0.matrix_view(B * 2, 8), {}, {}, nullptr, false, false,
+                                   gs.dense_A_view(0), gs.dense_G_view(0), true);
+        gs.accumulate_diagonal_from_scores(ctx, 1, ddss.matrix_view(B, 16), true);
+        cuda_linear_vjp_batched<S>(ctx, dX2.matrix_view(B, 12), B, 1, dW2.matrix_view(12, 8),
+                                   ddY2.matrix_view(B, 8), {}, {}, nullptr, false, false,
+                                   gs.dense_A_view(2), gs.dense_G_view(2), false);
+        cuda_linear_vjp_batched<S>(ctx, dae0.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                   ddu0.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                   gs.qmc_atom_A_view(3, 0), gs.qmc_atom_G_view(3, 0), false);
+        cuda_linear_vjp_batched<S>(ctx, dae1.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                   ddu1.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                   gs.qmc_atom_A_view(3, 1), gs.qmc_atom_G_view(3, 1), false);
+        gs.accumulate_diagonal_from_scores(ctx, 4, ddjd.matrix_view(B, 10), true);
+        gs.accumulate_diagonal_from_scores(ctx, 5, ddj1.matrix_view(B, 1), true);
+      };
+      feed_r(rs64, double(0));
+      feed_r(rs32, float(0));
+      const auto rv64 = rs64.views(1.0);
+      const auto rv32 = rs32.views(1.0);
+      rg_a.warmup_curvature(ctx, rv64, true);
+      rg_b.warmup_curvature(ctx, rv64, true);
+      rg_f.warmup_curvature(ctx, rv64, true);
+      rg_32.warmup_curvature(ctx, rv32, true);
+      for (std::size_t bi = 0; bi < tblks.size(); ++bi) {
+        rg_f.curvature().flip_eigenbasis_signs_for_test(ctx, bi, 0xFACEB00CULL + bi);
+      }
+
+      // 6 steps wrapping K=4 (at step 4, ring overwrites slot 0!), plus SWA-style scale_velocity + flush at step 5:
+      for (int s = 0; s < 6; ++s) {
+        std::vector<double> g_s(Pt, 0.0);
+        rrng.fill_normal(g_s.data(), Pt, 0.0, 0.12);
+        // Inject coherent signal into block 2 to exercise mixed JS weights across blocks:
+        for (std::size_t j = tblks[2].offset; j < tblks[2].offset + tblks[2].size; ++j) g_s[j] += 0.35;
+        core::Tensor<double> O_sub({r, Pt}, false);
+        rrng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.35);
+
+        if (s == 5) {
+          rc_cpu.scale_velocity(0.5);
+          rc_cpu.flush_ring();
+          rg_a.scale_velocity(ctx, 0.5);
+          rg_a.flush_ring();
+          rg_b.scale_velocity(ctx, 0.5);
+          rg_b.flush_ring();
+          rg_f.scale_velocity(ctx, 0.5);
+          rg_f.flush_ring();
+          rg_32.scale_velocity(ctx, 0.5);
+          rg_32.flush_ring();
+        }
+
+        const auto sr_cpu = rc_cpu.step_from_subsample(rp_cpu.data(), g_s.data(), O_sub.matrix_view(),
+                                                       {}, B, false, -5.0, 0.8, nullptr, nullptr, nullptr, true);
+        DeviceBuffer<double> dg64, dOa, dOb;
+        dg64.upload(g_s.data(), Pt, ctx.stream());
+        dOa.upload(O_sub.data(), r * Pt, ctx.stream());
+        dOb.upload(O_sub.data(), r * Pt, ctx.stream());
+        const auto sr_a = rg_a.step_from_subsample(ctx, d_ra.data(), dg64.data(), dOa.matrix_view(r, Pt),
+                                                   {}, B, -5.0, 0.8, true);
+        const auto sr_b = rg_b.step_from_subsample(ctx, d_rb.data(), dg64.data(), dOb.matrix_view(r, Pt),
+                                                   {}, B, -5.0, 0.8, true, {}, 0, {}, {}, dOb.matrix_view(r, Pt));
+        const auto sr_f = rg_f.step_from_subsample(ctx, d_rf.data(), dg64.data(), dOa.matrix_view(r, Pt),
+                                                   {}, B, -5.0, 0.8, true);
+
+        const auto g32v = to_vec_T<float>(g_s);
+        const auto O32v = to_vec_T<float>(std::vector<double>(O_sub.data(), O_sub.data() + r * Pt));
+        DeviceBuffer<float> dg32, dO32;
+        dg32.upload(g32v.data(), Pt, ctx.stream());
+        dO32.upload(O32v.data(), r * Pt, ctx.stream());
+        const auto sr_32 = rg_32.step_from_subsample(ctx, d_r32.data(), dg32.data(), dO32.matrix_view(r, Pt),
+                                                     {}, B, -5.0, 0.8, true);
+        REQUIRE_TRUE(std::abs(sr_a.step_norm - sr_cpu.step_norm) < 1e-10 &&
+                         std::abs(sr_b.step_norm - sr_cpu.step_norm) < 1e-10 &&
+                         std::abs(sr_f.step_norm - sr_a.step_norm) < 1e-12 &&
+                         !sr_32.nan_rolled_back && std::isfinite(sr_32.step_norm),
+                     "Tier-1 P1c Ring(K=4)+V2 JS CPU/GPU Path 2A/2B/sign-flip/BF16 step parity");
+      }
+
+      const auto hra = download_as_f64(ctx, d_ra);
+      const auto hrb = download_as_f64(ctx, d_rb);
+      const auto hrf = download_as_f64(ctx, d_rf);
+      const auto hr32 = download_as_f64(ctx, d_r32);
+      const double re_2a = max_abs_diff(rp_cpu.data(), hra.data(), Pt);
+      const double re_2b = max_abs_diff(rp_cpu.data(), hrb.data(), Pt);
+      const double re_fl = max_abs_diff(hra.data(), hrf.data(), Pt);
+      const double re_32 = max_abs_diff(rp_cpu.data(), hr32.data(), Pt);
+      const double ref_move = max_abs_diff(rp_cpu.data(), tp_init.data(), Pt);
+      const double rel_bf16 = re_32 / std::max(ref_move, 1e-12);
+      std::printf("  [EK-SPRING Tier-1 GPU]  Ring(K=4,BF16)+JS(V2): 2A=%.3e | 2B=%.3e | flip=%.3e | bf16_rel=%.3e\n",
+                  re_2a, re_2b, re_fl, rel_bf16);
+      REQUIRE_TRUE(re_2a < 1e-10 && re_2b < 1e-10 && re_fl < 1e-12 && rel_bf16 < 2.0e-2,
+                   "Tier-1 Ring(K=4,BF16)+JS(V2) CPU/GPU/sign-flip/BF16 parity violated");
+
+      // Verify V2 grad_long_ema & js_var_factor download/upload round-trip:
+      const auto rst_dl = rg_a.download_state(ctx);
+      REQUIRE_TRUE(rst_dl.grad_long_ema.size() == Pt &&
+                       std::abs(rst_dl.js_var_factor - rc_cpu.state().js_var_factor) < 1e-14 &&
+                       max_abs_diff(rst_dl.grad_long_ema.data(), rc_cpu.state().grad_long_ema.data(), Pt) < 1e-11,
+                   "Tier-1 GPU/CPU grad_long_ema & js_var_factor parity check");
+
+      // Also verify P1c Ring(K=4) + Geodesic Guard executes cleanly in FP64 (Path 2A/2B) & FP32 BF16:
+      EkSpringConfig rg_cfg = r1_cfg;
+      rg_cfg.use_geodesic = true;
+      rg_cfg.geodesic_warmup_steps = 2;
+      rg_cfg.geodesic_guard.max_defect = 1.0e6;
+      auto eval_quad_r = [&](CudaContext& c, const auto* d_p_in, auto* d_out) {
+        using S = std::remove_const_t<std::remove_pointer_t<decltype(d_p_in)>>;
+        std::vector<S> hp(Pt);
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_p_in, Pt * sizeof(S),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double s1 = 0.0, s2 = 0.0;
+        for (std::size_t j = 0; j < Pt; ++j) {
+          const double x = static_cast<double>(hp[j]);
+          s1 += (0.1 + 0.01 * static_cast<double>(j % 7)) * x;
+          s2 += x * x;
+        }
+        std::vector<S> ho(r);
+        for (std::size_t i = 0; i < r; ++i) {
+          const double w = 0.4 + 0.05 * static_cast<double>(i);
+          ho[i] = static_cast<S>(-50.0 + w * s1 + 0.03 * w * s2);
+        }
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out, ho.data(), r * sizeof(S),
+                                            cudaMemcpyHostToDevice, c.stream()));
+        c.synchronize();
+      };
+      DeviceBuffer<double> d_g64;
+      d_g64.upload(tp_init.data(), Pt, ctx.stream());
+      DeviceBuffer<float> d_g32;
+      d_g32.upload(rp_init32.data(), Pt, ctx.stream());
+      GpuEkSpringOptimizer<double> rgeo64(rg_cfg, tblks, Pt, &ctx, d_g64.data());
+      GpuEkSpringOptimizer<float> rgeo32(rg_cfg, tblks, Pt, &ctx, d_g32.data());
+      rgeo64.warmup_curvature(ctx, rv64, true);
+      rgeo32.warmup_curvature(ctx, rv32, true);
+      for (int s = 0; s < 4; ++s) {
+        std::vector<double> g_s(Pt, 0.0);
+        rrng.fill_normal(g_s.data(), Pt, 0.0, 0.1);
+        core::Tensor<double> O_sub({r, Pt}, false);
+        rrng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.35);
+        DeviceBuffer<double> dg64, dO64;
+        dg64.upload(g_s.data(), Pt, ctx.stream());
+        dO64.upload(O_sub.data(), r * Pt, ctx.stream());
+        const auto s64 = rgeo64.step_from_subsample(
+            ctx, d_g64.data(), dg64.data(), dO64.matrix_view(r, Pt), {}, B, -5.0, 0.8, true, {}, 0,
+            {}, [&](CudaContext& c, const double* dp, double* dout) { eval_quad_r(c, dp, dout); });
+        const auto g32v = to_vec_T<float>(g_s);
+        const auto O32v = to_vec_T<float>(std::vector<double>(O_sub.data(), O_sub.data() + r * Pt));
+        DeviceBuffer<float> dg32, dO32;
+        dg32.upload(g32v.data(), Pt, ctx.stream());
+        dO32.upload(O32v.data(), r * Pt, ctx.stream());
+        const auto s32 = rgeo32.step_from_subsample(
+            ctx, d_g32.data(), dg32.data(), dO32.matrix_view(r, Pt), {}, B, -5.0, 0.8, true, {}, 0,
+            {}, [&](CudaContext& c, const float* dp, float* dout) { eval_quad_r(c, dp, dout); });
+        REQUIRE_TRUE(!s64.nan_rolled_back && std::isfinite(s64.step_norm) &&
+                         !s32.nan_rolled_back && std::isfinite(s32.step_norm),
+                     "Tier-1 Ring(K=4) + Geodesic finite in FP64 and FP32 BF16");
+      }
+    }
   }
 }
 

@@ -145,6 +145,28 @@ std::vector<double> build_weight_decay_mask(const std::vector<ParamBlockMeta>& b
   return mask;
 }
 
+std::vector<std::uint32_t> build_param_block_ids(const std::vector<ParamBlockMeta>& blocks,
+                                                 std::size_t num_params) {
+  const std::uint32_t uncovered = static_cast<std::uint32_t>(blocks.size());
+  std::vector<std::uint32_t> ids(num_params, uncovered);
+  for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+    const ParamBlockMeta& m = blocks[bi];
+    const std::uint32_t bid = static_cast<std::uint32_t>(bi);
+    auto mark = [&](std::size_t off, std::size_t len) {
+      const std::size_t end = std::min(off + len, num_params);
+      for (std::size_t idx = off; idx < end; ++idx) ids[idx] = bid;
+    };
+    if (m.kfac_type == ParamBlockType::DenseKronecker ||
+        m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      mark(m.offset, m.in_dim * m.out_dim);
+      if (m.has_bias) mark(m.bias_offset, m.out_dim);
+    } else {
+      mark(m.offset, m.size);
+    }
+  }
+  return ids;
+}
+
 void build_spherical_isotropy_target(const double* params,
                                      const std::vector<ParamBlockMeta>& blocks,
                                      std::size_t num_params,

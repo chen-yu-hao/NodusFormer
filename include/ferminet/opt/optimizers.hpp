@@ -638,6 +638,17 @@ struct EkSpringConfig {
   double geodesic_max_ratio = 0.5;
   std::int64_t geodesic_warmup_steps = 100;
   RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
+
+  // Multi-step whitened ring buffer (`P1c`: `R = ring_slots * r`, `ring_slots = 1` = legacy single-step):
+  std::size_t ring_slots = 1;
+  double ring_decay = 0.95;
+  double ring_reset_fs_norm = 0.05;
+
+  // Analytical eigenbasis Block Positive-Part James-Stein shrinkage (`V2`):
+  bool use_js_shrinkage = false;
+  double js_ema_decay = 0.995;
+  double js_min_weight = 0.15;
+  double js_tau_int = 1.0;
 };
 
 struct EkSpringState {
@@ -651,6 +662,8 @@ struct EkSpringState {
   double dof_damping = -1.0;           ///< Persistent log-space DOF-budgeted base damping (`<= 0` uninitialized)
   std::vector<double> grad_ema;        ///< `[P]` primal FP64 gradient EMA for `MomentumGainMode::GradEma`
   bool grad_ema_initialized = false;
+  std::vector<double> grad_long_ema;   ///< `[P]` primal FP64 long-window gradient EMA (`use_js_shrinkage`)
+  double js_var_factor = 0.0;          ///< Exact finite-step EMA noise variance factor `sum (1-mu_L)^2 mu_L^{2i}`
   std::vector<double> anchor_params;
 };
 
@@ -695,10 +708,19 @@ class EkSpringOptimizer {
   const EkSpringConfig& config() const noexcept { return cfg_; }
   EkSpringState& state() noexcept { return state_; }
   const EkSpringState& state() const noexcept { return state_; }
+  void flush_ring() noexcept {
+    ring_len_ = 0;
+    ring_next_slot_ = 0;
+    ring_last_id_w_ = -1.0;
+    last_step_fs_norm_ = 0.0;
+  }
   void reset_velocity() noexcept {
     std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0);
     std::fill(state_.grad_ema.begin(), state_.grad_ema.end(), 0.0);
     state_.grad_ema_initialized = false;
+    std::fill(state_.grad_long_ema.begin(), state_.grad_long_ema.end(), 0.0);
+    state_.js_var_factor = 0.0;
+    flush_ring();
   }
   void scale_velocity(double factor) noexcept {
     if (factor <= 0.0) { reset_velocity(); return; }
@@ -706,6 +728,10 @@ class EkSpringOptimizer {
     for (double& v : state_.velocity) v *= factor;
     if (state_.grad_ema_initialized) {
       for (double& g : state_.grad_ema) g *= factor;
+    }
+    if (!state_.grad_long_ema.empty() && state_.js_var_factor > 0.0) {
+      for (double& g : state_.grad_long_ema) g *= factor;
+      state_.js_var_factor *= (factor * factor);
     }
   }
 
@@ -717,10 +743,19 @@ class EkSpringOptimizer {
   EkSpringConfig cfg_;
   KfacCurvatureEstimator estimator_;
   std::vector<double> wd_mask_;
+  std::vector<std::uint32_t> param_block_ids_;
   EkSpringState state_;
   std::vector<KfacCurvatureEstimator> thread_accs_;
   core::Tensor<double> O_re_buf_;
   core::Tensor<double> O_im_buf_;
+  std::vector<double> ring_A_;
+  std::vector<double> ring_G_raw_;
+  std::size_t ring_len_ = 0;
+  std::size_t ring_next_slot_ = 0;
+  std::size_t ring_m_tot_ = 0;
+  std::size_t ring_P_ = 0;
+  double ring_last_id_w_ = -1.0;
+  double last_step_fs_norm_ = 0.0;
 };
 
 /// `proximal_ekspring` alias (`ekspring.py` `ProximalEkSpringOptimizer`).

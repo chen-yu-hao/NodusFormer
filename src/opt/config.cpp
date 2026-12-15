@@ -425,6 +425,28 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (ec.ekfac_ema_decay < 0.0 || ec.ekfac_ema_decay >= 1.0) {
       throw std::invalid_argument("optim.ekspring.ekfac_ema_decay must be in [0, 1)");
     }
+    if (ec.ring_slots < 1) {
+      throw std::invalid_argument("optim.ekspring.ring_slots must be >= 1");
+    }
+    if (!std::isfinite(ec.ring_decay) || ec.ring_decay <= 0.0 || ec.ring_decay > 1.0) {
+      throw std::invalid_argument("optim.ekspring.ring_decay must be in (0, 1]");
+    }
+    if (!std::isfinite(ec.ring_reset_fs_norm) || ec.ring_reset_fs_norm < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ring_reset_fs_norm must be >= 0");
+    }
+    if (ec.ring_slots > 1 && ec.momentum_gain_mode == MomentumGainMode::ResidualCompensated) {
+      throw std::invalid_argument(
+          "optim.ekspring.ring_slots > 1 is not supported with momentum_gain_mode = res_kacz");
+    }
+    if (!std::isfinite(ec.js_ema_decay) || ec.js_ema_decay <= 0.0 || ec.js_ema_decay >= 1.0) {
+      throw std::invalid_argument("optim.ekspring.js_ema_decay must be in (0, 1)");
+    }
+    if (!std::isfinite(ec.js_min_weight) || ec.js_min_weight <= 0.0 || ec.js_min_weight > 1.0) {
+      throw std::invalid_argument("optim.ekspring.js_min_weight must be in (0, 1]");
+    }
+    if (!std::isfinite(ec.js_tau_int) || ec.js_tau_int <= 0.0) {
+      throw std::invalid_argument("optim.ekspring.js_tau_int must be > 0");
+    }
   }
   if (optim.optimizer == "adam_ekspring") {
     const auto& ac = optim.adam_ekspring;
@@ -1510,6 +1532,13 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
     cfg.optim.ekspring.geodesic_guard.min_ess = en ? 0.85 : 0.0;
     cfg.optim.ekspring.geodesic_guard.max_defect = en ? 0.5 : 0.0;
   }
+  else if (key == "optim.ekspring.ring_slots") cfg.optim.ekspring.ring_slots = as_u64();
+  else if (key == "optim.ekspring.ring_decay") cfg.optim.ekspring.ring_decay = as_dbl();
+  else if (key == "optim.ekspring.ring_reset_fs_norm") cfg.optim.ekspring.ring_reset_fs_norm = as_dbl();
+  else if (key == "optim.ekspring.use_js_shrinkage") cfg.optim.ekspring.use_js_shrinkage = as_bool();
+  else if (key == "optim.ekspring.js_ema_decay") cfg.optim.ekspring.js_ema_decay = as_dbl();
+  else if (key == "optim.ekspring.js_min_weight") cfg.optim.ekspring.js_min_weight = as_dbl();
+  else if (key == "optim.ekspring.js_tau_int") cfg.optim.ekspring.js_tau_int = as_dbl();
   else if (key == "optim.adam_ekspring.b1") cfg.optim.adam_ekspring.b1 = as_dbl();
   else if (key == "optim.adam_ekspring.b2") cfg.optim.adam_ekspring.b2 = as_dbl();
   else if (key == "optim.adam_ekspring.eps_rel") cfg.optim.adam_ekspring.eps_rel = as_dbl();
@@ -2020,7 +2049,14 @@ std::string FermiNetConfig::to_json() const {
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
     << ", \"geodesic_guard\": "
     << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
-         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false") << "},\n";
+         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false")
+    << ", \"ring_slots\": " << optim.ekspring.ring_slots
+    << ", \"ring_decay\": " << optim.ekspring.ring_decay
+    << ", \"ring_reset_fs_norm\": " << optim.ekspring.ring_reset_fs_norm
+    << ", \"use_js_shrinkage\": " << (optim.ekspring.use_js_shrinkage ? "true" : "false")
+    << ", \"js_ema_decay\": " << optim.ekspring.js_ema_decay
+    << ", \"js_min_weight\": " << optim.ekspring.js_min_weight
+    << ", \"js_tau_int\": " << optim.ekspring.js_tau_int << "},\n";
   o << "    \"adam_ekspring\": {\"b1\": " << optim.adam_ekspring.b1
     << ", \"b2\": " << optim.adam_ekspring.b2
     << ", \"eps_rel\": " << optim.adam_ekspring.eps_rel

@@ -1473,6 +1473,13 @@ void test_config_checkpoint_and_stats() {
     rcfg.apply_cli_override("optim.ekspring.alpha_min=0.08");
     rcfg.apply_cli_override("optim.ekspring.alpha_decay=0.75");
     rcfg.apply_cli_override("optim.ekspring.alpha_delay=12000");
+    rcfg.apply_cli_override("optim.ekspring.ring_slots=8");
+    rcfg.apply_cli_override("optim.ekspring.ring_decay=0.92");
+    rcfg.apply_cli_override("optim.ekspring.ring_reset_fs_norm=0.04");
+    rcfg.apply_cli_override("optim.ekspring.use_js_shrinkage=true");
+    rcfg.apply_cli_override("optim.ekspring.js_ema_decay=0.99");
+    rcfg.apply_cli_override("optim.ekspring.js_min_weight=0.20");
+    rcfg.apply_cli_override("optim.ekspring.js_tau_int=1.5");
     const auto rcfg3 = FermiNetConfig::from_json(rcfg.to_json());
     REQUIRE_TRUE(rcfg3.optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated &&
                      rcfg3.optim.ekspring.anti_windup_factor == 0.75 &&
@@ -1497,8 +1504,15 @@ void test_config_checkpoint_and_stats() {
                      rcfg3.optim.ekspring.alpha.mode == AlphaScheduleMode::Cosine &&
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_min - 0.08) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_decay - 0.75) < 1e-12 &&
-                     std::abs(rcfg3.optim.ekspring.alpha.alpha_delay - 12000.0) < 1e-12,
-                 "EK-SPRING v2/v3 keys JSON round-trip");
+                     std::abs(rcfg3.optim.ekspring.alpha.alpha_delay - 12000.0) < 1e-12 &&
+                     rcfg3.optim.ekspring.ring_slots == 8 &&
+                     std::abs(rcfg3.optim.ekspring.ring_decay - 0.92) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.ring_reset_fs_norm - 0.04) < 1e-12 &&
+                     rcfg3.optim.ekspring.use_js_shrinkage &&
+                     std::abs(rcfg3.optim.ekspring.js_ema_decay - 0.99) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.js_min_weight - 0.20) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.js_tau_int - 1.5) < 1e-12,
+                 "EK-SPRING v2/v3/Tier-1 keys JSON round-trip");
 
     rcfg.apply_cli_override("optim.ekspring.momentum_gain_mode=res_kacz");
     const auto rcfg4 = FermiNetConfig::from_json(rcfg.to_json());
@@ -1552,6 +1566,38 @@ void test_config_checkpoint_and_stats() {
     bool rejected_ss = false;
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_ss = true; }
     REQUIRE_TRUE(rejected_ss, "validate() must reject step_scale <= 0");
+    bad_v3.optim.ekspring.step_scale = 1.0;
+
+    // P1c Ring & V2 JS validation bounds:
+    bad_v3.optim.ekspring.ring_slots = 0;
+    bool rej_r0 = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_r0 = true; }
+    REQUIRE_TRUE(rej_r0, "validate() must reject ring_slots == 0");
+    bad_v3.optim.ekspring.ring_slots = 4;
+    bad_v3.optim.ekspring.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+    bool rej_rk = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_rk = true; }
+    REQUIRE_TRUE(rej_rk, "validate() must reject ring_slots > 1 with res_kacz");
+    bad_v3.optim.ekspring.momentum_gain_mode = MomentumGainMode::GradEma;
+    bad_v3.optim.ekspring.ring_decay = 0.0;
+    bool rej_rd = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_rd = true; }
+    REQUIRE_TRUE(rej_rd, "validate() must reject ring_decay <= 0");
+    bad_v3.optim.ekspring.ring_decay = 0.95;
+    bad_v3.optim.ekspring.js_ema_decay = 1.0;
+    bool rej_jd = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_jd = true; }
+    REQUIRE_TRUE(rej_jd, "validate() must reject js_ema_decay >= 1");
+    bad_v3.optim.ekspring.js_ema_decay = 0.995;
+    bad_v3.optim.ekspring.js_min_weight = 0.0;
+    bool rej_jw = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_jw = true; }
+    REQUIRE_TRUE(rej_jw, "validate() must reject js_min_weight <= 0");
+    bad_v3.optim.ekspring.js_min_weight = 0.15;
+    bad_v3.optim.ekspring.js_tau_int = 0.0;
+    bool rej_jt = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_jt = true; }
+    REQUIRE_TRUE(rej_jt, "validate() must reject js_tau_int <= 0");
 
     // Streaming `.npy` appender +CsvStatsWriter:
     const std::string npy_stream = tmp_dir + "/energy_matrix.npy";
@@ -2384,6 +2430,229 @@ void test_ekspring_v3_universal() {
     REQUIRE_NEAR(opt_a.state().grad_ema[0], 0.5 * ge0_pre, 1e-15, "scale_velocity scales grad_ema");
     REQUIRE_NEAR(opt_a.state().velocity[0], 0.5 * v0_pre, 1e-15, "scale_velocity scales velocity");
     (void)st0_b;
+  }
+
+  // 5. Phase-2 Tier-1: P1c Multi-Step Weighted Ring-EK-SPRING (exact weighted Woodbury vs dense
+  //    P x P, wrap-around overwrite, cov_warmup_steps flush, sign-flip invariance, & geodesic) +
+  //    V2 Analytical Eigenbasis Block Positive-Part James-Stein (signal vs noise separation)!
+  {
+    const std::size_t P = 25, r = 8;  // intentionally odd P
+    std::vector<ParamBlockMeta> rblks(2);
+    rblks[0].name = "dense";
+    rblks[0].kfac_type = ParamBlockType::DenseKronecker;
+    rblks[0].offset = 0;
+    rblks[0].in_dim = 4;
+    rblks[0].out_dim = 4;
+    rblks[0].size = 16;
+    rblks[1].name = "diag";
+    rblks[1].kfac_type = ParamBlockType::Diagonal;
+    rblks[1].offset = 16;
+    rblks[1].size = 9;
+
+    EkSpringConfig rcfg;
+    rcfg.subsample_size = r;
+    rcfg.alpha = {0.40, AlphaScheduleMode::Fixed, 0.40, 0.0, 10000.0};
+    rcfg.momentum = {0.80, 0.80, 0};
+    rcfg.momentum_gain_mode = MomentumGainMode::GradEma;
+    rcfg.use_ekfac = false;  // constant KFAC M across frozen eigenbasis -> exact dense P x P check!
+    rcfg.use_pi_damping = false;
+    rcfg.damping = {2.0e-3, DampingMode::Fixed, 1e-5, 100.0, 0.0, 10000.0, 1e-3, 0.95, 0.08};
+    rcfg.lr_damping_coscale = 0.0;
+    rcfg.cov_warmup_steps = 0;
+    rcfg.cov_update_every = 100;
+    rcfg.eig_update_every = 100;
+    rcfg.use_geodesic = false;
+    rcfg.use_oos_trust_region = false;
+    rcfg.norm_anneal = {1.0e6, 1.0e6, 10000};
+    rcfg.lr = {1.0e-4, 0.0, 100000.0};
+    rcfg.ring_slots = 4;
+    rcfg.ring_decay = 0.85;
+    rcfg.ring_reset_fs_norm = 10.0;  // keep ring populated across test steps
+
+    EkSpringOptimizer opt_r(rcfg, rblks, P), opt_rf(rcfg, rblks, P);
+    core::PCG64 rng(900123);
+    core::Tensor<double> X0({r, 4}, false), dY0({r, 4}, false);
+    rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
+    rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.4);
+    std::vector<double> ds0(9, 0.6);
+    for (auto* op : {&opt_r, &opt_rf}) {
+      op->estimator().begin_batch();
+      for (std::size_t i = 0; i < r; ++i) {
+        op->estimator().accumulate_dense(0, X0.matrix_view().row_slice(i, 1), false,
+                                         dY0.matrix_view().row_slice(i, 1));
+        op->estimator().accumulate_diagonal(1, ds0.data(), nullptr, 9);
+      }
+      op->warmup_curvature(r, true);
+    }
+    opt_rf.estimator().flip_eigenbasis_signs_for_test(0, 0xDEADBEEFULL);
+
+    // Run 5 steps (wraps past K=4 at step 4!) and compare step 4 against explicit dense P x P solve:
+    std::vector<double> pr(P, 0.0), prf(P, 0.0);
+    std::vector<core::Tensor<double>> O_hist;
+    std::vector<double> g_last(P, 0.0);
+    for (int step = 0; step < 5; ++step) {
+      core::Tensor<double> Os({r, P}, false);
+      rng.fill_normal(Os.data(), Os.size(), 0.0, 0.4);
+      rng.fill_normal(g_last.data(), P, 0.0, 0.1);
+      O_hist.push_back(Os);
+      const auto st_r = opt_r.step_from_subsample(pr.data(), g_last.data(), Os.matrix_view(), {}, r,
+                                                  false, -5.0, 0.2, nullptr, nullptr, nullptr, true);
+      const auto st_rf = opt_rf.step_from_subsample(prf.data(), g_last.data(), Os.matrix_view(), {}, r,
+                                                    false, -5.0, 0.2, nullptr, nullptr, nullptr, true);
+      // Exact weighted Woodbury identity `q_feff == g_bar^T v_raw` at every step (L = 1..4 & wrap):
+      double gdotv = 0.0;
+      for (std::size_t j = 0; j < P; ++j) gdotv += opt_r.state().grad_ema[j] * opt_r.state().velocity[j];
+      REQUIRE_NEAR(st_r.precond_norm_sq, gdotv, 1e-11,
+                   "P1c Ring exact weighted Woodbury q_feff == g_bar^T v_raw");
+      double ferr = 0.0;
+      for (std::size_t j = 0; j < P; ++j) ferr = std::max(ferr, std::abs(pr[j] - prf[j]));
+      REQUIRE_TRUE(ferr < 1e-13 && std::abs(st_r.precond_norm_sq - st_rf.precond_norm_sq) < 1e-13,
+                   "P1c Ring eigenbasis sign-flip invariance across wrap-around");
+    }
+
+    // Explicit dense P x P reference at step 4 (active slots are steps {1, 2, 3, 4} with ages {3, 2, 1, 0}):
+    // H_eig = (1 - alpha) * diag(kfac_diag + lam) + alpha * sum_{a=0..3} w_a * (U_bar_{4-a}^T U_bar_{4-a})
+    std::vector<double> H_eig(P * P, 0.0);
+    for (std::size_t j = 0; j < P; ++j) {
+      H_eig[j * P + j] = (1.0 - 0.40) * (opt_r.state().kfac_diag[j] + 2.0e-3);
+    }
+    double wsum = 0.0;
+    for (int a = 0; a < 4; ++a) wsum += std::pow(0.85, a);
+    for (int a = 0; a < 4; ++a) {
+      const double wa = std::pow(0.85, a) / wsum;
+      const auto& Os = O_hist[4 - a];
+      std::vector<double> mu(P, 0.0);
+      for (std::size_t i = 0; i < r; ++i)
+        for (std::size_t j = 0; j < P; ++j) mu[j] += Os(i, j) / static_cast<double>(r);
+      core::Tensor<double> Ob({r, P}, false), Up({r, P}, false);
+      const double isr = 1.0 / std::sqrt(static_cast<double>(r));
+      for (std::size_t i = 0; i < r; ++i)
+        for (std::size_t j = 0; j < P; ++j) Ob(i, j) = isr * (Os(i, j) - mu[j]);
+      opt_r.estimator().project_batch_to_eigenbasis(Ob.matrix_view(), Up.matrix_view());
+      for (std::size_t i = 0; i < r; ++i)
+        for (std::size_t j = 0; j < P; ++j)
+          for (std::size_t k = 0; k < P; ++k)
+            H_eig[j * P + k] += 0.40 * wa * Up(i, j) * Up(i, k);
+    }
+    // Check `H_eig * (P_k^T v_raw) == P_k^T g_bar` to < 1e-11!
+    std::vector<double> v_eig(P, 0.0), gb_eig(P, 0.0);
+    opt_r.estimator().project_to_eigenbasis(opt_r.state().velocity.data(), v_eig.data());
+    opt_r.estimator().project_to_eigenbasis(opt_r.state().grad_ema.data(), gb_eig.data());
+    double dense_res = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      double hv = 0.0;
+      for (std::size_t k = 0; k < P; ++k) hv += H_eig[j * P + k] * v_eig[k];
+      dense_res = std::max(dense_res, std::abs(hv - gb_eig[j]));
+    }
+    REQUIRE_TRUE(dense_res < 1e-11, "P1c Ring matches explicit dense weighted P x P system after wrap");
+
+    // Verify `t < cov_warmup_steps` flushes ring -> matches `ring_slots == 1` identically!
+    EkSpringConfig wcfg_ring = rcfg;
+    wcfg_ring.cov_warmup_steps = 10;
+    EkSpringConfig wcfg_1 = wcfg_ring;
+    wcfg_1.ring_slots = 1;
+    EkSpringOptimizer ow_ring(wcfg_ring, rblks, P), ow_1(wcfg_1, rblks, P);
+    for (auto* op : {&ow_ring, &ow_1}) {
+      op->estimator().begin_batch();
+      for (std::size_t i = 0; i < r; ++i) {
+        op->estimator().accumulate_dense(0, X0.matrix_view().row_slice(i, 1), false,
+                                         dY0.matrix_view().row_slice(i, 1));
+        op->estimator().accumulate_diagonal(1, ds0.data(), nullptr, 9);
+      }
+      op->warmup_curvature(r, true);
+    }
+    std::vector<double> pwr(P, 0.0), pw1(P, 0.0);
+    for (int s = 0; s < 3; ++s) {
+      ow_ring.step_from_subsample(pwr.data(), g_last.data(), O_hist[s].matrix_view(), {}, r,
+                                  false, -5.0, 0.2, nullptr, nullptr, nullptr, true);
+      ow_1.step_from_subsample(pw1.data(), g_last.data(), O_hist[s].matrix_view(), {}, r,
+                               false, -5.0, 0.2, nullptr, nullptr, nullptr, true);
+    }
+    double warm_err = 0.0;
+    for (std::size_t j = 0; j < P; ++j) warm_err = std::max(warm_err, std::abs(pwr[j] - pw1[j]));
+    REQUIRE_TRUE(warm_err < 1e-14, "P1c Ring must stay L=1 during t < cov_warmup_steps");
+
+    // Verify V2 Analytical Eigenbasis Block Positive-Part James-Stein separates signal vs noise blocks!
+    EkSpringConfig jcfg = rcfg;
+    jcfg.ring_slots = 1;
+    jcfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+    jcfg.momentum = {0.0, 0.0, 0};  // single-step response isolates exact w_b scaling!
+    jcfg.use_js_shrinkage = true;
+    jcfg.js_ema_decay = 0.90;
+    jcfg.js_min_weight = 0.15;
+    jcfg.js_tau_int = 1.0;
+    jcfg.use_ekfac = true;
+    jcfg.ekfac_mode = EkfacMode::Raw;
+    jcfg.alpha = {1.0e-6, AlphaScheduleMode::Fixed, 1.0e-6, 0.0, 10000.0};  // pure diagonal metric M
+    jcfg.damping = {1.0e-4, DampingMode::Fixed, 1e-5, 100.0, 0.0, 10000.0, 1e-3, 0.95, 0.08};
+    EkSpringConfig jcfg_ref = jcfg;
+    jcfg_ref.use_js_shrinkage = false;
+
+    EkSpringOptimizer oj(jcfg, rblks, P), oj_ref(jcfg_ref, rblks, P), oj_fl(jcfg, rblks, P);
+    for (auto* op : {&oj, &oj_ref, &oj_fl}) {
+      op->estimator().begin_batch();
+      for (std::size_t i = 0; i < r; ++i) {
+        op->estimator().accumulate_dense(0, X0.matrix_view().row_slice(i, 1), false,
+                                         dY0.matrix_view().row_slice(i, 1));
+        op->estimator().accumulate_diagonal(1, ds0.data(), nullptr, 9);
+      }
+      op->warmup_curvature(r, true);
+    }
+    oj_fl.estimator().flip_eigenbasis_signs_for_test(0, 0x13579BDFULL);
+
+    // Block 0 (indices 0..15): pure zero-mean VMC noise `g_0 = (1/sqrt(B)) * sqrt(V_clip) * (O_bar^T z)`
+    // matching exact analytical Fisher covariance `Cov(g_0) = (V_clip / B) * F_0`;
+    // Block 1 (indices 16..24): strong coherent signal 10x above noise floor!
+    const double V_clip = 4.0;
+    const std::size_t B_js = 100;
+    const std::size_t r_js = 32;  // > P so O_js^T O_js is full-rank!
+    core::Tensor<double> O_js({r_js, P}, false);
+    rng.fill_normal(O_js.data(), O_js.size(), 0.0, 1.0);
+    // Center columns of O_js and scale by 1/sqrt(r_js) so F_js = O_bar^T O_bar:
+    core::Tensor<double> O_bar_js({r_js, P}, false);
+    const double inv_rjs = 1.0 / static_cast<double>(r_js);
+    const double inv_srjs = std::sqrt(inv_rjs);
+    for (std::size_t j = 0; j < P; ++j) {
+      double m = 0.0;
+      for (std::size_t i = 0; i < r_js; ++i) m += inv_rjs * O_js(i, j);
+      for (std::size_t i = 0; i < r_js; ++i) O_bar_js(i, j) = inv_srjs * (O_js(i, j) - m);
+    }
+    const double vmc_scale = std::sqrt(V_clip / static_cast<double>(B_js));
+    std::vector<double> pj(P, 0.0), pj_ref(P, 0.0), pj_fl(P, 0.0), gj(P, 0.0), z_eps(r_js, 0.0);
+    for (int s = 0; s < 40; ++s) {
+      for (std::size_t i = 0; i < r_js; ++i) z_eps[i] = vmc_scale * rng.normal();
+      std::fill(gj.begin(), gj.end(), 0.0);
+      for (std::size_t i = 0; i < r_js; ++i) {
+        for (std::size_t j = 0; j < P; ++j) gj[j] += O_bar_js(i, j) * z_eps[i];
+      }
+      for (std::size_t j = 16; j < P; ++j) gj[j] += 1.0;  // coherent valley drift on block 1
+      oj.step_from_subsample(pj.data(), gj.data(), O_js.matrix_view(), {}, B_js, false, -5.0,
+                             V_clip, nullptr, nullptr, nullptr, true);
+      oj_ref.step_from_subsample(pj_ref.data(), gj.data(), O_js.matrix_view(), {}, B_js, false,
+                                 -5.0, V_clip, nullptr, nullptr, nullptr, true);
+      oj_fl.step_from_subsample(pj_fl.data(), gj.data(), O_js.matrix_view(), {}, B_js, false, -5.0,
+                                V_clip, nullptr, nullptr, nullptr, true);
+    }
+    // Compare last-step velocity magnitude ratio (shrunk / unshrunk) on noise block 0 vs signal block 1:
+    double n0_js = 0.0, n0_ref = 0.0, n1_js = 0.0, n1_ref = 0.0, fl_js = 0.0;
+    for (std::size_t j = 0; j < 16; ++j) {
+      n0_js += oj.state().velocity[j] * oj.state().velocity[j];
+      n0_ref += oj_ref.state().velocity[j] * oj_ref.state().velocity[j];
+    }
+    for (std::size_t j = 16; j < P; ++j) {
+      n1_js += oj.state().velocity[j] * oj.state().velocity[j];
+      n1_ref += oj_ref.state().velocity[j] * oj_ref.state().velocity[j];
+    }
+    for (std::size_t j = 0; j < P; ++j) fl_js = std::max(fl_js, std::abs(pj[j] - pj_fl[j]));
+    const double ratio_noise = std::sqrt(n0_js / std::max(n0_ref, 1e-30));
+    const double ratio_sig = std::sqrt(n1_js / std::max(n1_ref, 1e-30));
+    REQUIRE_TRUE(ratio_noise < 0.45 && ratio_sig > 0.95 && fl_js < 1e-13,
+                 "V2 JS must shrink pure-noise block (~w_min), preserve signal block (~1.0), and stay sign-flip invariant");
+    const double jvf_pre = oj.state().js_var_factor;
+    const double gl0_pre = oj.state().grad_long_ema[16];
+    oj.scale_velocity(0.5);
+    REQUIRE_NEAR(oj.state().grad_long_ema[16], 0.5 * gl0_pre, 1e-15, "scale_velocity scales grad_long_ema");
+    REQUIRE_NEAR(oj.state().js_var_factor, 0.25 * jvf_pre, 1e-15, "scale_velocity scales js_var_factor by f^2");
   }
 }
 

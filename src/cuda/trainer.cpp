@@ -2741,7 +2741,10 @@ train::TrainStepStats GpuTrainer<T>::step() {
       if (kfac_) kfac_->scale_velocity(ctx_, vd);
       if (spring_) spring_->scale_velocity(ctx_, vd);
       if (kspring_) kspring_->scale_velocity(ctx_, vd);
-      if (ekspring_) ekspring_->scale_velocity(ctx_, vd);
+      if (ekspring_) {
+        ekspring_->scale_velocity(ctx_, vd);
+        ekspring_->flush_ring();
+      }
       sampler_state_.invalidate_cache();
       if (opts_.verbose) {
         std::printf("[trainer] SWA re-anchor at step %lld (avg=%lld, vel_decay=%.2f)\n",
@@ -3324,6 +3327,12 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     if (st.grad_ema_initialized && !st.grad_ema.empty()) {
       put("ekspring_grad_ema", st.grad_ema);
     }
+    if (!st.grad_long_ema.empty() && st.js_var_factor > 0.0) {
+      put("ekspring_grad_long_ema", st.grad_long_ema);
+      core::Tensor<double> jvf({1}, false);
+      jvf[0] = st.js_var_factor;
+      p.opt_tensors["ekspring_js_var_factor"] = std::move(jvf);
+    }
     put("ekspring_kfac_diag", st.kfac_diag);
     put("ekspring_diag_ema", st.ekfac_diag_ema);
     core::Tensor<double> es({1}, false);
@@ -3463,12 +3472,26 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
     } else if (ekspring_) {
       auto st = ekspring_->download_state(ctx_);
       get("ekspring_velocity", st.velocity);
-      if (p.opt_tensors.find("ekspring_grad_ema") != p.opt_tensors.end()) {
-        get("ekspring_grad_ema", st.grad_ema);
-        st.grad_ema_initialized = (st.grad_ema.size() == wf_->num_params());
+      if (auto it_ge = p.opt_tensors.find("ekspring_grad_ema");
+          it_ge != p.opt_tensors.end() && it_ge->second.size() == P) {
+        st.grad_ema.assign(it_ge->second.data(), it_ge->second.data() + P);
+        st.grad_ema_initialized = true;
       } else {
         st.grad_ema.clear();
         st.grad_ema_initialized = false;
+      }
+      if (auto it_gl = p.opt_tensors.find("ekspring_grad_long_ema");
+          it_gl != p.opt_tensors.end() && it_gl->second.size() == P) {
+        st.grad_long_ema.assign(it_gl->second.data(), it_gl->second.data() + P);
+        if (auto it_jvf = p.opt_tensors.find("ekspring_js_var_factor");
+            it_jvf != p.opt_tensors.end() && it_jvf->second.size() == 1) {
+          st.js_var_factor = it_jvf->second[0];
+        } else {
+          st.js_var_factor = 0.0;
+        }
+      } else {
+        st.grad_long_ema.clear();
+        st.js_var_factor = 0.0;
       }
       get("ekspring_kfac_diag", st.kfac_diag);
       get("ekspring_diag_ema", st.ekfac_diag_ema);

@@ -272,29 +272,58 @@ void test_checkpoint_continuity() {
       ct0.optim.ekspring.subsample_size = 16;
       ct0.optim.ekspring.ekfac_max_trace_ratio = 2.5;
       ct0.optim.ekspring.momentum_gain_mode = opt::MomentumGainMode::GradEma;
+      ct0.optim.ekspring.ring_slots = 4;
+      ct0.optim.ekspring.ring_decay = 0.90;
+      ct0.optim.ekspring.cov_warmup_steps = 0;
+      ct0.optim.ekspring.use_js_shrinkage = true;
+      ct0.optim.ekspring.js_ema_decay = 0.95;
+      ct0.optim.ekspring.js_min_weight = 0.15;
       ct0.optim.ekspring.use_geodesic = false;
       ct0.optim.ekspring.use_oos_trust_region = false;
       ct0.sync_subconfigs();
 
       train::Trainer t0a(ct0, quiet_opts(37));
       t0a.burn_in(8);
-      t0a.run(4);  // Triggers SWA re-anchor on step 3 + immediate EMA at step 0!
+      t0a.run(4);  // Triggers SWA re-anchor on step 3 (flushing ring!) + immediate EMA at step 0!
       CHECK(!t0a.ema_params().empty(), "V1 ema_start_step=0 must populate ema_params immediately");
       const std::string t0_path = t0a.save_checkpoint(t0_dir);
       const auto t0_next_a = t0a.step();
+      const auto t0_next2_a = t0a.step();
       auto t0_loaded = opt::load_checkpoint_npz(t0_path, 0, "ekspring");
       CHECK(t0_loaded.payload.opt_tensors.count("ekspring_grad_ema") == 1 &&
+                t0_loaded.payload.opt_tensors.count("ekspring_grad_long_ema") == 1 &&
+                t0_loaded.payload.opt_tensors.count("ekspring_js_var_factor") == 1 &&
                 t0_loaded.payload.extra_tensors.count("ema_params") == 1,
-            "Tier-0 checkpoint must save ekspring_grad_ema and ema_params");
+            "Tier-0/1 checkpoint must save ekspring_grad_ema, ekspring_grad_long_ema, js_var_factor, and ema_params");
 
       auto ct0_r = ct0;
       ct0_r.log.restore_path = t0_dir;
       train::Trainer t0b(ct0_r, quiet_opts(37));
       t0b.initialize();
+      const std::string t0_dir2 = (std::filesystem::temp_directory_path() / "ferminet_e2e_ckpt_t0b").string();
+      std::filesystem::remove_all(t0_dir2);
+      const std::string t0_path2 = t0b.save_checkpoint(t0_dir2);
+      auto t0_re = opt::load_checkpoint_npz(t0_path2, 0, "ekspring");
+      double ge_diff = 0.0, gl_diff = 0.0;
+      const auto& ge1 = t0_loaded.payload.opt_tensors.at("ekspring_grad_ema");
+      const auto& ge2 = t0_re.payload.opt_tensors.at("ekspring_grad_ema");
+      const auto& gl1 = t0_loaded.payload.opt_tensors.at("ekspring_grad_long_ema");
+      const auto& gl2 = t0_re.payload.opt_tensors.at("ekspring_grad_long_ema");
+      for (std::size_t j = 0; j < ge1.size(); ++j) ge_diff = std::max(ge_diff, std::abs(ge1[j] - ge2[j]));
+      for (std::size_t j = 0; j < gl1.size(); ++j) gl_diff = std::max(gl_diff, std::abs(gl1[j] - gl2[j]));
+      const double jvf_diff = std::abs(t0_loaded.payload.opt_tensors.at("ekspring_js_var_factor")[0] -
+                                       t0_re.payload.opt_tensors.at("ekspring_js_var_factor")[0]);
+      CHECK(ge_diff < 1e-14 && gl_diff < 1e-14 && jvf_diff < 1e-14,
+            "Restored fresh Trainer must preserve grad_ema/grad_long_ema/js_var_factor (%.3e, %.3e, %.3e)",
+            ge_diff, gl_diff, jvf_diff);
       const auto t0_next_b = t0b.step();
-      CHECK(t0_next_b.finite && std::abs(t0_next_a.energy - t0_next_b.energy) < 1e-10,
-            "Tier-0 GradEma+ActiveSWA save/restore parity mismatch: %.10f vs %.10f",
+      const auto t0_next2_b = t0b.step();
+      CHECK(t0_next_b.finite && t0_next2_b.finite &&
+                std::abs(t0_next_a.energy - t0_next_b.energy) < 1e-10,
+            "Tier-0/1 GradEma+Ring+JS+ActiveSWA save/restore parity mismatch: %.10f vs %.10f",
             t0_next_a.energy, t0_next_b.energy);
+      (void)t0_next2_a;
+      std::filesystem::remove_all(t0_dir2);
       std::filesystem::remove_all(t0_dir);
     }
   }
