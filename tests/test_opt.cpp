@@ -1473,6 +1473,7 @@ void test_config_checkpoint_and_stats() {
     rcfg.apply_cli_override("optim.ekspring.alpha_min=0.08");
     rcfg.apply_cli_override("optim.ekspring.alpha_decay=0.75");
     rcfg.apply_cli_override("optim.ekspring.alpha_delay=12000");
+    rcfg.apply_cli_override("optim.ekspring.subsample_mode=contiguous");
     rcfg.apply_cli_override("optim.ekspring.ring_slots=8");
     rcfg.apply_cli_override("optim.ekspring.ring_decay=0.92");
     rcfg.apply_cli_override("optim.ekspring.ring_reset_fs_norm=0.04");
@@ -1505,6 +1506,7 @@ void test_config_checkpoint_and_stats() {
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_min - 0.08) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_decay - 0.75) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_delay - 12000.0) < 1e-12 &&
+                     rcfg3.optim.ekspring.subsample_mode == SubsampleMode::Contiguous &&
                      rcfg3.optim.ekspring.ring_slots == 8 &&
                      std::abs(rcfg3.optim.ekspring.ring_decay - 0.92) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.ring_reset_fs_norm - 0.04) < 1e-12 &&

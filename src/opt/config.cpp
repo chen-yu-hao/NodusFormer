@@ -1480,6 +1480,17 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.kspring.disjoint_grad") cfg.optim.kspring.disjoint_grad = as_bool();
   else if (key == "optim.kspring.rnc_order") cfg.optim.kspring.rnc.order = as_int();
   else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
+  else if (key == "optim.ekspring.subsample_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "jittered_stratified" || m == "stratified" || m == "jittered") {
+      cfg.optim.ekspring.subsample_mode = SubsampleMode::JitteredStratified;
+    } else if (m == "contiguous" || m == "disjoint") {
+      cfg.optim.ekspring.subsample_mode = SubsampleMode::Contiguous;
+    } else {
+      throw std::invalid_argument("Unknown optim.ekspring.subsample_mode: " + raw_val);
+    }
+  }
   else if (key == "optim.ekspring.step_scale") cfg.optim.ekspring.step_scale = as_dbl();
   else if (key == "optim.ekspring.lr_damping_coscale") cfg.optim.ekspring.lr_damping_coscale = as_dbl();
   else if (key == "optim.ekspring.damping_noise_floor_scale") cfg.optim.ekspring.damping_noise_floor_scale = as_dbl();
@@ -2002,6 +2013,10 @@ std::string FermiNetConfig::to_json() const {
     << ", \"disjoint_grad\": " << (optim.kspring.disjoint_grad ? "true" : "false")
     << ", \"rnc_order\": " << optim.kspring.rnc.order << "},\n";
   o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
+    << ", \"subsample_mode\": "
+    << json_escape(optim.ekspring.subsample_mode == SubsampleMode::Contiguous
+                       ? "contiguous"
+                       : "jittered_stratified")
     << ", \"step_scale\": " << optim.ekspring.step_scale
     << ", \"lr_damping_coscale\": " << optim.ekspring.lr_damping_coscale
     << ", \"damping_noise_floor_scale\": " << optim.ekspring.damping_noise_floor_scale
