@@ -83,7 +83,8 @@ double clip_local_values(const double* local_values,
                          double* diff_out,
                          const double* normalized_weights,
                          bool use_p95_cap,
-                         double* clipped_out) {
+                         double* clipped_out,
+                         bool use_mad_cap) {
   if (n == 0) return 0.0;
 
   if (clip_scale <= 0.0) {
@@ -104,29 +105,38 @@ double clip_local_values(const double* local_values,
     }
   }
 
+  const bool need_mad = (use_mad_cap && clip_from_median);
+  const bool need_abs = use_p95_cap || need_mad;
   double tv = 0.0;
   std::vector<double> abs_dev;
-  if (use_p95_cap) abs_dev.resize(n);
+  if (need_abs) abs_dev.resize(n);
 
   if (normalized_weights != nullptr) {
     for (std::size_t i = 0; i < n; ++i) {
       const double d = std::abs(local_values[i] - clip_center);
       tv += normalized_weights[i] * d;
-      if (use_p95_cap) abs_dev[i] = d;
+      if (need_abs) abs_dev[i] = d;
     }
   } else {
     for (std::size_t i = 0; i < n; ++i) {
       const double d = std::abs(local_values[i] - clip_center);
       tv += d;
-      if (use_p95_cap) abs_dev[i] = d;
+      if (need_abs) abs_dev[i] = d;
     }
     tv /= static_cast<double>(n);
   }
 
   double width = tv;
   if (use_p95_cap) {
-    const double p95 = exact_quantile(std::move(abs_dev), 0.95);
-    if (p95 > 0.0) width = std::min(tv, 2.0 * p95);
+    std::vector<double> tmp = need_mad ? abs_dev : std::move(abs_dev);
+    const double p95 = exact_quantile(std::move(tmp), 0.95);
+    if (p95 > 0.0) width = std::min(width, 2.0 * p95);
+  }
+  if (need_mad) {
+    // Exact Gaussian ratio E[|X|] / MAD(X) = sqrt(2/pi) / Phi^{-1}(0.75) = 1.1829454593731317
+    constexpr double kMadToTv = 1.1829454593731317;
+    const double mad = exact_quantile(std::move(abs_dev), 0.5);
+    if (mad > 0.0) width = std::min(width, kMadToTv * mad);
   }
 
   const double lo = clip_center - clip_scale * width;
@@ -175,19 +185,20 @@ void clip_local_values_complex(const double* local_re,
                                double& diff_center_im_out,
                                double* diff_re_out,
                                double* diff_im_out,
-                               const double* normalized_weights) {
+                               const double* normalized_weights,
+                               bool use_mad_cap) {
   if (n == 0) {
     diff_center_re_out = diff_center_im_out = 0.0;
     return;
   }
   diff_center_re_out = clip_local_values(
       local_re, n, mean_re, clip_scale, clip_from_median, center_at_clipped_value,
-      diff_re_out, normalized_weights, false, nullptr);
+      diff_re_out, normalized_weights, false, nullptr, use_mad_cap);
 
   if (!clip_from_median || separate_imag_median) {
     diff_center_im_out = clip_local_values(
         local_im, n, mean_im, clip_scale, clip_from_median, center_at_clipped_value,
-        diff_im_out, normalized_weights, false, nullptr);
+        diff_im_out, normalized_weights, false, nullptr, use_mad_cap);
     return;
   }
 
@@ -344,13 +355,14 @@ VmcLossAuxData VmcLossEvaluator::evaluate(const Wavefunction& wf,
   if (!is_complex) {
     aux.clipped_energy_real = clip_local_values(
         aux.local_energy_real.data(), B, mean_re, cfg_.clip_local_energy,
-        cfg_.clip_from_median, cfg_.center_at_clipped_energy, diff_re.data(), w_ptr);
+        cfg_.clip_from_median, cfg_.center_at_clipped_energy, diff_re.data(), w_ptr,
+        false, nullptr, cfg_.use_mad_cap);
   } else {
     clip_local_values_complex(
         aux.local_energy_real.data(), aux.local_energy_imag.data(), B, mean_re, mean_im,
         cfg_.clip_local_energy, cfg_.clip_from_median, cfg_.center_at_clipped_energy,
         false, aux.clipped_energy_real, aux.clipped_energy_imag,
-        diff_re.data(), diff_im.data(), w_ptr);
+        diff_re.data(), diff_im.data(), w_ptr, cfg_.use_mad_cap);
   }
 
   const bool want_grad = (grad_params_out != nullptr) && (P > 0);

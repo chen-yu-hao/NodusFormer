@@ -821,7 +821,8 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
 void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
                                                   const double* kfac_diag,
                                                   EkfacMode mode,
-                                                  double* calibrated_out) const {
+                                                  double* calibrated_out,
+                                                  double max_trace_ratio) const {
   if (num_params_ == 0) return;
   if (mode == EkfacMode::Raw) {
     if (calibrated_out != ekfac_hat) {
@@ -837,7 +838,9 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
   }
 
   // `EkfacMode::TraceMatched`: match per-block trace `tr(ek_tm) == tr(kfac_diag)`,
-  // falling back to `kfac_diag` on `dim <= 1` blocks (e.g. Jastrow) or zero-trace blocks.
+  // falling back to `kfac_diag` on `dim <= 1` blocks when `max_trace_ratio <= 0` (legacy)
+  // or zero-trace blocks. When `max_trace_ratio > 0`, caps `ratio <= max_trace_ratio` and
+  // includes `dim == 1` blocks (e.g. `jastrow/ee_anti`, `jastrow/ee_par`).
   for (std::size_t j = 0; j < num_params_; ++j) {
     calibrated_out[j] = kfac_diag[j];
   }
@@ -848,7 +851,7 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
     const ParamBlockMeta& m = st.meta;
     auto calibrate_ranges = [&](std::size_t o1, std::size_t l1, std::size_t o2, std::size_t l2) {
       const std::size_t dim = l1 + l2;
-      if (dim <= 1) {
+      if (dim == 0 || (dim == 1 && max_trace_ratio <= 0.0)) {
         for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) calibrated_out[o1 + i] = kfac_diag[o1 + i];
         for (std::size_t i = 0; i < l2 && o2 + i < num_params_; ++i) calibrated_out[o2 + i] = kfac_diag[o2 + i];
         return;
@@ -865,7 +868,8 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
       }
       const bool safe = (tr_e > kEpsTr * std::max(tr_k, 1.0));
       if (safe) {
-        const double ratio = tr_k / std::max(tr_e, kEpsDiv);
+        double ratio = tr_k / std::max(tr_e, kEpsDiv);
+        if (max_trace_ratio > 0.0) ratio = std::min(ratio, max_trace_ratio);
         for (std::size_t i = 0; i < l1 && o1 + i < num_params_; ++i) {
           calibrated_out[o1 + i] = ekfac_hat[o1 + i] * ratio;
         }

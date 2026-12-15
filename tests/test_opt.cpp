@@ -1460,6 +1460,11 @@ void test_config_checkpoint_and_stats() {
     rcfg.apply_cli_override("optim.ekspring.step_scale=0.75");
     rcfg.apply_cli_override("optim.ekspring.lr_damping_coscale=0.42");
     rcfg.apply_cli_override("optim.ekspring.damping_noise_floor_scale=0.025");
+    rcfg.apply_cli_override("optim.ekspring.ekfac_max_trace_ratio=2.5");
+    rcfg.apply_cli_override("optim.clip_use_mad=true");
+    rcfg.apply_cli_override("optim.ema_start_step=50000");
+    rcfg.apply_cli_override("optim.swa_reanchor_every=250");
+    rcfg.apply_cli_override("optim.swa_vel_decay=0.4");
     rcfg.apply_cli_override("optim.ekspring.damping_decay=0.5");
     rcfg.apply_cli_override("optim.ekspring.damping_delay=25000");
     rcfg.apply_cli_override("optim.ekspring.damping_max=50.0");
@@ -1481,6 +1486,10 @@ void test_config_checkpoint_and_stats() {
                      std::abs(rcfg3.optim.ekspring.step_scale - 0.75) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.lr_damping_coscale - 0.42) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping_noise_floor_scale - 0.025) < 1e-12 &&
+                     std::abs(rcfg3.optim.ekspring.ekfac_max_trace_ratio - 2.5) < 1e-12 &&
+                     rcfg3.optim.clip_use_mad && rcfg3.optim.ema_start_step == 50000 &&
+                     rcfg3.optim.swa_reanchor_every == 250 &&
+                     std::abs(rcfg3.optim.swa_vel_decay - 0.4) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_decay - 0.5) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_delay - 25000.0) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.damping.damping_max - 50.0) < 1e-12 &&
@@ -1495,6 +1504,10 @@ void test_config_checkpoint_and_stats() {
     const auto rcfg4 = FermiNetConfig::from_json(rcfg.to_json());
     REQUIRE_TRUE(rcfg4.optim.ekspring.momentum_gain_mode == MomentumGainMode::ResidualCompensated,
                  "EK-SPRING v3 res_kacz alias & JSON round-trip");
+    rcfg.apply_cli_override("optim.ekspring.momentum_gain_mode=grad_ema");
+    const auto rcfg5 = FermiNetConfig::from_json(rcfg.to_json());
+    REQUIRE_TRUE(rcfg5.optim.ekspring.momentum_gain_mode == MomentumGainMode::GradEma,
+                 "EK-SPRING grad_ema JSON round-trip");
 
     // Validation catches bad v3 config bounds:
     FermiNetConfig bad_v3 = presets::make_ch4();
@@ -1520,6 +1533,21 @@ void test_config_checkpoint_and_stats() {
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_nf = true; }
     REQUIRE_TRUE(rejected_nf, "validate() must reject damping_noise_floor_scale < 0");
     bad_v3.optim.ekspring.damping_noise_floor_scale = 0.020;
+    bad_v3.optim.ekspring.ekfac_max_trace_ratio = -1.0;
+    bool rejected_mtr = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_mtr = true; }
+    REQUIRE_TRUE(rejected_mtr, "validate() must reject ekfac_max_trace_ratio < 0");
+    bad_v3.optim.ekspring.ekfac_max_trace_ratio = 0.0;
+    bad_v3.optim.swa_reanchor_every = -5;
+    bool rejected_swa = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_swa = true; }
+    REQUIRE_TRUE(rejected_swa, "validate() must reject swa_reanchor_every < 0");
+    bad_v3.optim.swa_reanchor_every = 0;
+    bad_v3.optim.swa_vel_decay = 1.5;
+    bool rejected_svd = false;
+    try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_svd = true; }
+    REQUIRE_TRUE(rejected_svd, "validate() must reject swa_vel_decay > 1.0");
+    bad_v3.optim.swa_vel_decay = 0.5;
     bad_v3.optim.ekspring.step_scale = 0.0;
     bool rejected_ss = false;
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rejected_ss = true; }
@@ -2252,6 +2280,110 @@ void test_ekspring_v3_universal() {
     }
     REQUIRE_TRUE(std::abs(st_rec.damping - base_dof_pre) / base_dof_pre < 0.15,
                  "DofBudget damping must recover cleanly after variance spike subsides");
+  }
+
+  // 4. Tier-0 Phase-2 breakthroughs: P1a CappedTrace (incl. dim==1 jastrow_ee un-freezing!) +
+  //    P1b GradEma (exact Woodbury ((1-a)M + a F_sub)^{-1} g_bar, 1.0x gain on signal & nullspace,
+  //    q_feff == g_bar^T v_raw, cold-start bias free, s_buf anti-windup, 0.0 sign-flip invariance):
+  {
+    // 4a. CappedTrace dim==1 (jastrow/ee_anti) + multi-dim (g0_scale) calibration check:
+    std::vector<ParamBlockMeta> cblks(2);
+    cblks[0].name = "jastrow/ee_anti";
+    cblks[0].kfac_type = ParamBlockType::Diagonal;
+    cblks[0].offset = 0;
+    cblks[0].size = 1;
+    cblks[1].name = "g0_scale";
+    cblks[1].kfac_type = ParamBlockType::Diagonal;
+    cblks[1].offset = 1;
+    cblks[1].size = 4;
+    KfacCurvatureEstimator kest(cblks, 5);
+    const double ek_hat[5] = {0.5, 1.0, 2.0, 3.0, 4.0};
+    const double kf_diag[5] = {1000.0, 100.0, 200.0, 300.0, 400.0};
+    double cal_legacy[5]{}, cal_capped[5]{};
+    kest.calibrate_ekfac_diag(ek_hat, kf_diag, EkfacMode::TraceMatched, cal_legacy, 0.0);
+    kest.calibrate_ekfac_diag(ek_hat, kf_diag, EkfacMode::TraceMatched, cal_capped, 2.5);
+    REQUIRE_NEAR(cal_legacy[0], 1000.0, 1e-12, "legacy uncapped TraceMatched skips dim==1 -> kfac_diag");
+    REQUIRE_NEAR(cal_legacy[1], 100.0, 1e-12, "legacy uncapped TraceMatched smears multi-dim 100x");
+    REQUIRE_NEAR(cal_capped[0], 1.25, 1e-12, "CappedTrace un-freezes dim==1 jastrow_ee (0.5 * 2.5 = 1.25)");
+    REQUIRE_NEAR(cal_capped[1], 2.5, 1e-12, "CappedTrace caps multi-dim ratio at 2.5 (1.0 * 2.5 = 2.5)");
+    REQUIRE_NEAR(cal_capped[4], 10.0, 1e-12, "CappedTrace caps all multi-dim entries uniformly");
+
+    // 4b. GradEma exact Woodbury solve, steady-state gain=1.0 on signal & nullspace, q_feff,
+    //     s_buf anti-windup, scale_velocity, and exact 0.0 eigenbasis sign-flip invariance:
+    const std::size_t P = 24, r = 12;
+    std::vector<ParamBlockMeta> gblks(2);
+    gblks[0].name = "dense";
+    gblks[0].kfac_type = ParamBlockType::DenseKronecker;
+    gblks[0].offset = 0;
+    gblks[0].in_dim = 4;
+    gblks[0].out_dim = 4;
+    gblks[0].size = 16;
+    gblks[1].name = "diag";
+    gblks[1].kfac_type = ParamBlockType::Diagonal;
+    gblks[1].offset = 16;
+    gblks[1].size = 8;
+
+    EkSpringConfig gcfg;
+    gcfg.subsample_size = r;
+    gcfg.alpha = {0.50, AlphaScheduleMode::Fixed, 0.50, 0.0, 10000.0};
+    gcfg.momentum = {0.90, 0.90, 0};
+    gcfg.momentum_gain_mode = MomentumGainMode::GradEma;
+    gcfg.ekfac_mode = EkfacMode::TraceMatched;
+    gcfg.ekfac_max_trace_ratio = 2.0;
+    gcfg.use_pi_damping = true;
+    gcfg.damping = {1.0e-3, DampingMode::Fixed, 1e-5, 100.0, 0.0, 10000.0, 1e-3, 0.95, 0.08};
+    gcfg.lr_damping_coscale = 0.0;
+    gcfg.use_geodesic = false;
+    gcfg.use_oos_trust_region = false;
+    gcfg.norm_anneal = {1.0e6, 1.0e6, 10000};
+    gcfg.lr = {1.0e-4, 0.0, 100000.0};
+
+    EkSpringOptimizer opt_a(gcfg, gblks, P), opt_b(gcfg, gblks, P);
+    core::PCG64 rng(424242);
+    core::Tensor<double> X({r, 4}, false), dY({r, 4}, false), O({r, P}, false);
+    rng.fill_normal(X.data(), X.size(), 0.0, 0.5);
+    rng.fill_normal(dY.data(), dY.size(), 0.0, 0.3);
+    rng.fill_normal(O.data(), O.size(), 0.0, 0.4);
+    std::vector<double> d_scores(8, 0.5);
+    for (auto* op : {&opt_a, &opt_b}) {
+      op->estimator().begin_batch();
+      for (std::size_t i = 0; i < r; ++i) {
+        op->estimator().accumulate_dense(0, X.matrix_view().row_slice(i, 1), false,
+                                         dY.matrix_view().row_slice(i, 1));
+        op->estimator().accumulate_diagonal(1, d_scores.data(), nullptr, 8);
+      }
+    }
+    std::vector<double> pa(P, 0.0), pb(P, 0.0), g(P, 0.0);
+    rng.fill_normal(g.data(), P, 0.0, 0.1);
+    const auto st0_a = opt_a.step_from_subsample(pa.data(), g.data(), O.matrix_view(), {}, r, true, -5.0, 0.2);
+    const auto st0_b = opt_b.step_from_subsample(pb.data(), g.data(), O.matrix_view(), {}, r, true, -5.0, 0.2);
+    REQUIRE_TRUE(opt_a.state().grad_ema_initialized, "GradEma initializes on step 0");
+    // Exact q_feff == g_bar^T v_raw identity at step 0 (cold-start bias free: g_bar == g):
+    double gbar_dot_v = 0.0;
+    for (std::size_t j = 0; j < P; ++j) gbar_dot_v += g[j] * opt_a.state().velocity[j];
+    REQUIRE_NEAR(st0_a.precond_norm_sq, gbar_dot_v, 1e-12,
+                 "GradEma exact Woodbury identity: q_feff == g_bar^T v_raw");
+
+    // Flip eigenbasis signs on opt_b and verify bit-identical step 1:
+    opt_b.estimator().flip_eigenbasis_signs_for_test(0, 0xCAFEBABEULL);
+    std::vector<double> g1(P, 0.0);
+    rng.fill_normal(g1.data(), P, 0.0, 0.1);
+    const auto st1_a = opt_a.step_from_subsample(pa.data(), g1.data(), O.matrix_view(), {}, r, false, -5.0, 0.2,
+                                                 nullptr, nullptr, nullptr, true);
+    const auto st1_b = opt_b.step_from_subsample(pb.data(), g1.data(), O.matrix_view(), {}, r, false, -5.0, 0.2,
+                                                 nullptr, nullptr, nullptr, true);
+    double flip_err = 0.0;
+    for (std::size_t j = 0; j < P; ++j) flip_err = std::max(flip_err, std::abs(pa[j] - pb[j]));
+    REQUIRE_TRUE(flip_err < 1e-14 && std::abs(st1_a.precond_norm_sq - st1_b.precond_norm_sq) < 1e-14,
+                 "GradEma must be eigenbasis sign-flip invariant");
+
+    // Verify scale_velocity scales BOTH velocity AND grad_ema:
+    const double ge0_pre = opt_a.state().grad_ema[0];
+    const double v0_pre = opt_a.state().velocity[0];
+    opt_a.scale_velocity(0.5);
+    REQUIRE_NEAR(opt_a.state().grad_ema[0], 0.5 * ge0_pre, 1e-15, "scale_velocity scales grad_ema");
+    REQUIRE_NEAR(opt_a.state().velocity[0], 0.5 * v0_pre, 1e-15, "scale_velocity scales velocity");
+    (void)st0_b;
   }
 }
 

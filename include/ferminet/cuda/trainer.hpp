@@ -327,6 +327,9 @@ class GpuTrainer {
   mutable std::vector<double> ema_params_;
   bool ema_initialized_ = false;
   mutable bool ema_host_dirty_ = false;
+  DeviceBuffer<double> d_swa_cycle_;    ///< `[P]` VRAM-resident FP64 2nd-half cycle average for Active SWA
+  std::int64_t swa_cycle_step_ = 0;
+  std::int64_t swa_cycle_count_ = 0;
 
   std::int64_t t_ = 0;
   int pending_restore_burn_in_ = 0;

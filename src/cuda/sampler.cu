@@ -3125,6 +3125,7 @@ __global__ void compute_clip_center_and_tv_kernel(std::size_t B,
 __global__ void apply_clip_and_clipped_mean_kernel(std::size_t B,
                                                    double clip_scale,
                                                    bool use_p95_cap,
+                                                   bool use_mad_cap,
                                                    const double* e_f64,
                                                    const double* w_norm,
                                                    const double* clip_center_in,
@@ -3145,6 +3146,15 @@ __global__ void apply_clip_and_clipped_mean_kernel(std::size_t B,
         const double frac = pos - static_cast<double>(lo);
         const double p95 = (1.0 - frac) * sorted_abs_dev[lo].val + frac * sorted_abs_dev[hi].val;
         if (p95 > 0.0) width = fmin(width, 2.0 * p95);
+      }
+      if (use_mad_cap && sorted_abs_dev != nullptr) {
+        // Exact Gaussian ratio E[|X|] / MAD(X) = sqrt(2/pi) / Phi^{-1}(0.75) = 1.1829454593731317
+        const double pos = 0.5 * static_cast<double>(B - 1);
+        const std::size_t lo = static_cast<std::size_t>(floor(pos));
+        const std::size_t hi = static_cast<std::size_t>(ceil(pos));
+        const double frac = pos - static_cast<double>(lo);
+        const double mad = (1.0 - frac) * sorted_abs_dev[lo].val + frac * sorted_abs_dev[hi].val;
+        if (mad > 0.0) width = fmin(width, 1.1829454593731317 * mad);
       }
       const double cc = *clip_center_in;
       const double lo = cc - clip_scale * width;
@@ -3230,7 +3240,9 @@ GpuLossStats GpuLossClipper<T>::clip_and_weight(CudaContext& ctx,
   double* d_w_norm = ctx.arena().alloc<double>(batch_size);
   double* d_e_clip_f64 = ctx.arena().alloc<double>(batch_size);
   DevSortItem* d_sort = ctx.arena().alloc<DevSortItem>(n_pow2);
-  DevSortItem* d_abs_sort = cfg_.use_p95_cap ? ctx.arena().alloc<DevSortItem>(n_pow2) : nullptr;
+  const bool need_mad = (cfg_.use_mad_cap && cfg_.clip_from_median);
+  const bool need_abs_sort = (cfg_.use_p95_cap || need_mad);
+  DevSortItem* d_abs_sort = need_abs_sort ? ctx.arena().alloc<DevSortItem>(n_pow2) : nullptr;
 
   // `[w_sum, mean, var, tv, clip_center, clipped_mean, stats0..5]` = 12 scalars
   double* d_scalars = ctx.arena().alloc_zero<double>(12, ctx.stream());
@@ -3261,12 +3273,12 @@ GpuLossStats GpuLossClipper<T>::clip_and_weight(CudaContext& ctx,
       d_e_f64, d_w_norm, d_w_sum, d_mean, d_sort,
       d_var, d_tv, d_clip_center, d_abs_sort);
 
-  if (cfg_.clip_local_energy > 0.0 && cfg_.use_p95_cap && d_abs_sort != nullptr) {
+  if (cfg_.clip_local_energy > 0.0 && need_abs_sort && d_abs_sort != nullptr) {
     run_device_bitonic_sort(ctx, d_abs_sort, n_pow2);
   }
 
   apply_clip_and_clipped_mean_kernel<<<b_blocks, kThreads, 0, ctx.stream()>>>(
-      batch_size, cfg_.clip_local_energy, cfg_.use_p95_cap,
+      batch_size, cfg_.clip_local_energy, cfg_.use_p95_cap, need_mad,
       d_e_f64, d_w_norm, d_clip_center, d_tv, d_abs_sort,
       d_e_clip_f64, d_clipped_mean);
 

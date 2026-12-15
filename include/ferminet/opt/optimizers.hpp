@@ -236,10 +236,12 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
                                 double* m_cross_out) const;
 
   /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw`).
+  /// When `max_trace_ratio > 0` in `TraceMatched`, caps `tr_k / tr_e <= max_trace_ratio` and includes `dim == 1` blocks.
   void calibrate_ekfac_diag(const double* ekfac_hat,
                             const double* kfac_diag,
                             EkfacMode mode,
-                            double* calibrated_out) const;
+                            double* calibrated_out,
+                            double max_trace_ratio = 0.0) const;
 
   /// Project parameter vector into Kronecker eigenbasis: `u_out = P_k^T * v_in` (`[P]`).
   void project_to_eigenbasis(const double* v_in, double* u_out) const;
@@ -342,6 +344,11 @@ class KfacOptimizer {
   const std::vector<double>& velocities() const noexcept { return velocities_; }
   std::vector<double>& velocities() noexcept { return velocities_; }
   void reset_velocity() noexcept { std::fill(velocities_.begin(), velocities_.end(), 0.0); }
+  void scale_velocity(double factor) noexcept {
+    if (factor <= 0.0) { reset_velocity(); return; }
+    if (factor == 1.0) return;
+    for (double& v : velocities_) v *= factor;
+  }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
 
  private:
@@ -436,6 +443,11 @@ class SpringOptimizer {
   SpringState& state() noexcept { return state_; }
   const SpringState& state() const noexcept { return state_; }
   void reset_velocity() noexcept { std::fill(state_.phi.begin(), state_.phi.end(), 0.0); }
+  void scale_velocity(double factor) noexcept {
+    if (factor <= 0.0) { reset_velocity(); return; }
+    if (factor == 1.0) return;
+    for (double& v : state_.phi) v *= factor;
+  }
 
  private:
   SpringConfig cfg_;
@@ -530,6 +542,11 @@ class KSpringOptimizer {
   KSpringState& state() noexcept { return state_; }
   const KSpringState& state() const noexcept { return state_; }
   void reset_velocity() noexcept { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
+  void scale_velocity(double factor) noexcept {
+    if (factor <= 0.0) { reset_velocity(); return; }
+    if (factor == 1.0) return;
+    for (double& v : state_.velocity) v *= factor;
+  }
 
  private:
   KSpringConfig cfg_;
@@ -555,6 +572,7 @@ enum class MomentumGainMode {
   Ema,                  ///< `1 - mu_gain = 1 - mu_t` (`1/rho` on `ker(A_r)`)
   UnitEma,              ///< `1 - mu_gain = rho_t * (1 - mu_t)` (`s_g = 1 - mu_t`: exact unit gain on `ker(A_r)` & `(1-mu)/(1+mu)` var reduction)
   ResidualCompensated,  ///< Universal v3: `z_in = (mu + c_comp * d_ek) * u_prev + (1 - mu) * g_tilde` (exact `H_DC=1` on both signal & nullspace!)
+  GradEma,              ///< Primal FP64 gradient EMA `g_bar = mu*g_bar + (1-mu)*g` + exact Woodbury `((1-alpha)M + alpha F_sub)^{-1} g_bar`
 };
 
 struct EkSpringConfig {
@@ -593,6 +611,7 @@ struct EkSpringConfig {
     return (t % e) == 0;
   }
   EkfacMode ekfac_mode = EkfacMode::TraceMatched;
+  double ekfac_max_trace_ratio = 0.0;  ///< `> 0`: cap `TraceMatched` ratio `tr_k / tr_e <= c_max` & include `dim == 1` blocks (`0` = legacy uncapped)
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 
@@ -630,6 +649,8 @@ struct EkSpringState {
   AdaptiveVarState adaptive_var{};
   double last_deff = -1.0;             ///< Cached effective DOF `sum_j diag_eig_j / m_j` from previous step (`< 0` uninitialized)
   double dof_damping = -1.0;           ///< Persistent log-space DOF-budgeted base damping (`<= 0` uninitialized)
+  std::vector<double> grad_ema;        ///< `[P]` primal FP64 gradient EMA for `MomentumGainMode::GradEma`
+  bool grad_ema_initialized = false;
   std::vector<double> anchor_params;
 };
 
@@ -674,7 +695,19 @@ class EkSpringOptimizer {
   const EkSpringConfig& config() const noexcept { return cfg_; }
   EkSpringState& state() noexcept { return state_; }
   const EkSpringState& state() const noexcept { return state_; }
-  void reset_velocity() noexcept { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
+  void reset_velocity() noexcept {
+    std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0);
+    std::fill(state_.grad_ema.begin(), state_.grad_ema.end(), 0.0);
+    state_.grad_ema_initialized = false;
+  }
+  void scale_velocity(double factor) noexcept {
+    if (factor <= 0.0) { reset_velocity(); return; }
+    if (factor == 1.0) return;
+    for (double& v : state_.velocity) v *= factor;
+    if (state_.grad_ema_initialized) {
+      for (double& g : state_.grad_ema) g *= factor;
+    }
+  }
 
   /// Frozen-parameter curvature EMA warmup (finalizes accumulated KFAC stats & optionally refreshes
   /// eigenbases without modifying parameters or advancing `state_.step`).

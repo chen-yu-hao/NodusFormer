@@ -341,6 +341,7 @@ struct GpuLossClipConfig {
   bool clip_from_median = true;
   bool center_at_clipped_energy = true;
   bool use_p95_cap = false;
+  bool use_mad_cap = false;
 };
 
 template <typename T>
@@ -351,6 +352,7 @@ class GpuLossClipper {
     cfg_.clip_local_energy = vcfg.clip_local_energy;
     cfg_.clip_from_median = vcfg.clip_from_median;
     cfg_.center_at_clipped_energy = vcfg.center_at_clipped_energy;
+    cfg_.use_mad_cap = vcfg.use_mad_cap;
   }
 
   const GpuLossClipConfig& config() const noexcept { return cfg_; }

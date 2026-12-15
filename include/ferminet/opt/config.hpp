@@ -344,9 +344,13 @@ struct OptimConfig {
   int max_vmap_batch_size = 0;
   double clip_local_energy = 5.0;
   bool clip_median = false;
+  bool clip_use_mad = false;         ///< Cap TV clip width by `1.182945 * MAD` when `clip_median=true` (50% breakdown point)
   bool center_at_clip = true;
   bool reset_if_nan = false;
-  double ema_decay = 0.0;            ///< Second-half evaluation parameter EMA decay in `(0, 1)` (`0` disables)
+  double ema_decay = 0.0;            ///< Evaluation FP64 parameter EMA decay in `(0, 1)` (`0` disables)
+  std::int64_t ema_start_step = -1;  ///< `< 0` legacy `iterations / 2`; `>= 0` start FP64 EMA at `step >= ema_start_step`
+  std::int64_t swa_reanchor_every = 0;  ///< `> 0`: average 2nd half of every K-step cycle in FP64 & snap `params <- anchor`
+  double swa_vel_decay = 0.5;        ///< Velocity / grad_ema multiplier in `[0, 1]` applied on SWA re-anchor snap
   double spin_energy = 0.0;
   int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
 

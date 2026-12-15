@@ -1025,37 +1025,40 @@ void test_gpu_loss_clipper_typed(CudaContext& ctx, double tol, const char* tag) 
 
     for (bool med : {true, false}) {
       for (bool p95 : {false, true}) {
-        for (bool use_w : {false, true}) {
-          GpuLossClipConfig cfg;
-          cfg.clip_local_energy = 5.0;
-          cfg.clip_from_median = med;
-          cfg.center_at_clipped_energy = true;
-          cfg.use_p95_cap = p95;
-          GpuLossClipper<T> clipper(cfg);
+        for (bool mad : {false, true}) {
+          if (mad && !med) continue;
+          for (bool use_w : {false, true}) {
+            GpuLossClipConfig cfg;
+            cfg.clip_local_energy = 5.0;
+            cfg.clip_from_median = med;
+            cfg.center_at_clipped_energy = true;
+            cfg.use_p95_cap = p95;
+            cfg.use_mad_cap = mad;
+            GpuLossClipper<T> clipper(cfg);
 
-          const GpuLossStats gs = clipper.clip_and_weight(
-              ctx, B, d_el.data(), d_gw.data(), d_sp.data(), d_ec.data(),
-              use_w ? d_smc.data() : nullptr);
+            const GpuLossStats gs = clipper.clip_and_weight(
+                ctx, B, d_el.data(), d_gw.data(), d_sp.data(), d_ec.data(),
+                use_w ? d_smc.data() : nullptr);
 
-          const auto h_gw = download_as_f64(ctx, d_gw, B);
-          const auto h_sp = download_as_f64(ctx, d_sp, B);
-          const auto h_ec = download_as_f64(ctx, d_ec, B);
+            const auto h_gw = download_as_f64(ctx, d_gw, B);
+            const auto h_sp = download_as_f64(ctx, d_sp, B);
+            const auto h_ec = download_as_f64(ctx, d_ec, B);
 
-          double cpu_mean = 0.0;
-          for (std::size_t i = 0; i < B; ++i) {
-            const double p = use_w ? w_norm[i] : (1.0 / static_cast<double>(B));
-            cpu_mean += p * el_quant[i];
-          }
-          double cpu_var = 0.0;
-          for (std::size_t i = 0; i < B; ++i) {
-            const double p = use_w ? w_norm[i] : (1.0 / static_cast<double>(B));
-            const double d = el_quant[i] - cpu_mean;
-            cpu_var += p * d * d;
-          }
-          std::vector<double> cpu_diff(B), cpu_clip(B);
-          const double cpu_center = clip_local_values(
-              el_quant.data(), B, cpu_mean, cfg.clip_local_energy, med, true,
-              cpu_diff.data(), use_w ? w_norm.data() : nullptr, p95, cpu_clip.data());
+            double cpu_mean = 0.0;
+            for (std::size_t i = 0; i < B; ++i) {
+              const double p = use_w ? w_norm[i] : (1.0 / static_cast<double>(B));
+              cpu_mean += p * el_quant[i];
+            }
+            double cpu_var = 0.0;
+            for (std::size_t i = 0; i < B; ++i) {
+              const double p = use_w ? w_norm[i] : (1.0 / static_cast<double>(B));
+              const double d = el_quant[i] - cpu_mean;
+              cpu_var += p * d * d;
+            }
+            std::vector<double> cpu_diff(B), cpu_clip(B);
+            const double cpu_center = clip_local_values(
+                el_quant.data(), B, cpu_mean, cfg.clip_local_energy, med, true,
+                cpu_diff.data(), use_w ? w_norm.data() : nullptr, p95, cpu_clip.data(), mad);
 
           double cpu_clip_var = 0.0;
           for (std::size_t i = 0; i < B; ++i) {
@@ -1075,11 +1078,12 @@ void test_gpu_loss_clipper_typed(CudaContext& ctx, double tol, const char* tag) 
             CHECK_CLOSE(h_gw[i], p * cpu_diff[i], tol, "GpuLossClipper grad_weights");
             CHECK_CLOSE(h_sp[i], std::sqrt(p) * cpu_diff[i], tol, "GpuLossClipper spring_eps_bar");
           }
+          }
         }
       }
     }
   }
-  std::printf("  [GpuLossClipper %s B={63,256,4096} median/mean/P95/SMC] PASSED (< %.1e)\n", tag, tol);
+  std::printf("  [GpuLossClipper %s B={63,256,4096} median/mean/P95/MAD/SMC] PASSED (< %.1e)\n", tag, tol);
 }
 
 // =============================================================================

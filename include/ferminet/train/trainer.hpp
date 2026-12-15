@@ -310,6 +310,9 @@ class Trainer {
   double good_var_ema_ = 0.0;
   std::vector<double> ema_params_;
   bool ema_initialized_ = false;
+  std::vector<double> swa_cycle_params_;
+  std::int64_t swa_cycle_step_ = 0;
+  std::int64_t swa_cycle_count_ = 0;
   core::Tensor<double> score_matrix_;  ///< Fused SPRING `[B, P]` (reused, zero per-step allocation)
 
   std::int64_t t_ = 0;

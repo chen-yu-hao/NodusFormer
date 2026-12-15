@@ -1039,7 +1039,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> diag_eig(P, 0.0);
   if (cfg_.use_ekfac) {
     estimator_.calibrate_ekfac_diag(ekfac_hat.data(), state_.kfac_diag.data(),
-                                    cfg_.ekfac_mode, diag_eig.data());
+                                    cfg_.ekfac_mode, diag_eig.data(), cfg_.ekfac_max_trace_ratio);
   } else {
     diag_eig = state_.kfac_diag;
   }
@@ -1093,14 +1093,29 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     core::linalg::scal(P, 0.5, g_eff.data());
   }
 
-  // Trap B: Project `g_eff` and primal-space `v_{k-1}` into whitened eigenbasis:
+  // Optional primal FP64 gradient EMA (`MomentumGainMode::GradEma`):
+  // `g_bar = mu * g_bar + (1 - mu) * g_eff` (cold-start/resume init `g_bar = g_eff`),
+  // solved via exact Woodbury `v_raw = ((1 - alpha_t) M + alpha_t O_r^T O_r)^{-1} g_bar`.
+  const bool use_grad_ema = (cfg_.momentum_gain_mode == MomentumGainMode::GradEma);
+  std::vector<double> g_proj_src = g_eff;
+  if (use_grad_ema) {
+    const bool init_gema = (t == 0) || !state_.grad_ema_initialized || state_.grad_ema.size() != P;
+    if (!init_gema) {
+      for (std::size_t j = 0; j < P; ++j) {
+        g_proj_src[j] = mu_t * state_.grad_ema[j] + (1.0 - mu_t) * g_eff[j];
+      }
+    }
+  }
+
+  // Trap B: Project gradient (or `g_bar`) and primal-space `v_{k-1}` into whitened eigenbasis:
   std::vector<double> g_eig(P, 0.0);
-  estimator_.project_to_eigenbasis(g_eff.data(), g_eig.data());
+  estimator_.project_to_eigenbasis(g_proj_src.data(), g_eig.data());
   std::vector<double> g_tilde(P, 0.0);
   for (std::size_t j = 0; j < P; ++j) g_tilde[j] = g_eig[j] * m_inv_sqrt[j];
 
+  const double mu_rec = use_grad_ema ? 0.0 : mu_t;
   std::vector<double> u_prev(P, 0.0);
-  if (t > 0) {
+  if (t > 0 && (!use_grad_ema || cfg_.use_geodesic)) {
     std::vector<double> v_eig(P, 0.0);
     estimator_.project_to_eigenbasis(state_.velocity.data(), v_eig.data());
     for (std::size_t j = 0; j < P; ++j) u_prev[j] = v_eig[j] * m_sqrt[j];
@@ -1116,7 +1131,9 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   }
 
   double s_g = 1.0 - mu_t;
-  if (!use_res_kacz) {
+  if (use_grad_ema) {
+    s_g = 1.0 / std::max(one_m_alpha, 1.0e-12);
+  } else if (!use_res_kacz) {
     const double c_gain = (cfg_.momentum_gain_mode == MomentumGainMode::UnitEma)
                               ? (rho_t * (1.0 - mu_t))
                               : ((cfg_.momentum_gain_mode == MomentumGainMode::Calibrated)
@@ -1129,7 +1146,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> rhs1(m_tot, 0.0), w1(m_tot, 0.0);
   core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_r.matrix_view(),
                      g_tilde.data(), ar_g.data(), 1.0, 0.0);
-  if (t > 0 && (mu_t != 0.0 || cfg_.use_geodesic)) {
+  if (t > 0 && (mu_rec != 0.0 || cfg_.use_geodesic)) {
     core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_r.matrix_view(),
                        u_prev.data(), ar_uprev.data(), 1.0, 0.0);
   }
@@ -1141,7 +1158,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
                        u_prev_ek.data(), ar_uprev_ek.data(), 1.0, 0.0);
   }
   for (std::size_t i = 0; i < m_tot; ++i) {
-    rhs1[i] = s_g * ar_g[i] + mu_t * ar_uprev[i] + c_comp * ar_uprev_ek[i];
+    rhs1[i] = s_g * ar_g[i] + mu_rec * ar_uprev[i] + c_comp * ar_uprev_ek[i];
   }
   solve_from_factor(gw_factor, rhs1.data(), w1.data());
 
@@ -1152,7 +1169,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> u_k(P, 0.0);
   std::vector<double> u_unwhitened(P, 0.0);
   for (std::size_t j = 0; j < P; ++j) {
-    double uk = mu_t * u_prev[j] + s_g * g_tilde[j] - art_w1[j];
+    double uk = mu_rec * u_prev[j] + s_g * g_tilde[j] - art_w1[j];
     if (!u_prev_ek.empty()) {
       uk += c_comp * u_prev_ek[j];
     }
@@ -1410,6 +1427,13 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     core::linalg::axpy(P, 1.0, delta_theta.data(), params_inout);
     for (std::size_t j = 0; j < P; ++j) {
       state_.velocity[j] = s_buf * v_raw[j];
+    }
+    if (use_grad_ema) {
+      state_.grad_ema.resize(P, 0.0);
+      for (std::size_t j = 0; j < P; ++j) {
+        state_.grad_ema[j] = s_buf * g_proj_src[j];
+      }
+      state_.grad_ema_initialized = true;
     }
     state_.last_deff = cur_deff;
     if (cfg_.damping.mode == DampingMode::DofBudget) {

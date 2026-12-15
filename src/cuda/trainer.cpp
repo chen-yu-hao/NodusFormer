@@ -989,6 +989,7 @@ void GpuTrainer<T>::build_sampler_and_loss() {
   GpuLossClipConfig lcfg;
   lcfg.clip_local_energy = cfg_.optim.clip_local_energy;
   lcfg.clip_from_median = cfg_.optim.clip_median;
+  lcfg.use_mad_cap = cfg_.optim.clip_use_mad;
   lcfg.center_at_clipped_energy = cfg_.optim.center_at_clip;
   clipper_ = std::make_unique<GpuLossClipper<T>>(lcfg);
   if (spinor_wf_) {
@@ -1834,6 +1835,8 @@ void GpuTrainer<T>::rollback_to_good_snapshot(const char* reason) {
     ema_host_dirty_ = false;
     ema_params_.clear();
   }
+  swa_cycle_step_ = 0;
+  swa_cycle_count_ = 0;
   reset_optimizer_velocity();
   sampler_state_.invalidate_cache();
   sampler_state_.momentum_valid = false;
@@ -2709,8 +2712,9 @@ train::TrainStepStats GpuTrainer<T>::step() {
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
 
-  if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 &&
-      t_ >= cfg_.optim.iterations / 2 && P > 0) {
+  const std::int64_t ema_start =
+      (cfg_.optim.ema_start_step >= 0) ? cfg_.optim.ema_start_step : (cfg_.optim.iterations / 2);
+  if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 && t_ >= ema_start && P > 0) {
     const bool init_ema = (!ema_initialized_ || d_ema_params_.size() != P);
     if (init_ema) d_ema_params_.resize(P, false, ctx_.stream());
     detail::update_ema_params_f64_cuda<T>(ctx_, P, cfg_.optim.ema_decay, wf_->d_params(),
@@ -2718,6 +2722,34 @@ train::TrainStepStats GpuTrainer<T>::step() {
     ema_initialized_ = true;
     ema_host_dirty_ = true;
     st.ema_energy = st.ewmean;
+  }
+  if (st.finite && !rolled_back && cfg_.optim.swa_reanchor_every > 0 && P > 0) {
+    const std::int64_t K = cfg_.optim.swa_reanchor_every;
+    ++swa_cycle_step_;
+    if (swa_cycle_step_ > K / 2) {
+      ++swa_cycle_count_;
+      const bool init_cyc = (swa_cycle_count_ == 1 || d_swa_cycle_.size() != P);
+      if (d_swa_cycle_.size() != P) d_swa_cycle_.resize(P, false, ctx_.stream());
+      if (init_cyc) swa_cycle_count_ = 1;
+      const double keep_w = 1.0 - 1.0 / static_cast<double>(swa_cycle_count_);
+      detail::update_ema_params_f64_cuda<T>(ctx_, P, keep_w, wf_->d_params(),
+                                            d_swa_cycle_.data(), init_cyc);
+    }
+    if (swa_cycle_step_ >= K && swa_cycle_count_ > 0 && d_swa_cycle_.size() == P) {
+      detail::cast_f64_to_t_cuda<T>(ctx_, P, d_swa_cycle_.data(), wf_->d_params());
+      const double vd = cfg_.optim.swa_vel_decay;
+      if (kfac_) kfac_->scale_velocity(ctx_, vd);
+      if (spring_) spring_->scale_velocity(ctx_, vd);
+      if (kspring_) kspring_->scale_velocity(ctx_, vd);
+      if (ekspring_) ekspring_->scale_velocity(ctx_, vd);
+      sampler_state_.invalidate_cache();
+      if (opts_.verbose) {
+        std::printf("[trainer] SWA re-anchor at step %lld (avg=%lld, vel_decay=%.2f)\n",
+                    static_cast<long long>(t_), static_cast<long long>(swa_cycle_count_), vd);
+      }
+      swa_cycle_step_ = 0;
+      swa_cycle_count_ = 0;
+    }
   }
 
   evaluate_relativistic_observables_gpu(step_idx, grad_cached, st);
@@ -3289,6 +3321,9 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
   } else if (ekspring_) {
     const auto st = ekspring_->download_state(ctx_);
     put("ekspring_velocity", st.velocity);
+    if (st.grad_ema_initialized && !st.grad_ema.empty()) {
+      put("ekspring_grad_ema", st.grad_ema);
+    }
     put("ekspring_kfac_diag", st.kfac_diag);
     put("ekspring_diag_ema", st.ekfac_diag_ema);
     core::Tensor<double> es({1}, false);
@@ -3381,6 +3416,8 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   has_good_ema_snapshot_ = false;
   last_good_step_ = -1;
   good_var_ema_ = 0.0;
+  swa_cycle_step_ = 0;
+  swa_cycle_count_ = 0;
   t_ = r.t_init;
 
   if (r.opt_state_compatible) {
@@ -3426,6 +3463,13 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
     } else if (ekspring_) {
       auto st = ekspring_->download_state(ctx_);
       get("ekspring_velocity", st.velocity);
+      if (p.opt_tensors.find("ekspring_grad_ema") != p.opt_tensors.end()) {
+        get("ekspring_grad_ema", st.grad_ema);
+        st.grad_ema_initialized = (st.grad_ema.size() == wf_->num_params());
+      } else {
+        st.grad_ema.clear();
+        st.grad_ema_initialized = false;
+      }
       get("ekspring_kfac_diag", st.kfac_diag);
       get("ekspring_diag_ema", st.ekfac_diag_ema);
       if (auto it = p.opt_tensors.find("ekspring_ekfac_step");

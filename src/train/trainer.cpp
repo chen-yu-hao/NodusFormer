@@ -1896,7 +1896,8 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     double c_re = 0.0, c_im = 0.0;
     vmc::clip_local_values_complex(
         el_re_.data(), el_im_.data(), B, mean_re, mean_im, oc.clip_local_energy, oc.clip_median,
-        oc.center_at_clip, false, c_re, c_im, diff_re.data(), diff_im.data(), smc_weights);
+        oc.center_at_clip, false, c_re, c_im, diff_re.data(), diff_im.data(), smc_weights,
+        oc.clip_use_mad);
 
     const int nthr = (opts_.num_threads > 0) ? opts_.num_threads : core::max_threads();
     std::vector<std::vector<double>> tl_g(static_cast<std::size_t>(nthr), std::vector<double>(P, 0.0));
@@ -2227,6 +2228,8 @@ TrainStepStats Trainer::step() {
         if (optb_->kspring) optb_->kspring->reset_velocity();
         if (optb_->ekspring) optb_->ekspring->reset_velocity();
       }
+      swa_cycle_step_ = 0;
+      swa_cycle_count_ = 0;
       if (opts_.verbose) {
         std::printf("[trainer] rollback at step %lld -> snapshot step %lld (velocity reset)\n",
                     static_cast<long long>(t_), static_cast<long long>(last_good_step_));
@@ -2250,8 +2253,11 @@ TrainStepStats Trainer::step() {
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
 
-  // Optional second-half evaluation parameter EMA (`optim.ema_decay` in `(0, 1)`):
-  if (cfg_.optim.ema_decay > 0.0 && t_ >= cfg_.optim.iterations / 2) {
+  // Optional evaluation parameter EMA (`optim.ema_decay` in `(0, 1)`, starting at `ema_start_step`
+  // or legacy `iterations / 2`) + Active SWA periodic re-anchoring (`optim.swa_reanchor_every > 0`):
+  const std::int64_t ema_start =
+      (cfg_.optim.ema_start_step >= 0) ? cfg_.optim.ema_start_step : (cfg_.optim.iterations / 2);
+  if (st.finite && cfg_.optim.ema_decay > 0.0 && t_ >= ema_start) {
     const std::size_t P = wf_->num_params();
     wf_->get_params(theta_.data());
     if (!ema_initialized_ || ema_params_.size() != P) {
@@ -2264,6 +2270,41 @@ TrainStepStats Trainer::step() {
       }
     }
     st.ema_energy = st.ewmean;
+  }
+  if (st.finite && cfg_.optim.swa_reanchor_every > 0 && wf_->num_params() > 0) {
+    const std::size_t P = wf_->num_params();
+    const std::int64_t K = cfg_.optim.swa_reanchor_every;
+    ++swa_cycle_step_;
+    if (swa_cycle_step_ > K / 2) {
+      wf_->get_params(theta_.data());
+      ++swa_cycle_count_;
+      if (swa_cycle_count_ == 1 || swa_cycle_params_.size() != P) {
+        swa_cycle_params_ = theta_;
+        swa_cycle_count_ = 1;
+      } else {
+        const double inv_n = 1.0 / static_cast<double>(swa_cycle_count_);
+        for (std::size_t j = 0; j < P; ++j) {
+          swa_cycle_params_[j] += (theta_[j] - swa_cycle_params_[j]) * inv_n;
+        }
+      }
+    }
+    if (swa_cycle_step_ >= K && swa_cycle_count_ > 0 && swa_cycle_params_.size() == P) {
+      wf_->set_params(swa_cycle_params_.data());
+      theta_ = swa_cycle_params_;
+      const double vd = cfg_.optim.swa_vel_decay;
+      if (optb_) {
+        if (optb_->kfac) optb_->kfac->scale_velocity(vd);
+        if (optb_->spring) optb_->spring->scale_velocity(vd);
+        if (optb_->kspring) optb_->kspring->scale_velocity(vd);
+        if (optb_->ekspring) optb_->ekspring->scale_velocity(vd);
+      }
+      if (opts_.verbose) {
+        std::printf("[trainer] SWA re-anchor at step %lld (avg=%lld, vel_decay=%.2f)\n",
+                    static_cast<long long>(t_), static_cast<long long>(swa_cycle_count_), vd);
+      }
+      swa_cycle_step_ = 0;
+      swa_cycle_count_ = 0;
+    }
   }
 
   if (cfg_.observables.s2 && cfg_.system.states == 0) {
@@ -2553,6 +2594,9 @@ opt::CheckpointPayload Trainer::make_checkpoint_payload() const {
     if (optb_->ekspring) {
       const auto& st = optb_->ekspring->state();
       put("ekspring_velocity", st.velocity);
+      if (st.grad_ema_initialized && !st.grad_ema.empty()) {
+        put("ekspring_grad_ema", st.grad_ema);
+      }
       put("ekspring_kfac_diag", st.kfac_diag);
       put("ekspring_diag_ema", st.ekfac_diag_ema);
       core::Tensor<double> es({1}, false);
@@ -2613,6 +2657,8 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
     ema_params_.assign(it_ema->second.data(), it_ema->second.data() + it_ema->second.size());
     ema_initialized_ = true;
   }
+  swa_cycle_step_ = 0;
+  swa_cycle_count_ = 0;
   legacy_width_ = p.mcmc_width;
   sampler_state_.width = p.mcmc_width;
   has_good_snapshot_ = false;
@@ -2642,6 +2688,13 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
     if (optb_->ekspring) {
       auto& st = optb_->ekspring->state();
       get("ekspring_velocity", st.velocity);
+      if (p.opt_tensors.find("ekspring_grad_ema") != p.opt_tensors.end()) {
+        get("ekspring_grad_ema", st.grad_ema);
+        st.grad_ema_initialized = (st.grad_ema.size() == wf_->num_params());
+      } else {
+        st.grad_ema.clear();
+        st.grad_ema_initialized = false;
+      }
       get("ekspring_kfac_diag", st.kfac_diag);
       get("ekspring_diag_ema", st.ekfac_diag_ema);
       if (auto it = p.opt_tensors.find("ekspring_ekfac_step");

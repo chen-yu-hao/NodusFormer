@@ -35,7 +35,8 @@ double clip_local_values(const double* local_values,
                          double* diff_out,
                          const double* normalized_weights = nullptr,
                          bool use_p95_cap = false,
-                         double* clipped_out = nullptr);
+                         double* clipped_out = nullptr,
+                         bool use_mad_cap = false);
 
 /// Complex local value clipping supporting both `loss.py` (`separate_imag_median = false`:
 /// `clip_center = median(Re(v)) + 0i` when `clip_from_median = true`) and `spring.py`
@@ -53,7 +54,8 @@ void clip_local_values_complex(const double* local_re,
                                double& diff_center_im_out,
                                double* diff_re_out,
                                double* diff_im_out,
-                               const double* normalized_weights = nullptr);
+                               const double* normalized_weights = nullptr,
+                               bool use_mad_cap = false);
 
 // =============================================================================
 // 2. Decoupled Local Energy Callback Signatures
@@ -97,6 +99,7 @@ using StateSpecificLocalEnergyFn = std::function<void(core::ConstMatrixView X_st
 struct VmcLossConfig {
   double clip_local_energy = 5.0;  ///< `<= 0` disables clipping
   bool clip_from_median = true;
+  bool use_mad_cap = false;
   bool center_at_clipped_energy = true;
 };
 

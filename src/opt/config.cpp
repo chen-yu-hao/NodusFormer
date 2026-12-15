@@ -413,6 +413,9 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (ec.damping_noise_floor_scale < 0.0) {
       throw std::invalid_argument("optim.ekspring.damping_noise_floor_scale must be >= 0");
     }
+    if (ec.ekfac_max_trace_ratio < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ekfac_max_trace_ratio must be >= 0");
+    }
     if (ec.kaczmarz_comp_cap < 0.0 || ec.kaczmarz_comp_cap >= 1.0) {
       throw std::invalid_argument("optim.ekspring.kaczmarz_comp_cap must be in [0, 1)");
     }
@@ -687,6 +690,12 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (optim.ema_decay < 0.0 || optim.ema_decay >= 1.0) {
     throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
+  }
+  if (optim.swa_reanchor_every < 0) {
+    throw std::invalid_argument("optim.swa_reanchor_every must be >= 0");
+  }
+  if (optim.swa_vel_decay < 0.0 || optim.swa_vel_decay > 1.0) {
+    throw std::invalid_argument("optim.swa_vel_decay must be in [0.0, 1.0]");
   }
 
   // Core-hole projector validation (`optim.core_hole`):
@@ -1406,9 +1415,13 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.optimizer") cfg.optim.optimizer = raw_val;
   else if (key == "optim.clip_local_energy") cfg.optim.clip_local_energy = as_dbl();
   else if (key == "optim.clip_median") cfg.optim.clip_median = as_bool();
+  else if (key == "optim.clip_use_mad") cfg.optim.clip_use_mad = as_bool();
   else if (key == "optim.center_at_clip") cfg.optim.center_at_clip = as_bool();
   else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
   else if (key == "optim.ema_decay") cfg.optim.ema_decay = as_dbl();
+  else if (key == "optim.ema_start_step") cfg.optim.ema_start_step = as_i64();
+  else if (key == "optim.swa_reanchor_every") cfg.optim.swa_reanchor_every = as_i64();
+  else if (key == "optim.swa_vel_decay") cfg.optim.swa_vel_decay = as_dbl();
   else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
   else if (key == "optim.restore_warmup_steps") cfg.optim.restore_warmup_steps = as_int();
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
@@ -1467,6 +1480,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.cov_warmup_steps") cfg.optim.ekspring.cov_warmup_steps = as_int();
   else if (key == "optim.ekspring.use_ekfac") cfg.optim.ekspring.use_ekfac = as_bool();
   else if (key == "optim.ekspring.ekfac_mode") cfg.optim.ekspring.ekfac_mode = parse_ekfac_mode(raw_val);
+  else if (key == "optim.ekspring.ekfac_max_trace_ratio") cfg.optim.ekspring.ekfac_max_trace_ratio = as_dbl();
   else if (key == "optim.ekspring.use_pi_damping") cfg.optim.ekspring.use_pi_damping = as_bool();
   else if (key == "optim.ekspring.use_oos_trust_region") cfg.optim.ekspring.use_oos_trust_region = as_bool();
   else if (key == "optim.ekspring.oos_subsample_size") cfg.optim.ekspring.oos_subsample_size = as_u64();
@@ -1486,6 +1500,8 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
     else if (m == "ema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Ema;
     else if (m == "residual_compensated" || m == "res_kacz") {
       cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+    } else if (m == "grad_ema" || m == "gradema") {
+      cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::GradEma;
     } else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
   }
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
@@ -1921,9 +1937,13 @@ std::string FermiNetConfig::to_json() const {
     << ", \"optimizer\": " << json_escape(optim.optimizer)
     << ", \"clip_local_energy\": " << optim.clip_local_energy
     << ", \"clip_median\": " << (optim.clip_median ? "true" : "false")
+    << ", \"clip_use_mad\": " << (optim.clip_use_mad ? "true" : "false")
     << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
     << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
     << ", \"ema_decay\": " << optim.ema_decay
+    << ", \"ema_start_step\": " << optim.ema_start_step
+    << ", \"swa_reanchor_every\": " << optim.swa_reanchor_every
+    << ", \"swa_vel_decay\": " << optim.swa_vel_decay
     << ", \"spin_energy\": " << optim.spin_energy
     << ", \"restore_warmup_steps\": " << optim.restore_warmup_steps << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
@@ -1972,6 +1992,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"ekfac_ema_decay\": " << optim.ekspring.ekfac_ema_decay
     << ", \"use_ekfac\": " << (optim.ekspring.use_ekfac ? "true" : "false")
     << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.ekspring.ekfac_mode))
+    << ", \"ekfac_max_trace_ratio\": " << optim.ekspring.ekfac_max_trace_ratio
     << ", \"use_pi_damping\": " << (optim.ekspring.use_pi_damping ? "true" : "false")
     << ", \"use_oos_trust_region\": " << (optim.ekspring.use_oos_trust_region ? "true" : "false")
     << ", \"oos_subsample_size\": " << optim.ekspring.oos_subsample_size
@@ -1983,13 +2004,15 @@ std::string FermiNetConfig::to_json() const {
     << ", \"momentum_init\": " << optim.ekspring.momentum.mu_init
     << ", \"momentum_warmup\": " << optim.ekspring.momentum.warmup_steps
     << ", \"momentum_gain_mode\": "
-    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::ResidualCompensated
-                       ? "residual_compensated"
-                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
-                              ? "unit_ema"
-                              : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
-                                     ? "calibrated"
-                                     : "ema")))
+    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::GradEma
+                       ? "grad_ema"
+                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::ResidualCompensated
+                              ? "residual_compensated"
+                              : (optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
+                                     ? "unit_ema"
+                                     : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
+                                            ? "calibrated"
+                                            : "ema"))))
     << ", \"anti_windup_factor\": " << optim.ekspring.anti_windup_factor
     << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
     << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min

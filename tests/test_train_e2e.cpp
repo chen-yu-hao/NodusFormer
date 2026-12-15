@@ -240,6 +240,63 @@ void test_checkpoint_continuity() {
     CHECK(v2_next.finite && ekc.current_step() == 6, "Legacy v2 checkpoint restore into v3 failed");
     std::filesystem::remove_all(v3_dir);
     std::filesystem::remove_all(v2_dir);
+
+    // Tier-0 Phase-2 V3 (Median + 1.182945*MAD clip breakdown point) + V1 (Active SWA + ema_start_step=0)
+    // + P1b (GradEma ckpt save/restore parity):
+    {
+      std::vector<double> el(64, 0.0);
+      for (std::size_t i = 0; i < 63; ++i) el[i] = -10.0 + 0.1 * (static_cast<double>(i) - 31.0) / 31.0;
+      el[63] = 10000.0;  // Single catastrophic nodal outlier!
+      double mean_e = 0.0;
+      for (double v : el) mean_e += v;
+      mean_e /= 64.0;
+      std::vector<double> d_tv(64), c_tv(64), d_mad(64), c_mad(64);
+      (void)vmc::clip_local_values(el.data(), 64, mean_e, 5.0, true, true, d_tv.data(), nullptr, false, c_tv.data(), false);
+      (void)vmc::clip_local_values(el.data(), 64, mean_e, 5.0, true, true, d_mad.data(), nullptr, false, c_mad.data(), true);
+      double sum_dmad = 0.0;
+      for (double v : d_mad) sum_dmad += v;
+      CHECK(c_tv[63] > 500.0 && c_mad[63] < -9.5 && std::abs(sum_dmad) < 1e-12,
+            "V3 MAD clip must clamp 1e4 outlier (c_tv=%.2f, c_mad=%.4f, sum_d=%.2e)",
+            c_tv[63], c_mad[63], sum_dmad);
+
+      const std::string t0_dir = (std::filesystem::temp_directory_path() / "ferminet_e2e_ckpt_t0").string();
+      std::filesystem::remove_all(t0_dir);
+      auto ct0 = small_config("he", 64, "ekspring");
+      ct0.optim.lr = {0.02, 1.0, 1000.0};
+      ct0.optim.clip_median = true;
+      ct0.optim.clip_use_mad = true;
+      ct0.optim.ema_decay = 0.9;
+      ct0.optim.ema_start_step = 0;
+      ct0.optim.swa_reanchor_every = 4;
+      ct0.optim.swa_vel_decay = 0.5;
+      ct0.optim.ekspring.subsample_size = 16;
+      ct0.optim.ekspring.ekfac_max_trace_ratio = 2.5;
+      ct0.optim.ekspring.momentum_gain_mode = opt::MomentumGainMode::GradEma;
+      ct0.optim.ekspring.use_geodesic = false;
+      ct0.optim.ekspring.use_oos_trust_region = false;
+      ct0.sync_subconfigs();
+
+      train::Trainer t0a(ct0, quiet_opts(37));
+      t0a.burn_in(8);
+      t0a.run(4);  // Triggers SWA re-anchor on step 3 + immediate EMA at step 0!
+      CHECK(!t0a.ema_params().empty(), "V1 ema_start_step=0 must populate ema_params immediately");
+      const std::string t0_path = t0a.save_checkpoint(t0_dir);
+      const auto t0_next_a = t0a.step();
+      auto t0_loaded = opt::load_checkpoint_npz(t0_path, 0, "ekspring");
+      CHECK(t0_loaded.payload.opt_tensors.count("ekspring_grad_ema") == 1 &&
+                t0_loaded.payload.extra_tensors.count("ema_params") == 1,
+            "Tier-0 checkpoint must save ekspring_grad_ema and ema_params");
+
+      auto ct0_r = ct0;
+      ct0_r.log.restore_path = t0_dir;
+      train::Trainer t0b(ct0_r, quiet_opts(37));
+      t0b.initialize();
+      const auto t0_next_b = t0b.step();
+      CHECK(t0_next_b.finite && std::abs(t0_next_a.energy - t0_next_b.energy) < 1e-10,
+            "Tier-0 GradEma+ActiveSWA save/restore parity mismatch: %.10f vs %.10f",
+            t0_next_a.energy, t0_next_b.energy);
+      std::filesystem::remove_all(t0_dir);
+    }
   }
 
   // Verify `reset_if_nan` refreshes healthy snapshots beyond step 0 (does not rewind to step 0!):

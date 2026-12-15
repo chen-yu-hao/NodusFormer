@@ -272,7 +272,8 @@ class GpuKfacOptimizer {
                             const double* d_ekfac_hat,
                             const double* d_kfac_diag,
                             ferminet::opt::EkfacMode mode,
-                            double* d_calibrated_out) const;
+                            double* d_calibrated_out,
+                            double max_trace_ratio = 0.0) const;
 
   /// Project parameter vector into Kronecker eigenbasis: `d_u_out = P_k^T * d_v_in` (`[P]`).
   void project_to_eigenbasis(CudaContext& ctx, const T* d_v_in, T* d_u_out) const;
@@ -308,6 +309,7 @@ class GpuKfacOptimizer {
   void download_velocities(CudaContext& ctx, double* host_vel_out) const;
   void upload_velocities(CudaContext& ctx, const double* host_vel_in);
   void reset_velocity(CudaContext& ctx);
+  void scale_velocity(CudaContext& ctx, double factor);
 
   // Internal flat POD device descriptors (public for NVCC `__global__` template instantiation):
   struct EigTask {
@@ -565,6 +567,7 @@ class GpuSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::SpringState& host_state);
   ferminet::opt::SpringState download_state(CudaContext& ctx) const;
   void reset_velocity(CudaContext& ctx);
+  void scale_velocity(CudaContext& ctx, double factor);
 
  private:
   void clip_local_energy_on_device(CudaContext& ctx,
@@ -689,6 +692,7 @@ class GpuKSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::KSpringState& host_state);
   ferminet::opt::KSpringState download_state(CudaContext& ctx) const;
   void reset_velocity(CudaContext& ctx);
+  void scale_velocity(CudaContext& ctx, double factor);
 
  private:
   ferminet::opt::KSpringConfig cfg_;
@@ -821,6 +825,7 @@ class GpuEkSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
   void reset_velocity(CudaContext& ctx);
+  void scale_velocity(CudaContext& ctx, double factor);
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
   /// without touching parameters or advancing `step_`).
@@ -863,6 +868,8 @@ class GpuEkSpringOptimizer {
 
   GpuKfacOptimizer<T> curv_;
   DeviceBuffer<T> d_velocity_;
+  DeviceBuffer<double> d_grad_ema_;           ///< `[P]` primal FP64 gradient EMA (`MomentumGainMode::GradEma`)
+  bool grad_ema_initialized_ = false;
   DeviceBuffer<double> d_kfac_diag_;
   DeviceBuffer<double> d_ekfac_diag_ema_;
   DeviceBuffer<double> d_ekfac_ema_backup_;  ///< Ping-pong next-EMA buffer (zero backup/rollback copy!)
