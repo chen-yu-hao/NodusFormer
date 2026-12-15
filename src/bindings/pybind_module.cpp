@@ -1494,6 +1494,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.sync_subconfigs();
            }, py::arg("key"), py::arg("value"), "Dotted-key override, e.g. cfg.set('optim.optimizer', 'spring')")
       .def("validate", [](const opt::FermiNetConfig& c) { c.validate(); })
+      .def("apply_ekspring_v4", [](opt::FermiNetConfig& c) { opt::presets::apply_ekspring_preset(c); })
       .def("system_spec", [](const opt::FermiNetConfig& c) { return c.system.to_system_spec(); })
       .def("set_system", [](opt::FermiNetConfig& c, const SystemSpec& s) {
              c.system.molecule = s.atoms;

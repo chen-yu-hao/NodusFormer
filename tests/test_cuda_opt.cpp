@@ -674,6 +674,8 @@ void test_kspring_and_ekspring_v2_gpu(CudaContext& ctx) {
 
   // 5b. EK-SPRING v2 GPU vs CPU (EK_tm + 1D pi-damping + OOS FS trust region)
   EkSpringConfig ekcfg;
+  ekcfg.ring_slots = 1;
+  ekcfg.ekfac_max_trace_ratio = 0.0;
   ekcfg.lr = {0.04, 1.0, 1000.0};
   ekcfg.subsample_size = r;
   ekcfg.alpha = {0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 1000.0};
@@ -1058,6 +1060,7 @@ std::vector<double> wide_score_update(CudaContext& ctx) {
   stats.front().d_diag = diagonal.data();
 
   EkSpringConfig cfg;
+  cfg.ring_slots = 1;
   cfg.subsample_size = r;
   GpuEkSpringOptimizer<T> optimizer(cfg, blocks, P, &ctx, params.data());
   const auto all_scores = scores.matrix_view(r + r_oos, P);
@@ -1157,6 +1160,7 @@ void test_ekspring_v2_hooks_and_tc_parity(CudaContext& ctx) {
     };
 
     EkSpringConfig cfg;
+    cfg.ring_slots = 1;
     cfg.lr = {0.03, 0.0, 1000.0};
     cfg.damping.damping = 1.0e-3;
     cfg.cov_update_every = 1;
@@ -1326,6 +1330,7 @@ void test_ekspring_v2_hooks_and_tc_parity(CudaContext& ctx) {
     const auto kv32 = ks32.views(1.0);
 
     EkSpringConfig cfg;
+    cfg.ring_slots = 1;
     cfg.lr = {0.05, 0.0, 1000.0};
     cfg.damping.damping = 1.0e-3;
     cfg.cov_update_every = 1;
@@ -1531,6 +1536,7 @@ void test_ekspring_v2_hooks_and_tc_parity(CudaContext& ctx) {
     d_O32.upload(h_O32.data(), r * P, ctx.stream());
 
     EkSpringConfig cfg;
+    cfg.ring_slots = 1;
     cfg.lr = {0.04, 0.0, 1000.0};
     cfg.damping.damping = 1.0e-5;  // small damping so tail eigenvalues matter!
     cfg.cov_update_every = 1;
@@ -1838,6 +1844,8 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
     fcfg.optim.optimizer = "adam_ekspring";
     fcfg.optim.lr = {0.05, 1.0, 100000.0};
     fcfg.optim.ekspring.subsample_size = r;
+    fcfg.optim.ekspring.ring_slots = 1;
+    fcfg.optim.ekspring.ekfac_max_trace_ratio = 0.0;
     fcfg.optim.ekspring.cov_update_every = 1;
     fcfg.optim.ekspring.eig_update_every = 1;
     fcfg.optim.ekspring.ekfac_mode = EkfacMode::TraceMatched;
@@ -2030,7 +2038,12 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
   const auto init_f32 = to_vec_T<float>(init_p);
 
   for (SolverType solver : {SolverType::Cholesky, SolverType::Eigh}) {
-    EkSpringConfig cfg;  // Universal v3 co-scaling defaults (TM + pi + UnitEma + Adaptive(5e-4, min=2e-5, dec=1.5) + coscale=0.60)
+    EkSpringConfig cfg;  // Explicit Phase-1 v3 co-scaling single-step regression test
+    cfg.ring_slots = 1;
+    cfg.ekfac_max_trace_ratio = 0.0;
+    cfg.damping.damping_min = 2.0e-5;
+    cfg.damping.damping_delay = 10000.0;
+    cfg.lr_damping_coscale = 0.60;
     if (solver == SolverType::Eigh) {
       // Also verify FloorKfac + pi + ResidualCompensated (d_ek = ek/mj) + DofBudget + Eigh CPU/GPU parity!
       cfg.ekfac_mode = EkfacMode::FloorKfac;
@@ -2358,6 +2371,7 @@ void test_ekspring_v3_gpu_parity(CudaContext& ctx) {
     const std::size_t Pt = P + 1;
 
     EkSpringConfig tcfg;
+    tcfg.ring_slots = 1;
     tcfg.subsample_size = r;
     tcfg.alpha = {0.50, AlphaScheduleMode::Fixed, 0.50, 0.0, 10000.0};
     tcfg.momentum = {0.90, 0.50, 2};

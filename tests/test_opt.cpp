@@ -1072,8 +1072,9 @@ void test_ekspring_traps_and_sign_invariance() {
     REQUIRE_TRUE(wcfg.should_update_eig(0) && !wcfg.should_update_eig(1) &&
                  wcfg.should_update_eig(2) && wcfg.should_update_eig(4) &&
                  wcfg.should_update_eig(8) && wcfg.should_update_eig(16) &&
-                 !wcfg.should_update_eig(17) && wcfg.should_update_eig(25),
-                 "EK-SPRING eig warmup refreshes at 0,2,4,8,16,25 without touching t=1");
+                 !wcfg.should_update_eig(17) && !wcfg.should_update_eig(25) &&
+                 wcfg.should_update_eig(100),
+                 "EK-SPRING v4 eig warmup refreshes at 0,2,4,8,16,100 without touching t=1 or 25");
 
     REQUIRE_NEAR(wcfg.norm_anneal.nc_init, 1.0e-3, 1.0e-12,
                  "EK-SPRING default norm_anneal.nc_init must be universal 1e-3");
@@ -1653,6 +1654,47 @@ void test_config_checkpoint_and_stats() {
       REQUIRE_TRUE(rej_wfr, "validate() must reject cooldown_frac > 1");
     }
 
+    // RNC-EK-SPRING v4 (Ring-WSD) universal defaults & one-call preset verification:
+    {
+      FermiNetConfig v4 = presets::make_c2h4();
+      v4.optim.iterations = 100000;
+      presets::apply_ekspring_preset(v4);
+      v4.validate(1);
+      const auto& ec = v4.optim.ekspring;
+      REQUIRE_TRUE(v4.optim.optimizer == "ekspring" &&
+                       v4.optim.clip_median && v4.optim.clip_use_mad &&
+                       std::abs(v4.optim.ema_decay - 0.999) < 1e-12 &&
+                       v4.optim.ema_start_step == 0 &&
+                       v4.optim.swa_reanchor_every == 0 &&
+                       ec.ring_slots == 16 &&
+                       std::abs(ec.ring_decay - 0.95) < 1e-12 &&
+                       std::abs(ec.ring_reset_fs_norm - 0.05) < 1e-12 &&
+                       ec.subsample_mode == SubsampleMode::Contiguous &&
+                       ec.eig_update_every == 100 &&
+                       std::abs(ec.ekfac_max_trace_ratio - 15.0) < 1e-12 &&
+                       ec.momentum_gain_mode == MomentumGainMode::UnitEma &&
+                       !ec.use_js_shrinkage &&
+                       ec.damping.mode == DampingMode::Adaptive &&
+                       std::abs(ec.damping.damping - 5.0e-4) < 1e-12 &&
+                       std::abs(ec.damping.damping_min - 2.0e-4) < 1e-12 &&
+                       std::abs(ec.damping.damping_decay - 1.5) < 1e-12 &&
+                       std::abs(ec.damping.damping_delay - 5000.0) < 1e-12 &&
+                       std::abs(ec.lr_damping_coscale) < 1e-12 &&
+                       std::abs(ec.lr.rate - 0.05) < 1e-12 &&
+                       std::abs(ec.lr.decay) < 1e-12 &&
+                       ec.lr.cooldown_start == 75000 &&
+                       ec.lr.cooldown_steps == 25000 &&
+                       std::abs(ec.lr.cooldown_min_ratio - 0.20) < 1e-12,
+                   "RNC-EK-SPRING v4 (Ring-WSD) universal defaults & preset exact");
+      const auto v4_rt = FermiNetConfig::from_json(v4.to_json());
+      v4_rt.validate(1);
+      REQUIRE_TRUE(v4_rt.optim.ekspring.ring_slots == 16 &&
+                       v4_rt.optim.ekspring.subsample_mode == SubsampleMode::Contiguous &&
+                       std::abs(v4_rt.optim.ekspring.ekfac_max_trace_ratio - 15.0) < 1e-12 &&
+                       v4_rt.optim.clip_use_mad && v4_rt.optim.ema_start_step == 0,
+                   "RNC-EK-SPRING v4 preset JSON round-trip");
+    }
+
     // Streaming `.npy` appender +CsvStatsWriter:
     const std::string npy_stream = tmp_dir + "/energy_matrix.npy";
     NpyStreamAppender app(npy_stream, {2, 2}, true);
@@ -1929,20 +1971,27 @@ void test_npy_and_npz_hardening() {
 }
 
 void test_ekspring_v3_universal() {
-  // Verify universal v3 co-scaling defaults (v3_spec.md Section 6.4):
+  // Verify universal v4 Ring-WSD default config (5-for-5 validated across C2H4/N2/O3/R32/cold-start):
   {
     EkSpringConfig dcfg;
     REQUIRE_TRUE(dcfg.ekfac_mode == EkfacMode::TraceMatched && dcfg.use_pi_damping &&
+                     std::abs(dcfg.ekfac_max_trace_ratio - 15.0) < 1e-12 &&
                      dcfg.momentum_gain_mode == MomentumGainMode::UnitEma &&
+                     dcfg.ring_slots == 16 &&
+                     std::abs(dcfg.ring_decay - 0.95) < 1e-12 &&
+                     std::abs(dcfg.ring_reset_fs_norm - 0.05) < 1e-12 &&
+                     dcfg.subsample_mode == SubsampleMode::Contiguous &&
+                     dcfg.eig_update_every == 100 &&
+                     !dcfg.use_js_shrinkage &&
                      dcfg.damping.mode == DampingMode::Adaptive &&
                      std::abs(dcfg.damping.damping - 5.0e-4) < 1e-15 &&
-                     std::abs(dcfg.damping.damping_min - 2.0e-5) < 1e-15 &&
+                     std::abs(dcfg.damping.damping_min - 2.0e-4) < 1e-15 &&
                      std::abs(dcfg.damping.damping_decay - 1.5) < 1e-15 &&
-                     std::abs(dcfg.damping.damping_delay - 10000.0) < 1e-12 &&
-                     std::abs(dcfg.lr_damping_coscale - 0.60) < 1e-12 &&
+                     std::abs(dcfg.damping.damping_delay - 5000.0) < 1e-12 &&
+                     std::abs(dcfg.lr_damping_coscale - 0.0) < 1e-15 &&
                      std::abs(dcfg.damping_noise_floor_scale - 0.0) < 1e-15 &&
                      std::abs(dcfg.kaczmarz_comp_cap - 0.5) < 1e-12,
-                 "EK-SPRING v3 universal co-scaling default config check");
+                 "EK-SPRING v4 Ring-WSD universal default config check");
   }
 
   // 0. Universal LR-damping co-scaling edge cases & late-stage var_brake non-deadzone:
@@ -2038,6 +2087,10 @@ void test_ekspring_v3_universal() {
     blks[0].size = P;
     EkSpringConfig c_calm;
     c_calm.subsample_size = r;
+    c_calm.ring_slots = 1;
+    c_calm.damping.damping_min = 2.0e-5;
+    c_calm.damping.damping_delay = 10000.0;
+    c_calm.lr_damping_coscale = 0.60;
     c_calm.use_geodesic = false;
     c_calm.use_oos_trust_region = false;
     EkSpringOptimizer opt_calm(c_calm, blks, P), opt_spiky(c_calm, blks, P);
@@ -2066,6 +2119,10 @@ void test_ekspring_v3_universal() {
     // invariant `msq` ceiling (`nc_raw / lr_sched^2`) rather than inflating 25x!
     EkSpringConfig c_tr;
     c_tr.subsample_size = r;
+    c_tr.ring_slots = 1;
+    c_tr.damping.damping_min = 2.0e-5;
+    c_tr.damping.damping_delay = 10000.0;
+    c_tr.lr_damping_coscale = 0.60;
     c_tr.use_geodesic = false;
     c_tr.use_oos_trust_region = false;
     c_tr.norm_anneal = {1.0e-3, 1.0e-3, 10000};
@@ -2097,6 +2154,7 @@ void test_ekspring_v3_universal() {
 
     EkSpringConfig cfg;
     cfg.subsample_size = r;
+    cfg.ring_slots = 1;
     cfg.alpha.alpha = alpha;
     cfg.momentum = {0.92, 0.92, 0};
     cfg.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
@@ -2260,6 +2318,8 @@ void test_ekspring_v3_universal() {
     cfg.ekfac_mode = EkfacMode::Raw;
     cfg.use_pi_damping = false;
     cfg.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+    cfg.ring_slots = 1;
+    cfg.ekfac_max_trace_ratio = 0.0;
     cfg.subsample_size = r;
     cfg.use_geodesic = false;
     cfg.use_oos_trust_region = false;
@@ -2318,6 +2378,7 @@ void test_ekspring_v3_universal() {
     cfg.ekfac_mode = EkfacMode::Raw;
     cfg.use_pi_damping = false;
     cfg.momentum_gain_mode = MomentumGainMode::ResidualCompensated;
+    cfg.ring_slots = 1;
     cfg.lr_damping_coscale = 0.0;
     cfg.subsample_size = r;
     cfg.lr = {0.05, 0.0, 100000.0};

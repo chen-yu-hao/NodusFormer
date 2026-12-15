@@ -2434,6 +2434,13 @@ void apply_kspring_preset(FermiNetConfig& cfg) {
 
 void apply_ekspring_preset(FermiNetConfig& cfg) {
   cfg.optim.optimizer = "ekspring";
+  cfg.optim.clip_median = true;
+  cfg.optim.clip_use_mad = true;
+  cfg.optim.ema_decay = 0.999;
+  cfg.optim.ema_start_step = 0;
+  cfg.optim.swa_reanchor_every = 0;
+  cfg.optim.lr = {0.05, 0.0, 100000.0, -1, 0, 0.25, 0.20};
+  cfg.optim.ekspring = EkSpringConfig{};
   cfg.sync_subconfigs();
 }
 

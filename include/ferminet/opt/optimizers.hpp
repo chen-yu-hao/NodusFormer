@@ -578,23 +578,23 @@ enum class MomentumGainMode {
 struct EkSpringConfig {
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
-  double lr_damping_coscale = 0.60;          ///< Universal v3 co-scaling exponent `theta`: `eff_lr *= (lam_base/lam_0)^theta`
+  double lr_damping_coscale = 0.0;           ///< Optional co-scaling exponent `theta` (`0.0` = v4 Ring-WSD default; no cruise lr cut)
   double damping_noise_floor_scale = 0.0;    ///< Optional batch-/variance-invariant noise floor `c_sigma * sqrt(ref_var / B)`
 
   std::size_t subsample_size = 128;
-  SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
+  SubsampleMode subsample_mode = SubsampleMode::Contiguous;  ///< Rotating disjoint `(step*r)%B` chains for multi-step ring pooling
   AlphaScheduleConfig alpha{0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
 
   MomentumScheduleConfig momentum{0.92, 0.0, 200};
   MomentumGainMode momentum_gain_mode = MomentumGainMode::UnitEma;
   double kaczmarz_comp_cap = 0.5;  ///< Optional `ResidualCompensated` cap `eta_c in [0, 0.9]`
 
-  DampingConfig damping{5.0e-4, DampingMode::Adaptive, 2.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95, 0.08};
+  DampingConfig damping{5.0e-4, DampingMode::Adaptive, 2.0e-4, 100.0, 1.5, 5000.0, 1.0e-3, 0.95, 0.08};
   double l2_reg = 0.0;
 
   double cov_ema_decay = 0.95;
   int cov_update_every = 5;
-  int eig_update_every = 25;
+  int eig_update_every = 100;
   int cov_warmup_steps = 50;
   bool use_ekfac = true;
 
@@ -611,7 +611,7 @@ struct EkSpringConfig {
     return (t % e) == 0;
   }
   EkfacMode ekfac_mode = EkfacMode::TraceMatched;
-  double ekfac_max_trace_ratio = 0.0;  ///< `> 0`: cap `TraceMatched` ratio `tr_k / tr_e <= c_max` & include `dim == 1` blocks (`0` = legacy uncapped)
+  double ekfac_max_trace_ratio = 15.0;  ///< `> 0`: cap `TraceMatched` ratio `tr_k / tr_e <= c_max` & include `dim == 1` blocks (`0` = legacy uncapped)
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 
@@ -640,7 +640,7 @@ struct EkSpringConfig {
   RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
 
   // Multi-step whitened ring buffer (`P1c`: `R = ring_slots * r`, `ring_slots = 1` = legacy single-step):
-  std::size_t ring_slots = 1;
+  std::size_t ring_slots = 16;
   double ring_decay = 0.95;
   double ring_reset_fs_norm = 0.05;
 
