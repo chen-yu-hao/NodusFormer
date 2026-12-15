@@ -1159,6 +1159,140 @@ void test_ekspring_traps_and_sign_invariance() {
     REQUIRE_TRUE(max_abs_diff(p_rej.data(), p_nogeo.data(), P) < 1.0e-14,
                  "Binary geodesic rejection must apply exact full first-order step delta1");
   }
+
+  // Verify O1 (`center_diag`) & O2 (`EkfacMode::CenteredShrink`, `centered_shrink_tau`) defaults & math:
+  {
+    KfacConfig def_kc;
+    EkSpringConfig def_ek;
+    REQUIRE_TRUE(!def_kc.center_diag && !def_ek.center_diag &&
+                     def_ek.ekfac_mode == EkfacMode::TraceMatched &&
+                     std::abs(def_ek.centered_shrink_tau - 0.15) < 1e-12,
+                 "Optimizer O1/O2 defaults preserve strict legacy behavior");
+
+    // 5-block layout with non-zero-mean diagonal scores:
+    std::vector<ParamBlockMeta> blks(5);
+    blks[0] = {"rep_dense", 0, 56, 6, 8, 2, true, 48, true, ParamBlockType::RepeatedDenseKronecker, {6, 8}};
+    blks[1] = {"scale_shift", 56, 16, 16, 1, 2, false, 0, false, ParamBlockType::ScaleShiftDiagonal, {16}};
+    blks[2] = {"dense_nobias", 72, 96, 12, 8, 1, false, 0, true, ParamBlockType::DenseKronecker, {12, 8}};
+    blks[3] = {"qmc_env", 168, 72, 3, 12, 2, false, 0, false, ParamBlockType::QmcBlockedDense, {3, 3, 2, 4}};
+    blks[4] = {"jastrow_diag", 240, 10, 10, 1, 1, false, 0, false, ParamBlockType::Diagonal, {10}};
+    const std::size_t P5 = 256, B5 = 32;
+    core::PCG64 r5(20261215ULL);
+    core::Tensor<double> X0({B5 * 2, 6}, false), dY0({B5 * 2, 8}, false);
+    core::Tensor<double> X2({B5, 12}, false), dY2({B5, 8}, false);
+    core::Tensor<double> ae0({B5 * 2, 3}, false), du0({B5 * 2, 12}, false);
+    core::Tensor<double> ae1({B5 * 2, 3}, false), du1({B5 * 2, 12}, false);
+    core::Tensor<double> d_ss({B5, 16}, false), d_jd({B5, 10}, false);
+    r5.fill_normal(X0.data(), X0.size(), 0.2, 0.5);
+    r5.fill_normal(dY0.data(), dY0.size(), 0.1, 0.3);
+    r5.fill_normal(X2.data(), X2.size(), -0.1, 0.5);
+    r5.fill_normal(dY2.data(), dY2.size(), 0.0, 0.3);
+    r5.fill_normal(ae0.data(), ae0.size(), 0.0, 0.6);
+    r5.fill_normal(du0.data(), du0.size(), 0.0, 0.2);
+    r5.fill_normal(ae1.data(), ae1.size(), 0.0, 0.6);
+    r5.fill_normal(du1.data(), du1.size(), 0.0, 0.2);
+    r5.fill_normal(d_ss.data(), d_ss.size(), 2.5, 0.25);   // large non-zero mean
+    r5.fill_normal(d_jd.data(), d_jd.size(), -1.8, 0.20);  // large non-zero mean
+
+    KfacCurvatureEstimator est_unc(blks, P5), est_cen(blks, P5);
+    est_unc.begin_batch();
+    est_cen.begin_batch();
+    for (std::size_t b = 0; b < B5; ++b) {
+      for (auto* e : {&est_unc, &est_cen}) {
+        e->accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true, dY0.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_diagonal(1, d_ss.matrix_view().row_ptr(b), nullptr, 16);
+        e->accumulate_dense(2, X2.matrix_view().row_slice(b, 1), false, dY2.matrix_view().row_slice(b, 1));
+        e->accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2), du0.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2), du1.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_diagonal(4, d_jd.matrix_view().row_ptr(b), nullptr, 10);
+      }
+    }
+    est_unc.finalize_batch_and_update_ema(B5, 0.95, /*center_diag=*/false);
+    est_cen.finalize_batch_and_update_ema(B5, 0.95, /*center_diag=*/true);
+    REQUIRE_TRUE(!est_unc.has_centered_diag() && est_cen.has_centered_diag(),
+                 "has_centered_diag tracks center_diag flag");
+    // Check exact `unc - cen == 2 * mean^2` on Diagonal & ScaleShift blocks:
+    for (std::size_t i = 0; i < 16; ++i) {
+      double mu = 0.0;
+      for (std::size_t b = 0; b < B5; ++b) mu += d_ss(b, i);
+      mu /= static_cast<double>(B5);
+      const double diff = est_unc.factor_diag(1).data()[i] - est_cen.factor_diag(1).data()[i];
+      REQUIRE_NEAR(diff, 2.0 * mu * mu, 1e-12, "ScaleShift center_diag subtracts exact 2*E[O]^2");
+    }
+    for (std::size_t i = 0; i < 10; ++i) {
+      double mu = 0.0;
+      for (std::size_t b = 0; b < B5; ++b) mu += d_jd(b, i);
+      mu /= static_cast<double>(B5);
+      const double diff = est_unc.factor_diag(4).data()[i] - est_cen.factor_diag(4).data()[i];
+      REQUIRE_NEAR(diff, 2.0 * mu * mu, 1e-12, "Diagonal center_diag subtracts exact 2*E[O]^2");
+    }
+
+    est_unc.update_eigenbases();
+    est_cen.update_eigenbases();
+    std::vector<double> kd_unc(P5), kd_cen(P5), ek_hat(P5);
+    est_unc.extract_kfac_diag(kd_unc.data());
+    est_cen.extract_kfac_diag(kd_cen.data());
+    for (std::size_t j = 0; j < P5; ++j) {
+      ek_hat[j] = 0.05 + 0.02 * static_cast<double>((j * 17) % 13);
+    }
+
+    const double tau = 0.15;
+    std::vector<double> cal_unc(P5), cal_cen(P5);
+    est_unc.calibrate_ekfac_diag(ek_hat.data(), kd_unc.data(), EkfacMode::CenteredShrink, cal_unc.data(), tau);
+    est_cen.calibrate_ekfac_diag(ek_hat.data(), kd_cen.data(), EkfacMode::CenteredShrink, cal_cen.data(), tau);
+
+    // Kronecker blocks preserve `tr(cal) == tr(ek_hat)`; diagonal blocks keep `ek_hat` (uncentered)
+    // or blend `0.5*ek_hat + 0.5*(0.5*kf)` (centered); uncovered tail keeps `ek_hat`:
+    for (const auto& m : blks) {
+      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
+                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      if (is_kron) {
+        double tr_e = 0.0, tr_cu = 0.0, tr_cc = 0.0;
+        for (std::size_t k = 0; k < m.size; ++k) {
+          tr_e += ek_hat[m.offset + k];
+          tr_cu += cal_unc[m.offset + k];
+          tr_cc += cal_cen[m.offset + k];
+        }
+        REQUIRE_NEAR(tr_cu, tr_e, 1e-12 * std::max(1.0, tr_e), "CenteredShrink preserves Kronecker tr_E");
+        REQUIRE_NEAR(tr_cc, tr_e, 1e-12 * std::max(1.0, tr_e), "CenteredShrink preserves Kronecker tr_E (cen)");
+      } else {
+        for (std::size_t k = 0; k < m.size; ++k) {
+          const std::size_t idx = m.offset + k;
+          REQUIRE_NEAR(cal_unc[idx], ek_hat[idx], 1e-15, "CenteredShrink uncentered diag keeps ek_hat");
+          const double expected_cen = 0.5 * ek_hat[idx] + 0.5 * (0.5 * kd_cen[idx]);
+          REQUIRE_NEAR(cal_cen[idx], expected_cen, 1e-14, "CenteredShrink centered diag blends 0.5*ek + 0.25*kf");
+        }
+      }
+    }
+    for (std::size_t j = 250; j < P5; ++j) {
+      REQUIRE_NEAR(cal_unc[j], ek_hat[j], 1e-15, "Uncovered params keep ek_hat");
+      REQUIRE_NEAR(cal_cen[j], ek_hat[j], 1e-15, "Uncovered params keep ek_hat (cen)");
+    }
+
+    // Verify centered pi-damping rescales Kronecker excess cross term by `sqrt(tr_E / tr_K)`:
+    const double id_w = 1e-3;
+    std::vector<double> mc_raw(P5), mc_cen(P5);
+    est_cen.compute_pi_damping_cross(kd_cen.data(), id_w, mc_raw.data(), false);
+    est_cen.compute_pi_damping_cross(kd_cen.data(), id_w, mc_cen.data(), true);
+    for (const auto& m : blks) {
+      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
+                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      double tr_k = 0.0, tr_e = 0.0;
+      for (std::size_t k = 0; k < m.size; ++k) {
+        tr_k += kd_cen[m.offset + k];
+        tr_e += ek_hat[m.offset + k];
+      }
+      const double scale = is_kron ? std::sqrt(tr_e / tr_k) : 1.0;
+      for (std::size_t k = 0; k < m.size; ++k) {
+        const std::size_t idx = m.offset + k;
+        const double expected = scale * std::max(mc_raw[idx] - id_w, 0.0) + id_w;
+        REQUIRE_NEAR(mc_cen[idx], expected, 1e-13 * std::max(1.0, expected),
+                     "CenteredShrink pi-damping cross rescaling exact");
+      }
+    }
+  }
 }
 
 // =============================================================================
@@ -1185,8 +1319,18 @@ void test_config_checkpoint_and_stats() {
                    cfg.network.nodusformer.qk_dim == 64 &&
                    cfg.network.nodusformer.lowrank_rank == 32 &&
                    cfg.network.nodusformer.attn_mode == "dense_v" &&
-                   !cfg.network.nodusformer.dense_steps.has_value(),
-               "NodusFormer default QK64/V64, dense_v, R32 and auto dense_steps");
+                   !cfg.network.nodusformer.dense_steps.has_value() &&
+                   cfg.network.nodusformer.pair_rbf_profile == "legacy" &&
+                   !cfg.network.nodusformer.use_l0_residual &&
+                   !cfg.network.nodusformer.use_mb_jastrow &&
+                   cfg.network.nodusformer.mb_jastrow_hidden_dim == 48 &&
+                   !cfg.optim.kfac.center_diag &&
+                   !cfg.optim.ekspring.center_diag &&
+                   cfg.optim.ekspring.ekfac_mode == EkfacMode::TraceMatched &&
+                   std::abs(cfg.optim.ekspring.centered_shrink_tau - 0.15) < 1e-12 &&
+                   cfg.pretrain.optimizer == "adam" &&
+                   std::abs(cfg.pretrain.lr - 3.0e-4) < 1e-12,
+               "NodusFormer v2 & optimizer/pretrain defaults preserve strict legacy behavior");
   REQUIRE_TRUE(std::abs(cfg.optim.lr.delay - 100000.0) < 1e-12 &&
                    std::abs(cfg.optim.kfac.lr.delay - 100000.0) < 1e-12 &&
                    std::abs(cfg.optim.spring.lr.delay - 100000.0) < 1e-12 &&
@@ -1235,6 +1379,53 @@ void test_config_checkpoint_and_stats() {
     rejected = true;
   }
   REQUIRE_TRUE(rejected, "Validate mixed-case LapNet dimensions");
+
+  // 8b-1. NodusFormer v2 + O1/O2 optimizer + pretrain CLI/JSON round-trip & validation:
+  {
+    FermiNetConfig v2 = presets::make_ch4();
+    presets::apply_nodusformer_preset(v2);
+    v2.apply_cli_override("--config.network.nodusformer.pair_rbf_profile=CORE_RESOLVED");
+    v2.apply_cli_override("--config.network.nodusformer.use_l0_residual=true");
+    v2.apply_cli_override("--config.network.nodusformer.use_mb_jastrow=true");
+    v2.apply_cli_override("--config.network.nodusformer.mb_jastrow_hidden_dim=64");
+    v2.apply_cli_override("--config.optim.optimizer=ekspring");
+    v2.apply_cli_override("--config.optim.kfac.center_diag=true");
+    v2.apply_cli_override("--config.optim.ekspring.ekfac_mode=centered_shrink");
+    v2.apply_cli_override("--config.optim.ekspring.centered_shrink_tau=0.25");
+    v2.apply_cli_override("--config.optim.ekspring.center_diag=true");
+    v2.apply_cli_override("--config.pretrain.optimizer=lamb");
+    v2.apply_cli_override("--config.pretrain.lr=2e-3");
+    v2.validate(1);
+    const FermiNetConfig v2_rt = FermiNetConfig::from_json(v2.to_json());
+    v2_rt.validate(1);
+    REQUIRE_TRUE(v2_rt.network.nodusformer.pair_rbf_profile == "core_resolved" &&
+                     v2_rt.network.nodusformer.use_l0_residual &&
+                     v2_rt.network.nodusformer.use_mb_jastrow &&
+                     v2_rt.network.nodusformer.mb_jastrow_hidden_dim == 64 &&
+                     v2_rt.optim.kfac.center_diag &&
+                     v2_rt.optim.ekspring.ekfac_mode == EkfacMode::CenteredShrink &&
+                     std::abs(v2_rt.optim.ekspring.centered_shrink_tau - 0.25) < 1e-12 &&
+                     v2_rt.optim.ekspring.center_diag &&
+                     v2_rt.pretrain.optimizer == "lamb" &&
+                     std::abs(v2_rt.pretrain.lr - 2e-3) < 1e-12,
+                 "NodusFormer v2 + O1/O2 + pretrain JSON round-trip");
+
+    auto expect_bad = [&](FermiNetConfig bad, const char* msg) {
+      bool threw = false;
+      try {
+        bad.validate(1);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      REQUIRE_TRUE(threw, msg);
+    };
+    { auto b = v2_rt; b.network.nodusformer.pair_rbf_profile = "bad"; expect_bad(b, "invalid pair_rbf_profile"); }
+    { auto b = v2_rt; b.network.nodusformer.mb_jastrow_hidden_dim = 0; expect_bad(b, "mb_jastrow_hidden_dim < 1"); }
+    { auto b = v2_rt; b.optim.ekspring.centered_shrink_tau = -0.1; expect_bad(b, "centered_shrink_tau < 0"); }
+    { auto b = v2_rt; b.optim.ekspring.centered_shrink_tau = 1.2; expect_bad(b, "centered_shrink_tau > 1"); }
+    { auto b = v2_rt; b.pretrain.optimizer = "sgd"; expect_bad(b, "invalid pretrain.optimizer"); }
+    { auto b = v2_rt; b.pretrain.lr = 0.0; expect_bad(b, "pretrain.lr <= 0"); }
+  }
 
   // 8b-2. FiR-NodusFormer preset, dense_steps null vs [], JSON round-trip & validation:
   {

@@ -1582,6 +1582,15 @@ void perturb_multiref_params(NodusFormerWavefunction& cpu_wf, std::uint64_t seed
     fill_sigma_spec(lay.env_1e_spec);
     fill_sigma_spec(lay.env_lr_spec);
   }
+  if (lay.mbj.enabled) {
+    const std::size_t d_h = cfg.mb_jastrow_hidden_dim;
+    for (std::size_t c = 0; c < d_h; ++c) {
+      double g = 0.0;
+      rng.fill_normal(&g, 1, 0.0, 0.35);
+      params[lay.mbj.off_b1 + c] = g;
+    }
+    changed = true;
+  }
   if (changed) cpu_wf.set_params(params.data());
 }
 
@@ -1688,11 +1697,15 @@ void verify_multiref_case(CudaContext& ctx,
   GpuNodusFormer<T> gpu_wf(ctx, cpu_wf);
   if (active_state > 0) gpu_wf.set_active_state(active_state);
 
-  if (cfg.envelope.kind == EnvelopeKind::kIsotropic && cfg.lowrank_rank > 0) {
+  const bool se_supported_cfg = (cfg.envelope.kind == EnvelopeKind::kIsotropic &&
+                                 cfg.lowrank_rank > 0 && !cfg.use_core_rbf() &&
+                                 !cfg.use_l0_residual && !cfg.use_mb_jastrow);
+  if (se_supported_cfg) {
     verify_single_electron_batch<T>(ctx, sys, cfg, B, 3, 4,
         std::is_same_v<T, double> ? 1e-10 : 2e-4, label, false, active_state);
-  } else if (cfg.envelope.kind != EnvelopeKind::kNull) {
-    CHECK_COND(!gpu_wf.supports_single_electron_batch(), label + " unsupported SE envelope");
+  } else if (cfg.envelope.kind != EnvelopeKind::kNull || cfg.use_core_rbf() ||
+             cfg.use_l0_residual || cfg.use_mb_jastrow) {
+    CHECK_COND(!gpu_wf.supports_single_electron_batch(), label + " unsupported SE config");
   }
 
   const auto h_R_T = cast_vec<T>(h_R);
@@ -2398,6 +2411,103 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     };
     run_md_pretrain(double{}, 1e-13, 1e-12, "F64");
     run_md_pretrain(float{}, 5e-5, 5e-4, "F32");
+  }
+
+  // 11f) NodusFormer v2 switches: A1 core_resolved RBF, A2 use_l0_residual (d_g==d_a & d_g!=d_a),
+  //      A3 use_mb_jastrow(48) (Token-Major & Plane-Major), and combined Benzene-S1 shape!
+  {
+    // A1: pair_rbf_profile = "core_resolved" vs "legacy"
+    {
+      NodusFormerConfig c_leg = small_base;
+      NodusFormerConfig c_core = small_base;
+      c_core.pair_rbf_profile = "core_resolved";
+      NodusFormerWavefunction wf_leg(h2o, c_leg, 501);
+      NodusFormerWavefunction wf_core(h2o, c_core, 501);
+      wf_core.set_params(wf_leg.params_data());
+      GpuNodusFormer<double> g_leg(ctx, wf_leg), g_core(ctx, wf_core);
+      const std::size_t B = 4, D = 3 * h2o.num_electrons();
+      auto h_R = make_walkers(h2o, B, 503);
+      // Place electrons 0 and 1 near core separation (~0.18 bohr) so core_resolved differs strongly.
+      h_R[3] = h_R[0] + 0.12;
+      h_R[4] = h_R[1] - 0.10;
+      h_R[5] = h_R[2] + 0.08;
+      DeviceBuffer<double> d_R(B * D), s0(B), l0(B), s1(B), l1(B);
+      d_R.upload(h_R.data(), B * D, ctx.stream());
+      g_leg.eval_log_psi_batch(ctx, B, d_R.data(), s0.data(), l0.data());
+      g_core.eval_log_psi_batch(ctx, B, d_R.data(), s1.data(), l1.data());
+      const auto hl0 = download_as_double(ctx, l0), hl1 = download_as_double(ctx, l1);
+      CHECK_COND(max_rel_or_abs_diff(hl0.data(), hl1.data(), B) > 1e-4,
+                 "v2 A1 core_resolved must differ from legacy on GPU");
+
+      verify_multiref_case<double>(ctx, h2o, c_core, 6, 1e-12, 1e-11, "V2-A1-coreRBF-F64", true, true);
+      verify_multiref_case<float>(ctx, h2o, c_core, 6, 2e-4, 3e-3, "V2-A1-coreRBF-F32", true, true);
+    }
+
+    // A2: use_l0_residual = true (both d_g == d_a identity skip and d_g != d_a res_w projection)
+    {
+      NodusFormerConfig c_id = small_base;  // embed_dim=32, num_heads=2, heads_dim=16 -> d_g==d_a==32
+      c_id.use_l0_residual = true;
+      verify_multiref_case<double>(ctx, h2o, c_id, 6, 1e-12, 1e-11, "V2-A2-L0res-id-F64", true, true);
+      verify_multiref_case<float>(ctx, h2o, c_id, 6, 2e-4, 3e-3, "V2-A2-L0res-id-F32", true, true);
+
+      NodusFormerConfig c_proj = small_base;
+      c_proj.embed_dim = 24;
+      c_proj.mlp_hidden_dims = {24};  // d_g=24 != d_a=32 -> res_w projection
+      c_proj.use_l0_residual = true;
+      c_proj.use_attn_out_proj = true;
+      verify_multiref_case<double>(ctx, h2o, c_proj, 6, 1e-12, 1e-11, "V2-A2-L0res-proj-F64", true, true);
+      verify_multiref_case<float>(ctx, h2o, c_proj, 6, 2e-4, 3e-3, "V2-A2-L0res-proj-F32", true, true);
+
+      NodusFormerConfig c_proj_noln = c_proj;
+      c_proj_noln.use_layer_norm = false;
+      verify_multiref_case<double>(ctx, h2o, c_proj_noln, 4, 1e-12, 1e-11, "V2-A2-L0res-noLN-F64", true, false);
+    }
+
+    // A3: use_mb_jastrow = true (mb_jastrow_hidden_dim = 48, Token-Major & Plane-Major)
+    {
+      NodusFormerConfig c_mbj = small_base;
+      c_mbj.use_mb_jastrow = true;
+      c_mbj.mb_jastrow_hidden_dim = 48;
+      verify_multiref_case<double>(ctx, h2o, c_mbj, 6, 1e-12, 1e-11, "V2-A3-MBJ48-TM-F64", true, true);
+      verify_multiref_case<float>(ctx, h2o, c_mbj, 6, 2e-4, 3e-3, "V2-A3-MBJ48-TM-F32", true, true);
+
+      NodusFormerConfig c_mbj_pm = c_mbj;
+      c_mbj_pm.envelope.kind = EnvelopeKind::kDiagonal;
+      verify_multiref_case<double>(ctx, h2o, c_mbj_pm, 4, 1e-12, 1e-11, "V2-A3-MBJ48-PM-F64", true, false);
+    }
+
+    // Combined NodusFormer v2 Benzene-S1 config shape (dense_q + A1 + A2 + A3 + smin=0.05 + bias_orbitals)
+    {
+      NodusFormerConfig c_s1;
+      c_s1.determinants = 4;
+      c_s1.num_layers = 4;
+      c_s1.embed_dim = 64;
+      c_s1.num_heads = 2;
+      c_s1.heads_dim = 32;
+      c_s1.qk_dim = 8;
+      c_s1.mlp_hidden_dims = {64};
+      c_s1.dense_steps = {1, 2, 3};
+      c_s1.use_layer_norm = true;
+      c_s1.lowrank_rank = 16;
+      c_s1.bias_orbitals = true;
+      c_s1.attn_mode = "dense_q";
+      c_s1.envelope_sigma_min = 0.05;
+      c_s1.use_neural_pair_jastrow = true;
+      c_s1.pair_jastrow_scale = 0.5;
+      c_s1.jastrow = JastrowKind::kSimpleEE;
+      c_s1.feature_layer.rescale_inputs = true;
+      c_s1.pair_rbf_profile = "core_resolved";
+      c_s1.use_l0_residual = true;
+      c_s1.use_mb_jastrow = true;
+      c_s1.mb_jastrow_hidden_dim = 48;
+      verify_multiref_case<double>(ctx, h2o, c_s1, 6, 1e-11, 1e-10, "V2-Combined-S1-F64", true, true);
+      verify_multiref_case<float>(ctx, h2o, c_s1, 6, 2e-4, 3e-3, "V2-Combined-S1-F32", true, true);
+      {
+        ferminet::cuda::ScopedMatmulPrecision production(
+            ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+        verify_multiref_case<float>(ctx, h2o, c_s1, 4, 2e-4, 3e-3, "V2-Combined-S1-TC", true, false);
+      }
+    }
   }
 }
 

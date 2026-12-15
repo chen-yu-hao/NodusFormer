@@ -2000,6 +2000,269 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
   std::printf("  [Progressive Adam-EK-SPRING] cold/late auto-gating, damping ramp, FS matching, q_max=0 EK-SPRING v2 parity, state round-trip, NaN rollback (FP64 & FP32) OK\n");
 }
 
+// =============================================================================
+// Test 7: O1 (`center_diag`) & O2 (`EkfacMode::CenteredShrink`) GPU vs CPU Parity
+//         across KFAC + EK-SPRING Path 2A (slab-fused) & Path 2B (OOS / non-slab)
+// =============================================================================
+
+void test_centered_diag_and_centered_shrink_gpu(CudaContext& ctx) {
+  std::vector<ParamBlockMeta> blocks(5);
+  blocks[0] = {"rep_dense", 0, 56, 6, 8, 2, true, 48, true, ParamBlockType::RepeatedDenseKronecker, {6, 8}};
+  blocks[1] = {"scale_shift", 56, 16, 16, 1, 2, false, 0, false, ParamBlockType::ScaleShiftDiagonal, {16}};
+  blocks[2] = {"dense_nobias", 72, 96, 12, 8, 1, false, 0, true, ParamBlockType::DenseKronecker, {12, 8}};
+  blocks[3] = {"qmc_env", 168, 72, 3, 12, 2, false, 0, false, ParamBlockType::QmcBlockedDense, {3, 3, 2, 4}};
+  blocks[4] = {"jastrow_diag", 240, 10, 10, 1, 1, false, 0, false, ParamBlockType::Diagonal, {10}};
+  const std::size_t P = 256;
+  const std::size_t B = 32;
+  const std::size_t r = 12;
+
+  core::PCG64 rng(20261215ULL);
+  std::vector<double> init_p(P);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.2);
+
+  // Pre-generate 3 multi-step batches with strongly non-zero-mean diagonal scores:
+  struct BatchData {
+    core::Tensor<double> X0, dY0, W0, X2, dY2, W2, ae0, du0, Wq, ae1, du1, d_ss, d_jd, O_sub, O_oos;
+    std::vector<double> grad, ss_mean, jd_mean;
+  };
+  std::vector<BatchData> batches(3);
+  for (int s = 0; s < 3; ++s) {
+    auto& bd = batches[s];
+    bd.X0.resize({B * 2, 6}, false);
+    bd.dY0.resize({B * 2, 8}, false);
+    bd.W0.resize({6, 8}, true);
+    bd.X2.resize({B, 12}, false);
+    bd.dY2.resize({B, 8}, false);
+    bd.W2.resize({12, 8}, true);
+    bd.ae0.resize({B * 2, 3}, false);
+    bd.du0.resize({B * 2, 12}, false);
+    bd.Wq.resize({3, 12}, true);
+    bd.ae1.resize({B * 2, 3}, false);
+    bd.du1.resize({B * 2, 12}, false);
+    bd.d_ss.resize({B, 16}, false);
+    bd.d_jd.resize({B, 10}, false);
+    bd.O_sub.resize({r, P}, false);
+    bd.O_oos.resize({r, P}, false);
+    bd.grad.resize(P);
+    rng.fill_normal(bd.X0.data(), bd.X0.size(), 0.2, 0.5);
+    rng.fill_normal(bd.dY0.data(), bd.dY0.size(), 0.1, 0.3);
+    rng.fill_normal(bd.X2.data(), bd.X2.size(), -0.1, 0.5);
+    rng.fill_normal(bd.dY2.data(), bd.dY2.size(), 0.0, 0.3);
+    rng.fill_normal(bd.ae0.data(), bd.ae0.size(), 0.0, 0.6);
+    rng.fill_normal(bd.du0.data(), bd.du0.size(), 0.0, 0.2);
+    rng.fill_normal(bd.ae1.data(), bd.ae1.size(), 0.0, 0.6);
+    rng.fill_normal(bd.du1.data(), bd.du1.size(), 0.0, 0.2);
+    rng.fill_normal(bd.d_ss.data(), bd.d_ss.size(), 2.5, 0.25);
+    rng.fill_normal(bd.d_jd.data(), bd.d_jd.size(), -1.8, 0.20);
+    rng.fill_normal(bd.O_sub.data(), bd.O_sub.size(), 0.4, 0.22);
+    rng.fill_normal(bd.O_oos.data(), bd.O_oos.size(), -0.3, 0.22);
+    rng.fill_normal(bd.grad.data(), P, 0.0, 0.1);
+    bd.ss_mean.assign(16, 0.0);
+    bd.jd_mean.assign(10, 0.0);
+    for (std::size_t b = 0; b < B; ++b) {
+      for (std::size_t i = 0; i < 16; ++i) bd.ss_mean[i] += bd.d_ss(b, i) / static_cast<double>(B);
+      for (std::size_t i = 0; i < 10; ++i) bd.jd_mean[i] += bd.d_jd(b, i) / static_cast<double>(B);
+    }
+  }
+
+  auto feed_cpu = [&](KfacCurvatureEstimator& est, const BatchData& bd) {
+    est.begin_batch();
+    for (std::size_t b = 0; b < B; ++b) {
+      est.accumulate_dense(0, bd.X0.matrix_view().row_slice(2 * b, 2), true,
+                           bd.dY0.matrix_view().row_slice(2 * b, 2));
+      est.accumulate_diagonal(1, bd.d_ss.matrix_view().row_ptr(b), nullptr, 16);
+      est.accumulate_dense(2, bd.X2.matrix_view().row_slice(b, 1), false,
+                           bd.dY2.matrix_view().row_slice(b, 1));
+      est.accumulate_qmc_blocked_dense(3, 0, bd.ae0.matrix_view().row_slice(2 * b, 2),
+                                       bd.du0.matrix_view().row_slice(2 * b, 2));
+      est.accumulate_qmc_blocked_dense(3, 1, bd.ae1.matrix_view().row_slice(2 * b, 2),
+                                       bd.du1.matrix_view().row_slice(2 * b, 2));
+      est.accumulate_diagonal(4, bd.d_jd.matrix_view().row_ptr(b), nullptr, 10);
+    }
+  };
+
+  auto run_gpu_kfac_views = [&](auto& gstats, const BatchData& bd, auto& d_ss_mean, auto& d_jd_mean, auto tag) {
+    using Scalar = decltype(tag);
+    auto up = [&](const double* ptr, std::size_t sz) {
+      DeviceBuffer<Scalar> buf;
+      const auto v = to_vec_T<Scalar>(std::vector<double>(ptr, ptr + sz));
+      buf.upload(v.data(), sz, ctx.stream());
+      return buf;
+    };
+    gstats.zero_batch(ctx);
+    auto dX0 = up(bd.X0.data(), bd.X0.size()), ddY0 = up(bd.dY0.data(), bd.dY0.size()), dW0 = up(bd.W0.data(), bd.W0.size());
+    auto dX2 = up(bd.X2.data(), bd.X2.size()), ddY2 = up(bd.dY2.data(), bd.dY2.size()), dW2 = up(bd.W2.data(), bd.W2.size());
+    auto dae0 = up(bd.ae0.data(), bd.ae0.size()), ddu0 = up(bd.du0.data(), bd.du0.size()), dWq = up(bd.Wq.data(), bd.Wq.size());
+    auto dae1 = up(bd.ae1.data(), bd.ae1.size()), ddu1 = up(bd.du1.data(), bd.du1.size());
+    auto ddss = up(bd.d_ss.data(), bd.d_ss.size()), ddjd = up(bd.d_jd.data(), bd.d_jd.size());
+    cuda_linear_vjp_batched<Scalar>(ctx, dX0.matrix_view(B * 2, 6), B, 2, dW0.matrix_view(6, 8),
+                                    ddY0.matrix_view(B * 2, 8), {}, {}, nullptr, false, false,
+                                    gstats.dense_A_view(0), gstats.dense_G_view(0), true);
+    gstats.accumulate_diagonal_from_scores(ctx, 1, ddss.matrix_view(B, 16), true);
+    cuda_linear_vjp_batched<Scalar>(ctx, dX2.matrix_view(B, 12), B, 1, dW2.matrix_view(12, 8),
+                                    ddY2.matrix_view(B, 8), {}, {}, nullptr, false, false,
+                                    gstats.dense_A_view(2), gstats.dense_G_view(2), false);
+    cuda_linear_vjp_batched<Scalar>(ctx, dae0.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                    ddu0.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                    gstats.qmc_atom_A_view(3, 0), gstats.qmc_atom_G_view(3, 0), false);
+    cuda_linear_vjp_batched<Scalar>(ctx, dae1.matrix_view(B * 2, 3), B, 2, dWq.matrix_view(3, 12),
+                                    ddu1.matrix_view(B * 2, 12), {}, {}, nullptr, false, false,
+                                    gstats.qmc_atom_A_view(3, 1), gstats.qmc_atom_G_view(3, 1), false);
+    gstats.accumulate_diagonal_from_scores(ctx, 4, ddjd.matrix_view(B, 10), true);
+    const auto vss = to_vec_T<Scalar>(bd.ss_mean);
+    const auto vjd = to_vec_T<Scalar>(bd.jd_mean);
+    d_ss_mean.upload(vss.data(), 16, ctx.stream());
+    d_jd_mean.upload(vjd.data(), 10, ctx.stream());
+    auto views = gstats.views(1.0);
+    views[1].d_diag_sum = d_ss_mean.data();
+    views[4].d_diag_sum = d_jd_mean.data();
+    return views;
+  };
+
+  // 7a) KFAC center_diag=false vs center_diag=true CPU/GPU parity (FP64 & FP32)
+  std::vector<double> kfac_out_unc, kfac_out_cen;
+  for (bool center : {false, true}) {
+    KfacConfig kcfg;
+    kcfg.lr = {0.05, 1.0, 1000.0};
+    kcfg.damping = 1.0e-3;
+    kcfg.norm_constraint = 2.0e-3;
+    kcfg.cov_ema_decay = 0.95;
+    kcfg.cov_update_every = 1;
+    kcfg.invert_every = 1;
+    kcfg.center_diag = center;
+
+    std::vector<double> p_cpu = init_p;
+    KfacOptimizer cpu_kfac(kcfg, blocks, P);
+    DeviceBuffer<double> d_p64, d_sm64, d_jm64, d_g64;
+    d_p64.upload(init_p.data(), P, ctx.stream());
+    GpuKfacOptimizer<double> gpu64(kcfg, blocks, P, &ctx);
+    GpuKfacStats<double> st64(ctx, blocks, P);
+
+    const auto init_f32 = to_vec_T<float>(init_p);
+    DeviceBuffer<float> d_p32, d_sm32, d_jm32, d_g32;
+    d_p32.upload(init_f32.data(), P, ctx.stream());
+    GpuKfacOptimizer<float> gpu32(kcfg, blocks, P, &ctx);
+    GpuKfacStats<float> st32(ctx, blocks, P);
+
+    for (int s = 0; s < 3; ++s) {
+      feed_cpu(cpu_kfac.estimator(), batches[s]);
+      cpu_kfac.step_from_grad(p_cpu.data(), batches[s].grad.data(), B, -2.9, 0.05);
+
+      const auto v64 = run_gpu_kfac_views(st64, batches[s], d_sm64, d_jm64, double(0));
+      d_g64.upload(batches[s].grad.data(), P, ctx.stream());
+      gpu64.step(ctx, d_p64.data(), d_g64.data(), v64, B, -2.9, 0.05);
+
+      const auto v32 = run_gpu_kfac_views(st32, batches[s], d_sm32, d_jm32, float(0));
+      const auto g32 = to_vec_T<float>(batches[s].grad);
+      d_g32.upload(g32.data(), P, ctx.stream());
+      gpu32.step(ctx, d_p32.data(), d_g32.data(), v32, B, -2.9, 0.05);
+    }
+    const auto o64 = download_as_f64(ctx, d_p64);
+    const auto o32 = download_as_f64(ctx, d_p32);
+    const double e64 = max_abs_diff(o64.data(), p_cpu.data(), P);
+    const double e32 = max_abs_diff(o32.data(), p_cpu.data(), P);
+    REQUIRE_TRUE(gpu64.has_centered_diag() == center && gpu32.has_centered_diag() == center,
+                 "GpuKfacOptimizer::has_centered_diag flag mismatch");
+    std::printf("  [O1 KFAC center_diag=%d] FP64=%.3e | FP32=%.3e\n", center ? 1 : 0, e64, e32);
+    REQUIRE_TRUE(e64 < 1.0e-11, "GPU FP64 KFAC center_diag parity violated");
+    REQUIRE_TRUE(e32 < 1.0e-5, "GPU FP32 KFAC center_diag parity violated");
+    if (center) kfac_out_cen = o64;
+    else kfac_out_unc = o64;
+  }
+  REQUIRE_TRUE(max_abs_diff(kfac_out_unc.data(), kfac_out_cen.data(), P) > 1.0e-4,
+               "center_diag=true must change diagonal KFAC updates for non-zero-mean scores");
+
+  // 7b) EK-SPRING CenteredShrink (tau=0.15) across {center_diag=false, true} x {Path 2A slab-fused, Path 2B OOS}
+  for (bool center : {false, true}) {
+    for (bool use_oos : {false, true}) {
+      EkSpringConfig ekcfg;
+      ekcfg.lr = {0.04, 1.0, 1000.0};
+      ekcfg.subsample_size = r;
+      ekcfg.alpha = {0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 1000.0};
+      ekcfg.momentum = {0.90, 0.70, 5};
+      ekcfg.damping.damping = 1.0e-3;
+      ekcfg.damping.mode = DampingMode::Adaptive;
+      ekcfg.damping.damping_min = 5.0e-4;
+      ekcfg.cov_update_every = 1;
+      ekcfg.eig_update_every = 25;
+      ekcfg.use_ekfac = true;
+      ekcfg.ekfac_mode = EkfacMode::CenteredShrink;
+      ekcfg.centered_shrink_tau = 0.15;
+      ekcfg.center_diag = center;
+      ekcfg.use_pi_damping = true;
+      ekcfg.use_oos_trust_region = use_oos;
+      ekcfg.oos_fs_scale = 2.2;
+      ekcfg.use_geodesic = false;
+
+      std::vector<double> p_cpu = init_p;
+      EkSpringOptimizer ek_cpu(ekcfg, blocks, P, p_cpu.data());
+      DeviceBuffer<double> d_p64, d_p64_flip, d_sm64, d_jm64, d_g64, d_Os64, d_Oo64;
+      d_p64.upload(init_p.data(), P, ctx.stream());
+      d_p64_flip.upload(init_p.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<double> ek_gpu64(ekcfg, blocks, P, &ctx, d_p64.data());
+      GpuEkSpringOptimizer<double> ek_gpu64_flip(ekcfg, blocks, P, &ctx, d_p64_flip.data());
+      GpuKfacStats<double> st64(ctx, blocks, P);
+
+      const auto init_f32 = to_vec_T<float>(init_p);
+      DeviceBuffer<float> d_p32, d_sm32, d_jm32, d_g32, d_Os32, d_Oo32;
+      d_p32.upload(init_f32.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<float> ek_gpu32(ekcfg, blocks, P, &ctx, d_p32.data());
+      GpuKfacStats<float> st32(ctx, blocks, P);
+
+      for (int s = 0; s < 3; ++s) {
+        feed_cpu(ek_cpu.estimator(), batches[s]);
+        ek_cpu.step_from_subsample(
+            p_cpu.data(), batches[s].grad.data(), batches[s].O_sub.matrix_view(), {}, B, true,
+            -2.9, 0.08, nullptr, nullptr, nullptr, false,
+            use_oos ? batches[s].O_oos.matrix_view() : core::ConstMatrixView{}, {});
+
+        const auto v64 = run_gpu_kfac_views(st64, batches[s], d_sm64, d_jm64, double(0));
+        d_g64.upload(batches[s].grad.data(), P, ctx.stream());
+        d_Os64.upload(batches[s].O_sub.data(), r * P, ctx.stream());
+        d_Oo64.upload(batches[s].O_oos.data(), r * P, ctx.stream());
+        const ConstDeviceMatrixView<double> oos64 =
+            use_oos ? d_Oo64.matrix_view(r, P) : ConstDeviceMatrixView<double>{};
+        ek_gpu64.step_from_subsample(ctx, d_p64.data(), d_g64.data(), d_Os64.matrix_view(r, P),
+                                     v64, B, -2.9, 0.08, false, oos64);
+        if (s == 1) {
+          for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+            ek_gpu64_flip.curvature().flip_eigenbasis_signs_for_test(ctx, bi, 0xCAFEULL + bi);
+          }
+        }
+        ek_gpu64_flip.step_from_subsample(ctx, d_p64_flip.data(), d_g64.data(),
+                                          d_Os64.matrix_view(r, P), v64, B, -2.9, 0.08, false,
+                                          oos64);
+
+        const auto v32 = run_gpu_kfac_views(st32, batches[s], d_sm32, d_jm32, float(0));
+        const auto g32 = to_vec_T<float>(batches[s].grad);
+        const auto Os32 = to_vec_T<float>(std::vector<double>(batches[s].O_sub.data(),
+                                                              batches[s].O_sub.data() + r * P));
+        const auto Oo32 = to_vec_T<float>(std::vector<double>(batches[s].O_oos.data(),
+                                                              batches[s].O_oos.data() + r * P));
+        d_g32.upload(g32.data(), P, ctx.stream());
+        d_Os32.upload(Os32.data(), r * P, ctx.stream());
+        d_Oo32.upload(Oo32.data(), r * P, ctx.stream());
+        const ConstDeviceMatrixView<float> oos32 =
+            use_oos ? d_Oo32.matrix_view(r, P) : ConstDeviceMatrixView<float>{};
+        ek_gpu32.step_from_subsample(ctx, d_p32.data(), d_g32.data(), d_Os32.matrix_view(r, P),
+                                     v32, B, -2.9, 0.08, false, oos32);
+      }
+
+      const auto o64 = download_as_f64(ctx, d_p64);
+      const auto o64_flip = download_as_f64(ctx, d_p64_flip);
+      const auto o32 = download_as_f64(ctx, d_p32);
+      const double e64 = max_abs_diff(o64.data(), p_cpu.data(), P);
+      const double eflip = max_abs_diff(o64.data(), o64_flip.data(), P);
+      const double e32 = max_abs_diff(o32.data(), p_cpu.data(), P);
+      std::printf("  [O2 CenteredShrink cen=%d %s] FP64=%.3e | flip=%.3e | FP32=%.3e\n",
+                  center ? 1 : 0, use_oos ? "Path2B-OOS" : "Path2A-Slab", e64, eflip, e32);
+      REQUIRE_TRUE(e64 < 1.0e-11, "GPU FP64 CenteredShrink parity violated");
+      REQUIRE_TRUE(eflip < 1.0e-12, "GPU FP64 CenteredShrink sign-flip invariance violated");
+      REQUIRE_TRUE(e32 < 1.0e-5, "GPU FP32 CenteredShrink parity violated");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2031,6 +2294,9 @@ int main() {
 
   test_progressive_adam_ekspring_gpu(ctx);
   std::printf("[PASS] 6. Universal Progressive FS-Matched Adam-EK-SPRING (auto-gating, damping ramp, EK-SPRING v2 parity, NaN rollback)\n");
+
+  test_centered_diag_and_centered_shrink_gpu(ctx);
+  std::printf("[PASS] 7. O1 center_diag & O2 CenteredShrink CPU/GPU parity (KFAC + EK-SPRING Path 2A & 2B, FP64 & FP32)\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");
