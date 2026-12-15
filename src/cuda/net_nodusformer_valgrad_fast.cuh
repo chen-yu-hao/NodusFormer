@@ -399,7 +399,7 @@ template <typename T>
 __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
                                                  std::size_t ne,
                                                  std::size_t na,
-                                                 bool rescale_inputs,
+                                                 detail::GpuFeatureParams fp,
                                                  const T* __restrict__ d_R,
                                                  const T* __restrict__ d_atoms,
                                                  const T* __restrict__ d_spins,
@@ -413,7 +413,8 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
   const unsigned int ne_u = static_cast<unsigned int>(ne);
   const std::size_t bi = idx / atom_slots;
   const unsigned int I = static_cast<unsigned int>(idx % atom_slots);
-  const std::size_t d1 = 4 * na;
+  const std::size_t atom_dim = fp.zora_features ? 8 : 4;
+  const std::size_t d1 = atom_dim * na;
   const std::size_t d_in = d1 + 1;
 
   if (I == 0u) {
@@ -433,8 +434,8 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
   d_ae_out[idx * 3 + 2] = u2;
   d_r_ae_out[idx] = r;
 
-  T* dst = feat_out + bi * d_in + static_cast<std::size_t>(I) * 4;
-  if (!rescale_inputs) {
+  T* dst = feat_out + bi * d_in + static_cast<std::size_t>(I) * atom_dim;
+  if (!fp.rescale_inputs) {
     dst[0] = r;
     dst[1] = u0;
     dst[2] = u1;
@@ -446,6 +447,14 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
     dst[1] = u0 * s;
     dst[2] = u1 * s;
     dst[3] = u2 * s;
+  }
+  if (fp.zora_features) {
+    const T z_s = (I < 64u) ? static_cast<T>(fp.z_scale[I]) : T(1);
+    const T g_z = z_s / (T(1) + z_s * r);
+    dst[4] = vg_log1p(z_s * r);
+    dst[5] = u0 * g_z;
+    dst[6] = u1 * g_z;
+    dst[7] = u2 * g_z;
   }
 }
 
@@ -4906,7 +4915,7 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
     unsigned int ne,
     unsigned int na,
     unsigned int n_upairs,
-    bool rescale_inputs,
+    detail::GpuFeatureParams fp,
     const T* __restrict__ d_R,
     const T* __restrict__ d_spins,
     const T* __restrict__ d_ae,
@@ -5030,7 +5039,8 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
   // 2. OBC 1e feature coordinate VJP (`d_feat` contracted with analytic `d(feat)/dr_i`).
   if (na > 0u && d_feat != nullptr) {
     constexpr T kTiny1e = std::is_same_v<T, float> ? static_cast<T>(1e-30f) : static_cast<T>(1e-30);
-    const unsigned int d1 = 4u * na;
+    const unsigned int atom_dim = fp.zora_features ? 8u : 4u;
+    const unsigned int d1 = atom_dim * na;
     for (unsigned int i = tid; i < ne; i += 256u) {
       const std::size_t bi = b * ne + i;
       const T* df_i = d_feat + bi * d1;
@@ -5038,10 +5048,11 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
       const T* r_i = d_r_ae + bi * na;
       T g0 = T(0), g1 = T(0), g2 = T(0);
       for (unsigned int I = 0u; I < na; ++I) {
-        const T df0 = df_i[I * 4u + 0u];
-        const T df1 = df_i[I * 4u + 1u];
-        const T df2 = df_i[I * 4u + 2u];
-        const T df3 = df_i[I * 4u + 3u];
+        const T* df_a = df_i + I * atom_dim;
+        const T df0 = df_a[0];
+        const T df1 = df_a[1];
+        const T df2 = df_a[2];
+        const T df3 = df_a[3];
         const T u0 = ae_i[I * 3u + 0u];
         const T u1 = ae_i[I * 3u + 1u];
         const T u2 = ae_i[I * 3u + 2u];
@@ -5050,7 +5061,7 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
         const T dr0 = u0 * inv_r;
         const T dr1 = u1 * inv_r;
         const T dr2 = u2 * inv_r;
-        if (!rescale_inputs) {
+        if (!fp.rescale_inputs) {
           g0 = vg_fma(df0, dr0, g0 + df1);
           g1 = vg_fma(df0, dr1, g1 + df2);
           g2 = vg_fma(df0, dr2, g2 + df3);
@@ -5063,6 +5074,19 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
           g0 = vg_fma(rad, dr0, vg_fma(s, df1, g0));
           g1 = vg_fma(rad, dr1, vg_fma(s, df2, g1));
           g2 = vg_fma(rad, dr2, vg_fma(s, df3, g2));
+        }
+        if (fp.zora_features) {
+          const T df4 = df_a[4];
+          const T df5 = df_a[5];
+          const T df6 = df_a[6];
+          const T df7 = df_a[7];
+          const T z_s = (I < 64u) ? static_cast<T>(fp.z_scale[I]) : T(1);
+          const T g_z = z_s / (T(1) + z_s * r);
+          const T dot_z = df5 * u0 + df6 * u1 + df7 * u2;
+          const T rad_z = g_z * (df4 - g_z * dot_z);
+          g0 = vg_fma(rad_z, dr0, vg_fma(g_z, df5, g0));
+          g1 = vg_fma(rad_z, dr1, vg_fma(g_z, df6, g1));
+          g2 = vg_fma(rad_z, dr2, vg_fma(g_z, df7, g2));
         }
       }
       s_grad[i * 3u + 0u] += g0;

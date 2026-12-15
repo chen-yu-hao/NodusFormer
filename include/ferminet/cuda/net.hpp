@@ -346,6 +346,20 @@ class GpuPsiformer final : public GpuWavefunction<T> {
   DeviceBuffer<T> d_kpoints_;  ///< `[N_k * 3]` (for `kPbcMultiwave`)
 };
 
+struct GpuDetDiagnostics {
+  std::size_t num_walkers = 0;
+  std::size_t num_dets = 0;
+  double k_eff_walker = 0.0;
+  double k_eff_global = 0.0;
+  std::size_t active_dets = 0;
+  std::size_t dead_dets = 0;
+  double min_delta_logdet = 0.0;
+  double sign_cancellation = 0.0;
+  std::vector<double> det_log_weights;
+  std::vector<double> det_mean_probs;
+  std::vector<double> det_median_logdets;
+};
+
 /// High-performance CUDA GPU NodusFormer Wavefunction (`T = float` or `double`, `sm_89`):
 /// - True 5-plane 1e-sparse Loop Transformer + 8-plane pair-sparse smooth RBF & bounded short-range
 ///   neural pair Jastrow + factored O(H N^2 d) pair-biased attention + FP64-promoted O(N^3) low-rank
@@ -451,6 +465,47 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                                const T* d_target_alpha,
                                                const T* d_target_beta,
                                                T* d_grad_params_out) const;
+
+  using DetDiagnostics = GpuDetDiagnostics;
+
+  struct GaugeTransformPlan {
+    bool applied = false;
+    bool scale_env_1e = false;
+    bool scale_env_lr = false;
+    double alpha_max_shift = 0.0;
+    double floor = 0.0;
+    double pull = 0.0;
+    bool hold_alpha_zero = false;
+    std::vector<double> s_k;
+    std::vector<double> sqrt_s_k;
+    std::vector<double> cbrt_s_k;
+    std::vector<double> delta_k;
+    std::vector<double> alpha_new;
+    std::vector<double> alpha_vel_scale;
+  };
+
+  DetDiagnostics det_diagnostics(CudaContext& ctx) const;
+
+  GaugeTransformPlan compute_det_gauge_plan(CudaContext& ctx,
+                                            double floor = 0.0,
+                                            bool hold_alpha_zero = false,
+                                            double pull = 0.0) const;
+
+  /// `mode`: `0` = primary params (set `alpha_new`), `1` = EMA params (shift `alpha += delta - max`), `2` = velocity.
+  void apply_det_gauge_to_buffer(CudaContext& ctx,
+                                 T* d_target_params,
+                                 const GaugeTransformPlan& plan,
+                                 int mode = 0) const;
+
+  void apply_det_gauge_to_buffer_f64(CudaContext& ctx,
+                                     double* d_target_params,
+                                     const GaugeTransformPlan& plan,
+                                     int mode = 1) const;
+
+  GaugeTransformPlan recenter_det_gauge(CudaContext& ctx,
+                                        double floor = 0.0,
+                                        bool hold_alpha_zero = false,
+                                        double pull = 0.0);
 
   struct CheckpointStats {
     std::size_t reused_walkers = 0;
@@ -611,6 +666,10 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   DeviceBuffer<T> d_atoms_;
   DeviceBuffer<T> d_spins_;
   DeviceBuffer<T> d_kpoints_;
+
+  mutable DeviceBuffer<double> last_raw_logdets_;
+  mutable DeviceBuffer<double> last_signs_k_;
+  mutable std::size_t last_raw_logdets_batch_ = 0;
 
   // Persistent multi-bucket zero-copy CUDA Graph cache for `eval_log_psi_chunk` (MCMC + ECP quad):
   static constexpr int kNumLogPsiBuckets = 4;

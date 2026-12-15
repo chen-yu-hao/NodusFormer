@@ -150,6 +150,7 @@ class GpuTrainer {
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
   ham::CoreHoleBatchSummary evaluate_core_hole();
+  GpuDetDiagnostics det_diagnostics();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
                                                         bool promote_fp64 = true);
@@ -217,6 +218,7 @@ class GpuTrainer {
   GpuTrainerOptions opts_;
   CudaContext ctx_;
   bool initialized_ = false;
+  bool init_warmup_done_ = false;
 
   SystemSpec sys_;
   std::size_t num_states_ = 1;
@@ -374,6 +376,7 @@ class CudaTrainerRunner {
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
   ham::CoreHoleBatchSummary evaluate_core_hole();
+  GpuDetDiagnostics det_diagnostics();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
                                                         bool promote_fp64 = true);

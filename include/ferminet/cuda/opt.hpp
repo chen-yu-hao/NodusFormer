@@ -308,6 +308,7 @@ class GpuKfacOptimizer {
   void download_velocities(CudaContext& ctx, double* host_vel_out) const;
   void upload_velocities(CudaContext& ctx, const double* host_vel_in);
   void reset_velocity(CudaContext& ctx);
+  T* d_velocity() noexcept { return d_velocities_.data(); }
 
   // Internal flat POD device descriptors (public for NVCC `__global__` template instantiation):
   struct EigTask {
@@ -689,6 +690,8 @@ class GpuKSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::KSpringState& host_state);
   ferminet::opt::KSpringState download_state(CudaContext& ctx) const;
   void reset_velocity(CudaContext& ctx);
+  T* d_velocity() noexcept { return d_velocity_.data(); }
+  T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
 
  private:
   ferminet::opt::KSpringConfig cfg_;
@@ -821,6 +824,8 @@ class GpuEkSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
   void reset_velocity(CudaContext& ctx);
+  T* d_velocity() noexcept { return d_velocity_.data(); }
+  T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
   /// without touching parameters or advancing `step_`).
@@ -849,6 +854,8 @@ class GpuEkSpringOptimizer {
   void reset_progressive_adam(CudaContext& ctx);
   void upload_progressive_adam_state(CudaContext& ctx, const ferminet::opt::AdamEkSpringState& st);
   ferminet::opt::AdamEkSpringState download_progressive_adam_state(CudaContext& ctx) const;
+  double* d_prog_adam_mu() noexcept { return d_prog_adam_mu_.empty() ? nullptr : d_prog_adam_mu_.data(); }
+  double* d_prog_adam_nu() noexcept { return d_prog_adam_nu_.empty() ? nullptr : d_prog_adam_nu_.data(); }
 
  private:
   ferminet::opt::EkSpringConfig cfg_;
@@ -866,6 +873,8 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<double> d_ekfac_ema_backup_;  ///< Ping-pong next-EMA buffer (zero backup/rollback copy!)
   DeviceBuffer<T> d_wd_mask_;
   DeviceBuffer<T> d_anchor_params_;
+  DeviceBuffer<std::uint8_t> d_diag_mask_;
+  DeviceBuffer<double> d_damp_mult_;
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
 

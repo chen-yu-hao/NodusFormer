@@ -689,6 +689,11 @@ void GpuTrainer<T>::build_wavefunction() {
       nf.use_attn_out_proj = nc.nodusformer.use_attn_out_proj;
       nf.use_det_weights = nc.nodusformer.use_det_weights;
       nf.envelope_sigma_min = nc.nodusformer.envelope_sigma_min;
+      nf.use_en_jastrow = nc.nodusformer.use_en_jastrow;
+      nf.en_jastrow_init_cusp_frac = nc.nodusformer.en_jastrow_init_cusp_frac;
+      nf.normalize_envelope_pi = nc.nodusformer.normalize_envelope_pi;
+      nf.zora_envelope_init = nc.nodusformer.zora_envelope_init;
+      nf.lowrank_v_kfac_kronecker = nc.nodusformer.lowrank_v_kfac_kronecker;
       auto cpu_nf = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
       cpu_wf_init_ = cpu_nf;
       base_wf_ = std::make_shared<GpuNodusFormer<T>>(ctx_, *cpu_nf);
@@ -1730,6 +1735,7 @@ template <typename T>
 void GpuTrainer<T>::warmup_curvature(int steps) {
   initialize();
   pending_restore_warmup_steps_ = 0;
+  init_warmup_done_ = true;
   if (steps <= 0 || spinor_wf_ || (!kfac_ && !kspring_ && !ekspring_)) return;
   const auto t0 = Clock::now();
   const std::size_t B = cfg_.batch_size;
@@ -1962,6 +1968,16 @@ template <typename T>
 train::TrainStepStats GpuTrainer<T>::step() {
   initialize();
   run_pending_restore_warmup();
+  if (!init_warmup_done_ && cfg_.optim.init_warmup_steps > 0 &&
+      !spinor_wf_ && (kfac_ || kspring_ || ekspring_)) {
+    init_warmup_done_ = true;
+    const std::int64_t opt_step =
+        ekspring_ ? ekspring_->step_count()
+                  : (kspring_ ? kspring_->step_count() : kfac_->step_count());
+    if (t_ <= 1 && opt_step <= 1) {
+      warmup_curvature(cfg_.optim.init_warmup_steps);
+    }
+  }
   const auto t_step0 = Clock::now();
   const std::uint64_t step_idx = static_cast<std::uint64_t>(t_);
   const std::size_t B = cfg_.batch_size;
@@ -2243,6 +2259,16 @@ train::TrainStepStats GpuTrainer<T>::step() {
                               opt_type_ == "kspring" || opt_type_ == "ekspring" ||
                               opt_type_ == "proximal_ekspring" || opt_type_ == "adam_ekspring");
     const bool need_spring_eps = (opt_type_ == "spring" && !spring_use_sharded_);
+    if (cfg_.optim.clip_local_energy_late > 0.0 && cfg_.optim.clip_local_energy > 0.0) {
+      const double eff_clip = ferminet::opt::eval_scheduled_clip(
+          cfg_.optim.clip_local_energy, cfg_.optim.clip_local_energy_late,
+          cfg_.optim.clip_ramp_start, t_);
+      if (std::abs(eff_clip - clipper_->config().clip_local_energy) > 1.0e-12) {
+        GpuLossClipConfig lcfg = clipper_->config();
+        lcfg.clip_local_energy = eff_clip;
+        clipper_ = std::make_unique<GpuLossClipper<T>>(lcfg);
+      }
+    }
     const GpuLossStats lstats = clipper_->clip_and_weight(
         ctx_, B, d_opt_energy, need_grad_w ? d_grad_weights_.data() : nullptr,
         need_spring_eps ? d_spring_eps_bar_.data() : nullptr);
@@ -2709,6 +2735,52 @@ train::TrainStepStats GpuTrainer<T>::step() {
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
 
+  if (st.finite && !rolled_back && cfg_.optim.det_gauge_recenter_every > 0 &&
+      ((t_ + 1) % cfg_.optim.det_gauge_recenter_every == 0) &&
+      !spinor_wf_ && cfg_.system.states < 2) {
+    if (auto* nf = dynamic_cast<GpuNodusFormer<T>*>(base_wf_.get())) {
+      if (nf->config().use_det_weights && nf->determinants() > 1) {
+        const bool hold_zero = (t_ < cfg_.optim.det_log_weight_warmup_steps);
+        const auto plan = nf->recenter_det_gauge(ctx_, cfg_.optim.det_log_weight_floor, hold_zero,
+                                                 cfg_.optim.det_log_weight_pull);
+        if (plan.applied) {
+          if (ekspring_) {
+            if (ekspring_->d_velocity() != nullptr) {
+              nf->apply_det_gauge_to_buffer(ctx_, ekspring_->d_velocity(), plan, /*mode=*/2);
+            }
+            if (ekspring_->d_anchor_params() != nullptr) {
+              nf->apply_det_gauge_to_buffer(ctx_, ekspring_->d_anchor_params(), plan, /*mode=*/1);
+            }
+            if (opt_type_ == "adam_ekspring") {
+              if (ekspring_->d_prog_adam_mu() != nullptr) {
+                nf->apply_det_gauge_to_buffer_f64(ctx_, ekspring_->d_prog_adam_mu(), plan, /*mode=*/2);
+              }
+              if (ekspring_->d_prog_adam_nu() != nullptr) {
+                // Second moment `nu` scales as `S^2` (and `alpha_vel_scale^2` on `det_log_weights`).
+                nf->apply_det_gauge_to_buffer_f64(ctx_, ekspring_->d_prog_adam_nu(), plan, /*mode=*/2);
+                nf->apply_det_gauge_to_buffer_f64(ctx_, ekspring_->d_prog_adam_nu(), plan, /*mode=*/2);
+              }
+            }
+          } else if (kspring_) {
+            if (kspring_->d_velocity() != nullptr) {
+              nf->apply_det_gauge_to_buffer(ctx_, kspring_->d_velocity(), plan, /*mode=*/2);
+            }
+            if (kspring_->d_anchor_params() != nullptr) {
+              nf->apply_det_gauge_to_buffer(ctx_, kspring_->d_anchor_params(), plan, /*mode=*/1);
+            }
+          } else if (kfac_ && kfac_->d_velocity() != nullptr) {
+            nf->apply_det_gauge_to_buffer(ctx_, kfac_->d_velocity(), plan, /*mode=*/2);
+          }
+          if (ema_initialized_ && d_ema_params_.size() == P) {
+            nf->apply_det_gauge_to_buffer_f64(ctx_, d_ema_params_.data(), plan, /*mode=*/1);
+            ema_host_dirty_ = true;
+          }
+          sampler_state_.invalidate_cache();
+        }
+      }
+    }
+  }
+
   if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 &&
       t_ >= cfg_.optim.iterations / 2 && P > 0) {
     const bool init_ema = (!ema_initialized_ || d_ema_params_.size() != P);
@@ -2747,6 +2819,14 @@ std::vector<train::TrainStepStats> GpuTrainer<T>::run(
   if (ckpt_) ckpt_->save(make_checkpoint_payload());
   if (csv_) csv_->flush();
   return hist;
+}
+
+template <typename T>
+GpuDetDiagnostics GpuTrainer<T>::det_diagnostics() {
+  if (auto* nf = dynamic_cast<const GpuNodusFormer<T>*>(base_wf_.get())) {
+    return nf->det_diagnostics(ctx_);
+  }
+  return GpuDetDiagnostics{};
 }
 
 template <typename T>
@@ -2997,13 +3077,16 @@ train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   // `step()` consumes pending restore burn-in / curvature warmup; keep them for the real run.
   const int saved_pending_burn_in = pending_restore_burn_in_;
   const int saved_pending_warmup = pending_restore_warmup_steps_;
+  const bool saved_init_warmup = init_warmup_done_;
   pending_restore_burn_in_ = 0;
   pending_restore_warmup_steps_ = 0;
+  init_warmup_done_ = true;
   auto restore = [&] {
     opts_.verbose = prev_verbose;
     opts_.write_outputs = prev_write;
     pending_restore_burn_in_ = saved_pending_burn_in;
     pending_restore_warmup_steps_ = saved_pending_warmup;
+    init_warmup_done_ = saved_init_warmup;
     // Restore exact pre-benchmark state:
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_.data(), saved_R.data(), B * D * sizeof(T),
                                         cudaMemcpyDeviceToDevice, ctx_.stream()));
@@ -3294,6 +3377,11 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     core::Tensor<double> es({1}, false);
     es[0] = static_cast<double>(st.ekfac_step);
     p.opt_tensors["ekspring_ekfac_step"] = std::move(es);
+    core::Tensor<double> av({3}, false);
+    av[0] = st.adaptive_var.ema_energy_var;
+    av[1] = st.adaptive_var.ref_energy_var;
+    av[2] = st.adaptive_var.initialized ? 1.0 : 0.0;
+    p.opt_tensors["ekspring_adaptive_var"] = std::move(av);
     if (opt_type_ == "adam_ekspring") {
       const auto ast = ekspring_->download_progressive_adam_state(ctx_);
       put("adam_ek_mu", ast.mu);
@@ -3420,6 +3508,12 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       if (auto it = p.opt_tensors.find("ekspring_ekfac_step");
           it != p.opt_tensors.end() && it->second.size() == 1) {
         st.ekfac_step = static_cast<std::int64_t>(it->second[0]);
+      }
+      if (auto it = p.opt_tensors.find("ekspring_adaptive_var");
+          it != p.opt_tensors.end() && it->second.size() >= 3) {
+        st.adaptive_var.ema_energy_var = it->second[0];
+        st.adaptive_var.ref_energy_var = it->second[1];
+        st.adaptive_var.initialized = (it->second[2] > 0.5);
       }
       st.step = opt_step;
       ekspring_->upload_state(ctx_, st);
@@ -3587,6 +3681,10 @@ std::pair<double, double> CudaTrainerRunner::evaluate_energy() {
 
 ham::CoreHoleBatchSummary CudaTrainerRunner::evaluate_core_hole() {
   return f64_ ? f64_->evaluate_core_hole() : f32_->evaluate_core_hole();
+}
+
+GpuDetDiagnostics CudaTrainerRunner::det_diagnostics() {
+  return f64_ ? f64_->det_diagnostics() : f32_->det_diagnostics();
 }
 
 GpuPostConvergenceReport CudaTrainerRunner::evaluate_excited_diagnostics(

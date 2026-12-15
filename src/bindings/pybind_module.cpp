@@ -265,6 +265,24 @@ py::dict core_hole_summary_dict(const ham::CoreHoleBatchSummary& r) {
   return d;
 }
 
+#ifdef FERMINET_HAS_CUDA
+py::dict det_diagnostics_dict(const cuda::GpuDetDiagnostics& r) {
+  py::dict d;
+  d["num_walkers"] = r.num_walkers;
+  d["num_dets"] = r.num_dets;
+  d["k_eff_walker"] = r.k_eff_walker;
+  d["k_eff_global"] = r.k_eff_global;
+  d["active_dets"] = r.active_dets;
+  d["dead_dets"] = r.dead_dets;
+  d["min_delta_logdet"] = r.min_delta_logdet;
+  d["sign_cancellation"] = r.sign_cancellation;
+  d["det_log_weights"] = vec_to_np(r.det_log_weights);
+  d["det_mean_probs"] = vec_to_np(r.det_mean_probs);
+  d["det_median_logdets"] = vec_to_np(r.det_median_logdets);
+  return d;
+}
+#endif
+
 py::dict opt_stats_dict(const opt::OptimizerStepStats& s) {
   py::dict d;
   d["step"] = s.step;
@@ -675,7 +693,10 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                        const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
                        std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id,
                        const std::string& attn_mode, bool use_attn_out_proj,
-                       bool use_det_weights, double envelope_sigma_min) {
+                       bool use_det_weights, double envelope_sigma_min, bool zora_features,
+                       bool use_en_jastrow, double en_jastrow_init_cusp_frac,
+                       bool normalize_envelope_pi, bool zora_envelope_init,
+                       bool lowrank_v_kfac_kronecker) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -696,11 +717,17 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              c.envelope.kind = parse_envelope(envelope);
              c.jastrow = parse_jastrow(jastrow);
              c.feature_layer.rescale_inputs = rescale_inputs;
+             c.feature_layer.zora_features = zora_features;
              if (sys.pbc.enabled) c.feature_layer.kind = net::FeatureLayerKind::kPbc;
              c.attn_mode = attn_mode;
              c.use_attn_out_proj = use_attn_out_proj;
              c.use_det_weights = use_det_weights;
              c.envelope_sigma_min = envelope_sigma_min;
+             c.use_en_jastrow = use_en_jastrow;
+             c.en_jastrow_init_cusp_frac = en_jastrow_init_cusp_frac;
+             c.normalize_envelope_pi = normalize_envelope_pi;
+             c.zora_envelope_init = zora_envelope_init;
+             c.lowrank_v_kfac_kronecker = lowrank_v_kfac_kronecker;
              auto h = std::make_shared<PyGpuNodusFormer<T>>();
              h->ctx = ensure_ctx(std::move(ctx), device_id);
              h->wf = std::make_unique<cuda::GpuNodusFormer<T>>(*h->ctx, sys, c, seed);
@@ -718,7 +745,10 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("rescale_inputs") = true, py::arg("seed") = 42, py::arg("ctx") = nullptr,
            py::arg("device_id") = 0, py::arg("attn_mode") = "dense_v",
            py::arg("use_attn_out_proj") = false, py::arg("use_det_weights") = false,
-           py::arg("envelope_sigma_min") = 0.0);
+           py::arg("envelope_sigma_min") = 0.0, py::arg("zora_features") = false,
+           py::arg("use_en_jastrow") = false, py::arg("en_jastrow_init_cusp_frac") = 0.0,
+           py::arg("normalize_envelope_pi") = false, py::arg("zora_envelope_init") = false,
+           py::arg("lowrank_v_kfac_kronecker") = false);
 
   py::class_<PyGpuFirNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuFirNodusFormer<T>>>(
       m, fnf_name.c_str())
@@ -1670,7 +1700,10 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                        double pair_jastrow_r0, int determinants, bool bias_orbitals,
                        const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
                        int states, std::uint64_t seed, const std::string& attn_mode,
-                       bool use_attn_out_proj, bool use_det_weights, double envelope_sigma_min) {
+                       bool use_attn_out_proj, bool use_det_weights, double envelope_sigma_min,
+                       bool zora_features, bool use_en_jastrow, double en_jastrow_init_cusp_frac,
+                       bool normalize_envelope_pi, bool zora_envelope_init,
+                       bool lowrank_v_kfac_kronecker) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -1691,12 +1724,18 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.envelope.kind = parse_envelope(envelope);
              c.jastrow = parse_jastrow(jastrow);
              c.feature_layer.rescale_inputs = rescale_inputs;
+             c.feature_layer.zora_features = zora_features;
              if (sys.pbc.enabled) c.feature_layer.kind = net::FeatureLayerKind::kPbc;
              c.states = static_cast<std::size_t>(states);
              c.attn_mode = attn_mode;
              c.use_attn_out_proj = use_attn_out_proj;
              c.use_det_weights = use_det_weights;
              c.envelope_sigma_min = envelope_sigma_min;
+             c.use_en_jastrow = use_en_jastrow;
+             c.en_jastrow_init_cusp_frac = en_jastrow_init_cusp_frac;
+             c.normalize_envelope_pi = normalize_envelope_pi;
+             c.zora_envelope_init = zora_envelope_init;
+             c.lowrank_v_kfac_kronecker = lowrank_v_kfac_kronecker;
              return std::make_shared<net::NodusFormerWavefunction>(sys, c, seed);
            }),
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
@@ -1710,7 +1749,10 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42,
            py::arg("attn_mode") = "dense_v", py::arg("use_attn_out_proj") = false,
-           py::arg("use_det_weights") = false, py::arg("envelope_sigma_min") = 0.0)
+           py::arg("use_det_weights") = false, py::arg("envelope_sigma_min") = 0.0,
+           py::arg("zora_features") = false, py::arg("use_en_jastrow") = false,
+           py::arg("en_jastrow_init_cusp_frac") = 0.0, py::arg("normalize_envelope_pi") = false,
+           py::arg("zora_envelope_init") = false, py::arg("lowrank_v_kfac_kronecker") = false)
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
         core::Arena arena(1 << 20);
         std::vector<F64Array> out;
@@ -4109,6 +4151,11 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              ham::CoreHoleBatchSummary s;
              { py::gil_scoped_release g; s = t.evaluate_core_hole(); }
              return core_hole_summary_dict(s);
+           })
+      .def("det_diagnostics", [](cuda::CudaTrainerRunner& t) {
+             cuda::GpuDetDiagnostics s;
+             { py::gil_scoped_release g; s = t.det_diagnostics(); }
+             return det_diagnostics_dict(s);
            })
       .def("benchmark", [](cuda::CudaTrainerRunner& t, int iters) {
              train::BenchmarkReport r;

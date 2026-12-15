@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -559,6 +560,8 @@ enum class MomentumGainMode {
 struct EkSpringConfig {
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
+  double lr_damping_coscale = 0.0;          ///< EK-SPRING v3 co-scaling exponent `theta`: `eff_lr *= (lam_base/lam_0)^theta` (`0` = off)
+  double damping_noise_floor_scale = 0.0;   ///< Optional batch-/variance-invariant noise floor `c_sigma * sqrt(ref_var / B)` (`0` = off)
 
   std::size_t subsample_size = 128;
   SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
@@ -591,6 +594,9 @@ struct EkSpringConfig {
   EkfacMode ekfac_mode = EkfacMode::TraceMatched;
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
+  bool diag_raw_ekfac = false;               ///< Skip uncentered TraceMatched/pi_damping on Diagonal/ScaleShift blocks (unfreezes Jastrow)
+  double envelope_pi_damping_mult = 1.0;     ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks (`1.0` = off)
+  double envelope_sigma_damping_mult = 1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks (`1.0` = off)
 
   CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
@@ -678,11 +684,63 @@ class EkSpringOptimizer {
   EkSpringConfig cfg_;
   KfacCurvatureEstimator estimator_;
   std::vector<double> wd_mask_;
+  std::vector<std::uint8_t> diag_mask_;
+  std::vector<double> damp_mult_;
   EkSpringState state_;
   std::vector<KfacCurvatureEstimator> thread_accs_;
   core::Tensor<double> O_re_buf_;
   core::Tensor<double> O_im_buf_;
 };
+
+/// Build per-parameter diagonal-block mask (`1` for `Diagonal`/`ScaleShiftDiagonal`, `0` otherwise)
+/// and per-parameter envelope damping multipliers (`1.0` default; `env_pi_mult` on `envelope*/pi`,
+/// `env_sigma_mult` on `envelope*/sigma` Diagonal blocks).
+inline void build_ekspring_diag_masks(const std::vector<ParamBlockMeta>& blocks,
+                                      std::size_t num_params,
+                                      double env_pi_mult,
+                                      double env_sigma_mult,
+                                      std::vector<std::uint8_t>& diag_mask_out,
+                                      std::vector<double>& damp_mult_out) {
+  diag_mask_out.assign(num_params, 0u);
+  damp_mult_out.assign(num_params, 1.0);
+  auto ends_with = [](const std::string& s, const char* suf, std::size_t n) {
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+  };
+  for (const auto& blk : blocks) {
+    const bool is_diag = (blk.kfac_type == ParamBlockType::Diagonal ||
+                          blk.kfac_type == ParamBlockType::ScaleShiftDiagonal);
+    if (!is_diag || blk.offset >= num_params || blk.size == 0) continue;
+    const std::size_t end = std::min(blk.offset + blk.size, num_params);
+    for (std::size_t j = blk.offset; j < end; ++j) {
+      diag_mask_out[j] = 1u;
+    }
+    if (blk.kfac_type == ParamBlockType::Diagonal) {
+      std::string lower = blk.name;
+      for (char& ch : lower) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      if (lower.find("envelope") != std::string::npos) {
+        const bool is_pi = ends_with(lower, "/pi", 3) ||
+                           (lower.find("/pi/") != std::string::npos) ||
+                           ends_with(lower, "_pi", 3);
+        const bool is_sigma = ends_with(lower, "/sigma", 6) ||
+                              (lower.find("/sigma/") != std::string::npos) ||
+                              ends_with(lower, "_sigma", 6);
+        double mult = 1.0;
+        if (is_pi && env_pi_mult > 0.0) {
+          mult = env_pi_mult;
+        } else if (is_sigma && env_sigma_mult > 0.0) {
+          mult = env_sigma_mult;
+        }
+        if (mult != 1.0) {
+          for (std::size_t j = blk.offset; j < end; ++j) {
+            damp_mult_out[j] = mult;
+          }
+        }
+      }
+    }
+  }
+}
 
 /// `proximal_ekspring` alias (`ekspring.py` `ProximalEkSpringOptimizer`).
 class ProximalEkSpringOptimizer final : public EkSpringOptimizer {

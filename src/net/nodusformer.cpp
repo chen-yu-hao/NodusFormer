@@ -38,6 +38,170 @@ inline bool envelope_uses_signed_sigma(EnvelopeKind kind) noexcept {
   return kind == EnvelopeKind::kIsotropic || kind == EnvelopeKind::kBottleneck;
 }
 
+inline bool envelope_uses_pi_norm(EnvelopeKind kind) noexcept {
+  return kind == EnvelopeKind::kIsotropic || kind == EnvelopeKind::kBottleneck;
+}
+
+inline std::size_t envelope_pi_cols(const EnvelopeSpec& spec, const EnvelopeChannelMeta& cm) noexcept {
+  return (spec.cfg.kind == EnvelopeKind::kBottleneck) ? spec.cfg.bottleneck_nenv : cm.out_dim;
+}
+
+inline void apply_pi_rms_norm_cols(std::size_t na,
+                                   std::size_t n_cols,
+                                   const double* raw_pi,
+                                   double* eff_pi) noexcept {
+  if (na == 0 || n_cols == 0) return;
+  const double inv_na = 1.0 / static_cast<double>(na);
+  constexpr double eps = NodusFormerWavefunction::kEnvelopePiNormEps;
+  for (std::size_t m = 0; m < n_cols; ++m) {
+    double ms = 0.0;
+    for (std::size_t I = 0; I < na; ++I) {
+      const double v = raw_pi[I * n_cols + m];
+      ms += v * v;
+    }
+    const double s = 1.0 / std::sqrt(ms * inv_na + eps);
+    for (std::size_t I = 0; I < na; ++I) {
+      eff_pi[I * n_cols + m] = raw_pi[I * n_cols + m] * s;
+    }
+  }
+}
+
+inline void apply_pi_rms_norm_vjp_cols(std::size_t na,
+                                       std::size_t n_cols,
+                                       const double* raw_pi,
+                                       const double* g_eff,
+                                       double* g_raw) noexcept {
+  if (na == 0 || n_cols == 0) return;
+  const double inv_na = 1.0 / static_cast<double>(na);
+  constexpr double eps = NodusFormerWavefunction::kEnvelopePiNormEps;
+  for (std::size_t m = 0; m < n_cols; ++m) {
+    double ms = 0.0;
+    for (std::size_t I = 0; I < na; ++I) {
+      const double v = raw_pi[I * n_cols + m];
+      ms += v * v;
+    }
+    const double s = 1.0 / std::sqrt(ms * inv_na + eps);
+    double dot = 0.0;
+    for (std::size_t I = 0; I < na; ++I) {
+      const double pi_eff = raw_pi[I * n_cols + m] * s;
+      dot += g_eff[I * n_cols + m] * pi_eff;
+    }
+    const double c = dot * inv_na;
+    for (std::size_t I = 0; I < na; ++I) {
+      const double pi_eff = raw_pi[I * n_cols + m] * s;
+      g_raw[I * n_cols + m] = s * (g_eff[I * n_cols + m] - c * pi_eff);
+    }
+  }
+}
+
+inline double eval_en_jastrow_primal(std::size_t N,
+                                     std::size_t na,
+                                     const double* en_params,
+                                     core::ConstMatrixView r_ae) noexcept {
+  if (N == 0 || na == 0) return 0.0;
+  const double* c_arr = en_params;
+  const double* alp_arr = en_params + na;
+  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps *
+                          NodusFormerWavefunction::kEnJastrowAlphaEps;
+  double sum = 0.0;
+  for (std::size_t I = 0; I < na; ++I) {
+    const double cI = c_arr[I];
+    const double aI = std::sqrt(alp_arr[I] * alp_arr[I] + eps2);
+    const double ca2 = cI * aI * aI;
+    for (std::size_t i = 0; i < N; ++i) {
+      sum += ca2 / (aI + r_ae(i, I));
+    }
+  }
+  return sum;
+}
+
+inline void eval_en_jastrow_jet_accum(std::size_t N,
+                                      std::size_t na,
+                                      const double* en_params,
+                                      const core::jet::JetView<double>* rae_locs,
+                                      bool has_metric,
+                                      double* j_grad,
+                                      double& j_val,
+                                      double& j_lap) noexcept {
+  if (N == 0 || na == 0) return;
+  const double* c_arr = en_params;
+  const double* alp_arr = en_params + na;
+  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps *
+                          NodusFormerWavefunction::kEnJastrowAlphaEps;
+  constexpr double kTiny = 1e-30;
+  for (std::size_t I = 0; I < na; ++I) {
+    const double cI = c_arr[I];
+    const double aI = std::sqrt(alp_arr[I] * alp_arr[I] + eps2);
+    const double ca2 = cI * aI * aI;
+    for (std::size_t i = 0; i < N; ++i) {
+      const double r = rae_locs[i].val_matrix()(I, 0);
+      const double inv_apr = 1.0 / (aI + r);
+      j_val += ca2 * inv_apr;
+      if (r > kTiny) {
+        const double g0 = rae_locs[i].grad_matrix(0)(I, 0);
+        const double g1 = rae_locs[i].grad_matrix(1)(I, 0);
+        const double g2 = rae_locs[i].grad_matrix(2)(I, 0);
+        const double f1 = -ca2 * inv_apr * inv_apr;
+        j_grad[i * 3 + 0] += f1 * g0;
+        j_grad[i * 3 + 1] += f1 * g1;
+        j_grad[i * 3 + 2] += f1 * g2;
+        const double inv_apr3 = inv_apr * inv_apr * inv_apr;
+        if (!has_metric) {
+          j_lap += (-2.0 * ca2 * aI * inv_apr3) / r;
+        } else {
+          const double r_lap = rae_locs[i].lap_matrix()(I, 0);
+          const double gr2 = g0 * g0 + g1 * g1 + g2 * g2;
+          j_lap += -ca2 * inv_apr3 * (aI * r_lap + (r * r_lap - 2.0 * gr2));
+        }
+      }
+    }
+  }
+}
+
+inline void eval_en_jastrow_vjp(std::size_t N,
+                                std::size_t na,
+                                std::size_t off_en,
+                                std::size_t blk_en,
+                                const double* en_params,
+                                core::ConstMatrixView r_ae,
+                                double* dp,
+                                KfacBlockAccumulator* kfac_s,
+                                core::Arena& arena) noexcept {
+  if (N == 0 || na == 0) return;
+  core::ArenaScope scope(arena);
+  const double* c_arr = en_params;
+  const double* alp_arr = en_params + na;
+  constexpr double eps2 = NodusFormerWavefunction::kEnJastrowAlphaEps *
+                          NodusFormerWavefunction::kEnJastrowAlphaEps;
+  double* den_local = kfac_s ? arena.alloc<double>(2 * na) : nullptr;
+  for (std::size_t I = 0; I < na; ++I) {
+    const double cI = c_arr[I];
+    const double alpI = alp_arr[I];
+    const double aI = std::sqrt(alpI * alpI + eps2);
+    const double a2 = aI * aI;
+    const double c_alp = cI * alpI;
+    double dc = 0.0;
+    double dalp = 0.0;
+    for (std::size_t i = 0; i < N; ++i) {
+      const double r = r_ae(i, I);
+      const double inv_apr = 1.0 / (aI + r);
+      dc += a2 * inv_apr;
+      dalp += c_alp * (aI + 2.0 * r) * (inv_apr * inv_apr);
+    }
+    if (dp) {
+      dp[off_en + I] += dc;
+      dp[off_en + na + I] += dalp;
+    }
+    if (den_local) {
+      den_local[I] = dc;
+      den_local[na + I] = dalp;
+    }
+  }
+  if (den_local && kfac_s) {
+    kfac_s->accumulate_diagonal(blk_en, den_local, nullptr, 2 * na);
+  }
+}
+
 inline double eval_sigma_eff(double s, double sigma_min) noexcept {
   if (sigma_min <= 0.0) return s;
   constexpr double beta = NodusFormerWavefunction::kEnvelopeSigmaSoftplusBeta;
@@ -58,15 +222,30 @@ inline double eval_sigma_eff_deriv(double s, double sigma_min) noexcept {
   return ex / (1.0 + ex);
 }
 
-class SigmaScaleKfacProxy final : public KfacBlockAccumulator {
+class EnvParamTransformKfacProxy final : public KfacBlockAccumulator {
  public:
-  SigmaScaleKfacProxy(KfacBlockAccumulator* inner,
-                      std::size_t blk_sigma,
-                      const double* raw_sigma,
-                      double sigma_min,
-                      core::Arena& arena) noexcept
-      : inner_(inner), blk_sigma_(blk_sigma), raw_sigma_(raw_sigma),
-        sigma_min_(sigma_min), arena_(arena) {}
+  EnvParamTransformKfacProxy(KfacBlockAccumulator* inner,
+                             bool scale_sigma,
+                             std::size_t blk_sigma,
+                             const double* raw_sigma,
+                             double sigma_min,
+                             bool norm_pi,
+                             std::size_t blk_pi,
+                             const double* raw_pi,
+                             std::size_t na,
+                             std::size_t pi_cols,
+                             core::Arena& arena) noexcept
+      : inner_(inner),
+        scale_sigma_(scale_sigma),
+        blk_sigma_(blk_sigma),
+        raw_sigma_(raw_sigma),
+        sigma_min_(sigma_min),
+        norm_pi_(norm_pi),
+        blk_pi_(blk_pi),
+        raw_pi_(raw_pi),
+        na_(na),
+        pi_cols_(pi_cols),
+        arena_(arena) {}
 
   void accumulate_dense(std::size_t block_idx,
                         core::ConstMatrixView A,
@@ -88,26 +267,41 @@ class SigmaScaleKfacProxy final : public KfacBlockAccumulator {
                            const double* grad_re,
                            const double* grad_im,
                            std::size_t size) override {
-    if (block_idx != blk_sigma_) {
-      inner_->accumulate_diagonal(block_idx, grad_re, grad_im, size);
+    if (scale_sigma_ && block_idx == blk_sigma_) {
+      core::ArenaScope scope(arena_);
+      double* scaled_re = grad_re ? arena_.alloc<double>(size) : nullptr;
+      double* scaled_im = grad_im ? arena_.alloc<double>(size) : nullptr;
+      for (std::size_t i = 0; i < size; ++i) {
+        const double deriv = eval_sigma_eff_deriv(raw_sigma_[i], sigma_min_);
+        if (scaled_re) scaled_re[i] = grad_re[i] * deriv;
+        if (scaled_im) scaled_im[i] = grad_im[i] * deriv;
+      }
+      inner_->accumulate_diagonal(block_idx, scaled_re, scaled_im, size);
       return;
     }
-    core::ArenaScope scope(arena_);
-    double* scaled_re = grad_re ? arena_.alloc<double>(size) : nullptr;
-    double* scaled_im = grad_im ? arena_.alloc<double>(size) : nullptr;
-    for (std::size_t i = 0; i < size; ++i) {
-      const double deriv = eval_sigma_eff_deriv(raw_sigma_[i], sigma_min_);
-      if (scaled_re) scaled_re[i] = grad_re[i] * deriv;
-      if (scaled_im) scaled_im[i] = grad_im[i] * deriv;
+    if (norm_pi_ && block_idx == blk_pi_ && size == na_ * pi_cols_) {
+      core::ArenaScope scope(arena_);
+      double* proj_re = grad_re ? arena_.alloc<double>(size) : nullptr;
+      double* proj_im = grad_im ? arena_.alloc<double>(size) : nullptr;
+      if (proj_re) apply_pi_rms_norm_vjp_cols(na_, pi_cols_, raw_pi_, grad_re, proj_re);
+      if (proj_im) apply_pi_rms_norm_vjp_cols(na_, pi_cols_, raw_pi_, grad_im, proj_im);
+      inner_->accumulate_diagonal(block_idx, proj_re, proj_im, size);
+      return;
     }
-    inner_->accumulate_diagonal(block_idx, scaled_re, scaled_im, size);
+    inner_->accumulate_diagonal(block_idx, grad_re, grad_im, size);
   }
 
  private:
   KfacBlockAccumulator* inner_;
+  bool scale_sigma_;
   std::size_t blk_sigma_;
   const double* raw_sigma_;
   double sigma_min_;
+  bool norm_pi_;
+  std::size_t blk_pi_;
+  const double* raw_pi_;
+  std::size_t na_;
+  std::size_t pi_cols_;
   core::Arena& arena_;
 };
 
@@ -1164,6 +1358,10 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     throw std::invalid_argument(
         "NodusFormerWavefunction: envelope_sigma_min must be finite and >= 0");
   }
+  if (!std::isfinite(cfg_.en_jastrow_init_cusp_frac)) {
+    throw std::invalid_argument(
+        "NodusFormerWavefunction: en_jastrow_init_cusp_frac must be finite");
+  }
 
   atoms_tensor_ = sys_.atom_coords_tensor();
   spins_ = sys_.canonical_spins();
@@ -1291,6 +1489,29 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     cur_offset += k_tot;
   }
 
+  // 0b. `en_jastrow` (optional analytic 1e electron-nuclear Padé cusp Jastrow: `[2, N_a]`)
+  lay_.has_en_jastrow = cfg_.use_en_jastrow && (sys_.num_atoms() > 0);
+  if (lay_.has_en_jastrow) {
+    const std::size_t na_e = sys_.num_atoms();
+    lay_.off_en_jastrow = cur_offset;
+    lay_.blk_en_jastrow = blocks_.size();
+    ParamBlockMeta b;
+    b.name = "en_jastrow";
+    b.offset = cur_offset;
+    b.size = 2 * na_e;
+    b.weight_decay = false;
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.shape = {2, na_e};
+    blocks_.push_back(std::move(b));
+    for (std::size_t I = 0; I < na_e; ++I) {
+      theta_.push_back(cfg_.en_jastrow_init_cusp_frac * sys_.atoms[I].charge);
+    }
+    for (std::size_t I = 0; I < na_e; ++I) {
+      theta_.push_back(2.0 / std::max(2.0, sys_.atoms[I].charge));
+    }
+    cur_offset += 2 * na_e;
+  }
+
   // 1. `envelope_1e`
   {
     const std::size_t blk_start = blocks_.size();
@@ -1301,6 +1522,59 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     for (std::size_t i = blk_start; i < blocks_.size(); ++i) {
       if (blocks_[i].name.rfind("envelope/", 0) == 0) {
         blocks_[i].name.replace(0, 9, "envelope_1e/");
+      }
+    }
+    if (cfg_.zora_envelope_init && cfg_.envelope.kind == EnvelopeKind::kIsotropic &&
+        sys_.num_atoms() > 0 && !lay_.env_1e_spec.channels.empty()) {
+      const std::size_t na_e = sys_.num_atoms();
+      const double n_shell_max =
+          (ne <= 2) ? 1.0 : ((ne <= 10) ? 2.0 : ((ne <= 28) ? 3.0 : 4.0));
+      const double inv_sqrt_na = 1.0 / std::sqrt(static_cast<double>(na_e));
+      for (std::size_t ch = 0; ch < lay_.env_1e_spec.channels.size(); ++ch) {
+        const auto& ec = lay_.env_1e_spec.channels[ch];
+        const std::size_t nenv = ec.out_dim;
+        for (std::size_t a = 0; a < na_e; ++a) {
+          const double z_a = std::max(sys_.atoms[a].charge, 1.0);
+          const double sig_outer =
+              std::max((z_a - static_cast<double>(ne) + 1.0) / n_shell_max, 1.0);
+          double* sig_row = theta_.data() + ec.off_sigma + a * nenv;
+          if (ne == 1) {
+            if (nenv > 1) {
+              for (std::size_t k = 0; k < nenv; ++k) {
+                const double t = static_cast<double>(k) / static_cast<double>(nenv - 1);
+                sig_row[k] = z_a * (0.35 * std::pow(1.2 / 0.35, t));
+              }
+            } else if (nenv == 1) {
+              sig_row[0] = z_a;
+            }
+          } else if (nenv % ne == 0) {
+            std::vector<double> orb_row;
+            orb_row.reserve(ne);
+            for (std::size_t s_cnt : lay_.active_spin_counts) {
+              if (s_cnt <= 1) {
+                orb_row.push_back(z_a);
+              } else {
+                for (std::size_t k = 0; k < s_cnt; ++k) {
+                  const double t = static_cast<double>(k) / static_cast<double>(s_cnt - 1);
+                  orb_row.push_back(z_a * std::pow(sig_outer / z_a, t));
+                }
+              }
+            }
+            for (std::size_t m = 0; m < nenv; ++m) sig_row[m] = orb_row[m % ne];
+          } else {
+            for (std::size_t m = 0; m < nenv; ++m) {
+              const double t =
+                  (nenv > 1) ? (static_cast<double>(m) / static_cast<double>(nenv - 1)) : 0.0;
+              sig_row[m] = z_a * std::pow(sig_outer / z_a, t);
+            }
+          }
+          if (ne > 1) {
+            double* pi_row = theta_.data() + ec.off_pi + a * nenv;
+            for (std::size_t m = 0; m < nenv; ++m) {
+              pi_row[m] = std::pow(sig_row[m], 1.5) * inv_sqrt_na;
+            }
+          }
+        }
       }
     }
   }
@@ -1449,23 +1723,45 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     }
   }
 
-  // 5. `lowrank_v` (`(k_tot, R, N)`, Diagonal in KFAC)
+  // 5. `lowrank_v` (`(k_tot, R, N)`, Diagonal or K per-det RepeatedDenseKronecker blocks)
   {
     const std::size_t sz_v = k_tot * R * ne;
     lay_.off_lowrank_v = cur_offset;
     lay_.blk_lowrank_v = blocks_.size();
+    lay_.lowrank_v_kronecker = cfg_.lowrank_v_kfac_kronecker;
     const std::size_t v0 = theta_.size();
     theta_.resize(v0 + sz_v);
     rng.fill_normal(theta_.data() + v0, sz_v, 0.0, 1.0 / std::sqrt(static_cast<double>(R)));
     cur_offset += sz_v;
-    ParamBlockMeta b;
-    b.name = "lowrank_v";
-    b.offset = lay_.off_lowrank_v;
-    b.size = sz_v;
-    b.weight_decay = true;
-    b.kfac_type = ParamBlockType::Diagonal;
-    b.shape = {k_tot, R, ne};
-    blocks_.push_back(std::move(b));
+    if (!cfg_.lowrank_v_kfac_kronecker) {
+      ParamBlockMeta b;
+      b.name = "lowrank_v";
+      b.offset = lay_.off_lowrank_v;
+      b.size = sz_v;
+      b.weight_decay = true;
+      b.kfac_type = ParamBlockType::Diagonal;
+      b.shape = {k_tot, R, ne};
+      blocks_.push_back(std::move(b));
+    } else {
+      lay_.blk_lowrank_v_kron.resize(k_tot);
+      const std::size_t sz_k = R * ne;
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        lay_.blk_lowrank_v_kron[k] = blocks_.size();
+        ParamBlockMeta b;
+        b.name = "lowrank_v/" + std::to_string(k);
+        b.offset = lay_.off_lowrank_v + k * sz_k;
+        b.size = sz_k;
+        b.in_dim = R;
+        b.out_dim = ne;
+        b.repeat_count = ne;
+        b.has_bias = false;
+        b.bias_offset = 0;
+        b.weight_decay = true;
+        b.kfac_type = ParamBlockType::RepeatedDenseKronecker;
+        b.shape = {R, ne};
+        blocks_.push_back(std::move(b));
+      }
+    }
   }
 
   // 6. `neural_jastrow/{b1, w1, w2, w_u}` (if enabled)
@@ -1501,27 +1797,36 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   assert(cur_offset == theta_.size());
   use_sigma_floor_ = (cfg_.envelope_sigma_min > 0.0) &&
                      envelope_uses_signed_sigma(cfg_.envelope.kind);
+  use_pi_norm_ = cfg_.normalize_envelope_pi && (sys_.num_atoms() > 0) &&
+                 envelope_uses_pi_norm(cfg_.envelope.kind);
   refresh_theta_eval();
 }
 
 void NodusFormerWavefunction::refresh_theta_eval() {
-  if (!use_sigma_floor_) {
+  if (!use_sigma_floor_ && !use_pi_norm_) {
     theta_eval_.clear();
     return;
   }
   theta_eval_ = theta_;
-  auto apply_floor = [&](const EnvelopeSpec& spec) {
+  auto apply_transforms = [&](const EnvelopeSpec& spec) {
     for (const auto& cm : spec.channels) {
-      const std::size_t sz = blocks_[cm.blk_sigma].size;
-      double* dst = theta_eval_.data() + cm.off_sigma;
-      const double* src = theta_.data() + cm.off_sigma;
-      for (std::size_t k = 0; k < sz; ++k) {
-        dst[k] = eval_sigma_eff(src[k], cfg_.envelope_sigma_min);
+      if (use_sigma_floor_) {
+        const std::size_t sz = blocks_[cm.blk_sigma].size;
+        double* dst = theta_eval_.data() + cm.off_sigma;
+        const double* src = theta_.data() + cm.off_sigma;
+        for (std::size_t k = 0; k < sz; ++k) {
+          dst[k] = eval_sigma_eff(src[k], cfg_.envelope_sigma_min);
+        }
+      }
+      if (use_pi_norm_) {
+        const std::size_t n_cols = envelope_pi_cols(spec, cm);
+        apply_pi_rms_norm_cols(spec.natoms, n_cols, theta_.data() + cm.off_pi,
+                               theta_eval_.data() + cm.off_pi);
       }
     }
   };
-  apply_floor(lay_.env_1e_spec);
-  apply_floor(lay_.env_lr_spec);
+  apply_transforms(lay_.env_1e_spec);
+  apply_transforms(lay_.env_lr_spec);
 }
 
 void NodusFormerWavefunction::set_spins(std::vector<double> spins) {
@@ -1948,6 +2253,10 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
   double j_total = 0.0;
   if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
     j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
+  }
+  if (lay_.has_en_jastrow) {
+    j_total += eval_en_jastrow_primal(N, sys_.num_atoms(), theta_.data() + lay_.off_en_jastrow,
+                                      raw.r_ae);
   }
   if (lay_.nj.enabled) {
     j_total += eval_neural_jastrow_primal(raw, g_mat, arena, update);
@@ -2521,6 +2830,10 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     j_val += jv;
     j_lap += jl;
   }
+  if (lay_.has_en_jastrow) {
+    eval_en_jastrow_jet_accum(N, na, theta_.data() + lay_.off_en_jastrow, rae_locs.data(),
+                              metric_chol_LT != nullptr, j_grad, j_val, j_lap);
+  }
 
   if (lay_.nj.enabled && N >= 2) {
     const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
@@ -3043,6 +3356,10 @@ void NodusFormerWavefunction::run_vjp_impl(
         eval_jastrow_vjp(lay_.jas_spec, theta_.data(), raw,
                          /*d_log_abs=*/1.0, dp, kfac_s);
       }
+      if (lay_.has_en_jastrow) {
+        eval_en_jastrow_vjp(N, na, lay_.off_en_jastrow, lay_.blk_en_jastrow,
+                            theta_.data() + lay_.off_en_jastrow, raw.r_ae, dp, kfac_s, arena);
+      }
       if (lay_.nj.enabled) {
         const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
         const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
@@ -3101,7 +3418,8 @@ void NodusFormerWavefunction::run_vjp_impl(
     // 2. Low-rank orbital head backward: A = A_1e + P @ V
     // dA_1e = dA, dP_k = dA_k @ V_k^T, dV_k = P_k^T @ dA_k
     double* dP_k_n_r = arena.alloc<double>(k_tot * N * rank);
-    double* dV_local = kfac_s ? arena.alloc<double>(k_tot * rank * N) : nullptr;
+    const bool use_diag_kfac_v = (kfac_s != nullptr) && !lay_.lowrank_v_kronecker;
+    double* dV_local = use_diag_kfac_v ? arena.alloc<double>(k_tot * rank * N) : nullptr;
     if (dV_local) std::memset(dV_local, 0, k_tot * rank * N * sizeof(double));
     for (std::size_t k = 0; k < k_tot; ++k) {
       const double* dAk = dA_k_n_n + k * N * N;
@@ -3121,9 +3439,14 @@ void NodusFormerWavefunction::run_vjp_impl(
         core::linalg::gemm(core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans,
                            rank, N, N, 1.0, Pk, rank, dAk, N, 1.0,
                            dp + lay_.off_lowrank_v + k * rank * N, N);
+        if (kfac_s && lay_.lowrank_v_kronecker) {
+          kfac_s->accumulate_dense(lay_.blk_lowrank_v_kron[k],
+                                   core::ConstMatrixView(Pk, N, rank), false,
+                                   core::ConstMatrixView(dAk, N, N));
+        }
       }
     }
-    if (kfac_s) {
+    if (use_diag_kfac_v) {
       kfac_s->accumulate_diagonal(lay_.blk_lowrank_v, dV_local, nullptr, k_tot * rank * N);
     }
 
@@ -3136,7 +3459,7 @@ void NodusFormerWavefunction::run_vjp_impl(
                            core::ConstMatrixView x_pre,
                            core::ConstMatrixView dY,
                            core::MatrixView<double> dX) {
-      if (!use_sigma_floor_) {
+      if (!use_sigma_floor_ && !use_pi_norm_) {
         eval_envelope_channel_vjp(espec, ch, env_theta, ae_ch, rae_ch,
                                   x_pre, dY, core::ConstMatrixView{}, /*complex=*/false,
                                   dX, core::MatrixView<double>{}, dp, nullptr, kfac_s, arena);
@@ -3144,21 +3467,40 @@ void NodusFormerWavefunction::run_vjp_impl(
       }
       core::ArenaScope escope(arena);
       const EnvelopeChannelMeta& cm = espec.channels[ch];
-      const std::size_t sz = blocks_[cm.blk_sigma].size;
-      double* prev_sig = dp ? arena.alloc<double>(sz) : nullptr;
-      if (prev_sig) std::memcpy(prev_sig, dp + cm.off_sigma, sz * sizeof(double));
-      SigmaScaleKfacProxy proxy(kfac_s, cm.blk_sigma, theta_.data() + cm.off_sigma,
-                                cfg_.envelope_sigma_min, arena);
+      const std::size_t sz_sig = use_sigma_floor_ ? blocks_[cm.blk_sigma].size : 0;
+      const std::size_t pi_cols = use_pi_norm_ ? envelope_pi_cols(espec, cm) : 0;
+      const std::size_t sz_pi = use_pi_norm_ ? (espec.natoms * pi_cols) : 0;
+      double* prev_sig = (dp && use_sigma_floor_) ? arena.alloc<double>(sz_sig) : nullptr;
+      double* prev_pi = (dp && use_pi_norm_) ? arena.alloc<double>(sz_pi) : nullptr;
+      if (prev_sig) std::memcpy(prev_sig, dp + cm.off_sigma, sz_sig * sizeof(double));
+      if (prev_pi) std::memcpy(prev_pi, dp + cm.off_pi, sz_pi * sizeof(double));
+      EnvParamTransformKfacProxy proxy(
+          kfac_s, use_sigma_floor_, cm.blk_sigma,
+          use_sigma_floor_ ? (theta_.data() + cm.off_sigma) : nullptr, cfg_.envelope_sigma_min,
+          use_pi_norm_, cm.blk_pi, use_pi_norm_ ? (theta_.data() + cm.off_pi) : nullptr,
+          espec.natoms, pi_cols, arena);
       eval_envelope_channel_vjp(espec, ch, env_theta, ae_ch, rae_ch,
                                 x_pre, dY, core::ConstMatrixView{}, /*complex=*/false,
                                 dX, core::MatrixView<double>{}, dp, nullptr,
                                 kfac_s ? static_cast<KfacBlockAccumulator*>(&proxy) : nullptr, arena);
       if (prev_sig) {
         const double* raw_sig = theta_.data() + cm.off_sigma;
-        for (std::size_t idx = 0; idx < sz; ++idx) {
+        for (std::size_t idx = 0; idx < sz_sig; ++idx) {
           const double delta = dp[cm.off_sigma + idx] - prev_sig[idx];
           dp[cm.off_sigma + idx] =
               prev_sig[idx] + delta * eval_sigma_eff_deriv(raw_sig[idx], cfg_.envelope_sigma_min);
+        }
+      }
+      if (prev_pi) {
+        double* delta_eff = arena.alloc<double>(sz_pi);
+        double* delta_raw = arena.alloc<double>(sz_pi);
+        for (std::size_t idx = 0; idx < sz_pi; ++idx) {
+          delta_eff[idx] = dp[cm.off_pi + idx] - prev_pi[idx];
+        }
+        apply_pi_rms_norm_vjp_cols(espec.natoms, pi_cols, theta_.data() + cm.off_pi,
+                                   delta_eff, delta_raw);
+        for (std::size_t idx = 0; idx < sz_pi; ++idx) {
+          dp[cm.off_pi + idx] = prev_pi[idx] + delta_raw[idx];
         }
       }
     };
@@ -3398,6 +3740,9 @@ void NodusFormerWavefunction::run_vjp_impl(
   double j_total = nj_val;
   if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
     j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
+  }
+  if (lay_.has_en_jastrow) {
+    j_total += eval_en_jastrow_primal(N, na, theta_.data() + lay_.off_en_jastrow, raw.r_ae);
   }
 
   const std::size_t K = cfg_.determinants;

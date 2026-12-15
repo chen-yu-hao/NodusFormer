@@ -6558,7 +6558,9 @@ inline std::uint64_t se_compute_config_fingerprint(
   mix_u64(static_cast<std::uint64_t>(cfg.states));
   mix_u64(static_cast<std::uint64_t>(cfg.bias_orbitals ? 1 : 0));
   mix_u64(lay.has_det_weights);
+  mix_u64(lay.has_en_jastrow);
   mix_f64(cfg.envelope_sigma_min);
+  mix_u64(cfg.normalize_envelope_pi ? 1 : 0);
   mix_u64(lay.attn_l0.has_out_proj);
   for (const auto& da : lay.dense_attn) {
     mix_u64(da.is_dense_v);
@@ -6632,6 +6634,7 @@ inline std::size_t se_compute_param_span(const SystemSpec& sys,
   upd_lin(lay.attn_l0.v_w);
   if (lay.attn_l0.has_out_proj) upd_lin(lay.attn_l0.o_w);
   if (lay.has_det_weights) span = std::max(span, lay.off_det_log_weights + lay.k_tot);
+  if (lay.has_en_jastrow) span = std::max(span, lay.off_en_jastrow + 2 * sys.num_atoms());
   upd_lin(lay.attn_l0.pair_w);
   for (const auto& da : lay.dense_attn) {
     upd_lin(da.q_w);
@@ -6747,6 +6750,10 @@ void eval_single_electron_batch_impl(
     const T* e1_sig1,
     const T* lr_sig0,
     const T* lr_sig1,
+    const T* e1_pi0,
+    const T* e1_pi1,
+    const T* lr_pi0,
+    const T* lr_pi1,
     typename GpuNodusFormer<T>::CheckpointStats& stats,
     std::size_t active_state_idx,
     std::size_t workspace_budget,
@@ -6831,8 +6838,9 @@ void eval_single_electron_batch_impl(
   const bool unstable_v = std::is_same_v<T, float> && cfg.attn_mode == "dense_v" && 2 * rank >= ne;
   const bool prefer_full = (dense && *dense) ? *dense == '1'
                                             : prefer_full_forward<T>(ctx.props(), cfg, B, total_moves);
-  // Incremental feature kernels use a four-column stride per atom. ZORA needs eight.
-  if (lay.feat_spec.cfg.zora_features || !smem_fits || unstable_small || unstable_v || prefer_full) {
+  // Incremental feature kernels use a four-column stride per atom (ZORA needs eight) and no J_eN.
+  if (lay.has_en_jastrow || lay.feat_spec.cfg.zora_features || !smem_fits || unstable_small ||
+      unstable_v || prefer_full) {
     stats.se_fallback_moves += total_moves;
     DeviceArena& fb_arena = ctx.arena();
     constexpr std::size_t kFbChunk = 4096;
@@ -6857,10 +6865,18 @@ void eval_single_electron_batch_impl(
   const std::size_t ns1 = (n_ch == 2) ? lay.active_spin_counts[1] : 0;
   const bool null_1e = (lay.env_1e_spec.cfg.kind == net::EnvelopeKind::kNull) || (na == 0);
   const bool null_lr = (lay.env_lr_spec.cfg.kind == net::EnvelopeKind::kNull) || (na == 0);
-  const T* e1_pi0 = null_1e ? nullptr : (P + lay.env_1e_spec.channels[0].off_pi);
-  const T* e1_pi1 = (null_1e || n_ch < 2) ? nullptr : (P + lay.env_1e_spec.channels[1].off_pi);
-  const T* lr_pi0 = null_lr ? nullptr : (P + lay.env_lr_spec.channels[0].off_pi);
-  const T* lr_pi1 = (null_lr || n_ch < 2) ? nullptr : (P + lay.env_lr_spec.channels[1].off_pi);
+  if (null_1e) {
+    e1_pi0 = nullptr;
+    e1_pi1 = nullptr;
+  } else if (n_ch < 2) {
+    e1_pi1 = nullptr;
+  }
+  if (null_lr) {
+    lr_pi0 = nullptr;
+    lr_pi1 = nullptr;
+  } else if (n_ch < 2) {
+    lr_pi1 = nullptr;
+  }
   const T* orb1_b0 = lay.orbital_1e[0].has_bias ? (P + lay.orbital_1e[0].off_b) : nullptr;
   const T* orb1_b1 = (n_ch == 2 && lay.orbital_1e[1].has_bias) ? (P + lay.orbital_1e[1].off_b) : nullptr;
 
