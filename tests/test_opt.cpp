@@ -1473,6 +1473,10 @@ void test_config_checkpoint_and_stats() {
     rcfg.apply_cli_override("optim.ekspring.alpha_min=0.08");
     rcfg.apply_cli_override("optim.ekspring.alpha_decay=0.75");
     rcfg.apply_cli_override("optim.ekspring.alpha_delay=12000");
+    rcfg.apply_cli_override("optim.lr.cooldown_start=56598");
+    rcfg.apply_cli_override("optim.lr.cooldown_steps=4000");
+    rcfg.apply_cli_override("optim.lr.cooldown_frac=0.25");
+    rcfg.apply_cli_override("optim.lr.cooldown_min_ratio=0.15");
     rcfg.apply_cli_override("optim.ekspring.subsample_mode=contiguous");
     rcfg.apply_cli_override("optim.ekspring.ring_slots=8");
     rcfg.apply_cli_override("optim.ekspring.ring_decay=0.92");
@@ -1506,6 +1510,10 @@ void test_config_checkpoint_and_stats() {
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_min - 0.08) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_decay - 0.75) < 1e-12 &&
                      std::abs(rcfg3.optim.ekspring.alpha.alpha_delay - 12000.0) < 1e-12 &&
+                     rcfg3.optim.lr.cooldown_start == 56598 &&
+                     rcfg3.optim.lr.cooldown_steps == 4000 &&
+                     std::abs(rcfg3.optim.lr.cooldown_frac - 0.25) < 1e-12 &&
+                     std::abs(rcfg3.optim.lr.cooldown_min_ratio - 0.15) < 1e-12 &&
                      rcfg3.optim.ekspring.subsample_mode == SubsampleMode::Contiguous &&
                      rcfg3.optim.ekspring.ring_slots == 8 &&
                      std::abs(rcfg3.optim.ekspring.ring_decay - 0.92) < 1e-12 &&
@@ -1600,6 +1608,50 @@ void test_config_checkpoint_and_stats() {
     bool rej_jt = false;
     try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_jt = true; }
     REQUIRE_TRUE(rej_jt, "validate() must reject js_tau_int <= 0");
+    bad_v3.optim.ekspring.js_tau_int = 1.0;
+
+    // WSD cosine cool-down schedule math + resume safety + validation:
+    {
+      FermiNetConfig wsd = presets::make_ch4();
+      wsd.optim.iterations = 60598;
+      wsd.optim.lr.rate = 0.05;
+      wsd.optim.lr.decay = 0.0;
+      wsd.optim.lr.cooldown_start = 56598;
+      wsd.optim.lr.cooldown_steps = 4000;
+      wsd.optim.lr.cooldown_min_ratio = 0.20;
+      wsd.validate(1);
+      wsd.sync_subconfigs();
+      const auto& wlr = wsd.optim.ekspring.lr;
+      REQUIRE_NEAR(wlr.eval(45598), 0.05, 1e-15, "WSD cruise before cooldown_start stays flat");
+      REQUIRE_NEAR(wlr.eval(56598), 0.05, 1e-15, "WSD continuous at cooldown_start");
+      REQUIRE_NEAR(wlr.eval(58598), 0.05 * 0.60, 1e-15, "WSD cosine midpoint = 0.5*(1+min_ratio)");
+      REQUIRE_NEAR(wlr.eval(60598), 0.05 * 0.20, 1e-15, "WSD reaches min_ratio at end");
+      REQUIRE_NEAR(wlr.eval(70000), 0.05 * 0.20, 1e-15, "WSD clamps cleanly past end");
+
+      // Fresh run cooldown_frac auto-resolution:
+      FermiNetConfig wsd_f = presets::make_ch4();
+      wsd_f.optim.iterations = 100000;
+      wsd_f.optim.lr.rate = 0.05;
+      wsd_f.optim.lr.decay = 0.0;
+      wsd_f.optim.lr.cooldown_frac = 0.25;
+      wsd_f.optim.lr.cooldown_min_ratio = 0.20;
+      wsd_f.sync_subconfigs();
+      REQUIRE_TRUE(wsd_f.optim.ekspring.lr.cooldown_start == 75000 &&
+                       wsd_f.optim.ekspring.lr.cooldown_steps == 25000,
+                   "WSD cooldown_frac auto-sets start=75000, steps=25000 for 100k fresh run");
+      REQUIRE_NEAR(wsd_f.optim.ekspring.lr.eval(74999), 0.05, 1e-15, "WSD frac cruise");
+      REQUIRE_NEAR(wsd_f.optim.ekspring.lr.eval(100000), 0.01, 1e-15, "WSD frac terminal");
+
+      bad_v3.optim.lr.cooldown_min_ratio = 0.0;
+      bool rej_wmr = false;
+      try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_wmr = true; }
+      REQUIRE_TRUE(rej_wmr, "validate() must reject cooldown_min_ratio <= 0");
+      bad_v3.optim.lr.cooldown_min_ratio = 0.2;
+      bad_v3.optim.lr.cooldown_frac = 1.5;
+      bool rej_wfr = false;
+      try { bad_v3.validate(1); } catch (const std::invalid_argument&) { rej_wfr = true; }
+      REQUIRE_TRUE(rej_wfr, "validate() must reject cooldown_frac > 1");
+    }
 
     // Streaming `.npy` appender +CsvStatsWriter:
     const std::string npy_stream = tmp_dir + "/energy_matrix.npy";

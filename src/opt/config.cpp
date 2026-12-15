@@ -350,18 +350,29 @@ SystemSpec SystemConfig::to_system_spec() const {
 }
 
 void FermiNetConfig::sync_subconfigs() noexcept {
-  optim.adam.lr = optim.lr;
-  optim.lamb.lr = optim.lr;
-  optim.kfac.lr = optim.lr;
-  optim.spring.lr = optim.lr;
+  LrScheduleConfig synced_lr = optim.lr;
+  if (synced_lr.cooldown_steps <= 0 && synced_lr.cooldown_frac > 0.0 && optim.iterations > 0) {
+    const std::int64_t csteps = std::max<std::int64_t>(
+        1, static_cast<std::int64_t>(std::llround(
+               synced_lr.cooldown_frac * static_cast<double>(optim.iterations))));
+    synced_lr.cooldown_steps = std::min<std::int64_t>(csteps, optim.iterations);
+  }
+  if (synced_lr.cooldown_steps > 0 && synced_lr.cooldown_start < 0 && optim.iterations > 0) {
+    synced_lr.cooldown_start =
+        std::max<std::int64_t>(0, optim.iterations - synced_lr.cooldown_steps);
+  }
+  optim.adam.lr = synced_lr;
+  optim.lamb.lr = synced_lr;
+  optim.kfac.lr = synced_lr;
+  optim.spring.lr = synced_lr;
   optim.spring.clip_local_energy = optim.clip_local_energy;
   optim.spring.clip_from_median = optim.clip_median;
   optim.spring.center_at_clipped_energy = optim.center_at_clip;
-  optim.kspring.lr = optim.lr;
+  optim.kspring.lr = synced_lr;
   optim.kspring.clip_local_energy = optim.clip_local_energy;
   optim.kspring.clip_from_median = optim.clip_median;
   optim.kspring.center_at_clipped_energy = optim.center_at_clip;
-  optim.ekspring.lr = optim.lr;
+  optim.ekspring.lr = synced_lr;
   optim.ekspring.clip_local_energy = optim.clip_local_energy;
   optim.ekspring.clip_from_median = optim.clip_median;
   optim.ekspring.center_at_clipped_energy = optim.center_at_clip;
@@ -401,6 +412,17 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       optim.optimizer != "ekspring" && optim.optimizer != "proximal_ekspring" &&
       optim.optimizer != "adam_ekspring") {
     throw std::invalid_argument("Unrecognized optim.optimizer: " + optim.optimizer);
+  }
+  if (optim.lr.cooldown_steps < 0) {
+    throw std::invalid_argument("optim.lr.cooldown_steps must be >= 0");
+  }
+  if (!std::isfinite(optim.lr.cooldown_frac) || optim.lr.cooldown_frac < 0.0 ||
+      optim.lr.cooldown_frac > 1.0) {
+    throw std::invalid_argument("optim.lr.cooldown_frac must be in [0, 1]");
+  }
+  if (!std::isfinite(optim.lr.cooldown_min_ratio) || optim.lr.cooldown_min_ratio <= 0.0 ||
+      optim.lr.cooldown_min_ratio > 1.0) {
+    throw std::invalid_argument("optim.lr.cooldown_min_ratio must be in (0, 1]");
   }
   if (optim.optimizer == "ekspring" || optim.optimizer == "proximal_ekspring") {
     const auto& ec = optim.ekspring;
@@ -1449,6 +1471,10 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
   else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
   else if (key == "optim.lr.delay") cfg.optim.lr.delay = as_dbl();
+  else if (key == "optim.lr.cooldown_start") cfg.optim.lr.cooldown_start = as_i64();
+  else if (key == "optim.lr.cooldown_steps") cfg.optim.lr.cooldown_steps = as_i64();
+  else if (key == "optim.lr.cooldown_frac") cfg.optim.lr.cooldown_frac = as_dbl();
+  else if (key == "optim.lr.cooldown_min_ratio") cfg.optim.lr.cooldown_min_ratio = as_dbl();
   else if (key == "optim.adam.b1") cfg.optim.adam.b1 = as_dbl();
   else if (key == "optim.adam.b2") cfg.optim.adam.b2 = as_dbl();
   else if (key == "optim.adam.eps") cfg.optim.adam.eps = as_dbl();
@@ -1987,7 +2013,11 @@ std::string FermiNetConfig::to_json() const {
     << ", \"spin_energy\": " << optim.spin_energy
     << ", \"restore_warmup_steps\": " << optim.restore_warmup_steps << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
-    << ", \"delay\": " << optim.lr.delay << "},\n";
+    << ", \"delay\": " << optim.lr.delay
+    << ", \"cooldown_start\": " << optim.lr.cooldown_start
+    << ", \"cooldown_steps\": " << optim.lr.cooldown_steps
+    << ", \"cooldown_frac\": " << optim.lr.cooldown_frac
+    << ", \"cooldown_min_ratio\": " << optim.lr.cooldown_min_ratio << "},\n";
   o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg
     << ", \"momentum\": " << optim.kfac.momentum << ", \"norm_constraint\": " << optim.kfac.norm_constraint
     << ", \"cov_ema_decay\": " << optim.kfac.cov_ema_decay << ", \"invert_every\": " << optim.kfac.invert_every << "},\n";

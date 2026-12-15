@@ -8,19 +8,32 @@
 
 namespace ferminet::opt {
 
-/// Inverse-time power-law learning rate schedule (`train.py:1399-1401`):
-/// `lr(t) = rate * (1 / (1 + t / delay))^decay`.
+/// Inverse-time power-law learning rate schedule (`train.py:1399-1401`) with optional
+/// WSD (Warmup-Stable-Decay) cosine cool-down tail:
+/// `lr(t) = rate * (1 / (1 + t / delay))^decay * wsd_cos(t)`.
 struct LrScheduleConfig {
   double rate = 0.05;
   double decay = 1.0;
   double delay = 100000.0;
+  std::int64_t cooldown_start = -1;  ///< `>= 0`: explicit step `t0` to begin cosine cool-down (`-1` = auto)
+  std::int64_t cooldown_steps = 0;   ///< `> 0`: cosine cool-down length in steps (`0` = off unless `cooldown_frac > 0`)
+  double cooldown_frac = 0.0;        ///< Optional fraction of `optim.iterations` when `cooldown_steps <= 0`
+  double cooldown_min_ratio = 0.2;   ///< Terminal multiplier in `(0, 1]` at `t >= cooldown_start + cooldown_steps`
 
   double eval(std::int64_t step) const noexcept {
-    if (delay <= 0.0 || decay == 0.0) {
-      return rate;
-    }
     const double t = static_cast<double>(step < 0 ? 0 : step);
-    return rate * std::pow(1.0 / (1.0 + t / delay), decay);
+    double lr = (delay <= 0.0 || decay == 0.0)
+                    ? rate
+                    : rate * std::pow(1.0 / (1.0 + t / delay), decay);
+    if (cooldown_steps > 0 && cooldown_start >= 0 && step >= cooldown_start) {
+      constexpr double kPi = 3.14159265358979323846;
+      const double u = std::clamp(
+          static_cast<double>(step - cooldown_start) / static_cast<double>(cooldown_steps),
+          0.0, 1.0);
+      const double min_r = std::clamp(cooldown_min_ratio, 0.0, 1.0);
+      lr *= min_r + 0.5 * (1.0 - min_r) * (1.0 + std::cos(kPi * u));
+    }
+    return lr;
   }
 };
 
