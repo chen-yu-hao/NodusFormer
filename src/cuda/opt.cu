@@ -3903,6 +3903,7 @@ GpuKfacOptimizer<T> GpuKfacOptimizer<T>::clone(CudaContext& ctx) const {
   result.data_seen_ = data_seen_;
   result.inverses_ready_ = inverses_ready_;
   result.eigenbases_ready_ = eigenbases_ready_;
+  result.has_centered_diag_ = has_centered_diag_;
   result.last_identity_weight_ = last_identity_weight_;
   copy(d_velocities_, result.d_velocities_);
   for (std::size_t i = 0; i < states_.size(); ++i) {
@@ -3936,6 +3937,7 @@ template <typename T>
 struct WmaUpdateItem {
   double* ema;
   const T* stat;
+  const T* diag_mean;  // optional: if non-null, subtracts `2 * diag_mean[i]^2` for centered Fisher `2*Var(O)`
   std::size_t sz;
   double eta_old;
   double eta_new_scaled;
@@ -3959,10 +3961,16 @@ __global__ void wma_update_batched_tiled_kernel(const WmaUpdateItem<T>* items,
   const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
   double* ema = it.ema + base;
   const T* stat = it.stat + base;
+  const T* dmean = (it.diag_mean != nullptr) ? (it.diag_mean + base) : nullptr;
   const double eo = it.eta_old;
   const double en = it.eta_new_scaled;
   for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
-    ema[i] = fma(eo, ema[i], en * static_cast<double>(stat[i]));
+    double s = static_cast<double>(stat[i]);
+    if (dmean != nullptr) {
+      const double mu = static_cast<double>(dmean[i]);
+      s = fmax(s - 2.0 * mu * mu, 0.0);
+    }
+    ema[i] = fma(eo, ema[i], en * s);
   }
 }
 
@@ -3980,13 +3988,13 @@ void GpuKfacOptimizer<T>::update_ema(CudaContext& ctx,
   std::vector<WmaUpdateItem<T>> h_items;
   h_items.reserve(2 * states_.size());
   auto add_wma = [&](double& weight, DeviceBuffer<double>& d_ema, const T* d_stat,
-                     std::size_t sz, double bscale) {
+                     std::size_t sz, double bscale, const T* d_mean = nullptr) {
     if (d_stat == nullptr || sz == 0) return;
     weight = cov_ema_decay * weight + 1.0;
     const double safe_w = std::max(weight, 1.0e-30);
     const double eta_old = 1.0 - (1.0 / safe_w);
     const double eta_new_scaled = bscale / safe_w;
-    h_items.push_back(WmaUpdateItem<T>{d_ema.data(), d_stat, sz, eta_old, eta_new_scaled});
+    h_items.push_back(WmaUpdateItem<T>{d_ema.data(), d_stat, d_mean, sz, eta_old, eta_new_scaled});
   };
 
   const std::size_t nb = std::min(states_.size(), block_inputs.size());
@@ -4011,7 +4019,11 @@ void GpuKfacOptimizer<T>::update_ema(CudaContext& ctx,
         add_wma(sk.weight_g, sk.d_ema_g, ptr_g, sk.d_g * sk.d_g, inp.batch_scale);
       }
     } else {
-      add_wma(st.weight_diag, st.d_ema_diag, inp.d_diag, st.meta.size, inp.batch_scale);
+      const T* d_mean = cfg_.center_diag ? inp.d_diag_sum : nullptr;
+      if (d_mean != nullptr && inp.d_diag != nullptr && st.meta.size > 0) {
+        has_centered_diag_ = true;
+      }
+      add_wma(st.weight_diag, st.d_ema_diag, inp.d_diag, st.meta.size, inp.batch_scale, d_mean);
     }
   }
   if (h_items.empty()) return;
@@ -5391,6 +5403,7 @@ __global__ void compute_m_cross_tiled_kernel(const KronDesc* kron_descs,
                                              std::size_t num_tiles,
                                              const double* kfac_diag,
                                              double id_w,
+                                             const double* cal_ratios_opt,
                                              double* m_cross_out) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
   if (tid >= num_tiles) return;
@@ -5414,12 +5427,15 @@ __global__ void compute_m_cross_tiled_kernel(const KronDesc* kron_descs,
   const double add_a = pi_coeffs_4x[4 * k + 1];
   const double sc_g = pi_coeffs_4x[4 * k + 2];
   const double add_g = pi_coeffs_4x[4 * k + 3];
+  const double inv_r = (cal_ratios_opt != nullptr) ? cal_ratios_opt[d.cal_idx] : -1.0;
+  const double pi_scale = (inv_r >= 0.0) ? sqrt(inv_r) : 1.0;
 
   if (sc_a < 0.0) {
     const double mpi = add_a;
     for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
       const std::size_t p_idx = kron_sub_param_index(d, base + i);
-      m_cross_out[p_idx] = fmax(mpi - kfac_diag[p_idx], id_w);
+      const double raw = fmax(mpi - kfac_diag[p_idx], id_w);
+      m_cross_out[p_idx] = pi_scale * fmax(raw - id_w, 0.0) + id_w;
     }
     return;
   }
@@ -5436,7 +5452,8 @@ __global__ void compute_m_cross_tiled_kernel(const KronDesc* kron_descs,
     const double vg = (d.d_g == 1) ? add_g : (fmax(sg[c], 0.0) * sc_g + add_g);
     const double mpi = scale * va * vg;
     const std::size_t p_idx = kron_sub_param_index(d, idx);
-    m_cross_out[p_idx] = fmax(mpi - kfac_diag[p_idx], id_w);
+    const double raw = fmax(mpi - kfac_diag[p_idx], id_w);
+    m_cross_out[p_idx] = pi_scale * fmax(raw - id_w, 0.0) + id_w;
   }
 }
 
@@ -5477,11 +5494,17 @@ __global__ void calibrate_ekfac_finalize_ratios_kernel(const CalDesc* cal_blocks
                                                        const TileDesc* tiles,
                                                        std::size_t num_tiles,
                                                        const double* tile_partials_2x,
+                                                       bool centered_shrink,
                                                        double* ratios_out) {
   const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (b >= num_blocks) return;
   const CalDesc cb = cal_blocks[b];
-  if (cb.l1 + cb.l2 <= 1) {
+  if (centered_shrink) {
+    if (cb.is_kron == 0 || cb.l1 + cb.l2 == 0) {
+      ratios_out[b] = -1.0;
+      return;
+    }
+  } else if (cb.l1 + cb.l2 <= 1) {
     ratios_out[b] = -1.0;
     return;
   }
@@ -5498,8 +5521,12 @@ __global__ void calibrate_ekfac_finalize_ratios_kernel(const CalDesc* cal_blocks
     tr_k += tile_partials_2x[2 * ti + 0];
     tr_e += tile_partials_2x[2 * ti + 1];
   }
-  const bool safe = (tr_e > 1.0e-12 * fmax(tr_k, 1.0));
-  ratios_out[b] = safe ? (tr_k / fmax(tr_e, 1.0e-30)) : -1.0;
+  if (centered_shrink) {
+    ratios_out[b] = (tr_k > 1.0e-30 && tr_e > 0.0) ? (tr_e / tr_k) : -1.0;
+  } else {
+    const bool safe = (tr_e > 1.0e-12 * fmax(tr_k, 1.0));
+    ratios_out[b] = safe ? (tr_k / fmax(tr_e, 1.0e-30)) : -1.0;
+  }
 }
 
 template <typename CalDesc, typename TileDesc>
@@ -5509,6 +5536,9 @@ __global__ void calibrate_ekfac_trace_apply_tiled_kernel(const CalDesc* cal_bloc
                                                          const double* ratios,
                                                          const double* ekfac_hat,
                                                          const double* kfac_diag,
+                                                         bool centered_shrink,
+                                                         double shrink_tau,
+                                                         bool has_centered_diag,
                                                          double* out) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x);
   if (tid >= num_tiles) return;
@@ -5517,6 +5547,25 @@ __global__ void calibrate_ekfac_trace_apply_tiled_kernel(const CalDesc* cal_bloc
   const double r = ratios[t.item_idx];
   const std::size_t base = static_cast<std::size_t>(t.elem_off);
   const std::size_t cnt = static_cast<std::size_t>(t.elem_cnt);
+  if (centered_shrink) {
+    if (cb.is_kron != 0) {
+      for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+        const std::size_t idx = base + i;
+        const std::size_t p_idx = (idx < cb.l1) ? (cb.o1 + idx) : (cb.o2 + (idx - cb.l1));
+        const double ek = ekfac_hat[p_idx];
+        out[p_idx] = (r >= 0.0) ? ((1.0 - shrink_tau) * ek + shrink_tau * (kfac_diag[p_idx] * r)) : ek;
+      }
+    } else {
+      for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
+        const std::size_t idx = base + i;
+        const std::size_t p_idx = (idx < cb.l1) ? (cb.o1 + idx) : (cb.o2 + (idx - cb.l1));
+        const double ek = ekfac_hat[p_idx];
+        const double kf = kfac_diag[p_idx];
+        out[p_idx] = (has_centered_diag && kf > 0.0) ? (0.5 * ek + 0.5 * (0.5 * kf)) : ek;
+      }
+    }
+    return;
+  }
   if (r >= 0.0) {
     for (std::size_t i = threadIdx.x; i < cnt; i += blockDim.x) {
       const std::size_t idx = base + i;
@@ -5745,7 +5794,8 @@ void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
                                       num_params_ > m.offset ? num_params_ - m.offset : 0);
       const std::size_t l2 =
           m.has_bias ? std::min(m.out_dim, num_params_ > m.bias_offset ? num_params_ - m.bias_offset : 0) : 0;
-      host_cal_blocks_.push_back(CalBlockDesc{m.offset, l1, m.has_bias ? m.bias_offset : 0, l2});
+      const std::size_t cal_idx = host_cal_blocks_.size();
+      host_cal_blocks_.push_back(CalBlockDesc{m.offset, l1, m.has_bias ? m.bias_offset : 0, l2, 1});
       if (sk.d_a > 0 && sk.d_g > 0) {
         KronSubDesc d;
         d.d_a = sk.d_a;
@@ -5756,6 +5806,7 @@ void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
         d.out_dim = m.out_dim;
         d.packed_off = total_kron_elems_;
         d.block_idx = bi;
+        d.cal_idx = cal_idx;
         d.scale = s;
         d.has_bias = m.has_bias ? 1 : 0;
         d.is_qmc = 0;
@@ -5770,7 +5821,8 @@ void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
       }
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
       const std::size_t len = std::min(m.size, num_params_ > m.offset ? num_params_ - m.offset : 0);
-      if (len > 0) host_cal_blocks_.push_back(CalBlockDesc{m.offset, len, 0, 0});
+      const std::size_t cal_idx = host_cal_blocks_.size();
+      if (len > 0) host_cal_blocks_.push_back(CalBlockDesc{m.offset, len, 0, 0, 1});
       const std::size_t n_atoms = st.kron.size();
       const std::size_t n_orb = m.out_dim / 3;
       for (std::size_t j = 0; j < n_atoms; ++j) {
@@ -5787,6 +5839,7 @@ void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
         d.n_orb = n_orb;
         d.packed_off = total_kron_elems_;
         d.block_idx = bi;
+        d.cal_idx = cal_idx;
         d.scale = s;
         d.has_bias = 0;
         d.is_qmc = 1;
@@ -5797,7 +5850,7 @@ void GpuKfacOptimizer<T>::rebuild_cached_descriptors(CudaContext& ctx) {
     } else if (m.size > 0) {
       const std::size_t len = std::min(m.size, num_params_ > m.offset ? num_params_ - m.offset : 0);
       if (len > 0) {
-        host_cal_blocks_.push_back(CalBlockDesc{m.offset, len, 0, 0});
+        host_cal_blocks_.push_back(CalBlockDesc{m.offset, len, 0, 0, 0});
         DiagBlockDesc dd;
         dd.offset = m.offset;
         dd.len = len;
@@ -6194,7 +6247,8 @@ template <typename T>
 void GpuKfacOptimizer<T>::compute_pi_damping_cross(CudaContext& ctx,
                                                    const double* d_kfac_diag,
                                                    double identity_weight,
-                                                   double* d_m_cross_out) const {
+                                                   double* d_m_cross_out,
+                                                   bool use_centered_ratios) const {
   assert(eigenbases_ready_);
   if (num_params_ == 0) return;
   const double id_w = std::max(identity_weight, 1.0e-30);
@@ -6207,10 +6261,13 @@ void GpuKfacOptimizer<T>::compute_pi_damping_cross(CudaContext& ctx,
   if (!host_kron_descs_.empty()) {
     update_kron_pi_coeffs(ctx, id_w);
   }
+  const double* cal_ratios_opt =
+      (use_centered_ratios && !d_cal_ratios_.empty()) ? d_cal_ratios_.data() : nullptr;
   compute_m_cross_tiled_kernel<KronSubDesc, DiagBlockDesc, BlockTileDesc>
       <<<static_cast<unsigned int>(d_param_tiles_.size()), kBlockThreads, 0, ctx.stream()>>>(
           d_kron_descs_.data(), d_diag_descs_.data(), d_kron_pi_coeffs_.data(),
-          d_param_tiles_.data(), d_param_tiles_.size(), d_kfac_diag, id_w, d_m_cross_out);
+          d_param_tiles_.data(), d_param_tiles_.size(), d_kfac_diag, id_w, cal_ratios_opt,
+          d_m_cross_out);
 }
 
 template <typename T>
@@ -6218,7 +6275,8 @@ void GpuKfacOptimizer<T>::calibrate_ekfac_diag(CudaContext& ctx,
                                                const double* d_ekfac_hat,
                                                const double* d_kfac_diag,
                                                ferminet::opt::EkfacMode mode,
-                                               double* d_calibrated_out) const {
+                                               double* d_calibrated_out,
+                                               double shrink_tau) const {
   if (num_params_ == 0) return;
   if (mode == ferminet::opt::EkfacMode::Raw) {
     if (d_calibrated_out != d_ekfac_hat) {
@@ -6236,10 +6294,12 @@ void GpuKfacOptimizer<T>::calibrate_ekfac_diag(CudaContext& ctx,
     return;
   }
 
-  // `EkfacMode::TraceMatched`: initialize with `kfac_diag` (covers uncovered params),
-  // then run deterministic 2-stage multi-SM tile trace-matching across ALL blocks!
-  if (d_calibrated_out != d_kfac_diag) {
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_calibrated_out, d_kfac_diag, num_params_ * sizeof(double),
+  const bool centered_shrink = (mode == ferminet::opt::EkfacMode::CenteredShrink);
+  const double tau = std::clamp(shrink_tau, 0.0, 1.0);
+  // Initialize uncovered params: `ekfac_hat` for `CenteredShrink`, `kfac_diag` for `TraceMatched`.
+  const double* d_init_src = centered_shrink ? d_ekfac_hat : d_kfac_diag;
+  if (d_calibrated_out != d_init_src) {
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_calibrated_out, d_init_src, num_params_ * sizeof(double),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
   }
   if (d_cal_tiles_.empty() || host_cal_blocks_.empty()) return;
@@ -6256,11 +6316,11 @@ void GpuKfacOptimizer<T>::calibrate_ekfac_diag(CudaContext& ctx,
   calibrate_ekfac_finalize_ratios_kernel<CalBlockDesc, BlockTileDesc>
       <<<nb_grid, kBlockThreads, 0, ctx.stream()>>>(
           d_cal_blocks_.data(), n_blks, d_cal_tiles_.data(), n_tiles, d_tile_partials,
-          d_cal_ratios_.data());
+          centered_shrink, d_cal_ratios_.data());
   calibrate_ekfac_trace_apply_tiled_kernel<CalBlockDesc, BlockTileDesc>
       <<<static_cast<unsigned int>(n_tiles), kBlockThreads, 0, ctx.stream()>>>(
           d_cal_blocks_.data(), d_cal_tiles_.data(), n_tiles, d_cal_ratios_.data(), d_ekfac_hat,
-          d_kfac_diag, d_calibrated_out);
+          d_kfac_diag, centered_shrink, tau, has_centered_diag_, d_calibrated_out);
 }
 
 template <typename T>
@@ -9818,9 +9878,10 @@ __global__ void slab_amg_sbatch_ema_trace_kernel(const T* U_amg,
 __global__ void finalize_1block_trace_ratio_kernel(const double* trace_partials_2x,
                                                    std::size_t n_ctas,
                                                    std::size_t tot_blk,
+                                                   bool centered_shrink,
                                                    double* ratio_out) {
   __shared__ double smem[8];
-  if (tot_blk <= 1) {
+  if (!centered_shrink && tot_blk <= 1) {
     if (threadIdx.x == 0) *ratio_out = -1.0;
     return;
   }
@@ -9833,13 +9894,17 @@ __global__ void finalize_1block_trace_ratio_kernel(const double* trace_partials_
   __syncthreads();
   const double sum_e = block_sum_f64(tr_e, smem);
   if (threadIdx.x == 0) {
-    const bool safe = (sum_e > 1.0e-12 * fmax(sum_k, 1.0));
-    *ratio_out = safe ? (sum_k / fmax(sum_e, 1.0e-30)) : -1.0;
+    if (centered_shrink) {
+      *ratio_out = (sum_k > 1.0e-30 && sum_e > 0.0) ? (sum_e / sum_k) : -1.0;
+    } else {
+      const bool safe = (sum_e > 1.0e-12 * fmax(sum_k, 1.0));
+      *ratio_out = safe ? (sum_k / fmax(sum_e, 1.0e-30)) : -1.0;
+    }
   }
 }
 
-/// Path 2A fused kernel 3: apply calibration (`Raw`/`FloorKfac`/`TraceMatched`), compute 1D
-/// pi-adjusted cross damping on the fly, and output packed `(m_inv_sqrt, g_tilde, u_prev)`!
+/// Path 2A fused kernel 3: apply calibration (`Raw`/`FloorKfac`/`TraceMatched`/`CenteredShrink`),
+/// compute 1D pi-adjusted cross damping on the fly, and output packed `(m_inv_sqrt, g_tilde, u_prev)`!
 template <typename T, typename KronDesc>
 __global__ void slab_amg_finalize_m_kernel(const KronDesc* kron_descs,
                                            const double* pi_coeffs_4x,
@@ -9852,6 +9917,7 @@ __global__ void slab_amg_finalize_m_kernel(const KronDesc* kron_descs,
                                            const double* kfac_diag,
                                            const double* ratio_ptr,
                                            int ekfac_mode_int,
+                                           double shrink_tau,
                                            bool use_ekfac,
                                            bool use_pi_damping,
                                            double id_w,
@@ -9876,12 +9942,17 @@ __global__ void slab_amg_finalize_m_kernel(const KronDesc* kron_descs,
   const double kf = kfac_diag[p_idx];
 
   double diag_eig = kf;
+  double pi_scale = 1.0;
   if (use_ekfac) {
     const double ek = ekfac_hat_blk[idx];
     if (ekfac_mode_int == 0) {         // Raw
       diag_eig = ek;
     } else if (ekfac_mode_int == 1) {  // FloorKfac
       diag_eig = fmax(ek, kf);
+    } else if (ekfac_mode_int == 3) {  // CenteredShrink
+      const double inv_r = *ratio_ptr;
+      diag_eig = (inv_r >= 0.0) ? ((1.0 - shrink_tau) * ek + shrink_tau * (kf * inv_r)) : ek;
+      if (inv_r >= 0.0) pi_scale = sqrt(inv_r);
     } else {                           // TraceMatched
       const double ratio = *ratio_ptr;
       diag_eig = (ratio >= 0.0) ? (ek * ratio) : kf;
@@ -9900,6 +9971,9 @@ __global__ void slab_amg_finalize_m_kernel(const KronDesc* kron_descs,
       const double va = (d.d_a == 1) ? add_a : (fmax(d.d_eig_s_a[a], 0.0) * sc_a + add_a);
       const double vg = (d.d_g == 1) ? add_g : (fmax(d.d_eig_s_g[g], 0.0) * sc_g + add_g);
       m_cross = fmax(d.scale * va * vg - kf, id_w);
+    }
+    if (pi_scale != 1.0) {
+      m_cross = pi_scale * fmax(m_cross - id_w, 0.0) + id_w;
     }
   }
 
@@ -10081,6 +10155,7 @@ __global__ void nonkron_center_sbatch_ema_kernel(ConstDeviceMatrixView<T> O_sub,
                                                  double id_w,
                                                  const double* kfac_diag,
                                                  int ekfac_mode_int,
+                                                 bool has_centered_diag,
                                                  bool use_ekfac) {
   const std::size_t q = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t r = O_sub.rows();
@@ -10127,6 +10202,9 @@ __global__ void nonkron_center_sbatch_ema_kernel(ConstDeviceMatrixView<T> O_sub,
     diag_eig_global_out[p_idx] = ek_hat;
   } else if (ekfac_mode_int == 1) {
     diag_eig_global_out[p_idx] = fmax(ek_hat, kf);
+  } else if (ekfac_mode_int == 3) {
+    diag_eig_global_out[p_idx] =
+        (has_centered_diag && kf > 0.0) ? (0.5 * ek_hat + 0.5 * (0.5 * kf)) : ek_hat;
   } else {
     diag_eig_global_out[p_idx] = kf;  // overwritten by `nonkron_diag_tracematch_kernel` for covered Diag blocks
   }
@@ -11285,6 +11363,7 @@ GpuEkSpringOptimizer<T>::GpuEkSpringOptimizer(ferminet::opt::EkSpringConfig cfg,
         kc.cov_ema_decay = cfg.cov_ema_decay;
         kc.cov_update_every = cfg.cov_update_every;
         kc.invert_every = cfg.eig_update_every;
+        kc.center_diag = cfg.center_diag;
         return kc;
       }(), blocks, num_params, init_ctx) {
   if (init_ctx != nullptr) {
@@ -11552,7 +11631,12 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
   const int ekfac_mode_int =
       (cfg_.ekfac_mode == ferminet::opt::EkfacMode::Raw)
           ? 0
-          : ((cfg_.ekfac_mode == ferminet::opt::EkfacMode::FloorKfac) ? 1 : 2);
+          : ((cfg_.ekfac_mode == ferminet::opt::EkfacMode::FloorKfac)
+                 ? 1
+                 : ((cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink) ? 3 : 2));
+  const double shrink_tau = std::clamp(cfg_.centered_shrink_tau, 0.0, 1.0);
+  const bool use_centered_pi =
+      cfg_.use_ekfac && (cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink);
 
   T* d_A_r = reuse_scores ? reusable_subsample_scores.data()
                           : ctx.arena().alloc<T>(std::max<std::size_t>(R_tot * P, 1));
@@ -11657,6 +11741,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     const double inv_r = 1.0 / static_cast<double>(r);
     const T inv_sqrt_r_t = static_cast<T>(1.0 / std::sqrt(static_cast<double>(r)));
     const bool need_tm = cfg_.use_ekfac && (ekfac_mode_int == 2);
+    const bool need_kron_trace = cfg_.use_ekfac && (ekfac_mode_int == 2 || ekfac_mode_int == 3);
     bool first_slab = true;
 
     if (!kron_slabs.empty()) {
@@ -11665,8 +11750,8 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       T* d_tmp_buf = ctx.arena().alloc<T>(r * max_blk_elems);
       double* d_ekhat_blk = ctx.arena().alloc<double>(max_blk_elems);
       const std::size_t max_blk_ctas = (max_blk_elems + kBlockThreads - 1) / kBlockThreads;
-      double* d_trace_part = need_tm ? ctx.arena().alloc<double>(2 * max_blk_ctas) : nullptr;
-      double* d_ratio_scalar = need_tm ? ctx.arena().alloc<double>(1) : nullptr;
+      double* d_trace_part = need_kron_trace ? ctx.arena().alloc<double>(2 * max_blk_ctas) : nullptr;
+      double* d_ratio_scalar = need_kron_trace ? ctx.arena().alloc<double>(1) : nullptr;
       std::size_t max_dot_tiles = (max_blk_elems + 4 * kBlockThreads - 1) / (4 * kBlockThreads);
       for (const auto& pb : parent_blks) {
         if (pb.n_sub == 1 && pb.d_g >= 64) {
@@ -11742,10 +11827,10 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
           slab_amg_sbatch_ema_trace_kernel<T, KronDesc><<<blk_ctas, kBlockThreads, 0, ctx.stream()>>>(
               d_V_buf, r, curv_.d_kron_descs_.data(), pb.sub0, pb.n_sub, pb.d_a, pb.d_g,
               d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), d_kfac_diag_.data(), beta_ek,
-              inv_bias_ek, need_tm, d_ekhat_blk, d_trace_part);
-          if (need_tm) {
+              inv_bias_ek, need_kron_trace, d_ekhat_blk, d_trace_part);
+          if (need_kron_trace) {
             finalize_1block_trace_ratio_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
-                d_trace_part, blk_ctas, pb.tot_blk, d_ratio_scalar);
+                d_trace_part, blk_ctas, pb.tot_blk, (ekfac_mode_int == 3), d_ratio_scalar);
           }
 
           // 4. Fused calibration + 1D pi-damping + `(m_inv_sqrt, g_tilde, u_prev)` in packed layout:
@@ -11753,8 +11838,8 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
               curv_.d_kron_descs_.data(),
               cfg_.use_pi_damping ? curv_.d_kron_pi_coeffs_.data() : nullptr, pb.sub0, pb.n_sub,
               pb.d_a, pb.d_g, pb.packed_off, d_ekhat_blk, d_kfac_diag_.data(), d_ratio_scalar,
-              ekfac_mode_int, cfg_.use_ekfac, cfg_.use_pi_damping, id_w, (t > 0), d_g_eig_packed,
-              d_v_eig_packed, d_m_inv_sqrt, d_g_tilde, d_u_prev);
+              ekfac_mode_int, shrink_tau, cfg_.use_ekfac, cfg_.use_pi_damping, id_w, (t > 0),
+              d_g_eig_packed, d_v_eig_packed, d_m_inv_sqrt, d_g_tilde, d_u_prev);
 
           // 5. Fused whiten + transpose into `d_A_slab` (`[r, sr.K]`) + deterministic `(ar_g, ar_uprev)`:
           unsigned int n_tiles_x = 0;
@@ -11802,7 +11887,8 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       nonkron_center_sbatch_ema_kernel<T><<<nk_blk, kBlockThreads, 0, ctx.stream()>>>(
           d_O_sub_r_x_p, curv_.d_nonkron_indices_.data(), nnk, inv_r, inv_sqrt_r_t,
           d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), beta_ek, inv_bias_ek, d_A_nk,
-          d_ekhat_g, d_deig_g, d_mcross_g, id_w, d_kfac_diag_.data(), ekfac_mode_int, cfg_.use_ekfac);
+          d_ekhat_g, d_deig_g, d_mcross_g, id_w, d_kfac_diag_.data(), ekfac_mode_int,
+          curv_.has_centered_diag(), cfg_.use_ekfac);
       if ((need_tm || cfg_.use_pi_damping) && !curv_.host_diag_descs_.empty()) {
         nonkron_diag_tracematch_kernel<DiagDesc>
             <<<static_cast<unsigned int>(curv_.host_diag_descs_.size()), kBlockThreads, 0,
@@ -11878,13 +11964,14 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
           inv_bias_ek);
 
       if (cfg_.use_ekfac) {
-        curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig);
+        curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode,
+                                   d_diag_eig, shrink_tau);
       } else {
         FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diag_eig, d_kfac_diag_.data(), P * sizeof(double),
                                             cudaMemcpyDeviceToDevice, ctx.stream()));
       }
       if (cfg_.use_pi_damping) {
-        curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross);
+        curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross, use_centered_pi);
       }
       curv_.project_2vecs_to_eigenbasis(ctx, d_grad_all, (t > 0) ? d_velocity_.data() : nullptr,
                                         d_g_eig, d_v_eig);
@@ -12021,13 +12108,14 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
           inv_bias_ek);
 
       if (cfg_.use_ekfac) {
-        curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig);
+        curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode,
+                                   d_diag_eig, shrink_tau);
       } else {
         FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diag_eig, d_kfac_diag_.data(), P * sizeof(double),
                                             cudaMemcpyDeviceToDevice, ctx.stream()));
       }
       if (cfg_.use_pi_damping) {
-        curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross);
+        curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross, use_centered_pi);
       }
       curv_.project_2vecs_to_eigenbasis(ctx, d_grad_all, (t > 0) ? d_velocity_.data() : nullptr,
                                         d_g_eig, d_v_eig);
@@ -13145,8 +13233,11 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
   ekfac_sbatch_and_ema_pingpong_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
       U_r_v, d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), d_ekfac_hat, beta_ek,
       inv_bias_ek);
+  const bool use_centered_pi =
+      cfg_.use_ekfac && (cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink);
   if (cfg_.use_ekfac) {
-    curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig);
+    curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig,
+                               cfg_.centered_shrink_tau);
   } else {
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diag_eig, d_kfac_diag_.data(), P * sizeof(double),
                                         cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -13160,7 +13251,7 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
         (M > 0) ? specs[M / 2].damping : current_base_damping(clipped_variance);
     const double id_w_ref = std::max(lam_ref + cfg_.l2_reg, 1.0e-30);
     if (cfg_.use_pi_damping) {
-      curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w_ref, d_m_cross);
+      curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w_ref, d_m_cross, use_centered_pi);
     }
     DeviceArenaScope pg_scope(ctx.arena());
     T* d_pg_eig = ctx.arena().alloc<T>(P);
@@ -13255,7 +13346,7 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
     const bool need_uprev_m = spec.include_momentum && (t > 0) && (mu_t != 0.0 || eval_prime_now);
 
     if (cfg_.use_pi_damping) {
-      curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w_m, d_m_cross);
+      curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w_m, d_m_cross, use_centered_pi);
     }
     ekspring_compute_m_and_proj_vecs_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
         d_diag_eig, d_m_cross, d_g_eig, d_v_eig, id_w_m, cfg_.use_pi_damping, need_uprev_m, P,
@@ -14020,14 +14111,17 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
     ekfac_sbatch_and_ema_pingpong_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
         U_cur_v, d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), d_ekfac_hat, beta_ek,
         inv_bias_ek);
+    const bool use_centered_pi =
+        cfg_.use_ekfac && (cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink);
     if (cfg_.use_ekfac) {
-      curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig);
+      curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig,
+                                 cfg_.centered_shrink_tau);
     } else {
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_diag_eig, d_kfac_diag_.data(), P * sizeof(double),
                                           cudaMemcpyDeviceToDevice, ctx.stream()));
     }
     if (cfg_.use_pi_damping) {
-      curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross);
+      curv_.compute_pi_damping_cross(ctx, d_kfac_diag_.data(), id_w, d_m_cross, use_centered_pi);
     }
     curv_.project_2vecs_to_eigenbasis(ctx, d_grad_all, need_uprev ? d_velocity_.data() : nullptr,
                                       d_g_eig, d_v_eig);

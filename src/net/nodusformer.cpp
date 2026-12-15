@@ -1,5 +1,6 @@
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/pair_damping.hpp"
+#include "ferminet/net/pair_rbf.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -21,18 +22,8 @@ namespace ferminet::net {
 namespace {
 
 constexpr double kRmsNormEps = 1e-5;
-constexpr double kRbfCoreC = 0.3;
-constexpr std::size_t kNumRbfShells = 12;
-constexpr std::size_t kNumRbfInvPow = 3;
-constexpr std::size_t kNumRbfPerSpin = 1 + kNumRbfShells + kNumRbfInvPow;  // 16
-constexpr std::size_t kPairFeatDim = 2 * kNumRbfPerSpin;                   // 32
-
-constexpr double kRbfShellMus[kNumRbfShells] = {
-    0.30, 0.50, 0.75, 1.05, 1.40, 1.80, 2.30, 2.90, 3.60, 4.40, 5.40, 6.60};
-constexpr double kRbfShellSigmas[kNumRbfShells] = {
-    0.25, 0.28, 0.32, 0.38, 0.45, 0.52, 0.62, 0.72, 0.85, 1.00, 1.15, 1.35};
-constexpr double kRbfInvPowAs[kNumRbfInvPow] = {0.30, 0.50, 1.00};
-constexpr double kRbfInvPowPs[kNumRbfInvPow] = {0.50, 1.00, 0.50};
+constexpr std::size_t kNumRbfPerSpin = kNfNumRbfPerSpin;  // 16
+constexpr std::size_t kPairFeatDim = kNfPairFeatDim;      // 32
 
 inline bool envelope_uses_signed_sigma(EnvelopeKind kind) noexcept {
   return kind == EnvelopeKind::kIsotropic || kind == EnvelopeKind::kBottleneck;
@@ -112,39 +103,15 @@ class SigmaScaleKfacProxy final : public KfacBlockAccumulator {
 };
 
 // Evaluate 16 smooth C^infinity RBF values (and optionally d1, d2 wrt u = r^2).
-inline void eval_rbf_16(double u, double* vals, double* d1 = nullptr, double* d2 = nullptr) noexcept {
-  vals[0] = 1.0;
-  if (d1) d1[0] = 0.0;
-  if (d2) d2[0] = 0.0;
-
-  const double s = std::sqrt(u + kRbfCoreC * kRbfCoreC);
-  const double inv_s = 1.0 / s;
-  const double s_prime = 0.5 * inv_s;
-  const double s_dprime = -0.25 * (inv_s * inv_s * inv_s);
-
-  for (std::size_t m = 0; m < kNumRbfShells; ++m) {
-    const double inv_sig2 = 1.0 / (kRbfShellSigmas[m] * kRbfShellSigmas[m]);
-    const double ds = s - kRbfShellMus[m];
-    const double g = std::exp(-0.5 * inv_sig2 * ds * ds);
-    vals[1 + m] = g;
-    if (d1 || d2) {
-      const double f_s = -inv_sig2 * ds * g;
-      if (d1) d1[1 + m] = f_s * s_prime;
-      if (d2) {
-        const double f_ss = inv_sig2 * (inv_sig2 * ds * ds - 1.0) * g;
-        d2[1 + m] = f_ss * (s_prime * s_prime) + f_s * s_dprime;
-      }
+inline void eval_rbf_16(double u, bool core_rbf, double* vals, double* d1 = nullptr, double* d2 = nullptr) noexcept {
+  if (core_rbf) {
+    for (int k = 0; k < static_cast<int>(kNumRbfPerSpin); ++k) {
+      eval_rbf_single_hd<double, true>(k, u, vals[k], d1 ? &d1[k] : nullptr, d2 ? &d2[k] : nullptr);
     }
-  }
-
-  for (std::size_t m = 0; m < kNumRbfInvPow; ++m) {
-    const double a = kRbfInvPowAs[m];
-    const double p = kRbfInvPowPs[m];
-    const double w = 1.0 / (u + a * a);
-    const double ip = std::pow(w, p);
-    vals[1 + kNumRbfShells + m] = ip;
-    if (d1) d1[1 + kNumRbfShells + m] = -p * ip * w;
-    if (d2) d2[1 + kNumRbfShells + m] = p * (p + 1.0) * ip * (w * w);
+  } else {
+    for (int k = 0; k < static_cast<int>(kNumRbfPerSpin); ++k) {
+      eval_rbf_single_hd<double, false>(k, u, vals[k], d1 ? &d1[k] : nullptr, d2 ? &d2[k] : nullptr);
+    }
   }
 }
 
@@ -429,6 +396,7 @@ inline void get_pair_jacobians(std::size_t i,
 void build_pair_rbf_8plane_jet(core::ConstMatrixView R_ne3,
                                const std::vector<double>& spins,
                                const double* metric_chol_LT,
+                               bool core_rbf,
                                core::jet::JetView<double> pair_rbf_8p) noexcept {
   const std::size_t N = R_ne3.rows();
   pair_rbf_8p.set_zero();
@@ -444,7 +412,7 @@ void build_pair_rbf_8plane_jet(core::ConstMatrixView R_ne3,
       const double vz = R_ne3(j, 2) - R_ne3(i, 2);
       const double v[3] = {vx, vy, vz};
       const double u = vx * vx + vy * vy + vz * vz;
-      eval_rbf_16(u, vals, d1, d2);
+      eval_rbf_16(u, core_rbf, vals, d1, d2);
 
       get_pair_jacobians(i, j, metric_chol_LT, Ji, Jj);
       double du_i[3] = {0.0, 0.0, 0.0};
@@ -1164,6 +1132,17 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     throw std::invalid_argument(
         "NodusFormerWavefunction: envelope_sigma_min must be finite and >= 0");
   }
+  std::transform(cfg_.pair_rbf_profile.begin(), cfg_.pair_rbf_profile.end(),
+                 cfg_.pair_rbf_profile.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (cfg_.pair_rbf_profile != "legacy" && cfg_.pair_rbf_profile != "core_resolved") {
+    throw std::invalid_argument(
+        "NodusFormerWavefunction: pair_rbf_profile must be 'legacy' or 'core_resolved'; got '" +
+        cfg_.pair_rbf_profile + "'");
+  }
+  if (cfg_.mb_jastrow_hidden_dim < 1) {
+    throw std::invalid_argument("NodusFormerWavefunction: mb_jastrow_hidden_dim must be >= 1");
+  }
 
   atoms_tensor_ = sys_.atom_coords_tensor();
   spins_ = sys_.canonical_spins();
@@ -1323,8 +1302,9 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   lay_.jas_spec = JastrowSpec::build(sys_, cfg_.jastrow, cur_offset, blocks_, theta_);
 
   // 4. `layers`:
-  //   4a. `layers/attn_l0/{k_w, [o_w], pair_w, q_w, v_w}`
+  //   4a. `layers/attn_l0/{k_w, [o_w], pair_w, q_w, [res_w], v_w}`
   lay_.attn_l0.has_out_proj = cfg_.use_attn_out_proj;
+  lay_.attn_l0.has_res_proj = cfg_.use_l0_residual && (d_g != d_a);
   alloc_linear("layers/attn_l0/k_w", d_g, d_qk, ne, false, 1.0, 0.0, lay_.attn_l0.k_w);
   if (cfg_.use_attn_out_proj) {
     alloc_linear("layers/attn_l0/o_w", d_a, d_a, ne, false, 1.0, 0.0, lay_.attn_l0.o_w);
@@ -1332,6 +1312,9 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   alloc_linear("layers/attn_l0/pair_w", kPairFeatDim, cfg_.num_heads, ne * ne, false, 0.1, 0.0,
                lay_.attn_l0.pair_w);
   alloc_linear("layers/attn_l0/q_w", d_g, d_qk, ne, false, 1.0, 0.0, lay_.attn_l0.q_w);
+  if (lay_.attn_l0.has_res_proj) {
+    alloc_linear("layers/attn_l0/res_w", d_g, d_a, ne, false, 1.0, 0.0, lay_.attn_l0.res_w);
+  }
   alloc_linear("layers/attn_l0/v_w", d_g, d_a, ne, false, 1.0, 0.0, lay_.attn_l0.v_w);
 
   //   4b. `layers/dense_attn/{d}/...`
@@ -1466,6 +1449,15 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
     b.kfac_type = ParamBlockType::Diagonal;
     b.shape = {k_tot, R, ne};
     blocks_.push_back(std::move(b));
+  }
+
+  // 5b. `mb_jastrow/{b1, w1, w2}` (optional O(N^2)-Jet permutation-invariant many-body Jastrow)
+  lay_.mbj.enabled = cfg_.use_mb_jastrow;
+  if (cfg_.use_mb_jastrow) {
+    const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
+    alloc_linear("mb_jastrow/w1", d_a, d_h, ne, true, 1.0, 0.0, lay_.mbj.w1);
+    lay_.mbj.off_b1 = lay_.mbj.w1.off_b;
+    alloc_linear("mb_jastrow/w2", d_h, 1, ne, false, 0.05, 0.0, lay_.mbj.w2);
   }
 
   // 6. `neural_jastrow/{b1, w1, w2, w_u}` (if enabled)
@@ -1620,7 +1612,7 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
         std::copy_n(update->base->pairs[p].rbf, kNumRbfPerSpin, dst);
       } else {
         const double* ee = &raw.ee(i, j, 0);
-        eval_rbf_16(ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2], dst);
+        eval_rbf_16(ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2], cfg_.use_core_rbf(), dst);
         if (update) {
           const auto row = trial ? (first == i ? j - 1 : i) : p;
           std::copy_n(dst, kNumRbfPerSpin, update->pairs[row].rbf);
@@ -1695,6 +1687,15 @@ void NodusFormerWavefunction::eval_backbone_primal(const RawCoordFeatures& raw,
       if (a0.has_out_proj) {
         core::linalg::gemm(tmp_a, core::ConstMatrixView(theta_.data() + a0.o_w.off_w, d_a, d_a), a_out);
       }
+      if (cfg_.use_l0_residual) {
+        if (a0.has_res_proj) {
+          core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                             N, d_a, d_g, 1.0, g_out.data(), d_g,
+                             theta_.data() + a0.res_w.off_w, d_a, 1.0, a_out.data(), d_a);
+        } else {
+          for (std::size_t idx = 0; idx < N * d_a; ++idx) a_out.data()[idx] += g_out.data()[idx];
+        }
+      }
       if (cfg_.use_layer_norm) {
         apply_rmsnorm_primal(a_out, theta_.data() + lay_.norm_a0.off, a_out);
       }
@@ -1750,7 +1751,8 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
                                                   core::MatrixView<double> g_out,
                                                   core::TensorView<double> a1e_k_n_n,
                                                   core::TensorView<double> plr_k_n_r,
-                                                  core::Arena& arena, const StreamUpdate* update) const {
+                                                  core::Arena& arena, const StreamUpdate* update,
+                                                  double* j_mb_out) const {
   core::ArenaScope scope(arena);
   const std::size_t N = sys_.num_electrons();
   const std::size_t na = sys_.num_atoms();
@@ -1761,6 +1763,22 @@ void NodusFormerWavefunction::eval_factors_primal(const RawCoordFeatures& raw,
 
   core::MatrixView<double> a_mat = core::make_arena_matrix<double>(arena, N, d_a, false);
   eval_backbone_primal(raw, g_out, a_mat, arena, update);
+  if (j_mb_out != nullptr) {
+    double j_mb = 0.0;
+    if (lay_.mbj.enabled) {
+      const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
+      core::MatrixView<double> h_mb = core::make_arena_matrix<double>(arena, N, d_h, false);
+      core::linalg::gemm(a_mat, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
+                         h_mb);
+      const double* b1 = theta_.data() + lay_.mbj.off_b1;
+      const double* w2 = theta_.data() + lay_.mbj.w2.off_w;
+      for (std::size_t i = 0; i < N; ++i) {
+        const double* hr = h_mb.row_ptr(i);
+        for (std::size_t c = 0; c < d_h; ++c) j_mb += w2[c] * std::tanh(hr[c] + b1[c]);
+      }
+    }
+    *j_mb_out = j_mb;
+  }
 
   for (std::size_t ch = 0; ch < lay_.active_spin_counts.size(); ++ch) {
     const std::size_t ns = lay_.active_spin_counts[ch];
@@ -1847,7 +1865,7 @@ double NodusFormerWavefunction::eval_neural_jastrow_primal(const RawCoordFeature
       std::copy_n(update->pairs[row].rbf, kNumRbfPerSpin, dst + off);
     } else {
       const double* ee = &raw.ee(i, j, 0);
-      eval_rbf_16(ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2], dst + off);
+      eval_rbf_16(ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2], cfg_.use_core_rbf(), dst + off);
     }
     for (std::size_t c = 0; c < d_u; ++c) {
       dst[kPairFeatDim + c] = 0.5 * (u_ctx(i, c) + u_ctx(j, c));
@@ -1926,7 +1944,8 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
   core::MatrixView<double> g_mat = core::make_arena_matrix<double>(arena, N, cfg_.embed_dim, false);
   core::TensorView<double> a1e(arena.alloc<double>(k_tot * N * N), {k_tot, N, N});
   core::TensorView<double> plr(arena.alloc<double>(k_tot * N * rank), {k_tot, N, rank});
-  eval_factors_primal(raw, g_mat, a1e, plr, arena, update);
+  double j_mb = 0.0;
+  eval_factors_primal(raw, g_mat, a1e, plr, arena, update, &j_mb);
 
   const double* v_ptr = theta_.data() + lay_.off_lowrank_v;
   core::MatrixView<double> mat_k = core::make_arena_matrix<double>(arena, N, N, false);
@@ -1945,7 +1964,7 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
     logdets_k[k] = sd.logabsdet;
   }
 
-  double j_total = 0.0;
+  double j_total = j_mb;
   if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
     j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
   }
@@ -2160,7 +2179,7 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
   // 2. Pair-sparse 8-plane smooth RBF features [N*N, 32]
   core::jet::JetView<double> pair_rbf_8p =
       core::jet::make_arena_jet(arena, 6, N * N, kPairFeatDim, false);
-  build_pair_rbf_8plane_jet(R_ne3, spins_, metric_chol_LT, pair_rbf_8p);
+  build_pair_rbf_8plane_jet(R_ne3, spins_, metric_chol_LT, cfg_.use_core_rbf(), pair_rbf_8p);
 
   // 3. Fast-1e / Slow-many-body Loop Transformer
   core::jet::JetView<double> a_full = core::jet::make_arena_jet(arena, D, N, d_a, true);
@@ -2224,6 +2243,30 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
       } else {
         sparse_qk_bias_attention_jet(q_5p, k_5p, v_5p, b_8p,
                                      cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim, a_full, arena);
+      }
+      if (cfg_.use_l0_residual) {
+        core::jet::JetView<double> res_5p = g_5p;
+        if (a0.has_res_proj) {
+          res_5p = core::jet::make_arena_jet(arena, 3, N, d_a, false);
+          core::jet::linear_jet(g_5p,
+                                core::ConstMatrixView(theta_.data() + a0.res_w.off_w, d_g, d_a),
+                                nullptr, res_5p);
+        }
+        for (std::size_t i = 0; i < N; ++i) {
+          double* av = a_full.val_matrix().row_ptr(i);
+          double* al = a_full.lap_matrix().row_ptr(i);
+          const double* rv = res_5p.val_matrix().row_ptr(i);
+          const double* rl = res_5p.lap_matrix().row_ptr(i);
+          for (std::size_t c = 0; c < d_a; ++c) {
+            av[c] += rv[c];
+            al[c] += rl[c];
+          }
+          for (int c3 = 0; c3 < 3; ++c3) {
+            double* ag = a_full.grad_matrix(i * 3 + static_cast<std::size_t>(c3)).row_ptr(i);
+            const double* rg = res_5p.grad_matrix(static_cast<std::size_t>(c3)).row_ptr(i);
+            for (std::size_t c = 0; c < d_a; ++c) ag[c] += rg[c];
+          }
+        }
       }
       if (cfg_.use_layer_norm) {
         apply_rmsnorm_jet(a_full, theta_.data() + lay_.norm_a0.off, a_full, arena);
@@ -2522,6 +2565,26 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     j_lap += jl;
   }
 
+  if (lay_.mbj.enabled) {
+    const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
+    core::jet::JetView<double> h_mb = core::jet::make_arena_jet(arena, D, N, d_h, false);
+    core::jet::linear_jet(a_full,
+                          core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
+                          theta_.data() + lay_.mbj.off_b1, h_mb);
+    core::jet::tanh_jet(h_mb, h_mb);
+    core::jet::JetView<double> z_mb = core::jet::make_arena_jet(arena, D, N, 1, false);
+    core::jet::linear_jet(h_mb,
+                          core::ConstMatrixView(theta_.data() + lay_.mbj.w2.off_w, d_h, 1),
+                          nullptr, z_mb);
+    for (std::size_t i = 0; i < N; ++i) {
+      j_val += z_mb.val_matrix()(i, 0);
+      j_lap += z_mb.lap_matrix()(i, 0);
+      for (std::size_t ec = 0; ec < D; ++ec) {
+        j_grad[ec] += z_mb.grad_matrix(ec)(i, 0);
+      }
+    }
+  }
+
   if (lay_.nj.enabled && N >= 2) {
     const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
     const std::size_t d_h = cfg_.pair_jastrow_hidden_dim;
@@ -2763,7 +2826,7 @@ void NodusFormerWavefunction::run_vjp_impl(
       if (i == j) continue;
       const double* ee = &raw.ee(i, j, 0);
       const double u_sq = ee[0] * ee[0] + ee[1] * ee[1] + ee[2] * ee[2];
-      eval_rbf_16(u_sq, rbf16);
+      eval_rbf_16(u_sq, cfg_.use_core_rbf(), rbf16);
       const std::size_t off = (spins_[i] * spins_[j] > 0.0) ? 0 : kNumRbfPerSpin;
       std::memcpy(pair_f.row_ptr(i * N + j) + off, rbf16, kNumRbfPerSpin * sizeof(double));
     }
@@ -2855,6 +2918,17 @@ void NodusFormerWavefunction::run_vjp_impl(
       } else {
         eval_biased_attention_primal(q0, k0, v0, b0, cfg_.num_heads, cfg_.qk_dim, cfg_.heads_dim,
                                      a0_prenorm, /*accum_out=*/false, p0_probs, arena);
+      }
+      if (cfg_.use_l0_residual) {
+        if (a0.has_res_proj) {
+          core::linalg::gemm(core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans,
+                             N, d_a, d_g, 1.0, g_cur.data(), d_g,
+                             theta_.data() + a0.res_w.off_w, d_a, 1.0, a0_prenorm.data(), d_a);
+        } else {
+          for (std::size_t idx = 0; idx < N * d_a; ++idx) {
+            a0_prenorm.data()[idx] += g_cur.data()[idx];
+          }
+        }
       }
       if (cfg_.use_layer_norm) {
         apply_rmsnorm_primal(a0_prenorm, theta_.data() + lay_.norm_a0.off, a_cur);
@@ -2987,6 +3061,25 @@ void NodusFormerWavefunction::run_vjp_impl(
                        v_ptr + k * rank * N, N, 1.0, full_orb.data() + k * N * N, N);
   }
 
+  // Many-body neural Jastrow forward tape (only needed in log_psi mode)
+  core::MatrixView<double> mb_h;
+  double mb_val = 0.0;
+  if (!orbitals_mode && lay_.mbj.enabled) {
+    const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
+    mb_h = core::make_arena_matrix<double>(arena, N, d_h, false);
+    core::linalg::gemm(a_cur, core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
+                       mb_h);
+    const double* b1 = theta_.data() + lay_.mbj.off_b1;
+    const double* w2 = theta_.data() + lay_.mbj.w2.off_w;
+    for (std::size_t i = 0; i < N; ++i) {
+      for (std::size_t c = 0; c < d_h; ++c) {
+        const double tv = std::tanh(mb_h(i, c) + b1[c]);
+        mb_h(i, c) = tv;
+        mb_val += w2[c] * tv;
+      }
+    }
+  }
+
   // Neural pair Jastrow forward tape (only needed in log_psi mode)
   core::MatrixView<double> nj_u, nj_pctx, nj_h, nj_z;
   double nj_val = 0.0;
@@ -3042,6 +3135,23 @@ void NodusFormerWavefunction::run_vjp_impl(
       if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
         eval_jastrow_vjp(lay_.jas_spec, theta_.data(), raw,
                          /*d_log_abs=*/1.0, dp, kfac_s);
+      }
+      if (lay_.mbj.enabled) {
+        const std::size_t d_h = cfg_.mb_jastrow_hidden_dim;
+        core::MatrixView<double> dz_mb = core::make_arena_matrix<double>(arena, N, 1, false);
+        for (std::size_t i = 0; i < N; ++i) dz_mb(i, 0) = 1.0;
+        core::MatrixView<double> dh_mb = core::make_arena_matrix<double>(arena, N, d_h, false);
+        core::vjp::linear_vjp(mb_h,
+                              core::ConstMatrixView(theta_.data() + lay_.mbj.w2.off_w, d_h, 1),
+                              dz_mb, dh_mb,
+                              core::MatrixView<double>(dp + lay_.mbj.w2.off_w, d_h, 1),
+                              nullptr, /*accum_p=*/true, /*accum_dx=*/false, kfac_s, lay_.mbj.w2.blk_idx);
+        core::vjp::tanh_vjp_from_output(mb_h.data(), dh_mb.data(), dh_mb.data(), N * d_h, false);
+        core::vjp::linear_vjp(a_cur,
+                              core::ConstMatrixView(theta_.data() + lay_.mbj.w1.off_w, d_a, d_h),
+                              dh_mb, da_cur,
+                              core::MatrixView<double>(dp + lay_.mbj.w1.off_w, d_a, d_h),
+                              dp + lay_.mbj.off_b1, /*accum_p=*/true, /*accum_dx=*/true, kfac_s, lay_.mbj.w1.blk_idx);
       }
       if (lay_.nj.enabled) {
         const std::size_t d_u = cfg_.pair_jastrow_ctx_dim;
@@ -3288,6 +3398,19 @@ void NodusFormerWavefunction::run_vjp_impl(
           std::memcpy(da_cur.data(), d_tmp_a.data(), N * d_a * sizeof(double));
         }
         const AttnL0Ref& a0 = lay_.attn_l0;
+        if (cfg_.use_l0_residual) {
+          if (a0.has_res_proj) {
+            core::vjp::linear_vjp(g_post[0],
+                                  core::ConstMatrixView(theta_.data() + a0.res_w.off_w, d_g, d_a),
+                                  da_cur, dg_cur,
+                                  core::MatrixView<double>(dp + a0.res_w.off_w, d_g, d_a),
+                                  nullptr, true, /*accum_dx=*/true, kfac_s, a0.res_w.blk_idx);
+          } else {
+            for (std::size_t idx = 0; idx < N * d_a; ++idx) {
+              dg_cur.data()[idx] += da_cur.data()[idx];
+            }
+          }
+        }
         core::ConstMatrixView d_a0_out = da_cur;
         if (a0.has_out_proj) {
           core::vjp::linear_vjp(a0_attn_out,
@@ -3395,7 +3518,7 @@ void NodusFormerWavefunction::run_vjp_impl(
     logdets_k[k] = sd.logabsdet;
   }
 
-  double j_total = nj_val;
+  double j_total = nj_val + mb_val;
   if (lay_.jas_spec.kind == JastrowKind::kSimpleEE) {
     j_total += eval_jastrow_primal(lay_.jas_spec, theta_.data(), raw);
   }

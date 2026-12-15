@@ -270,9 +270,13 @@ inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
 
 /// EKFAC eigenbasis diagonal calibration mode (`ekspring.py` `VALID_EKFAC_MODES`).
 enum class EkfacMode {
-  TraceMatched,  ///< Per-block trace-matched to KFAC block trace (`tr(ek_tm) == tr(kfac_diag)`)
-  FloorKfac,     ///< Elementwise `max(ekfac_hat, kfac_diag)`
-  Raw,           ///< Raw empirical squared eigenbasis score EMA `ekfac_hat`
+  TraceMatched,    ///< Per-block trace-matched to KFAC block trace (`tr(ek_tm) == tr(kfac_diag)`)
+  FloorKfac,       ///< Elementwise `max(ekfac_hat, kfac_diag)`
+  Raw,             ///< Raw empirical squared eigenbasis score EMA `ekfac_hat`
+  CenteredShrink,  ///< Centered-trace shrinkage: `(1-tau)*ek_hat + tau*(tr_E/tr_K)*kfac_diag` on
+                   ///< Kronecker blocks (preserving true centered QGT trace `tr_E`), centered variance
+                   ///< on Diagonal / len<=1 blocks (unlocking `simple_ee`/`norm_g`), and trace-rescaled
+                   ///< pi-damping!
 };
 
 // =============================================================================
@@ -425,7 +429,12 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
 
   /// Normalize accumulated batch statistics by `num_walkers` and update `WeightedMovingAverage`
   /// factors with `cov_ema_decay` (`ema_old = cov_ema_decay`, `ema_new = 1.0`).
-  void finalize_batch_and_update_ema(std::size_t num_walkers, double cov_ema_decay);
+  /// When `center_diag == true`, subtracts `2 * |E[O_i]|^2` on Diagonal/ScaleShift blocks (`2 * Var(O_i)`).
+  void finalize_batch_and_update_ema(std::size_t num_walkers,
+                                     double cov_ema_decay,
+                                     bool center_diag = false);
+
+  bool has_centered_diag() const noexcept { return has_centered_diag_; }
 
   /// Update cached pi-adjusted Kronecker factor inverses with `identity_weight = damping + l2_reg`.
   void update_inverses(double identity_weight, core::Arena* scratch = nullptr);
@@ -455,15 +464,19 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   void extract_kfac_diag(double* kfac_diag_out) const;
 
   /// Compute exact 1D pi-adjusted Kronecker cross-damping `m_cross = max(m_pi - kfac_diag, id_w)`.
+  /// When `use_centered_ratios == true`, rescales each Kronecker block's cross term by `sqrt(tr_E / tr_K)`
+  /// cached from the preceding `calibrate_ekfac_diag(..., EkfacMode::CenteredShrink, ...)` call.
   void compute_pi_damping_cross(const double* kfac_diag,
                                 double identity_weight,
-                                double* m_cross_out) const;
+                                double* m_cross_out,
+                                bool use_centered_ratios = false) const;
 
-  /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw`).
+  /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw` | `CenteredShrink`).
   void calibrate_ekfac_diag(const double* ekfac_hat,
                             const double* kfac_diag,
                             EkfacMode mode,
-                            double* calibrated_out) const;
+                            double* calibrated_out,
+                            double shrink_tau = 0.15) const;
 
   /// Project parameter vector into Kronecker eigenbasis: `u_out = P_k^T * v_in` (`[P]`).
   void project_to_eigenbasis(const double* v_in, double* u_out) const;
@@ -516,8 +529,10 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   std::vector<bool> covered_mask_;  ///< Tracks any parameter indices not covered by `blocks_`
   WeightedMovingAverage uncovered_ema_;
   std::vector<double> uncovered_inv_;
+  mutable std::vector<double> last_centered_ratios_;
   bool inverses_ready_ = false;
   bool eigenbases_ready_ = false;
+  bool has_centered_diag_ = false;
 };
 
 struct KfacConfig {
@@ -530,6 +545,7 @@ struct KfacConfig {
   double cov_ema_decay = 0.95;
   int cov_update_every = 1;
   int invert_every = 1;
+  bool center_diag = false;  ///< Subtract `2 * (E[O_i])^2` on Diagonal/ScaleShift blocks when batch mean is supplied
   KfacGenericDiagMode generic_diag_mode = KfacGenericDiagMode::PerWalkerExact;
 };
 
@@ -821,6 +837,8 @@ struct EkSpringConfig {
     return (t % e) == 0;
   }
   EkfacMode ekfac_mode = EkfacMode::TraceMatched;
+  double centered_shrink_tau = 0.15;  ///< Shrinkage toward centered-trace KFAC spectrum in `CenteredShrink` mode
+  bool center_diag = false;           ///< Center Diagonal/ScaleShift KFAC stats (`E[2 O^2] - 2 E[O]^2`) when available
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 

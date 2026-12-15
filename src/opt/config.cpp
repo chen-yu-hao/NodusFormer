@@ -637,6 +637,14 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument(
           "network.nodusformer.envelope_sigma_min must be finite and >= 0");
     }
+    if (!eq_ci(nf.pair_rbf_profile, "legacy") && !eq_ci(nf.pair_rbf_profile, "core_resolved")) {
+      throw std::invalid_argument(
+          "network.nodusformer.pair_rbf_profile must be 'legacy' or 'core_resolved'; got '" +
+          nf.pair_rbf_profile + "'");
+    }
+    if (nf.mb_jastrow_hidden_dim < 1) {
+      throw std::invalid_argument("network.nodusformer.mb_jastrow_hidden_dim must be >= 1");
+    }
   }
   if (is_fir_nodusformer_cfg) {
     if (system.ndim != 3 || system.pbc_lattice.enabled) {
@@ -740,6 +748,17 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (optim.ema_decay < 0.0 || optim.ema_decay >= 1.0) {
     throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
+  }
+  if (!std::isfinite(optim.ekspring.centered_shrink_tau) ||
+      optim.ekspring.centered_shrink_tau < 0.0 || optim.ekspring.centered_shrink_tau > 1.0) {
+    throw std::invalid_argument("optim.ekspring.centered_shrink_tau must be finite and in [0.0, 1.0]");
+  }
+  if (!eq_ci(pretrain.optimizer, "adam") && !eq_ci(pretrain.optimizer, "lamb")) {
+    throw std::invalid_argument(
+        "pretrain.optimizer must be 'adam' or 'lamb'; got '" + pretrain.optimizer + "'");
+  }
+  if (!std::isfinite(pretrain.lr) || pretrain.lr <= 0.0) {
+    throw std::invalid_argument("pretrain.lr must be finite and > 0");
   }
   {
     const auto& rb = optim.robust;
@@ -1470,6 +1489,7 @@ EkfacMode parse_ekfac_mode(const std::string& s) {
   if (s == "trace_matched") return EkfacMode::TraceMatched;
   if (s == "floor_kfac") return EkfacMode::FloorKfac;
   if (s == "raw") return EkfacMode::Raw;
+  if (s == "centered_shrink" || s == "centered") return EkfacMode::CenteredShrink;
   throw std::invalid_argument("Unknown ekfac_mode: " + s);
 }
 
@@ -1478,6 +1498,7 @@ std::string ekfac_mode_str(EkfacMode m) {
     case EkfacMode::TraceMatched: return "trace_matched";
     case EkfacMode::FloorKfac: return "floor_kfac";
     case EkfacMode::Raw: return "raw";
+    case EkfacMode::CenteredShrink: return "centered_shrink";
   }
   return "trace_matched";
 }
@@ -1710,6 +1731,15 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.nodusformer.use_attn_out_proj") cfg.network.nodusformer.use_attn_out_proj = as_bool();
   else if (key == "network.nodusformer.use_det_weights") cfg.network.nodusformer.use_det_weights = as_bool();
   else if (key == "network.nodusformer.envelope_sigma_min") cfg.network.nodusformer.envelope_sigma_min = as_dbl();
+  else if (key == "network.nodusformer.pair_rbf_profile") {
+    std::string prof = raw_val;
+    std::transform(prof.begin(), prof.end(), prof.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    cfg.network.nodusformer.pair_rbf_profile = std::move(prof);
+  }
+  else if (key == "network.nodusformer.use_l0_residual") cfg.network.nodusformer.use_l0_residual = as_bool();
+  else if (key == "network.nodusformer.use_mb_jastrow") cfg.network.nodusformer.use_mb_jastrow = as_bool();
+  else if (key == "network.nodusformer.mb_jastrow_hidden_dim") cfg.network.nodusformer.mb_jastrow_hidden_dim = as_int();
   else if (key == "network.nodusformer.dense_steps" || key == "network.nodusformer.mlp_hidden_dims") {
     if (key == "network.nodusformer.dense_steps" && raw_val == "null") {
       cfg.network.nodusformer.dense_steps.reset();
@@ -1802,6 +1832,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.kfac.norm_constraint") cfg.optim.kfac.norm_constraint = as_dbl();
   else if (key == "optim.kfac.cov_ema_decay") cfg.optim.kfac.cov_ema_decay = as_dbl();
   else if (key == "optim.kfac.invert_every") cfg.optim.kfac.invert_every = as_int();
+  else if (key == "optim.kfac.center_diag") cfg.optim.kfac.center_diag = as_bool();
   else if (key == "optim.spring.mu") cfg.optim.spring.momentum.mu = as_dbl();
   else if (key == "optim.spring.mu_init") cfg.optim.spring.momentum.mu_init = as_dbl();
   else if (key == "optim.spring.mu_warmup_steps") cfg.optim.spring.momentum.warmup_steps = as_i64();
@@ -1833,6 +1864,8 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.cov_warmup_steps") cfg.optim.ekspring.cov_warmup_steps = as_int();
   else if (key == "optim.ekspring.use_ekfac") cfg.optim.ekspring.use_ekfac = as_bool();
   else if (key == "optim.ekspring.ekfac_mode") cfg.optim.ekspring.ekfac_mode = parse_ekfac_mode(raw_val);
+  else if (key == "optim.ekspring.centered_shrink_tau") cfg.optim.ekspring.centered_shrink_tau = as_dbl();
+  else if (key == "optim.ekspring.center_diag") cfg.optim.ekspring.center_diag = as_bool();
   else if (key == "optim.ekspring.use_pi_damping") cfg.optim.ekspring.use_pi_damping = as_bool();
   else if (key == "optim.ekspring.use_oos_trust_region") cfg.optim.ekspring.use_oos_trust_region = as_bool();
   else if (key == "optim.ekspring.oos_subsample_size") cfg.optim.ekspring.oos_subsample_size = as_u64();
@@ -2089,6 +2122,8 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "pretrain.iterations") cfg.pretrain.iterations = as_int();
   else if (key == "pretrain.basis") cfg.pretrain.basis = raw_val;
   else if (key == "pretrain.scf_fraction") cfg.pretrain.scf_fraction = as_dbl();
+  else if (key == "pretrain.optimizer") cfg.pretrain.optimizer = raw_val;
+  else if (key == "pretrain.lr") cfg.pretrain.lr = as_dbl();
   else if (key == "observables.s2") cfg.observables.s2 = as_bool();
   else if (key == "observables.dipole") cfg.observables.dipole = as_bool();
   else if (key == "observables.density") cfg.observables.density = as_bool();
@@ -2391,6 +2426,10 @@ std::string FermiNetConfig::to_json() const {
     << ", \"use_attn_out_proj\": " << (network.nodusformer.use_attn_out_proj ? "true" : "false")
     << ", \"use_det_weights\": " << (network.nodusformer.use_det_weights ? "true" : "false")
     << ", \"envelope_sigma_min\": " << network.nodusformer.envelope_sigma_min
+    << ", \"pair_rbf_profile\": " << json_escape(network.nodusformer.pair_rbf_profile)
+    << ", \"use_l0_residual\": " << (network.nodusformer.use_l0_residual ? "true" : "false")
+    << ", \"use_mb_jastrow\": " << (network.nodusformer.use_mb_jastrow ? "true" : "false")
+    << ", \"mb_jastrow_hidden_dim\": " << network.nodusformer.mb_jastrow_hidden_dim
     << ", \"mlp_hidden_dims\": [";
   for (std::size_t i = 0; i < network.nodusformer.mlp_hidden_dims.size(); ++i) {
     o << (i ? ", " : "") << network.nodusformer.mlp_hidden_dims[i];
@@ -2456,7 +2495,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"delay\": " << optim.lr.delay << "},\n";
   o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg
     << ", \"momentum\": " << optim.kfac.momentum << ", \"norm_constraint\": " << optim.kfac.norm_constraint
-    << ", \"cov_ema_decay\": " << optim.kfac.cov_ema_decay << ", \"invert_every\": " << optim.kfac.invert_every << "},\n";
+    << ", \"cov_ema_decay\": " << optim.kfac.cov_ema_decay << ", \"invert_every\": " << optim.kfac.invert_every
+    << ", \"center_diag\": " << (optim.kfac.center_diag ? "true" : "false") << "},\n";
   o << "    \"spring\": {\"mu\": " << optim.spring.momentum.mu
     << ", \"mu_init\": " << optim.spring.momentum.mu_init
     << ", \"mu_warmup_steps\": " << optim.spring.momentum.warmup_steps
@@ -2484,6 +2524,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"min_damping\": " << optim.ekspring.damping.damping_min
     << ", \"use_ekfac\": " << (optim.ekspring.use_ekfac ? "true" : "false")
     << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.ekspring.ekfac_mode))
+    << ", \"centered_shrink_tau\": " << optim.ekspring.centered_shrink_tau
+    << ", \"center_diag\": " << (optim.ekspring.center_diag ? "true" : "false")
     << ", \"use_pi_damping\": " << (optim.ekspring.use_pi_damping ? "true" : "false")
     << ", \"use_oos_trust_region\": " << (optim.ekspring.use_oos_trust_region ? "true" : "false")
     << ", \"oos_subsample_size\": " << optim.ekspring.oos_subsample_size
@@ -2740,7 +2782,9 @@ std::string FermiNetConfig::to_json() const {
   o << "  \"pretrain\": {\"method\": " << json_escape(pretrain.method)
     << ", \"iterations\": " << pretrain.iterations
     << ", \"basis\": " << json_escape(pretrain.basis)
-    << ", \"scf_fraction\": " << pretrain.scf_fraction << "},\n";
+    << ", \"scf_fraction\": " << pretrain.scf_fraction
+    << ", \"optimizer\": " << json_escape(pretrain.optimizer)
+    << ", \"lr\": " << pretrain.lr << "},\n";
   o << "  \"observables\": {\"s2\": " << (observables.s2 ? "true" : "false")
     << ", \"dipole\": " << (observables.dipole ? "true" : "false")
     << ", \"density\": " << (observables.density ? "true" : "false")

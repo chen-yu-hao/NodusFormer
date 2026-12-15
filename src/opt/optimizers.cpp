@@ -889,7 +889,7 @@ EkSpringOptimizer::EkSpringOptimizer(EkSpringConfig cfg,
 
 void EkSpringOptimizer::warmup_curvature(std::size_t full_batch_walkers, bool refresh_eigenbases) {
   if (full_batch_walkers > 0) {
-    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
+    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   if (refresh_eigenbases) {
     if (state_.kfac_diag.size() != estimator_.num_params()) {
@@ -942,7 +942,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   // covariance + eigenbasis refresh whenever the eigenbases are not populated yet.
   const bool eig_missing = !estimator_.eigenbases_ready();
   if (kfac_stats_accumulated && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
-    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
+    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
     estimator_.update_eigenbases();
@@ -1000,14 +1000,15 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> diag_eig(P, 0.0);
   if (cfg_.use_ekfac) {
     estimator_.calibrate_ekfac_diag(ekfac_hat.data(), state_.kfac_diag.data(),
-                                    cfg_.ekfac_mode, diag_eig.data());
+                                    cfg_.ekfac_mode, diag_eig.data(), cfg_.centered_shrink_tau);
   } else {
     diag_eig = state_.kfac_diag;
   }
 
   std::vector<double> m_cross(P, id_w);
   if (cfg_.use_pi_damping) {
-    estimator_.compute_pi_damping_cross(state_.kfac_diag.data(), id_w, m_cross.data());
+    const bool use_centered_pi = cfg_.use_ekfac && (cfg_.ekfac_mode == EkfacMode::CenteredShrink);
+    estimator_.compute_pi_damping_cross(state_.kfac_diag.data(), id_w, m_cross.data(), use_centered_pi);
   }
 
   std::vector<double> m_diag(P, 0.0);

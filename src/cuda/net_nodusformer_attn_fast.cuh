@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ferminet/net/pair_rbf.hpp"
 #include "src/cuda/net_common.cuh"
 
 #include <cuda_fp16.h>
@@ -263,28 +264,15 @@ __global__ __launch_bounds__(256, 4) void symmetrize_bias_8p_head_major_kernel(
   }
 }
 
-template <typename T>
+template <typename T, bool CoreRbf = false>
 __device__ __forceinline__ void af_rbf_shell_params(int m, T& mu, T& inv_sig2) {
-  switch (m) {
-    case 0:  { constexpr T s = T(0.25); mu = T(0.30); inv_sig2 = T(1) / (s * s); break; }
-    case 1:  { constexpr T s = T(0.28); mu = T(0.50); inv_sig2 = T(1) / (s * s); break; }
-    case 2:  { constexpr T s = T(0.32); mu = T(0.75); inv_sig2 = T(1) / (s * s); break; }
-    case 3:  { constexpr T s = T(0.38); mu = T(1.05); inv_sig2 = T(1) / (s * s); break; }
-    case 4:  { constexpr T s = T(0.45); mu = T(1.40); inv_sig2 = T(1) / (s * s); break; }
-    case 5:  { constexpr T s = T(0.52); mu = T(1.80); inv_sig2 = T(1) / (s * s); break; }
-    case 6:  { constexpr T s = T(0.62); mu = T(2.30); inv_sig2 = T(1) / (s * s); break; }
-    case 7:  { constexpr T s = T(0.72); mu = T(2.90); inv_sig2 = T(1) / (s * s); break; }
-    case 8:  { constexpr T s = T(0.85); mu = T(3.60); inv_sig2 = T(1) / (s * s); break; }
-    case 9:  { constexpr T s = T(1.00); mu = T(4.40); inv_sig2 = T(1) / (s * s); break; }
-    case 10: { constexpr T s = T(1.15); mu = T(5.40); inv_sig2 = T(1) / (s * s); break; }
-    default: { constexpr T s = T(1.35); mu = T(6.60); inv_sig2 = T(1) / (s * s); break; }
-  }
+  net::rbf_shell_params_hd<T, CoreRbf>(m, mu, inv_sig2);
 }
 
 // Fused 3-sum Pair RBF + `pair_w_cat` projection + 16x16 SMEM-transposing symmetrization directly
 // into head-major `b_hm_out` (`[B_c, h_tot, 8, ne, ne]`), eliminating `pair_rbf_8p_u`, `b_8p_u_all`,
 // and the `pair_w` GEMM completely!
-template <typename T, bool HasMetric>
+template <typename T, bool HasMetric, bool CoreRbf = false>
 __global__ __launch_bounds__(256, 2) void build_fused_bias_8p_head_major_kernel(
     std::size_t b0,
     std::size_t b_sub,
@@ -389,8 +377,8 @@ __global__ __launch_bounds__(256, 2) void build_fused_bias_8p_head_major_kernel(
         if (hh < h_cnt) B0[hh] = sh_w[spin_off][hh];
       }
 
-      // k = 1..12: 12 smooth Gaussian shells sharing a single `rsqrt(u + 0.09)`!
-      constexpr T kC2 = static_cast<T>(0.3 * 0.3);
+      // k = 1..12: 12 smooth Gaussian shells sharing a single `rsqrt(u + c^2)`!
+      constexpr T kC2 = net::rbf_core_c_sq<T, CoreRbf>();
       const T u_c2 = u + kC2;
       const T inv_s = af_rsqrt(u_c2);
       const T s = u_c2 * inv_s;
@@ -401,7 +389,7 @@ __global__ __launch_bounds__(256, 2) void build_fused_bias_8p_head_major_kernel(
 #pragma unroll 1
       for (int m = 0; m < 12; ++m) {
         T mu = T(0), inv_sig2 = T(0);
-        af_rbf_shell_params<T>(m, mu, inv_sig2);
+        af_rbf_shell_params<T, CoreRbf>(m, mu, inv_sig2);
         const T ds = s - mu;
         const T g = af_exp(static_cast<T>(-0.5) * inv_sig2 * ds * ds);
         const T f_s = -inv_sig2 * ds * g;
@@ -423,7 +411,7 @@ __global__ __launch_bounds__(256, 2) void build_fused_bias_8p_head_major_kernel(
       // k = 13, 14, 15: 3 inverse-power features
 #pragma unroll
       for (int m = 0; m < 3; ++m) {
-        const T a = (m == 0) ? T(0.30) : ((m == 1) ? T(0.50) : T(1.00));
+        const T a = net::rbf_inv_pow_a<T, CoreRbf>(m);
         const T q = u + a * a;
         T val = T(0), d1 = T(0), d2 = T(0);
         if (m == 1) {
@@ -3178,7 +3166,8 @@ inline void launch_build_fused_bias_8p_head_major(CudaContext& ctx,
                                                   const T* d_spins,
                                                   const T* d_metric_c,
                                                   const T* pair_w_cat,
-                                                  T* b_hm_out) {
+                                                  T* b_hm_out,
+                                                  bool core_rbf = false) {
   if (B_c == 0 || ne == 0 || h_tot == 0 || b_hm_out == nullptr) return;
   if (ne < 2) {
     FERMINET_CUDA_CHECK(
@@ -3193,13 +3182,25 @@ inline void launch_build_fused_bias_8p_head_major(CudaContext& ctx,
     const std::size_t b_sub = std::min<std::size_t>(kMaxGridY, B_c - b0);
     const dim3 grid(static_cast<unsigned int>(n_ut_tiles), static_cast<unsigned int>(b_sub));
     if (d_metric_c == nullptr) {
-      detail_attn::build_fused_bias_8p_head_major_kernel<T, false>
-          <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
-                                             nullptr, pair_w_cat, b_hm_out);
+      if (core_rbf) {
+        detail_attn::build_fused_bias_8p_head_major_kernel<T, false, true>
+            <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
+                                               nullptr, pair_w_cat, b_hm_out);
+      } else {
+        detail_attn::build_fused_bias_8p_head_major_kernel<T, false, false>
+            <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
+                                               nullptr, pair_w_cat, b_hm_out);
+      }
     } else {
-      detail_attn::build_fused_bias_8p_head_major_kernel<T, true>
-          <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
-                                             d_metric_c, pair_w_cat, b_hm_out);
+      if (core_rbf) {
+        detail_attn::build_fused_bias_8p_head_major_kernel<T, true, true>
+            <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
+                                               d_metric_c, pair_w_cat, b_hm_out);
+      } else {
+        detail_attn::build_fused_bias_8p_head_major_kernel<T, true, false>
+            <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
+                                               d_metric_c, pair_w_cat, b_hm_out);
+      }
     }
   }
 }

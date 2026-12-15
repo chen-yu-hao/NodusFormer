@@ -108,6 +108,7 @@ std::vector<opt::GpuKfacBlockInput<T>> make_kfac_inputs(const DeviceKfacStats<T>
     }
     if (bs.has_diagonal()) {
       dst.d_diag = bs.d_diag.data();
+      dst.d_diag_sum = bs.d_diag_sum.empty() ? nullptr : bs.d_diag_sum.data();
     }
   }
   return out;
@@ -690,6 +691,10 @@ void GpuTrainer<T>::build_wavefunction() {
       nf.use_attn_out_proj = nc.nodusformer.use_attn_out_proj;
       nf.use_det_weights = nc.nodusformer.use_det_weights;
       nf.envelope_sigma_min = nc.nodusformer.envelope_sigma_min;
+      nf.pair_rbf_profile = nc.nodusformer.pair_rbf_profile;
+      nf.use_l0_residual = nc.nodusformer.use_l0_residual;
+      nf.use_mb_jastrow = nc.nodusformer.use_mb_jastrow;
+      nf.mb_jastrow_hidden_dim = static_cast<std::size_t>(nc.nodusformer.mb_jastrow_hidden_dim);
       auto cpu_nf = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
       cpu_wf_init_ = cpu_nf;
       base_wf_ = std::make_shared<GpuNodusFormer<T>>(ctx_, *cpu_nf);
@@ -1666,13 +1671,26 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
   DeviceBuffer<T> d_tb0((kdet_scf > 1 && nb > 0) ? B * nb * nb : 0);
   DeviceBuffer<T> d_pgrad(P, true, ctx_.stream());
 
+  const std::string pre_opt_name = lower(cfg_.pretrain.optimizer);
+  const bool use_pre_lamb = (pre_opt_name == "lamb");
+  const double pre_lr = (cfg_.pretrain.lr > 0.0) ? cfg_.pretrain.lr : 3.0e-4;
   ferminet::opt::AdamConfig pre_acfg;
-  pre_acfg.lr = {3.0e-4, 0.0, 1.0};
+  pre_acfg.lr = {pre_lr, 0.0, 1.0};
   pre_acfg.b1 = 0.9;
   pre_acfg.b2 = 0.999;
   pre_acfg.eps = 1e-8;
   opt::GpuAdamOptimizer<T> pre_adam(pre_acfg, P, 0.0);
-  pre_adam.init(ctx_, P);
+  ferminet::opt::LambConfig pre_lcfg;
+  pre_lcfg.lr = {pre_lr, 0.0, 1.0};
+  pre_lcfg.b1 = 0.9;
+  pre_lcfg.b2 = 0.999;
+  pre_lcfg.eps = 1e-7;
+  opt::GpuLambOptimizer<T> pre_lamb(pre_lcfg, wf_->param_blocks(), P);
+  if (use_pre_lamb) {
+    pre_lamb.init(ctx_, P);
+  } else {
+    pre_adam.init(ctx_, P);
+  }
 
   GpuSamplerOptions pre_sopts;
   pre_sopts.sampler.kernel = vmc::SamplerKernel::kRwmh;
@@ -1743,7 +1761,11 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
       loss = wf_->eval_orbitals_mse_grad_batch(ctx_, B, d_R_.data(), ta_use, tb_use,
                                                d_pgrad.data());
     }
-    pre_adam.step(ctx_, wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
+    if (use_pre_lamb) {
+      pre_lamb.step(ctx_, wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
+    } else {
+      pre_adam.step(ctx_, wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
+    }
 
     pre_sstate.invalidate_cache();
     const vmc::SamplerDiagnostics diag =

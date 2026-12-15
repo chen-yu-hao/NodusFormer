@@ -219,6 +219,10 @@ struct NodusFormerArchConfig {
   bool use_attn_out_proj = false;     ///< Cross-head linear output projection `o_w` on L0 & dense attn
   bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`
   double envelope_sigma_min = 0.0;    ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma` (`0` = off)
+  std::string pair_rbf_profile = "legacy";  ///< `"legacy"` (c=0.30) or `"core_resolved"` (c=0.12)
+  bool use_l0_residual = false;             ///< Add 1e `g_0` residual skip into L0 many-body stream `a_0`
+  bool use_mb_jastrow = false;              ///< Add O(N^2)-Jet permutation-invariant many-body Jastrow `sum_i MLP(a_i)`
+  int mb_jastrow_hidden_dim = 48;           ///< Hidden width of many-body Jastrow MLP on `a_i`
 };
 
 struct FirNodusFormerArchConfig {
@@ -452,10 +456,12 @@ struct LogConfig {
 };
 
 struct PretrainConfig {
-  std::string method = "hf";     ///< `"hf"` or `"none"`
+  std::string method = "hf";        ///< `"hf"` or `"none"`
   int iterations = 1000;
   std::string basis = "sto-6g";
   double scf_fraction = 0.0;
+  std::string optimizer = "adam";   ///< `"adam"` or `"lamb"`
+  double lr = 3.0e-4;               ///< Pretraining learning rate
 };
 
 struct ObservablesConfig {

@@ -4,6 +4,7 @@
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/runtime.hpp"
 #include "ferminet/net/pair_damping.hpp"
+#include "ferminet/net/pair_rbf.hpp"
 #include "src/cuda/net_common.cuh"
 #include "src/cuda/net_nodusformer_attn_fast.cuh"
 
@@ -100,10 +101,8 @@ namespace detail_vg {
 
 constexpr unsigned int kFullMask = 0xffffffffu;
 constexpr double kRmsNormEps = 1e-5;
-constexpr double kRbfCoreC = 0.3;
-constexpr std::size_t kNumRbfShells = 12;
-constexpr std::size_t kNumRbfPerSpin = 16;
-constexpr std::size_t kPairFeatDim = 32;
+constexpr std::size_t kNumRbfPerSpin = net::kNfNumRbfPerSpin;
+constexpr std::size_t kPairFeatDim = net::kNfPairFeatDim;
 
 template <typename T>
 __device__ __forceinline__ T vg_fma(T a, T b, T c) {
@@ -230,58 +229,9 @@ __device__ __forceinline__ unsigned int upair_row_start_u32(unsigned int i, unsi
   return (i * (2u * ne - 1u - i)) >> 1;
 }
 
-// Compile-time precomputed RBF `(mu, 1/sigma^2)` table (zero runtime division!).
-template <typename T>
-__device__ __forceinline__ void vg_rbf_shell_params(int m, T& mu, T& inv_sig2) {
-  switch (m) {
-    case 0:  { constexpr T s = T(0.25); mu = T(0.30); inv_sig2 = T(1) / (s * s); break; }
-    case 1:  { constexpr T s = T(0.28); mu = T(0.50); inv_sig2 = T(1) / (s * s); break; }
-    case 2:  { constexpr T s = T(0.32); mu = T(0.75); inv_sig2 = T(1) / (s * s); break; }
-    case 3:  { constexpr T s = T(0.38); mu = T(1.05); inv_sig2 = T(1) / (s * s); break; }
-    case 4:  { constexpr T s = T(0.45); mu = T(1.40); inv_sig2 = T(1) / (s * s); break; }
-    case 5:  { constexpr T s = T(0.52); mu = T(1.80); inv_sig2 = T(1) / (s * s); break; }
-    case 6:  { constexpr T s = T(0.62); mu = T(2.30); inv_sig2 = T(1) / (s * s); break; }
-    case 7:  { constexpr T s = T(0.72); mu = T(2.90); inv_sig2 = T(1) / (s * s); break; }
-    case 8:  { constexpr T s = T(0.85); mu = T(3.60); inv_sig2 = T(1) / (s * s); break; }
-    case 9:  { constexpr T s = T(1.00); mu = T(4.40); inv_sig2 = T(1) / (s * s); break; }
-    case 10: { constexpr T s = T(1.15); mu = T(5.40); inv_sig2 = T(1) / (s * s); break; }
-    default: { constexpr T s = T(1.35); mu = T(6.60); inv_sig2 = T(1) / (s * s); break; }
-  }
-}
-
-template <typename T>
+template <typename T, bool CoreRbf = false>
 __device__ __forceinline__ void vg_eval_rbf_single(int k, T u, T& val, T& d1) {
-  if (k == 0) {
-    val = T(1);
-    d1 = T(0);
-    return;
-  }
-  if (k <= static_cast<int>(kNumRbfShells)) {
-    constexpr T kC2 = static_cast<T>(kRbfCoreC * kRbfCoreC);
-    const T u_c2 = u + kC2;
-    const T inv_s = vg_rsqrt(u_c2);
-    const T s = u_c2 * inv_s;
-    T mu = T(0), inv_sig2 = T(0);
-    vg_rbf_shell_params<T>(k - 1, mu, inv_sig2);
-    const T ds = s - mu;
-    const T g = vg_exp(static_cast<T>(-0.5) * inv_sig2 * ds * ds);
-    val = g;
-    d1 = (-inv_sig2 * ds * g) * (static_cast<T>(0.5) * inv_s);
-    return;
-  }
-  const int m = k - 13;
-  const T a = (m == 0) ? T(0.30) : ((m == 1) ? T(0.50) : T(1.00));
-  const T p = (m == 1) ? T(1.00) : T(0.50);
-  const T q = u + a * a;
-  if (m == 1) {
-    const T w = T(1) / q;
-    val = w;
-    d1 = -w * w;
-  } else {
-    const T ip = vg_rsqrt(q);
-    val = ip;
-    d1 = -p * ip * (ip * ip);
-  }
+  net::eval_rbf_single_hd<T, CoreRbf>(k, u, val, &d1, nullptr);
 }
 
 template <typename T>
@@ -451,7 +401,7 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
 
 // Zero-`sqrtf`, SMEM-cached unordered-pair RBF builder (`16` threads per pair = 100% active lanes!).
 // Replaces 32x redundant `unpack_upair_dev` `sqrtf` calls and 50% idle threads!
-template <typename T, bool WriteD1 = true>
+template <typename T, bool WriteD1 = true, bool CoreRbf = false>
 __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
     std::size_t B_c,
     unsigned int ne,
@@ -501,7 +451,7 @@ __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
       const T vz = s_R[j * 3u + 2u] - riz;
       const T u = vx * vx + vy * vy + vz * vz;
       T val = T(0), d1 = T(0);
-      vg_eval_rbf_single<T>(static_cast<int>(k), u, val, d1);
+      vg_eval_rbf_single<T, CoreRbf>(static_cast<int>(k), u, val, d1);
       const bool same = (sp_i * s_spins[j] > T(0));
       T* pf = pair_f_u_out + up_tot * kPairFeatDim;
       pf[same ? k : (k + 16u)] = val;

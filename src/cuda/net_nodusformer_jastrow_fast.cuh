@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ferminet/net/pair_damping.hpp"
+#include "ferminet/net/pair_rbf.hpp"
 #include "src/cuda/net_common.cuh"
 #include "src/cuda/net_nodusformer_attn_fast.cuh"
 
@@ -15,11 +16,8 @@ namespace ferminet::cuda::nf_jastrow_fast {
 namespace detail_jas {
 
 constexpr unsigned int kFullMask = 0xffffffffu;
-constexpr double kRbfCoreC = 0.3;
-constexpr std::size_t kNumRbfShells = 12;
-constexpr std::size_t kNumRbfInvPow = 3;
-constexpr std::size_t kNumRbfPerSpin = 16;
-constexpr std::size_t kPairFeatDim = 32;
+constexpr std::size_t kNumRbfPerSpin = net::kNfNumRbfPerSpin;
+constexpr std::size_t kPairFeatDim = net::kNfPairFeatDim;
 constexpr double kCuspPar3D = 0.25;
 constexpr double kCuspAnti3D = 0.50;
 
@@ -105,75 +103,13 @@ inline bool is_align4_jf(const T* ptr, std::size_t ld) noexcept {
   }
 }
 
-// Compile-time precomputed `(mu, 1 / sigma^2)` table (`0` runtime divisions, `0` `__constant__` collisions!):
-template <typename T>
-__device__ __forceinline__ void rbf_shell_params_dev(int m, T& mu, T& inv_sig2) {
-  switch (m) {
-    case 0:  { constexpr T s = T(0.25); mu = T(0.30); inv_sig2 = T(1) / (s * s); break; }
-    case 1:  { constexpr T s = T(0.28); mu = T(0.50); inv_sig2 = T(1) / (s * s); break; }
-    case 2:  { constexpr T s = T(0.32); mu = T(0.75); inv_sig2 = T(1) / (s * s); break; }
-    case 3:  { constexpr T s = T(0.38); mu = T(1.05); inv_sig2 = T(1) / (s * s); break; }
-    case 4:  { constexpr T s = T(0.45); mu = T(1.40); inv_sig2 = T(1) / (s * s); break; }
-    case 5:  { constexpr T s = T(0.52); mu = T(1.80); inv_sig2 = T(1) / (s * s); break; }
-    case 6:  { constexpr T s = T(0.62); mu = T(2.30); inv_sig2 = T(1) / (s * s); break; }
-    case 7:  { constexpr T s = T(0.72); mu = T(2.90); inv_sig2 = T(1) / (s * s); break; }
-    case 8:  { constexpr T s = T(0.85); mu = T(3.60); inv_sig2 = T(1) / (s * s); break; }
-    case 9:  { constexpr T s = T(1.00); mu = T(4.40); inv_sig2 = T(1) / (s * s); break; }
-    case 10: { constexpr T s = T(1.15); mu = T(5.40); inv_sig2 = T(1) / (s * s); break; }
-    default: { constexpr T s = T(1.35); mu = T(6.60); inv_sig2 = T(1) / (s * s); break; }
-  }
-}
-
-template <typename T>
+template <typename T, bool CoreRbf = false>
 __device__ __forceinline__ void eval_rbf_single_jf_dev(int k,
                                                        T u,
                                                        T& val,
                                                        T* d1_out,
                                                        T* d2_out) {
-  if (k == 0) {
-    val = T(1);
-    if (d1_out) *d1_out = T(0);
-    if (d2_out) *d2_out = T(0);
-    return;
-  }
-  if (k <= static_cast<int>(kNumRbfShells)) {
-    constexpr T kC2 = static_cast<T>(kRbfCoreC * kRbfCoreC);
-    const T u_c2 = u + kC2;
-    const T inv_s = jf_rsqrt(u_c2);
-    const T s = u_c2 * inv_s;
-    T mu = T(0), inv_sig2 = T(0);
-    rbf_shell_params_dev<T>(k - 1, mu, inv_sig2);
-    const T ds = s - mu;
-    const T g = jf_exp(static_cast<T>(-0.5) * inv_sig2 * ds * ds);
-    val = g;
-    if (d1_out || d2_out) {
-      const T s_prime = static_cast<T>(0.5) * inv_s;
-      const T f_s = -inv_sig2 * ds * g;
-      if (d1_out) *d1_out = f_s * s_prime;
-      if (d2_out) {
-        const T s_dprime = static_cast<T>(-0.25) * (inv_s * inv_s * inv_s);
-        const T f_ss = inv_sig2 * (inv_sig2 * ds * ds - T(1)) * g;
-        *d2_out = f_ss * (s_prime * s_prime) + f_s * s_dprime;
-      }
-    }
-    return;
-  }
-  const int m = k - 13;
-  const T a = (m == 0) ? T(0.30) : ((m == 1) ? T(0.50) : T(1.00));
-  const T p = (m == 1) ? T(1.00) : T(0.50);
-  const T q = u + a * a;
-  if (m == 1) {
-    const T w = T(1) / q;
-    val = w;
-    if (d1_out) *d1_out = -w * w;
-    if (d2_out) *d2_out = T(2) * w * w * w;
-  } else {
-    const T ip = jf_rsqrt(q);
-    const T w = ip * ip;
-    val = ip;
-    if (d1_out) *d1_out = -p * ip * w;
-    if (d2_out) *d2_out = p * (p + T(1)) * ip * (w * w);
-  }
+  net::eval_rbf_single_hd<T, CoreRbf>(k, u, val, d1_out, d2_out);
 }
 
 template <typename T>
@@ -329,7 +265,7 @@ __global__ void copy_2d_align_jf_kernel(const T* __restrict__ src,
 // 1 warp (32 threads) per unordered pair in the tile (`[b0..b0+b_cur), [up0..up0+u_cur)`):
 // Recomputes 8-plane smooth RBFs + `u_5p` symmetric pair context on-the-fly into coalesced
 // `[b_cur, u_cur, 8, pair_in]` (`pctx_tile`) so `pair_rbf_8p_u` (`45.9 MB/w` @300e) can be freed after Step 2!
-template <typename T, bool HasMetric = true>
+template <typename T, bool HasMetric = true, bool CoreRbf = false>
 __global__ void build_nj_pctx_8p_tile_kernel(std::size_t b0,
                                              std::size_t b_cur,
                                              std::size_t up0,
@@ -403,7 +339,7 @@ __global__ void build_nj_pctx_8p_tile_kernel(std::size_t b0,
       }
     } else {
       T val = T(0), d1 = T(0), d2 = T(0);
-      eval_rbf_single_jf_dev<T>(k, u, val, &d1, &d2);
+      eval_rbf_single_jf_dev<T, CoreRbf>(k, u, val, &d1, &d2);
       dst_pair[0 * pair_in + static_cast<std::size_t>(lane)] = val;
 #pragma unroll
       for (int c = 0; c < 3; ++c) {
@@ -719,7 +655,7 @@ __global__ void nj_tanh_w2_damped_jet_accum_tile_kernel(std::size_t b0,
 // 1. 100% lane utilization (`sub_lane = 0..15` maps 1:1 to `16` RBFs, `d_u = 16`, and `3 x 16 = 48` hidden cols!)
 // 2. ZERO `s_rbf`/`s_usq` SMEM traffic: RBF & `u_sq` jets live in registers and broadcast via half-warp `__shfl_sync`!
 // 3. In FP32, computes all `t = 0, 1, 2` columns simultaneously -> 3x fewer shuffles & ZERO idle lanes!
-template <typename T, bool HasMetric = true>
+template <typename T, bool HasMetric = true, bool CoreRbf = false>
 __global__ __launch_bounds__(128) void nj_fused_hw16_u16_h48_jet_accum_kernel(
     std::size_t b0,
     std::size_t b_sub,
@@ -838,7 +774,7 @@ __global__ __launch_bounds__(128) void nj_fused_hw16_u16_h48_jet_accum_kernel(
     }
 
     T rbf_v = T(0), rbf_d1 = T(0), rbf_d2 = T(0);
-    eval_rbf_single_jf_dev<T>(sub_lane, u_sq, rbf_v, &rbf_d1, &rbf_d2);
+    eval_rbf_single_jf_dev<T, CoreRbf>(sub_lane, u_sq, rbf_v, &rbf_d1, &rbf_d2);
 
     const std::size_t io = i * 16 + static_cast<std::size_t>(sub_lane);
     const std::size_t jo = j * 16 + static_cast<std::size_t>(sub_lane);
@@ -1122,7 +1058,7 @@ __global__ __launch_bounds__(128) void nj_fused_hw16_u16_h48_jet_accum_kernel(
 // Single-kernel factorized Neural Pair Jastrow Jet (`d_u <= 32, d_h <= 64`):
 // Exploits: (1) 3-sum spin-selected RBF (`16` non-zero cols), (2) `O(N)` pre-projected `us_5p = 0.5*u_5p @ W1_sum`,
 // (3) SMEM-cached `W1_rbf`, `W1_sq`, `b1`, `w2`, `R`, `spins`, `grad_smem` -> ZERO `pctx_tile` / `h_tile` DRAM traffic!
-template <typename T, bool HasMetric = true>
+template <typename T, bool HasMetric = true, bool CoreRbf = false>
 __global__ __launch_bounds__(128) void nj_fused_full_jet_accum_kernel(
     std::size_t b0,
     std::size_t b_sub,
@@ -1254,7 +1190,7 @@ __global__ __launch_bounds__(128) void nj_fused_full_jet_accum_kernel(
 
     if (lane < 16) {
       T val = T(0), d1 = T(0), d2 = T(0);
-      eval_rbf_single_jf_dev<T>(lane, u_sq, val, &d1, &d2);
+      eval_rbf_single_jf_dev<T, CoreRbf>(lane, u_sq, val, &d1, &d2);
       my_rbf[0 * 16 + lane] = val;
       my_rbf[1 * 16 + lane] = d1;
       my_rbf[2 * 16 + lane] = d2;
@@ -1427,7 +1363,7 @@ __global__ __launch_bounds__(128) void nj_fused_full_jet_accum_kernel(
   }
 }
 
-template <typename T>
+template <typename T, bool CoreRbf = false>
 __global__ void build_upair_rbf_primal_fast_kernel(std::size_t B_c,
                                                    std::size_t ne,
                                                    std::size_t n_upairs,
@@ -1458,7 +1394,7 @@ __global__ void build_upair_rbf_primal_fast_kernel(std::size_t B_c,
   const T vz = rj[2] - ri[2];
   const T u = vx * vx + vy * vy + vz * vz;
   T val = T(0), d1 = T(0);
-  eval_rbf_single_jf_dev<T>(k, u, val, (pair_d1_u_out != nullptr) ? &d1 : nullptr, nullptr);
+  eval_rbf_single_jf_dev<T, CoreRbf>(k, u, val, (pair_d1_u_out != nullptr) ? &d1 : nullptr, nullptr);
   pair_f_u_out[idx] = val;
   if (pair_d1_u_out != nullptr) {
     pair_d1_u_out[up_tot * kNumRbfPerSpin + static_cast<std::size_t>(k)] = d1;
@@ -1872,7 +1808,8 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                                            net::PairDamping<T> damping,
                                            T* d_log_abs_c,
                                            T* d_grad_c,
-                                           T* d_lap_c) {
+                                           T* d_lap_c,
+                                           bool core_rbf = false) {
   if (B_c == 0 || ne < 2 || n_upairs == 0 || d_h == 0) return;
 
   {
@@ -1901,15 +1838,29 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
         const std::size_t b_sub = std::min<std::size_t>(kMaxGridY, B_c - b0);
         const dim3 grid(static_cast<unsigned int>(pair_blocks), static_cast<unsigned int>(b_sub));
         if (d_metric_c == nullptr) {
-          detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, false>
-              <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, nullptr, u_5p, us_5p, w1,
-                  b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          if (core_rbf) {
+            detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, false, true>
+                <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, nullptr, u_5p, us_5p, w1,
+                    b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          } else {
+            detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, false, false>
+                <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, nullptr, u_5p, us_5p, w1,
+                    b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          }
         } else {
-          detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, true>
-              <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, d_metric_c, u_5p, us_5p,
-                  w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          if (core_rbf) {
+            detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, true, true>
+                <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, d_metric_c, u_5p, us_5p,
+                    w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          } else {
+            detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, true, false>
+                <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, d_metric_c, u_5p, us_5p,
+                    w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          }
         }
       }
       return;
@@ -1934,15 +1885,29 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
         const std::size_t b_sub = std::min<std::size_t>(kMaxGridY, B_c - b0);
         const dim3 grid(static_cast<unsigned int>(pair_blocks), static_cast<unsigned int>(b_sub));
         if (d_metric_c == nullptr) {
-          detail_jas::nj_fused_full_jet_accum_kernel<T, false>
-              <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, nullptr, u_5p,
-                  us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          if (core_rbf) {
+            detail_jas::nj_fused_full_jet_accum_kernel<T, false, true>
+                <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, nullptr, u_5p,
+                    us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          } else {
+            detail_jas::nj_fused_full_jet_accum_kernel<T, false, false>
+                <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, nullptr, u_5p,
+                    us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          }
         } else {
-          detail_jas::nj_fused_full_jet_accum_kernel<T, true>
-              <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, d_metric_c, u_5p,
-                  us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          if (core_rbf) {
+            detail_jas::nj_fused_full_jet_accum_kernel<T, true, true>
+                <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, d_metric_c, u_5p,
+                    us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          } else {
+            detail_jas::nj_fused_full_jet_accum_kernel<T, true, false>
+                <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, d_metric_c, u_5p,
+                    us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+          }
         }
       }
       return;
@@ -2011,11 +1976,21 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
       // Step A: Build `[b_cur, u_cur, 8, pair_in]` on-the-fly (1 warp = 32 threads per pair):
       const unsigned int build_blocks = static_cast<unsigned int>((m_cur * 32 + 127) / 128);
       if (!has_metric) {
-        detail_jas::build_nj_pctx_8p_tile_kernel<T, false><<<build_blocks, 128, 0, ctx.stream()>>>(
-            b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, nullptr, u_5p, pctx_tile);
+        if (core_rbf) {
+          detail_jas::build_nj_pctx_8p_tile_kernel<T, false, true><<<build_blocks, 128, 0, ctx.stream()>>>(
+              b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, nullptr, u_5p, pctx_tile);
+        } else {
+          detail_jas::build_nj_pctx_8p_tile_kernel<T, false, false><<<build_blocks, 128, 0, ctx.stream()>>>(
+              b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, nullptr, u_5p, pctx_tile);
+        }
       } else {
-        detail_jas::build_nj_pctx_8p_tile_kernel<T, true><<<build_blocks, 128, 0, ctx.stream()>>>(
-            b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, d_metric_c, u_5p, pctx_tile);
+        if (core_rbf) {
+          detail_jas::build_nj_pctx_8p_tile_kernel<T, true, true><<<build_blocks, 128, 0, ctx.stream()>>>(
+              b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, d_metric_c, u_5p, pctx_tile);
+        } else {
+          detail_jas::build_nj_pctx_8p_tile_kernel<T, true, false><<<build_blocks, 128, 0, ctx.stream()>>>(
+              b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, d_metric_c, u_5p, pctx_tile);
+        }
       }
 
       // Step B: Single merged GEMM `[b_cur * 8 * u_cur, pair_in] x [pair_in, d_h_ld]`:
@@ -2073,10 +2048,11 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                                            net::PairDamping<T> damping,
                                            T* d_log_abs_c,
                                            T* d_grad_c,
-                                           T* d_lap_c) {
+                                           T* d_lap_c,
+                                           bool core_rbf = false) {
   launch_nj_tiled_jet_accum_fast<T>(ctx, ctx.arena(), B_c, ne, n_upairs, d_u, d_h, d_R_c, d_spins,
                                     d_metric_c, u_5p, w1, b1, w2, scale, damping, d_log_abs_c,
-                                    d_grad_c, d_lap_c);
+                                    d_grad_c, d_lap_c, core_rbf);
 }
 
 // =============================================================================
@@ -2091,12 +2067,19 @@ inline void launch_build_upair_rbf_primal_fast(CudaContext& ctx,
                                                const T* d_R,
                                                const T* d_spins,
                                                T* pair_f_u_out,
-                                               T* pair_d1_u_out = nullptr) {
+                                               T* pair_d1_u_out = nullptr,
+                                               bool core_rbf = false) {
   if (B_c == 0 || ne < 2 || n_upairs == 0) return;
   const std::size_t total_threads = B_c * n_upairs * 32;
-  detail_jas::build_upair_rbf_primal_fast_kernel<T>
-      <<<static_cast<unsigned int>((total_threads + 255) / 256), 256, 0, ctx.stream()>>>(
-          B_c, ne, n_upairs, d_R, d_spins, pair_f_u_out, pair_d1_u_out);
+  if (core_rbf) {
+    detail_jas::build_upair_rbf_primal_fast_kernel<T, true>
+        <<<static_cast<unsigned int>((total_threads + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_c, ne, n_upairs, d_R, d_spins, pair_f_u_out, pair_d1_u_out);
+  } else {
+    detail_jas::build_upair_rbf_primal_fast_kernel<T, false>
+        <<<static_cast<unsigned int>((total_threads + 255) / 256), 256, 0, ctx.stream()>>>(
+            B_c, ne, n_upairs, d_R, d_spins, pair_f_u_out, pair_d1_u_out);
+  }
 }
 
 /// Exact `pair_w` shared KFAC input Gram `A = (2 * kfac_scale_chunk / (B_c * ne^2)) * pair_f_u^T @ pair_f_u`

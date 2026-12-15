@@ -6717,6 +6717,7 @@ inline bool supports_single_electron_batch(const SystemSpec& sys,
   const std::size_t n_ch = lay.active_spin_counts.size();
   if (n_ch < 1 || n_ch > 2 || lay.active_spin_offsets[0] != 0) return false;
   if (cfg.num_layers == 0) return false;
+  if (cfg.use_core_rbf() || cfg.use_l0_residual || cfg.use_mb_jastrow) return false;
   return true;
 }
 

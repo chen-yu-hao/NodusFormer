@@ -175,6 +175,7 @@ struct GpuKfacBlockInput {
   const T* d_A = nullptr;
   const T* d_G = nullptr;
   const T* d_diag = nullptr;
+  const T* d_diag_sum = nullptr;  ///< Optional `(1/B) sum_b O_{b,i}` for centered diagonal Fisher `2*(E[O^2]-E[O]^2)`
   std::vector<const T*> sub_A;
   std::vector<const T*> sub_G;
   double batch_scale = 1.0;
@@ -305,17 +306,24 @@ class GpuKfacOptimizer {
   void extract_kfac_diag(CudaContext& ctx, double* d_kfac_diag_out) const;
 
   /// Compute exact 1D pi-adjusted Kronecker cross-damping `m_cross = max(m_pi - kfac_diag, id_w)` in FP64.
+  /// When `use_centered_ratios == true`, rescales each Kronecker block's cross term by `sqrt(tr_E / tr_K)`
+  /// from the preceding `calibrate_ekfac_diag(..., EkfacMode::CenteredShrink, ...)` call.
   void compute_pi_damping_cross(CudaContext& ctx,
                                 const double* d_kfac_diag,
                                 double identity_weight,
-                                double* d_m_cross_out) const;
+                                double* d_m_cross_out,
+                                bool use_centered_ratios = false) const;
 
-  /// Calibrate raw EKFAC diagonal `d_ekfac_hat` against `d_kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw`).
+  /// Calibrate raw EKFAC diagonal `d_ekfac_hat` against `d_kfac_diag`
+  /// (`TraceMatched` | `FloorKfac` | `Raw` | `CenteredShrink`).
   void calibrate_ekfac_diag(CudaContext& ctx,
                             const double* d_ekfac_hat,
                             const double* d_kfac_diag,
                             ferminet::opt::EkfacMode mode,
-                            double* d_calibrated_out) const;
+                            double* d_calibrated_out,
+                            double shrink_tau = 0.15) const;
+
+  bool has_centered_diag() const noexcept { return has_centered_diag_; }
 
   /// Project parameter vector into Kronecker eigenbasis: `d_u_out = P_k^T * d_v_in` (`[P]`).
   void project_to_eigenbasis(CudaContext& ctx, const T* d_v_in, T* d_u_out) const;
@@ -373,6 +381,7 @@ class GpuKfacOptimizer {
     std::size_t n_orb = 0;
     std::size_t packed_off = 0;   ///< Offset in packed `[P_kron]` vector/slab layout
     std::size_t block_idx = 0;    ///< Parent block index in `states_`
+    std::size_t cal_idx = 0;      ///< Parent block index in `host_cal_blocks_`
     double scale = 1.0;
     const T* d_eig_q_a = nullptr;
     const T* d_eig_q_g = nullptr;
@@ -395,6 +404,7 @@ class GpuKfacOptimizer {
     std::size_t l1 = 0;
     std::size_t o2 = 0;
     std::size_t l2 = 0;
+    std::uint8_t is_kron = 0;
   };
 
   struct BlockTileDesc {
@@ -462,6 +472,7 @@ class GpuKfacOptimizer {
   bool initialized_ = false;
   bool inverses_ready_ = false;
   bool eigenbases_ready_ = false;
+  bool has_centered_diag_ = false;
   double last_identity_weight_ = 1.0e-3;
 
   std::vector<BlockStateGpu> states_;

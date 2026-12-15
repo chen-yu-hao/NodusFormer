@@ -523,6 +523,10 @@ void Trainer::build_wavefunction() {
     nf.use_attn_out_proj = nc.nodusformer.use_attn_out_proj;
     nf.use_det_weights = nc.nodusformer.use_det_weights;
     nf.envelope_sigma_min = nc.nodusformer.envelope_sigma_min;
+    nf.pair_rbf_profile = nc.nodusformer.pair_rbf_profile;
+    nf.use_l0_residual = nc.nodusformer.use_l0_residual;
+    nf.use_mb_jastrow = nc.nodusformer.use_mb_jastrow;
+    nf.mb_jastrow_hidden_dim = static_cast<std::size_t>(nc.nodusformer.mb_jastrow_hidden_dim);
     base = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);
   } else if (fir_nodusformer) {
     net::FirNodusFormerConfig fnf;
@@ -1385,6 +1389,7 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
 
     vmc::PretrainConfig pc;
     pc.iterations = iters;
+    pc.learning_rate = (cfg_.pretrain.lr > 0.0) ? cfg_.pretrain.lr : 3.0e-4;
     pc.scf_fraction = cfg_.pretrain.scf_fraction;
     pc.full_det = full_det;
     pc.states = 0;
@@ -1515,7 +1520,7 @@ void Trainer::warmup_curvature(int steps) {
       opt_wf_->eval_param_grad(R_w, dummy_re.data(), cmplx ? dummy_im.data() : nullptr, arena, est);
     }
     if (optb_->kfac) {
-      est->finalize_batch_and_update_ema(B, cfg_.optim.kfac.cov_ema_decay);
+      est->finalize_batch_and_update_ema(B, cfg_.optim.kfac.cov_ema_decay, cfg_.optim.kfac.center_diag);
     } else if (optb_->kspring) {
       est->finalize_batch_and_update_ema(B, cfg_.optim.kspring.cov_ema_decay);
     } else if (optb_->ekspring) {

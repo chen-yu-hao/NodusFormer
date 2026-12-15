@@ -48,6 +48,12 @@ struct NodusFormerConfig {
   bool use_attn_out_proj = false;     ///< Cross-head output projection `o_w` on L0 and dense attention
   bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`
   double envelope_sigma_min = 0.0;    ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma`
+  std::string pair_rbf_profile = "legacy";  ///< `"legacy"` (c=0.30) or `"core_resolved"` (c=0.12, resolves 1s^2 core)
+  bool use_l0_residual = false;             ///< Add 1e `g_0` residual skip into L0 many-body stream `a_0`
+  bool use_mb_jastrow = false;              ///< Add O(N^2)-Jet permutation-invariant many-body Jastrow `sum_i MLP(a_i)`
+  std::size_t mb_jastrow_hidden_dim = 48;   ///< Hidden width of many-body Jastrow MLP on `a_i`
+
+  bool use_core_rbf() const noexcept { return pair_rbf_profile == "core_resolved"; }
 
   std::vector<double> state_scale{};
 };
@@ -151,10 +157,12 @@ class NodusFormerWavefunction final : public Wavefunction {
 
   struct AttnL0Ref {
     bool has_out_proj = false;
+    bool has_res_proj = false;
     LinearRef k_w;
     LinearRef o_w;
     LinearRef pair_w;
     LinearRef q_w;
+    LinearRef res_w;
     LinearRef v_w;
   };
 
@@ -182,6 +190,13 @@ class NodusFormerWavefunction final : public Wavefunction {
     LinearRef w1;   ///< `has_bias = true`, `off_b = off_b1`
     LinearRef w2;
     LinearRef w_u;
+  };
+
+  struct MbJastrowRef {
+    bool enabled = false;
+    std::size_t off_b1 = 0;
+    LinearRef w1;   ///< `has_bias = true`, `off_b = off_b1`
+    LinearRef w2;
   };
 
   struct Layout {
@@ -212,6 +227,7 @@ class NodusFormerWavefunction final : public Wavefunction {
 
     std::size_t off_lowrank_v = 0;
     std::size_t blk_lowrank_v = 0;
+    MbJastrowRef mbj;
     NeuralJastrowRef nj;
     std::vector<LinearRef> orbital_1e;
     std::vector<LinearRef> orbital_lr;
@@ -235,7 +251,8 @@ class NodusFormerWavefunction final : public Wavefunction {
                            core::MatrixView<double> g_out,
                            core::TensorView<double> a1e_k_n_n,
                            core::TensorView<double> plr_k_n_r,
-                           core::Arena& arena, const StreamUpdate* update = nullptr) const;
+                           core::Arena& arena, const StreamUpdate* update = nullptr,
+                           double* j_mb_out = nullptr) const;
 
   double eval_neural_jastrow_primal(const RawCoordFeatures& raw,
                                     core::ConstMatrixView g, core::Arena& arena,

@@ -680,7 +680,9 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                        const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
                        std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id,
                        const std::string& attn_mode, bool use_attn_out_proj,
-                       bool use_det_weights, double envelope_sigma_min) {
+                       bool use_det_weights, double envelope_sigma_min,
+                       const std::string& pair_rbf_profile, bool use_l0_residual,
+                       bool use_mb_jastrow, int mb_jastrow_hidden_dim) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -706,6 +708,10 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              c.use_attn_out_proj = use_attn_out_proj;
              c.use_det_weights = use_det_weights;
              c.envelope_sigma_min = envelope_sigma_min;
+             c.pair_rbf_profile = pair_rbf_profile;
+             c.use_l0_residual = use_l0_residual;
+             c.use_mb_jastrow = use_mb_jastrow;
+             c.mb_jastrow_hidden_dim = static_cast<std::size_t>(mb_jastrow_hidden_dim);
              auto h = std::make_shared<PyGpuNodusFormer<T>>();
              h->ctx = ensure_ctx(std::move(ctx), device_id);
              h->wf = std::make_unique<cuda::GpuNodusFormer<T>>(*h->ctx, sys, c, seed);
@@ -723,7 +729,9 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("rescale_inputs") = true, py::arg("seed") = 42, py::arg("ctx") = nullptr,
            py::arg("device_id") = 0, py::arg("attn_mode") = "dense_v",
            py::arg("use_attn_out_proj") = false, py::arg("use_det_weights") = false,
-           py::arg("envelope_sigma_min") = 0.0);
+           py::arg("envelope_sigma_min") = 0.0, py::arg("pair_rbf_profile") = "legacy",
+           py::arg("use_l0_residual") = false, py::arg("use_mb_jastrow") = false,
+           py::arg("mb_jastrow_hidden_dim") = 48);
 
   py::class_<PyGpuFirNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuFirNodusFormer<T>>>(
       m, fnf_name.c_str())
@@ -1675,7 +1683,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                        double pair_jastrow_r0, int determinants, bool bias_orbitals,
                        const std::string& envelope, const std::string& jastrow, bool rescale_inputs,
                        int states, std::uint64_t seed, const std::string& attn_mode,
-                       bool use_attn_out_proj, bool use_det_weights, double envelope_sigma_min) {
+                       bool use_attn_out_proj, bool use_det_weights, double envelope_sigma_min,
+                       const std::string& pair_rbf_profile, bool use_l0_residual,
+                       bool use_mb_jastrow, int mb_jastrow_hidden_dim) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -1702,6 +1712,10 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.use_attn_out_proj = use_attn_out_proj;
              c.use_det_weights = use_det_weights;
              c.envelope_sigma_min = envelope_sigma_min;
+             c.pair_rbf_profile = pair_rbf_profile;
+             c.use_l0_residual = use_l0_residual;
+             c.use_mb_jastrow = use_mb_jastrow;
+             c.mb_jastrow_hidden_dim = static_cast<std::size_t>(mb_jastrow_hidden_dim);
              return std::make_shared<net::NodusFormerWavefunction>(sys, c, seed);
            }),
            py::arg("system"), py::arg("num_layers") = 4, py::arg("embed_dim") = 256,
@@ -1715,7 +1729,9 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("envelope") = "isotropic", py::arg("jastrow") = "simple_ee",
            py::arg("rescale_inputs") = true, py::arg("states") = 0, py::arg("seed") = 42,
            py::arg("attn_mode") = "dense_v", py::arg("use_attn_out_proj") = false,
-           py::arg("use_det_weights") = false, py::arg("envelope_sigma_min") = 0.0)
+           py::arg("use_det_weights") = false, py::arg("envelope_sigma_min") = 0.0,
+           py::arg("pair_rbf_profile") = "legacy", py::arg("use_l0_residual") = false,
+           py::arg("use_mb_jastrow") = false, py::arg("mb_jastrow_hidden_dim") = 48)
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
         core::Arena arena(1 << 20);
         std::vector<F64Array> out;
