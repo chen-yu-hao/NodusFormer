@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ferminet/core/arena.hpp"
@@ -597,6 +598,8 @@ struct EkSpringConfig {
   bool diag_raw_ekfac = false;               ///< Skip uncentered TraceMatched/pi_damping on Diagonal/ScaleShift blocks (unfreezes Jastrow)
   double envelope_pi_damping_mult = 1.0;     ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks (`1.0` = off)
   double envelope_sigma_damping_mult = 1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks (`1.0` = off)
+  double det_weights_damping_mult = 1.0;     ///< Additive damping multiplier on `det_log_weights` Diagonal blocks (`1.0` = off)
+  double det_weights_wd = 0.0;               ///< Optional decoupled L2 decay rate on `det_log_weights` (`0.0` = off)
 
   CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
@@ -686,23 +689,29 @@ class EkSpringOptimizer {
   std::vector<double> wd_mask_;
   std::vector<std::uint8_t> diag_mask_;
   std::vector<double> damp_mult_;
+  std::vector<std::pair<std::size_t, std::size_t>> det_weight_spans_;
   EkSpringState state_;
   std::vector<KfacCurvatureEstimator> thread_accs_;
   core::Tensor<double> O_re_buf_;
   core::Tensor<double> O_im_buf_;
 };
 
-/// Build per-parameter diagonal-block mask (`1` for `Diagonal`/`ScaleShiftDiagonal`, `0` otherwise)
-/// and per-parameter envelope damping multipliers (`1.0` default; `env_pi_mult` on `envelope*/pi`,
-/// `env_sigma_mult` on `envelope*/sigma` Diagonal blocks).
-inline void build_ekspring_diag_masks(const std::vector<ParamBlockMeta>& blocks,
-                                      std::size_t num_params,
-                                      double env_pi_mult,
-                                      double env_sigma_mult,
-                                      std::vector<std::uint8_t>& diag_mask_out,
-                                      std::vector<double>& damp_mult_out) {
+/// Build per-parameter diagonal-block mask (`1` for `Diagonal`/`ScaleShiftDiagonal`, `0` otherwise),
+/// per-parameter damping multipliers (`1.0` default; `env_pi_mult` on `envelope*/pi`,
+/// `env_sigma_mult` on `envelope*/sigma`, `det_weights_mult` on `det_log_weights` Diagonal blocks),
+/// and optional `(offset, length)` spans of `det_log_weights` blocks.
+inline void build_ekspring_diag_masks(
+    const std::vector<ParamBlockMeta>& blocks,
+    std::size_t num_params,
+    double env_pi_mult,
+    double env_sigma_mult,
+    std::vector<std::uint8_t>& diag_mask_out,
+    std::vector<double>& damp_mult_out,
+    double det_weights_mult = 1.0,
+    std::vector<std::pair<std::size_t, std::size_t>>* det_weight_spans_out = nullptr) {
   diag_mask_out.assign(num_params, 0u);
   damp_mult_out.assign(num_params, 1.0);
+  if (det_weight_spans_out != nullptr) det_weight_spans_out->clear();
   auto ends_with = [](const std::string& s, const char* suf, std::size_t n) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
   };
@@ -719,23 +728,32 @@ inline void build_ekspring_diag_masks(const std::vector<ParamBlockMeta>& blocks,
       for (char& ch : lower) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
       }
-      if (lower.find("envelope") != std::string::npos) {
+      double mult = 1.0;
+      const bool is_det_weights = (lower == "det_log_weights") ||
+                                  (lower.find("det_log_weights") != std::string::npos) ||
+                                  (lower == "det_weights") ||
+                                  ends_with(lower, "/det_weights", 12);
+      if (is_det_weights) {
+        if (det_weight_spans_out != nullptr) {
+          det_weight_spans_out->emplace_back(blk.offset, end - blk.offset);
+        }
+        if (det_weights_mult > 0.0) mult = det_weights_mult;
+      } else if (lower.find("envelope") != std::string::npos) {
         const bool is_pi = ends_with(lower, "/pi", 3) ||
                            (lower.find("/pi/") != std::string::npos) ||
                            ends_with(lower, "_pi", 3);
         const bool is_sigma = ends_with(lower, "/sigma", 6) ||
                               (lower.find("/sigma/") != std::string::npos) ||
                               ends_with(lower, "_sigma", 6);
-        double mult = 1.0;
         if (is_pi && env_pi_mult > 0.0) {
           mult = env_pi_mult;
         } else if (is_sigma && env_sigma_mult > 0.0) {
           mult = env_sigma_mult;
         }
-        if (mult != 1.0) {
-          for (std::size_t j = blk.offset; j < end; ++j) {
-            damp_mult_out[j] = mult;
-          }
+      }
+      if (mult != 1.0) {
+        for (std::size_t j = blk.offset; j < end; ++j) {
+          damp_mult_out[j] = mult;
         }
       }
     }

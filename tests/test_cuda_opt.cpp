@@ -2000,6 +2000,153 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
   std::printf("  [Progressive Adam-EK-SPRING] cold/late auto-gating, damping ramp, FS matching, q_max=0 EK-SPRING v2 parity, state round-trip, NaN rollback (FP64 & FP32) OK\n");
 }
 
+void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
+  std::vector<ParamBlockMeta> blocks = {
+      {"layer0/w", 0, 16, 4, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 4}},
+      {"envelope_1e/pi", 16, 8, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {8}},
+      {"det_log_weights", 24, 6, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {6}},
+  };
+  const std::size_t P = 30, B = 12, r = 6;
+  core::PCG64 rng(7331);
+  std::vector<double> p0(P, 0.25);
+  for (std::size_t k = 0; k < 6; ++k) p0[24 + k] = -1.5 * static_cast<double>(k);
+
+  EkSpringConfig ekcfg;
+  ekcfg.lr = {0.05, 0.0, 10000.0};
+  ekcfg.subsample_size = r;
+  ekcfg.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+  ekcfg.momentum = {0.85, 0.85, 1};
+  ekcfg.damping.mode = DampingMode::Adaptive;
+  ekcfg.damping.damping = 1.0e-3;
+  ekcfg.damping.damping_min = 1.0e-4;
+  ekcfg.cov_update_every = 1;
+  ekcfg.eig_update_every = 1;
+  ekcfg.use_ekfac = true;
+  ekcfg.ekfac_mode = EkfacMode::TraceMatched;
+  ekcfg.use_pi_damping = true;
+  ekcfg.use_oos_trust_region = false;
+  ekcfg.diag_raw_ekfac = true;
+  ekcfg.envelope_pi_damping_mult = 10.0;
+  ekcfg.det_weights_damping_mult = 50.0;
+  ekcfg.det_weights_wd = 0.5;
+
+  std::vector<double> p_cpu = p0;
+  EkSpringOptimizer opt_cpu(ekcfg, blocks, P, p_cpu.data());
+
+  DeviceBuffer<double> dp64;
+  dp64.upload(p0.data(), P, ctx.stream());
+  GpuEkSpringOptimizer<double> opt_g64(ekcfg, blocks, P, &ctx, dp64.data());
+  GpuKfacStats<double> stats64(ctx, blocks, P);
+
+  const auto p0_f32 = to_vec_T<float>(p0);
+  DeviceBuffer<float> dp32;
+  dp32.upload(p0_f32.data(), P, ctx.stream());
+  GpuEkSpringOptimizer<float> opt_g32(ekcfg, blocks, P, &ctx, dp32.data());
+  GpuKfacStats<float> stats32(ctx, blocks, P);
+
+  for (int step = 0; step < 3; ++step) {
+    opt_cpu.estimator().begin_batch();
+    stats64.zero_batch(ctx);
+    stats32.zero_batch(ctx);
+
+    core::Tensor<double> X0({B, 4}, false), dY0({B, 4}, false), W0({4, 4}, true);
+    core::Tensor<double> d_env({B, 8}, false), d_dw({B, 6}, false), O_sub({r, P}, false);
+    std::vector<double> grad(P);
+    rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
+    rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.3);
+    rng.fill_normal(d_env.data(), d_env.size(), 0.0, 0.25);
+    rng.fill_normal(d_dw.data(), d_dw.size(), 0.0, 4.0e-3);
+    rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.15);
+    rng.fill_normal(grad.data(), P, 0.0, 0.06);
+
+    for (std::size_t b = 0; b < B; ++b) {
+      opt_cpu.estimator().accumulate_dense(0, X0.matrix_view().row_slice(b, 1), false,
+                                           dY0.matrix_view().row_slice(b, 1));
+      opt_cpu.estimator().accumulate_diagonal(1, d_env.matrix_view().row_ptr(b), nullptr, 8);
+      opt_cpu.estimator().accumulate_diagonal(2, d_dw.matrix_view().row_ptr(b), nullptr, 6);
+    }
+    opt_cpu.step_from_subsample(p_cpu.data(), grad.data(), O_sub.matrix_view(), {}, B, true, -10.0,
+                                0.3);
+
+    auto feed = [&](auto& gstats, auto tag) {
+      using S = decltype(tag);
+      auto up = [&](const double* ptr, std::size_t sz) {
+        DeviceBuffer<S> buf;
+        const auto v = to_vec_T<S>(std::vector<double>(ptr, ptr + sz));
+        buf.upload(v.data(), sz, ctx.stream());
+        return buf;
+      };
+      auto dX = up(X0.data(), X0.size()), ddY = up(dY0.data(), dY0.size()),
+           dW = up(W0.data(), W0.size()), dE = up(d_env.data(), d_env.size()),
+           dD = up(d_dw.data(), d_dw.size());
+      cuda_linear_vjp_batched<S>(ctx, dX.matrix_view(B, 4), B, 1, dW.matrix_view(4, 4),
+                                 ddY.matrix_view(B, 4), {}, {}, nullptr, false, false,
+                                 gstats.dense_A_view(0), gstats.dense_G_view(0), false);
+      gstats.accumulate_diagonal_from_scores(ctx, 1, dE.matrix_view(B, 8), true);
+      gstats.accumulate_diagonal_from_scores(ctx, 2, dD.matrix_view(B, 6), true);
+    };
+    feed(stats64, double(0));
+    feed(stats32, float(0));
+
+    DeviceBuffer<double> dg64, dO64;
+    dg64.upload(grad.data(), P, ctx.stream());
+    dO64.upload(O_sub.data(), r * P, ctx.stream());
+    opt_g64.step_from_subsample(ctx, dp64.data(), dg64.data(), dO64.matrix_view(r, P),
+                                stats64.views(1.0), B, -10.0, 0.3);
+
+    const auto g32 = to_vec_T<float>(grad);
+    const auto O32 = to_vec_T<float>(std::vector<double>(O_sub.data(), O_sub.data() + r * P));
+    DeviceBuffer<float> dg32, dO32;
+    dg32.upload(g32.data(), P, ctx.stream());
+    dO32.upload(O32.data(), r * P, ctx.stream());
+    opt_g32.step_from_subsample(ctx, dp32.data(), dg32.data(), dO32.matrix_view(r, P),
+                                stats32.views(1.0), B, -10.0, 0.3);
+  }
+
+  const auto out64 = download_as_f64(ctx, dp64);
+  const auto out32 = download_as_f64(ctx, dp32);
+  const double err64 = max_abs_diff(out64.data(), p_cpu.data(), P);
+  const double err32 = max_abs_diff(out32.data(), p_cpu.data(), P);
+  REQUIRE_TRUE(err64 < 1.0e-12, "GPU FP64 vs CPU det_weights_damping_mult + det_weights_wd parity");
+  REQUIRE_TRUE(err32 < 1.0e-5, "GPU FP32 vs CPU det_weights_damping_mult + det_weights_wd parity");
+
+  // Also verify step_progressive_adam det_weights_wd exact shift on det_log_weights (FP64):
+  {
+    FermiNetConfig fcfg = presets::make_atom("Be");
+    fcfg.optim.ekspring = ekcfg;
+    fcfg.optim.ekspring.det_weights_wd = 0.0;
+    fcfg.optim.adam_ekspring.q_max = 0.5;
+    FermiNetConfig fcfg_wd = fcfg;
+    fcfg_wd.optim.ekspring.det_weights_wd = 0.5;
+    DeviceBuffer<double> dpa0, dpa1, dg, dO;
+    dpa0.upload(p0.data(), P, ctx.stream());
+    dpa1.upload(p0.data(), P, ctx.stream());
+    std::vector<double> grad(P, 0.02), O_vec(r * P, 0.05);
+    dg.upload(grad.data(), P, ctx.stream());
+    dO.upload(O_vec.data(), r * P, ctx.stream());
+    GpuEkSpringOptimizer<double> pa0(fcfg, blocks, P, &ctx, dpa0.data());
+    GpuEkSpringOptimizer<double> pa1(fcfg_wd, blocks, P, &ctx, dpa1.data());
+    const auto v64 = stats64.views(1.0);
+    pa0.warmup_curvature(ctx, v64, true);
+    pa1.warmup_curvature(ctx, v64, true);
+    pa0.step_progressive_adam(ctx, dpa0.data(), dg.data(), dO.matrix_view(r, P), v64, B, -10.0, 0.3,
+                              fcfg.optim.adam_ekspring);
+    pa1.step_progressive_adam(ctx, dpa1.data(), dg.data(), dO.matrix_view(r, P), v64, B, -10.0, 0.3,
+                              fcfg_wd.optim.adam_ekspring);
+    const auto a0 = download_as_f64(ctx, dpa0);
+    const auto a1 = download_as_f64(ctx, dpa1);
+    REQUIRE_TRUE(max_abs_diff(a0.data(), a1.data(), 24) == 0.0,
+                 "adam_ekspring det_weights_wd must leave non-det_log_weights blocks untouched");
+    const double dw_coeff = 0.05 * 0.5;
+    for (std::size_t j = 24; j < 30; ++j) {
+      REQUIRE_TRUE(std::abs((a1[j] - a0[j]) - (-dw_coeff * p0[j])) < 1.0e-13,
+                   "adam_ekspring det_weights_wd exact decoupled decay on det_log_weights");
+    }
+  }
+  std::printf("  [EK-SPRING det_weights controls GPU] FP64 err=%.2e, FP32 err=%.2e, prog_adam WD OK\n",
+              err64, err32);
+}
+
 }  // namespace
 
 int main() {
@@ -2030,7 +2177,8 @@ int main() {
   std::printf("[PASS] 5. Multi-step GPU K-SPRING & EK-SPRING v2 (EK_tm+pi+OOS+sign-flip+hooks+TC, FP64 & FP32)\n");
 
   test_progressive_adam_ekspring_gpu(ctx);
-  std::printf("[PASS] 6. Universal Progressive FS-Matched Adam-EK-SPRING (auto-gating, damping ramp, EK-SPRING v2 parity, NaN rollback)\n");
+  test_ekspring_det_weights_controls_gpu(ctx);
+  std::printf("[PASS] 6. Universal Progressive FS-Matched Adam-EK-SPRING & det_weights damping/WD controls\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");

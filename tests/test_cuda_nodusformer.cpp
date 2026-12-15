@@ -2652,16 +2652,30 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
     run_gauge_test(double{}, 1e-11, 1e-10, "F64");
     run_gauge_test(float{}, 5e-5, 5e-4, "F32");
 
-    // DET-GAUGE with normalize_envelope_pi=true: must NOT scale env_pi (only shift alpha + orbs)!
+    // DET-GAUGE with normalize_envelope_pi=true + bias_orbitals=true:
+    // must NOT scale env_pi, and MUST scale both orbital_1e.w and orbital_1e.b!
     {
       NodusFormerConfig c_gn = c_g;
       c_gn.normalize_envelope_pi = true;
       c_gn.zora_envelope_init = true;
+      c_gn.bias_orbitals = true;
       NodusFormerWavefunction cpu_wf(h2o, c_gn, 557);
       perturb_multiref_params(cpu_wf, 563);
       const std::size_t P = cpu_wf.num_params();
       const auto& lay = cpu_wf.layout();
       const std::size_t K = c_gn.determinants;
+      // Set non-zero orbital_1e biases so missing bias scaling would break gauge invariance!
+      {
+        std::vector<double> p0(cpu_wf.params_data(), cpu_wf.params_data() + P);
+        for (const auto& o1 : lay.orbital_1e) {
+          if (o1.has_bias) {
+            for (std::size_t j = 0; j < K * N; ++j) {
+              p0[o1.off_b + j] = 0.25 * std::sin(0.7 * static_cast<double>(j) + 0.3);
+            }
+          }
+        }
+        cpu_wf.set_params(p0.data());
+      }
       const double pi0_before = cpu_wf.params_data()[lay.env_1e_spec.channels[0].off_pi];
       GpuNodusFormer<double> gpu_wf(ctx, cpu_wf);
       const auto h_R = make_walkers(h2o, B, 569);

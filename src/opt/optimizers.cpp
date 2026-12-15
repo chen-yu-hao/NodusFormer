@@ -878,9 +878,11 @@ EkSpringOptimizer::EkSpringOptimizer(EkSpringConfig cfg,
       estimator_(blocks, num_params),
       wd_mask_(build_weight_decay_mask(blocks, num_params)) {
   if (cfg_.diag_raw_ekfac || cfg_.envelope_pi_damping_mult != 1.0 ||
-      cfg_.envelope_sigma_damping_mult != 1.0) {
+      cfg_.envelope_sigma_damping_mult != 1.0 || cfg_.det_weights_damping_mult != 1.0 ||
+      cfg_.det_weights_wd > 0.0) {
     build_ekspring_diag_masks(blocks, num_params, cfg_.envelope_pi_damping_mult,
-                              cfg_.envelope_sigma_damping_mult, diag_mask_, damp_mult_);
+                              cfg_.envelope_sigma_damping_mult, diag_mask_, damp_mult_,
+                              cfg_.det_weights_damping_mult, &det_weight_spans_);
   }
   state_.step = 0;
   state_.ekfac_step = 0;
@@ -1030,7 +1032,8 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   const bool has_diag_override = cfg_.diag_raw_ekfac && (diag_mask_.size() == P);
   const bool has_damp_mult =
       (damp_mult_.size() == P) &&
-      (cfg_.envelope_pi_damping_mult != 1.0 || cfg_.envelope_sigma_damping_mult != 1.0);
+      (cfg_.envelope_pi_damping_mult != 1.0 || cfg_.envelope_sigma_damping_mult != 1.0 ||
+       cfg_.det_weights_damping_mult != 1.0);
   std::vector<double> m_diag(P, 0.0);
   std::vector<double> m_inv_sqrt(P, 0.0);
   std::vector<double> m_sqrt(P, 0.0);
@@ -1339,6 +1342,15 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
                           state_.anchor_params, estimator_.blocks(), P, w_wd);
     const double wd_coeff = std::min(eff_lr * cfg_.weight_decay, 0.5);
     core::linalg::axpy(P, -wd_coeff, w_wd.data(), delta_theta.data());
+  }
+  if (cfg_.det_weights_wd > 0.0 && !det_weight_spans_.empty()) {
+    const double dw_coeff = std::min(eff_lr * cfg_.det_weights_wd, 0.5);
+    for (const auto& sp : det_weight_spans_) {
+      const std::size_t end = std::min(sp.first + sp.second, P);
+      for (std::size_t j = sp.first; j < end; ++j) {
+        delta_theta[j] -= dw_coeff * params_inout[j];
+      }
+    }
   }
 
   const bool finite_ok = std::isfinite(loss_re) && all_finite(delta_theta.data(), P) &&

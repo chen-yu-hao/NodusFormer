@@ -928,17 +928,19 @@ __global__ void eval_en_jastrow_vjp_per_walker_kernel(std::size_t B_c,
 }
 
 template <typename T>
-__global__ void gather_det_k_matrix_kernel(std::size_t B_c,
-                                           std::size_t k_tot,
-                                           std::size_t k_idx,
-                                           std::size_t mat_elems,
-                                           const T* __restrict__ src_b_k_m,
-                                           T* __restrict__ dst_b_m) {
+__global__ void transpose_bkm_to_kbm_kernel(std::size_t B_c,
+                                            std::size_t k_tot,
+                                            std::size_t mat_elems,
+                                            const T* __restrict__ src_b_k_m,
+                                            T* __restrict__ dst_k_b_m) {
+  const std::size_t total = B_c * k_tot * mat_elems;
   const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= B_c * mat_elems) return;
-  const std::size_t b = idx / mat_elems;
+  if (idx >= total) return;
   const std::size_t elem = idx % mat_elems;
-  dst_b_m[idx] = src_b_k_m[(b * k_tot + k_idx) * mat_elems + elem];
+  const std::size_t bk = idx / mat_elems;
+  const std::size_t k = bk % k_tot;
+  const std::size_t b = bk / k_tot;
+  dst_k_b_m[(k * B_c + b) * mat_elems + elem] = src_b_k_m[idx];
 }
 
 __global__ void shift_raw_logdets_kernel(std::size_t B,
@@ -10771,19 +10773,21 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             dst, d_a * sizeof(T), src_tm, (D + 2) * d_a * sizeof(T), d_a * sizeof(T), B_c * ne,
             cudaMemcpyDeviceToDevice, ctx.stream()));
       };
-      auto project_tm_da = [&](const T* src_tm, const T* w_mat, T* dst_tm) {
+      auto project_tm_da = [&](const T* src_tm, const T* w_mat, T* dst_tm, T beta = T(0)) {
         const std::size_t m_rows = B_c * ne * (D + 2);
-        if (d_a == 256 &&
-            nf_attn_fast::linear_tc_c256<T>(ctx, m_rows, d_a, src_tm, w_mat, d_a, dst_tm)) {
-          return;
-        }
-        if (d_a >= 96 &&
-            nf_attn_fast::linear_tc<T>(ctx, m_rows, d_a, d_a, src_tm, d_a, w_mat, d_a, dst_tm,
-                                       d_a)) {
-          return;
+        if (beta == T(0)) {
+          if (d_a == 256 &&
+              nf_attn_fast::linear_tc_c256<T>(ctx, m_rows, d_a, src_tm, w_mat, d_a, dst_tm)) {
+            return;
+          }
+          if (d_a >= 96 &&
+              nf_attn_fast::linear_tc<T>(ctx, m_rows, d_a, d_a, src_tm, d_a, w_mat, d_a, dst_tm,
+                                         d_a)) {
+            return;
+          }
         }
         blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, m_rows, d_a, d_a,
-                      T(1), src_tm, d_a, w_mat, d_a, T(0), dst_tm, d_a);
+                      T(1), src_tm, d_a, w_mat, d_a, beta, dst_tm, d_a);
       };
       const std::size_t max_qkv_cols = (n_dense > 0) ? dn_cols : l0_cols;
       DeviceJetView<T> qkv_5p =
@@ -11024,6 +11028,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                 if (fuse_vwa_now) v_precomputed = true;
                 if (write_spin_ec_now || fuse_olr_now) wrote_a_spin_ec = true;
               } else if (da.has_out_proj) {
+                const bool direct_o_add = !use_tc_c256_general && (d_a < 96);
                 {
                   DeviceArenaScope op_scope(ctx.arena());
                   T* o_tm = ctx.arena().alloc<T>(B_c * ne * (D + 2) * d_a);
@@ -11031,7 +11036,11 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                       ctx, B_c, ne, H, cfg_.qk_dim, cfg_.heads_dim, q_5p, k_5p, v_5p, b_hm_all,
                       h_tot, (1 + d_idx) * H, work_full_ptr, o_tm, saved_pd, saved_vd,
                       saved_attn_outd, nullptr);
-                  project_tm_da(o_tm, P + da.o_w.off_w, work_full_ptr);
+                  if (direct_o_add) {
+                    project_tm_da(o_tm, P + da.o_w.off_w, a_tm, T(1));
+                  } else {
+                    project_tm_da(o_tm, P + da.o_w.off_w, work_full_ptr);
+                  }
                 }
                 if (use_tc_c256_general) {
                   nf_attn_fast::launch_fused_tm_waa_tanh_rmsnorm_tc_c256<T>(
@@ -11049,7 +11058,9 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                   }
                   if (write_spin_ec_now || fuse_olr_now) wrote_a_spin_ec = true;
                 } else {
-                  blas::axpy<T>(ctx, B_c * ne * (D + 2) * d_a, T(1), work_full_ptr, a_tm);
+                  if (!direct_o_add) {
+                    blas::axpy<T>(ctx, B_c * ne * (D + 2) * d_a, T(1), work_full_ptr, a_tm);
+                  }
                   if (nf_attn_fast::launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm<T>(
                           ctx, B_c, ne, D, d_a, P + dm.w_aa.off_w, hg_5p, P + dm.off_b_a,
                           cfg_.use_layer_norm ? (P + lay_.dense_norm_a[d_idx].off) : nullptr, a_tm,
@@ -11263,6 +11274,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
               nf_attn_fast::launch_sparse_dense_add_jet_tm<T>(ctx, B_c, ne, d_qk, q_5p, q_tm,
                                                               saved_qd);
               if (da.has_out_proj) {
+                const bool direct_o_add = !use_tc_c256_general && (d_a < 96);
                 {
                   DeviceArenaScope op_scope(ctx.arena());
                   T* o_tm = ctx.arena().alloc<T>(B_c * ne * (D + 2) * d_a);
@@ -11271,7 +11283,11 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                       h_tot, (1 + d_idx) * H, o_tm, /*head_major=*/false, saved_pd,
                       /*overwrite=*/true);
                   save_tm_val(saved_attn_outd, o_tm);
-                  project_tm_da(o_tm, P + da.o_w.off_w, work_full_ptr);
+                  if (direct_o_add) {
+                    project_tm_da(o_tm, P + da.o_w.off_w, a_tm, T(1));
+                  } else {
+                    project_tm_da(o_tm, P + da.o_w.off_w, work_full_ptr);
+                  }
                 }
                 if (use_tc_c256_general) {
                   const bool fuse_wqa_now =
@@ -11293,7 +11309,9 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                   }
                   if (write_spin_ec_now || fuse_olr_now) wrote_a_spin_ec = true;
                 } else {
-                  blas::axpy<T>(ctx, B_c * ne * (D + 2) * d_a, T(1), work_full_ptr, a_tm);
+                  if (!direct_o_add) {
+                    blas::axpy<T>(ctx, B_c * ne * (D + 2) * d_a, T(1), work_full_ptr, a_tm);
+                  }
                   if (nf_attn_fast::launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm<T>(
                           ctx, B_c, ne, D, d_a, P + dm.w_aa.off_w, hg_5p, P + dm.off_b_a,
                           cfg_.use_layer_norm ? (P + lay_.dense_norm_a[d_idx].off) : nullptr, a_tm,
@@ -12938,25 +12956,63 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
       detail::commit_per_walker_param_block<T>(
           ctx, B_c, B_total, dV_b, lay_.off_lowrank_v, sz_v, linear_walker_weights, eff_grad_acc,
           spring_buf, lay_.lowrank_v_kronecker ? nullptr : kfac_stats, lay_.blk_lowrank_v);
-      if (lay_.lowrank_v_kronecker && kfac_stats != nullptr && rank > 0 && B_total > 0 && ne > 0) {
-        T* p_k_buf = ctx.arena().alloc<T>(B_c * ne * rank);
-        T* da_k_buf = ctx.arena().alloc<T>(B_c * ne * ne);
+    }
+    if (lay_.lowrank_v_kronecker && kfac_stats != nullptr && rank > 0 && B_total > 0 && ne > 0 &&
+        k_tot > 0) {
+      bool any_lr_kron = false;
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const std::size_t blk_k = lay_.blk_lowrank_v_kron[k];
+        if (blk_k < kfac_stats->num_blocks() && (*kfac_stats)[blk_k].has_kronecker()) {
+          any_lr_kron = true;
+          break;
+        }
+      }
+      if (any_lr_kron) {
         const T inv_bn = static_cast<T>(1.0 / static_cast<double>(B_total * ne));
         const T two_inv_bn = static_cast<T>(2.0 / static_cast<double>(B_total * ne));
-        for (std::size_t k = 0; k < k_tot; ++k) {
-          const std::size_t blk_k = lay_.blk_lowrank_v_kron[k];
-          if (blk_k >= kfac_stats->num_blocks() || !(*kfac_stats)[blk_k].has_kronecker()) continue;
-          gather_det_k_matrix_kernel<T>
-              <<<static_cast<unsigned int>((B_c * ne * rank + 255) / 256), 256, 0, ctx.stream()>>>(
-                  B_c, k_tot, k, ne * rank, plr, p_k_buf);
-          gather_det_k_matrix_kernel<T>
-              <<<static_cast<unsigned int>((B_c * ne * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-                  B_c, k_tot, k, ne * ne, dA, da_k_buf);
-          auto& blk = (*kfac_stats)[blk_k];
-          blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, rank, rank,
-                        B_c * ne, inv_bn, p_k_buf, rank, p_k_buf, rank, T(1), blk.d_A_ptr(0), rank);
-          blas::gemm<T>(ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, ne, ne, B_c * ne,
-                        two_inv_bn, da_k_buf, ne, da_k_buf, ne, T(1), blk.d_G_ptr(0), ne);
+        {
+          DeviceArenaScope a_scope(ctx.arena());
+          const std::size_t p_tot = B_c * k_tot * ne * rank;
+          T* p_k_all = ctx.arena().alloc<T>(p_tot);
+          T* a_all = ctx.arena().alloc<T>(k_tot * rank * rank);
+          transpose_bkm_to_kbm_kernel<T>
+              <<<static_cast<unsigned int>((p_tot + 255) / 256), 256, 0, ctx.stream()>>>(
+                  B_c, k_tot, ne * rank, plr, p_k_all);
+          blas::gemm_strided_batched<T>(
+              ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, rank, rank, B_c * ne,
+              inv_bn, p_k_all, rank, static_cast<long long>(B_c * ne * rank), p_k_all, rank,
+              static_cast<long long>(B_c * ne * rank), T(0), a_all, rank,
+              static_cast<long long>(rank * rank), k_tot);
+          for (std::size_t k = 0; k < k_tot; ++k) {
+            const std::size_t blk_k = lay_.blk_lowrank_v_kron[k];
+            if (blk_k >= kfac_stats->num_blocks() || !(*kfac_stats)[blk_k].has_kronecker()) {
+              continue;
+            }
+            blas::axpy<T>(ctx, rank * rank, T(1), a_all + k * rank * rank,
+                          (*kfac_stats)[blk_k].d_A_ptr(0));
+          }
+        }
+        {
+          DeviceArenaScope g_scope(ctx.arena());
+          const std::size_t da_tot = B_c * k_tot * ne * ne;
+          T* da_k_all = ctx.arena().alloc<T>(da_tot);
+          T* g_all = ctx.arena().alloc<T>(k_tot * ne * ne);
+          transpose_bkm_to_kbm_kernel<T>
+              <<<static_cast<unsigned int>((da_tot + 255) / 256), 256, 0, ctx.stream()>>>(
+                  B_c, k_tot, ne * ne, dA, da_k_all);
+          blas::gemm_strided_batched<T>(
+              ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, ne, ne, B_c * ne,
+              two_inv_bn, da_k_all, ne, static_cast<long long>(B_c * ne * ne), da_k_all, ne,
+              static_cast<long long>(B_c * ne * ne), T(0), g_all, ne,
+              static_cast<long long>(ne * ne), k_tot);
+          for (std::size_t k = 0; k < k_tot; ++k) {
+            const std::size_t blk_k = lay_.blk_lowrank_v_kron[k];
+            if (blk_k >= kfac_stats->num_blocks() || !(*kfac_stats)[blk_k].has_kronecker()) {
+              continue;
+            }
+            blas::axpy<T>(ctx, ne * ne, T(1), g_all + k * ne * ne,
+                          (*kfac_stats)[blk_k].d_G_ptr(0));
+          }
         }
       }
     }

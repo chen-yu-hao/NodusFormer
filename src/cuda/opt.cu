@@ -9830,13 +9830,17 @@ void GpuEkSpringOptimizer<T>::init(CudaContext& ctx, std::size_t num_params, con
   d_wd_mask_.upload(h_wd_t.data(), num_params_, ctx.stream());
   const bool need_diag_mask = cfg_.diag_raw_ekfac;
   const bool need_damp_mult =
-      (cfg_.envelope_pi_damping_mult != 1.0 || cfg_.envelope_sigma_damping_mult != 1.0);
-  if ((need_diag_mask || need_damp_mult) && num_params_ > 0) {
+      (cfg_.envelope_pi_damping_mult != 1.0 || cfg_.envelope_sigma_damping_mult != 1.0 ||
+       cfg_.det_weights_damping_mult != 1.0);
+  const bool need_det_wd = (cfg_.det_weights_wd > 0.0);
+  det_weight_spans_.clear();
+  if ((need_diag_mask || need_damp_mult || need_det_wd) && num_params_ > 0) {
     std::vector<std::uint8_t> h_diag_mask;
     std::vector<double> h_damp_mult;
     ferminet::opt::build_ekspring_diag_masks(
         blocks_, num_params_, cfg_.envelope_pi_damping_mult, cfg_.envelope_sigma_damping_mult,
-        h_diag_mask, h_damp_mult);
+        h_diag_mask, h_damp_mult, cfg_.det_weights_damping_mult,
+        need_det_wd ? &det_weight_spans_ : nullptr);
     if (need_diag_mask) {
       d_diag_mask_.upload(h_diag_mask.data(), num_params_, ctx.stream());
     } else {
@@ -10567,13 +10571,14 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
 
   const bool has_weight_decay =
       (cfg_.weight_decay > 0.0 && cfg_.weight_decay_mode != ferminet::opt::WeightDecayMode::None);
+  const bool has_det_wd = (cfg_.det_weights_wd > 0.0 && !det_weight_spans_.empty());
   const bool run_geodesic = (need_geo_norms && delta1_feff_norm > 1.0e-30);
 
   ferminet::opt::RncDiagnostics geo_diag{};
   T* d_delta_theta = nullptr;
   bool delta_theta_modified = false;
 
-  if (run_geodesic || has_weight_decay) {
+  if (run_geodesic || has_weight_decay || has_det_wd) {
     T* d_delta1 = ctx.arena().alloc<T>(P);
     d_delta_theta = ctx.arena().alloc<T>(P);
     scale_copy_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_v_raw, scale_1, d_delta1, P);
@@ -10825,6 +10830,21 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       }
       const double wd_coeff = std::min(eff_lr * cfg_.weight_decay, 0.5);
       blas::axpy<T>(ctx, P, static_cast<T>(-wd_coeff), d_w_wd, d_delta_theta);
+      delta_theta_modified = true;
+    }
+
+    if (has_det_wd) {
+      if (!delta_theta_modified) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_delta_theta, d_delta1, P * sizeof(T),
+                                            cudaMemcpyDeviceToDevice, ctx.stream()));
+      }
+      const double dw_coeff = std::min(eff_lr * cfg_.det_weights_wd, 0.5);
+      for (const auto& sp : det_weight_spans_) {
+        if (sp.second > 0 && sp.first + sp.second <= P) {
+          blas::axpy<T>(ctx, sp.second, static_cast<T>(-dw_coeff), d_params_inout + sp.first,
+                        d_delta_theta + sp.first);
+        }
+      }
       delta_theta_modified = true;
     }
   }
@@ -11738,6 +11758,23 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
                                   ? std::min(1.0, cfg_.anti_windup_factor * s_k_ek * s_oos)
                                   : 1.0)
                            : 1.0;
+
+  if (cfg_.det_weights_wd > 0.0 && !det_weight_spans_.empty() && P > 0) {
+    if (commit_scale != 1.0) {
+      T* d_delta_wd = ctx.arena().alloc<T>(P);
+      scale_copy_vec_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(
+          d_delta_commit, commit_scale, d_delta_wd, P);
+      d_delta_commit = d_delta_wd;
+      commit_scale = 1.0;
+    }
+    const double dw_coeff = std::min(eff_lr * cfg_.det_weights_wd, 0.5);
+    for (const auto& sp : det_weight_spans_) {
+      if (sp.second > 0 && sp.first + sp.second <= P) {
+        blas::axpy<T>(ctx, sp.second, static_cast<T>(-dw_coeff), d_params_inout + sp.first,
+                      d_delta_commit + sp.first);
+      }
+    }
+  }
 
   const bool finite_ok = std::isfinite(loss_re) && std::isfinite(s_oos) &&
                          std::isfinite(r_target) && std::isfinite(q_dir) &&

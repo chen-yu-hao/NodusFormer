@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "ferminet/cuda/blas.hpp"
@@ -875,6 +876,7 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<T> d_anchor_params_;
   DeviceBuffer<std::uint8_t> d_diag_mask_;
   DeviceBuffer<double> d_damp_mult_;
+  std::vector<std::pair<std::size_t, std::size_t>> det_weight_spans_;
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
 
