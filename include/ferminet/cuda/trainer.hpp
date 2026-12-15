@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,11 +17,13 @@
 #include "ferminet/cuda/ham_vmc.hpp"
 #include "ferminet/cuda/net.hpp"
 #include "ferminet/cuda/opt.hpp"
+#include "ferminet/cuda/opt_second_order.hpp"
 #include "ferminet/cuda/relativistic.hpp"
 #include "ferminet/cuda/runtime.hpp"
 #include "ferminet/cuda/spinor.hpp"
 #include "ferminet/cuda/symmetry.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
+#include "ferminet/opt/lifecycle_controller.hpp"
 
 #if !defined(__CUDACC__)
 #include "ferminet/cuda/excited.hpp"
@@ -51,6 +54,27 @@ struct GpuTrainerOptions {
   /// Threshold above which `B * P * sizeof(T)` switches from persistent dense `[B, P]` VRAM reuse
   /// (`step_from_centered_energy_inplace`) to streaming `step_column_sharded` (`12 GiB` default).
   std::size_t spring_max_dense_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+};
+
+struct LandscapeTelemetry {
+  double current_alpha = 2.0;
+  double last_mcmc_alpha = 2.0;
+  double last_is_ess_norm = 1.0;
+  double last_is_kl = 0.0;
+  double last_vee_scale = 1.0;
+  double last_vee_soft_eps = 0.0;
+  int last_off_policy_steps_executed = 1;
+  std::int64_t total_off_policy_rollbacks = 0;
+  std::int64_t total_off_policy_early_stops = 0;
+  std::int64_t total_adaptive_rejuv_triggers = 0;
+  double last_ema_energy = 0.0;
+  bool has_ema_energy = false;
+  // Round-2 #R2 PT-Tempering telemetry:
+  double pt_gamma = 1.0;
+  double last_pt_swap_rate = 0.0;
+  double pt_min_alpha = 2.0;
+  std::int64_t pt_total_swaps_accepted = 0;
+  std::int64_t pt_total_swaps_attempted = 0;
 };
 
 namespace detail {
@@ -149,6 +173,10 @@ class GpuTrainer {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  /// Evaluate exact Born energy & variance of `ema_params` (if initialized) via importance reweighting
+  /// on current walkers without mutating live parameters or walkers; falls back to `evaluate_energy()`.
+  std::pair<double, double> evaluate_ema_energy();
+  const LandscapeTelemetry& landscape_telemetry() const noexcept { return landscape_telemetry_; }
   ham::CoreHoleBatchSummary evaluate_core_hole();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
@@ -168,11 +196,24 @@ class GpuTrainer {
 
   std::size_t num_params() const noexcept { return wf_ ? wf_->num_params() : 0; }
   std::int64_t current_step() const noexcept { return t_; }
+  int sgdr_restores_count() const noexcept { return sgdr_restores_count_; }
+  bool sgdr_has_best() const noexcept { return sgdr_has_best_; }
+  double sgdr_best_ema_energy() const noexcept { return sgdr_best_ema_energy_; }
   double mcmc_width() const noexcept;
   const std::string& save_dir() const noexcept { return save_dir_; }
   CudaPrecision precision() const noexcept { return opts_.precision; }
   bool is_spinor() const noexcept { return spinor_wf_ != nullptr; }
   bool has_core_hole() const noexcept { return core_hole_eval_ != nullptr; }
+  const opt::SecondOrderState* second_order_state() const noexcept {
+    return second_order_ ? &second_order_->state() : nullptr;
+  }
+  const ferminet::opt::LifecycleController& lifecycle_controller() const noexcept {
+    return lifecycle_ctrl_;
+  }
+  std::string lifecycle_phase_name() const { return std::string(lifecycle_ctrl_.phase_name()); }
+  const std::vector<ferminet::opt::LifecycleTransitionEvent>& lifecycle_transitions() const noexcept {
+    return lifecycle_ctrl_.transitions();
+  }
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);
@@ -200,10 +241,19 @@ class GpuTrainer {
   double run_mcmc_step(std::uint64_t step_idx,
                        bool should_adapt,
                        bool reuse_cached_psi,
-                       double* spin_pmove_out = nullptr);
+                       double* spin_pmove_out = nullptr,
+                       double sampling_alpha = 2.0,
+                       const double* d_alpha_per_walker = nullptr);
   void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
   void run_pending_restore_warmup();
   void reset_optimizer_velocity();
+  void sgdr_set_horizon(std::int64_t horizon);
+  void round2_set_horizon(std::int64_t horizon);
+  bool homotopy_deformed_at_step(std::int64_t step_t) const noexcept;
+  void sgdr_begin_step_check();
+  void sgdr_end_step_update(const train::TrainStepStats& st,
+                            bool rolled_back,
+                            bool step_was_homotopy_deformed);
   void save_good_snapshot();
   void rollback_to_good_snapshot(const char* reason);
   void evaluate_relativistic_observables_gpu(std::uint64_t step_idx,
@@ -212,6 +262,7 @@ class GpuTrainer {
   ferminet::opt::CheckpointPayload make_checkpoint_payload();
   void log_step(const train::TrainStepStats& st);
   void sync_ema_params_to_host() const noexcept;
+  std::pair<double, double> evaluate_ema_energy_impl(const T* d_sampling_log_abs);
 
   ferminet::opt::FermiNetConfig cfg_;
   GpuTrainerOptions opts_;
@@ -280,6 +331,7 @@ class GpuTrainer {
   std::unique_ptr<opt::GpuSpringOptimizer<T>> spring_;
   std::unique_ptr<opt::GpuKSpringOptimizer<T>> kspring_;
   std::unique_ptr<opt::GpuEkSpringOptimizer<T>> ekspring_;
+  std::unique_ptr<opt::GpuSecondOrderController<T>> second_order_;
   bool spring_use_sharded_ = false;
 
   // Persistent VRAM buffers (zero per-step cudaMalloc / PCIe copy):
@@ -319,6 +371,17 @@ class GpuTrainer {
   DeviceBuffer<T> d_last_good_params_;///< `[P]` NaN / symmetry rollback snapshot
   DeviceBuffer<T> d_last_good_R_;     ///< `[B * sample_coord_dim_]` NaN / symmetry rollback snapshot
   DeviceBuffer<double> d_last_good_ema_params_; ///< `[P]` NaN rollback snapshot of FP64 EMA
+  DeviceBuffer<T> d_ps_energy_w_;     ///< `[B]` PS-Clip energy Huber weights (EK-SPRING)
+  DeviceBuffer<T> d_sgdr_best_params_;///< `[P]` SGDR best-basin parameter snapshot
+  DeviceBuffer<T> d_sgdr_best_R_;     ///< `[B * sample_coord_dim_]` SGDR best-basin walkers
+  double sgdr_best_ema_energy_ = std::numeric_limits<double>::infinity();
+  bool sgdr_has_best_ = false;
+  double sgdr_cycle_ema_energy_ = 0.0;
+  bool sgdr_cycle_ema_init_ = false;
+  int sgdr_cycle_steps_ = 0;
+  int sgdr_last_cycle_ = -1;
+  int sgdr_restores_count_ = 0;
+  std::int64_t sgdr_horizon_ = 0;
   bool has_good_snapshot_ = false;
   bool has_good_ema_snapshot_ = false;
   std::int64_t last_good_step_ = -1;
@@ -330,6 +393,31 @@ class GpuTrainer {
   DeviceBuffer<double> d_swa_cycle_;    ///< `[P]` VRAM-resident FP64 2nd-half cycle average for Active SWA
   std::int64_t swa_cycle_step_ = 0;
   std::int64_t swa_cycle_count_ = 0;
+
+  // Landscape-deforming & distribution-escaping (`optim.landscape.*`) persistent buffers & state:
+  DeviceBuffer<T> d_is_weights_;                ///< `[B]` normalized importance weights `p_b` in `T`
+  DeviceBuffer<double> d_is_weights_f64_;       ///< `[B]` normalized importance weights `p_b` in FP64
+  DeviceBuffer<double> d_is_base_weights_f64_;  ///< `[B]` base tempered weights `p_b^(0)` (when combining #2 + #7)
+  DeviceBuffer<T> d_op_log_abs0_;               ///< `[B]` saved `ln|Psi_{theta_0}(x_b)|` for OP-NP
+  DeviceBuffer<T> d_op_prev_params_;            ///< `[P]` saved `theta^{(m-1)}` for OP-NP rollback
+  LandscapeTelemetry landscape_telemetry_{};
+  std::int64_t landscape_horizon_ = 0;
+  std::int64_t round2_horizon_ = 0;
+  int pending_extra_mcmc_steps_ = 0;
+  bool prev_step_was_tempered_ = false;
+  bool prev_step_was_homotopy_deformed_ = false;
+
+  // Round-2 #R2 PT-Tempering persistent buffers & state:
+  DeviceBuffer<double> d_pt_alphas_f64_;
+  double pt_gamma_ = 1.0;
+  bool prev_step_was_pt_ = false;
+  bool last_pt_active_ = false;
+  int last_pt_rungs_ = 0;
+  std::vector<double> last_pt_rung_alphas_;
+
+  // Full-Lifecycle Auto-Phase EK-SPRING controller (`optim.lifecycle.*` / `lifecycle_ekspring`):
+  ferminet::opt::LifecycleController lifecycle_ctrl_{};
+  bool lifecycle_restored_from_ckpt_ = false;
 
   std::int64_t t_ = 0;
   int pending_restore_burn_in_ = 0;
@@ -376,6 +464,8 @@ class CudaTrainerRunner {
 
   train::BenchmarkReport benchmark(int iters = 5);
   std::pair<double, double> evaluate_energy();
+  std::pair<double, double> evaluate_ema_energy();
+  const LandscapeTelemetry& landscape_telemetry() const noexcept;
   ham::CoreHoleBatchSummary evaluate_core_hole();
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
@@ -394,6 +484,8 @@ class CudaTrainerRunner {
   CudaPrecision precision() const noexcept { return precision_; }
   bool is_spinor() const noexcept;
   bool has_core_hole() const noexcept;
+  std::string lifecycle_phase_name() const;
+  const std::vector<ferminet::opt::LifecycleTransitionEvent>& lifecycle_transitions() const noexcept;
 
   core::Tensor<double> download_walkers();
   void upload_walkers(const double* h_walkers_b_x_d, std::size_t count);

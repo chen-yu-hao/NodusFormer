@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -40,9 +41,232 @@ struct OptimizerStepStats {
   double gram_trace_mean = 0.0;
   double gauge_alpha_norm_sq = 0.0;
   double oos_fs_norm = 0.0;
+  double ps_clip_ess_ratio = 1.0;
+  double prime_rho_range = 0.0;
+  double prime_cos_theta = 0.0;
+  double prime_d_eff = 0.0;
+  double ms_sr_lambda_bar = 0.0;
+  double fs_sgld_radius = 0.0;
+  int r2_history_slots = 0;
+  double r2_cos_ema = 0.0;
+  double r2_r_spike = 1.0;
+  double r2_r_prog = 1.0;
   bool nan_rolled_back = false;
   RncDiagnostics rnc{};
 };
+
+/// Configuration for Round-2 surgical CUDA breakthroughs (all strictly OFF by default -> 100% parity):
+///   #R1. History-EK-SPRING (geodesic-decayed sliding-window QGT) + Rank-1 Mean-Score Gauge Lock
+///   #R2. PT-Tempering (zero-extra-eval multi-rung parallel tempering + stratified Born weights)
+///   #R3. SNR-2Way-TR (two-way fast/slow dual-EMA damping + directional-SNR & OOS trust region)
+struct Round2OptConfig {
+  // #R1: History-EK-SPRING + Rank-1 Mean-Score Gauge Lock
+  int history_len = 0;                ///< 0 = off; >= 1 enables sliding-window History-EK-SPRING
+  double history_gamma = 0.80;        ///< Geometric per-step decay gamma in (0, 1]
+  double history_sigma_fs = 0.12;     ///< Cumulative FS travel decay scale sigma_FS > 0
+  double gauge_weight = 0.0;          ///< Rank-1 mean-score gauge lock weight gamma_gauge (>= 0; 0 = off)
+
+  // #R2: Zero-Extra-Eval Multi-Rung Parallel Tempering + Inverse-Variance Stratified Born
+  int pt_rungs = 0;                   ///< <= 1 disables PT-Tempering; >= 2 splits B into L geometric rungs
+  double pt_gamma_init = 0.90;        ///< Initial geometric rung ratio alpha_l = 2 * gamma^l
+  double pt_gamma_min = 0.70;         ///< Minimum adaptive gamma_pt
+  double pt_target_swap = 0.40;       ///< Target adjacent-rung swap acceptance A_swap^*
+  double pt_ctrl_gain = 0.05;         ///< Feedback controller gain on gamma_pt
+  double pt_anneal_frac = 0.85;       ///< Fraction of horizon before annealing gamma_pt -> 1.0
+  double pt_logw_clip = 6.0;          ///< Median-relative upper log-weight clip on hot rungs (<= 0 disables)
+
+  // #R3: Two-Way Dual-EMA Damping + Directional-SNR Adaptive Trust Region (SNR-2Way-TR)
+  bool two_way_damping = false;       ///< Enable two-way fast/slow dual-EMA damping
+  double damping_min = 1.0e-4;        ///< Lower floor on two-way damping lambda_t
+  double damping_max = 5.0e-2;        ///< Upper ceiling on two-way damping lambda_t
+  bool snr_trust_region = false;      ///< Enable directional-persistence SNR + OOS adaptive nc_t
+  double nc_min = 2.0e-4;             ///< Lower bound on SNR trust-region norm_constraint
+  double nc_max = 4.0e-3;             ///< Upper bound on SNR trust-region norm_constraint
+  double snr_c_lo = 0.05;             ///< Lower cosine persistence threshold
+  double snr_c_hi = 0.60;             ///< Upper cosine persistence threshold
+  double snr_oos_cap = 2.0;           ///< OOS distortion ratio triggering 0.85 contraction
+  double snr_polish_frac = 0.20;      ///< Final cosine-cap polish fraction down to nc_min
+  int snr_warmup_steps = 5;           ///< Warmup steps before anchoring v_0 for two-way damping
+  std::int64_t total_iterations = 0;  ///< Schedule horizon (<= 0 auto-resolved from optim.iterations / run)
+
+  bool history_active() const noexcept { return history_len > 0 || gauge_weight > 0.0; }
+  bool pt_active() const noexcept { return pt_rungs >= 2; }
+  bool any_enabled() const noexcept {
+    return history_active() || pt_active() || two_way_damping || snr_trust_region;
+  }
+};
+
+/// Persistent state for #R3 Two-Way Dual-EMA Damping & Directional-SNR Adaptive Trust Region.
+struct Round2AdaptiveState {
+  double v_fast = 0.0;
+  double v_slow = 0.0;
+  double v_0 = 0.0;
+  int var_steps = 0;
+  double last_r_spike = 1.0;
+  double last_r_prog = 1.0;
+  bool initialized = false;
+
+  double cos_ema = 0.0;
+  bool cos_initialized = false;
+  double nc_dyn = 0.0;
+  bool nc_initialized = false;
+};
+
+/// Configuration for orthogonal zero-extra-E_L-cost robust/adaptive SR breakthroughs
+/// (PS-Clip Huber-IRLS, Multi-Shift LOO/GCV Spectral Filtering, PRIME-SR Adaptive Momentum,
+///  and Fubini-Study Preconditioned Langevin + Cyclical SGDR Basin Hopping).
+/// All flags default to OFF so existing baseline behavior is 100% unchanged.
+struct RobustOptConfig {
+  // #1. PS-Clip / Huber-IRLS Joint Score+Energy Robust Weighting
+  bool ps_clip = false;
+  double ps_clip_c_o = 5.0;          ///< Score threshold multiplier on 1.4826*MAD(s)
+  double ps_clip_c_e = 5.0;          ///< Energy threshold multiplier on TV(E_L)
+  double ps_clip_ess_min = 0.85;     ///< Minimum ESS(p_tilde)/B safeguard (raise c_O if lower)
+
+  // #3a. Multi-Shift LOO/GCV Spectral Filtering (MS-SR)
+  bool ms_sr = false;
+  int ms_sr_k = 5;                   ///< Number of spectrum-adaptive shifts K (default 5)
+  double ms_sr_lambda_min = 1.0e-6;  ///< Lower floor on spectrum-adaptive shifts lambda_m
+  bool ms_sr_use_gcv = false;        ///< Use GCV softmax fallback instead of exact LOO simplex QP
+
+  // #3b. PRIME-SR Adaptive Momentum
+  bool prime_momentum = false;
+  double prime_c0 = 0.25;            ///< Effective-dimension weight c_0 in [0.1, 0.5]
+  double prime_mu_max = 0.985;       ///< Maximum adaptive momentum mu_max
+  double prime_beta = 0.20;          ///< EMA smoothing rate beta_mu
+  double prime_restart_cos = -0.10;  ///< Cosine alignment threshold triggering FS momentum restart
+  double prime_restart_factor = 0.25;///< Momentum decay factor on FS momentum restart
+
+  // #4a. Fubini-Study Preconditioned Langevin Noise (FS-SGLD)
+  bool fs_sgld = false;
+  double fs_sgld_sigma0 = 0.35;      ///< Initial FS noise radius fraction of sqrt(nc_t)
+  double fs_sgld_max_radius = 0.03;  ///< Hard safeguard cap on sigma_FS(t)*sqrt(nc_t) (<=0 disables)
+  double fs_sgld_polish_frac = 0.30; ///< Final noiseless polish fraction (when sgdr_cycles <= 1)
+  std::uint64_t fs_sgld_seed = 0x561D0001ULL;  ///< Base RNG seed for FS-SGLD noise draws
+
+  // #4b. Cyclical SGDR Warm-Restart Basin Hopping
+  int sgdr_cycles = 0;               ///< <= 1 disables cyclical SGDR; >= 2 enables M_cyc cosine cycles
+  double sgdr_cycle_mult = 1.5;      ///< Geometric cycle-length growth factor (>= 1.0)
+  double sgdr_lr_min_ratio = 0.10;   ///< Minimum cosine LR ratio at cycle end in [0, 1]
+  bool sgdr_reset_velocity = true;   ///< Reset optimizer velocity/momentum buffer at cycle starts
+  bool sgdr_best_restore = true;     ///< Track best-basin EMA energy and restore if cycle worsened
+  double sgdr_ema_alpha = 0.10;      ///< Running EMA smoothing for per-cycle basin energy tracking
+  int sgdr_eval_warmup = 5;          ///< Minimum steps in cycle before recording best basin
+  std::int64_t total_iterations = 0; ///< Schedule horizon (<=0 uses optim.iterations / run steps)
+
+  bool any_enabled() const noexcept {
+    return ps_clip || ms_sr || prime_momentum || fs_sgld || (sgdr_cycles >= 2);
+  }
+};
+
+struct SgdrScheduleInfo {
+  int cycle_idx = 0;
+  int num_cycles = 1;
+  bool is_cycle_start = false;
+  bool is_cycle_end = false;
+  bool is_polish_cycle = false;
+  double tau_cycle = 0.0;
+  double lr_mult = 1.0;
+  double sigma_fs = 0.0;
+};
+
+inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
+                                           std::int64_t total_iters,
+                                           const RobustOptConfig& rcfg) noexcept {
+  constexpr double kPi = 3.141592653589793238462643383279502884;
+  SgdrScheduleInfo info{};
+  const std::int64_t T = (total_iters > 0)
+                             ? total_iters
+                             : ((rcfg.total_iterations > 0) ? rcfg.total_iterations : 1000);
+  const std::int64_t t = (step < 0) ? 0 : step;
+
+  if (rcfg.sgdr_cycles >= 2) {
+    const int M = rcfg.sgdr_cycles;
+    info.num_cycles = M;
+    const double mult = (rcfg.sgdr_cycle_mult >= 1.0) ? rcfg.sgdr_cycle_mult : 1.0;
+    const double lr_min = (rcfg.sgdr_lr_min_ratio < 0.0)
+                              ? 0.0
+                              : ((rcfg.sgdr_lr_min_ratio > 1.0) ? 1.0 : rcfg.sgdr_lr_min_ratio);
+
+    double total_w = 0.0;
+    double w_cur = 1.0;
+    for (int c = 0; c < M; ++c) {
+      total_w += w_cur;
+      w_cur *= mult;
+    }
+    const double mult_eff = (std::isfinite(total_w) && total_w > 0.0) ? mult : 1.0;
+    if (mult_eff == 1.0 && (!std::isfinite(total_w) || total_w <= 0.0)) {
+      total_w = static_cast<double>(M);
+    }
+
+    std::int64_t b_start = 0;
+    std::int64_t b_end = T;
+    int found_c = M - 1;
+    double cum_w = 0.0;
+    w_cur = 1.0;
+    std::int64_t prev_b = 0;
+    for (int c = 0; c < M; ++c) {
+      cum_w += w_cur;
+      w_cur *= mult_eff;
+      std::int64_t next_b = (c == M - 1) ? T : static_cast<std::int64_t>(std::llround(static_cast<double>(T) * (cum_w / total_w)));
+      if (T >= M) {
+        const std::int64_t min_next = prev_b + 1;
+        const std::int64_t max_next = T - static_cast<std::int64_t>(M - 1 - c);
+        if (next_b < min_next) next_b = min_next;
+        if (next_b > max_next) next_b = max_next;
+      } else {
+        if (next_b < prev_b) next_b = prev_b;
+        if (next_b > T) next_b = T;
+      }
+      if (t < next_b || c == M - 1) {
+        found_c = c;
+        b_start = prev_b;
+        b_end = next_b;
+        break;
+      }
+      prev_b = next_b;
+    }
+
+    info.cycle_idx = found_c;
+    info.is_cycle_start = (found_c > 0 && t == b_start);
+    info.is_cycle_end = (b_end > b_start && (t + 1) == b_end);
+    info.is_polish_cycle = (found_c == M - 1);
+    const std::int64_t len = (b_end > b_start) ? (b_end - b_start) : 1;
+    const std::int64_t pos = (t >= b_start) ? ((t < b_end) ? (t - b_start) : (len - 1)) : 0;
+    const double tau = (len > 1) ? (static_cast<double>(pos) / static_cast<double>(len - 1)) : 1.0;
+    info.tau_cycle = (tau < 0.0) ? 0.0 : ((tau > 1.0) ? 1.0 : tau);
+    const double cos_half = 0.5 * (1.0 + std::cos(kPi * info.tau_cycle));
+    info.lr_mult = lr_min + (1.0 - lr_min) * cos_half;
+    if (rcfg.fs_sgld && !info.is_polish_cycle && rcfg.fs_sgld_sigma0 > 0.0) {
+      info.sigma_fs = rcfg.fs_sgld_sigma0 * cos_half;
+    } else {
+      info.sigma_fs = 0.0;
+    }
+    return info;
+  }
+
+  // Standalone FS-SGLD without cyclical SGDR: cosine anneal over (1 - polish_frac)*T, then 0.
+  info.cycle_idx = 0;
+  info.num_cycles = 1;
+  info.lr_mult = 1.0;
+  if (rcfg.fs_sgld && rcfg.fs_sgld_sigma0 > 0.0) {
+    const double pf = (rcfg.fs_sgld_polish_frac < 0.0)
+                          ? 0.0
+                          : ((rcfg.fs_sgld_polish_frac > 1.0) ? 1.0 : rcfg.fs_sgld_polish_frac);
+    const std::int64_t t_noise = static_cast<std::int64_t>(std::floor((1.0 - pf) * static_cast<double>(T)));
+    if (t_noise > 0 && t < t_noise) {
+      const double tau = (t_noise > 1) ? (static_cast<double>(t) / static_cast<double>(t_noise - 1)) : 0.0;
+      info.tau_cycle = tau;
+      info.is_polish_cycle = false;
+      info.sigma_fs = rcfg.fs_sgld_sigma0 * 0.5 * (1.0 + std::cos(kPi * tau));
+    } else {
+      info.tau_cycle = 1.0;
+      info.is_polish_cycle = true;
+      info.sigma_fs = 0.0;
+    }
+  }
+  return info;
+}
 
 /// EKFAC eigenbasis diagonal calibration mode (`ekspring.py` `VALID_EKFAC_MODES`).
 enum class EkfacMode {
@@ -390,6 +614,8 @@ struct SpringConfig {
   WeightDecayMode weight_decay_mode = WeightDecayMode::Nullspace;
 
   RncConfig rnc{};
+  RobustOptConfig robust{};
+  Round2OptConfig round2{};
 };
 
 struct SpringState {
@@ -397,6 +623,9 @@ struct SpringState {
   std::vector<double> phi;              ///< `[P]` carried Kaczmarz velocity `phi_{t-1}`
   std::vector<double> diag_fisher_ema;  ///< `[P]` running EMA of diagonal QGT
   std::vector<double> anchor_params;    ///< `[P]` initial anchor `theta_0` (`NullspaceAnchor`)
+  AdaptiveVarState adaptive_var{};      ///< Persistent adaptive damping state
+  double prime_mu = -1.0;               ///< Persistent PRIME-SR adaptive momentum (`< 0` uninitialized)
+  double last_ms_lambda = 0.0;          ///< Last MS-SR effective shift `bar_lambda`
 
   void init(std::size_t num_params,
             const double* init_params = nullptr,
@@ -404,6 +633,9 @@ struct SpringState {
     step = 0;
     phi.assign(num_params, 0.0);
     diag_fisher_ema.assign(num_params, 0.0);
+    adaptive_var = AdaptiveVarState{};
+    prime_mu = -1.0;
+    last_ms_lambda = 0.0;
     if (save_anchor && init_params != nullptr) {
       anchor_params.assign(init_params, init_params + num_params);
     } else {
@@ -649,6 +881,9 @@ struct EkSpringConfig {
   double js_ema_decay = 0.995;
   double js_min_weight = 0.15;
   double js_tau_int = 1.0;
+
+  RobustOptConfig robust{};
+  Round2OptConfig round2{};
 };
 
 struct EkSpringState {
@@ -665,6 +900,8 @@ struct EkSpringState {
   std::vector<double> grad_long_ema;   ///< `[P]` primal FP64 long-window gradient EMA (`use_js_shrinkage`)
   double js_var_factor = 0.0;          ///< Exact finite-step EMA noise variance factor `sum (1-mu_L)^2 mu_L^{2i}`
   std::vector<double> anchor_params;
+  double prime_mu = -1.0;              ///< Persistent PRIME-SR adaptive momentum (`< 0` uninitialized)
+  double last_ms_lambda = 0.0;         ///< Last MS-SR effective shift `bar_rho`
 };
 
 class EkSpringOptimizer {
