@@ -694,6 +694,23 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       optim.det_log_weight_pull > 1.0) {
     throw std::invalid_argument("optim.det_log_weight_pull must be in [0.0, 1.0]");
   }
+  if (!std::isfinite(optim.det_homeostat_floor) || optim.det_homeostat_floor > 0.0) {
+    throw std::invalid_argument("optim.det_homeostat_floor must be finite and <= 0.0");
+  }
+  if (!std::isfinite(optim.det_homeostat_rate) || optim.det_homeostat_rate <= 0.0) {
+    throw std::invalid_argument("optim.det_homeostat_rate must be finite and > 0.0");
+  }
+  if (!std::isfinite(optim.det_homeostat_max_step) || optim.det_homeostat_max_step <= 0.0) {
+    throw std::invalid_argument("optim.det_homeostat_max_step must be finite and > 0.0");
+  }
+  if (optim.det_homeostat_stop_step < 0) {
+    throw std::invalid_argument("optim.det_homeostat_stop_step must be >= 0");
+  }
+  if (optim.det_homeostat_floor < 0.0 && is_nodusformer_cfg &&
+      !network.nodusformer.use_det_weights) {
+    throw std::invalid_argument(
+        "optim.det_homeostat_floor < 0 requires network.nodusformer.use_det_weights=true");
+  }
   {
     const auto& ek = optim.ekspring;
     if (!std::isfinite(ek.damping.damping_max) || ek.damping.damping_max <= 0.0 ||
@@ -1452,6 +1469,10 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.det_log_weight_floor") cfg.optim.det_log_weight_floor = as_dbl();
   else if (key == "optim.det_log_weight_pull") cfg.optim.det_log_weight_pull = as_dbl();
   else if (key == "optim.det_log_weight_warmup_steps") cfg.optim.det_log_weight_warmup_steps = as_i64();
+  else if (key == "optim.det_homeostat_floor") cfg.optim.det_homeostat_floor = as_dbl();
+  else if (key == "optim.det_homeostat_rate") cfg.optim.det_homeostat_rate = as_dbl();
+  else if (key == "optim.det_homeostat_max_step") cfg.optim.det_homeostat_max_step = as_dbl();
+  else if (key == "optim.det_homeostat_stop_step") cfg.optim.det_homeostat_stop_step = as_i64();
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
   else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
   else if (key == "optim.lr.delay") cfg.optim.lr.delay = as_dbl();
@@ -1975,7 +1996,11 @@ std::string FermiNetConfig::to_json() const {
     << ", \"det_gauge_recenter_every\": " << optim.det_gauge_recenter_every
     << ", \"det_log_weight_floor\": " << optim.det_log_weight_floor
     << ", \"det_log_weight_pull\": " << optim.det_log_weight_pull
-    << ", \"det_log_weight_warmup_steps\": " << optim.det_log_weight_warmup_steps << ",\n";
+    << ", \"det_log_weight_warmup_steps\": " << optim.det_log_weight_warmup_steps
+    << ", \"det_homeostat_floor\": " << optim.det_homeostat_floor
+    << ", \"det_homeostat_rate\": " << optim.det_homeostat_rate
+    << ", \"det_homeostat_max_step\": " << optim.det_homeostat_max_step
+    << ", \"det_homeostat_stop_step\": " << optim.det_homeostat_stop_step << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
     << ", \"delay\": " << optim.lr.delay << "},\n";
   o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg

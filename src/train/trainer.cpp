@@ -9,6 +9,7 @@
 #include <numeric>
 #include <stdexcept>
 
+#include "ferminet/core/linalg.hpp"
 #include "ferminet/ham/observables.hpp"
 #include "ferminet/net/ferminet.hpp"
 #include "ferminet/net/fir_nodusformer.hpp"
@@ -2255,6 +2256,89 @@ TrainStepStats Trainer::step() {
   if (st.finite) ew_.update(st.energy);
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
+
+  // Smooth alpha-only effective-logdet homeostat (CPU parity with GpuTrainer):
+  if (st.finite && optb_ && optb_->type != "none" &&
+      cfg_.optim.det_homeostat_floor < 0.0 &&
+      (cfg_.optim.det_homeostat_stop_step == 0 || t_ < cfg_.optim.det_homeostat_stop_step) &&
+      !spinor_wf_ && cfg_.system.states < 2) {
+    if (auto* nf = dynamic_cast<net::NodusFormerWavefunction*>(wf_.get())) {
+      const std::size_t K = nf->config().determinants;
+      const auto& lay = nf->layout();
+      const std::size_t B = walkers_.dim(0);
+      if (nf->config().use_det_weights && lay.has_det_weights && K > 1 &&
+          lay.num_states == 1 && B > 0) {
+        const std::size_t ne = sys_.num_electrons();
+        std::vector<double> raw_ld(B * K, -std::numeric_limits<double>::infinity());
+        core::parallel_for_walkers(
+            B, opts_.seed ^ 0xD370ULL, step_idx,
+            [&](std::size_t b, core::Arena& arena, core::PCG64&) {
+              const core::ConstMatrixView R(walkers_.data() + b * walkers_.dim(1), ne, 3);
+              const auto orbs = nf->eval_orbitals(R, arena);
+              if (orbs.empty() || orbs[0].size() < K * ne * ne) return;
+              for (std::size_t k = 0; k < K; ++k) {
+                const core::ConstMatrixView mat_k(orbs[0].data() + k * ne * ne, ne, ne);
+                raw_ld[b * K + k] = core::linalg::slogdet(mat_k, &arena).logabsdet;
+              }
+            },
+            pool_, opts_.num_threads);
+        std::vector<double> med_ld(K, -std::numeric_limits<double>::infinity());
+        std::vector<double> alpha(K, 0.0);
+        std::vector<double> vals;
+        vals.reserve(B);
+        bool all_finite = true;
+        double max_eff = -std::numeric_limits<double>::infinity();
+        const double* p_cur = nf->params_data();
+        for (std::size_t k = 0; k < K; ++k) {
+          vals.clear();
+          for (std::size_t b = 0; b < B; ++b) {
+            const double v = raw_ld[b * K + k];
+            if (std::isfinite(v)) vals.push_back(v);
+          }
+          alpha[k] = p_cur[lay.off_det_log_weights + k];
+          if (vals.empty() || !std::isfinite(alpha[k])) {
+            all_finite = false;
+            break;
+          }
+          const std::size_t mid = vals.size() / 2;
+          std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+          double hi = vals[mid];
+          if ((vals.size() & 1u) == 0u) {
+            const double lo = *std::max_element(vals.begin(), vals.begin() + mid);
+            med_ld[k] = 0.5 * (lo + hi);
+          } else {
+            med_ld[k] = hi;
+          }
+          const double eff = alpha[k] + med_ld[k];
+          if (eff > max_eff) max_eff = eff;
+        }
+        if (all_finite && std::isfinite(max_eff)) {
+          const double floor = cfg_.optim.det_homeostat_floor;
+          const double rate = cfg_.optim.det_homeostat_rate;
+          const double max_step = cfg_.optim.det_homeostat_max_step;
+          bool any_nudged = false;
+          double max_alpha = -std::numeric_limits<double>::infinity();
+          for (std::size_t k = 0; k < K; ++k) {
+            const double u_k = (alpha[k] + med_ld[k]) - max_eff;
+            if (u_k < floor) {
+              alpha[k] += std::min(max_step, rate * (floor - u_k));
+              any_nudged = true;
+            }
+            if (alpha[k] > max_alpha) max_alpha = alpha[k];
+          }
+          if (any_nudged && std::isfinite(max_alpha)) {
+            theta_.resize(wf_->num_params());
+            wf_->get_params(theta_.data());
+            for (std::size_t k = 0; k < K; ++k) {
+              theta_[lay.off_det_log_weights + k] = alpha[k] - max_alpha;
+            }
+            wf_->set_params(theta_.data());
+            sampler_state_.has_prev_log_psi = false;
+          }
+        }
+      }
+    }
+  }
 
   // Optional second-half evaluation parameter EMA (`optim.ema_decay` in `(0, 1)`):
   if (cfg_.optim.ema_decay > 0.0 && t_ >= cfg_.optim.iterations / 2) {

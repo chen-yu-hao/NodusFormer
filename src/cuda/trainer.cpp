@@ -2782,6 +2782,70 @@ train::TrainStepStats GpuTrainer<T>::step() {
     }
   }
 
+  if (st.finite && !rolled_back && opt_type_ != "none" &&
+      cfg_.optim.det_homeostat_floor < 0.0 &&
+      (cfg_.optim.det_homeostat_stop_step == 0 || t_ < cfg_.optim.det_homeostat_stop_step) &&
+      !spinor_wf_ && cfg_.system.states < 2) {
+    if (auto* nf = dynamic_cast<GpuNodusFormer<T>*>(base_wf_.get())) {
+      const std::size_t K = nf->determinants();
+      if (nf->config().use_det_weights && K > 1) {
+        std::size_t det_w_off = 0;
+        bool found_det_w = false;
+        for (const auto& blk : nf->param_blocks()) {
+          if (blk.name == "det_log_weights" && blk.size == K) {
+            det_w_off = blk.offset;
+            found_det_w = true;
+            break;
+          }
+        }
+        if (found_det_w) {
+          const auto diag = nf->det_diagnostics(ctx_);
+          if (diag.num_walkers > 0 && diag.det_median_logdets.size() == K &&
+              diag.det_log_weights.size() == K) {
+            bool all_finite = true;
+            double max_eff = -std::numeric_limits<double>::infinity();
+            std::vector<double> alpha = diag.det_log_weights;
+            for (std::size_t k = 0; k < K; ++k) {
+              const double mk = diag.det_median_logdets[k];
+              if (!std::isfinite(mk) || !std::isfinite(alpha[k])) {
+                all_finite = false;
+                break;
+              }
+              const double eff = alpha[k] + mk;
+              if (eff > max_eff) max_eff = eff;
+            }
+            if (all_finite && std::isfinite(max_eff)) {
+              const double floor = cfg_.optim.det_homeostat_floor;
+              const double rate = cfg_.optim.det_homeostat_rate;
+              const double max_step = cfg_.optim.det_homeostat_max_step;
+              bool any_nudged = false;
+              double max_alpha = -std::numeric_limits<double>::infinity();
+              for (std::size_t k = 0; k < K; ++k) {
+                const double u_k = (alpha[k] + diag.det_median_logdets[k]) - max_eff;
+                if (u_k < floor) {
+                  alpha[k] += std::min(max_step, rate * (floor - u_k));
+                  any_nudged = true;
+                }
+                if (alpha[k] > max_alpha) max_alpha = alpha[k];
+              }
+              if (any_nudged && std::isfinite(max_alpha)) {
+                std::vector<T> h_alpha(K);
+                for (std::size_t k = 0; k < K; ++k) {
+                  h_alpha[k] = static_cast<T>(alpha[k] - max_alpha);
+                }
+                FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+                    nf->d_params() + det_w_off, h_alpha.data(), K * sizeof(T),
+                    cudaMemcpyHostToDevice, ctx_.stream()));
+                ctx_.synchronize();
+                sampler_state_.invalidate_cache();
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 &&
       t_ >= cfg_.optim.iterations / 2 && P > 0) {
     const bool init_ema = (!ema_initialized_ || d_ema_params_.size() != P);

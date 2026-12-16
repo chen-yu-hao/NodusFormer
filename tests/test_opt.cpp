@@ -1748,12 +1748,44 @@ void test_ekspring_det_weights_controls() {
   cfg.optim.ekspring.lowrank_v_damping_mult = 10.0;
   cfg.optim.ekspring.det_weights_wd = 0.005;
   cfg.apply_cli_override("network.nodusformer.normalize_lowrank_heads=true");
+  cfg.apply_cli_override("network.nodusformer.use_det_weights=true");
+  cfg.apply_cli_override("optim.det_homeostat_floor=-2.0");
+  cfg.apply_cli_override("optim.det_homeostat_rate=0.05");
+  cfg.apply_cli_override("optim.det_homeostat_max_step=0.02");
+  cfg.apply_cli_override("optim.det_homeostat_stop_step=45000");
   REQUIRE_TRUE(cfg.network.nodusformer.normalize_lowrank_heads,
                "normalize_lowrank_heads CLI override must set true");
   cfg.validate();
   const auto cfg_rt = FermiNetConfig::from_json(cfg.to_json());
   REQUIRE_TRUE(cfg_rt.network.nodusformer.normalize_lowrank_heads,
                "normalize_lowrank_heads JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_floor, -2.0, 1.0e-15,
+               "det_homeostat_floor JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_rate, 0.05, 1.0e-15,
+               "det_homeostat_rate JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_max_step, 0.02, 1.0e-15,
+               "det_homeostat_max_step JSON round-trip");
+  REQUIRE_TRUE(cfg_rt.optim.det_homeostat_stop_step == 45000,
+               "det_homeostat_stop_step JSON round-trip");
+  {
+    auto expect_bad = [](const FermiNetConfig& bad, const char* msg) {
+      bool threw = false;
+      try { bad.validate(); } catch (const std::invalid_argument&) { threw = true; }
+      REQUIRE_TRUE(threw, msg);
+    };
+    FermiNetConfig b1 = cfg; b1.optim.det_homeostat_floor = 0.1;
+    expect_bad(b1, "Positive det_homeostat_floor must throw");
+    FermiNetConfig b2 = cfg; b2.optim.det_homeostat_rate = 0.0;
+    expect_bad(b2, "Non-positive det_homeostat_rate must throw");
+    FermiNetConfig b3 = cfg; b3.optim.det_homeostat_max_step = -0.01;
+    expect_bad(b3, "Non-positive det_homeostat_max_step must throw");
+    FermiNetConfig b4 = cfg; b4.optim.det_homeostat_stop_step = -1;
+    expect_bad(b4, "Negative det_homeostat_stop_step must throw");
+    FermiNetConfig b5 = cfg;
+    b5.network.network_type = "nodusformer";
+    b5.network.nodusformer.use_det_weights = false;
+    expect_bad(b5, "det_homeostat_floor < 0 without use_det_weights on NodusFormer must throw");
+  }
   REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_damping_mult, 50.0, 1.0e-15,
                "det_weights_damping_mult JSON round-trip");
   REQUIRE_NEAR(cfg_rt.optim.ekspring.lowrank_v_damping_mult, 10.0, 1.0e-15,

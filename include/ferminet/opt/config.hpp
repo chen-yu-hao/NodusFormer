@@ -362,6 +362,10 @@ struct OptimConfig {
   double det_log_weight_floor = 0.0; ///< `< 0` clamps or softly pulls `alpha_k - max(alpha) >= floor`
   double det_log_weight_pull = 0.0;  ///< `> 0` smooth soft-tail pull rate in `(0, 1]` for `alpha_k < floor` (0 = hard clamp)
   std::int64_t det_log_weight_warmup_steps = 0;  ///< Holds `alpha_k = 0` for `t < warmup` while recentering orbitals
+  double det_homeostat_floor = 0.0;              ///< `< 0` enables smooth alpha-only effective-logdet floor (e.g. `-2.0`; `0` = off)
+  double det_homeostat_rate = 0.05;              ///< Proportional pull rate `gamma > 0` for lagging `u_k < floor`
+  double det_homeostat_max_step = 0.02;          ///< Max per-step `alpha_k` nudge `> 0`
+  std::int64_t det_homeostat_stop_step = 0;      ///< Sunset step (`0` = never stop; `> 0` e.g. `45000` stops before EMA)
 
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   AdamConfig adam{};
