@@ -882,6 +882,7 @@ EkSpringOptimizer::EkSpringOptimizer(EkSpringConfig cfg,
   state_.velocity.assign(num_params, 0.0);
   state_.kfac_diag.assign(num_params, 0.0);
   state_.ekfac_diag_ema.assign(num_params, 0.0);
+  estimator_.set_centered_marginal_mode(cfg_.centered_marginal_kfac);
   if (cfg_.weight_decay_mode == WeightDecayMode::NullspaceAnchor && init_params != nullptr) {
     state_.anchor_params.assign(init_params, init_params + num_params);
   }
@@ -897,6 +898,7 @@ void EkSpringOptimizer::warmup_curvature(std::size_t full_batch_walkers, bool re
     }
     estimator_.update_eigenbases();
     estimator_.extract_kfac_diag(state_.kfac_diag.data());
+    flush_ring();
   }
 }
 
@@ -937,22 +939,14 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   const double lam_t = compute_damping(cfg_.damping, t, 0.0, clipped_variance, &state_.adaptive_var);
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
-  // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup).
-  // Same-optimizer checkpoint restores do not carry Kronecker EMAs / eigenbases, so force a
-  // covariance + eigenbasis refresh whenever the eigenbases are not populated yet.
-  const bool eig_missing = !estimator_.eigenbases_ready();
-  if (kfac_stats_accumulated && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
-    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
-  }
-  if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
-    estimator_.update_eigenbases();
-    estimator_.extract_kfac_diag(state_.kfac_diag.data());
-  }
-
-  // Center subsample Jacobian `O_bar_r` (`[m_tot, P]`):
+  // Center subsample Jacobian `O_bar_r` (`[m_tot, P]`) with exact Bessel `1/sqrt(max(r-1,1))`
+  // when `centered_marginal_kfac == true` (so `tr(K_c) / tr(ekfac_hat) == 1.000000` identically):
+  const bool use_ck = cfg_.centered_marginal_kfac;
   std::vector<double> mu_re(P, 0.0), mu_im(cmplx ? P : 0, 0.0);
   const double inv_r = 1.0 / static_cast<double>(std::max<std::size_t>(r, 1));
-  const double inv_sqrt_r = std::sqrt(inv_r);
+  const double inv_sqrt_r =
+      use_ck ? (1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r > 1 ? (r - 1) : 1, 1))))
+             : std::sqrt(inv_r);
   for (std::size_t i = 0; i < r; ++i) {
     core::linalg::axpy(P, inv_r, O_sub_re.row_ptr(i), mu_re.data());
     if (cmplx) core::linalg::axpy(P, inv_r, O_sub_im.row_ptr(i), mu_im.data());
@@ -968,6 +962,22 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
       double* di = O_bar_r.matrix_view().row_ptr(r + i);
       for (std::size_t j = 0; j < P; ++j) di[j] = inv_sqrt_r * (si[j] - mu_im[j]);
     }
+  }
+
+  // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup & `CK-EKFAC`).
+  const bool eig_missing = !estimator_.eigenbases_ready();
+  if (use_ck) {
+    if (eig_missing || cfg_.should_update_cov(t)) {
+      estimator_.update_ema_from_centered_scores(O_bar_r.matrix_view(), cfg_.cov_ema_decay);
+    }
+  } else if (kfac_stats_accumulated && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
+    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
+  }
+  bool eig_refreshed = false;
+  if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
+    estimator_.update_eigenbases();
+    estimator_.extract_kfac_diag(state_.kfac_diag.data());
+    eig_refreshed = true;
   }
 
   // Project `O_bar_r` into Kronecker eigenbasis `U_proj = O_bar_r * P_k` (`[m_tot, P]`)
@@ -1020,7 +1030,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     m_inv_sqrt[j] = 1.0 / m_sqrt[j];
   }
 
-  // Whitened subsample rows `A_r = U_proj * diag(m_diag^{-1/2})` and `G_w = A_r * A_r^T` (`[m_tot, m_tot]`):
+  // Whitened subsample rows `A_r = U_proj * diag(m_diag^{-1/2})` + optional Geodesic Streaming Fisher Ring:
   core::Tensor<double> A_r({m_tot, P}, false);
   for (std::size_t i = 0; i < m_tot; ++i) {
     const double* sr = U_proj.matrix_view().row_ptr(i);
@@ -1028,9 +1038,74 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     for (std::size_t j = 0; j < P; ++j) dr[j] = sr[j] * m_inv_sqrt[j];
   }
 
-  core::Tensor<double> G_w({m_tot, m_tot}, false);
-  core::linalg::gemm(A_r.matrix_view(), A_r.matrix_view(), G_w.matrix_view(),
-                     1.0, 0.0, core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+  const bool use_ring = (cfg_.ring_slots > 1 && m_tot > 0 && P > 0);
+  std::size_t ring_L = 1;
+  std::size_t ring_s_cur = 0;
+  std::size_t R_act = m_tot;
+  std::vector<double> ring_sw(1, 1.0);
+  core::ConstMatrixView A_act_view = A_r.matrix_view();
+  core::Tensor<double> G_w;
+
+  if (use_ring) {
+    const std::size_t K_cap = cfg_.ring_slots;
+    const bool use_geo_ring = (cfg_.ring_geodesic_sigma_fs > 0.0);
+    const double id_log_thresh = use_geo_ring ? 0.50 : 0.25;
+    const bool flush_now =
+        eig_refreshed ||
+        (t < std::max(cfg_.cov_warmup_steps, 0)) ||
+        (ring_m_tot_ != m_tot) || (ring_P_ != P) ||
+        (ring_len_ > 0 && ring_last_id_w_ > 0.0 &&
+         std::abs(std::log(id_w / ring_last_id_w_)) > id_log_thresh) ||
+        (!use_geo_ring && ring_len_ > 0 && cfg_.ring_reset_fs_norm > 0.0 &&
+         last_step_fs_norm_ > cfg_.ring_reset_fs_norm);
+    if (flush_now) {
+      ring_len_ = 0;
+      ring_next_slot_ = 0;
+      ring_m_tot_ = m_tot;
+      ring_P_ = P;
+      ring_step_fs_sq_.assign(K_cap, 0.0);
+    }
+    const std::size_t R_cap = K_cap * m_tot;
+    if (ring_A_.size() != R_cap * P) ring_A_.assign(R_cap * P, 0.0);
+    if (ring_G_raw_.size() != R_cap * R_cap) ring_G_raw_.assign(R_cap * R_cap, 0.0);
+    if (ring_step_fs_sq_.size() != K_cap) ring_step_fs_sq_.assign(K_cap, 0.0);
+
+    ring_s_cur = ring_next_slot_;
+    ring_L = std::min(ring_len_ + 1, K_cap);
+    R_act = ring_L * m_tot;
+
+    // Copy current whitened slot `A_r` into slot `ring_s_cur` and update incremental raw Gram:
+    std::memcpy(ring_A_.data() + ring_s_cur * m_tot * P, A_r.data(), m_tot * P * sizeof(double));
+    A_act_view = core::ConstMatrixView(ring_A_.data(), R_act, P, P);
+
+    core::Tensor<double> C_cross({m_tot, R_act}, false);
+    core::linalg::gemm(A_r.matrix_view(), A_act_view, C_cross.matrix_view(),
+                       1.0, 0.0, core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+    const std::size_t row0 = ring_s_cur * m_tot;
+    for (std::size_t i = 0; i < m_tot; ++i) {
+      const double* crow = C_cross.matrix_view().row_ptr(i);
+      for (std::size_t j = 0; j < R_act; ++j) {
+        ring_G_raw_[(row0 + i) * R_cap + j] = crow[j];
+        ring_G_raw_[j * R_cap + (row0 + i)] = crow[j];
+      }
+    }
+
+    compute_ring_slot_weights(ring_L, ring_s_cur, K_cap, cfg_.ring_decay,
+                              cfg_.ring_geodesic_sigma_fs, ring_step_fs_sq_, ring_sw);
+    G_w.resize({R_act, R_act}, false);
+    for (std::size_t i = 0; i < R_act; ++i) {
+      const double sw_i = ring_sw[i / m_tot];
+      const double* raw_row = ring_G_raw_.data() + i * R_cap;
+      double* g_row = G_w.matrix_view().row_ptr(i);
+      for (std::size_t j = 0; j < R_act; ++j) {
+        g_row[j] = sw_i * ring_sw[j / m_tot] * raw_row[j];
+      }
+    }
+  } else {
+    G_w.resize({m_tot, m_tot}, false);
+    core::linalg::gemm(A_r.matrix_view(), A_r.matrix_view(), G_w.matrix_view(),
+                       1.0, 0.0, core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kTrans);
+  }
 
   SpdFactor gw_factor = factor_spd_system(G_w.matrix_view(), rho_t, cfg_.solver);
 
@@ -1065,21 +1140,25 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
                                    : (1.0 - mu_t));
   const double s_g = c_gain / rho_t;
 
-  std::vector<double> ar_g(m_tot, 0.0), ar_uprev(m_tot, 0.0), rhs1(m_tot, 0.0), w1(m_tot, 0.0);
-  core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_r.matrix_view(),
+  std::vector<double> ar_g(R_act, 0.0), ar_uprev(R_act, 0.0), rhs1(R_act, 0.0), w1_tilde(R_act, 0.0), w1_weighted(R_act, 0.0);
+  core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_act_view,
                      g_tilde.data(), ar_g.data(), 1.0, 0.0);
   if (t > 0 && (mu_t != 0.0 || cfg_.use_geodesic)) {
-    core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_r.matrix_view(),
+    core::linalg::gemv(core::linalg::Transpose::kNoTrans, A_act_view,
                        u_prev.data(), ar_uprev.data(), 1.0, 0.0);
   }
-  for (std::size_t i = 0; i < m_tot; ++i) {
-    rhs1[i] = s_g * ar_g[i] + mu_t * ar_uprev[i];
+  for (std::size_t i = 0; i < R_act; ++i) {
+    const double sw_i = use_ring ? ring_sw[i / m_tot] : 1.0;
+    rhs1[i] = sw_i * (s_g * ar_g[i] + mu_t * ar_uprev[i]);
   }
-  solve_from_factor(gw_factor, rhs1.data(), w1.data());
+  solve_from_factor(gw_factor, rhs1.data(), w1_tilde.data());
+  for (std::size_t i = 0; i < R_act; ++i) {
+    w1_weighted[i] = (use_ring ? ring_sw[i / m_tot] : 1.0) * w1_tilde[i];
+  }
 
   std::vector<double> art_w1(P, 0.0);
-  core::linalg::gemv(core::linalg::Transpose::kTrans, A_r.matrix_view(),
-                     w1.data(), art_w1.data(), 1.0, 0.0);
+  core::linalg::gemv(core::linalg::Transpose::kTrans, A_act_view,
+                     w1_weighted.data(), art_w1.data(), 1.0, 0.0);
 
   std::vector<double> u_k(P, 0.0);
   std::vector<double> u_unwhitened(P, 0.0);
@@ -1094,8 +1173,8 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   // Trap C: Cosine-annealed `nc_t` + OOS empirical Fubini-Study trust region + decoupled anti-windup:
   const double nc_t = cfg_.norm_anneal.eval(t);
   const double u_norm_sq = core::linalg::dot(P, u_k.data(), u_k.data());
-  // Exact identity `A_r u_k = rho_t w_1`!
-  const double ar_uk_sq = (rho_t * rho_t) * core::linalg::dot(m_tot, w1.data(), w1.data());
+  // Exact identity `A_tilde u_k = rho_t w1_tilde` (`sum_s w_s ||A_s u_k||^2 = rho_t^2 ||w1_tilde||^2`)!
+  const double ar_uk_sq = (rho_t * rho_t) * core::linalg::dot(R_act, w1_tilde.data(), w1_tilde.data());
   const double q_feff = one_m_alpha * u_norm_sq + alpha_t * ar_uk_sq;
 
   double q_metric = 0.0;
@@ -1167,7 +1246,11 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   if (cfg_.use_geodesic && sub_geodesic_eval != nullptr &&
       t >= std::max<std::int64_t>(cfg_.geodesic_warmup_steps, 1) && delta1_feff_norm > 1.0e-30) {
     const double prev_u_sq = core::linalg::dot(P, u_prev.data(), u_prev.data());
-    const double prev_ar_sq = core::linalg::dot(m_tot, ar_uprev.data(), ar_uprev.data());
+    double prev_ar_sq = 0.0;
+    for (std::size_t i = 0; i < R_act; ++i) {
+      const double v = (use_ring ? ring_sw[i / m_tot] : 1.0) * ar_uprev[i];
+      prev_ar_sq += v * v;
+    }
     const double v_prev_feff = std::sqrt(std::max(one_m_alpha * prev_u_sq + alpha_t * prev_ar_sq, 0.0));
 
     if (v_prev_feff > 1.0e-12) {
@@ -1186,24 +1269,29 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
       if (cmplx) {
         for (std::size_t i = 0; i < r; ++i) f2_m_im += inv_r * f2_im[i];
       }
-      std::vector<double> F2_bar(m_tot, 0.0);
+      const double sw_cur = use_ring ? ring_sw[ring_s_cur] : 1.0;
+      const std::size_t cur_off = ring_s_cur * m_tot;
+      std::vector<double> F2_bar(R_act, 0.0);
       for (std::size_t i = 0; i < r; ++i) {
-        F2_bar[i] = inv_sqrt_r * (f2_re[i] - f2_m_re);
-        if (cmplx) F2_bar[r + i] = inv_sqrt_r * (f2_im[i] - f2_m_im);
+        F2_bar[cur_off + i] = sw_cur * inv_sqrt_r * (f2_re[i] - f2_m_re);
+        if (cmplx) F2_bar[cur_off + r + i] = sw_cur * inv_sqrt_r * (f2_im[i] - f2_m_im);
       }
 
-      std::vector<double> c2_vec(m_tot, 0.0);
-      solve_from_factor(gw_factor, F2_bar.data(), c2_vec.data());
+      std::vector<double> c2_tilde(R_act, 0.0), c2_weighted(R_act, 0.0);
+      solve_from_factor(gw_factor, F2_bar.data(), c2_tilde.data());
+      for (std::size_t i = 0; i < R_act; ++i) {
+        c2_weighted[i] = (use_ring ? ring_sw[i / m_tot] : 1.0) * c2_tilde[i];
+      }
 
       std::vector<double> u2(P, 0.0);
-      core::linalg::gemv(core::linalg::Transpose::kTrans, A_r.matrix_view(),
-                         c2_vec.data(), u2.data(), -1.0, 0.0);
+      core::linalg::gemv(core::linalg::Transpose::kTrans, A_act_view,
+                         c2_weighted.data(), u2.data(), -1.0, 0.0);
 
-      std::vector<double> gw_c2(m_tot, 0.0);
+      std::vector<double> gw_c2(R_act, 0.0);
       core::linalg::gemv(core::linalg::Transpose::kNoTrans, G_w.matrix_view(),
-                         c2_vec.data(), gw_c2.data(), 1.0, 0.0);
+                         c2_tilde.data(), gw_c2.data(), 1.0, 0.0);
       const double v2_feff_sq = one_m_alpha * core::linalg::dot(P, u2.data(), u2.data()) +
-                                alpha_t * core::linalg::dot(m_tot, gw_c2.data(), gw_c2.data());
+                                alpha_t * core::linalg::dot(R_act, gw_c2.data(), gw_c2.data());
       const double v2_feff = std::sqrt(std::max(v2_feff_sq, 0.0));
 
       const double geo_scale = std::min(1.0, (cfg_.geodesic_max_ratio * delta1_feff_norm) /
@@ -1262,12 +1350,15 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
             const double u = std::exp(2.0 * d_act_re - max_2dl);
             s1 += u;
             s2 += u * u;
-            const double d_lin_re = scale_1 * (rho_t * w1[i]) * std::sqrt(static_cast<double>(r));
+            const double rho_over_sw = rho_t / std::max(sw_cur, 1.0e-30);
+            const double d_lin_re =
+                scale_1 * (rho_over_sw * w1_tilde[cur_off + i]) * std::sqrt(static_cast<double>(r));
             lin_sq += d_lin_re * d_lin_re;
             def_sq += (d_act_re - d_lin_re) * (d_act_re - d_lin_re);
             if (cmplx) {
               const double d_act_im = (trial_im[i] - base_im[i]) - mean_dim;
-              const double d_lin_im = scale_1 * (rho_t * w1[r + i]) * std::sqrt(static_cast<double>(r));
+              const double d_lin_im =
+                  scale_1 * (rho_over_sw * w1_tilde[cur_off + r + i]) * std::sqrt(static_cast<double>(r));
               lin_sq += d_lin_im * d_lin_im;
               def_sq += (d_act_im - d_lin_im) * (d_act_im - d_lin_im);
             }
@@ -1336,10 +1427,22 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     for (std::size_t j = 0; j < P; ++j) {
       state_.velocity[j] = s_buf * v_raw[j];
     }
+    if (use_ring) {
+      ring_len_ = ring_L;
+      ring_next_slot_ = (ring_s_cur + 1) % cfg_.ring_slots;
+      ring_last_id_w_ = id_w;
+      const double fs_live =
+          (oos_fs_norm > 0.0) ? oos_fs_norm : (eff_lr * s_k * std::sqrt(std::max(ar_uk_sq, 0.0)));
+      last_step_fs_norm_ = fs_live;
+      if (ring_s_cur < ring_step_fs_sq_.size()) {
+        ring_step_fs_sq_[ring_s_cur] = fs_live * fs_live;
+      }
+    }
   } else {
     state_.ekfac_diag_ema = ekfac_ema_backup;
     state_.ekfac_step = ekfac_step_backup;
     state_.adaptive_var = adaptive_var_backup;
+    if (use_ring) flush_ring();
     st.nan_rolled_back = true;
   }
 
@@ -1363,7 +1466,8 @@ OptimizerStepStats EkSpringOptimizer::step_wavefunction(Wavefunction& wf,
       local_energy_re, local_energy_im, B, cmplx,
       cfg_.clip_local_energy, cfg_.clip_from_median, cfg_.center_at_clipped_energy, nullptr);
 
-  const bool update_cov = cfg_.should_update_cov(state_.step) || !estimator_.eigenbases_ready();
+  const bool update_cov =
+      !cfg_.centered_marginal_kfac && (cfg_.should_update_cov(state_.step) || !estimator_.eigenbases_ready());
   if (update_cov) estimator_.begin_batch();
 
   const int nthreads = num_threads > 0 ? num_threads : core::max_threads();

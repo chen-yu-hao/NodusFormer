@@ -419,7 +419,8 @@ struct OptimConfig {
   bool clip_median = false;
   bool center_at_clip = true;
   bool reset_if_nan = false;
-  double ema_decay = 0.0;            ///< Second-half evaluation parameter EMA decay in `(0, 1)` (`0` disables)
+  double ema_decay = 0.0;            ///< Evaluation parameter EMA decay in `(0, 1)` (`0` disables)
+  std::int64_t ema_start_step = -1;  ///< `< 0`: legacy `iterations / 2`; `>= 0`: start EMA at explicit step (`0` = immediate)
   double spin_energy = 0.0;
   int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
 
@@ -541,6 +542,7 @@ void apply_fir_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);
 void apply_ekspring_preset(FermiNetConfig& cfg);
+void apply_ekspring_p1_preset(FermiNetConfig& cfg);
 void apply_modern_sampler_preset(FermiNetConfig& cfg, bool enable_smc = false);
 
 FermiNetConfig make_excited_atom(const std::string& symbol = "C", int num_states = 3);

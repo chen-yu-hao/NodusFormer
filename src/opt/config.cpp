@@ -742,6 +742,34 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     throw std::invalid_argument("optim.ema_decay must be in [0.0, 1.0)");
   }
   {
+    const auto& ec = optim.ekspring;
+    if (!std::isfinite(ec.damping.damping_decay) || ec.damping.damping_decay < 0.0) {
+      throw std::invalid_argument("optim.ekspring.damping_decay must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.damping.damping_delay) || ec.damping.damping_delay <= 0.0) {
+      throw std::invalid_argument("optim.ekspring.damping_delay must be finite and > 0");
+    }
+    if (ec.ring_slots < 1 || ec.ring_slots > 64) {
+      throw std::invalid_argument("optim.ekspring.ring_slots must be in [1, 64]");
+    }
+    if (!std::isfinite(ec.ring_decay) || ec.ring_decay <= 0.0 || ec.ring_decay > 1.0) {
+      throw std::invalid_argument("optim.ekspring.ring_decay must be in (0, 1]");
+    }
+    if (!std::isfinite(ec.ring_geodesic_sigma_fs) || ec.ring_geodesic_sigma_fs < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ring_geodesic_sigma_fs must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.ring_reset_fs_norm) || ec.ring_reset_fs_norm < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ring_reset_fs_norm must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.ring_vram_budget_gib) || ec.ring_vram_budget_gib < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ring_vram_budget_gib must be finite and >= 0");
+    }
+    if (ec.ring_slots > 1 && optim.round2.history_len > 0) {
+      throw std::invalid_argument(
+          "optim.ekspring.ring_slots > 1 cannot be combined with optim.round2.history_len > 0");
+    }
+  }
+  {
     const auto& rb = optim.robust;
     if (!std::isfinite(rb.ps_clip_c_o) || rb.ps_clip_c_o < 0.0 ||
         !std::isfinite(rb.ps_clip_c_e) || rb.ps_clip_c_e < 0.0) {
@@ -1788,6 +1816,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.center_at_clip") cfg.optim.center_at_clip = as_bool();
   else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
   else if (key == "optim.ema_decay") cfg.optim.ema_decay = as_dbl();
+  else if (key == "optim.ema_start_step") cfg.optim.ema_start_step = as_i64();
   else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
   else if (key == "optim.restore_warmup_steps") cfg.optim.restore_warmup_steps = as_int();
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
@@ -1824,10 +1853,19 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.kspring.disjoint_grad") cfg.optim.kspring.disjoint_grad = as_bool();
   else if (key == "optim.kspring.rnc_order") cfg.optim.kspring.rnc.order = as_int();
   else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
+  else if (key == "optim.ekspring.subsample_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "jittered_stratified" || m == "stratified") cfg.optim.ekspring.subsample_mode = SubsampleMode::JitteredStratified;
+    else if (m == "contiguous" || m == "rotating") cfg.optim.ekspring.subsample_mode = SubsampleMode::Contiguous;
+    else throw std::invalid_argument("Unknown optim.ekspring.subsample_mode: " + raw_val);
+  }
   else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
   else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
   else if (key == "optim.ekspring.min_damping") cfg.optim.ekspring.damping.damping_min = as_dbl();
   else if (key == "optim.ekspring.damping_mode") cfg.optim.ekspring.damping.mode = parse_damping_mode(raw_val);
+  else if (key == "optim.ekspring.damping_decay") cfg.optim.ekspring.damping.damping_decay = as_dbl();
+  else if (key == "optim.ekspring.damping_delay") cfg.optim.ekspring.damping.damping_delay = as_dbl();
   else if (key == "optim.ekspring.cov_update_every") cfg.optim.ekspring.cov_update_every = as_int();
   else if (key == "optim.ekspring.eig_update_every") cfg.optim.ekspring.eig_update_every = as_int();
   else if (key == "optim.ekspring.cov_warmup_steps") cfg.optim.ekspring.cov_warmup_steps = as_int();
@@ -1858,6 +1896,12 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
     cfg.optim.ekspring.geodesic_guard.min_ess = en ? 0.85 : 0.0;
     cfg.optim.ekspring.geodesic_guard.max_defect = en ? 0.5 : 0.0;
   }
+  else if (key == "optim.ekspring.centered_marginal_kfac") cfg.optim.ekspring.centered_marginal_kfac = as_bool();
+  else if (key == "optim.ekspring.ring_slots") cfg.optim.ekspring.ring_slots = as_u64();
+  else if (key == "optim.ekspring.ring_decay") cfg.optim.ekspring.ring_decay = as_dbl();
+  else if (key == "optim.ekspring.ring_geodesic_sigma_fs") cfg.optim.ekspring.ring_geodesic_sigma_fs = as_dbl();
+  else if (key == "optim.ekspring.ring_reset_fs_norm") cfg.optim.ekspring.ring_reset_fs_norm = as_dbl();
+  else if (key == "optim.ekspring.ring_vram_budget_gib") cfg.optim.ekspring.ring_vram_budget_gib = as_dbl();
   else if (key == "optim.adam_ekspring.b1") cfg.optim.adam_ekspring.b1 = as_dbl();
   else if (key == "optim.adam_ekspring.b2") cfg.optim.adam_ekspring.b2 = as_dbl();
   else if (key == "optim.adam_ekspring.eps_rel") cfg.optim.adam_ekspring.eps_rel = as_dbl();
@@ -2450,6 +2494,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
     << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
     << ", \"ema_decay\": " << optim.ema_decay
+    << ", \"ema_start_step\": " << optim.ema_start_step
     << ", \"spin_energy\": " << optim.spin_energy
     << ", \"restore_warmup_steps\": " << optim.restore_warmup_steps << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
@@ -2479,9 +2524,14 @@ std::string FermiNetConfig::to_json() const {
     << ", \"disjoint_grad\": " << (optim.kspring.disjoint_grad ? "true" : "false")
     << ", \"rnc_order\": " << optim.kspring.rnc.order << "},\n";
   o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
+    << ", \"subsample_mode\": "
+    << json_escape(optim.ekspring.subsample_mode == SubsampleMode::Contiguous ? "contiguous" : "jittered_stratified")
     << ", \"alpha\": " << optim.ekspring.alpha.alpha
     << ", \"damping\": " << optim.ekspring.damping.damping
     << ", \"min_damping\": " << optim.ekspring.damping.damping_min
+    << ", \"damping_mode\": " << json_escape(damping_mode_str(optim.ekspring.damping.mode))
+    << ", \"damping_decay\": " << optim.ekspring.damping.damping_decay
+    << ", \"damping_delay\": " << optim.ekspring.damping.damping_delay
     << ", \"use_ekfac\": " << (optim.ekspring.use_ekfac ? "true" : "false")
     << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.ekspring.ekfac_mode))
     << ", \"use_pi_damping\": " << (optim.ekspring.use_pi_damping ? "true" : "false")
@@ -2507,7 +2557,13 @@ std::string FermiNetConfig::to_json() const {
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
     << ", \"geodesic_guard\": "
     << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
-         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false") << "},\n";
+         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false")
+    << ", \"centered_marginal_kfac\": " << (optim.ekspring.centered_marginal_kfac ? "true" : "false")
+    << ", \"ring_slots\": " << optim.ekspring.ring_slots
+    << ", \"ring_decay\": " << optim.ekspring.ring_decay
+    << ", \"ring_geodesic_sigma_fs\": " << optim.ekspring.ring_geodesic_sigma_fs
+    << ", \"ring_reset_fs_norm\": " << optim.ekspring.ring_reset_fs_norm
+    << ", \"ring_vram_budget_gib\": " << optim.ekspring.ring_vram_budget_gib << "},\n";
   o << "    \"adam_ekspring\": {\"b1\": " << optim.adam_ekspring.b1
     << ", \"b2\": " << optim.adam_ekspring.b2
     << ", \"eps_rel\": " << optim.adam_ekspring.eps_rel
@@ -3014,6 +3070,43 @@ void apply_kspring_preset(FermiNetConfig& cfg) {
 
 void apply_ekspring_preset(FermiNetConfig& cfg) {
   cfg.optim.optimizer = "ekspring";
+  cfg.sync_subconfigs();
+}
+
+void apply_ekspring_p1_preset(FermiNetConfig& cfg) {
+  cfg.optim.optimizer = "ekspring";
+  cfg.optim.clip_local_energy = 5.0;
+  cfg.optim.clip_median = false;
+  cfg.optim.ema_decay = 0.999;
+  cfg.optim.ema_start_step = 0;
+  cfg.optim.lr = {0.012, 1.0, 100000.0};
+  cfg.optim.robust = RobustOptConfig{};
+  cfg.optim.round2 = Round2OptConfig{};
+  cfg.optim.lifecycle = LifecycleOptConfig{};
+  cfg.mcmc.steps = 5;
+
+  EkSpringConfig ec{};
+  ec.centered_marginal_kfac = true;
+  ec.ekfac_mode = EkfacMode::Raw;
+  ec.use_pi_damping = true;
+  ec.cov_update_every = 5;
+  ec.eig_update_every = 500;
+  ec.cov_warmup_steps = 50;
+  ec.ring_slots = 16;
+  ec.ring_decay = 0.95;
+  ec.ring_geodesic_sigma_fs = 0.10;
+  ec.ring_vram_budget_gib = 6.0;
+  ec.ring_reset_fs_norm = 0.0;
+  ec.subsample_mode = SubsampleMode::Contiguous;
+  ec.momentum_gain_mode = MomentumGainMode::UnitEma;
+  ec.momentum = {0.92, 0.0, 200};
+  ec.alpha = {0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
+  ec.damping = {1.0e-4, DampingMode::Adaptive, 5.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
+  ec.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+  ec.use_oos_trust_region = true;
+  ec.oos_fs_scale = 2.2;
+  ec.use_geodesic = true;
+  cfg.optim.ekspring = ec;
   cfg.sync_subconfigs();
 }
 

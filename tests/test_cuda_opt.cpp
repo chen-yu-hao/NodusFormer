@@ -2000,6 +2000,273 @@ void test_progressive_adam_ekspring_gpu(CudaContext& ctx) {
   std::printf("  [Progressive Adam-EK-SPRING] cold/late auto-gating, damping ramp, FS matching, q_max=0 EK-SPRING v2 parity, state round-trip, NaN rollback (FP64 & FP32) OK\n");
 }
 
+void test_ekspring_p1_centered_ring_gpu(CudaContext& ctx) {
+  // Mixed block layout with P > 512 covering DenseKronecker (+bias), QmcBlockedDense,
+  // ScaleShiftDiagonal, Diagonal, and uncovered params:
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  {
+    ParamBlockMeta b;
+    b.name = "dense_p1";
+    b.kfac_type = ParamBlockType::DenseKronecker;
+    b.offset = off;
+    b.in_dim = 24;
+    b.out_dim = 16;
+    b.size = 400;
+    b.has_bias = true;
+    b.bias_offset = off + 384;
+    b.shape = {24, 16};
+    blocks.push_back(b);
+    off += 400;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "qmc_p1";
+    b.kfac_type = ParamBlockType::QmcBlockedDense;
+    b.offset = off;
+    b.in_dim = 3;
+    b.out_dim = 12;  // 3 * n_orb (n_orb = 4)
+    b.repeat_count = 2;
+    b.size = 72;
+    b.shape = {3, 3, 2, 4};
+    blocks.push_back(b);
+    off += 72;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "scale_p1";
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.offset = off;
+    b.size = 24;
+    blocks.push_back(b);
+    off += 24;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "diag_p1";
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.offset = off;
+    b.size = 20;
+    blocks.push_back(b);
+    off += 20;
+  }
+  const std::size_t P = off + 12;  // 528 (> 512)
+  const std::size_t r = 24;
+  const std::size_t B = 96;
+  const int n_steps = 14;
+
+  EkSpringConfig cfg;
+  cfg.centered_marginal_kfac = true;
+  cfg.ekfac_mode = EkfacMode::Raw;
+  cfg.use_pi_damping = true;
+  cfg.cov_update_every = 2;
+  cfg.eig_update_every = 8;
+  cfg.cov_warmup_steps = 2;
+  cfg.ring_slots = 4;
+  cfg.ring_decay = 0.95;
+  cfg.ring_geodesic_sigma_fs = 0.10;
+  cfg.ring_vram_budget_gib = 6.0;
+  cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+  cfg.momentum = {0.92, 0.0, 6};
+  cfg.alpha = {0.20, AlphaScheduleMode::Fixed, 0.20, 1.0, 10000.0};
+  cfg.damping = {1.0e-4, DampingMode::Adaptive, 5.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
+  cfg.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+  cfg.lr = {0.012, 1.0, 100000.0};
+  cfg.use_oos_trust_region = false;
+  cfg.use_geodesic = false;
+
+  core::PCG64 rng(777888999ULL);
+  std::vector<double> init_p(P, 0.0);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.25);
+
+  std::vector<core::Tensor<double>> Os(n_steps);
+  std::vector<std::vector<double>> gs(n_steps, std::vector<double>(P, 0.0));
+  for (int s = 0; s < n_steps; ++s) {
+    Os[s] = core::Tensor<double>({r, P}, false);
+    rng.fill_normal(Os[s].data(), Os[s].size(), 0.0, 0.35);
+    // Inject large non-zero column mean to prove CK-EKFAC centering on GPU:
+    for (std::size_t j = 0; j < P; ++j) {
+      const double shift = 3.0 * std::sin(0.1 * static_cast<double>(j + s));
+      for (std::size_t i = 0; i < r; ++i) Os[s](i, j) += shift;
+    }
+    rng.fill_normal(gs[s].data(), P, 0.0, 0.15);
+  }
+
+  // CPU FP64 reference:
+  std::vector<double> p_cpu = init_p;
+  EkSpringOptimizer cpu_opt(cfg, blocks, P, p_cpu.data());
+  std::vector<OptimizerStepStats> cpu_stats(n_steps);
+  for (int s = 0; s < n_steps; ++s) {
+    cpu_stats[s] = cpu_opt.step_from_subsample(
+        p_cpu.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false, -10.0, 0.8 + 0.03 * s);
+    REQUIRE_TRUE(!cpu_stats[s].nan_rolled_back && std::isfinite(cpu_stats[s].step_norm),
+                 "CPU P-I step finite");
+  }
+
+  // GPU FP64 Path 2A (packed slabs) & Path 2B (reusable_subsample_scores) exact parity:
+  auto run_gpu_f64 = [&](bool use_path2b) -> std::vector<double> {
+    DeviceBuffer<double> d_p;
+    d_p.upload(init_p.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> gpu_opt(cfg, blocks, P, &ctx, d_p.data());
+    REQUIRE_TRUE(gpu_opt.effective_ring_slots() == 4, "GPU FP64 ring slots == 4");
+    DeviceBuffer<double> d_g(P), d_O(r * P);
+    for (int s = 0; s < n_steps; ++s) {
+      d_g.upload(gs[s].data(), P, ctx.stream());
+      d_O.upload(Os[s].data(), r * P, ctx.stream());
+      EkSpringStepHooks<double> hooks{};
+      if (use_path2b) hooks.reusable_subsample_scores = d_O.matrix_view(r, P);
+      const auto st = gpu_opt.step_from_subsample(
+          ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8 + 0.03 * s,
+          false, {}, 0, {}, {}, hooks);
+      REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm), "GPU FP64 P-I step finite");
+      REQUIRE_TRUE(std::abs(st.step_norm - cpu_stats[s].step_norm) < 1.0e-11,
+                   "GPU FP64 P-I step_norm parity < 1e-11");
+    }
+    return download_as_f64(ctx, d_p);
+  };
+  const auto p_gpu_2a = run_gpu_f64(false);
+  const auto p_gpu_2b = run_gpu_f64(true);
+  const double err_2a = max_abs_diff(p_gpu_2a.data(), p_cpu.data(), P);
+  const double err_2b = max_abs_diff(p_gpu_2b.data(), p_cpu.data(), P);
+  REQUIRE_TRUE(err_2a < 1.0e-11, "GPU FP64 Path 2A P-I param parity < 1e-11");
+  REQUIRE_TRUE(err_2b < 1.0e-11, "GPU FP64 Path 2B P-I param parity < 1e-11");
+
+  // GPU FP32 (BF16 Tensor Core Geodesic Ring) tracking + warmup_curvature_from_scores + NaN rollback:
+  {
+    const auto init_p_f = to_vec_T<float>(init_p);
+    DeviceBuffer<float> d_p;
+    d_p.upload(init_p_f.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<float> gpu_opt_f(cfg, blocks, P, &ctx, d_p.data());
+    REQUIRE_TRUE(gpu_opt_f.effective_ring_slots() == 4, "GPU FP32 BF16 ring slots == 4");
+    DeviceBuffer<float> d_g(P), d_O(r * P);
+    for (int s = 0; s < n_steps; ++s) {
+      const auto g_f = to_vec_T<float>(gs[s]);
+      std::vector<float> o_f(r * P);
+      for (std::size_t i = 0; i < r * P; ++i) o_f[i] = static_cast<float>(Os[s].data()[i]);
+      d_g.upload(g_f.data(), P, ctx.stream());
+      d_O.upload(o_f.data(), r * P, ctx.stream());
+      const auto st = gpu_opt_f.step_from_subsample(
+          ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8 + 0.03 * s);
+      REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm), "GPU FP32 BF16 ring step finite");
+    }
+    const auto p_gpu_f = download_as_f64(ctx, d_p);
+    const double rel_f32 = max_rel_or_abs_diff(p_gpu_f.data(), p_cpu.data(), P);
+    REQUIRE_TRUE(rel_f32 < 5.0e-3, "GPU FP32 BF16 ring tracks CPU FP64 within 5e-3");
+
+    // NaN rollback leaves parameters unchanged and flushes ring safely:
+    std::vector<float> g_nan(P, 0.0f);
+    g_nan[0] = std::numeric_limits<float>::quiet_NaN();
+    d_g.upload(g_nan.data(), P, ctx.stream());
+    const auto st_nan = gpu_opt_f.step_from_subsample(
+        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8);
+    const auto p_after_nan = download_as_f64(ctx, d_p);
+    REQUIRE_TRUE(st_nan.nan_rolled_back && max_abs_diff(p_after_nan.data(), p_gpu_f.data(), P) == 0.0,
+                 "GPU FP32 P-I NaN rollback preserves params");
+
+    // `warmup_curvature_from_scores` refreshes eigenbases cleanly without advancing step_count:
+    const std::int64_t step_before = gpu_opt_f.step_count();
+    gpu_opt_f.warmup_curvature_from_scores(ctx, d_O.matrix_view(r, P), true);
+    REQUIRE_TRUE(gpu_opt_f.step_count() == step_before && gpu_opt_f.curvature().eigenbases_ready(),
+                 "GPU warmup_curvature_from_scores updates eigenbases without advancing step");
+    std::printf("  [EK-SPRING P-I CK-EKFAC + Ring] FP64 Path2A=%.2e Path2B=%.2e | FP32-BF16 rel=%.2e OK\n",
+                err_2a, err_2b, rel_f32);
+  }
+
+  // GPU FP64 Path 2A geodesic acceleration + ring guard parity (`ring_place_geo_rhs_f64_kernel`,
+  // `ekspring_ring_backproj_u2_kernel`, packed lift + nonkron scatter, `rho_over_sw * h_w1_ring`):
+  {
+    struct AnalyticQuadraticCurve final : public RncCurveEvaluator {
+      std::size_t r_w;
+      std::size_t P_w;
+      AnalyticQuadraticCurve(std::size_t rr, std::size_t pp) : r_w(rr), P_w(pp) {}
+      std::size_t num_walkers() const noexcept override { return r_w; }
+      std::size_t num_params() const noexcept override { return P_w; }
+      bool is_complex() const noexcept override { return false; }
+      void eval_log_psi(const double* th, double* re_out, double*) const override {
+        double n2 = 0.0;
+        for (std::size_t j = 0; j < P_w; ++j) n2 += th[j] * th[j];
+        for (std::size_t i = 0; i < r_w; ++i) {
+          re_out[i] = 0.005 * static_cast<double>(i + 1) * n2;
+        }
+      }
+      void eval_d2_log_psi(const double*, const double* v1, const double* v2, double* f2_re,
+                           double*) const override {
+        double dot = 0.0;
+        for (std::size_t j = 0; j < P_w; ++j) dot += v1[j] * v2[j];
+        for (std::size_t i = 0; i < r_w; ++i) {
+          f2_re[i] = 0.01 * static_cast<double>(i + 1) * dot;
+        }
+      }
+      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
+                                 double*) const override {
+        std::fill(f3_re, f3_re + r_w, 0.0);
+      }
+      void eval_weighted_hvp(const double*, const double*, const double*, const double*,
+                             double* out) const override {
+        std::fill(out, out + P_w, 0.0);
+      }
+    };
+
+    EkSpringConfig geo_cfg = cfg;
+    geo_cfg.use_geodesic = true;
+    geo_cfg.geodesic_warmup_steps = 1;
+    geo_cfg.geodesic_guard.min_ess = 0.5;
+    geo_cfg.geodesic_guard.max_defect = 50.0;  // evaluates defect & accepts geodesic accel
+
+    AnalyticQuadraticCurve cpu_curve(r, P);
+    std::vector<double> p_geo_cpu = init_p;
+    EkSpringOptimizer cpu_geo(geo_cfg, blocks, P, p_geo_cpu.data());
+
+    DeviceBuffer<double> d_p_geo;
+    d_p_geo.upload(init_p.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> gpu_geo(geo_cfg, blocks, P, &ctx, d_p_geo.data());
+    DeviceBuffer<double> d_g(P), d_O(r * P);
+
+    EkSpringStepHooks<double> ghooks{};
+    ghooks.sub_multi_fn = [P, r](CudaContext& c, std::size_t npts,
+                                 const double* const* p_list, double* const* lp_list) {
+      std::vector<double> hp(P), hlp(r);
+      for (std::size_t k = 0; k < npts; ++k) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), p_list[k], P * sizeof(double),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double n2 = 0.0;
+        for (std::size_t j = 0; j < P; ++j) n2 += hp[j] * hp[j];
+        for (std::size_t i = 0; i < r; ++i) hlp[i] = 0.005 * static_cast<double>(i + 1) * n2;
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(lp_list[k], hlp.data(), r * sizeof(double),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+
+    double max_def_err = 0.0;
+    int geo_accepted = 0;
+    for (int s = 0; s < 8; ++s) {
+      d_g.upload(gs[s].data(), P, ctx.stream());
+      d_O.upload(Os[s].data(), r * P, ctx.stream());
+      const auto st_c = cpu_geo.step_from_subsample(
+          p_geo_cpu.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false, -10.0,
+          0.8 + 0.03 * s, nullptr, nullptr, &cpu_curve);
+      const auto st_g = gpu_geo.step_from_subsample(
+          ctx, d_p_geo.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8 + 0.03 * s,
+          false, {}, 0, {}, {}, ghooks);
+      REQUIRE_TRUE(!st_g.nan_rolled_back && std::isfinite(st_g.step_norm),
+                   "GPU FP64 P-I geodesic+ring step finite");
+      if (s >= 1) {
+        REQUIRE_TRUE(st_g.rnc.accel_scale > 0.0 && st_g.rnc.backtracks == 0,
+                     "GPU P-I geodesic+ring acceleration must activate & pass guard");
+        max_def_err = std::max(max_def_err, std::abs(st_g.rnc.defect - st_c.rnc.defect));
+        ++geo_accepted;
+      }
+    }
+    const auto p_geo_gpu = download_as_f64(ctx, d_p_geo);
+    const double geo_err = max_abs_diff(p_geo_gpu.data(), p_geo_cpu.data(), P);
+    REQUIRE_TRUE(geo_accepted == 7 && geo_err < 1.0e-6 && max_def_err < 1.0e-6,
+                 "GPU FP64 P-I geodesic+ring params & guard defect parity < 1e-6");
+    std::printf("  [EK-SPRING P-I Geodesic+Ring] FP64 param_err=%.2e | defect_err=%.2e OK\n",
+                geo_err, max_def_err);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2031,6 +2298,9 @@ int main() {
 
   test_progressive_adam_ekspring_gpu(ctx);
   std::printf("[PASS] 6. Universal Progressive FS-Matched Adam-EK-SPRING (auto-gating, damping ramp, EK-SPRING v2 parity, NaN rollback)\n");
+
+  test_ekspring_p1_centered_ring_gpu(ctx);
+  std::printf("[PASS] 7. EK-SPRING P-I (CK-EKFAC + BF16/FP64 Geodesic Ring, Path 2A/2B parity, NaN rollback)\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");

@@ -1843,11 +1843,36 @@ void GpuTrainer<T>::warmup_curvature(int steps) {
   const auto t0 = Clock::now();
   const std::size_t B = cfg_.batch_size;
   if (B == 0) return;
-  FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_weights_.data(), 0, B * sizeof(T), ctx_.stream()));
+  const bool ck_ekspring = (ekspring_ && ekspring_->config().centered_marginal_kfac);
+  if (!ck_ekspring) {
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_weights_.data(), 0, B * sizeof(T), ctx_.stream()));
+  }
+  const std::size_t P = wf_->num_params();
+  const std::size_t D = sample_coord_dim_;
+  const std::size_t r_ck =
+      ck_ekspring ? std::min<std::size_t>(B, std::max<std::size_t>(1, ekspring_->config().subsample_size))
+                  : 0;
   double pm = 0.0;
   for (int s = 0; s < steps; ++s) {
     pm = run_mcmc_step(0xC000000ULL + static_cast<std::uint64_t>(s), /*should_adapt=*/true,
                        /*reuse_cached_psi=*/(s > 0 || sampler_state_.cache_valid));
+    if (ck_ekspring) {
+      const T* d_sub_R_eval = d_R_.data();
+      if (r_ck < B) {
+        const std::size_t offset = (static_cast<std::size_t>(s) * r_ck) % B;
+        std::vector<std::size_t> h_idx(r_ck);
+        for (std::size_t i = 0; i < r_ck; ++i) h_idx[i] = (offset + i) % B;
+        d_sub_idx_.upload(h_idx.data(), r_ck, ctx_.stream());
+        detail::gather_walker_rows_cuda<T>(ctx_, r_ck, D, d_R_.data(), d_sub_idx_.data(),
+                                           d_sub_R_.data());
+        d_sub_R_eval = d_sub_R_.data();
+      }
+      wf_->eval_param_grad_batch(ctx_, r_ck, d_sub_R_eval, nullptr, nullptr, d_sub_O_.data());
+      ekspring_->warmup_curvature_from_scores(
+          ctx_, ConstDeviceMatrixView<T>(d_sub_O_.data(), r_ck, P, P),
+          /*refresh_eigenbases=*/(s + 1 == steps));
+      continue;
+    }
     wf_->eval_param_grad_batch(ctx_, B, d_R_.data(), d_grad_weights_.data(), d_grad_.data(),
                                nullptr, &kfac_stats_);
     const auto kfac_inputs = make_kfac_inputs<T>(kfac_stats_);
@@ -3307,8 +3332,10 @@ train::TrainStepStats GpuTrainer<T>::step() {
         const auto& ecfg = ekspring_->config();
         // Force a covariance batch when eigenbases are missing (same-optimizer checkpoint restore does
         // not serialize Kronecker EMAs), so `update_eigenbases()` never runs on all-zero factors.
-        const bool need_cov = ecfg.should_update_cov(ekspring_->step_count()) ||
-                              !ekspring_->curvature().eigenbases_ready();
+        // Skip `DeviceKfacStats` entirely when `centered_marginal_kfac` builds curvature from `d_sub_O_`.
+        const bool need_cov = !ecfg.centered_marginal_kfac &&
+                              (ecfg.should_update_cov(ekspring_->step_count()) ||
+                               !ekspring_->curvature().eigenbases_ready());
         const std::size_t r = std::min<std::size_t>(B, std::max<std::size_t>(1, ecfg.subsample_size));
         const std::uint64_t base_seed = opts_.seed + static_cast<std::uint64_t>(step_idx);
 
@@ -3947,8 +3974,10 @@ train::TrainStepStats GpuTrainer<T>::step() {
   sgdr_end_step_update(st, rolled_back, step_was_homotopy_deformed);
 
   const std::int64_t ema_start_step =
-      (lcfg.ema_eval_every > 0) ? (std::max<std::int64_t>(landscape_horizon_, 1) / 2)
-                                : (cfg_.optim.iterations / 2);
+      (cfg_.optim.ema_start_step >= 0)
+          ? cfg_.optim.ema_start_step
+          : ((lcfg.ema_eval_every > 0) ? (std::max<std::int64_t>(landscape_horizon_, 1) / 2)
+                                       : (cfg_.optim.iterations / 2));
   if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 &&
       t_ >= ema_start_step && P > 0) {
     const bool init_ema = (!ema_initialized_ || d_ema_params_.size() != P);
@@ -4801,6 +4830,11 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     core::Tensor<double> es({1}, false);
     es[0] = static_cast<double>(st.ekfac_step);
     p.opt_tensors["ekspring_ekfac_step"] = std::move(es);
+    if (ekspring_->config().centered_marginal_kfac) {
+      core::Tensor<double> ckm({1}, false);
+      ckm[0] = 1.0;
+      p.opt_tensors["ekspring_ck_mode"] = std::move(ckm);
+    }
     core::Tensor<double> rm({5}, false);
     rm[0] = st.prime_mu;
     rm[1] = st.last_ms_lambda;
@@ -4942,6 +4976,7 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   if (spring_) spring_->set_round2_state(ferminet::opt::Round2AdaptiveState{});
   if (ekspring_) {
     ekspring_->flush_history();
+    ekspring_->flush_ring();
     ekspring_->set_round2_state(ferminet::opt::Round2AdaptiveState{});
   }
   t_ = r.t_init;
@@ -5018,6 +5053,15 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
       if (auto it = p.opt_tensors.find("ekspring_ekfac_step");
           it != p.opt_tensors.end() && it->second.size() == 1) {
         st.ekfac_step = static_cast<std::int64_t>(it->second[0]);
+      }
+      const bool ck_saved =
+          (p.opt_tensors.find("ekspring_ck_mode") != p.opt_tensors.end() &&
+           p.opt_tensors.at("ekspring_ck_mode").size() == 1 &&
+           p.opt_tensors.at("ekspring_ck_mode")[0] > 0.5);
+      if (ekspring_->config().centered_marginal_kfac != ck_saved) {
+        std::fill(st.kfac_diag.begin(), st.kfac_diag.end(), 0.0);
+        std::fill(st.ekfac_diag_ema.begin(), st.ekfac_diag_ema.end(), 0.0);
+        st.ekfac_step = 0;
       }
       if (auto it = p.opt_tensors.find("robust_meta");
           it != p.opt_tensors.end() && it->second.size() >= 5) {

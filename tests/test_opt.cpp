@@ -1738,6 +1738,277 @@ void test_npy_and_npz_hardening() {
                "JSON escape round-trip preserves control chars & UTF-8");
 }
 
+void test_ekspring_p1_centered_ring() {
+  // 1. Preset contract + JSON round-trip + validation bounds:
+  FermiNetConfig cfg = presets::make_ch4();
+  cfg.apply_cli_override("optim.round2.history_len=4");
+  cfg.apply_cli_override("optim.robust.ps_clip=true");
+  presets::apply_ekspring_p1_preset(cfg);
+  cfg.validate();
+
+  REQUIRE_TRUE(cfg.optim.optimizer == "ekspring", "P-I preset optimizer == ekspring");
+  REQUIRE_NEAR(cfg.optim.ema_decay, 0.999, 1.0e-15, "P-I ema_decay");
+  REQUIRE_TRUE(cfg.optim.ema_start_step == 0, "P-I ema_start_step == 0");
+  REQUIRE_NEAR(cfg.optim.lr.rate, 0.012, 1.0e-15, "P-I lr.rate");
+  REQUIRE_NEAR(cfg.optim.lr.decay, 1.0, 1.0e-15, "P-I lr.decay");
+  REQUIRE_NEAR(cfg.optim.lr.delay, 100000.0, 1.0e-15, "P-I lr.delay");
+  REQUIRE_TRUE(cfg.mcmc.steps == 5, "P-I mcmc.steps == 5");
+  REQUIRE_TRUE(cfg.optim.round2.history_len == 0 && !cfg.optim.robust.ps_clip &&
+                   !cfg.optim.lifecycle.enabled,
+               "P-I preset clears round2/robust/lifecycle overrides");
+
+  const auto& ec = cfg.optim.ekspring;
+  REQUIRE_TRUE(ec.centered_marginal_kfac && ec.ekfac_mode == EkfacMode::Raw && ec.use_pi_damping,
+               "P-I CK-EKFAC flags");
+  REQUIRE_TRUE(ec.cov_update_every == 5 && ec.eig_update_every == 500 && ec.cov_warmup_steps == 50,
+               "P-I curvature cadence");
+  REQUIRE_TRUE(ec.ring_slots == 16 && ec.subsample_mode == SubsampleMode::Contiguous &&
+                   ec.momentum_gain_mode == MomentumGainMode::UnitEma,
+               "P-I ring/subsample/momentum_gain_mode");
+  REQUIRE_NEAR(ec.ring_decay, 0.95, 1.0e-15, "P-I ring_decay");
+  REQUIRE_NEAR(ec.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "P-I ring_geodesic_sigma_fs");
+  REQUIRE_NEAR(ec.ring_vram_budget_gib, 6.0, 1.0e-15, "P-I ring_vram_budget_gib");
+  REQUIRE_NEAR(ec.damping.damping, 1.0e-4, 1.0e-15, "P-I damping");
+  REQUIRE_NEAR(ec.damping.damping_min, 5.0e-5, 1.0e-15, "P-I damping_min");
+  REQUIRE_NEAR(ec.damping.damping_decay, 1.5, 1.0e-15, "P-I damping_decay");
+  REQUIRE_NEAR(ec.damping.damping_delay, 10000.0, 1.0e-15, "P-I damping_delay");
+  REQUIRE_TRUE(ec.damping.mode == DampingMode::Adaptive && ec.use_oos_trust_region && ec.use_geodesic,
+               "P-I damping mode / OOS / geodesic");
+
+  const FermiNetConfig rt = FermiNetConfig::from_json(cfg.to_json());
+  rt.validate();
+  REQUIRE_TRUE(rt.optim.ema_start_step == 0 && rt.optim.ekspring.centered_marginal_kfac &&
+                   rt.optim.ekspring.ring_slots == 16 &&
+                   rt.optim.ekspring.subsample_mode == SubsampleMode::Contiguous &&
+                   rt.optim.ekspring.damping.mode == DampingMode::Adaptive,
+               "P-I JSON round-trip flags");
+  REQUIRE_NEAR(rt.optim.ekspring.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "P-I JSON round-trip sigma_fs");
+  REQUIRE_NEAR(rt.optim.ekspring.damping.damping_decay, 1.5, 1.0e-15, "P-I JSON round-trip damping_decay");
+  REQUIRE_NEAR(rt.optim.ekspring.damping.damping_delay, 10000.0, 1.0e-15, "P-I JSON round-trip damping_delay");
+
+  // Validation guards:
+  auto expect_invalid = [&](const std::string& ov, const char* msg) {
+    FermiNetConfig bad = cfg;
+    bool threw = false;
+    try {
+      bad.apply_cli_override(ov);
+      bad.validate();
+    } catch (...) {
+      threw = true;
+    }
+    REQUIRE_TRUE(threw, msg);
+  };
+  expect_invalid("optim.ekspring.ring_slots=0", "ring_slots=0 must throw");
+  expect_invalid("optim.ekspring.ring_slots=65", "ring_slots=65 must throw");
+  expect_invalid("optim.ekspring.ring_decay=0.0", "ring_decay=0 must throw");
+  expect_invalid("optim.ekspring.ring_geodesic_sigma_fs=-0.1", "negative sigma_fs must throw");
+  expect_invalid("optim.round2.history_len=4", "ring_slots>1 + round2.history_len>0 must throw");
+
+  // 2. Auto-VRAM cap + `should_update_eig` gating + geodesic slot weight normalization:
+  REQUIRE_TRUE(compute_capped_ring_slots(16, 128, 1000000, 2, 6.0, 20ULL << 30) == 16,
+               "VRAM cap preserves K=16 under 6 GiB budget");
+  const std::size_t capped = compute_capped_ring_slots(16, 128, 1000000, 2, 0.5, 20ULL << 30);
+  REQUIRE_TRUE(capped >= 1 && capped < 16, "VRAM cap shrinks K when budget is tight");
+
+  EkSpringConfig leg_ec{};
+  leg_ec.eig_update_every = 500;
+  REQUIRE_TRUE(!leg_ec.should_update_eig(32) && !leg_ec.should_update_eig(64) &&
+                   !leg_ec.should_update_eig(128),
+               "Legacy should_update_eig unchanged at {32,64,128}");
+  REQUIRE_TRUE(ec.should_update_eig(32) && ec.should_update_eig(64) && ec.should_update_eig(128),
+               "CK-EKFAC should_update_eig fires at {32,64,128}");
+
+  std::vector<double> sw;
+  std::vector<double> fs_sq = {0.01, 0.04, 0.09, 0.02};
+  compute_ring_slot_weights(4, 2, 4, 0.95, 0.10, fs_sq, sw);
+  double sw_sum_sq = 0.0;
+  for (double w : sw) sw_sum_sq += w * w;
+  REQUIRE_NEAR(sw_sum_sq, 1.0, 1.0e-14, "Ring slot weights sum(w_s^2) == 1.0");
+  REQUIRE_TRUE(sw[2] > sw[1] && sw[1] > sw[0], "Ring slot weights monotonically favor newer slots");
+
+  // 3. Exact `CK-EKFAC` trace identity (`tr(K_c) / tr(ekfac_hat) == 1.0`) + shift invariance + sign-flip + NaN rollback:
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  {
+    ParamBlockMeta b;
+    b.name = "dense0";
+    b.kfac_type = ParamBlockType::DenseKronecker;
+    b.offset = off;
+    b.in_dim = 6;
+    b.out_dim = 5;
+    b.size = 35;
+    b.has_bias = true;
+    b.bias_offset = off + 30;
+    b.shape = {6, 5};
+    blocks.push_back(b);
+    off += 35;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "qmc0";
+    b.kfac_type = ParamBlockType::QmcBlockedDense;
+    b.offset = off;
+    b.in_dim = 3;
+    b.out_dim = 6;  // 3 * n_orb (n_orb = 2)
+    b.repeat_count = 2;
+    b.size = 36;
+    b.shape = {3, 3, 2, 2};
+    blocks.push_back(b);
+    off += 36;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "scale0";
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.offset = off;
+    b.size = 8;
+    blocks.push_back(b);
+    off += 8;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "diag0";
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.offset = off;
+    b.size = 7;
+    blocks.push_back(b);
+    off += 7;
+  }
+  const std::size_t P = off + 5;  // +5 uncovered params
+  const std::size_t r = 16;
+  const std::size_t B = 64;
+
+  core::PCG64 rng(20261216ULL);
+  core::Tensor<double> O_raw({r, P}, false);
+  rng.fill_normal(O_raw.data(), O_raw.size(), 0.0, 0.4);
+  std::vector<double> col_shift(P, 0.0);
+  for (std::size_t j = 0; j < P; ++j) col_shift[j] = 10.0 * rng.normal();
+  core::Tensor<double> O_shifted({r, P}, false);
+  for (std::size_t i = 0; i < r; ++i) {
+    for (std::size_t j = 0; j < P; ++j) {
+      O_shifted(i, j) = O_raw(i, j) + col_shift[j];
+    }
+  }
+
+  // Exact trace identity on single batch (`cov_ema_decay = 0.0` -> `C_A, C_G` exact sample marginals):
+  {
+    core::Tensor<double> O_bar({r, P}, false);
+    const double inv_r = 1.0 / static_cast<double>(r);
+    const double inv_sqrt_rm1 = 1.0 / std::sqrt(static_cast<double>(r - 1));
+    for (std::size_t j = 0; j < P; ++j) {
+      double mu = 0.0;
+      for (std::size_t i = 0; i < r; ++i) mu += O_raw(i, j);
+      mu *= inv_r;
+      for (std::size_t i = 0; i < r; ++i) O_bar(i, j) = (O_raw(i, j) - mu) * inv_sqrt_rm1;
+    }
+    KfacCurvatureEstimator est(blocks, P);
+    est.set_centered_marginal_mode(true);
+    est.update_ema_from_centered_scores(O_bar.matrix_view(), 0.0);
+    est.update_eigenbases();
+    std::vector<double> kfac_diag(P, 0.0);
+    est.extract_kfac_diag(kfac_diag.data());
+    core::Tensor<double> U_eig({r, P}, false);
+    est.project_batch_to_eigenbasis(O_bar.matrix_view(), U_eig.matrix_view());
+    std::vector<double> ekfac_hat(P, 0.0);
+    for (std::size_t j = 0; j < P; ++j) {
+      double s2 = 0.0;
+      for (std::size_t i = 0; i < r; ++i) s2 += U_eig(i, j) * U_eig(i, j);
+      ekfac_hat[j] = s2;
+    }
+    for (const auto& b : blocks) {
+      double tr_k = 0.0, tr_e = 0.0;
+      if (b.kfac_type == ParamBlockType::DenseKronecker ||
+          b.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+        const std::size_t w_sz = b.in_dim * b.out_dim;
+        for (std::size_t k = 0; k < w_sz; ++k) {
+          tr_k += kfac_diag[b.offset + k];
+          tr_e += ekfac_hat[b.offset + k];
+        }
+        if (b.has_bias) {
+          for (std::size_t k = 0; k < b.out_dim; ++k) {
+            tr_k += kfac_diag[b.bias_offset + k];
+            tr_e += ekfac_hat[b.bias_offset + k];
+          }
+        }
+      } else {
+        for (std::size_t k = 0; k < b.size; ++k) {
+          tr_k += kfac_diag[b.offset + k];
+          tr_e += ekfac_hat[b.offset + k];
+        }
+      }
+      REQUIRE_NEAR(tr_k / tr_e, 1.0, 1.0e-12, "CK-EKFAC exact trace ratio tr(K_c)/tr(ekfac_hat) == 1.0");
+    }
+  }
+
+  // Multi-step shift invariance (`O -> O + c`), sign-flip invariance, & NaN rollback with Geodesic Ring:
+  EkSpringConfig p1_cfg;
+  p1_cfg.centered_marginal_kfac = true;
+  p1_cfg.ekfac_mode = EkfacMode::Raw;
+  p1_cfg.use_pi_damping = true;
+  p1_cfg.cov_update_every = 2;
+  p1_cfg.eig_update_every = 5;
+  p1_cfg.cov_warmup_steps = 2;
+  p1_cfg.ring_slots = 4;
+  p1_cfg.ring_decay = 0.95;
+  p1_cfg.ring_geodesic_sigma_fs = 0.10;
+  p1_cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+  p1_cfg.momentum = {0.92, 0.0, 4};
+  p1_cfg.alpha = {0.20, AlphaScheduleMode::Fixed, 0.20, 1.0, 10000.0};
+  p1_cfg.damping = {1.0e-4, DampingMode::Adaptive, 5.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
+  p1_cfg.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+  p1_cfg.lr = {0.012, 1.0, 100000.0};
+  p1_cfg.use_oos_trust_region = false;
+  p1_cfg.use_geodesic = false;
+
+  std::vector<double> p_init(P, 0.0);
+  rng.fill_normal(p_init.data(), P, 0.0, 0.2);
+  std::vector<double> p_a = p_init, p_b = p_init, p_c = p_init;
+  EkSpringOptimizer opt_a(p1_cfg, blocks, P, p_a.data());
+  EkSpringOptimizer opt_b(p1_cfg, blocks, P, p_b.data());
+  EkSpringOptimizer opt_c(p1_cfg, blocks, P, p_c.data());
+
+  for (int s = 0; s < 8; ++s) {
+    core::Tensor<double> O_s({r, P}, false), O_sh({r, P}, false);
+    rng.fill_normal(O_s.data(), O_s.size(), 0.0, 0.3);
+    for (std::size_t i = 0; i < r; ++i) {
+      for (std::size_t j = 0; j < P; ++j) O_sh(i, j) = O_s(i, j) + col_shift[j];
+    }
+    std::vector<double> g(P, 0.0);
+    rng.fill_normal(g.data(), P, 0.0, 0.1);
+    const double var = 0.5 + 0.05 * s;
+
+    opt_a.step_from_subsample(p_a.data(), g.data(), O_s.matrix_view(), {}, B, false, -5.0, var);
+    opt_b.step_from_subsample(p_b.data(), g.data(), O_sh.matrix_view(), {}, B, false, -5.0, var);
+    opt_c.step_from_subsample(p_c.data(), g.data(), O_s.matrix_view(), {}, B, false, -5.0, var);
+
+    if (s == 0) {
+      // Flip eigenvector signs during warmup (t=1 < cov_warmup_steps=2 auto-flushes both rings,
+      // then s=1..4 accumulate L=1..4 slots in opposite-sign eigenbases!):
+      opt_c.estimator().flip_eigenbasis_signs_for_test(0, 0xCAFEBABEULL);
+      opt_c.estimator().flip_eigenbasis_signs_for_test(1, 0x12345678ULL);
+    }
+    REQUIRE_TRUE(max_abs_diff(p_a.data(), p_b.data(), P) < 1.0e-11,
+                 "CK-EKFAC + Ring must be shift-invariant under O -> O + c");
+    REQUIRE_TRUE(max_abs_diff(p_a.data(), p_c.data(), P) < 1.0e-12,
+                 "CK-EKFAC + Ring must be invariant under +/-1 eigenvector sign flips");
+  }
+
+  // NaN rollback leaves parameters unchanged and flushes ring safely:
+  std::vector<double> p_before_nan = p_a;
+  std::vector<double> g_nan(P, 0.0);
+  g_nan[0] = std::numeric_limits<double>::quiet_NaN();
+  const auto st_nan = opt_a.step_from_subsample(
+      p_a.data(), g_nan.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
+  REQUIRE_TRUE(st_nan.nan_rolled_back && max_abs_diff(p_a.data(), p_before_nan.data(), P) == 0.0,
+               "CK-EKFAC + Ring NaN rollback preserves params");
+  // Next valid step after rollback must succeed cleanly:
+  std::vector<double> g_ok(P, 0.05);
+  const auto st_after = opt_a.step_from_subsample(
+      p_a.data(), g_ok.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
+  REQUIRE_TRUE(!st_after.nan_rolled_back && std::isfinite(st_after.step_norm),
+               "CK-EKFAC + Ring recovers cleanly after NaN rollback");
+}
+
 }  // namespace
 
 int main() {
@@ -1762,7 +2033,8 @@ int main() {
   std::printf("[PASS] 6. K-SPRING exact r x r Woodbury & disjoint_grad (< 1e-12 vs dense P x P)\n");
 
   test_ekspring_traps_and_sign_invariance();
-  std::printf("[PASS] 7. EK-SPRING Traps A/B/C, +/-1 eigenbasis sign-flip invariance & geodesic\n");
+  test_ekspring_p1_centered_ring();
+  std::printf("[PASS] 7. EK-SPRING Traps A/B/C, sign-flip, CK-EKFAC & Geodesic Ring P-I\n");
 
   test_config_checkpoint_and_stats();
   test_npy_and_npz_hardening();

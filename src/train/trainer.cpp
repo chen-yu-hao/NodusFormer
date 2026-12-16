@@ -1500,15 +1500,55 @@ void Trainer::warmup_curvature(int steps) {
       optb_->kfac ? &optb_->kfac->estimator()
                   : (optb_->kspring ? &optb_->kspring->estimator()
                                     : &optb_->ekspring->estimator());
+  const bool ck_ekspring = optb_->ekspring && cfg_.optim.ekspring.centered_marginal_kfac;
   std::vector<double> dummy_re(P, 0.0), dummy_im(cmplx ? P : 0, 0.0);
   double pm = 0.0;
   for (int s = 0; s < steps; ++s) {
     pm = run_mcmc(0xC000000ULL + static_cast<std::uint64_t>(s), nullptr);
-    est->begin_batch();
-    core::Arena arena;
     const core::ConstMatrixView W = walkers_.matrix_view();
     // Multi-state `opt_wf_` consumes `S * ne` rows per walker (cf. `Trainer::benchmark`).
     const std::size_t rows = W.cols() / nd;
+    if (ck_ekspring) {
+      const std::size_t r =
+          std::min<std::size_t>(B, std::max<std::size_t>(1, cfg_.optim.ekspring.subsample_size));
+      const std::size_t m_tot = cmplx ? (2 * r) : r;
+      const std::size_t offset = (static_cast<std::size_t>(s) * r) % B;
+      core::Tensor<double> O_bar({m_tot, P}, false);
+      std::vector<double> mu_re(P, 0.0), mu_im(cmplx ? P : 0, 0.0);
+      core::Arena arena;
+      for (std::size_t i = 0; i < r; ++i) {
+        arena.reset();
+        const std::size_t w = (offset + i) % B;
+        core::ConstMatrixView R_w(W.row_ptr(w), rows, nd);
+        double* dst_re = O_bar.matrix_view().row_ptr(i);
+        double* dst_im = cmplx ? O_bar.matrix_view().row_ptr(r + i) : nullptr;
+        opt_wf_->eval_param_grad(R_w, dst_re, dst_im, arena, nullptr);
+        for (std::size_t j = 0; j < P; ++j) mu_re[j] += dst_re[j];
+        if (cmplx) {
+          for (std::size_t j = 0; j < P; ++j) mu_im[j] += dst_im[j];
+        }
+      }
+      const double inv_r = 1.0 / static_cast<double>(r);
+      const double inv_sqrt_rm1 =
+          1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r > 1 ? (r - 1) : 1, 1)));
+      for (std::size_t j = 0; j < P; ++j) mu_re[j] *= inv_r;
+      if (cmplx) {
+        for (std::size_t j = 0; j < P; ++j) mu_im[j] *= inv_r;
+      }
+      for (std::size_t i = 0; i < r; ++i) {
+        double* dst_re = O_bar.matrix_view().row_ptr(i);
+        for (std::size_t j = 0; j < P; ++j) dst_re[j] = (dst_re[j] - mu_re[j]) * inv_sqrt_rm1;
+        if (cmplx) {
+          double* dst_im = O_bar.matrix_view().row_ptr(r + i);
+          for (std::size_t j = 0; j < P; ++j) dst_im[j] = (dst_im[j] - mu_im[j]) * inv_sqrt_rm1;
+        }
+      }
+      est->update_ema_from_centered_scores(O_bar.matrix_view(), cfg_.optim.ekspring.cov_ema_decay);
+      optb_->ekspring->warmup_curvature(0, /*refresh_eigenbases=*/(s + 1 == steps));
+      continue;
+    }
+    est->begin_batch();
+    core::Arena arena;
     for (std::size_t w = 0; w < B; ++w) {
       arena.reset();
       core::ConstMatrixView R_w(W.row_ptr(w), rows, nd);
@@ -2273,8 +2313,10 @@ TrainStepStats Trainer::step() {
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
 
-  // Optional second-half evaluation parameter EMA (`optim.ema_decay` in `(0, 1)`):
-  if (cfg_.optim.ema_decay > 0.0 && t_ >= cfg_.optim.iterations / 2) {
+  // Optional evaluation parameter EMA (`optim.ema_decay` in `(0, 1)`, starting at `ema_start_step`):
+  const std::int64_t ema_start_step =
+      (cfg_.optim.ema_start_step >= 0) ? cfg_.optim.ema_start_step : (cfg_.optim.iterations / 2);
+  if (cfg_.optim.ema_decay > 0.0 && t_ >= ema_start_step) {
     const std::size_t P = wf_->num_params();
     wf_->get_params(theta_.data());
     if (!ema_initialized_ || ema_params_.size() != P) {
@@ -2573,7 +2615,19 @@ opt::CheckpointPayload Trainer::make_checkpoint_payload() const {
       put("spring_diag", optb_->spring->state().diag_fisher_ema);
     }
     if (optb_->kspring) put("kspring_velocity", optb_->kspring->state().velocity);
-    if (optb_->ekspring) put("ekspring_velocity", optb_->ekspring->state().velocity);
+    if (optb_->ekspring) {
+      put("ekspring_velocity", optb_->ekspring->state().velocity);
+      put("ekspring_kfac_diag", optb_->ekspring->state().kfac_diag);
+      put("ekspring_diag_ema", optb_->ekspring->state().ekfac_diag_ema);
+      core::Tensor<double> es({1}, false);
+      es[0] = static_cast<double>(optb_->ekspring->state().ekfac_step);
+      p.opt_tensors["ekspring_ekfac_step"] = std::move(es);
+      if (optb_->ekspring->config().centered_marginal_kfac) {
+        core::Tensor<double> ckm({1}, false);
+        ckm[0] = 1.0;
+        p.opt_tensors["ekspring_ck_mode"] = std::move(ckm);
+      }
+    }
     core::Tensor<double> sc({1}, false);
     sc[0] = static_cast<double>(t_);
     p.opt_tensors["opt_step"] = std::move(sc);
@@ -2622,6 +2676,9 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
   has_good_snapshot_ = false;
   last_good_step_ = -1;
   good_var_ema_ = 0.0;
+  if (optb_->ekspring) {
+    optb_->ekspring->flush_ring();
+  }
   t_ = r.t_init;
   if (r.opt_state_compatible) {
     auto get = [&p](const std::string& name, std::vector<double>& dst) {
@@ -2643,7 +2700,27 @@ bool Trainer::restore_checkpoint(const std::string& npz_path) {
       optb_->spring->state().step = opt_step;
     }
     if (optb_->kspring) { get("kspring_velocity", optb_->kspring->state().velocity); optb_->kspring->state().step = opt_step; }
-    if (optb_->ekspring) { get("ekspring_velocity", optb_->ekspring->state().velocity); optb_->ekspring->state().step = opt_step; }
+    if (optb_->ekspring) {
+      auto& st = optb_->ekspring->state();
+      get("ekspring_velocity", st.velocity);
+      get("ekspring_kfac_diag", st.kfac_diag);
+      get("ekspring_diag_ema", st.ekfac_diag_ema);
+      if (auto it = p.opt_tensors.find("ekspring_ekfac_step");
+          it != p.opt_tensors.end() && it->second.size() == 1) {
+        st.ekfac_step = static_cast<std::int64_t>(it->second[0]);
+      }
+      const bool ck_saved =
+          (p.opt_tensors.find("ekspring_ck_mode") != p.opt_tensors.end() &&
+           p.opt_tensors.at("ekspring_ck_mode").size() == 1 &&
+           p.opt_tensors.at("ekspring_ck_mode")[0] > 0.5);
+      if (optb_->ekspring->config().centered_marginal_kfac != ck_saved) {
+        std::fill(st.kfac_diag.begin(), st.kfac_diag.end(), 0.0);
+        std::fill(st.ekfac_diag_ema.begin(), st.ekfac_diag_ema.end(), 0.0);
+        st.ekfac_step = 0;
+      }
+      st.step = opt_step;
+      optb_->ekspring->flush_ring();
+    }
   }
   const bool has_kfac_curv =
       (!spinor_wf_) && optb_ && (optb_->kfac || optb_->kspring || optb_->ekspring);

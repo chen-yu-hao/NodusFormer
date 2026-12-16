@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 #include <vector>
 
 #include "ferminet/cuda/blas.hpp"
@@ -270,6 +271,18 @@ class GpuKfacOptimizer {
                   const std::vector<GpuKfacBlockInput<T>>& block_inputs,
                   double cov_ema_decay);
 
+  /// Toggle exact Centered Kronecker-Marginal EKFAC (`CK-EKFAC`) mode on GPU:
+  /// sets descriptor `scale = 1.0`, extracts `(s_a * s_g) / tr(C_A)`, and computes centered
+  /// minimum-trace pi-damping (`pi_c = sqrt(d_g / d_a)` with `1 / tr(C_A)` normalization).
+  void set_centered_marginal_mode(CudaContext& ctx, bool enabled);
+  bool centered_marginal_mode() const noexcept { return centered_marginal_mode_; }
+
+  /// Update `(d_ema_a, d_ema_g, d_ema_diag)` directly from raw subsample scores `d_O_sub_r_x_p`
+  /// using exact Bessel-corrected centering `A_{m,j} = (O_{m,j} - O_mean_j) / sqrt(max(r - 1, 1))`.
+  void update_ema_from_centered_scores(CudaContext& ctx,
+                                       ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                       double cov_ema_decay);
+
   /// Update curvature inverses explicitly (useful for inspection / testing).
   void update_inverses(CudaContext& ctx, double identity_weight);
 
@@ -462,6 +475,7 @@ class GpuKfacOptimizer {
   bool initialized_ = false;
   bool inverses_ready_ = false;
   bool eigenbases_ready_ = false;
+  bool centered_marginal_mode_ = false;
   double last_identity_weight_ = 1.0e-3;
 
   std::vector<BlockStateGpu> states_;
@@ -1073,6 +1087,8 @@ class GpuEkSpringOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
+  void flush_ring() noexcept;
+  std::size_t effective_ring_slots() const noexcept { return eff_ring_slots_; }
   void reset_velocity(CudaContext& ctx);
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
@@ -1080,6 +1096,11 @@ class GpuEkSpringOptimizer {
   void warmup_curvature(CudaContext& ctx,
                         const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
                         bool refresh_eigenbases);
+
+  /// Frozen-parameter curvature EMA warmup directly from raw subsample scores (`CK-EKFAC` mode).
+  void warmup_curvature_from_scores(CudaContext& ctx,
+                                    ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                    bool refresh_eigenbases);
 
   /// Universal Progressive Fubini-Study-Matched `Adam-EK-SPRING` step (`optim.optimizer = "adam_ekspring"`):
   /// automatically blends from exact EK-SPRING v2 Kaczmarz natural gradient in early high-SNR descent
@@ -1223,10 +1244,25 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
 
-  // Persistent `[r, r]` FP64 SPD factorization buffers (zero per-step `cudaMalloc`/`cudaFree`!):
+  // Persistent `[R, R]` FP64 SPD factorization buffers (zero per-step `cudaMalloc`/`cudaFree`!):
   DeviceBuffer<double> d_gw_sym_;
   DeviceBuffer<double> d_gw_factor_;
   DeviceBuffer<double> d_gw_eigs_;
+
+  // Multi-step whitened geodesic ring buffer (BF16 `__nv_bfloat16` bits for `T=float`, FP64 for `T=double`):
+  using RingElemT = std::conditional_t<std::is_same_v<T, float>, std::uint16_t, double>;
+  DeviceBuffer<RingElemT> d_ring_A_;          ///< `[K * r, ring_ld_]` row-major contiguous ring
+  DeviceBuffer<double> d_ring_G_raw_;         ///< `[K * r, K * r]` persistent raw FP64 Gram
+  std::size_t ring_len_ = 0;
+  std::size_t ring_next_slot_ = 0;
+  std::size_t ring_r_ = 0;
+  std::size_t ring_P_ = 0;
+  std::size_t ring_ld_ = 0;
+  std::size_t eff_ring_slots_ = 1;
+  bool ring_packed_ = false;
+  double ring_last_id_w_ = -1.0;
+  double last_step_fs_norm_ = 0.0;
+  std::vector<double> ring_step_fs_sq_;
 
   // Universal Progressive FS-Matched Adam-EK-SPRING state (`optim.optimizer = "adam_ekspring"`):
   std::int64_t prog_adam_step_ = 0;

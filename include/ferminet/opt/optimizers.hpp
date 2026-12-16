@@ -427,6 +427,14 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   /// factors with `cov_ema_decay` (`ema_old = cov_ema_decay`, `ema_new = 1.0`).
   void finalize_batch_and_update_ema(std::size_t num_walkers, double cov_ema_decay);
 
+  /// Enable/disable exact centered marginal Kronecker curvature (`CK-EKFAC`).
+  void set_centered_marginal_mode(bool enabled) noexcept { centered_marginal_mode_ = enabled; }
+  bool centered_marginal_mode() const noexcept { return centered_marginal_mode_; }
+
+  /// Update centered marginal Kronecker factors `(C_A, C_G)` and diagonal EMA directly from
+  /// already-centered and Bessel-scaled subsample scores `A_centered` (`[M, P]`).
+  void update_ema_from_centered_scores(core::ConstMatrixView A_centered, double cov_ema_decay);
+
   /// Update cached pi-adjusted Kronecker factor inverses with `identity_weight = damping + l2_reg`.
   void update_inverses(double identity_weight, core::Arena* scratch = nullptr);
 
@@ -518,6 +526,7 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   std::vector<double> uncovered_inv_;
   bool inverses_ready_ = false;
   bool eigenbases_ready_ = false;
+  bool centered_marginal_mode_ = false;
 };
 
 struct KfacConfig {
@@ -817,7 +826,10 @@ struct EkSpringConfig {
     const int e = std::max(eig_update_every, 1);
     if (t == 0 || e <= 1) return true;
     // Cold-start logarithmic eigenbasis refresh (skips t=1 to keep sign-flip tests valid).
-    if (t < e && (t == 2 || t == 4 || t == 8 || t == 16)) return true;
+    if (t < e && (t == 2 || t == 4 || t == 8 || t == 16 ||
+                  (centered_marginal_kfac && (t == 32 || t == 64 || t == 128)))) {
+      return true;
+    }
     return (t % e) == 0;
   }
   EkfacMode ekfac_mode = EkfacMode::TraceMatched;
@@ -849,7 +861,71 @@ struct EkSpringConfig {
   RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
   RobustOptConfig robust{};
   Round2OptConfig round2{};
+
+  // Centered Marginal Kronecker Curvature (`CK-EKFAC`) + Geodesic BF16 Streaming Fisher Ring (`P-I`):
+  bool centered_marginal_kfac = false;
+  std::size_t ring_slots = 1;            ///< `<= 1`: single-step; `K > 1`: multi-step whitened Fisher ring
+  double ring_decay = 0.95;              ///< Geometric age decay `gamma in (0, 1]` across ring slots
+  double ring_geodesic_sigma_fs = 0.0;   ///< `> 0`: smooth FS-distance Gaussian kernel `exp(-sum d_FS^2 / (2 sigma^2))`
+  double ring_reset_fs_norm = 0.0;       ///< `> 0`: hard flush threshold when `ring_geodesic_sigma_fs == 0`
+  double ring_vram_budget_gib = 6.0;     ///< Auto-VRAM cap (`min(budget, free_vram/3)`) for BF16 GPU ring
 };
+
+inline std::size_t compute_capped_ring_slots(std::size_t requested_slots,
+                                             std::size_t r_rows,
+                                             std::size_t num_params,
+                                             std::size_t elem_bytes,
+                                             double budget_gib,
+                                             std::size_t free_vram_bytes) noexcept {
+  if (requested_slots <= 1 || budget_gib <= 0.0 || r_rows == 0 || num_params == 0 || elem_bytes == 0) {
+    return std::max<std::size_t>(requested_slots, 1);
+  }
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+  double budget_bytes = budget_gib * kGiB;
+  if (free_vram_bytes > 0) {
+    budget_bytes = std::min(budget_bytes, static_cast<double>(free_vram_bytes) / 3.0);
+  }
+  const double slot_bytes = static_cast<double>(r_rows) * static_cast<double>(num_params) *
+                            static_cast<double>(elem_bytes);
+  if (slot_bytes <= 0.0 || !std::isfinite(slot_bytes)) return std::max<std::size_t>(requested_slots, 1);
+  const double raw_k = std::floor(budget_bytes / slot_bytes);
+  if (!std::isfinite(raw_k) || raw_k < 1.0) return 1;
+  const std::size_t cap_k = static_cast<std::size_t>(std::min(raw_k, static_cast<double>(requested_slots)));
+  return std::max<std::size_t>(cap_k, 1);
+}
+
+inline void compute_ring_slot_weights(std::size_t ring_L,
+                                      std::size_t ring_s_cur,
+                                      std::size_t K_cap,
+                                      double ring_decay,
+                                      double sigma_fs,
+                                      const std::vector<double>& step_fs_sq,
+                                      std::vector<double>& sw_out) {
+  sw_out.assign(ring_L, 1.0);
+  if (ring_L == 0) return;
+  const bool use_geo = (sigma_fs > 0.0);
+  const double inv_2sig2 = use_geo ? (0.5 / (sigma_fs * sigma_fs)) : 0.0;
+  double cum_fs_sq = 0.0;
+  double w_sum = 0.0;
+  for (std::size_t age = 0; age < ring_L; ++age) {
+    const std::size_t s = (ring_s_cur + K_cap - age) % K_cap;
+    if (age > 0 && use_geo && s < step_fs_sq.size()) {
+      cum_fs_sq += std::max(step_fs_sq[s], 0.0);
+    }
+    double ws = std::pow(ring_decay, static_cast<double>(age));
+    if (use_geo && cum_fs_sq > 0.0) {
+      ws *= std::exp(-cum_fs_sq * inv_2sig2);
+    }
+    if (s < ring_L) {
+      sw_out[s] = ws;
+      w_sum += ws;
+    }
+  }
+  const double inv_sum = 1.0 / std::max(w_sum, 1.0e-30);
+  for (std::size_t s = 0; s < ring_L; ++s) {
+    sw_out[s] = std::sqrt(std::max(sw_out[s] * inv_sum, 0.0));
+  }
+}
 
 struct EkSpringState {
   std::int64_t step = 0;
@@ -904,7 +980,17 @@ class EkSpringOptimizer {
   const EkSpringConfig& config() const noexcept { return cfg_; }
   EkSpringState& state() noexcept { return state_; }
   const EkSpringState& state() const noexcept { return state_; }
-  void reset_velocity() noexcept { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
+  void flush_ring() noexcept {
+    ring_len_ = 0;
+    ring_next_slot_ = 0;
+    ring_last_id_w_ = -1.0;
+    last_step_fs_norm_ = 0.0;
+    ring_step_fs_sq_.clear();
+  }
+  void reset_velocity() noexcept {
+    std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0);
+    flush_ring();
+  }
 
   /// Frozen-parameter curvature EMA warmup (finalizes accumulated KFAC stats & optionally refreshes
   /// eigenbases without modifying parameters or advancing `state_.step`).
@@ -918,6 +1004,15 @@ class EkSpringOptimizer {
   std::vector<KfacCurvatureEstimator> thread_accs_;
   core::Tensor<double> O_re_buf_;
   core::Tensor<double> O_im_buf_;
+  std::vector<double> ring_A_;
+  std::vector<double> ring_G_raw_;
+  std::size_t ring_len_ = 0;
+  std::size_t ring_next_slot_ = 0;
+  std::size_t ring_m_tot_ = 0;
+  std::size_t ring_P_ = 0;
+  double ring_last_id_w_ = -1.0;
+  double last_step_fs_norm_ = 0.0;
+  std::vector<double> ring_step_fs_sq_;
 };
 
 /// `proximal_ekspring` alias (`ekspring.py` `ProximalEkSpringOptimizer`).
