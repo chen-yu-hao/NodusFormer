@@ -9831,7 +9831,7 @@ void GpuEkSpringOptimizer<T>::init(CudaContext& ctx, std::size_t num_params, con
   const bool need_diag_mask = cfg_.diag_raw_ekfac;
   const bool need_damp_mult =
       (cfg_.envelope_pi_damping_mult != 1.0 || cfg_.envelope_sigma_damping_mult != 1.0 ||
-       cfg_.det_weights_damping_mult != 1.0);
+       cfg_.det_weights_damping_mult != 1.0 || cfg_.lowrank_v_damping_mult != 1.0);
   const bool need_det_wd = (cfg_.det_weights_wd > 0.0);
   det_weight_spans_.clear();
   if ((need_diag_mask || need_damp_mult || need_det_wd) && num_params_ > 0) {
@@ -9840,7 +9840,7 @@ void GpuEkSpringOptimizer<T>::init(CudaContext& ctx, std::size_t num_params, con
     ferminet::opt::build_ekspring_diag_masks(
         blocks_, num_params_, cfg_.envelope_pi_damping_mult, cfg_.envelope_sigma_damping_mult,
         h_diag_mask, h_damp_mult, cfg_.det_weights_damping_mult,
-        need_det_wd ? &det_weight_spans_ : nullptr);
+        need_det_wd ? &det_weight_spans_ : nullptr, cfg_.lowrank_v_damping_mult);
     if (need_diag_mask) {
       d_diag_mask_.upload(h_diag_mask.data(), num_params_, ctx.stream());
     } else {

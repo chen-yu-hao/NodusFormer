@@ -726,6 +726,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument(
           "optim.ekspring.det_weights_damping_mult must be finite and > 0.0");
     }
+    if (!std::isfinite(ek.lowrank_v_damping_mult) || ek.lowrank_v_damping_mult <= 0.0) {
+      throw std::invalid_argument(
+          "optim.ekspring.lowrank_v_damping_mult must be finite and > 0.0");
+    }
     if (!std::isfinite(ek.det_weights_wd) || ek.det_weights_wd < 0.0) {
       throw std::invalid_argument("optim.ekspring.det_weights_wd must be finite and >= 0.0");
     }
@@ -1500,6 +1504,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.ekspring.envelope_pi_damping_mult") cfg.optim.ekspring.envelope_pi_damping_mult = as_dbl();
   else if (key == "optim.ekspring.envelope_sigma_damping_mult") cfg.optim.ekspring.envelope_sigma_damping_mult = as_dbl();
   else if (key == "optim.ekspring.det_weights_damping_mult") cfg.optim.ekspring.det_weights_damping_mult = as_dbl();
+  else if (key == "optim.ekspring.lowrank_v_damping_mult") cfg.optim.ekspring.lowrank_v_damping_mult = as_dbl();
   else if (key == "optim.ekspring.det_weights_wd") cfg.optim.ekspring.det_weights_wd = as_dbl();
   else if (key == "optim.ekspring.use_oos_trust_region") cfg.optim.ekspring.use_oos_trust_region = as_bool();
   else if (key == "optim.ekspring.oos_subsample_size") cfg.optim.ekspring.oos_subsample_size = as_u64();
@@ -2012,6 +2017,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"envelope_pi_damping_mult\": " << optim.ekspring.envelope_pi_damping_mult
     << ", \"envelope_sigma_damping_mult\": " << optim.ekspring.envelope_sigma_damping_mult
     << ", \"det_weights_damping_mult\": " << optim.ekspring.det_weights_damping_mult
+    << ", \"lowrank_v_damping_mult\": " << optim.ekspring.lowrank_v_damping_mult
     << ", \"det_weights_wd\": " << optim.ekspring.det_weights_wd
     << ", \"use_oos_trust_region\": " << (optim.ekspring.use_oos_trust_region ? "true" : "false")
     << ", \"oos_subsample_size\": " << optim.ekspring.oos_subsample_size

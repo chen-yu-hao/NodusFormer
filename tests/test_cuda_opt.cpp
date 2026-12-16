@@ -2005,8 +2005,9 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
       {"layer0/w", 0, 16, 4, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 4}},
       {"envelope_1e/pi", 16, 8, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {8}},
       {"det_log_weights", 24, 6, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {6}},
+      {"lowrank_v", 30, 8, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {8}},
   };
-  const std::size_t P = 30, B = 12, r = 6;
+  const std::size_t P = 38, B = 12, r = 6;
   core::PCG64 rng(7331);
   std::vector<double> p0(P, 0.25);
   for (std::size_t k = 0; k < 6; ++k) p0[24 + k] = -1.5 * static_cast<double>(k);
@@ -2028,6 +2029,7 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
   ekcfg.diag_raw_ekfac = true;
   ekcfg.envelope_pi_damping_mult = 10.0;
   ekcfg.det_weights_damping_mult = 50.0;
+  ekcfg.lowrank_v_damping_mult = 10.0;
   ekcfg.det_weights_wd = 0.5;
 
   std::vector<double> p_cpu = p0;
@@ -2050,12 +2052,14 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
     stats32.zero_batch(ctx);
 
     core::Tensor<double> X0({B, 4}, false), dY0({B, 4}, false), W0({4, 4}, true);
-    core::Tensor<double> d_env({B, 8}, false), d_dw({B, 6}, false), O_sub({r, P}, false);
+    core::Tensor<double> d_env({B, 8}, false), d_dw({B, 6}, false), d_lv({B, 8}, false),
+        O_sub({r, P}, false);
     std::vector<double> grad(P);
     rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
     rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.3);
     rng.fill_normal(d_env.data(), d_env.size(), 0.0, 0.25);
     rng.fill_normal(d_dw.data(), d_dw.size(), 0.0, 4.0e-3);
+    rng.fill_normal(d_lv.data(), d_lv.size(), 0.0, 4.0e-3);
     rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.15);
     rng.fill_normal(grad.data(), P, 0.0, 0.06);
 
@@ -2064,6 +2068,7 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
                                            dY0.matrix_view().row_slice(b, 1));
       opt_cpu.estimator().accumulate_diagonal(1, d_env.matrix_view().row_ptr(b), nullptr, 8);
       opt_cpu.estimator().accumulate_diagonal(2, d_dw.matrix_view().row_ptr(b), nullptr, 6);
+      opt_cpu.estimator().accumulate_diagonal(3, d_lv.matrix_view().row_ptr(b), nullptr, 8);
     }
     opt_cpu.step_from_subsample(p_cpu.data(), grad.data(), O_sub.matrix_view(), {}, B, true, -10.0,
                                 0.3);
@@ -2078,12 +2083,13 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
       };
       auto dX = up(X0.data(), X0.size()), ddY = up(dY0.data(), dY0.size()),
            dW = up(W0.data(), W0.size()), dE = up(d_env.data(), d_env.size()),
-           dD = up(d_dw.data(), d_dw.size());
+           dD = up(d_dw.data(), d_dw.size()), dL = up(d_lv.data(), d_lv.size());
       cuda_linear_vjp_batched<S>(ctx, dX.matrix_view(B, 4), B, 1, dW.matrix_view(4, 4),
                                  ddY.matrix_view(B, 4), {}, {}, nullptr, false, false,
                                  gstats.dense_A_view(0), gstats.dense_G_view(0), false);
       gstats.accumulate_diagonal_from_scores(ctx, 1, dE.matrix_view(B, 8), true);
       gstats.accumulate_diagonal_from_scores(ctx, 2, dD.matrix_view(B, 6), true);
+      gstats.accumulate_diagonal_from_scores(ctx, 3, dL.matrix_view(B, 8), true);
     };
     feed(stats64, double(0));
     feed(stats32, float(0));
@@ -2107,8 +2113,8 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
   const auto out32 = download_as_f64(ctx, dp32);
   const double err64 = max_abs_diff(out64.data(), p_cpu.data(), P);
   const double err32 = max_abs_diff(out32.data(), p_cpu.data(), P);
-  REQUIRE_TRUE(err64 < 1.0e-12, "GPU FP64 vs CPU det_weights_damping_mult + det_weights_wd parity");
-  REQUIRE_TRUE(err32 < 1.0e-5, "GPU FP32 vs CPU det_weights_damping_mult + det_weights_wd parity");
+  REQUIRE_TRUE(err64 < 1.0e-12, "GPU FP64 vs CPU det_weights + lowrank_v damping/WD parity");
+  REQUIRE_TRUE(err32 < 1.0e-5, "GPU FP32 vs CPU det_weights + lowrank_v damping/WD parity");
 
   // Also verify step_progressive_adam det_weights_wd exact shift on det_log_weights (FP64):
   {
@@ -2135,15 +2141,16 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
                               fcfg_wd.optim.adam_ekspring);
     const auto a0 = download_as_f64(ctx, dpa0);
     const auto a1 = download_as_f64(ctx, dpa1);
-    REQUIRE_TRUE(max_abs_diff(a0.data(), a1.data(), 24) == 0.0,
-                 "adam_ekspring det_weights_wd must leave non-det_log_weights blocks untouched");
+    REQUIRE_TRUE(max_abs_diff(a0.data(), a1.data(), 24) == 0.0 &&
+                     max_abs_diff(a0.data() + 30, a1.data() + 30, 8) == 0.0,
+                 "adam_ekspring det_weights_wd must leave non-det_log_weights blocks (incl. lowrank_v) untouched");
     const double dw_coeff = 0.05 * 0.5;
     for (std::size_t j = 24; j < 30; ++j) {
       REQUIRE_TRUE(std::abs((a1[j] - a0[j]) - (-dw_coeff * p0[j])) < 1.0e-13,
                    "adam_ekspring det_weights_wd exact decoupled decay on det_log_weights");
     }
   }
-  std::printf("  [EK-SPRING det_weights controls GPU] FP64 err=%.2e, FP32 err=%.2e, prog_adam WD OK\n",
+  std::printf("  [EK-SPRING det_weights + lowrank_v controls GPU] FP64 err=%.2e, FP32 err=%.2e, prog_adam WD OK\n",
               err64, err32);
 }
 

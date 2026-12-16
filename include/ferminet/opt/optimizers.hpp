@@ -599,6 +599,7 @@ struct EkSpringConfig {
   double envelope_pi_damping_mult = 1.0;     ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks (`1.0` = off)
   double envelope_sigma_damping_mult = 1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks (`1.0` = off)
   double det_weights_damping_mult = 1.0;     ///< Additive damping multiplier on `det_log_weights` Diagonal blocks (`1.0` = off)
+  double lowrank_v_damping_mult = 1.0;       ///< Additive damping multiplier on `lowrank_v` Diagonal blocks (`1.0` = off)
   double det_weights_wd = 0.0;               ///< Optional decoupled L2 decay rate on `det_log_weights` (`0.0` = off)
 
   CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
@@ -698,7 +699,8 @@ class EkSpringOptimizer {
 
 /// Build per-parameter diagonal-block mask (`1` for `Diagonal`/`ScaleShiftDiagonal`, `0` otherwise),
 /// per-parameter damping multipliers (`1.0` default; `env_pi_mult` on `envelope*/pi`,
-/// `env_sigma_mult` on `envelope*/sigma`, `det_weights_mult` on `det_log_weights` Diagonal blocks),
+/// `env_sigma_mult` on `envelope*/sigma`, `det_weights_mult` on `det_log_weights`,
+/// `lowrank_v_mult` on `lowrank_v` Diagonal blocks),
 /// and optional `(offset, length)` spans of `det_log_weights` blocks.
 inline void build_ekspring_diag_masks(
     const std::vector<ParamBlockMeta>& blocks,
@@ -708,7 +710,8 @@ inline void build_ekspring_diag_masks(
     std::vector<std::uint8_t>& diag_mask_out,
     std::vector<double>& damp_mult_out,
     double det_weights_mult = 1.0,
-    std::vector<std::pair<std::size_t, std::size_t>>* det_weight_spans_out = nullptr) {
+    std::vector<std::pair<std::size_t, std::size_t>>* det_weight_spans_out = nullptr,
+    double lowrank_v_mult = 1.0) {
   diag_mask_out.assign(num_params, 0u);
   damp_mult_out.assign(num_params, 1.0);
   if (det_weight_spans_out != nullptr) det_weight_spans_out->clear();
@@ -733,11 +736,15 @@ inline void build_ekspring_diag_masks(
                                   (lower.find("det_log_weights") != std::string::npos) ||
                                   (lower == "det_weights") ||
                                   ends_with(lower, "/det_weights", 12);
+      const bool is_lowrank_v = (lower == "lowrank_v") ||
+                                (lower.find("lowrank_v") != std::string::npos);
       if (is_det_weights) {
         if (det_weight_spans_out != nullptr) {
           det_weight_spans_out->emplace_back(blk.offset, end - blk.offset);
         }
         if (det_weights_mult > 0.0) mult = det_weights_mult;
+      } else if (is_lowrank_v) {
+        if (lowrank_v_mult > 0.0) mult = lowrank_v_mult;
       } else if (lower.find("envelope") != std::string::npos) {
         const bool is_pi = ends_with(lower, "/pi", 3) ||
                            (lower.find("/pi/") != std::string::npos) ||
