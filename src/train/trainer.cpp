@@ -1011,6 +1011,29 @@ void Trainer::init_walkers() {
 void Trainer::initialize() {
   if (initialized_) return;
   cfg_.validate();
+  {
+    const std::string opt_l = lower(cfg_.optim.optimizer);
+    if (cfg_.optim.lifecycle.enabled || opt_l == "lifecycle_ekspring") {
+      throw std::invalid_argument(
+          "optim.lifecycle / lifecycle_ekspring requires the CUDA backend (GpuTrainer)");
+    }
+    if (opt_l == "adam_ekspring") {
+      throw std::invalid_argument("optim.optimizer='adam_ekspring' requires the CUDA backend (GpuTrainer)");
+    }
+    if (cfg_.optim.second_order.any_enabled()) {
+      throw std::invalid_argument(
+          "optim.second_order.{cs_tr,slm} requires the CUDA backend (GpuTrainer)");
+    }
+    if (cfg_.optim.robust.any_enabled()) {
+      throw std::invalid_argument("optim.robust.* requires the CUDA backend (GpuTrainer)");
+    }
+    if (cfg_.optim.round2.any_enabled()) {
+      throw std::invalid_argument("optim.round2.* requires the CUDA backend (GpuTrainer)");
+    }
+    if (cfg_.optim.landscape.any_active()) {
+      throw std::invalid_argument("optim.landscape.* requires the CUDA backend (GpuTrainer)");
+    }
+  }
   build_system_and_hamiltonian();
   build_wavefunction();
   build_symmetry();

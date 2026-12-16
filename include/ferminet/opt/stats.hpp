@@ -89,6 +89,9 @@ struct TrainStatsSchema {
 
   // Core-hole projector telemetry:
   bool has_core_hole = false;
+
+  // Full-Lifecycle Auto-Phase telemetry:
+  bool has_lifecycle = false;
 };
 
 struct TrainStatsRow {
@@ -148,6 +151,9 @@ struct TrainStatsRow {
   double core_hole_var_lam_n = 0.0;
   double core_hole_max_chi_excl = 0.0;
   double core_hole_lam = 0.0;
+
+  // Full-Lifecycle Auto-Phase telemetry (`0..5`, `-1` when inactive):
+  int lifecycle_phase = -1;
 };
 
 class CsvStatsWriter {

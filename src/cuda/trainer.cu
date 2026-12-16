@@ -1,4 +1,5 @@
 #include "ferminet/cuda/trainer.hpp"
+#include "opt_landscape_sampling.cuh"
 
 #include <cmath>
 
@@ -267,5 +268,31 @@ template void gather_walker_rows_cuda<double>(CudaContext&,
                                               const double*,
                                               const std::size_t*,
                                               double*);
+
+template ImportanceWeightStats compute_tempered_born_weights_cuda<float>(
+    CudaContext&, std::size_t, const float*, const float*, double, double, float*, double*);
+template ImportanceWeightStats compute_tempered_born_weights_cuda<double>(
+    CudaContext&, std::size_t, const double*, const double*, double, double, double*, double*);
+
+template ImportanceWeightStats compute_off_policy_weights_cuda<float>(
+    CudaContext&, std::size_t, const float*, const float*, const float*, double, double, double,
+    const double*, double, float*, double*);
+template ImportanceWeightStats compute_off_policy_weights_cuda<double>(
+    CudaContext&, std::size_t, const double*, const double*, const double*, double, double, double,
+    const double*, double, double*, double*);
+
+template PtSwapStats pt_replica_exchange_cuda<float>(
+    CudaContext&, std::size_t, std::size_t, int, const double*, int, std::size_t, std::uint64_t,
+    std::uint64_t, float*, float*, float*, float*, double*, double*);
+template PtSwapStats pt_replica_exchange_cuda<double>(
+    CudaContext&, std::size_t, std::size_t, int, const double*, int, std::size_t, std::uint64_t,
+    std::uint64_t, double*, double*, double*, double*, double*, double*);
+
+template ImportanceWeightStats compute_pt_stratified_weights_cuda<float>(
+    CudaContext&, std::size_t, int, const double*, const float*, const float*, double, float*,
+    double*, const float*, double, const double*, double);
+template ImportanceWeightStats compute_pt_stratified_weights_cuda<double>(
+    CudaContext&, std::size_t, int, const double*, const double*, const double*, double, double*,
+    double*, const double*, double, const double*, double);
 
 }  // namespace ferminet::cuda::detail
