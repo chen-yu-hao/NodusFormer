@@ -51,6 +51,7 @@ struct NodusFormerConfig {
   bool use_en_jastrow = false;        ///< Analytic 1e electron-nuclear Padé cusp Jastrow `J_eN`
   double en_jastrow_init_cusp_frac = 0.0;  ///< Initial `c_I = frac * Z_I` for `J_eN` (`0.0` = neutral)
   bool normalize_envelope_pi = false; ///< Per-column RMS normalization on isotropic/bottleneck envelope `pi`
+  bool normalize_lowrank_heads = false;  ///< Per-det RMS normalization on `orbital_lr` and `lowrank_v`
   bool zora_envelope_init = false;    ///< Core-to-valence `[1.0, Z_I]` init on isotropic `envelope_1e`
   bool lowrank_v_kfac_kronecker = false;  ///< Split `lowrank_v` into `K` `[R, N]` Kronecker KFAC blocks
 
@@ -138,6 +139,7 @@ class NodusFormerWavefunction final : public Wavefunction {
 
   static constexpr double kEnvelopeSigmaSoftplusBeta = 10.0;
   static constexpr double kEnvelopePiNormEps = 1e-8;
+  static constexpr double kLowrankHeadNormEps = 1e-10;
   static constexpr double kEnJastrowAlphaEps = 0.05;
 
   // Public parameter layout structs (shared with GpuNodusFormer<T>)
@@ -267,7 +269,8 @@ class NodusFormerWavefunction final : public Wavefunction {
       core::Arena& arena) const;
 
   const double* eval_theta_data() const noexcept {
-    return (use_sigma_floor_ || use_pi_norm_) ? theta_eval_.data() : theta_.data();
+    return (use_sigma_floor_ || use_pi_norm_ || use_lr_head_norm_) ? theta_eval_.data()
+                                                                   : theta_.data();
   }
   void refresh_theta_eval();
 
@@ -282,6 +285,7 @@ class NodusFormerWavefunction final : public Wavefunction {
   std::vector<double> theta_;
   bool use_sigma_floor_ = false;
   bool use_pi_norm_ = false;
+  bool use_lr_head_norm_ = false;
   std::vector<double> theta_eval_;
   std::uint64_t param_version_ = 1;
 };

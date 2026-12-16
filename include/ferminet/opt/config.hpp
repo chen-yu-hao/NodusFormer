@@ -221,6 +221,7 @@ struct NodusFormerArchConfig {
   bool use_en_jastrow = false;             ///< Analytic 1e electron-nuclear Padé cusp Jastrow `J_eN`
   double en_jastrow_init_cusp_frac = 0.0;  ///< Initial `c_I / Z_I` fraction for `J_eN` (`0` = neutral, `0.5` = p-wave Kato cusp)
   bool normalize_envelope_pi = false;      ///< Per-column RMS-normalized `envelope_*/pi` (`<pi, grad_pi> = 0`)
+  bool normalize_lowrank_heads = false;    ///< Per-det RMS-normalized `orbital_lr` & `lowrank_v` (`<W_k, dW_k> = 0`)
   bool zora_envelope_init = false;         ///< Initialize `env_1e/sigma` spanning `[1.0, Z_I]` across orbitals on atom `I`
   bool lowrank_v_kfac_kronecker = false;   ///< Factor `lowrank_v` as `K` `[R, N]` Kronecker KFAC blocks instead of Diagonal
 };

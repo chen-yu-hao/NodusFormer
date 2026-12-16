@@ -6561,6 +6561,7 @@ inline std::uint64_t se_compute_config_fingerprint(
   mix_u64(lay.has_en_jastrow);
   mix_f64(cfg.envelope_sigma_min);
   mix_u64(cfg.normalize_envelope_pi ? 1 : 0);
+  mix_u64(cfg.normalize_lowrank_heads ? 1 : 0);
   mix_u64(lay.attn_l0.has_out_proj);
   for (const auto& da : lay.dense_attn) {
     mix_u64(da.is_dense_v);
@@ -6754,6 +6755,10 @@ void eval_single_electron_batch_impl(
     const T* e1_pi1,
     const T* lr_pi0,
     const T* lr_pi1,
+    const T* olr_w0,
+    const T* olr_w1,
+    long long olr_stride,
+    const T* lv_eff,
     typename GpuNodusFormer<T>::CheckpointStats& stats,
     std::size_t active_state_idx,
     std::size_t workspace_budget,
@@ -7112,7 +7117,7 @@ void eval_single_electron_batch_impl(
             P + lay.dense_mlp[d].w_ga.off_w, w_dn_qkvga[d]);
   }
 
-  const T* v_active = P + lay.off_lowrank_v + k_base * rank * ne;
+  const T* v_active = lv_eff + k_base * rank * ne;
   double* v_active_f64 = nullptr;
   if (use_lemma) {
     const std::size_t nv = K * rank * ne;
@@ -7601,9 +7606,10 @@ void eval_single_electron_batch_impl(
           std::size_t r_off = 0;
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             const std::size_t ns = lay.active_spin_counts[ch];
+            const T* w_lr_ch = (ch == 0) ? olr_w0 : olr_w1;
             blas::gemm<T>(ctx,
                           ConstDeviceMatrixView<T>(a_spin + r_off * d_a, B_c * ns, d_a),
-                          ConstDeviceMatrixView<T>(P + lay.orbital_lr[ch].off_w + k_base * rank,
+                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank,
                                                    d_a, mr_act, mr_full),
                           DeviceMatrixView<T>(olr_spin + r_off * mr_act, B_c * ns, mr_act));
             r_off += B_c * ns;
@@ -8263,22 +8269,21 @@ void eval_single_electron_batch_impl(
             <<<static_cast<unsigned int>((Q_c * ne * d_a + 255) / 256), 256, 0, ctx.stream()>>>(
                 Q_c, ne, ns0, s1, ns1, d_a, a_cur.data(), d_a_spin);
 
-        if (n_ch == 2 && ns0 == ns1 &&
-            lay.orbital_lr[1].off_w >= lay.orbital_lr[0].off_w) {
+        if (n_ch == 2 && ns0 == ns1 && olr_stride >= 0) {
           blas::gemm_strided_batched<T>(
               ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
               Q_c * ns0, mr_act, d_a, T(1),
               d_a_spin, d_a, static_cast<long long>(Q_c * ns0 * d_a),
-              P + lay.orbital_lr[0].off_w + k_base * rank, mr_full,
-              static_cast<long long>(lay.orbital_lr[1].off_w - lay.orbital_lr[0].off_w),
+              olr_w0 + k_base * rank, mr_full, olr_stride,
               T(0), d_olr_spin, mr_act, static_cast<long long>(Q_c * ns0 * mr_act), 2);
         } else {
           std::size_t r_off = 0;
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             const std::size_t ns = lay.active_spin_counts[ch];
+            const T* w_lr_ch = (ch == 0) ? olr_w0 : olr_w1;
             blas::gemm<T>(ctx,
                           ConstDeviceMatrixView<T>(d_a_spin + r_off * d_a, Q_c * ns, d_a),
-                          ConstDeviceMatrixView<T>(P + lay.orbital_lr[ch].off_w + k_base * rank,
+                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank,
                                                    d_a, mr_act, mr_full),
                           DeviceMatrixView<T>(d_olr_spin + r_off * mr_act, Q_c * ns, mr_act));
             r_off += Q_c * ns;

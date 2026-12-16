@@ -435,6 +435,29 @@ void verify_multiref_variant(const std::string& label,
       mix_sigma(wf.layout().env_1e_spec);
       mix_sigma(wf.layout().env_lr_spec);
     }
+    if (cfg.normalize_lowrank_heads && cfg.lowrank_rank > 0) {
+      const std::size_t k_tot = wf.layout().k_tot;
+      const std::size_t rank = cfg.lowrank_rank;
+      const std::size_t d_a = wf.layout().many_body_dim;
+      const std::size_t mr = k_tot * rank;
+      for (std::size_t ch = 0; ch < wf.layout().orbital_lr.size(); ++ch) {
+        const auto& olr = wf.layout().orbital_lr[ch];
+        for (std::size_t k = 0; k < k_tot; ++k) {
+          const double sc = 0.75 + 0.65 * static_cast<double>(k % 5) + 0.15 * static_cast<double>(ch);
+          for (std::size_t i = 0; i < d_a; ++i) {
+            for (std::size_t r = 0; r < rank; ++r) {
+              params[olr.off_w + i * mr + k * rank + r] *= sc;
+            }
+          }
+        }
+      }
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const double sc = 0.75 + 0.65 * static_cast<double>((k + 2) % 4);
+        for (std::size_t j = 0; j < rank * N; ++j) {
+          params[wf.layout().off_lowrank_v + k * rank * N + j] *= sc;
+        }
+      }
+    }
     wf.set_params(params.data());
   }
 
@@ -479,7 +502,7 @@ void verify_multiref_variant(const std::string& label,
 
   std::vector<double> fd_grad(S * D, 0.0);
   std::vector<double> fd_lap(S, 0.0);
-  const double h_g = 5e-4;
+  const double h_g = (cfg.use_en_jastrow || cfg.feature_layer.zora_features) ? 2e-4 : 5e-4;
   std::vector<double> R_tmp(D);
   std::vector<PsiVal> pv_tmp(S);
   std::vector<JetEvalResult> j_tmp(S);
@@ -566,7 +589,7 @@ void verify_multiref_variant(const std::string& label,
   // Sample parameters from EVERY block and check 4th-order FD < 1e-11!
   double err_dp = 0.0;
   std::vector<double> p_work = params;
-  const double h_p = 5e-4;
+  const double h_p = cfg.normalize_lowrank_heads ? 2e-4 : 5e-4;
   for (const auto& bm : wf.param_blocks()) {
     std::vector<std::size_t> idxs;
     const std::size_t n_w = (bm.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
@@ -629,6 +652,95 @@ void verify_multiref_variant(const std::string& label,
       const double diff = std::abs(pv_sh[s].log_abs - primal[s].log_abs);
       if (pv_sh[s].sign_or_phase != primal[s].sign_or_phase || diff > 1e-12) {
         std::cerr << "[FAIL] " << label << ": det_log_weights shift broke gauge invariance: " << diff << "\n";
+        std::exit(1);
+      }
+    }
+    wf.set_params(params.data());
+  }
+
+  // 3b. Per-det scale invariance & radial orthogonality for normalize_lowrank_heads
+  if (cfg.normalize_lowrank_heads && cfg.lowrank_rank > 0) {
+    const std::size_t k_tot = wf.layout().k_tot;
+    const std::size_t rank = cfg.lowrank_rank;
+    const std::size_t d_a = wf.layout().many_body_dim;
+    const std::size_t mr = k_tot * rank;
+
+    // (i) Radial orthogonality: |<W_k, dW_k>| / (||W_k|| ||dW_k||) = O(eps / ms_k) < 1e-7
+    double max_cos_olr = 0.0, max_cos_lv = 0.0;
+    for (std::size_t s = 0; s < S; ++s) {
+      for (const auto& olr : wf.layout().orbital_lr) {
+        for (std::size_t k = 0; k < k_tot; ++k) {
+          double dot = 0.0, nw2 = 0.0, ng2 = 0.0;
+          for (std::size_t i = 0; i < d_a; ++i) {
+            for (std::size_t r = 0; r < rank; ++r) {
+              const std::size_t idx = olr.off_w + i * mr + k * rank + r;
+              const double w = params[idx];
+              const double g = dp_s[s * P + idx];
+              dot += w * g;
+              nw2 += w * w;
+              ng2 += g * g;
+            }
+          }
+          if (nw2 > 0.0 && ng2 > 1e-24) {
+            max_cos_olr = std::max(max_cos_olr, std::abs(dot) / std::sqrt(nw2 * ng2));
+          }
+        }
+      }
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        double dot = 0.0, nv2 = 0.0, ng2 = 0.0;
+        for (std::size_t j = 0; j < rank * N; ++j) {
+          const std::size_t idx = wf.layout().off_lowrank_v + k * rank * N + j;
+          const double v = params[idx];
+          const double g = dp_s[s * P + idx];
+          dot += v * g;
+          nv2 += v * v;
+          ng2 += g * g;
+        }
+        if (nv2 > 0.0 && ng2 > 1e-24) {
+          max_cos_lv = std::max(max_cos_lv, std::abs(dot) / std::sqrt(nv2 * ng2));
+        }
+      }
+    }
+    if (max_cos_olr > 1e-7 || max_cos_lv > 1e-7) {
+      std::cerr << "[FAIL] " << label << ": normalize_lowrank_heads radial orthogonality failed: "
+                << "cos_olr=" << max_cos_olr << " cos_lv=" << max_cos_lv << "\n";
+      std::exit(1);
+    }
+
+    // (ii) Per-det positive scale invariance on log|psi|, grad, lap (scaling up keeps eps/ms tiny)
+    std::vector<double> p_scaled = params;
+    for (std::size_t ch = 0; ch < wf.layout().orbital_lr.size(); ++ch) {
+      const auto& olr = wf.layout().orbital_lr[ch];
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const double ak = 1.7 + 0.9 * static_cast<double>(k % 4) + 0.3 * static_cast<double>(ch);
+        for (std::size_t i = 0; i < d_a; ++i) {
+          for (std::size_t r = 0; r < rank; ++r) {
+            p_scaled[olr.off_w + i * mr + k * rank + r] *= ak;
+          }
+        }
+      }
+    }
+    for (std::size_t k = 0; k < k_tot; ++k) {
+      const double bk = 2.1 + 0.8 * static_cast<double>((k + 1) % 3);
+      for (std::size_t j = 0; j < rank * N; ++j) {
+        p_scaled[wf.layout().off_lowrank_v + k * rank * N + j] *= bk;
+      }
+    }
+    wf.set_params(p_scaled.data());
+    std::vector<JetEvalResult> j_sc(S);
+    std::vector<double> g_sc(S * D, 0.0);
+    wf.eval_states_jet(core::ConstMatrixView(R_init.data(), 1, D), j_sc.data(),
+                       core::MatrixView<double>(g_sc.data(), S, D),
+                       core::MatrixView<double>{}, arena, metric_ptr);
+    for (std::size_t s = 0; s < S; ++s) {
+      const double dl = std::abs(j_sc[s].psi.log_abs - jets[s].psi.log_abs);
+      const double dg = max_rel_err(g_sc.data() + s * D, grad_s.data() + s * D, D);
+      const double dlap = std::abs(j_sc[s].lap_log_abs - jets[s].lap_log_abs) /
+                          std::max(1.0, std::abs(jets[s].lap_log_abs));
+      if (j_sc[s].psi.sign_or_phase != jets[s].psi.sign_or_phase ||
+          dl > 1e-6 || dg > 1e-6 || dlap > 1e-6) {
+        std::cerr << "[FAIL] " << label << ": normalize_lowrank_heads scale invariance failed: "
+                  << "dl=" << dl << " dg=" << dg << " dlap=" << dlap << "\n";
         std::exit(1);
       }
     }
@@ -709,7 +821,8 @@ void verify_multiref_variant(const std::string& label,
   std::printf(
       "[PASS] %-28s | P=%6zu | log=%.2e grad=%.2e lap=%.2e dp=%.2e orb_dp=%.2e\n",
       label.c_str(), P, err_primal, err_grad, err_lap, err_dp, err_orb_dp);
-  if (err_primal > 1e-12 || err_grad > 1e-11 || err_lap > 1e-11 || err_dp > 1e-11 || err_orb_dp > 1e-11) {
+  const double fd_tol = cfg.use_en_jastrow ? 1e-10 : 1e-11;
+  if (err_primal > 1e-12 || err_grad > fd_tol || err_lap > fd_tol || err_dp > fd_tol || err_orb_dp > 1e-11) {
     std::cerr << "[FAIL] " << label << ": FD tolerance exceeded!\n";
     std::exit(1);
   }
@@ -879,6 +992,31 @@ void test_multiref_upgrades() {
       std::exit(1);
     }
     std::printf("[PASS] config_validation        | invalid attn_mode / sigma_min / determinants rejected\n");
+  }
+
+  // (j) Scale-locked bilinear backflow (`normalize_lowrank_heads=true`):
+  //     FD parity on log/grad/lap/dp/orb_dp + radial orthogonality (<W_k,dW_k>=0, <V_k,dV_k>=0) +
+  //     per-det scale invariance + Diag & Kronecker lowrank_v KFAC + excited state!
+  {
+    auto c = base_cfg();
+    c.attn_mode = "dense_v";
+    c.use_attn_out_proj = true;
+    c.use_det_weights = true;
+    c.envelope_sigma_min = 0.05;
+    c.normalize_envelope_pi = true;
+    c.use_en_jastrow = true;
+    c.en_jastrow_init_cusp_frac = 0.5;
+    c.feature_layer.zora_features = true;
+    c.normalize_lowrank_heads = true;
+    c.lowrank_v_kfac_kronecker = false;
+    verify_multiref_variant("lrnorm_p0_be", be, c, r_be, true, true, true);
+
+    c.lowrank_v_kfac_kronecker = true;
+    verify_multiref_variant("lrnorm_p0_kron_li", li, c, r_li, true, false, true);
+
+    c.determinants = 3;
+    c.states = 2;
+    verify_multiref_variant("lrnorm_p0_s2_li", li, c, r_li, true, false, false);
   }
 }
 

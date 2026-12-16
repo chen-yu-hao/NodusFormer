@@ -1739,14 +1739,21 @@ void test_npy_and_npz_hardening() {
 }
 
 void test_ekspring_det_weights_controls() {
-  // 1. Config JSON round-trip & validation guards for det_weights_* & lowrank_v_damping_mult:
+  // 1. Config JSON round-trip & validation guards for det_weights_*, lowrank_v_damping_mult & normalize_lowrank_heads:
   FermiNetConfig cfg = presets::make_ch4();
+  REQUIRE_TRUE(!cfg.network.nodusformer.normalize_lowrank_heads,
+               "normalize_lowrank_heads must default to false");
   cfg.optim.optimizer = "ekspring";
   cfg.optim.ekspring.det_weights_damping_mult = 50.0;
   cfg.optim.ekspring.lowrank_v_damping_mult = 10.0;
   cfg.optim.ekspring.det_weights_wd = 0.005;
+  cfg.apply_cli_override("network.nodusformer.normalize_lowrank_heads=true");
+  REQUIRE_TRUE(cfg.network.nodusformer.normalize_lowrank_heads,
+               "normalize_lowrank_heads CLI override must set true");
   cfg.validate();
   const auto cfg_rt = FermiNetConfig::from_json(cfg.to_json());
+  REQUIRE_TRUE(cfg_rt.network.nodusformer.normalize_lowrank_heads,
+               "normalize_lowrank_heads JSON round-trip");
   REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_damping_mult, 50.0, 1.0e-15,
                "det_weights_damping_mult JSON round-trip");
   REQUIRE_NEAR(cfg_rt.optim.ekspring.lowrank_v_damping_mult, 10.0, 1.0e-15,

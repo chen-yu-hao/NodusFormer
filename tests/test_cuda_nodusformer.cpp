@@ -1612,6 +1612,31 @@ void perturb_multiref_params(NodusFormerWavefunction& cpu_wf, std::uint64_t seed
     fill_pi_spec(lay.env_1e_spec);
     fill_pi_spec(lay.env_lr_spec);
   }
+  if (cfg.normalize_lowrank_heads && cfg.lowrank_rank > 0) {
+    const std::size_t k_tot = lay.k_tot;
+    const std::size_t rank = cfg.lowrank_rank;
+    const std::size_t d_a = lay.many_body_dim;
+    const std::size_t N = cpu_wf.system().num_electrons();
+    const std::size_t mr = k_tot * rank;
+    for (std::size_t ch = 0; ch < lay.orbital_lr.size(); ++ch) {
+      const auto& olr = lay.orbital_lr[ch];
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const double sc = 0.35 + 0.55 * static_cast<double>(k % 5) + 0.15 * static_cast<double>(ch);
+        for (std::size_t i = 0; i < d_a; ++i) {
+          for (std::size_t r = 0; r < rank; ++r) {
+            params[olr.off_w + i * mr + k * rank + r] *= sc;
+          }
+        }
+      }
+    }
+    for (std::size_t k = 0; k < k_tot; ++k) {
+      const double sc = 0.45 + 0.65 * static_cast<double>((k + 2) % 4);
+      for (std::size_t j = 0; j < rank * N; ++j) {
+        params[lay.off_lowrank_v + k * rank * N + j] *= sc;
+      }
+    }
+    changed = true;
+  }
   if (changed) cpu_wf.set_params(params.data());
 }
 
@@ -1999,6 +2024,32 @@ void verify_multiref_case(CudaContext& ctx,
     if (cpu_wf.layout().has_det_weights) {
       const auto& blk = cpu_wf.param_blocks()[cpu_wf.layout().blk_det_log_weights];
       for (std::size_t k = 0; k < blk.size; ++k) p2[blk.offset + k] -= 0.25 * static_cast<double>(k);
+    }
+    if (cfg.normalize_lowrank_heads && cfg.lowrank_rank > 0) {
+      const auto& lay = cpu_wf.layout();
+      const std::size_t k_tot = lay.k_tot;
+      const std::size_t rank = cfg.lowrank_rank;
+      const std::size_t d_a = lay.many_body_dim;
+      const std::size_t mr = k_tot * rank;
+      for (std::size_t ch = 0; ch < lay.orbital_lr.size(); ++ch) {
+        const auto& olr = lay.orbital_lr[ch];
+        for (std::size_t k = 0; k < k_tot; ++k) {
+          const double sc = 0.6 + 0.35 * static_cast<double>((k + 1) % 4);
+          for (std::size_t i = 0; i < d_a; ++i) {
+            for (std::size_t r = 0; r < rank; ++r) {
+              const std::size_t idx = olr.off_w + i * mr + k * rank + r;
+              p2[idx] = p2[idx] * sc + 0.03 * std::sin(0.5 * static_cast<double>(i + r + k));
+            }
+          }
+        }
+      }
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const double sc = 0.7 + 0.4 * static_cast<double>(k % 3);
+        for (std::size_t j = 0; j < rank * N; ++j) {
+          const std::size_t idx = lay.off_lowrank_v + k * rank * N + j;
+          p2[idx] = p2[idx] * sc + 0.04 * std::cos(0.3 * static_cast<double>(j + k));
+        }
+      }
     }
     if constexpr (std::is_same_v<T, float>) quantize_to_fp32(p2);
     cpu_wf.set_params(p2.data());
@@ -2717,6 +2768,82 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
       CHECK_COND(err_l < 1e-11 && err_g < 1e-10 && err_lap < 1e-10 && err_imm < 1e-10,
                  "Gauge-PiNorm-F64 exact invariance & immediate det_diagnostics");
     }
+
+    // DET-GAUGE with normalize_lowrank_heads=true:
+    // (a) + normalize_envelope_pi=true  => no scalable factor in P@V => must cleanly abort (`applied=false`)!
+    // (b) + normalize_envelope_pi=false => must scale env_lr/pi by full s_k, leave olr & lv untouched, and stay gauge-invariant!
+    {
+      NodusFormerConfig c_lr_abort = c_g;
+      c_lr_abort.normalize_envelope_pi = true;
+      c_lr_abort.normalize_lowrank_heads = true;
+      NodusFormerWavefunction cpu_ab(h2o, c_lr_abort, 571);
+      perturb_multiref_params(cpu_ab, 577);
+      const std::size_t P_ab = cpu_ab.num_params();
+      std::vector<double> p_ab0(cpu_ab.params_data(), cpu_ab.params_data() + P_ab);
+      GpuNodusFormer<double> gpu_ab(ctx, cpu_ab);
+      const auto h_R = make_walkers(h2o, B, 587);
+      DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+      d_R.upload(h_R.data(), B * D, ctx.stream());
+      gpu_ab.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      const auto plan_ab = gpu_ab.recenter_det_gauge(ctx, 0.0, false, 0.0);
+      std::vector<double> p_ab1(P_ab);
+      gpu_ab.download_params(ctx, p_ab1.data());
+      CHECK_COND(!plan_ab.applied && !plan_ab.scale_lr_heads && !plan_ab.scale_env_lr,
+                 "Gauge-LrNorm+PiNorm-F64 must abort cleanly");
+      CHECK_COND(max_rel_or_abs_diff(p_ab1.data(), p_ab0.data(), P_ab) == 0.0,
+                 "Gauge-LrNorm+PiNorm-F64 params unchanged on abort");
+
+      NodusFormerConfig c_lr_ok = c_g;
+      c_lr_ok.normalize_envelope_pi = false;
+      c_lr_ok.normalize_lowrank_heads = true;
+      NodusFormerWavefunction cpu_ok(h2o, c_lr_ok, 593);
+      perturb_multiref_params(cpu_ok, 599);
+      const std::size_t P_ok = cpu_ok.num_params();
+      const auto& lay_ok = cpu_ok.layout();
+      const std::size_t K_ok = c_lr_ok.determinants;
+      std::vector<double> p_ok0(cpu_ok.params_data(), cpu_ok.params_data() + P_ok);
+      GpuNodusFormer<double> gpu_ok(ctx, cpu_ok);
+      gpu_ok.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      const auto l0 = download_as_double(ctx, d_l);
+      const auto g0 = download_as_double(ctx, d_g);
+      const auto lap0 = download_as_double(ctx, d_lap);
+      const auto plan_ok = gpu_ok.recenter_det_gauge(ctx, 0.0, false, 0.0);
+      CHECK_COND(plan_ok.applied && !plan_ok.scale_lr_heads && plan_ok.scale_env_lr,
+                 "Gauge-LrNorm-Only-F64 applied via env_lr without scaling olr/lv");
+      const auto diag_imm = gpu_ok.det_diagnostics(ctx);
+      gpu_ok.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      const auto l1 = download_as_double(ctx, d_l);
+      const auto g1 = download_as_double(ctx, d_g);
+      const auto lap1 = download_as_double(ctx, d_lap);
+      const auto diag1 = gpu_ok.det_diagnostics(ctx);
+      std::vector<double> p_ok1(P_ok);
+      gpu_ok.download_params(ctx, p_ok1.data());
+      double olr_diff = 0.0;
+      for (const auto& olr : lay_ok.orbital_lr) {
+        olr_diff = std::max(
+            olr_diff, max_rel_or_abs_diff(p_ok1.data() + olr.off_w, p_ok0.data() + olr.off_w,
+                                          olr.in_dim * olr.out_dim));
+      }
+      const double lv_diff = max_rel_or_abs_diff(p_ok1.data() + lay_ok.off_lowrank_v,
+                                                 p_ok0.data() + lay_ok.off_lowrank_v,
+                                                 K_ok * c_lr_ok.lowrank_rank * N);
+      double shift = 0.0;
+      for (std::size_t b = 0; b < B; ++b) shift += (l1[b] - l0[b]);
+      shift /= static_cast<double>(B);
+      double err_l = 0.0;
+      for (std::size_t b = 0; b < B; ++b) err_l = std::max(err_l, std::abs((l1[b] - l0[b]) - shift));
+      const double err_g = max_rel_or_abs_diff(g1.data(), g0.data(), B * D);
+      const double err_lap = max_rel_or_abs_diff(lap1.data(), lap0.data(), B);
+      const double err_imm = max_rel_or_abs_diff(
+          diag_imm.det_median_logdets.data(), diag1.det_median_logdets.data(), K_ok);
+      std::printf(
+          "[DET-GAUGE-LRNORM F64] abort_ok=1 | dlog=%.2e dgrad=%.2e dlap=%.2e imm_ld=%.2e | "
+          "olr_diff=%.1e lv_diff=%.1e\n",
+          err_l, err_g, err_lap, err_imm, olr_diff, lv_diff);
+      CHECK_COND(olr_diff == 0.0 && lv_diff == 0.0, "Gauge-LrNorm-Only-F64 olr & lv unchanged");
+      CHECK_COND(err_l < 1e-11 && err_g < 1e-10 && err_lap < 1e-10 && err_imm < 1e-10,
+                 "Gauge-LrNorm-Only-F64 exact invariance & immediate det_diagnostics");
+    }
   }
 
   // 11f) MR-NodusFormer v2 P0 Regression Suite:
@@ -2872,6 +2999,31 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
       ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
       verify_multiref_case<float>(ctx, ch3_open, c_ch3_r32, 3, 5e-4, 5e-3, "CH3-9e-da96-R32-TC",
                                   true, true);
+    }
+
+    // P0-F: Scale-Locked Bilinear Backflow (`normalize_lowrank_heads=true`)
+    //       Covers incremental SE-MH (`c_lr_se`), Kronecker `orbital_lr` + `lowrank_v` KFAC (`c_lr_all`),
+    //       CUDA Graph param-mutation replay, and production `C6H6 S2-v2-R32` (`P=779,058`) F64 + TC!
+    NodusFormerConfig c_lr_se = c_pi;
+    c_lr_se.normalize_lowrank_heads = true;
+    verify_multiref_case<double>(ctx, h2o, c_lr_se, 6, 1e-12, 1e-11, "H2O-P0-lrnorm-F64", true, true);
+    verify_multiref_case<float>(ctx, h2o, c_lr_se, 6, 2e-4, 3e-3, "H2O-P0-lrnorm-F32", true, true);
+
+    NodusFormerConfig c_lr_all = c_p0;
+    c_lr_all.normalize_lowrank_heads = true;
+    verify_multiref_case<double>(ctx, h2o, c_lr_all, 6, 1e-12, 1e-11, "H2O-P0-lrnorm-ALL-F64", true,
+                                 true);
+    verify_multiref_case<float>(ctx, h2o, c_lr_all, 6, 3e-4, 4e-3, "H2O-P0-lrnorm-ALL-F32", true,
+                                true);
+
+    NodusFormerConfig c_s2r32_lr = c_s2r32;
+    c_s2r32_lr.normalize_lowrank_heads = true;
+    verify_multiref_case<double>(ctx, c6h6_p0, c_s2r32_lr, 2, 1e-11, 1e-10,
+                                 "C6H6-S2v2-R32-LRN-F64", true, false);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, c6h6_p0, c_s2r32_lr, 2, 5e-4, 1e-2,
+                                  "C6H6-S2v2-R32-LRN-TC", true, false);
     }
   }
 }

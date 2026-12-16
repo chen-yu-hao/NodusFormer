@@ -696,7 +696,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
                        bool use_det_weights, double envelope_sigma_min, bool zora_features,
                        bool use_en_jastrow, double en_jastrow_init_cusp_frac,
                        bool normalize_envelope_pi, bool zora_envelope_init,
-                       bool lowrank_v_kfac_kronecker) {
+                       bool lowrank_v_kfac_kronecker, bool normalize_lowrank_heads) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -726,6 +726,7 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
              c.use_en_jastrow = use_en_jastrow;
              c.en_jastrow_init_cusp_frac = en_jastrow_init_cusp_frac;
              c.normalize_envelope_pi = normalize_envelope_pi;
+             c.normalize_lowrank_heads = normalize_lowrank_heads;
              c.zora_envelope_init = zora_envelope_init;
              c.lowrank_v_kfac_kronecker = lowrank_v_kfac_kronecker;
              auto h = std::make_shared<PyGpuNodusFormer<T>>();
@@ -748,7 +749,8 @@ void register_gpu_precision_bindings(py::module_& m, const std::string& sfx) {
            py::arg("envelope_sigma_min") = 0.0, py::arg("zora_features") = false,
            py::arg("use_en_jastrow") = false, py::arg("en_jastrow_init_cusp_frac") = 0.0,
            py::arg("normalize_envelope_pi") = false, py::arg("zora_envelope_init") = false,
-           py::arg("lowrank_v_kfac_kronecker") = false);
+           py::arg("lowrank_v_kfac_kronecker") = false,
+           py::arg("normalize_lowrank_heads") = false);
 
   py::class_<PyGpuFirNodusFormer<T>, PyGpuWavefunction<T>, std::shared_ptr<PyGpuFirNodusFormer<T>>>(
       m, fnf_name.c_str())
@@ -1703,7 +1705,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                        bool use_attn_out_proj, bool use_det_weights, double envelope_sigma_min,
                        bool zora_features, bool use_en_jastrow, double en_jastrow_init_cusp_frac,
                        bool normalize_envelope_pi, bool zora_envelope_init,
-                       bool lowrank_v_kfac_kronecker) {
+                       bool lowrank_v_kfac_kronecker, bool normalize_lowrank_heads) {
              net::NodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
              c.embed_dim = static_cast<std::size_t>(embed_dim);
@@ -1734,6 +1736,7 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.use_en_jastrow = use_en_jastrow;
              c.en_jastrow_init_cusp_frac = en_jastrow_init_cusp_frac;
              c.normalize_envelope_pi = normalize_envelope_pi;
+             c.normalize_lowrank_heads = normalize_lowrank_heads;
              c.zora_envelope_init = zora_envelope_init;
              c.lowrank_v_kfac_kronecker = lowrank_v_kfac_kronecker;
              return std::make_shared<net::NodusFormerWavefunction>(sys, c, seed);
@@ -1752,7 +1755,8 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            py::arg("use_det_weights") = false, py::arg("envelope_sigma_min") = 0.0,
            py::arg("zora_features") = false, py::arg("use_en_jastrow") = false,
            py::arg("en_jastrow_init_cusp_frac") = 0.0, py::arg("normalize_envelope_pi") = false,
-           py::arg("zora_envelope_init") = false, py::arg("lowrank_v_kfac_kronecker") = false)
+           py::arg("zora_envelope_init") = false, py::arg("lowrank_v_kfac_kronecker") = false,
+           py::arg("normalize_lowrank_heads") = false)
       .def("orbitals", [](const net::NodusFormerWavefunction& wf, F64Array R) {
         core::Arena arena(1 << 20);
         std::vector<F64Array> out;

@@ -692,6 +692,7 @@ void GpuTrainer<T>::build_wavefunction() {
       nf.use_en_jastrow = nc.nodusformer.use_en_jastrow;
       nf.en_jastrow_init_cusp_frac = nc.nodusformer.en_jastrow_init_cusp_frac;
       nf.normalize_envelope_pi = nc.nodusformer.normalize_envelope_pi;
+      nf.normalize_lowrank_heads = nc.nodusformer.normalize_lowrank_heads;
       nf.zora_envelope_init = nc.nodusformer.zora_envelope_init;
       nf.lowrank_v_kfac_kronecker = nc.nodusformer.lowrank_v_kfac_kronecker;
       auto cpu_nf = std::make_shared<net::NodusFormerWavefunction>(sys_, nf, opts_.seed);

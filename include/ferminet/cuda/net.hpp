@@ -472,6 +472,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
     bool applied = false;
     bool scale_env_1e = false;
     bool scale_env_lr = false;
+    bool scale_lr_heads = true;
     double alpha_max_shift = 0.0;
     double floor = 0.0;
     double pull = 0.0;

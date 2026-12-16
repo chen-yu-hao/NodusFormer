@@ -1362,6 +1362,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "network.nodusformer.use_en_jastrow") cfg.network.nodusformer.use_en_jastrow = as_bool();
   else if (key == "network.nodusformer.en_jastrow_init_cusp_frac") cfg.network.nodusformer.en_jastrow_init_cusp_frac = as_dbl();
   else if (key == "network.nodusformer.normalize_envelope_pi") cfg.network.nodusformer.normalize_envelope_pi = as_bool();
+  else if (key == "network.nodusformer.normalize_lowrank_heads") cfg.network.nodusformer.normalize_lowrank_heads = as_bool();
   else if (key == "network.nodusformer.zora_envelope_init") cfg.network.nodusformer.zora_envelope_init = as_bool();
   else if (key == "network.nodusformer.lowrank_v_kfac_kronecker") cfg.network.nodusformer.lowrank_v_kfac_kronecker = as_bool();
   else if (key == "network.nodusformer.dense_steps" || key == "network.nodusformer.mlp_hidden_dims") {
@@ -1904,6 +1905,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"use_en_jastrow\": " << (network.nodusformer.use_en_jastrow ? "true" : "false")
     << ", \"en_jastrow_init_cusp_frac\": " << network.nodusformer.en_jastrow_init_cusp_frac
     << ", \"normalize_envelope_pi\": " << (network.nodusformer.normalize_envelope_pi ? "true" : "false")
+    << ", \"normalize_lowrank_heads\": " << (network.nodusformer.normalize_lowrank_heads ? "true" : "false")
     << ", \"zora_envelope_init\": " << (network.nodusformer.zora_envelope_init ? "true" : "false")
     << ", \"lowrank_v_kfac_kronecker\": " << (network.nodusformer.lowrank_v_kfac_kronecker ? "true" : "false")
     << ", \"mlp_hidden_dims\": [";
