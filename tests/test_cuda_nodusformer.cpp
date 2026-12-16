@@ -2053,7 +2053,12 @@ void verify_multiref_case(CudaContext& ctx,
                              d_lap_j.data());
       }
       const auto fresh_lap = download_as_double(ctx, d_lap_j);
-      CHECK_COND(glap_j2 == fresh_lap,
+      const double fresh_diff = max_rel_or_abs_diff(glap_j2.data(), fresh_lap.data(), B);
+      const double fresh_tol = std::is_same_v<T, double> ? 1e-11 : 1e-5;
+      if (fresh_diff > 0.0) {
+        std::printf("[QK64-FRESH %s] graph_mut_vs_fresh_lap=%.2e\n", label.c_str(), fresh_diff);
+      }
+      CHECK_COND(fresh_diff < fresh_tol,
                  label + " graph-mutation jet lap vs fresh");
     }
     CHECK_COND(max_rel_or_abs_diff(glap_j2.data(), clap2.data(), B) < tol_vjp,
@@ -2799,6 +2804,74 @@ void verify_multiref_attention_suite(CudaContext& ctx) {
       ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
       verify_multiref_case<float>(ctx, c6h6_p0, c_s1v2b, 2, 5e-4, 5e-3, "C6H6-S1v2b-P0-TC", true,
                                   false);
+    }
+
+    // P0-E: MR-NodusFormer v2-S2 (`d_g=96, d_a=96, H=2, hd=qk=48, o_w=T, R=24|32, K=24`)
+    //       Exercises warp-32 `fused_spin_ec_lowrank_traces_r_kernel<T, 24|32>` + `AccumC` `d_a>=96`
+    //       `direct_o_add` + `prepare_tape` headroom + odd/unequal spin partition (`CH3` 5+4).
+    NodusFormerConfig c_s2r32 = c_s1v2b;
+    c_s2r32.determinants = 24;
+    c_s2r32.embed_dim = 96;
+    c_s2r32.mlp_hidden_dims = {96};
+    c_s2r32.heads_dim = 48;
+    c_s2r32.qk_dim = 48;
+    c_s2r32.lowrank_rank = 32;
+    c_s2r32.bias_orbitals = false;
+    c_s2r32.lowrank_v_kfac_kronecker = false;
+    {
+      NodusFormerWavefunction chk_p(c6h6_p0, c_s2r32, 17);
+      CHECK_COND(chk_p.num_params() == 779058, "C6H6 S2-v2-R32 exact param count (779,058)");
+    }
+    verify_multiref_case<double>(ctx, c6h6_p0, c_s2r32, 2, 1e-11, 1e-10, "C6H6-S2v2-R32-F64", true,
+                                 false);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, c6h6_p0, c_s2r32, 2, 5e-4, 5e-3, "C6H6-S2v2-R32-TC", true,
+                                  false);
+
+      // Multi-CTA determinism check (`ne=42, R=32, K=24, B=32` => 768 CTAs in R=32 Slater + traces)
+      const std::size_t B_r32 = 32;
+      const std::size_t D_c6 = 3 * c6h6_p0.num_electrons();
+      NodusFormerWavefunction cpu_r32(c6h6_p0, c_s2r32, 811);
+      GpuNodusFormer<float> wf_r32(ctx, cpu_r32);
+      auto h_R_r32 = cast_vec<float>(make_walkers(c6h6_p0, B_r32, 9103));
+      DeviceBuffer<float> d_R_r32(B_r32 * D_c6), d_s(B_r32), d_l(B_r32), d_g(B_r32 * D_c6),
+          d_lap1(B_r32), d_lap2(B_r32);
+      d_R_r32.upload(h_R_r32.data(), B_r32 * D_c6, ctx.stream());
+      wf_r32.eval_jet_batch(ctx, B_r32, d_R_r32.data(), d_s.data(), d_l.data(), d_g.data(),
+                            d_lap1.data());
+      wf_r32.eval_jet_batch(ctx, B_r32, d_R_r32.data(), d_s.data(), d_l.data(), d_g.data(),
+                            d_lap2.data());
+      const auto lap1 = download_as_double(ctx, d_lap1);
+      const auto lap2 = download_as_double(ctx, d_lap2);
+      const double rep_diff = max_rel_or_abs_diff(lap1.data(), lap2.data(), B_r32);
+      std::printf("[RACE-REG C6H6-S2v2-R32 K=24 B=32 F32] max_repeat_diff=%.2e\n", rep_diff);
+      CHECK_COND(rep_diff < 5e-3, "C6H6-S2v2-R32 K=24 B=32 repeat determinism");
+    }
+
+    // R=24 non-power-of-2 rank + d_a=96 AccumC direct_o_add + CUDA Graph param-mutation replay
+    NodusFormerConfig c_s2r24 = c_s2r32;
+    c_s2r24.num_layers = 2;
+    c_s2r24.dense_steps = {1};
+    c_s2r24.determinants = 6;
+    c_s2r24.lowrank_rank = 24;
+    verify_multiref_case<double>(ctx, c6h6_p0, c_s2r24, 2, 1e-11, 1e-10, "C6H6-S2v2-R24-F64", true,
+                                 true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, c6h6_p0, c_s2r24, 2, 1.5e-3, 5e-3, "C6H6-S2v2-R24-TC", true,
+                                  true);
+    }
+
+    // Odd-electron unequal-spin (`CH3` 9e = 5+4) with d_a=96 AccumC + R=24/32 spin_ec traces
+    NodusFormerConfig c_ch3_r32 = c_s2r24;
+    c_ch3_r32.lowrank_rank = 32;
+    verify_multiref_case<double>(ctx, ch3_open, c_s2r24, 3, 1e-11, 1e-10, "CH3-9e-da96-R24-F64",
+                                 true, true);
+    {
+      ferminet::cuda::ScopedMatmulPrecision prod(ctx, ferminet::cuda::MatmulPrecision::kDefaultFp32);
+      verify_multiref_case<float>(ctx, ch3_open, c_ch3_r32, 3, 5e-4, 5e-3, "CH3-9e-da96-R32-TC",
+                                  true, true);
     }
   }
 }

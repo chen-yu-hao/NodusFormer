@@ -7802,6 +7802,18 @@ GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefu
             nf_slater::detail::kFusedOlrTracesSmemBytes, true);
       }
     }
+  } else if (rank == 24) {
+    const std::size_t smem_r24 = nf_slater::detail::spin_ec_lowrank_traces_smem_bytes<T, 24>(ne);
+    if (smem_r24 + 256 > def_smem && smem_r24 + 256 <= max_smem) {
+      (void)nf_slater::detail::configure_slater_smem<4, T>(
+          ctx, nf_slater::detail::fused_spin_ec_lowrank_traces_r_kernel<T, 24>, smem_r24);
+    }
+  } else if (rank == 32) {
+    const std::size_t smem_r32 = nf_slater::detail::spin_ec_lowrank_traces_smem_bytes<T, 32>(ne);
+    if (smem_r32 + 256 > def_smem && smem_r32 + 256 <= max_smem) {
+      (void)nf_slater::detail::configure_slater_smem<5, T>(
+          ctx, nf_slater::detail::fused_spin_ec_lowrank_traces_r_kernel<T, 32>, smem_r32);
+    }
   }
   if constexpr (std::is_same_v<T, float>) {
     nf_attn_fast::preconfigure_fp32_waa_hm_kernels(ctx);
@@ -10287,7 +10299,12 @@ bool GpuNodusFormer<T>::prepare_tape(CudaContext& ctx, std::size_t batch, const 
       sizeof(int);
   const std::size_t free_vram = ctx.free_and_total_vram().first;
   const std::size_t avail = free_vram + tape.reusable_bytes();
-  if (need_bytes > avail / 3) {
+  constexpr std::size_t kTapeMinHeadroom = 4ULL << 30;
+  const bool fits_tape_budget =
+      (need_bytes <= avail / 3) ||
+      (avail >= 2 * kTapeMinHeadroom && need_bytes <= avail / 2 &&
+       need_bytes + kTapeMinHeadroom <= avail);
+  if (!fits_tape_budget) {
     tape.release();
     return false;
   }
@@ -10546,13 +10563,6 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       (lay_.env_lr_spec.cfg.kind == net::EnvelopeKind::kIsotropic ||
        lay_.env_lr_spec.cfg.kind == net::EnvelopeKind::kNull);
   const bool use_token_major_a = !coop_fp64_attn && lr_iso_or_null && (cfg_.num_layers > 0);
-  const std::size_t smem_r16_traces = (2 * ne * 16 + 2048) * sizeof(T);
-  const bool r16_traces_fit_smem = (smem_r16_traces + 256 <= max_smem);
-  const bool zero_scatter_lr_tm =
-      use_token_major_a && (rank > 0) &&
-      ((ne <= 32) ? (rank <= 16) : (rank == 16 && (r16_traces_fit_smem || k_tot <= 8)));
-  const bool use_tm_r16_slater =
-      zero_scatter_lr_tm && (rank == 16) && (r16_traces_fit_smem || k_tot <= 8) && (ne >= 8);
   const std::size_t n_ch = lay_.active_spin_counts.size();
   const std::size_t ns0 = (n_ch >= 1) ? lay_.active_spin_counts[0] : 0;
   const std::size_t ns1 = (n_ch == 2) ? lay_.active_spin_counts[1] : 0;
@@ -10560,8 +10570,25 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       (n_ch == 1 && lay_.active_spin_offsets[0] == 0 && ns0 == ne) ||
       (n_ch == 2 && lay_.active_spin_offsets[0] == 0 && lay_.active_spin_offsets[1] == ns0 &&
        ns0 + ns1 == ne);
+  const std::size_t smem_r16_traces = (2 * ne * 16 + 2048) * sizeof(T);
+  const bool r16_traces_fit_smem = (smem_r16_traces + 256 <= max_smem);
+  const std::size_t smem_r24_traces =
+      nf_slater::detail::spin_ec_lowrank_traces_smem_bytes<T, 24>(ne);
+  const std::size_t smem_r32_traces =
+      nf_slater::detail::spin_ec_lowrank_traces_smem_bytes<T, 32>(ne);
+  const bool use_spin_ec_r24_32 =
+      use_token_major_a && spin_partition_ok && (ne >= 8) &&
+      ((rank == 24 && smem_r24_traces + 256 <= max_smem) ||
+       (rank == 32 && smem_r32_traces + 256 <= max_smem));
+  const bool zero_scatter_lr_tm =
+      use_spin_ec_r24_32 ||
+      (use_token_major_a && (rank > 0) &&
+       ((ne <= 32) ? (rank <= 16) : (rank == 16 && (r16_traces_fit_smem || k_tot <= 8))));
+  const bool use_tm_r16_slater =
+      use_spin_ec_r24_32 ||
+      (zero_scatter_lr_tm && (rank == 16) && (r16_traces_fit_smem || k_tot <= 8) && (ne >= 8));
   const bool use_spin_ec_lr =
-      use_tm_r16_slater && spin_partition_ok && r16_traces_fit_smem;
+      use_spin_ec_r24_32 || (use_tm_r16_slater && spin_partition_ok && r16_traces_fit_smem);
   const bool use_fused_olr_traces_fp32 =
       std::is_same_v<T, float> && use_spin_ec_lr && (ne > 32) && (d_a == 64) && (rank == 16) &&
       (nf_slater::detail::kFusedOlrTracesSmemBytes + 256 <= max_smem);
@@ -10775,16 +10802,14 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       };
       auto project_tm_da = [&](const T* src_tm, const T* w_mat, T* dst_tm, T beta = T(0)) {
         const std::size_t m_rows = B_c * ne * (D + 2);
-        if (beta == T(0)) {
-          if (d_a == 256 &&
-              nf_attn_fast::linear_tc_c256<T>(ctx, m_rows, d_a, src_tm, w_mat, d_a, dst_tm)) {
-            return;
-          }
-          if (d_a >= 96 &&
-              nf_attn_fast::linear_tc<T>(ctx, m_rows, d_a, d_a, src_tm, d_a, w_mat, d_a, dst_tm,
-                                         d_a)) {
-            return;
-          }
+        if (beta == T(0) && d_a == 256 &&
+            nf_attn_fast::linear_tc_c256<T>(ctx, m_rows, d_a, src_tm, w_mat, d_a, dst_tm)) {
+          return;
+        }
+        if (d_a >= 96 &&
+            nf_attn_fast::linear_tc<T>(ctx, m_rows, d_a, d_a, src_tm, d_a, w_mat, d_a, dst_tm,
+                                       d_a, beta)) {
+          return;
         }
         blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, m_rows, d_a, d_a,
                       T(1), src_tm, d_a, w_mat, d_a, beta, dst_tm, d_a);
@@ -11028,7 +11053,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                 if (fuse_vwa_now) v_precomputed = true;
                 if (write_spin_ec_now || fuse_olr_now) wrote_a_spin_ec = true;
               } else if (da.has_out_proj) {
-                const bool direct_o_add = !use_tc_c256_general && (d_a < 96);
+                const bool direct_o_add = !use_tc_c256_general;
                 {
                   DeviceArenaScope op_scope(ctx.arena());
                   T* o_tm = ctx.arena().alloc<T>(B_c * ne * (D + 2) * d_a);
@@ -11274,7 +11299,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
               nf_attn_fast::launch_sparse_dense_add_jet_tm<T>(ctx, B_c, ne, d_qk, q_5p, q_tm,
                                                               saved_qd);
               if (da.has_out_proj) {
-                const bool direct_o_add = !use_tc_c256_general && (d_a < 96);
+                const bool direct_o_add = !use_tc_c256_general;
                 {
                   DeviceArenaScope op_scope(ctx.arena());
                   T* o_tm = ctx.arena().alloc<T>(B_c * ne * (D + 2) * d_a);
@@ -11996,6 +12021,23 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
               static_cast<int>(ne), static_cast<long long>(D * ne), d_h, static_cast<int>(ne),
               static_cast<long long>(D * ne), static_cast<int>(M_wtile));
 
+          auto run_spin_ec_traces = [&]() {
+            const T* p_ch0 = p_raw_tm;
+            const T* p_ch1 = (ns1 > 0) ? (p_raw_tm + ns0 * B_c * (D + 2) * mr_tile) : nullptr;
+            if (rank == 16) {
+              nf_slater::launch_fused_spin_ec_lowrank_traces_r16<T>(
+                  ctx, ctx.arena(), w0, bk0, W_tile, k_len, ne, ns0, ns1, signs_t, d_h, d_bt,
+                  p_ch0, p_ch1, env_lr_val, env_lr_self_g, dlog_t, llog_t);
+            } else if (rank == 24) {
+              nf_slater::launch_fused_spin_ec_lowrank_traces_r<T, 24>(
+                  ctx, ctx.arena(), w0, bk0, W_tile, k_len, ne, ns0, ns1, signs_t, d_h, d_bt,
+                  p_ch0, p_ch1, env_lr_val, env_lr_self_g, dlog_t, llog_t);
+            } else {
+              nf_slater::launch_fused_spin_ec_lowrank_traces_r<T, 32>(
+                  ctx, ctx.arena(), w0, bk0, W_tile, k_len, ne, ns0, ns1, signs_t, d_h, d_bt,
+                  p_ch0, p_ch1, env_lr_val, env_lr_self_g, dlog_t, llog_t);
+            }
+          };
           if constexpr (std::is_same_v<T, float>) {
             if (use_fused_olr_traces_fp32) {
               const float* a_ch0 = a_spin_ec;
@@ -12009,12 +12051,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
                   d_h, d_bt, a_ch0, a_ch1, w_olr0, w_olr1, env_lr_val, env_lr_self_g, dlog_t,
                   llog_t);
             } else if (use_spin_ec_lr) {
-              const float* p_ch0 = p_raw_tm;
-              const float* p_ch1 =
-                  (ns1 > 0) ? (p_raw_tm + ns0 * B_c * (D + 2) * mr_tile) : nullptr;
-              nf_slater::launch_fused_spin_ec_lowrank_traces_r16<float>(
-                  ctx, ctx.arena(), w0, bk0, W_tile, k_len, ne, ns0, ns1, signs_t, d_h, d_bt,
-                  p_ch0, p_ch1, env_lr_val, env_lr_self_g, dlog_t, llog_t);
+              run_spin_ec_traces();
             } else {
               nf_slater::launch_fused_tm_lowrank_traces_r16<float>(
                   ctx, ctx.arena(), w0, bk0, M_wtile, k_len, ne, signs_t, d_h, d_bt, p_raw_tm,
@@ -12022,11 +12059,7 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             }
           } else {
             if (use_spin_ec_lr) {
-              const T* p_ch0 = p_raw_tm;
-              const T* p_ch1 = (ns1 > 0) ? (p_raw_tm + ns0 * B_c * (D + 2) * mr_tile) : nullptr;
-              nf_slater::launch_fused_spin_ec_lowrank_traces_r16<T>(
-                  ctx, ctx.arena(), w0, bk0, W_tile, k_len, ne, ns0, ns1, signs_t, d_h, d_bt,
-                  p_ch0, p_ch1, env_lr_val, env_lr_self_g, dlog_t, llog_t);
+              run_spin_ec_traces();
             } else {
               nf_slater::launch_fused_tm_lowrank_traces_r16<T>(
                   ctx, ctx.arena(), w0, bk0, M_wtile, k_len, ne, signs_t, d_h, d_bt, p_raw_tm,

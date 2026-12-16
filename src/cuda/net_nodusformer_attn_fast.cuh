@@ -8428,7 +8428,8 @@ inline bool linear_tc(CudaContext& ctx,
                       const T* W,
                       std::size_t ldW,
                       T* C,
-                      std::size_t ldC);
+                      std::size_t ldC,
+                      T beta = T(0));
 
 template <typename T>
 inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
@@ -11617,6 +11618,7 @@ __global__ __launch_bounds__(128) void encode_a_ozaki_c256_kernel(
 
 // --- General Exact GEMM Kernels (arbitrary `K_pad`, any `N > 0`, 3-stage `cp.async`!) ---
 
+template <bool AccumC = false>
 __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_kernel(
     std::size_t M,
     int N,
@@ -11754,13 +11756,28 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_kernel(
         if (c1_ok) {
           const float v1 = fmaf(clo[j][1], kInv2048, chi[j][1]) * (sa0 * sb1);
           if (vec2_c) {
-            *reinterpret_cast<float2*>(C + r0 * c_stride + c0) = make_float2(v0, v1);
+            float2* dst = reinterpret_cast<float2*>(C + r0 * c_stride + c0);
+            if constexpr (AccumC) {
+              const float2 prev = *dst;
+              *dst = make_float2(prev.x + v0, prev.y + v1);
+            } else {
+              *dst = make_float2(v0, v1);
+            }
           } else {
-            C[r0 * c_stride + c0] = v0;
-            C[r0 * c_stride + c0 + 1] = v1;
+            if constexpr (AccumC) {
+              C[r0 * c_stride + c0] += v0;
+              C[r0 * c_stride + c0 + 1] += v1;
+            } else {
+              C[r0 * c_stride + c0] = v0;
+              C[r0 * c_stride + c0 + 1] = v1;
+            }
           }
         } else {
-          C[r0 * c_stride + c0] = v0;
+          if constexpr (AccumC) {
+            C[r0 * c_stride + c0] += v0;
+          } else {
+            C[r0 * c_stride + c0] = v0;
+          }
         }
       }
       if (r1 < M) {
@@ -11768,13 +11785,28 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_kernel(
         if (c1_ok) {
           const float v1 = fmaf(clo[j][3], kInv2048, chi[j][3]) * (sa1 * sb1);
           if (vec2_c) {
-            *reinterpret_cast<float2*>(C + r1 * c_stride + c0) = make_float2(v0, v1);
+            float2* dst = reinterpret_cast<float2*>(C + r1 * c_stride + c0);
+            if constexpr (AccumC) {
+              const float2 prev = *dst;
+              *dst = make_float2(prev.x + v0, prev.y + v1);
+            } else {
+              *dst = make_float2(v0, v1);
+            }
           } else {
-            C[r1 * c_stride + c0] = v0;
-            C[r1 * c_stride + c0 + 1] = v1;
+            if constexpr (AccumC) {
+              C[r1 * c_stride + c0] += v0;
+              C[r1 * c_stride + c0 + 1] += v1;
+            } else {
+              C[r1 * c_stride + c0] = v0;
+              C[r1 * c_stride + c0 + 1] = v1;
+            }
           }
         } else {
-          C[r1 * c_stride + c0] = v0;
+          if constexpr (AccumC) {
+            C[r1 * c_stride + c0] += v0;
+          } else {
+            C[r1 * c_stride + c0] = v0;
+          }
         }
       }
     }
@@ -14316,7 +14348,8 @@ inline bool linear_tc(CudaContext& ctx,
                       const T* W,
                       std::size_t ldW,
                       T* C,
-                      std::size_t ldC) {
+                      std::size_t ldC,
+                      T beta) {
   if (!can_use_exact_tc<T>(ctx) || M == 0 || N == 0 || K == 0) return false;
   if (ldA < K || ldW < N || ldC < N) return false;
   const std::size_t max_int = static_cast<std::size_t>(std::numeric_limits<int>::max());
@@ -14325,6 +14358,7 @@ inline bool linear_tc(CudaContext& ctx,
     return false;
   }
   if constexpr (std::is_same_v<T, float>) {
+    if (beta != 0.0f && beta != 1.0f) return false;
     // 3-stage `cp.async` `64x128` exact `3x-FP16` TC beats cuBLAS SGEMM on sm_80+ once compute
     // dominates quantizer traffic (`K * N >= 4096`, `K >= 32`, `N >= 32`, `M >= 512`).
     if (M < 512 || N < 32 || K < 32 || K * N < 4096) return false;
@@ -14351,11 +14385,18 @@ inline bool linear_tc(CudaContext& ctx,
         B_hi, B_lo, scB);
     const dim3 grid(static_cast<unsigned int>((M + 63) / 64),
                     static_cast<unsigned int>((N + 127) / 128));
-    detail_tc::gemm_3xfp16_sm80_64x128_kernel<<<grid, 256, 0, ctx.stream()>>>(
-        M, static_cast<int>(N), static_cast<int>(K_pad), A_hi, A_lo, scA, B_hi, B_lo, scB, C,
-        static_cast<int>(ldC));
+    if (beta == 1.0f) {
+      detail_tc::gemm_3xfp16_sm80_64x128_kernel<true><<<grid, 256, 0, ctx.stream()>>>(
+          M, static_cast<int>(N), static_cast<int>(K_pad), A_hi, A_lo, scA, B_hi, B_lo, scB, C,
+          static_cast<int>(ldC));
+    } else {
+      detail_tc::gemm_3xfp16_sm80_64x128_kernel<false><<<grid, 256, 0, ctx.stream()>>>(
+          M, static_cast<int>(N), static_cast<int>(K_pad), A_hi, A_lo, scA, B_hi, B_lo, scB, C,
+          static_cast<int>(ldC));
+    }
     return true;
   } else {
+    if (beta != 0.0) return false;
     if (!is_non_dmma_sm80_plus<T>(ctx)) return false;
     // Exact 16-mod Ozaki-II INT8 TC on non-DMMA sm_86/sm_89:
     // `scale_bits = 57` is CRT-exact for `K <= 512`; `56` extends exactness up to `K <= 2048`.
