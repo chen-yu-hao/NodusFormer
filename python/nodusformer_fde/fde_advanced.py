@@ -1135,6 +1135,14 @@ def eval_damped_electric_field_kernel(
   d = np.asarray(diff_vec, dtype=np.float64)
   r2 = np.sum(d * d, axis=-1)
   r = np.sqrt(r2 + 1e-24)
+  if damping_mode not in ("tang_toennies", "thole_exp"):
+    raise ValueError(f"Unknown damping_mode={damping_mode!r}")
+  if float(a_damp) <= 0.0:
+    # A non-positive damping width disables short-range damping.  Keep this
+    # consistent with the native FDE evaluator and use the undamped Coulomb
+    # field, while retaining the finite-distance floor at the origin.
+    r_safe = np.maximum(np.sqrt(r2), 1e-4)
+    return d / (r_safe[..., None] ** 3)
   ar = float(a_damp) * r
 
   if damping_mode == "tang_toennies":
