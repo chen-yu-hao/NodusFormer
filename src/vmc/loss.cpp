@@ -362,9 +362,11 @@ VmcLossAuxData VmcLossEvaluator::evaluate(const Wavefunction& wf,
   }
 
   // 4. Evaluate per-walker parameter sensitivities `O_re = nabla_theta ln|Psi|` (and `O_im`).
-  core::Tensor<double> O_re({B, P}, true);
+  // `eval_param_grad` overwrites every requested sensitivity entry, so zero-initialization
+  // would only add a full B x P memset to every optimization step.
+  core::Tensor<double> O_re({B, P}, false);
   core::Tensor<double> O_im;
-  if (is_complex) O_im.resize({B, P}, true);
+  if (is_complex) O_im.resize({B, P}, false);
 
   if (want_kfac) {
     // Run sequentially in walker order when `kfac_acc != nullptr` so non-thread-safe accumulators
