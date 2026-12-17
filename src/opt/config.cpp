@@ -3229,6 +3229,7 @@ void apply_nodusformer_compact_preset(FermiNetConfig& cfg) {
   // core-resolved pair basis, and many-body Jastrow add expressiveness at
   // linear or quadratic cost.
   auto& nf = cfg.network.nodusformer;
+  nf.num_layers = 4;
   nf.heads_dim = 16;
   nf.qk_dim = 8;
   nf.lowrank_rank = 16;
