@@ -86,6 +86,45 @@ double compute_intensive_gram_trace_mean(double gram_trace,
   return gram_trace / static_cast<double>(eff_m);
 }
 
+double compute_adaptive_var_brake(const DampingConfig& cfg,
+                                  std::int64_t step,
+                                  double energy_variance,
+                                  AdaptiveVarState* adaptive_state) noexcept {
+  // A non-finite variance (NaN/Inf walker batch) must not poison the persistent EMA state:
+  // reuse the current EMA (or a neutral 1.0 before initialization) for this step.
+  double cur_var = std::max(energy_variance, 1.0e-12);
+  if (!std::isfinite(energy_variance)) {
+    cur_var = (adaptive_state != nullptr && adaptive_state->initialized &&
+               std::isfinite(adaptive_state->ema_energy_var))
+                  ? adaptive_state->ema_energy_var
+                  : 1.0;
+  }
+  double ratio = 1.0;
+  if (adaptive_state != nullptr) {
+    if (!adaptive_state->initialized || step == 0) {
+      adaptive_state->ema_energy_var = cur_var;
+      adaptive_state->ref_energy_var = cur_var;
+      adaptive_state->initialized = true;
+    } else {
+      adaptive_state->ema_energy_var =
+          cfg.var_ema_decay * adaptive_state->ema_energy_var +
+          (1.0 - cfg.var_ema_decay) * cur_var;
+      // Continuously track the lowest smoothed variance envelope achieved so far:
+      // - During healthy variance descent, ref_energy_var follows ema_energy_var downward
+      //   (ratio = 1.0), so high pretrain variance never pins damping at damping_min.
+      // - Whenever variance rebounds above the best smoothed floor (destabilization / spikes),
+      //   ratio = ema_energy_var / ref_energy_var > 1.0 immediately brakes by raising damping.
+      if (adaptive_state->ema_energy_var < adaptive_state->ref_energy_var) {
+        adaptive_state->ref_energy_var = adaptive_state->ema_energy_var;
+      }
+    }
+    ratio = clamp_val(adaptive_state->ema_energy_var /
+                          std::max(adaptive_state->ref_energy_var, 1.0e-12),
+                      1.0, 1.0e4);
+  }
+  return std::sqrt(ratio);
+}
+
 double compute_damping(const DampingConfig& cfg,
                        std::int64_t step,
                        double gram_trace_mean,
@@ -111,40 +150,11 @@ double compute_damping(const DampingConfig& cfg,
       return clamp_val(cfg.damping * sigma, cfg.damping_min, cfg.damping_max);
     }
     case DampingMode::Adaptive: {
-      // A non-finite variance (NaN/Inf walker batch) must not poison the persistent EMA state:
-      // reuse the current EMA (or a neutral 1.0 before initialization) for this step.
-      double cur_var = std::max(energy_variance, 1.0e-12);
-      if (!std::isfinite(energy_variance)) {
-        cur_var = (adaptive_state != nullptr && adaptive_state->initialized &&
-                   std::isfinite(adaptive_state->ema_energy_var))
-                      ? adaptive_state->ema_energy_var
-                      : 1.0;
-      }
-      double ratio = 1.0;
-      if (adaptive_state != nullptr) {
-        if (!adaptive_state->initialized || step == 0) {
-          adaptive_state->ema_energy_var = cur_var;
-          adaptive_state->ref_energy_var = cur_var;
-          adaptive_state->initialized = true;
-        } else {
-          adaptive_state->ema_energy_var =
-              cfg.var_ema_decay * adaptive_state->ema_energy_var +
-              (1.0 - cfg.var_ema_decay) * cur_var;
-          // Continuously track the lowest smoothed variance envelope achieved so far:
-          // - During healthy variance descent, ref_energy_var follows ema_energy_var downward
-          //   (ratio = 1.0), so high pretrain variance never pins damping at damping_min.
-          // - Whenever variance rebounds above the best smoothed floor (destabilization / spikes),
-          //   ratio = ema_energy_var / ref_energy_var > 1.0 immediately brakes by raising damping.
-          if (adaptive_state->ema_energy_var < adaptive_state->ref_energy_var) {
-            adaptive_state->ref_energy_var = adaptive_state->ema_energy_var;
-          }
-        }
-        ratio = clamp_val(adaptive_state->ema_energy_var /
-                              std::max(adaptive_state->ref_energy_var, 1.0e-12),
-                          1.0, 1.0e4);
-      }
-      return clamp_val(cfg.damping * std::sqrt(ratio) * decay_fac,
-                       cfg.damping_min, cfg.damping_max);
+      const double brake = compute_adaptive_var_brake(cfg, step, energy_variance, adaptive_state);
+      // Clamp deterministic decayed base damping to `[damping_min, damping_max]` before applying
+      // `brake` so variance-rebound braking stays active even after late damping reaches `damping_min`.
+      const double base_lam = clamp_val(cfg.damping * decay_fac, cfg.damping_min, cfg.damping_max);
+      return clamp_val(base_lam * brake, cfg.damping_min, cfg.damping_max);
     }
   }
   return cfg.damping;

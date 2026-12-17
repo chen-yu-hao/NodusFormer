@@ -2357,6 +2357,219 @@ __global__ __launch_bounds__(256, 4) void fused_spin_ec_lowrank_traces_r16_kerne
   }
 }
 
+template <typename T, int kRank>
+inline constexpr std::size_t spin_ec_lowrank_traces_smem_bytes(std::size_t ne) noexcept {
+  static_assert(kRank == 24 || kRank == 32);
+  constexpr std::size_t kWarps = std::is_same_v<T, float> ? 8u : 4u;
+  constexpr std::size_t kCwElems =
+      (kRank == 32) ? 1024u : (static_cast<std::size_t>(kRank) * (kRank + 1));
+  return (2 * ne * static_cast<std::size_t>(kRank) + kWarps * kCwElems) * sizeof(T);
+}
+
+// Warp-32 spin-separated (`p_ch[B_c, D+2, ns, k_tot*kRank]`) fused low-rank traces kernel for
+// `kRank ∈ {24, 32}` (`ne >= 8`):
+// - Each lane `s = lane < kRank` holds full column `C_ec[0..kRank-1, s]` in registers while
+//   reading `p_ch[..., k*kRank + lane]` coalesced in 1 cache line and broadcasting `s_bt[i, :]`
+//   via 128-bit `LDS.128` (`float4`/`double2`) with zero bank conflicts!
+// - `c_w` uses XOR swizzle (`kRank == 32`) or odd stride `25` (`kRank == 24`) for conflict-free
+//   `Tr(C_ec^2)` transpose reads (`42.5 KB` FP32 @42e R=32, `53.0 KB` FP64 @42e R=32).
+template <typename T, int kRank>
+__global__ __launch_bounds__(std::is_same_v<T, float> ? 256 : 128, 2)
+void fused_spin_ec_lowrank_traces_r_kernel(
+    std::size_t w0,
+    std::size_t bk0,
+    std::size_t W_tile,
+    std::size_t k_tot,
+    std::size_t ne,
+    std::size_t ns0,
+    std::size_t ns1,
+    const double* __restrict__ signs_all,
+    const T* __restrict__ h_wtile,
+    const T* __restrict__ bt_wtile,
+    const T* __restrict__ p_ch0,
+    const T* __restrict__ p_ch1,
+    const T* __restrict__ env_lr_val,
+    const T* __restrict__ env_lr_self_g,
+    double* __restrict__ dlog_all,
+    double* __restrict__ q_partials_out) {
+  static_assert(kRank == 24 || kRank == 32);
+  constexpr int kWarps = std::is_same_v<T, float> ? 8 : 4;
+  constexpr int kThreads = kWarps * 32;
+  constexpr int kCwStride = (kRank == 32) ? 32 : (kRank + 1);
+  constexpr int kCwElems = kRank * kCwStride;
+
+  const std::size_t k = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t ec_blk = static_cast<std::size_t>(blockIdx.y);
+  const std::size_t w_loc = static_cast<std::size_t>(blockIdx.z);
+  if (w_loc >= W_tile || k >= k_tot) return;
+
+  const std::size_t m_loc = w_loc * k_tot + k;
+  const std::size_t bk = bk0 + m_loc;
+  const std::size_t num_ec_blks = static_cast<std::size_t>(gridDim.y);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  if (signs_all[bk] == 0.0) {
+    if (tid == 0) {
+      q_partials_out[m_loc * num_ec_blks + ec_blk] = 0.0;
+    }
+    return;
+  }
+
+  extern __shared__ unsigned char smem_raw[];
+  T* s_bt = reinterpret_cast<T*>(smem_raw);
+  const int ne_i = static_cast<int>(ne);
+  const int nr_i = ne_i * kRank;
+  T* s_ev = s_bt + nr_i;
+  T* s_cw = s_ev + nr_i;
+  __shared__ double s_q_warp[kWarps];
+
+  const T* bt_src = bt_wtile + m_loc * static_cast<std::size_t>(nr_i);
+  const T* ev_src = env_lr_val + bk * static_cast<std::size_t>(nr_i);
+  for (int idx = tid; idx < nr_i; idx += kThreads) {
+    s_bt[idx] = sl_ldg(bt_src + idx);
+    s_ev[idx] = sl_ldg(ev_src + idx);
+  }
+  __syncthreads();
+
+  const int D_i = 3 * ne_i;
+  const std::size_t n_pl = static_cast<std::size_t>(D_i + 2);
+  const int mr_i = static_cast<int>(k_tot * kRank);
+  const std::size_t mr_sz = static_cast<std::size_t>(mr_i);
+  const std::size_t b = w0 + w_loc;
+  const bool s_active = (lane < kRank);
+  const int ns_arr[2] = {static_cast<int>(ns0), static_cast<int>(ns1)};
+  const int i0_arr[2] = {0, static_cast<int>(ns0)};
+  T* c_w = s_cw + warp_id * kCwElems;
+
+  double q_warp = 0.0;
+  for (int step = 0; step < 4; ++step) {
+    const int ec = static_cast<int>(ec_blk * 4 + static_cast<std::size_t>(step)) * kWarps + warp_id;
+    if (ec >= D_i) break;
+
+    const int e = ec / 3;
+    const T* h_ec =
+        h_wtile + (m_loc * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)) * ne;
+    const T h_ee = sl_ldg(h_ec + e);
+    const double t1 = static_cast<double>(h_ee);
+
+    T c_reg[kRank];
+#pragma unroll
+    for (int r = 0; r < kRank; ++r) c_reg[r] = T(0);
+    T hp_reg = T(0);
+
+    const std::size_t pl = b * n_pl + static_cast<std::size_t>(1 + ec);
+    const std::size_t col_off =
+        k * static_cast<std::size_t>(kRank) + static_cast<std::size_t>(lane);
+    const T* p_bases[2] = {
+        p_ch0 + pl * (ns0 * mr_sz) + col_off,
+        (ns1 > 0) ? (p_ch1 + pl * (ns1 * mr_sz) + col_off) : nullptr};
+
+    for (int ch = 0; ch < 2; ++ch) {
+      const int ns = ns_arr[ch];
+      if (ns == 0) continue;
+      const int i0 = i0_arr[ch];
+      const T* p_ptr = p_bases[ch];
+      const T* h_ptr = h_ec + i0;
+      const T* s_ev_ptr = s_ev + i0 * kRank + lane;
+      const T* s_bt_ptr = s_bt + i0 * kRank;
+
+      T p_cur = s_active ? sl_ldg(p_ptr) : T(0);
+      T ev_cur = s_active ? *s_ev_ptr : T(0);
+      for (int il = 0; il < ns; ++il) {
+        const T dp = p_cur * ev_cur;
+        p_ptr += mr_i;
+        s_ev_ptr += kRank;
+        if (il + 1 < ns) {
+          p_cur = s_active ? sl_ldg(p_ptr) : T(0);
+          ev_cur = s_active ? *s_ev_ptr : T(0);
+        }
+        const T h_v = sl_ldg(h_ptr + il);
+        if (s_active) {
+          hp_reg = sl_fma(h_v, dp, hp_reg);
+          if constexpr (std::is_same_v<T, float>) {
+            const float4* bv = reinterpret_cast<const float4*>(s_bt_ptr);
+#pragma unroll
+            for (int q = 0; q < kRank / 4; ++q) {
+              const float4 b4 = bv[q];
+              c_reg[4 * q + 0] = sl_fma(b4.x, dp, c_reg[4 * q + 0]);
+              c_reg[4 * q + 1] = sl_fma(b4.y, dp, c_reg[4 * q + 1]);
+              c_reg[4 * q + 2] = sl_fma(b4.z, dp, c_reg[4 * q + 2]);
+              c_reg[4 * q + 3] = sl_fma(b4.w, dp, c_reg[4 * q + 3]);
+            }
+          } else {
+            const double2* bv = reinterpret_cast<const double2*>(s_bt_ptr);
+#pragma unroll
+            for (int q = 0; q < kRank / 2; ++q) {
+              const double2 b2 = bv[q];
+              c_reg[2 * q + 0] = sl_fma(b2.x, dp, c_reg[2 * q + 0]);
+              c_reg[2 * q + 1] = sl_fma(b2.y, dp, c_reg[2 * q + 1]);
+            }
+          }
+        }
+        s_bt_ptr += kRank;
+      }
+    }
+
+    const T sg_s = s_active
+        ? sl_ldg(env_lr_self_g +
+                 (bk * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)) *
+                     static_cast<std::size_t>(kRank) +
+                 static_cast<std::size_t>(lane))
+        : T(0);
+    const T* be = s_bt + e * kRank;
+    double t2_loc = 0.0;
+    if (s_active) {
+      hp_reg = sl_fma(h_ee, sg_s, hp_reg);
+#pragma unroll
+      for (int r = 0; r < kRank; ++r) {
+        const T cv = sl_fma(be[r], sg_s, c_reg[r]);
+        c_reg[r] = cv;
+        if (r == lane) t2_loc = static_cast<double>(cv);
+        if constexpr (kRank == 32) {
+          c_w[32 * r + (r ^ lane)] = cv;
+        } else {
+          c_w[r * kCwStride + lane] = cv;
+        }
+      }
+    }
+    __syncwarp();
+
+    const double t2 = warp_sum_f64(t2_loc);
+    const double cross_loc =
+        s_active ? (static_cast<double>(hp_reg) * static_cast<double>(be[lane])) : 0.0;
+    const double cross = warp_sum_f64(cross_loc);
+
+    double q22_loc = 0.0;
+    if (s_active) {
+#pragma unroll
+      for (int r = 0; r < kRank; ++r) {
+        const T c_sr = (kRank == 32) ? c_w[32 * lane + (lane ^ r)] : c_w[lane * kCwStride + r];
+        q22_loc = fma(static_cast<double>(c_reg[r]), static_cast<double>(c_sr), q22_loc);
+      }
+    }
+    const double q22 = warp_sum_f64(q22_loc);
+    __syncwarp();
+
+    if (lane == 0) {
+      dlog_all[bk * static_cast<std::size_t>(D_i) + static_cast<std::size_t>(ec)] = t1 + t2;
+      q_warp += fma(t1, t1, q22 + 2.0 * cross);
+    }
+  }
+
+  if (lane == 0) {
+    s_q_warp[warp_id] = q_warp;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    double tot = 0.0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) tot += s_q_warp[w];
+    q_partials_out[m_loc * num_ec_blks + ec_blk] = tot;
+  }
+}
+
 // Zero-scatter token-major (`p_raw_tm[B_c, ne, D+2, k_tot*16]`) low-rank traces kernel (`rank == 16`):
 // Loads `s_bt` & `s_ev` ONCE into SMEM (ZERO CTA barriers inside the `i` loop!), and each warp
 // processes `kEcPerWarp` (4 in FP32, 2 in FP64) consecutive `ec`s simultaneously using half-split
@@ -3358,6 +3571,54 @@ inline void launch_fused_spin_ec_lowrank_traces_r16(CudaContext& ctx,
                       static_cast<unsigned int>(W_tile));
   detail::fused_spin_ec_lowrank_traces_r16_kernel<T>
       <<<grid_r16, 256, smem_r16, ctx.stream()>>>(
+          w0, bk0, W_tile, k_tot, ne, ns0, ns1, signs_out, d_h_wtile, d_bt_wtile, p_ch0, p_ch1,
+          env_lr_val, env_lr_self_g, dlog_out, d_q_partials);
+
+  detail::subtract_q_partials_kernel
+      <<<static_cast<unsigned int>((M_wtile + 3) / 4), 128, 0, ctx.stream()>>>(
+          bk0, M_wtile, num_ec_blks, signs_out, d_q_partials, llog_out);
+}
+
+template <typename T, int kRank>
+inline void launch_fused_spin_ec_lowrank_traces_r(CudaContext& ctx,
+                                                  DeviceArena& arena,
+                                                  std::size_t w0,
+                                                  std::size_t bk0,
+                                                  std::size_t W_tile,
+                                                  std::size_t k_tot,
+                                                  std::size_t ne,
+                                                  std::size_t ns0,
+                                                  std::size_t ns1,
+                                                  const double* signs_out,
+                                                  const T* d_h_wtile,
+                                                  const T* d_bt_wtile,
+                                                  const T* p_ch0,
+                                                  const T* p_ch1,
+                                                  const T* env_lr_val,
+                                                  const T* env_lr_self_g,
+                                                  double* dlog_out,
+                                                  double* llog_out) {
+  static_assert(kRank == 24 || kRank == 32);
+  const std::size_t M_wtile = W_tile * k_tot;
+  if (M_wtile == 0 || ne == 0) return;
+  const std::size_t D = 3 * ne;
+  constexpr int kWarps = std::is_same_v<T, float> ? 8 : 4;
+  constexpr int kThreads = kWarps * 32;
+  constexpr std::size_t kEcPerCta = static_cast<std::size_t>(kWarps) * 4;
+  constexpr int kTag = (kRank == 24) ? 4 : 5;
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t smem_r = detail::spin_ec_lowrank_traces_smem_bytes<T, kRank>(ne);
+  if (smem_r + 256 > def_smem) {
+    (void)detail::configure_slater_smem<kTag, T>(
+        ctx, detail::fused_spin_ec_lowrank_traces_r_kernel<T, kRank>, smem_r);
+  }
+  const std::size_t num_ec_blks = (D + kEcPerCta - 1) / kEcPerCta;
+  DeviceArenaScope q_scope(arena);
+  double* d_q_partials = arena.alloc<double>(M_wtile * num_ec_blks);
+  const dim3 grid_r(static_cast<unsigned int>(k_tot), static_cast<unsigned int>(num_ec_blks),
+                    static_cast<unsigned int>(W_tile));
+  detail::fused_spin_ec_lowrank_traces_r_kernel<T, kRank>
+      <<<grid_r, kThreads, smem_r, ctx.stream()>>>(
           w0, bk0, W_tile, k_tot, ne, ns0, ns1, signs_out, d_h_wtile, d_bt_wtile, p_ch0, p_ch1,
           env_lr_val, env_lr_self_g, dlog_out, d_q_partials);
 
