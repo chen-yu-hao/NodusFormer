@@ -20,11 +20,13 @@ jax.config.update('jax_enable_x64', True)
 import jax.numpy as jnp
 import kfac_jax
 import numpy as np
+import pytest
 
 from ferminet import curvature_tags_and_blocks
 from ferminet import hamiltonian
 from ferminet import networks
 from nodusformer.jax_reference import NodusFormerOptions, make_nodusformer
+from nodusformer.nodusformer import _logsumexp_from_slogdet
 
 
 def test_antisymmetry_and_folx_parity():
@@ -257,6 +259,58 @@ def test_multiref_variants_folx_and_native_parity():
         f"[PASS] {c['name']:22s} | P={flat_jax.size:6d} | "
         f"|folx-def|={err_folx:.2e} log={err_log:.2e} E_L={err_el:.2e} dp={err_dp:.2e}"
     )
+
+
+def test_rejects_invalid_architecture_options():
+  """Validate shape-affecting options before JAX builds parameter trees."""
+  charges = jnp.array([1.0], dtype=jnp.float64)
+  nspins = (1, 0)
+
+  invalid_kwargs = [
+      dict(embed_dim=0),
+      dict(num_heads=0),
+      dict(heads_dim=0),
+      dict(qk_dim=0),
+      dict(mlp_hidden_dims=(8, 0)),
+      dict(pair_jastrow_ctx_dim=0),
+      dict(pair_jastrow_hidden_dim=0),
+      dict(pair_jastrow_scale=np.nan),
+      dict(pair_jastrow_scale=np.inf),
+      dict(pair_jastrow_r0=np.nan),
+      dict(pair_jastrow_r0=np.inf),
+      dict(pair_jastrow_r0=0.0),
+  ]
+  for kwargs in invalid_kwargs:
+    with pytest.raises(ValueError):
+      make_nodusformer(nspins, charges, **kwargs)
+
+  # Pair-Jastrow dimensions are irrelevant when the optional branch is disabled.
+  net = make_nodusformer(
+      nspins,
+      charges,
+      use_neural_pair_jastrow=False,
+      pair_jastrow_ctx_dim=0,
+      pair_jastrow_hidden_dim=0,
+  )
+  assert isinstance(net.options, NodusFormerOptions)
+
+
+def test_logsumexp_handles_all_singular_determinants():
+  """A nodal determinant mixture returns the zero-psi convention, not NaN."""
+  sign, logabs = _logsumexp_from_slogdet(
+      jnp.zeros((2,), dtype=jnp.float64),
+      jnp.full((2,), -jnp.inf, dtype=jnp.float64),
+  )
+  assert float(sign) == 0.0
+  assert bool(jnp.isneginf(logabs))
+
+  # A zero-weight singular determinant must not poison a valid determinant.
+  sign, logabs = _logsumexp_from_slogdet(
+      jnp.array([0.0, 1.0], dtype=jnp.float64),
+      jnp.array([-jnp.inf, 0.0], dtype=jnp.float64),
+  )
+  assert float(sign) == 1.0
+  assert abs(float(logabs)) < 1e-12
 
 
 if __name__ == '__main__':

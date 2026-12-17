@@ -51,6 +51,25 @@ All NodusFormer v2 architectural and optimizer switches default to legacy behavi
 
 *Note:* When any of `pair_rbf_profile="core_resolved"`, `use_l0_residual=true`, or `use_mb_jastrow=true` is enabled, CUDA single-electron trials automatically use full-forward evaluation (`supports_single_electron_batch() == false`).
 
+### Compact profile for low-cost runs
+
+`apply_nodusformer_compact_preset` keeps the legacy preset available and
+selects a lower-cost configuration for exploratory runs. It uses
+`heads_dim=16`, `qk_dim=8`, `lowrank_rank=16`, `dense_steps=(1,3)`, and
+`attn_mode="dense_q"`. The profile recovers expressiveness with the L0
+one-electron residual, core-resolved pair RBFs, and the many-body Jastrow.
+It also enables per-column envelope normalization, low-rank head
+normalization, ZORA-style envelope initialization, and LAMB/HF
+pretraining. These initialization transforms are smooth and keep the
+parameter layout compatible with the selected configuration.
+
+```cpp
+ferminet::opt::presets::apply_nodusformer_compact_preset(cfg);
+```
+
+The compact profile is opt-in so existing checkpoints and benchmark presets
+retain their previous dimensions.
+
 ---
 
 ## 2. Implementation Map

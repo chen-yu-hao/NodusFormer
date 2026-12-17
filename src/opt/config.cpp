@@ -624,6 +624,46 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (is_nodusformer_cfg) {
     const auto& nf = network.nodusformer;
+    if (system.ndim != 3 || system.pbc_lattice.enabled) {
+      throw std::invalid_argument(
+          "NodusFormer requires a 3D open-boundary system (ndim == 3 and PBC disabled)");
+    }
+    if (network.determinants < 1) {
+      throw std::invalid_argument("NodusFormer requires network.determinants >= 1");
+    }
+    if (nf.num_layers < 1 || nf.embed_dim < 1 || nf.num_heads < 1 || nf.heads_dim < 1 ||
+        nf.qk_dim < 1 || nf.lowrank_rank < 1) {
+      throw std::invalid_argument(
+          "Invalid NodusFormer dimensions: num_layers, embed_dim, num_heads, heads_dim, "
+          "qk_dim, and lowrank_rank must all be >= 1");
+    }
+    for (int d : nf.mlp_hidden_dims) {
+      if (d < 1) {
+        throw std::invalid_argument(
+            "network.nodusformer.mlp_hidden_dims entries must all be >= 1");
+      }
+    }
+    if (nf.dense_steps) {
+      for (int s : *nf.dense_steps) {
+        if (s <= 0 || s >= nf.num_layers) {
+          throw std::invalid_argument(
+              "network.nodusformer.dense_steps entries must satisfy 0 < s < num_layers");
+        }
+      }
+    }
+    if (nf.use_neural_pair_jastrow &&
+        (nf.pair_jastrow_ctx_dim < 1 || nf.pair_jastrow_hidden_dim < 1)) {
+      throw std::invalid_argument(
+          "network.nodusformer.pair_jastrow_ctx_dim and pair_jastrow_hidden_dim must be >= 1 "
+          "when use_neural_pair_jastrow=true");
+    }
+    if (!std::isfinite(nf.pair_jastrow_scale)) {
+      throw std::invalid_argument("network.nodusformer.pair_jastrow_scale must be finite");
+    }
+    if (!std::isfinite(nf.pair_jastrow_r0) || !(nf.pair_jastrow_r0 > 0.0)) {
+      throw std::invalid_argument(
+          "network.nodusformer.pair_jastrow_r0 must be finite and > 0");
+    }
     if (!std::isfinite(nf.pair_jastrow_cutoff) || nf.pair_jastrow_cutoff < 0.0) {
       throw std::invalid_argument("network.nodusformer.pair_jastrow_cutoff must be finite and >= 0");
     }
@@ -3175,6 +3215,34 @@ void apply_nodusformer_preset(FermiNetConfig& cfg) {
   cfg.network.full_det = true;
   cfg.network.rescale_inputs = true;
   cfg.network.jastrow = "simple_ee";
+  cfg.sync_subconfigs();
+}
+
+void apply_nodusformer_compact_preset(FermiNetConfig& cfg) {
+  cfg.network.network_type = "nodusformer";
+  cfg.network.full_det = true;
+  cfg.network.rescale_inputs = true;
+  cfg.network.jastrow = "simple_ee";
+
+  // Keep the one-electron backbone wide enough for chemistry while reducing
+  // the cubic Forward-Laplacian term from dense-V attention.  The residual,
+  // core-resolved pair basis, and many-body Jastrow add expressiveness at
+  // linear or quadratic cost.
+  auto& nf = cfg.network.nodusformer;
+  nf.heads_dim = 16;
+  nf.qk_dim = 8;
+  nf.lowrank_rank = 16;
+  nf.dense_steps = std::vector<int>{1, 3};
+  nf.attn_mode = "dense_q";
+  nf.pair_rbf_profile = "core_resolved";
+  nf.use_l0_residual = true;
+  nf.use_mb_jastrow = true;
+  nf.normalize_envelope_pi = true;
+  nf.normalize_lowrank_heads = true;
+  nf.zora_envelope_init = true;
+  cfg.pretrain.method = "hf";
+  cfg.pretrain.optimizer = "lamb";
+  cfg.pretrain.lr = 2.0e-3;
   cfg.sync_subconfigs();
 }
 
