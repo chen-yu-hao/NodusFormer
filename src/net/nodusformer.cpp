@@ -2427,8 +2427,8 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
                        v_ptr + k * rank * N, N,
                        1.0, mat_k.data(), N);
     const auto sd = core::linalg::slogdet(mat_k, &arena);
-    signs_k[k] = sd.sign;
-    logdets_k[k] = sd.logabsdet;
+    signs_k[k] = (std::isfinite(sd.sign) && std::isfinite(sd.logabsdet)) ? sd.sign : 0.0;
+    logdets_k[k] = (signs_k[k] == 0.0) ? -std::numeric_limits<double>::infinity() : sd.logabsdet;
   }
 
   double j_total = j_mb;
@@ -4086,8 +4086,8 @@ void NodusFormerWavefunction::run_vjp_impl(
     core::ConstMatrixView Ak(full_orb.data() + k * N * N, N, N);
     core::MatrixView<double> Invk(ainv_k + k * N * N, N, N);
     const auto sd = core::linalg::slogdet_and_inv(Ak, Invk, &arena);
-    signs_k[k] = sd.sign;
-    logdets_k[k] = sd.logabsdet;
+    signs_k[k] = (std::isfinite(sd.sign) && std::isfinite(sd.logabsdet)) ? sd.sign : 0.0;
+    logdets_k[k] = (signs_k[k] == 0.0) ? -std::numeric_limits<double>::infinity() : sd.logabsdet;
   }
 
   double j_total = nj_val + mb_val;
