@@ -4,6 +4,7 @@
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/runtime.hpp"
 #include "ferminet/net/pair_damping.hpp"
+#include "ferminet/net/pair_rbf.hpp"
 #include "src/cuda/net_common.cuh"
 #include "src/cuda/net_nodusformer_attn_fast.cuh"
 
@@ -100,10 +101,8 @@ namespace detail_vg {
 
 constexpr unsigned int kFullMask = 0xffffffffu;
 constexpr double kRmsNormEps = 1e-5;
-constexpr double kRbfCoreC = 0.3;
-constexpr std::size_t kNumRbfShells = 12;
-constexpr std::size_t kNumRbfPerSpin = 16;
-constexpr std::size_t kPairFeatDim = 32;
+constexpr std::size_t kNumRbfPerSpin = net::kNfNumRbfPerSpin;
+constexpr std::size_t kPairFeatDim = net::kNfPairFeatDim;
 
 template <typename T>
 __device__ __forceinline__ T vg_fma(T a, T b, T c) {
@@ -230,58 +229,9 @@ __device__ __forceinline__ unsigned int upair_row_start_u32(unsigned int i, unsi
   return (i * (2u * ne - 1u - i)) >> 1;
 }
 
-// Compile-time precomputed RBF `(mu, 1/sigma^2)` table (zero runtime division!).
-template <typename T>
-__device__ __forceinline__ void vg_rbf_shell_params(int m, T& mu, T& inv_sig2) {
-  switch (m) {
-    case 0:  { constexpr T s = T(0.25); mu = T(0.30); inv_sig2 = T(1) / (s * s); break; }
-    case 1:  { constexpr T s = T(0.28); mu = T(0.50); inv_sig2 = T(1) / (s * s); break; }
-    case 2:  { constexpr T s = T(0.32); mu = T(0.75); inv_sig2 = T(1) / (s * s); break; }
-    case 3:  { constexpr T s = T(0.38); mu = T(1.05); inv_sig2 = T(1) / (s * s); break; }
-    case 4:  { constexpr T s = T(0.45); mu = T(1.40); inv_sig2 = T(1) / (s * s); break; }
-    case 5:  { constexpr T s = T(0.52); mu = T(1.80); inv_sig2 = T(1) / (s * s); break; }
-    case 6:  { constexpr T s = T(0.62); mu = T(2.30); inv_sig2 = T(1) / (s * s); break; }
-    case 7:  { constexpr T s = T(0.72); mu = T(2.90); inv_sig2 = T(1) / (s * s); break; }
-    case 8:  { constexpr T s = T(0.85); mu = T(3.60); inv_sig2 = T(1) / (s * s); break; }
-    case 9:  { constexpr T s = T(1.00); mu = T(4.40); inv_sig2 = T(1) / (s * s); break; }
-    case 10: { constexpr T s = T(1.15); mu = T(5.40); inv_sig2 = T(1) / (s * s); break; }
-    default: { constexpr T s = T(1.35); mu = T(6.60); inv_sig2 = T(1) / (s * s); break; }
-  }
-}
-
-template <typename T>
+template <typename T, bool CoreRbf = false>
 __device__ __forceinline__ void vg_eval_rbf_single(int k, T u, T& val, T& d1) {
-  if (k == 0) {
-    val = T(1);
-    d1 = T(0);
-    return;
-  }
-  if (k <= static_cast<int>(kNumRbfShells)) {
-    constexpr T kC2 = static_cast<T>(kRbfCoreC * kRbfCoreC);
-    const T u_c2 = u + kC2;
-    const T inv_s = vg_rsqrt(u_c2);
-    const T s = u_c2 * inv_s;
-    T mu = T(0), inv_sig2 = T(0);
-    vg_rbf_shell_params<T>(k - 1, mu, inv_sig2);
-    const T ds = s - mu;
-    const T g = vg_exp(static_cast<T>(-0.5) * inv_sig2 * ds * ds);
-    val = g;
-    d1 = (-inv_sig2 * ds * g) * (static_cast<T>(0.5) * inv_s);
-    return;
-  }
-  const int m = k - 13;
-  const T a = (m == 0) ? T(0.30) : ((m == 1) ? T(0.50) : T(1.00));
-  const T p = (m == 1) ? T(1.00) : T(0.50);
-  const T q = u + a * a;
-  if (m == 1) {
-    const T w = T(1) / q;
-    val = w;
-    d1 = -w * w;
-  } else {
-    const T ip = vg_rsqrt(q);
-    val = ip;
-    d1 = -p * ip * (ip * ip);
-  }
+  net::eval_rbf_single_hd<T, CoreRbf>(k, u, val, &d1, nullptr);
 }
 
 template <typename T>
@@ -399,7 +349,7 @@ template <typename T>
 __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
                                                  std::size_t ne,
                                                  std::size_t na,
-                                                 bool rescale_inputs,
+                                                 detail::GpuFeatureParams fp,
                                                  const T* __restrict__ d_R,
                                                  const T* __restrict__ d_atoms,
                                                  const T* __restrict__ d_spins,
@@ -413,7 +363,8 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
   const unsigned int ne_u = static_cast<unsigned int>(ne);
   const std::size_t bi = idx / atom_slots;
   const unsigned int I = static_cast<unsigned int>(idx % atom_slots);
-  const std::size_t d1 = 4 * na;
+  const std::size_t atom_dim = fp.zora_features ? 8 : 4;
+  const std::size_t d1 = atom_dim * na;
   const std::size_t d_in = d1 + 1;
 
   if (I == 0u) {
@@ -433,8 +384,8 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
   d_ae_out[idx * 3 + 2] = u2;
   d_r_ae_out[idx] = r;
 
-  T* dst = feat_out + bi * d_in + static_cast<std::size_t>(I) * 4;
-  if (!rescale_inputs) {
+  T* dst = feat_out + bi * d_in + static_cast<std::size_t>(I) * atom_dim;
+  if (!fp.rescale_inputs) {
     dst[0] = r;
     dst[1] = u0;
     dst[2] = u1;
@@ -447,11 +398,19 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
     dst[2] = u1 * s;
     dst[3] = u2 * s;
   }
+  if (fp.zora_features) {
+    const T z_s = (I < 64u) ? static_cast<T>(fp.z_scale[I]) : T(1);
+    const T g_z = z_s / (T(1) + z_s * r);
+    dst[4] = vg_log1p(z_s * r);
+    dst[5] = u0 * g_z;
+    dst[6] = u1 * g_z;
+    dst[7] = u2 * g_z;
+  }
 }
 
 // Zero-`sqrtf`, SMEM-cached unordered-pair RBF builder (`16` threads per pair = 100% active lanes!).
 // Replaces 32x redundant `unpack_upair_dev` `sqrtf` calls and 50% idle threads!
-template <typename T, bool WriteD1 = true>
+template <typename T, bool WriteD1 = true, bool CoreRbf = false>
 __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
     std::size_t B_c,
     unsigned int ne,
@@ -501,7 +460,7 @@ __global__ __launch_bounds__(256) void valgrad_build_upair_rbf_smem_kernel(
       const T vz = s_R[j * 3u + 2u] - riz;
       const T u = vx * vx + vy * vy + vz * vz;
       T val = T(0), d1 = T(0);
-      vg_eval_rbf_single<T>(static_cast<int>(k), u, val, d1);
+      vg_eval_rbf_single<T, CoreRbf>(static_cast<int>(k), u, val, d1);
       const bool same = (sp_i * s_spins[j] > T(0));
       T* pf = pair_f_u_out + up_tot * kPairFeatDim;
       pf[same ? k : (k + 16u)] = val;
@@ -1714,9 +1673,9 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_q8v16_kernel(
   }
 }
 
-// Fused attention with V64 and compile-time Q/K width.
+// Fused attention with compile-time Q/K and V head widths (`kVDim` multiple of 16).
 // Reuses dead `s_Q/s_K_T` SMEM for padded `s_V_tile[ne * (kVTile + 1)]` + 4x4 register-tiled `P @ V`!
-template <typename T, unsigned int kVTile, bool kSmallNe, unsigned int kQk = 8>
+template <typename T, unsigned int kVTile, bool kSmallNe, unsigned int kQk = 8u, unsigned int kVDim = 64u>
 __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
     std::size_t B_c,
     unsigned int ne,
@@ -1734,6 +1693,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
     T* __restrict__ out,
     bool accum_out,
     T* __restrict__ probs_out) {
+  static_assert(kVDim % 16u == 0u && kVTile % 4u == 0u && kVDim % kVTile == 0u);
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
   if (bh >= B_c * H) return;
   const std::size_t b = bh / H;
@@ -1746,7 +1706,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
   constexpr unsigned int kVLd = kVTile + 1u;
   const unsigned int n_upairs = (ne * (ne - 1u)) >> 1;
   const unsigned int h_col = bias_col0 + h;
-  const unsigned int d_v = H * 64u;
+  const unsigned int d_v = H * kVDim;
 
   extern __shared__ unsigned char smem_raw[];
   T* s_P = reinterpret_cast<T*>(smem_raw);       // [ne * LD]
@@ -1756,7 +1716,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
 
   const T* Q_b = Q + (b * ne) * q_stride + h * kQk;
   const T* K_b = K + (b * ne) * k_stride + h * kQk;
-  const T* V_b = V + (b * ne) * v_stride + h * 64u;
+  const T* V_b = V + (b * ne) * v_stride + h * kVDim;
 
   for (unsigned int idx = tid; idx < ne * kQk; idx += 256u) {
     const unsigned int i = idx / kQk;
@@ -1798,7 +1758,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
   __syncthreads();
 
   // Phase 1: Softmax over rows `i` (`kSmallNe`: `ne <= 64` -> 2 reg lanes; else 4 reg lanes `ne <= 128`).
-  T* p_bh = probs_out + bh * (static_cast<std::size_t>(ne) * ne);
+  T* p_bh = (probs_out != nullptr) ? (probs_out + bh * (static_cast<std::size_t>(ne) * ne)) : nullptr;
   const unsigned int j0 = lane;
   const unsigned int j1 = lane + 32u;
   const bool hj0 = (j0 < ne);
@@ -1860,7 +1820,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
 
   // Phase 2: Reuse dead `s_Q/s_K_T` SMEM for tiled `s_V[ne * kVLd]` + 4x4 (FP32) / 2x4 (FP64) `Out = P @ V`!
   T* s_V = s_buf;
-  T* out_b = out + (b * ne) * d_v + h * 64u;
+  T* out_b = out + (b * ne) * d_v + h * kVDim;
   constexpr unsigned int kC4 = kVTile >> 2;
   constexpr unsigned int kRStep = std::is_same_v<T, float> ? 4u : 2u;
   const unsigned int n_rt = (ne + kRStep - 1u) / kRStep;
@@ -1900,7 +1860,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
     }
   };
 
-  for (unsigned int v0 = 0u; v0 < 64u; v0 += kVTile) {
+  for (unsigned int v0 = 0u; v0 < kVDim; v0 += kVTile) {
     for (unsigned int idx = tid; idx < ne * kVTile; idx += 256u) {
       const unsigned int j = idx / kVTile;
       const unsigned int d = idx % kVTile;
@@ -1968,16 +1928,16 @@ __global__ __launch_bounds__(256) void valgrad_attn_fwd_smem_v64_kernel(
       }
     }
     }
-    if constexpr (kVTile < 64u) {
-      if (v0 + kVTile < 64u) __syncthreads();
+    if constexpr (kVTile < kVDim) {
+      if (v0 + kVTile < kVDim) __syncthreads();
     }
   }
 }
 
-// Tiled attention backward with V64 and paired Q/K gradient stores.
+// Tiled attention backward with compile-time Q/K & V widths and paired Q/K gradient stores.
 // ZERO `s_dP` SMEM! Reuses `s_buf` across Phase 1 (`dV`), Phase 2 (`s_V_T` + `s_dO_row` -> `s_dZ`
 // in-place over `s_P`), and Phase 3 (`s_Q/s_K` -> `d_b_u_all`, `dQ`, `dK`)!
-template <typename T, bool kFullVT, bool kSmallNe, unsigned int kQk = 8>
+template <typename T, bool kFullVT, bool kSmallNe, unsigned int kQk = 8u, unsigned int kVDim = 64u>
 __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
     std::size_t B_c,
     unsigned int ne,
@@ -2002,6 +1962,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
     unsigned int bias_col0,
     bool bias_head_major,
     T* __restrict__ dB_ordered = nullptr) {
+  static_assert(kVDim % 16u == 0u && kQk % 2u == 0u);
   const std::size_t bh = static_cast<std::size_t>(blockIdx.x);
   if (bh >= B_c * H) return;
   const std::size_t b = bh / H;
@@ -2012,7 +1973,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
 
   const unsigned int LD = ne | 1u;
   const unsigned int n_upairs = (ne * (ne - 1u)) >> 1;
-  const unsigned int d_v = H * 64u;
+  const unsigned int d_v = H * kVDim;
 
   extern __shared__ unsigned char smem_raw[];
   T* s_P = reinterpret_cast<T*>(smem_raw);       // [ne * LD]
@@ -2032,12 +1993,12 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
   }
 
   // 2. Phase 1: `dV = s_P^T @ s_dO` tiled (`4x4` FP32 / `2x4` FP64 register-tiled!).
-  constexpr unsigned int kDVTile = kFullVT ? 64u : 16u;
+  constexpr unsigned int kDVTile = kFullVT ? kVDim : 16u;
   constexpr unsigned int kDVLd = kDVTile + 1u;
   constexpr unsigned int kC4 = kDVTile >> 2;
   constexpr unsigned int kJStep = std::is_same_v<T, float> ? 4u : 2u;
-  const T* dO_b = dOut + (b * ne) * d_v + h * 64u;
-  T* dV_b = dV_out + (b * ne) * dv_stride + h * 64u;
+  const T* dO_b = dOut + (b * ne) * d_v + h * kVDim;
+  T* dV_b = dV_out + (b * ne) * dv_stride + h * kVDim;
   const unsigned int n_jt = (ne + kJStep - 1u) / kJStep;
   const unsigned int n_dv_tasks = n_jt * kC4;
 
@@ -2057,7 +2018,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
     dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = c3;
   };
 
-  for (unsigned int v0 = 0u; v0 < 64u; v0 += kDVTile) {
+  for (unsigned int v0 = 0u; v0 < kVDim; v0 += kDVTile) {
     for (unsigned int idx = tid; idx < ne * kDVTile; idx += 256u) {
       const unsigned int i = idx / kDVTile;
       const unsigned int d = idx % kDVTile;
@@ -2127,7 +2088,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
   }
 
   // 3. Phase 2: Compute `s_dZ` IN-PLACE over `s_P` with ZERO bank conflicts!
-  const T* V_b = V + (b * ne) * v_stride + h * 64u;
+  const T* V_b = V + (b * ne) * v_stride + h * kVDim;
   const unsigned int j0 = lane;
   const unsigned int j1 = lane + 32u;
   const bool hj0 = (j0 < ne);
@@ -2135,25 +2096,25 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
 
   if constexpr (kFullVT) {
     T* s_V_T = s_buf;
-    T* s_dO_row = s_V_T + 64u * LD;
-    for (unsigned int idx = tid; idx < ne * 64u; idx += 256u) {
-      const unsigned int j = idx >> 6;
-      const unsigned int d = idx & 63u;
+    T* s_dO_row = s_V_T + kVDim * LD;
+    for (unsigned int idx = tid; idx < ne * kVDim; idx += 256u) {
+      const unsigned int j = idx / kVDim;
+      const unsigned int d = idx % kVDim;
       s_V_T[d * LD + j] = V_b[j * v_stride + d];
     }
     __syncthreads();
 
-    T* my_do = s_dO_row + wid * 65u;
+    T* my_do = s_dO_row + wid * (kVDim + 1u);
     for (unsigned int i = wid; i < ne; i += 8u) {
       const T* doi_g = dO_b + i * d_v;
-      my_do[lane] = doi_g[lane];
-      my_do[lane + 32u] = doi_g[lane + 32u];
+#pragma unroll
+      for (unsigned int d = lane; d < kVDim; d += 32u) my_do[d] = doi_g[d];
       __syncwarp();
 
       if constexpr (kSmallNe) {
         T dp0 = T(0), dp1 = T(0);
 #pragma unroll 4
-        for (unsigned int d0 = 0u; d0 < 64u; d0 += 8u) {
+        for (unsigned int d0 = 0u; d0 < kVDim; d0 += 8u) {
           const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
           const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
           if (hj0) {
@@ -2180,7 +2141,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
         const unsigned int j2 = lane + 64u, j3 = lane + 96u;
         const bool hj2 = (j2 < ne), hj3 = (j3 < ne);
         T dp0 = T(0), dp1 = T(0), dp2 = T(0), dp3 = T(0);
-        for (unsigned int d0 = 0u; d0 < 64u; d0 += 8u) {
+        for (unsigned int d0 = 0u; d0 < kVDim; d0 += 8u) {
           const T w0 = my_do[d0 + 0u], w1 = my_do[d0 + 1u], w2 = my_do[d0 + 2u], w3 = my_do[d0 + 3u];
           const T w4 = my_do[d0 + 4u], w5 = my_do[d0 + 5u], w6 = my_do[d0 + 6u], w7 = my_do[d0 + 7u];
           if (hj0) {
@@ -2231,7 +2192,7 @@ __global__ __launch_bounds__(256) void valgrad_attn_bwd_smem_v64_kernel(
       const unsigned int i = i_base + wid;
       const bool active = (i < ne);
       T dp0 = T(0), dp1 = T(0), dp2 = T(0), dp3 = T(0);
-      for (unsigned int v0 = 0u; v0 < 64u; v0 += 16u) {
+      for (unsigned int v0 = 0u; v0 < kVDim; v0 += 16u) {
         for (unsigned int idx = tid; idx < ne * 16u; idx += 256u) {
           const unsigned int j = idx >> 4;
           const unsigned int d = idx & 15u;
@@ -2388,18 +2349,45 @@ inline unsigned int pick_attn_fwd_q8v64_vtile(CudaContext& ctx, std::size_t ne) 
   return 0u;
 }
 
-// One block per head. Reuse the padded score scratch for Q/K or a full V tile.
+// One block per head. Reuse the padded score scratch across Q/K and full V tiles.
+template <typename T, unsigned int kQk, unsigned int kVDim>
+inline std::size_t qkv_fwd_smem_bytes(std::size_t ne) {
+  const std::size_t ld = ne | std::size_t{1};
+  const std::size_t p1 = static_cast<std::size_t>(kQk) * (ne + ld);
+  const std::size_t p2 = ne * static_cast<std::size_t>(kVDim + 1u);
+  return (ne * ld + std::max(p1, p2)) * sizeof(T);
+}
+
+template <typename T, unsigned int kQk, unsigned int kVDim>
+inline std::size_t qkv_bwd_smem_bytes(std::size_t ne) {
+  const std::size_t ld = ne | std::size_t{1};
+  const std::size_t p1 = ne * static_cast<std::size_t>(kVDim + 1u);
+  const std::size_t p2 =
+      static_cast<std::size_t>(kVDim) * ld + 8u * static_cast<std::size_t>(kVDim + 1u);
+  const std::size_t p3 = 2u * ne * static_cast<std::size_t>(kQk);
+  return (ne * ld + std::max(p1, std::max(p2, p3))) * sizeof(T);
+}
+
 template <typename T>
 inline std::size_t q64v64_smem_bytes(std::size_t ne) {
-  const std::size_t ld = ne | std::size_t{1};
-  return (ne * ld + std::max(64 * (ne + ld), 64 * ld + 8 * 65)) * sizeof(T);
+  return std::max(qkv_fwd_smem_bytes<T, 64u, 64u>(ne), qkv_bwd_smem_bytes<T, 64u, 64u>(ne));
 }
 
 template <typename T>
 inline bool can_use_attn_fwd_smem(CudaContext& ctx, std::size_t ne, std::size_t qk_dim, std::size_t v_dim) {
-  if (ne > 0 && ne <= 64 && qk_dim == 64 && v_dim == 64) {
-    return configure_vg_smem<141, T>(ctx, valgrad_attn_fwd_smem_v64_kernel<T, 64u, true, 64>,
-                                        q64v64_smem_bytes<T>(ne));
+  if (ne > 0 && ne <= 64) {
+    if (qk_dim == 64 && v_dim == 64) {
+      return configure_vg_smem<141, T>(ctx, valgrad_attn_fwd_smem_v64_kernel<T, 64u, true, 64u, 64u>,
+                                       qkv_fwd_smem_bytes<T, 64u, 64u>(ne));
+    }
+    if (qk_dim == 32 && v_dim == 32) {
+      return configure_vg_smem<143, T>(ctx, valgrad_attn_fwd_smem_v64_kernel<T, 32u, true, 32u, 32u>,
+                                       qkv_fwd_smem_bytes<T, 32u, 32u>(ne));
+    }
+    if (qk_dim == 48 && v_dim == 48) {
+      return configure_vg_smem<145, T>(ctx, valgrad_attn_fwd_smem_v64_kernel<T, 48u, true, 48u, 48u>,
+                                       qkv_fwd_smem_bytes<T, 48u, 48u>(ne));
+    }
   }
   if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128) return false;
   const std::size_t LD = ne | std::size_t{1};
@@ -2452,8 +2440,26 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
                                  bool bias_head_major = false) {
   const std::size_t LD = ne | std::size_t{1};
   if (qk_dim == 64 && v_dim == 64) {
-    valgrad_attn_fwd_smem_v64_kernel<T, 64u, true, 64>
-        <<<static_cast<unsigned int>(B_c * H), 256, q64v64_smem_bytes<T>(ne), ctx.stream()>>>(
+    valgrad_attn_fwd_smem_v64_kernel<T, 64u, true, 64u, 64u>
+        <<<static_cast<unsigned int>(B_c * H), 256, qkv_fwd_smem_bytes<T, 64u, 64u>(ne), ctx.stream()>>>(
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+        static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
+        static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+    return;
+  }
+  if (qk_dim == 32 && v_dim == 32) {
+    valgrad_attn_fwd_smem_v64_kernel<T, 32u, true, 32u, 32u>
+        <<<static_cast<unsigned int>(B_c * H), 256, qkv_fwd_smem_bytes<T, 32u, 32u>(ne), ctx.stream()>>>(
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+        static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
+        static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+    return;
+  }
+  if (qk_dim == 48 && v_dim == 48) {
+    valgrad_attn_fwd_smem_v64_kernel<T, 48u, true, 48u, 48u>
+        <<<static_cast<unsigned int>(B_c * H), 256, qkv_fwd_smem_bytes<T, 48u, 48u>(ne), ctx.stream()>>>(
         B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
         static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
         static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
@@ -2519,9 +2525,19 @@ inline int pick_attn_bwd_q8v64_mode(CudaContext& ctx, std::size_t ne) {
 
 template <typename T>
 inline bool can_use_attn_bwd_smem(CudaContext& ctx, std::size_t ne, std::size_t qk_dim, std::size_t v_dim) {
-  if (ne > 0 && ne <= 64 && qk_dim == 64 && v_dim == 64) {
-    return configure_vg_smem<142, T>(ctx, valgrad_attn_bwd_smem_v64_kernel<T, true, true, 64>,
-                                        q64v64_smem_bytes<T>(ne));
+  if (ne > 0 && ne <= 64) {
+    if (qk_dim == 64 && v_dim == 64) {
+      return configure_vg_smem<142, T>(ctx, valgrad_attn_bwd_smem_v64_kernel<T, true, true, 64u, 64u>,
+                                       qkv_bwd_smem_bytes<T, 64u, 64u>(ne));
+    }
+    if (qk_dim == 32 && v_dim == 32) {
+      return configure_vg_smem<144, T>(ctx, valgrad_attn_bwd_smem_v64_kernel<T, true, true, 32u, 32u>,
+                                       qkv_bwd_smem_bytes<T, 32u, 32u>(ne));
+    }
+    if (qk_dim == 48 && v_dim == 48) {
+      return configure_vg_smem<146, T>(ctx, valgrad_attn_bwd_smem_v64_kernel<T, true, true, 48u, 48u>,
+                                       qkv_bwd_smem_bytes<T, 48u, 48u>(ne));
+    }
   }
   if (ne == 0 || ne > 128 || qk_dim == 0 || qk_dim > 16 || v_dim == 0 || v_dim > 128) return false;
   const std::size_t LD = ne | std::size_t{1};
@@ -2578,8 +2594,30 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
                                  T* dB_ordered = nullptr) {
   const std::size_t LD = ne | std::size_t{1};
   if (qk_dim == 64 && v_dim == 64) {
-    valgrad_attn_bwd_smem_v64_kernel<T, true, true, 64>
-        <<<static_cast<unsigned int>(B_c * H), 256, q64v64_smem_bytes<T>(ne), ctx.stream()>>>(
+    valgrad_attn_bwd_smem_v64_kernel<T, true, true, 64u, 64u>
+        <<<static_cast<unsigned int>(B_c * H), 256, qkv_bwd_smem_bytes<T, 64u, 64u>(ne), ctx.stream()>>>(
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+        static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
+        static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+        static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
+        static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+    return;
+  }
+  if (qk_dim == 32 && v_dim == 32) {
+    valgrad_attn_bwd_smem_v64_kernel<T, true, true, 32u, 32u>
+        <<<static_cast<unsigned int>(B_c * H), 256, qkv_bwd_smem_bytes<T, 32u, 32u>(ne), ctx.stream()>>>(
+        B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
+        static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
+        static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
+        static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
+        static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
+        static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+    return;
+  }
+  if (qk_dim == 48 && v_dim == 48) {
+    valgrad_attn_bwd_smem_v64_kernel<T, true, true, 48u, 48u>
+        <<<static_cast<unsigned int>(B_c * H), 256, qkv_bwd_smem_bytes<T, 48u, 48u>(ne), ctx.stream()>>>(
         B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(H), Q, K, V,
         static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
         static_cast<unsigned int>(v_stride), P_probs, dOut, dq_scale, dQ_out, dK_out, dV_out,
@@ -4827,7 +4865,7 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
     unsigned int ne,
     unsigned int na,
     unsigned int n_upairs,
-    bool rescale_inputs,
+    detail::GpuFeatureParams fp,
     const T* __restrict__ d_R,
     const T* __restrict__ d_spins,
     const T* __restrict__ d_ae,
@@ -4951,7 +4989,8 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
   // 2. OBC 1e feature coordinate VJP (`d_feat` contracted with analytic `d(feat)/dr_i`).
   if (na > 0u && d_feat != nullptr) {
     constexpr T kTiny1e = std::is_same_v<T, float> ? static_cast<T>(1e-30f) : static_cast<T>(1e-30);
-    const unsigned int d1 = 4u * na;
+    const unsigned int atom_dim = fp.zora_features ? 8u : 4u;
+    const unsigned int d1 = atom_dim * na;
     for (unsigned int i = tid; i < ne; i += 256u) {
       const std::size_t bi = b * ne + i;
       const T* df_i = d_feat + bi * d1;
@@ -4959,10 +4998,11 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
       const T* r_i = d_r_ae + bi * na;
       T g0 = T(0), g1 = T(0), g2 = T(0);
       for (unsigned int I = 0u; I < na; ++I) {
-        const T df0 = df_i[I * 4u + 0u];
-        const T df1 = df_i[I * 4u + 1u];
-        const T df2 = df_i[I * 4u + 2u];
-        const T df3 = df_i[I * 4u + 3u];
+        const T* df_a = df_i + I * atom_dim;
+        const T df0 = df_a[0];
+        const T df1 = df_a[1];
+        const T df2 = df_a[2];
+        const T df3 = df_a[3];
         const T u0 = ae_i[I * 3u + 0u];
         const T u1 = ae_i[I * 3u + 1u];
         const T u2 = ae_i[I * 3u + 2u];
@@ -4971,7 +5011,7 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
         const T dr0 = u0 * inv_r;
         const T dr1 = u1 * inv_r;
         const T dr2 = u2 * inv_r;
-        if (!rescale_inputs) {
+        if (!fp.rescale_inputs) {
           g0 = vg_fma(df0, dr0, g0 + df1);
           g1 = vg_fma(df0, dr1, g1 + df2);
           g2 = vg_fma(df0, dr2, g2 + df3);
@@ -4984,6 +5024,19 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
           g0 = vg_fma(rad, dr0, vg_fma(s, df1, g0));
           g1 = vg_fma(rad, dr1, vg_fma(s, df2, g1));
           g2 = vg_fma(rad, dr2, vg_fma(s, df3, g2));
+        }
+        if (fp.zora_features) {
+          const T df4 = df_a[4];
+          const T df5 = df_a[5];
+          const T df6 = df_a[6];
+          const T df7 = df_a[7];
+          const T z_s = (I < 64u) ? static_cast<T>(fp.z_scale[I]) : T(1);
+          const T g_z = z_s / (T(1) + z_s * r);
+          const T dot_z = df5 * u0 + df6 * u1 + df7 * u2;
+          const T rad_z = g_z * (df4 - g_z * dot_z);
+          g0 = vg_fma(rad_z, dr0, vg_fma(g_z, df5, g0));
+          g1 = vg_fma(rad_z, dr1, vg_fma(g_z, df6, g1));
+          g2 = vg_fma(rad_z, dr2, vg_fma(g_z, df7, g2));
         }
       }
       s_grad[i * 3u + 0u] += g0;

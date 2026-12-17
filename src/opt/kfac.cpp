@@ -317,6 +317,7 @@ void KfacCurvatureEstimator::init(const std::vector<ParamBlockMeta>& blocks,
   uncovered_inv_.assign(num_params, 1.0);
   inverses_ready_ = false;
   eigenbases_ready_ = false;
+  has_centered_diag_ = false;
 }
 
 void KfacCurvatureEstimator::begin_batch() {
@@ -412,7 +413,8 @@ void KfacCurvatureEstimator::merge_batch_from(const KfacCurvatureEstimator& work
 }
 
 void KfacCurvatureEstimator::finalize_batch_and_update_ema(std::size_t num_walkers,
-                                                           double cov_ema_decay) {
+                                                           double cov_ema_decay,
+                                                           bool center_diag) {
   if (num_walkers == 0) return;
   core::linalg::ScopedBlasSingleThread blas_guard;
   const double inv_b = 1.0 / static_cast<double>(num_walkers);
@@ -439,8 +441,19 @@ void KfacCurvatureEstimator::finalize_batch_and_update_ema(std::size_t num_walke
       } else {
         // Unbiased per-walker Fisher diagonal (`ScaleShiftDiagonal` & `PerWalkerExact`):
         const double* sq = st.batch_diag_sq.data();
-        for (std::size_t i = 0; i < sz; ++i) {
-          stat[i] = inv_b * sq[i];
+        const double* sr = st.batch_sum_re.data();
+        const double* si = st.batch_sum_im.data();
+        if (center_diag && sz > 0) {
+          has_centered_diag_ = true;
+          for (std::size_t i = 0; i < sz; ++i) {
+            const double mr = inv_b * sr[i];
+            const double mi = inv_b * si[i];
+            stat[i] = std::max(inv_b * sq[i] - 2.0 * (mr * mr + mi * mi), 0.0);
+          }
+        } else {
+          for (std::size_t i = 0; i < sz; ++i) {
+            stat[i] = inv_b * sq[i];
+          }
         }
       }
       st.ema_diag.update(stat.data(), cov_ema_decay, 1.0);
@@ -766,18 +779,25 @@ void KfacCurvatureEstimator::extract_kfac_diag(double* kfac_diag_out) const {
 
 void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
                                                       double identity_weight,
-                                                      double* m_cross_out) const {
+                                                      double* m_cross_out,
+                                                      bool use_centered_ratios) const {
   assert(eigenbases_ready_);
   if (num_params_ == 0) return;
   const double id_w = std::max(identity_weight, 1.0e-30);
   std::vector<double> m_pi(num_params_, id_w);
+  std::vector<double> pi_scale(num_params_, 1.0);
 
   std::vector<double> s_a_pi, s_g_pi;
-  for (const auto& st : states_) {
+  for (std::size_t bi = 0; bi < states_.size(); ++bi) {
+    const auto& st = states_[bi];
     const ParamBlockMeta& m = st.meta;
     const double s = m.fixed_scale();
     const double safe_s = std::max(s, 1.0e-30);
     const double tilde_gamma = id_w / safe_s;
+    const double inv_r = (use_centered_ratios && bi < last_centered_ratios_.size())
+                             ? last_centered_ratios_[bi]
+                             : -1.0;
+    const double sqrt_r = (inv_r >= 0.0) ? std::sqrt(inv_r) : 1.0;
 
     if (m.kfac_type == ParamBlockType::DenseKronecker ||
         m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
@@ -791,6 +811,16 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
         }
       }
       unpack_dense_theta(m, E.matrix_view(), m_pi.data());
+      if (inv_r >= 0.0) {
+        const std::size_t l1 = std::min(m.in_dim * m.out_dim,
+                                        num_params_ > m.offset ? num_params_ - m.offset : 0);
+        for (std::size_t i = 0; i < l1; ++i) pi_scale[m.offset + i] = sqrt_r;
+        if (m.has_bias) {
+          const std::size_t l2 =
+              std::min(m.out_dim, num_params_ > m.bias_offset ? num_params_ - m.bias_offset : 0);
+          for (std::size_t i = 0; i < l2; ++i) pi_scale[m.bias_offset + i] = sqrt_r;
+        }
+      }
     } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
       for (std::size_t j = 0; j < st.kron.size(); ++j) {
         const SubKroneckerState& sk = st.kron[j];
@@ -804,6 +834,10 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
         }
         unpack_qmc_atom_theta(m, j, E.matrix_view(), m_pi.data());
       }
+      if (inv_r >= 0.0) {
+        const std::size_t end = std::min(m.offset + m.size, num_params_);
+        for (std::size_t idx = m.offset; idx < end; ++idx) pi_scale[idx] = sqrt_r;
+      }
     } else {
       const double* d = st.ema_diag.value.data();
       const std::size_t end = std::min(m.offset + m.size, num_params_);
@@ -814,14 +848,16 @@ void KfacCurvatureEstimator::compute_pi_damping_cross(const double* kfac_diag,
   }
 
   for (std::size_t j = 0; j < num_params_; ++j) {
-    m_cross_out[j] = std::max(m_pi[j] - kfac_diag[j], id_w);
+    const double raw = std::max(m_pi[j] - kfac_diag[j], id_w);
+    m_cross_out[j] = pi_scale[j] * std::max(raw - id_w, 0.0) + id_w;
   }
 }
 
 void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
                                                   const double* kfac_diag,
                                                   EkfacMode mode,
-                                                  double* calibrated_out) const {
+                                                  double* calibrated_out,
+                                                  double shrink_tau) const {
   if (num_params_ == 0) return;
   if (mode == EkfacMode::Raw) {
     if (calibrated_out != ekfac_hat) {
@@ -832,6 +868,65 @@ void KfacCurvatureEstimator::calibrate_ekfac_diag(const double* ekfac_hat,
   if (mode == EkfacMode::FloorKfac) {
     for (std::size_t j = 0; j < num_params_; ++j) {
       calibrated_out[j] = std::max(ekfac_hat[j], kfac_diag[j]);
+    }
+    return;
+  }
+
+  if (mode == EkfacMode::CenteredShrink) {
+    const double tau = std::clamp(shrink_tau, 0.0, 1.0);
+    if (calibrated_out != ekfac_hat) {
+      std::memcpy(calibrated_out, ekfac_hat, num_params_ * sizeof(double));
+    }
+    last_centered_ratios_.assign(states_.size(), -1.0);
+    constexpr double kEpsDiv = 1.0e-30;
+    for (std::size_t bi = 0; bi < states_.size(); ++bi) {
+      const ParamBlockMeta& m = states_[bi].meta;
+      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
+                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      if (!is_kron) {
+        // Diagonal / ScaleShift / len<=1 blocks (e.g. simple_ee, norm_g):
+        // blend subsample variance `ekfac_hat` with full-batch centered variance `0.5 * kfac_diag`
+        // when centered diagonal Fisher is available, else keep centered `ekfac_hat`!
+        if (has_centered_diag_) {
+          const std::size_t o1 = m.offset;
+          const std::size_t l1 = std::min(m.size, num_params_ > o1 ? num_params_ - o1 : 0);
+          for (std::size_t i = 0; i < l1; ++i) {
+            const double ek = ekfac_hat[o1 + i];
+            const double kf = kfac_diag[o1 + i];
+            calibrated_out[o1 + i] = (kf > 0.0) ? (0.5 * ek + 0.5 * (0.5 * kf)) : ek;
+          }
+        }
+        continue;
+      }
+      const std::size_t o1 = m.offset;
+      const std::size_t l1 = (m.kfac_type == ParamBlockType::QmcBlockedDense)
+                                 ? std::min(m.size, num_params_ > o1 ? num_params_ - o1 : 0)
+                                 : std::min(m.in_dim * m.out_dim, num_params_ > o1 ? num_params_ - o1 : 0);
+      const std::size_t o2 = m.has_bias ? m.bias_offset : 0;
+      const std::size_t l2 =
+          (m.kfac_type != ParamBlockType::QmcBlockedDense && m.has_bias)
+              ? std::min(m.out_dim, num_params_ > o2 ? num_params_ - o2 : 0)
+              : 0;
+      double tr_k = 0.0, tr_e = 0.0;
+      for (std::size_t i = 0; i < l1; ++i) {
+        tr_k += kfac_diag[o1 + i];
+        tr_e += ekfac_hat[o1 + i];
+      }
+      for (std::size_t i = 0; i < l2; ++i) {
+        tr_k += kfac_diag[o2 + i];
+        tr_e += ekfac_hat[o2 + i];
+      }
+      if (tr_k > kEpsDiv && tr_e > 0.0) {
+        const double inv_r = tr_e / tr_k;
+        last_centered_ratios_[bi] = inv_r;
+        for (std::size_t i = 0; i < l1; ++i) {
+          calibrated_out[o1 + i] = (1.0 - tau) * ekfac_hat[o1 + i] + tau * (kfac_diag[o1 + i] * inv_r);
+        }
+        for (std::size_t i = 0; i < l2; ++i) {
+          calibrated_out[o2 + i] = (1.0 - tau) * ekfac_hat[o2 + i] + tau * (kfac_diag[o2 + i] * inv_r);
+        }
+      }
     }
     return;
   }
@@ -1052,7 +1147,7 @@ OptimizerStepStats KfacOptimizer::step_from_grad(double* params_inout,
   const double id_weight = damp + cfg_.l2_reg;
 
   if (batch_walkers > 0 && (step_ % std::max(cfg_.cov_update_every, 1) == 0)) {
-    estimator_.finalize_batch_and_update_ema(batch_walkers, cfg_.cov_ema_decay);
+    estimator_.finalize_batch_and_update_ema(batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   if (step_ == 0 || (step_ % std::max(cfg_.invert_every, 1) == 0)) {
     estimator_.update_inverses(id_weight);

@@ -783,7 +783,7 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
                                            T* m_out = nullptr,
                                            T* S_out = nullptr,
                                            T* O_unnorm_out = nullptr) {
-  __shared__ T s_qi[4][32];
+  __shared__ T s_qi[4][64];
   extern __shared__ unsigned char smem_raw[];
   T* s_base = reinterpret_cast<T*>(smem_raw);
 
@@ -799,8 +799,10 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
 
   const std::size_t d_v = H * v_dim;
   const T* qi_g = Q + (b * ne + i) * q_ld + h * qk_dim;
-  if (qk_dim <= 32 && static_cast<std::size_t>(lane) < qk_dim) {
-    s_qi[w][lane] = qi_g[lane];
+  if (qk_dim <= 64) {
+    for (std::size_t m = static_cast<std::size_t>(lane); m < qk_dim; m += 32) {
+      s_qi[w][m] = qi_g[m];
+    }
   }
   __syncwarp();
 
@@ -818,7 +820,7 @@ __global__ void se_base_biased_attn_kernel(std::size_t B_c,
       const std::size_t up = upair_index_se(a, b_e, ne);
       z = b_u_all[(b * n_upairs + up) * bias_ld + h_col];
     }
-    if (qk_dim <= 32) {
+    if (qk_dim <= 64) {
       for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(s_qi[w][m], kj[m], z);
     } else {
       for (std::size_t m = 0; m < qk_dim; ++m) z = se_fma(qi_g[m], kj[m], z);
@@ -6556,7 +6558,10 @@ inline std::uint64_t se_compute_config_fingerprint(
   mix_u64(static_cast<std::uint64_t>(cfg.states));
   mix_u64(static_cast<std::uint64_t>(cfg.bias_orbitals ? 1 : 0));
   mix_u64(lay.has_det_weights);
+  mix_u64(lay.has_en_jastrow);
   mix_f64(cfg.envelope_sigma_min);
+  mix_u64(cfg.normalize_envelope_pi ? 1 : 0);
+  mix_u64(cfg.normalize_lowrank_heads ? 1 : 0);
   mix_u64(lay.attn_l0.has_out_proj);
   for (const auto& da : lay.dense_attn) {
     mix_u64(da.is_dense_v);
@@ -6630,6 +6635,7 @@ inline std::size_t se_compute_param_span(const SystemSpec& sys,
   upd_lin(lay.attn_l0.v_w);
   if (lay.attn_l0.has_out_proj) upd_lin(lay.attn_l0.o_w);
   if (lay.has_det_weights) span = std::max(span, lay.off_det_log_weights + lay.k_tot);
+  if (lay.has_en_jastrow) span = std::max(span, lay.off_en_jastrow + 2 * sys.num_atoms());
   upd_lin(lay.attn_l0.pair_w);
   for (const auto& da : lay.dense_attn) {
     upd_lin(da.q_w);
@@ -6717,6 +6723,7 @@ inline bool supports_single_electron_batch(const SystemSpec& sys,
   const std::size_t n_ch = lay.active_spin_counts.size();
   if (n_ch < 1 || n_ch > 2 || lay.active_spin_offsets[0] != 0) return false;
   if (cfg.num_layers == 0) return false;
+  if (cfg.use_core_rbf() || cfg.use_l0_residual || cfg.use_mb_jastrow) return false;
   return true;
 }
 
@@ -6745,6 +6752,14 @@ void eval_single_electron_batch_impl(
     const T* e1_sig1,
     const T* lr_sig0,
     const T* lr_sig1,
+    const T* e1_pi0,
+    const T* e1_pi1,
+    const T* lr_pi0,
+    const T* lr_pi1,
+    const T* olr_w0,
+    const T* olr_w1,
+    long long olr_stride,
+    const T* lv_eff,
     typename GpuNodusFormer<T>::CheckpointStats& stats,
     std::size_t active_state_idx,
     std::size_t workspace_budget,
@@ -6829,8 +6844,9 @@ void eval_single_electron_batch_impl(
   const bool unstable_v = std::is_same_v<T, float> && cfg.attn_mode == "dense_v" && 2 * rank >= ne;
   const bool prefer_full = (dense && *dense) ? *dense == '1'
                                             : prefer_full_forward<T>(ctx.props(), cfg, B, total_moves);
-  // Incremental feature kernels use a four-column stride per atom. ZORA needs eight.
-  if (lay.feat_spec.cfg.zora_features || !smem_fits || unstable_small || unstable_v || prefer_full) {
+  // Incremental feature kernels use a four-column stride per atom (ZORA needs eight) and no J_eN.
+  if (lay.has_en_jastrow || lay.feat_spec.cfg.zora_features || !smem_fits || unstable_small ||
+      unstable_v || prefer_full) {
     stats.se_fallback_moves += total_moves;
     DeviceArena& fb_arena = ctx.arena();
     constexpr std::size_t kFbChunk = 4096;
@@ -6855,10 +6871,18 @@ void eval_single_electron_batch_impl(
   const std::size_t ns1 = (n_ch == 2) ? lay.active_spin_counts[1] : 0;
   const bool null_1e = (lay.env_1e_spec.cfg.kind == net::EnvelopeKind::kNull) || (na == 0);
   const bool null_lr = (lay.env_lr_spec.cfg.kind == net::EnvelopeKind::kNull) || (na == 0);
-  const T* e1_pi0 = null_1e ? nullptr : (P + lay.env_1e_spec.channels[0].off_pi);
-  const T* e1_pi1 = (null_1e || n_ch < 2) ? nullptr : (P + lay.env_1e_spec.channels[1].off_pi);
-  const T* lr_pi0 = null_lr ? nullptr : (P + lay.env_lr_spec.channels[0].off_pi);
-  const T* lr_pi1 = (null_lr || n_ch < 2) ? nullptr : (P + lay.env_lr_spec.channels[1].off_pi);
+  if (null_1e) {
+    e1_pi0 = nullptr;
+    e1_pi1 = nullptr;
+  } else if (n_ch < 2) {
+    e1_pi1 = nullptr;
+  }
+  if (null_lr) {
+    lr_pi0 = nullptr;
+    lr_pi1 = nullptr;
+  } else if (n_ch < 2) {
+    lr_pi1 = nullptr;
+  }
   const T* orb1_b0 = lay.orbital_1e[0].has_bias ? (P + lay.orbital_1e[0].off_b) : nullptr;
   const T* orb1_b1 = (n_ch == 2 && lay.orbital_1e[1].has_bias) ? (P + lay.orbital_1e[1].off_b) : nullptr;
 
@@ -7094,7 +7118,7 @@ void eval_single_electron_batch_impl(
             P + lay.dense_mlp[d].w_ga.off_w, w_dn_qkvga[d]);
   }
 
-  const T* v_active = P + lay.off_lowrank_v + k_base * rank * ne;
+  const T* v_active = lv_eff + k_base * rank * ne;
   double* v_active_f64 = nullptr;
   if (use_lemma) {
     const std::size_t nv = K * rank * ne;
@@ -7583,9 +7607,10 @@ void eval_single_electron_batch_impl(
           std::size_t r_off = 0;
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             const std::size_t ns = lay.active_spin_counts[ch];
+            const T* w_lr_ch = (ch == 0) ? olr_w0 : olr_w1;
             blas::gemm<T>(ctx,
                           ConstDeviceMatrixView<T>(a_spin + r_off * d_a, B_c * ns, d_a),
-                          ConstDeviceMatrixView<T>(P + lay.orbital_lr[ch].off_w + k_base * rank,
+                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank,
                                                    d_a, mr_act, mr_full),
                           DeviceMatrixView<T>(olr_spin + r_off * mr_act, B_c * ns, mr_act));
             r_off += B_c * ns;
@@ -8245,22 +8270,21 @@ void eval_single_electron_batch_impl(
             <<<static_cast<unsigned int>((Q_c * ne * d_a + 255) / 256), 256, 0, ctx.stream()>>>(
                 Q_c, ne, ns0, s1, ns1, d_a, a_cur.data(), d_a_spin);
 
-        if (n_ch == 2 && ns0 == ns1 &&
-            lay.orbital_lr[1].off_w >= lay.orbital_lr[0].off_w) {
+        if (n_ch == 2 && ns0 == ns1 && olr_stride >= 0) {
           blas::gemm_strided_batched<T>(
               ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
               Q_c * ns0, mr_act, d_a, T(1),
               d_a_spin, d_a, static_cast<long long>(Q_c * ns0 * d_a),
-              P + lay.orbital_lr[0].off_w + k_base * rank, mr_full,
-              static_cast<long long>(lay.orbital_lr[1].off_w - lay.orbital_lr[0].off_w),
+              olr_w0 + k_base * rank, mr_full, olr_stride,
               T(0), d_olr_spin, mr_act, static_cast<long long>(Q_c * ns0 * mr_act), 2);
         } else {
           std::size_t r_off = 0;
           for (std::size_t ch = 0; ch < n_ch; ++ch) {
             const std::size_t ns = lay.active_spin_counts[ch];
+            const T* w_lr_ch = (ch == 0) ? olr_w0 : olr_w1;
             blas::gemm<T>(ctx,
                           ConstDeviceMatrixView<T>(d_a_spin + r_off * d_a, Q_c * ns, d_a),
-                          ConstDeviceMatrixView<T>(P + lay.orbital_lr[ch].off_w + k_base * rank,
+                          ConstDeviceMatrixView<T>(w_lr_ch + k_base * rank,
                                                    d_a, mr_act, mr_full),
                           DeviceMatrixView<T>(d_olr_spin + r_off * mr_act, Q_c * ns, mr_act));
             r_off += Q_c * ns;

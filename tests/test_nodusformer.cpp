@@ -12,6 +12,7 @@
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/pair_damping.hpp"
+#include "ferminet/net/pair_rbf.hpp"
 #include "ferminet/ham/ecp.hpp"
 
 using namespace ferminet;
@@ -402,8 +403,10 @@ void verify_multiref_variant(const std::string& label,
                              const std::vector<double>& R_init,
                              bool mutate_det_and_sigma,
                              bool check_metric,
-                             bool check_se) {
-  NodusFormerWavefunction wf(sys, cfg, 1337ULL);
+                             bool check_se,
+                             double h_fd = 5e-4,
+                             std::uint64_t seed = 1337ULL) {
+  NodusFormerWavefunction wf(sys, cfg, seed);
   const std::size_t N = sys.num_electrons();
   const std::size_t D = 3 * N;
   const std::size_t P = wf.num_params();
@@ -434,6 +437,35 @@ void verify_multiref_variant(const std::string& label,
       };
       mix_sigma(wf.layout().env_1e_spec);
       mix_sigma(wf.layout().env_lr_spec);
+    }
+    if (wf.layout().mbj.enabled) {
+      const std::size_t d_h = cfg.mb_jastrow_hidden_dim;
+      for (std::size_t c = 0; c < d_h; ++c) {
+        params[wf.layout().mbj.off_b1 + c] = 0.25 * std::sin(0.73 * static_cast<double>(c + 1));
+      }
+    }
+    if (cfg.normalize_lowrank_heads && cfg.lowrank_rank > 0) {
+      const std::size_t k_tot = wf.layout().k_tot;
+      const std::size_t rank = cfg.lowrank_rank;
+      const std::size_t d_a = wf.layout().many_body_dim;
+      const std::size_t mr = k_tot * rank;
+      for (std::size_t ch = 0; ch < wf.layout().orbital_lr.size(); ++ch) {
+        const auto& olr = wf.layout().orbital_lr[ch];
+        for (std::size_t k = 0; k < k_tot; ++k) {
+          const double sc = 0.75 + 0.65 * static_cast<double>(k % 5) + 0.15 * static_cast<double>(ch);
+          for (std::size_t i = 0; i < d_a; ++i) {
+            for (std::size_t r = 0; r < rank; ++r) {
+              params[olr.off_w + i * mr + k * rank + r] *= sc;
+            }
+          }
+        }
+      }
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const double sc = 0.75 + 0.65 * static_cast<double>((k + 2) % 4);
+        for (std::size_t j = 0; j < rank * N; ++j) {
+          params[wf.layout().off_lowrank_v + k * rank * N + j] *= sc;
+        }
+      }
     }
     wf.set_params(params.data());
   }
@@ -479,7 +511,8 @@ void verify_multiref_variant(const std::string& label,
 
   std::vector<double> fd_grad(S * D, 0.0);
   std::vector<double> fd_lap(S, 0.0);
-  const double h_g = 5e-4;
+  const double h_g = (cfg.use_en_jastrow || cfg.feature_layer.zora_features)
+                         ? std::min(h_fd, 2e-4) : h_fd;
   std::vector<double> R_tmp(D);
   std::vector<PsiVal> pv_tmp(S);
   std::vector<JetEvalResult> j_tmp(S);
@@ -566,7 +599,7 @@ void verify_multiref_variant(const std::string& label,
   // Sample parameters from EVERY block and check 4th-order FD < 1e-11!
   double err_dp = 0.0;
   std::vector<double> p_work = params;
-  const double h_p = 5e-4;
+  const double h_p = cfg.normalize_lowrank_heads ? 2e-4 : 5e-4;
   for (const auto& bm : wf.param_blocks()) {
     std::vector<std::size_t> idxs;
     const std::size_t n_w = (bm.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
@@ -629,6 +662,95 @@ void verify_multiref_variant(const std::string& label,
       const double diff = std::abs(pv_sh[s].log_abs - primal[s].log_abs);
       if (pv_sh[s].sign_or_phase != primal[s].sign_or_phase || diff > 1e-12) {
         std::cerr << "[FAIL] " << label << ": det_log_weights shift broke gauge invariance: " << diff << "\n";
+        std::exit(1);
+      }
+    }
+    wf.set_params(params.data());
+  }
+
+  // 3b. Per-det scale invariance & radial orthogonality for normalize_lowrank_heads
+  if (cfg.normalize_lowrank_heads && cfg.lowrank_rank > 0) {
+    const std::size_t k_tot = wf.layout().k_tot;
+    const std::size_t rank = cfg.lowrank_rank;
+    const std::size_t d_a = wf.layout().many_body_dim;
+    const std::size_t mr = k_tot * rank;
+
+    // (i) Radial orthogonality: |<W_k, dW_k>| / (||W_k|| ||dW_k||) = O(eps / ms_k) < 1e-7
+    double max_cos_olr = 0.0, max_cos_lv = 0.0;
+    for (std::size_t s = 0; s < S; ++s) {
+      for (const auto& olr : wf.layout().orbital_lr) {
+        for (std::size_t k = 0; k < k_tot; ++k) {
+          double dot = 0.0, nw2 = 0.0, ng2 = 0.0;
+          for (std::size_t i = 0; i < d_a; ++i) {
+            for (std::size_t r = 0; r < rank; ++r) {
+              const std::size_t idx = olr.off_w + i * mr + k * rank + r;
+              const double w = params[idx];
+              const double g = dp_s[s * P + idx];
+              dot += w * g;
+              nw2 += w * w;
+              ng2 += g * g;
+            }
+          }
+          if (nw2 > 0.0 && ng2 > 1e-24) {
+            max_cos_olr = std::max(max_cos_olr, std::abs(dot) / std::sqrt(nw2 * ng2));
+          }
+        }
+      }
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        double dot = 0.0, nv2 = 0.0, ng2 = 0.0;
+        for (std::size_t j = 0; j < rank * N; ++j) {
+          const std::size_t idx = wf.layout().off_lowrank_v + k * rank * N + j;
+          const double v = params[idx];
+          const double g = dp_s[s * P + idx];
+          dot += v * g;
+          nv2 += v * v;
+          ng2 += g * g;
+        }
+        if (nv2 > 0.0 && ng2 > 1e-24) {
+          max_cos_lv = std::max(max_cos_lv, std::abs(dot) / std::sqrt(nv2 * ng2));
+        }
+      }
+    }
+    if (max_cos_olr > 1e-7 || max_cos_lv > 1e-7) {
+      std::cerr << "[FAIL] " << label << ": normalize_lowrank_heads radial orthogonality failed: "
+                << "cos_olr=" << max_cos_olr << " cos_lv=" << max_cos_lv << "\n";
+      std::exit(1);
+    }
+
+    // (ii) Per-det positive scale invariance on log|psi|, grad, lap (scaling up keeps eps/ms tiny)
+    std::vector<double> p_scaled = params;
+    for (std::size_t ch = 0; ch < wf.layout().orbital_lr.size(); ++ch) {
+      const auto& olr = wf.layout().orbital_lr[ch];
+      for (std::size_t k = 0; k < k_tot; ++k) {
+        const double ak = 1.7 + 0.9 * static_cast<double>(k % 4) + 0.3 * static_cast<double>(ch);
+        for (std::size_t i = 0; i < d_a; ++i) {
+          for (std::size_t r = 0; r < rank; ++r) {
+            p_scaled[olr.off_w + i * mr + k * rank + r] *= ak;
+          }
+        }
+      }
+    }
+    for (std::size_t k = 0; k < k_tot; ++k) {
+      const double bk = 2.1 + 0.8 * static_cast<double>((k + 1) % 3);
+      for (std::size_t j = 0; j < rank * N; ++j) {
+        p_scaled[wf.layout().off_lowrank_v + k * rank * N + j] *= bk;
+      }
+    }
+    wf.set_params(p_scaled.data());
+    std::vector<JetEvalResult> j_sc(S);
+    std::vector<double> g_sc(S * D, 0.0);
+    wf.eval_states_jet(core::ConstMatrixView(R_init.data(), 1, D), j_sc.data(),
+                       core::MatrixView<double>(g_sc.data(), S, D),
+                       core::MatrixView<double>{}, arena, metric_ptr);
+    for (std::size_t s = 0; s < S; ++s) {
+      const double dl = std::abs(j_sc[s].psi.log_abs - jets[s].psi.log_abs);
+      const double dg = max_rel_err(g_sc.data() + s * D, grad_s.data() + s * D, D);
+      const double dlap = std::abs(j_sc[s].lap_log_abs - jets[s].lap_log_abs) /
+                          std::max(1.0, std::abs(jets[s].lap_log_abs));
+      if (j_sc[s].psi.sign_or_phase != jets[s].psi.sign_or_phase ||
+          dl > 1e-6 || dg > 1e-6 || dlap > 1e-6) {
+        std::cerr << "[FAIL] " << label << ": normalize_lowrank_heads scale invariance failed: "
+                  << "dl=" << dl << " dg=" << dg << " dlap=" << dlap << "\n";
         std::exit(1);
       }
     }
@@ -709,7 +831,8 @@ void verify_multiref_variant(const std::string& label,
   std::printf(
       "[PASS] %-28s | P=%6zu | log=%.2e grad=%.2e lap=%.2e dp=%.2e orb_dp=%.2e\n",
       label.c_str(), P, err_primal, err_grad, err_lap, err_dp, err_orb_dp);
-  if (err_primal > 1e-12 || err_grad > 1e-11 || err_lap > 1e-11 || err_dp > 1e-11 || err_orb_dp > 1e-11) {
+  const double fd_tol = cfg.use_en_jastrow ? 1e-10 : 1e-11;
+  if (err_primal > 1e-12 || err_grad > fd_tol || err_lap > fd_tol || err_dp > fd_tol || err_orb_dp > 1e-11) {
     std::cerr << "[FAIL] " << label << ": FD tolerance exceeded!\n";
     std::exit(1);
   }
@@ -879,6 +1002,244 @@ void test_multiref_upgrades() {
       std::exit(1);
     }
     std::printf("[PASS] config_validation        | invalid attn_mode / sigma_min / determinants rejected\n");
+  }
+
+  // (j) Scale-locked bilinear backflow (`normalize_lowrank_heads=true`):
+  //     FD parity on log/grad/lap/dp/orb_dp + radial orthogonality (<W_k,dW_k>=0, <V_k,dV_k>=0) +
+  //     per-det scale invariance + Diag & Kronecker lowrank_v KFAC + excited state!
+  {
+    auto c = base_cfg();
+    c.attn_mode = "dense_v";
+    c.use_attn_out_proj = true;
+    c.use_det_weights = true;
+    c.envelope_sigma_min = 0.05;
+    c.normalize_envelope_pi = true;
+    c.use_en_jastrow = true;
+    c.en_jastrow_init_cusp_frac = 0.5;
+    c.feature_layer.zora_features = true;
+    c.normalize_lowrank_heads = true;
+    c.lowrank_v_kfac_kronecker = false;
+    verify_multiref_variant("lrnorm_p0_be", be, c, r_be, true, true, true);
+
+    c.lowrank_v_kfac_kronecker = true;
+    verify_multiref_variant("lrnorm_p0_kron_li", li, c, r_li, true, false, true);
+
+    c.determinants = 3;
+    c.states = 2;
+    verify_multiref_variant("lrnorm_p0_s2_li", li, c, r_li, true, false, false);
+  }
+}
+
+void test_nodusformer_v2_switches() {
+  // Direct 1st & 2nd derivative FD check on `eval_rbf_single_hd` for both profiles down to r=0.05 bohr:
+  {
+    auto check_profile = [&](auto core_tag, const char* name) {
+      constexpr bool kCore = decltype(core_tag)::value;
+      double max_d1 = 0.0, max_d2 = 0.0;
+      const double h = 1e-5;
+      for (double u : {0.0025, 0.0144, 0.04, 0.25, 1.5, 12.0}) {
+        for (int k = 0; k < static_cast<int>(kNfNumRbfPerSpin); ++k) {
+          double v = 0.0, d1 = 0.0, d2 = 0.0;
+          eval_rbf_single_hd<double, kCore>(k, u, v, &d1, &d2);
+          const double fd1 = fd4_first([&](double eps) {
+            double vt = 0.0;
+            eval_rbf_single_hd<double, kCore>(k, u + eps, vt, nullptr, nullptr);
+            return vt;
+          }, h);
+          const double fd2 = fd4_first([&](double eps) {
+            double vt = 0.0, d1t = 0.0;
+            eval_rbf_single_hd<double, kCore>(k, u + eps, vt, &d1t, nullptr);
+            return d1t;
+          }, h);
+          max_d1 = std::max(max_d1, std::abs(d1 - fd1) / std::max(1.0, std::abs(fd1)));
+          max_d2 = std::max(max_d2, std::abs(d2 - fd2) / std::max(1.0, std::abs(fd2)));
+        }
+      }
+      std::printf("[PASS] rbf_profile_%-13s| d1_err=%.2e d2_err=%.2e\n", name, max_d1, max_d2);
+      if (max_d1 > 1e-10 || max_d2 > 1e-10) {
+        std::cerr << "[FAIL] RBF analytic derivative mismatch for " << name << "\n";
+        std::exit(1);
+      }
+    };
+    check_profile(std::false_type{}, "legacy");
+    check_profile(std::true_type{}, "core_resolved");
+  }
+
+  SystemSpec li;
+  li.atoms = {Atom{"Li", 3, {0.0, 0.0, 0.0}}};
+  li.nspins = {2, 1};
+  const std::vector<double> r_li = {0.42, -0.31, 0.53, -0.61, 0.24, -0.44, 0.19, 0.72, -0.15};
+
+  SystemSpec be;
+  be.atoms = {Atom{"Be", 4, {0.0, 0.0, 0.0}}};
+  be.nspins = {2, 2};
+  // Standard well-conditioned Be coordinates (r_ee ~ 0.57..1.17 bohr) for 4th-order FD < 1e-11.
+  const std::vector<double> r_be = {
+      0.35, -0.42, 0.28, -0.58, 0.19, -0.37, 0.22, 0.65, -0.18, -0.25, -0.51, 0.49};
+
+  auto base_cfg = []() {
+    NodusFormerConfig c;
+    c.determinants = 4;
+    c.num_layers = 4;
+    c.embed_dim = 16;
+    c.num_heads = 2;
+    c.heads_dim = 6;  // d_a = 12 != d_g = 16 by default
+    c.qk_dim = 4;
+    c.mlp_hidden_dims = {16};
+    c.dense_steps = {1, 2, 3};
+    c.use_layer_norm = true;
+    c.lowrank_rank = 3;
+    c.use_neural_pair_jastrow = true;
+    c.pair_jastrow_ctx_dim = 4;
+    c.pair_jastrow_hidden_dim = 8;
+    return c;
+  };
+
+  // (a) A1: pair_rbf_profile = "core_resolved" vs "legacy"
+  {
+    auto c_leg = base_cfg();
+    auto c_core = base_cfg();
+    c_core.pair_rbf_profile = "core_resolved";
+    NodusFormerWavefunction wf_leg(be, c_leg, 137);
+    NodusFormerWavefunction wf_core(be, c_core, 137);
+    if (wf_leg.num_params() != wf_core.num_params()) {
+      std::cerr << "[FAIL] core_resolved changed parameter count\n";
+      std::exit(1);
+    }
+    wf_core.set_params(wf_leg.params_data());
+    core::Arena arena(8ULL << 20);
+    const PsiVal p_leg = wf_leg.eval_log_psi(core::ConstMatrixView(r_be.data(), 4, 3), arena);
+    const PsiVal p_core = wf_core.eval_log_psi(core::ConstMatrixView(r_be.data(), 4, 3), arena);
+    if (std::abs(p_leg.log_abs - p_core.log_abs) < 1e-4) {
+      std::cerr << "[FAIL] core_resolved produced nearly identical log_psi to legacy\n";
+      std::exit(1);
+    }
+    verify_multiref_variant("v2_a1_core_rbf_be", be, c_core, r_be, true, false, true, 3e-4);
+  }
+
+  // (b) A2: use_l0_residual = true with d_g == d_a (identity skip, zero extra params)
+  {
+    auto c_base = base_cfg();
+    c_base.embed_dim = 12;
+    c_base.mlp_hidden_dims = {12};
+    c_base.num_heads = 2;
+    c_base.heads_dim = 6;  // d_g == d_a == 12
+    auto c_id = c_base;
+    c_id.use_l0_residual = true;
+    NodusFormerWavefunction wf_base(li, c_base, 137);
+    NodusFormerWavefunction wf_id(li, c_id, 137);
+    if (wf_id.layout().attn_l0.has_res_proj || wf_id.num_params() != wf_base.num_params()) {
+      std::cerr << "[FAIL] use_l0_residual (d_g == d_a) must use identity skip with 0 extra params\n";
+      std::exit(1);
+    }
+    wf_id.set_params(wf_base.params_data());
+    core::Arena arena(8ULL << 20);
+    const PsiVal p_base = wf_base.eval_log_psi(core::ConstMatrixView(r_li.data(), 3, 3), arena);
+    const PsiVal p_id = wf_id.eval_log_psi(core::ConstMatrixView(r_li.data(), 3, 3), arena);
+    if (std::abs(p_base.log_abs - p_id.log_abs) < 1e-4) {
+      std::cerr << "[FAIL] use_l0_residual (d_g == d_a) had no effect\n";
+      std::exit(1);
+    }
+    verify_multiref_variant("v2_a2_l0res_id_li", li, c_id, r_li, true, false, true);
+  }
+
+  // (c) A2: use_l0_residual = true with d_g != d_a (learned res_w projection, +d_g*d_a params)
+  {
+    auto c_base = base_cfg();
+    c_base.use_attn_out_proj = true;
+    auto c_proj = c_base;
+    c_proj.use_l0_residual = true;
+    NodusFormerWavefunction wf_base(be, c_base, 137);
+    NodusFormerWavefunction wf_proj(be, c_proj, 137);
+    if (!wf_proj.layout().attn_l0.has_res_proj ||
+        wf_proj.num_params() != wf_base.num_params() + 16 * 12) {
+      std::cerr << "[FAIL] use_l0_residual (d_g != d_a) res_w layout/count mismatch\n";
+      std::exit(1);
+    }
+    verify_multiref_variant("v2_a2_l0res_proj_be", be, c_proj, r_be, true, false, true, 5e-4, 42ULL);
+    auto c_proj_noln = c_proj;
+    c_proj_noln.use_layer_norm = false;
+    verify_multiref_variant("v2_a2_l0res_proj_noln", be, c_proj_noln, r_be, false, false, true);
+  }
+
+  // (d) A3: use_mb_jastrow = true (mb_jastrow_hidden_dim = 48)
+  {
+    auto c_base = base_cfg();
+    auto c_mbj = c_base;
+    c_mbj.use_mb_jastrow = true;
+    c_mbj.mb_jastrow_hidden_dim = 48;
+    NodusFormerWavefunction wf_base(be, c_base, 137);
+    NodusFormerWavefunction wf_mbj(be, c_mbj, 137);
+    const std::size_t d_a = c_mbj.num_heads * c_mbj.heads_dim;
+    const std::size_t mbj_params = d_a * 48 + 48 + 48;
+    if (!wf_mbj.layout().mbj.enabled || wf_mbj.num_params() != wf_base.num_params() + mbj_params) {
+      std::cerr << "[FAIL] use_mb_jastrow param layout/count mismatch\n";
+      std::exit(1);
+    }
+    verify_multiref_variant("v2_a3_mbj48_be", be, c_mbj, r_be, true, false, true);
+    // Verify mb_jastrow parameters have exact zero orbital-VJP gradient (post-determinant Jastrow).
+    core::Arena arena(8ULL << 20);
+    std::vector<core::Tensor<double>> orbs;
+    std::vector<double> dp_orb(wf_mbj.num_params(), 0.0);
+    wf_mbj.eval_orbitals_vjp(
+        core::ConstMatrixView(r_be.data(), 4, 3), orbs,
+        [](const std::vector<core::Tensor<double>>& o, std::vector<core::Tensor<double>>& cot) {
+          cot.resize(o.size());
+          for (std::size_t i = 0; i < o.size(); ++i) {
+            cot[i].resize(o[i].shape().data(), o[i].rank(), false);
+            for (std::size_t k = 0; k < o[i].size(); ++k) cot[i].data()[k] = 1.0;
+          }
+        },
+        dp_orb.data(), arena);
+    const auto& mbj = wf_mbj.layout().mbj;
+    double max_mbj_orb_g = 0.0;
+    for (std::size_t i = 0; i < d_a * 48; ++i) max_mbj_orb_g = std::max(max_mbj_orb_g, std::abs(dp_orb[mbj.w1.off_w + i]));
+    for (std::size_t i = 0; i < 48; ++i) max_mbj_orb_g = std::max(max_mbj_orb_g, std::abs(dp_orb[mbj.off_b1 + i]));
+    for (std::size_t i = 0; i < 48; ++i) max_mbj_orb_g = std::max(max_mbj_orb_g, std::abs(dp_orb[mbj.w2.off_w + i]));
+    if (max_mbj_orb_g != 0.0) {
+      std::cerr << "[FAIL] mb_jastrow orbital VJP must be identically 0, got " << max_mbj_orb_g << "\n";
+      std::exit(1);
+    }
+  }
+
+  // (e) Combined NodusFormer v2 (dense_q + A1 core_resolved + A2 use_l0_residual + A3 mb_jastrow(48))
+  {
+    auto c_v2 = base_cfg();
+    c_v2.attn_mode = "dense_q";
+    c_v2.embed_dim = 12;
+    c_v2.mlp_hidden_dims = {12};
+    c_v2.bias_orbitals = true;
+    c_v2.envelope_sigma_min = 0.05;
+    c_v2.pair_rbf_profile = "core_resolved";
+    c_v2.use_l0_residual = true;
+    c_v2.use_mb_jastrow = true;
+    c_v2.mb_jastrow_hidden_dim = 48;
+    verify_multiref_variant("v2_combined_be", be, c_v2, r_be, true, true, true, 3e-4, 42ULL);
+  }
+
+  // (f) Invalid v2 config rejection
+  {
+    bool threw_rbf = false;
+    try {
+      auto bad = base_cfg();
+      bad.pair_rbf_profile = "unknown_profile";
+      NodusFormerWavefunction wbad(li, bad, 1);
+    } catch (const std::invalid_argument&) {
+      threw_rbf = true;
+    }
+    bool threw_mbj = false;
+    try {
+      auto bad = base_cfg();
+      bad.mb_jastrow_hidden_dim = 0;
+      NodusFormerWavefunction wbad(li, bad, 1);
+    } catch (const std::invalid_argument&) {
+      threw_mbj = true;
+    }
+    if (!threw_rbf || !threw_mbj) {
+      std::cerr << "[FAIL] Invalid pair_rbf_profile or mb_jastrow_hidden_dim did not throw\n";
+      std::exit(1);
+    }
+    std::printf("[PASS] v2_config_validation     | invalid pair_rbf_profile / mb_jastrow_hidden_dim rejected\n");
   }
 }
 
@@ -1081,7 +1442,12 @@ int main() {
                      [](const auto& a) { return a.is_dense_v; }) ||
         wf.config().use_attn_out_proj ||
         wf.config().use_det_weights ||
-        wf.config().envelope_sigma_min != 0.0) {
+        wf.config().envelope_sigma_min != 0.0 ||
+        wf.config().pair_rbf_profile != "legacy" ||
+        wf.config().use_core_rbf() ||
+        wf.config().use_l0_residual ||
+        wf.config().use_mb_jastrow ||
+        wf.config().mb_jastrow_hidden_dim != 48) {
       std::cerr << "[FAIL] default NodusFormer config mismatch\n";
       return 1;
     }
@@ -1089,6 +1455,9 @@ int main() {
 
   // 8. Multi-reference sparse-Laplacian upgrade tests (dense_v, hybrid, W_o, det_log_weights, sigma_min)
   test_multiref_upgrades();
+
+  // 9. NodusFormer v2 switches (A1 core_resolved, A2 use_l0_residual, A3 use_mb_jastrow)
+  test_nodusformer_v2_switches();
 
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");
   return 0;

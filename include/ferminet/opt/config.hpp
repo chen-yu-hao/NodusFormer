@@ -216,9 +216,20 @@ struct NodusFormerArchConfig {
   double pair_jastrow_r0 = 3.5;
   double pair_jastrow_cutoff = 0.0;
   std::string attn_mode = "dense_v";  ///< `"dense_v"` (default), `"dense_q"`, or `"hybrid"`
-  bool use_attn_out_proj = false;     ///< Cross-head linear output projection `o_w` on L0 & dense attn
-  bool use_det_weights = false;       ///< Gauge-safe zero-mean centered `det_log_weights`
-  double envelope_sigma_min = 0.0;    ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma` (`0` = off)
+  bool use_attn_out_proj = false;          ///< Cross-head linear output projection `o_w` on L0 & dense attn
+  bool use_det_weights = false;            ///< Gauge-safe zero-mean centered `det_log_weights`
+  double envelope_sigma_min = 0.0;         ///< Smooth positive floor (`beta = 10`) on isotropic/bottleneck envelope `sigma` (`0` = off)
+  std::string pair_rbf_profile = "legacy"; ///< `"legacy"` (c=0.30) or `"core_resolved"` (c=0.12)
+  bool use_l0_residual = false;             ///< Add 1e `g_0` residual skip into L0 many-body stream `a_0`
+  bool use_mb_jastrow = false;              ///< Add O(N^2)-Jet permutation-invariant many-body Jastrow `sum_i MLP(a_i)`
+  int mb_jastrow_hidden_dim = 48;           ///< Hidden width of many-body Jastrow MLP on `a_i`
+  bool use_en_jastrow = false;             ///< Analytic 1e electron-nuclear Padé cusp Jastrow `J_eN`
+  double en_jastrow_init_cusp_frac = 0.0;  ///< Initial `c_I / Z_I` fraction for `J_eN` (`0` = neutral, `0.5` = p-wave Kato cusp)
+  bool normalize_envelope_pi = false;      ///< Per-column RMS-normalized `envelope_*/pi` (`<pi, grad_pi> = 0`)
+  bool normalize_lowrank_heads = false;    ///< Per-det RMS-normalized `orbital_lr` & `lowrank_v` (`<W_k, dW_k> = 0`)
+  bool zora_envelope_init = false;         ///< Initialize `env_1e/sigma` spanning `[1.0, Z_I]` across orbitals on atom `I`
+  bool lowrank_v_kfac_kronecker = false;   ///< Factor `lowrank_v` as `K` `[R, N]` Kronecker KFAC blocks instead of Diagonal
+
 };
 
 struct FirNodusFormerArchConfig {
@@ -416,12 +427,23 @@ struct OptimConfig {
   std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"|"lifecycle_ekspring"`
   int max_vmap_batch_size = 0;
   double clip_local_energy = 5.0;
+  double clip_local_energy_late = 0.0; ///< `> 0` relaxes `clip_local_energy` linearly to this value starting at `clip_ramp_start` (`0` = off)
+  std::int64_t clip_ramp_start = 0;    ///< Step where late-stage clip relaxation begins (`0` = immediate when `clip_local_energy_late > 0`)
   bool clip_median = false;
   bool center_at_clip = true;
   bool reset_if_nan = false;
   double ema_decay = 0.0;            ///< Second-half evaluation parameter EMA decay in `(0, 1)` (`0` disables)
   double spin_energy = 0.0;
   int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
+  int init_warmup_steps = 0;         ///< `> 0` runs frozen-param curvature EMA warmup once before step 0
+  int det_gauge_recenter_every = 0;  ///< `> 0` runs exact log-det gauge recentering every N steps (requires `use_det_weights`)
+  double det_log_weight_floor = 0.0; ///< `< 0` clamps or softly pulls `alpha_k - max(alpha) >= floor`
+  double det_log_weight_pull = 0.0;  ///< `> 0` smooth soft-tail pull rate in `(0, 1]` for `alpha_k < floor` (0 = hard clamp)
+  std::int64_t det_log_weight_warmup_steps = 0;  ///< Holds `alpha_k = 0` for `t < warmup` while recentering orbitals
+  double det_homeostat_floor = 0.0;              ///< `< 0` enables smooth alpha-only effective-logdet floor (e.g. `-2.0`; `0` = off)
+  double det_homeostat_rate = 0.05;              ///< Proportional pull rate `gamma > 0` for lagging `u_k < floor`
+  double det_homeostat_max_step = 0.02;          ///< Max per-step `alpha_k` nudge `> 0`
+  std::int64_t det_homeostat_stop_step = 0;      ///< Sunset step (`0` = never stop; `> 0` e.g. `45000` stops before EMA)
 
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   AdamConfig adam{};
@@ -452,10 +474,12 @@ struct LogConfig {
 };
 
 struct PretrainConfig {
-  std::string method = "hf";     ///< `"hf"` or `"none"`
+  std::string method = "hf";        ///< `"hf"` or `"none"`
   int iterations = 1000;
   std::string basis = "sto-6g";
   double scf_fraction = 0.0;
+  std::string optimizer = "adam";   ///< `"adam"` or `"lamb"`
+  double lr = 3.0e-4;               ///< Pretraining learning rate
 };
 
 struct ObservablesConfig {

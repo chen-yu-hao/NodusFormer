@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ferminet/core/arena.hpp"
@@ -270,9 +272,13 @@ inline SgdrScheduleInfo eval_sgdr_schedule(std::int64_t step,
 
 /// EKFAC eigenbasis diagonal calibration mode (`ekspring.py` `VALID_EKFAC_MODES`).
 enum class EkfacMode {
-  TraceMatched,  ///< Per-block trace-matched to KFAC block trace (`tr(ek_tm) == tr(kfac_diag)`)
-  FloorKfac,     ///< Elementwise `max(ekfac_hat, kfac_diag)`
-  Raw,           ///< Raw empirical squared eigenbasis score EMA `ekfac_hat`
+  TraceMatched,    ///< Per-block trace-matched to KFAC block trace (`tr(ek_tm) == tr(kfac_diag)`)
+  FloorKfac,       ///< Elementwise `max(ekfac_hat, kfac_diag)`
+  Raw,             ///< Raw empirical squared eigenbasis score EMA `ekfac_hat`
+  CenteredShrink,  ///< Centered-trace shrinkage: `(1-tau)*ek_hat + tau*(tr_E/tr_K)*kfac_diag` on
+                   ///< Kronecker blocks (preserving true centered QGT trace `tr_E`), centered variance
+                   ///< on Diagonal / len<=1 blocks (unlocking `simple_ee`/`norm_g`), and trace-rescaled
+                   ///< pi-damping!
 };
 
 // =============================================================================
@@ -425,7 +431,12 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
 
   /// Normalize accumulated batch statistics by `num_walkers` and update `WeightedMovingAverage`
   /// factors with `cov_ema_decay` (`ema_old = cov_ema_decay`, `ema_new = 1.0`).
-  void finalize_batch_and_update_ema(std::size_t num_walkers, double cov_ema_decay);
+  /// When `center_diag == true`, subtracts `2 * |E[O_i]|^2` on Diagonal/ScaleShift blocks (`2 * Var(O_i)`).
+  void finalize_batch_and_update_ema(std::size_t num_walkers,
+                                     double cov_ema_decay,
+                                     bool center_diag = false);
+
+  bool has_centered_diag() const noexcept { return has_centered_diag_; }
 
   /// Update cached pi-adjusted Kronecker factor inverses with `identity_weight = damping + l2_reg`.
   void update_inverses(double identity_weight, core::Arena* scratch = nullptr);
@@ -455,15 +466,19 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   void extract_kfac_diag(double* kfac_diag_out) const;
 
   /// Compute exact 1D pi-adjusted Kronecker cross-damping `m_cross = max(m_pi - kfac_diag, id_w)`.
+  /// When `use_centered_ratios == true`, rescales each Kronecker block's cross term by `sqrt(tr_E / tr_K)`
+  /// cached from the preceding `calibrate_ekfac_diag(..., EkfacMode::CenteredShrink, ...)` call.
   void compute_pi_damping_cross(const double* kfac_diag,
                                 double identity_weight,
-                                double* m_cross_out) const;
+                                double* m_cross_out,
+                                bool use_centered_ratios = false) const;
 
-  /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw`).
+  /// Calibrate raw EKFAC diagonal `ekfac_hat` against `kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw` | `CenteredShrink`).
   void calibrate_ekfac_diag(const double* ekfac_hat,
                             const double* kfac_diag,
                             EkfacMode mode,
-                            double* calibrated_out) const;
+                            double* calibrated_out,
+                            double shrink_tau = 0.15) const;
 
   /// Project parameter vector into Kronecker eigenbasis: `u_out = P_k^T * v_in` (`[P]`).
   void project_to_eigenbasis(const double* v_in, double* u_out) const;
@@ -516,8 +531,10 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   std::vector<bool> covered_mask_;  ///< Tracks any parameter indices not covered by `blocks_`
   WeightedMovingAverage uncovered_ema_;
   std::vector<double> uncovered_inv_;
+  mutable std::vector<double> last_centered_ratios_;
   bool inverses_ready_ = false;
   bool eigenbases_ready_ = false;
+  bool has_centered_diag_ = false;
 };
 
 struct KfacConfig {
@@ -530,6 +547,7 @@ struct KfacConfig {
   double cov_ema_decay = 0.95;
   int cov_update_every = 1;
   int invert_every = 1;
+  bool center_diag = false;  ///< Subtract `2 * (E[O_i])^2` on Diagonal/ScaleShift blocks when batch mean is supplied
   KfacGenericDiagMode generic_diag_mode = KfacGenericDiagMode::PerWalkerExact;
 };
 
@@ -791,6 +809,8 @@ enum class MomentumGainMode {
 struct EkSpringConfig {
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   double step_scale = 1.0;
+  double lr_damping_coscale = 0.0;          ///< EK-SPRING v3 co-scaling exponent `theta`: `eff_lr *= (lam_base/lam_0)^theta` (`0` = off)
+  double damping_noise_floor_scale = 0.0;   ///< Optional batch-/variance-invariant noise floor `c_sigma * sqrt(ref_var / B)` (`0` = off)
 
   std::size_t subsample_size = 128;
   SubsampleMode subsample_mode = SubsampleMode::JitteredStratified;
@@ -821,8 +841,16 @@ struct EkSpringConfig {
     return (t % e) == 0;
   }
   EkfacMode ekfac_mode = EkfacMode::TraceMatched;
+  double centered_shrink_tau = 0.15;  ///< Shrinkage toward centered-trace KFAC spectrum in `CenteredShrink` mode
+  bool center_diag = false;           ///< Center Diagonal/ScaleShift KFAC stats (`E[2 O^2] - 2 E[O]^2`) when available
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
+  bool diag_raw_ekfac = false;               ///< Skip uncentered TraceMatched/pi_damping on Diagonal/ScaleShift blocks (unfreezes Jastrow)
+  double envelope_pi_damping_mult = 1.0;     ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks (`1.0` = off)
+  double envelope_sigma_damping_mult = 1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks (`1.0` = off)
+  double det_weights_damping_mult = 1.0;     ///< Additive damping multiplier on `det_log_weights` Diagonal blocks (`1.0` = off)
+  double lowrank_v_damping_mult = 1.0;       ///< Additive damping multiplier on `lowrank_v` Diagonal blocks (`1.0` = off)
+  double det_weights_wd = 0.0;               ///< Optional decoupled L2 decay rate on `det_log_weights` (`0.0` = off)
 
   CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
@@ -914,11 +942,84 @@ class EkSpringOptimizer {
   EkSpringConfig cfg_;
   KfacCurvatureEstimator estimator_;
   std::vector<double> wd_mask_;
+  std::vector<std::uint8_t> diag_mask_;
+  std::vector<double> damp_mult_;
+  std::vector<std::pair<std::size_t, std::size_t>> det_weight_spans_;
   EkSpringState state_;
   std::vector<KfacCurvatureEstimator> thread_accs_;
   core::Tensor<double> O_re_buf_;
   core::Tensor<double> O_im_buf_;
 };
+
+/// Build per-parameter diagonal-block mask (`1` for `Diagonal`/`ScaleShiftDiagonal`, `0` otherwise),
+/// per-parameter damping multipliers (`1.0` default; `env_pi_mult` on `envelope*/pi`,
+/// `env_sigma_mult` on `envelope*/sigma`, `det_weights_mult` on `det_log_weights`,
+/// `lowrank_v_mult` on `lowrank_v` Diagonal blocks),
+/// and optional `(offset, length)` spans of `det_log_weights` blocks.
+inline void build_ekspring_diag_masks(
+    const std::vector<ParamBlockMeta>& blocks,
+    std::size_t num_params,
+    double env_pi_mult,
+    double env_sigma_mult,
+    std::vector<std::uint8_t>& diag_mask_out,
+    std::vector<double>& damp_mult_out,
+    double det_weights_mult = 1.0,
+    std::vector<std::pair<std::size_t, std::size_t>>* det_weight_spans_out = nullptr,
+    double lowrank_v_mult = 1.0) {
+  diag_mask_out.assign(num_params, 0u);
+  damp_mult_out.assign(num_params, 1.0);
+  if (det_weight_spans_out != nullptr) det_weight_spans_out->clear();
+  auto ends_with = [](const std::string& s, const char* suf, std::size_t n) {
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+  };
+  for (const auto& blk : blocks) {
+    const bool is_diag = (blk.kfac_type == ParamBlockType::Diagonal ||
+                          blk.kfac_type == ParamBlockType::ScaleShiftDiagonal);
+    if (!is_diag || blk.offset >= num_params || blk.size == 0) continue;
+    const std::size_t end = std::min(blk.offset + blk.size, num_params);
+    for (std::size_t j = blk.offset; j < end; ++j) {
+      diag_mask_out[j] = 1u;
+    }
+    if (blk.kfac_type == ParamBlockType::Diagonal) {
+      std::string lower = blk.name;
+      for (char& ch : lower) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      double mult = 1.0;
+      const bool is_det_weights = (lower == "det_log_weights") ||
+                                  (lower.find("det_log_weights") != std::string::npos) ||
+                                  (lower == "det_weights") ||
+                                  ends_with(lower, "/det_weights", 12);
+      const bool is_lowrank_v = (lower == "lowrank_v") ||
+                                (lower.find("lowrank_v") != std::string::npos);
+      if (is_det_weights) {
+        if (det_weight_spans_out != nullptr) {
+          det_weight_spans_out->emplace_back(blk.offset, end - blk.offset);
+        }
+        if (det_weights_mult > 0.0) mult = det_weights_mult;
+      } else if (is_lowrank_v) {
+        if (lowrank_v_mult > 0.0) mult = lowrank_v_mult;
+      } else if (lower.find("envelope") != std::string::npos) {
+        const bool is_pi = ends_with(lower, "/pi", 3) ||
+                           (lower.find("/pi/") != std::string::npos) ||
+                           ends_with(lower, "_pi", 3);
+        const bool is_sigma = ends_with(lower, "/sigma", 6) ||
+                              (lower.find("/sigma/") != std::string::npos) ||
+                              ends_with(lower, "_sigma", 6);
+        if (is_pi && env_pi_mult > 0.0) {
+          mult = env_pi_mult;
+        } else if (is_sigma && env_sigma_mult > 0.0) {
+          mult = env_sigma_mult;
+        }
+      }
+      if (mult != 1.0) {
+        for (std::size_t j = blk.offset; j < end; ++j) {
+          damp_mult_out[j] = mult;
+        }
+      }
+    }
+  }
+}
 
 /// `proximal_ekspring` alias (`ekspring.py` `ProximalEkSpringOptimizer`).
 class ProximalEkSpringOptimizer final : public EkSpringOptimizer {

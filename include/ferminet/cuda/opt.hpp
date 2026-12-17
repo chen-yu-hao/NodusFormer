@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "ferminet/cuda/blas.hpp"
@@ -175,6 +176,7 @@ struct GpuKfacBlockInput {
   const T* d_A = nullptr;
   const T* d_G = nullptr;
   const T* d_diag = nullptr;
+  const T* d_diag_sum = nullptr;  ///< Optional `(1/B) sum_b O_{b,i}` for centered diagonal Fisher `2*(E[O^2]-E[O]^2)`
   std::vector<const T*> sub_A;
   std::vector<const T*> sub_G;
   double batch_scale = 1.0;
@@ -305,17 +307,24 @@ class GpuKfacOptimizer {
   void extract_kfac_diag(CudaContext& ctx, double* d_kfac_diag_out) const;
 
   /// Compute exact 1D pi-adjusted Kronecker cross-damping `m_cross = max(m_pi - kfac_diag, id_w)` in FP64.
+  /// When `use_centered_ratios == true`, rescales each Kronecker block's cross term by `sqrt(tr_E / tr_K)`
+  /// from the preceding `calibrate_ekfac_diag(..., EkfacMode::CenteredShrink, ...)` call.
   void compute_pi_damping_cross(CudaContext& ctx,
                                 const double* d_kfac_diag,
                                 double identity_weight,
-                                double* d_m_cross_out) const;
+                                double* d_m_cross_out,
+                                bool use_centered_ratios = false) const;
 
-  /// Calibrate raw EKFAC diagonal `d_ekfac_hat` against `d_kfac_diag` (`TraceMatched` | `FloorKfac` | `Raw`).
+  /// Calibrate raw EKFAC diagonal `d_ekfac_hat` against `d_kfac_diag`
+  /// (`TraceMatched` | `FloorKfac` | `Raw` | `CenteredShrink`).
   void calibrate_ekfac_diag(CudaContext& ctx,
                             const double* d_ekfac_hat,
                             const double* d_kfac_diag,
                             ferminet::opt::EkfacMode mode,
-                            double* d_calibrated_out) const;
+                            double* d_calibrated_out,
+                            double shrink_tau = 0.15) const;
+
+  bool has_centered_diag() const noexcept { return has_centered_diag_; }
 
   /// Project parameter vector into Kronecker eigenbasis: `d_u_out = P_k^T * d_v_in` (`[P]`).
   void project_to_eigenbasis(CudaContext& ctx, const T* d_v_in, T* d_u_out) const;
@@ -351,6 +360,7 @@ class GpuKfacOptimizer {
   void download_velocities(CudaContext& ctx, double* host_vel_out) const;
   void upload_velocities(CudaContext& ctx, const double* host_vel_in);
   void reset_velocity(CudaContext& ctx);
+  T* d_velocity() noexcept { return d_velocities_.data(); }
 
   // Internal flat POD device descriptors (public for NVCC `__global__` template instantiation):
   struct EigTask {
@@ -373,6 +383,7 @@ class GpuKfacOptimizer {
     std::size_t n_orb = 0;
     std::size_t packed_off = 0;   ///< Offset in packed `[P_kron]` vector/slab layout
     std::size_t block_idx = 0;    ///< Parent block index in `states_`
+    std::size_t cal_idx = 0;      ///< Parent block index in `host_cal_blocks_`
     double scale = 1.0;
     const T* d_eig_q_a = nullptr;
     const T* d_eig_q_g = nullptr;
@@ -395,6 +406,7 @@ class GpuKfacOptimizer {
     std::size_t l1 = 0;
     std::size_t o2 = 0;
     std::size_t l2 = 0;
+    std::uint8_t is_kron = 0;
   };
 
   struct BlockTileDesc {
@@ -462,6 +474,7 @@ class GpuKfacOptimizer {
   bool initialized_ = false;
   bool inverses_ready_ = false;
   bool eigenbases_ready_ = false;
+  bool has_centered_diag_ = false;
   double last_identity_weight_ = 1.0e-3;
 
   std::vector<BlockStateGpu> states_;
@@ -828,6 +841,8 @@ class GpuKSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::KSpringState& host_state);
   ferminet::opt::KSpringState download_state(CudaContext& ctx) const;
   void reset_velocity(CudaContext& ctx);
+  T* d_velocity() noexcept { return d_velocity_.data(); }
+  T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
 
  private:
   ferminet::opt::KSpringConfig cfg_;
@@ -1074,6 +1089,8 @@ class GpuEkSpringOptimizer {
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
   void reset_velocity(CudaContext& ctx);
+  T* d_velocity() noexcept { return d_velocity_.data(); }
+  T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
   /// without touching parameters or advancing `step_`).
@@ -1102,6 +1119,8 @@ class GpuEkSpringOptimizer {
   void reset_progressive_adam(CudaContext& ctx);
   void upload_progressive_adam_state(CudaContext& ctx, const ferminet::opt::AdamEkSpringState& st);
   ferminet::opt::AdamEkSpringState download_progressive_adam_state(CudaContext& ctx) const;
+  double* d_prog_adam_mu() noexcept { return d_prog_adam_mu_.empty() ? nullptr : d_prog_adam_mu_.data(); }
+  double* d_prog_adam_nu() noexcept { return d_prog_adam_nu_.empty() ? nullptr : d_prog_adam_nu_.data(); }
 
   /// Dynamic trust-region / damping overrides for CS-LM-TR (`<= 0` disables override, zero overhead).
   void set_dynamic_overrides(double damping_override, double nc_override) noexcept {
@@ -1220,6 +1239,9 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<double> d_ekfac_ema_backup_;  ///< Ping-pong next-EMA buffer (zero backup/rollback copy!)
   DeviceBuffer<T> d_wd_mask_;
   DeviceBuffer<T> d_anchor_params_;
+  DeviceBuffer<std::uint8_t> d_diag_mask_;
+  DeviceBuffer<double> d_damp_mult_;
+  std::vector<std::pair<std::size_t, std::size_t>> det_weight_spans_;
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
 

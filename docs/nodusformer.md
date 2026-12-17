@@ -13,7 +13,11 @@ NodusFormer separates **1-electron fast coordinates** from **many-body slow corr
    - Across $L = 4$ layers, each electron evolves strictly independently via an MLP residual block with $g_0$ skip injection (`g0_scale`) and analytic RMSNorm (`norm_g`). Because electron $i$'s feature depends only on $\mathbf{r}_i$, its Forward-Laplacian Jet has only **5 planes** `(val, dx_i, dy_i, dz_i, lap_i)` ($O(N)$ instead of $O(N^2)$).
 2. **8-Plane Pair-Sparse Smooth RBF + Factored Pair-Biased Attention (`a`)**:
    - Each electron pair $(i, j)$ computes 16 spin-separated smooth radial basis functions of $u_{ij} = \|\mathbf{r}_j - \mathbf{r}_i\|^2$ (1 constant + 12 Gaussian shells in $\sqrt{u_{ij} + c^2}$ + 3 inverse-power channels $(u_{ij} + a_m^2)^{-p_m}$), yielding an **8-plane** pair-sparse Jet `(val, d_i[3], d_j[3], lap)`.
+   - Configurable RBF radial profile (`pair_rbf_profile`, default `"legacy"`):
+     - `"legacy"` (default): $c = 0.30$ Bohr, shells spanning $0.30$–$6.60$ Bohr, inverse-power scales $a = \{0.30, 0.50, 1.00\}$.
+     - `"core_resolved"` (**NodusFormer v2 A1**): $c = 0.12$ Bohr, log-spaced shells resolving $1s^2$ core separations ($0.12$–$6.40$ Bohr), and tightened inverse-power scales $a = \{0.15, 0.30, 0.80\}$, defined in [`include/ferminet/net/pair_rbf.hpp`](../include/ferminet/net/pair_rbf.hpp).
    - Multi-head pair-biased attention updates the many-body stream $a \in \mathbb{R}^{N \times d_a}$ (`num_heads = 4`, `heads_dim = 64` $\Rightarrow d_a = 256$, `qk_dim = 64`) at layer $0$ (sparse-QK) and `dense_steps = (1, 2, 3)` followed by a fused dense MLP + RMSNorm.
+   - Optional L0 1e residual skip (**NodusFormer v2 A2**, `use_l0_residual`, default `false`): adds the layer-0 1-electron stream $g_0$ into the layer-0 many-body stream $a_0$ prior to RMSNorm (identity skip when $d_g = d_a$, or a learned linear projection `layers/attn_l0/res_w` when $d_g \neq d_a$).
    - Configurable dense-step attention mode (`attn_mode`):
      - `"dense_q"` (legacy): dense query $Q = (g W_q + a W_{qa})/\sqrt{d_{qk}}$ with 1e-sparse $K(g), V(g)$.
      - `"dense_v"` (default, multi-hop many-body propagation): 1e-sparse $Q(g), K(g)$ + 8-plane pair bias + dense value $V = g W_v + a W_{va}$, enabling full multi-hop many-body correlation propagation ($a_j \to a_i$) across every dense layer while keeping exact $O(H N^2 d_{qk} + 3 H N^3 d_v)$ sparse Forward Laplacian with **zero** $(3N, H, N, N)$ logit Jacobian allocation.
@@ -26,8 +30,26 @@ NodusFormer separates **1-electron fast coordinates** from **many-body slow corr
    - Because $A_{1e}$ is 1e-sparse (5 planes) and $P$ is low-rank ($R \ll N$), the exact Forward-Laplacian of $\ln|\det A^{(k)}|$ runs in **$O(K N^3 + 3 K N^2 R^2)$** instead of $O(K N^4)$.
    - Optional gauge-safe determinant log-weights (`use_det_weights`, default `false`): adds zero-mean centered per-state log-weights $\tilde{w}_{s,k} = w_{s,k} - \frac{1}{K}\sum_m w_{s,m}$ inside `logsumexp` (zero spatial derivative, exact VJP $\partial \ln|\Psi_s|/\partial w_{s,k} = \alpha_{s,k} - 1/K$, orthogonal to the global scale gauge).
    - Optional smooth positive envelope decay floor (`envelope_sigma_min`, default `0.0`, recommended `0.05`): maps isotropic/bottleneck envelope decay exponents via $\sigma_{\text{eff}}(s) = \sigma_{\min} + \frac{1}{\beta}\operatorname{softplus}(\beta(s - \sigma_{\min}))$ ($\beta = 10.0$), preventing negative-$\sigma$ walker escape while remaining $C^\infty$-smooth and identity-like for $\sigma \gtrsim 0.5$.
-4. **Bounded Short-Range Neural Pair Jastrow + Analytic `simple_ee` Cusp**:
+4. **Bounded Short-Range Neural Pair Jastrow + Analytic `simple_ee` Cusp + Optional Many-Body Jastrow**:
    - Combines FermiNet's analytic `simple_ee` electron-electron cusp with a symmetric short-range pair MLP conditioned on pair RBFs and 1e context $u = g W_u \in \mathbb{R}^{N \times 16}$, bounded by $\frac{s}{1 + \|\mathbf{r}_{ij}\|^2 / r_0^2}\tanh(\cdot)$ (`s = 0.2, r_0 = 3.5` Bohr), propagated in 8 pair-sparse planes ($O(N^2)$).
+   - Optional permutation-invariant many-body Jastrow (**NodusFormer v2 A3**, `use_mb_jastrow`, default `false`; `mb_jastrow_hidden_dim`, default `48`): adds $J_{\text{mb}}(a) = \sum_{i=1}^N w_2^\top \tanh(a_i W_1 + b_1)$ on the final many-body stream $a$ (`mb_jastrow/{w1,b1,w2}`), propagating exact Forward-Laplacian Jets in $O(3 N^2 d_a d_h)$ without increasing the $O(N^3)$ scaling envelope.
+
+### NodusFormer v2 Switches & Companion Optimizer Options (Strict Backward Compatibility)
+
+All NodusFormer v2 architectural and optimizer switches default to legacy behavior so existing checkpoints, configs, and scripts remain bit-for-bit compatible:
+
+| Config Key | Default | NodusFormer v2 Setting | Purpose |
+|---|---:|---:|---|
+| `network.nodusformer.pair_rbf_profile` | `"legacy"` | `"core_resolved"` | A1: $c = 0.12$ Bohr log-spaced RBF shells resolving $1s^2$ core pairs |
+| `network.nodusformer.use_l0_residual` | `false` | `true` | A2: 1e $g_0 \to a_0$ residual skip (identity if $d_g = d_a$, `res_w` if $d_g \neq d_a$) |
+| `network.nodusformer.use_mb_jastrow` | `false` | `true` | A3: $O(N^2)$-Jet permutation-invariant many-body Jastrow $\sum_i \text{MLP}(a_i)$ |
+| `network.nodusformer.mb_jastrow_hidden_dim` | `48` | `48` | Hidden width $d_h$ of `mb_jastrow` MLP |
+| `optim.kfac.center_diag` / `optim.ekspring.center_diag` | `false` | `true` | O1: Center Diagonal/ScaleShift Fisher blocks ($2(\mathbb{E}[O^2] - \mathbb{E}[O]^2)$) |
+| `optim.ekspring.ekfac_mode` | `"trace_matched"` | `"centered_shrink"` | O2: Centered-trace EKFAC shrinkage preserving true centered QGT trace $tr_E$ + $\sqrt{tr_E/tr_K}$-scaled $\pi$-damping |
+| `optim.ekspring.centered_shrink_tau` | `0.15` | `0.15` | Shrinkage weight $\tau \in [0, 1]$ toward trace-rescaled KFAC spectrum in `centered_shrink` mode |
+| `pretrain.optimizer` / `pretrain.lr` | `"adam"` / `3e-4` | `"lamb"` / `2e-3` | Configurable HF pretraining optimizer (`"adam"` or `"lamb"`) and learning rate |
+
+*Note:* When any of `pair_rbf_profile="core_resolved"`, `use_l0_residual=true`, or `use_mb_jastrow=true` is enabled, CUDA single-electron trials automatically use full-forward evaluation (`supports_single_electron_batch() == false`).
 
 ---
 

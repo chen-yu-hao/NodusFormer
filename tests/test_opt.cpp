@@ -1159,6 +1159,140 @@ void test_ekspring_traps_and_sign_invariance() {
     REQUIRE_TRUE(max_abs_diff(p_rej.data(), p_nogeo.data(), P) < 1.0e-14,
                  "Binary geodesic rejection must apply exact full first-order step delta1");
   }
+
+  // Verify O1 (`center_diag`) & O2 (`EkfacMode::CenteredShrink`, `centered_shrink_tau`) defaults & math:
+  {
+    KfacConfig def_kc;
+    EkSpringConfig def_ek;
+    REQUIRE_TRUE(!def_kc.center_diag && !def_ek.center_diag &&
+                     def_ek.ekfac_mode == EkfacMode::TraceMatched &&
+                     std::abs(def_ek.centered_shrink_tau - 0.15) < 1e-12,
+                 "Optimizer O1/O2 defaults preserve strict legacy behavior");
+
+    // 5-block layout with non-zero-mean diagonal scores:
+    std::vector<ParamBlockMeta> blks(5);
+    blks[0] = {"rep_dense", 0, 56, 6, 8, 2, true, 48, true, ParamBlockType::RepeatedDenseKronecker, {6, 8}};
+    blks[1] = {"scale_shift", 56, 16, 16, 1, 2, false, 0, false, ParamBlockType::ScaleShiftDiagonal, {16}};
+    blks[2] = {"dense_nobias", 72, 96, 12, 8, 1, false, 0, true, ParamBlockType::DenseKronecker, {12, 8}};
+    blks[3] = {"qmc_env", 168, 72, 3, 12, 2, false, 0, false, ParamBlockType::QmcBlockedDense, {3, 3, 2, 4}};
+    blks[4] = {"jastrow_diag", 240, 10, 10, 1, 1, false, 0, false, ParamBlockType::Diagonal, {10}};
+    const std::size_t P5 = 256, B5 = 32;
+    core::PCG64 r5(20261215ULL);
+    core::Tensor<double> X0({B5 * 2, 6}, false), dY0({B5 * 2, 8}, false);
+    core::Tensor<double> X2({B5, 12}, false), dY2({B5, 8}, false);
+    core::Tensor<double> ae0({B5 * 2, 3}, false), du0({B5 * 2, 12}, false);
+    core::Tensor<double> ae1({B5 * 2, 3}, false), du1({B5 * 2, 12}, false);
+    core::Tensor<double> d_ss({B5, 16}, false), d_jd({B5, 10}, false);
+    r5.fill_normal(X0.data(), X0.size(), 0.2, 0.5);
+    r5.fill_normal(dY0.data(), dY0.size(), 0.1, 0.3);
+    r5.fill_normal(X2.data(), X2.size(), -0.1, 0.5);
+    r5.fill_normal(dY2.data(), dY2.size(), 0.0, 0.3);
+    r5.fill_normal(ae0.data(), ae0.size(), 0.0, 0.6);
+    r5.fill_normal(du0.data(), du0.size(), 0.0, 0.2);
+    r5.fill_normal(ae1.data(), ae1.size(), 0.0, 0.6);
+    r5.fill_normal(du1.data(), du1.size(), 0.0, 0.2);
+    r5.fill_normal(d_ss.data(), d_ss.size(), 2.5, 0.25);   // large non-zero mean
+    r5.fill_normal(d_jd.data(), d_jd.size(), -1.8, 0.20);  // large non-zero mean
+
+    KfacCurvatureEstimator est_unc(blks, P5), est_cen(blks, P5);
+    est_unc.begin_batch();
+    est_cen.begin_batch();
+    for (std::size_t b = 0; b < B5; ++b) {
+      for (auto* e : {&est_unc, &est_cen}) {
+        e->accumulate_dense(0, X0.matrix_view().row_slice(2 * b, 2), true, dY0.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_diagonal(1, d_ss.matrix_view().row_ptr(b), nullptr, 16);
+        e->accumulate_dense(2, X2.matrix_view().row_slice(b, 1), false, dY2.matrix_view().row_slice(b, 1));
+        e->accumulate_qmc_blocked_dense(3, 0, ae0.matrix_view().row_slice(2 * b, 2), du0.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_qmc_blocked_dense(3, 1, ae1.matrix_view().row_slice(2 * b, 2), du1.matrix_view().row_slice(2 * b, 2));
+        e->accumulate_diagonal(4, d_jd.matrix_view().row_ptr(b), nullptr, 10);
+      }
+    }
+    est_unc.finalize_batch_and_update_ema(B5, 0.95, /*center_diag=*/false);
+    est_cen.finalize_batch_and_update_ema(B5, 0.95, /*center_diag=*/true);
+    REQUIRE_TRUE(!est_unc.has_centered_diag() && est_cen.has_centered_diag(),
+                 "has_centered_diag tracks center_diag flag");
+    // Check exact `unc - cen == 2 * mean^2` on Diagonal & ScaleShift blocks:
+    for (std::size_t i = 0; i < 16; ++i) {
+      double mu = 0.0;
+      for (std::size_t b = 0; b < B5; ++b) mu += d_ss(b, i);
+      mu /= static_cast<double>(B5);
+      const double diff = est_unc.factor_diag(1).data()[i] - est_cen.factor_diag(1).data()[i];
+      REQUIRE_NEAR(diff, 2.0 * mu * mu, 1e-12, "ScaleShift center_diag subtracts exact 2*E[O]^2");
+    }
+    for (std::size_t i = 0; i < 10; ++i) {
+      double mu = 0.0;
+      for (std::size_t b = 0; b < B5; ++b) mu += d_jd(b, i);
+      mu /= static_cast<double>(B5);
+      const double diff = est_unc.factor_diag(4).data()[i] - est_cen.factor_diag(4).data()[i];
+      REQUIRE_NEAR(diff, 2.0 * mu * mu, 1e-12, "Diagonal center_diag subtracts exact 2*E[O]^2");
+    }
+
+    est_unc.update_eigenbases();
+    est_cen.update_eigenbases();
+    std::vector<double> kd_unc(P5), kd_cen(P5), ek_hat(P5);
+    est_unc.extract_kfac_diag(kd_unc.data());
+    est_cen.extract_kfac_diag(kd_cen.data());
+    for (std::size_t j = 0; j < P5; ++j) {
+      ek_hat[j] = 0.05 + 0.02 * static_cast<double>((j * 17) % 13);
+    }
+
+    const double tau = 0.15;
+    std::vector<double> cal_unc(P5), cal_cen(P5);
+    est_unc.calibrate_ekfac_diag(ek_hat.data(), kd_unc.data(), EkfacMode::CenteredShrink, cal_unc.data(), tau);
+    est_cen.calibrate_ekfac_diag(ek_hat.data(), kd_cen.data(), EkfacMode::CenteredShrink, cal_cen.data(), tau);
+
+    // Kronecker blocks preserve `tr(cal) == tr(ek_hat)`; diagonal blocks keep `ek_hat` (uncentered)
+    // or blend `0.5*ek_hat + 0.5*(0.5*kf)` (centered); uncovered tail keeps `ek_hat`:
+    for (const auto& m : blks) {
+      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
+                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      if (is_kron) {
+        double tr_e = 0.0, tr_cu = 0.0, tr_cc = 0.0;
+        for (std::size_t k = 0; k < m.size; ++k) {
+          tr_e += ek_hat[m.offset + k];
+          tr_cu += cal_unc[m.offset + k];
+          tr_cc += cal_cen[m.offset + k];
+        }
+        REQUIRE_NEAR(tr_cu, tr_e, 1e-12 * std::max(1.0, tr_e), "CenteredShrink preserves Kronecker tr_E");
+        REQUIRE_NEAR(tr_cc, tr_e, 1e-12 * std::max(1.0, tr_e), "CenteredShrink preserves Kronecker tr_E (cen)");
+      } else {
+        for (std::size_t k = 0; k < m.size; ++k) {
+          const std::size_t idx = m.offset + k;
+          REQUIRE_NEAR(cal_unc[idx], ek_hat[idx], 1e-15, "CenteredShrink uncentered diag keeps ek_hat");
+          const double expected_cen = 0.5 * ek_hat[idx] + 0.5 * (0.5 * kd_cen[idx]);
+          REQUIRE_NEAR(cal_cen[idx], expected_cen, 1e-14, "CenteredShrink centered diag blends 0.5*ek + 0.25*kf");
+        }
+      }
+    }
+    for (std::size_t j = 250; j < P5; ++j) {
+      REQUIRE_NEAR(cal_unc[j], ek_hat[j], 1e-15, "Uncovered params keep ek_hat");
+      REQUIRE_NEAR(cal_cen[j], ek_hat[j], 1e-15, "Uncovered params keep ek_hat (cen)");
+    }
+
+    // Verify centered pi-damping rescales Kronecker excess cross term by `sqrt(tr_E / tr_K)`:
+    const double id_w = 1e-3;
+    std::vector<double> mc_raw(P5), mc_cen(P5);
+    est_cen.compute_pi_damping_cross(kd_cen.data(), id_w, mc_raw.data(), false);
+    est_cen.compute_pi_damping_cross(kd_cen.data(), id_w, mc_cen.data(), true);
+    for (const auto& m : blks) {
+      const bool is_kron = (m.kfac_type == ParamBlockType::DenseKronecker ||
+                            m.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                            m.kfac_type == ParamBlockType::QmcBlockedDense);
+      double tr_k = 0.0, tr_e = 0.0;
+      for (std::size_t k = 0; k < m.size; ++k) {
+        tr_k += kd_cen[m.offset + k];
+        tr_e += ek_hat[m.offset + k];
+      }
+      const double scale = is_kron ? std::sqrt(tr_e / tr_k) : 1.0;
+      for (std::size_t k = 0; k < m.size; ++k) {
+        const std::size_t idx = m.offset + k;
+        const double expected = scale * std::max(mc_raw[idx] - id_w, 0.0) + id_w;
+        REQUIRE_NEAR(mc_cen[idx], expected, 1e-13 * std::max(1.0, expected),
+                     "CenteredShrink pi-damping cross rescaling exact");
+      }
+    }
+  }
 }
 
 // =============================================================================
@@ -1185,8 +1319,18 @@ void test_config_checkpoint_and_stats() {
                    cfg.network.nodusformer.qk_dim == 64 &&
                    cfg.network.nodusformer.lowrank_rank == 32 &&
                    cfg.network.nodusformer.attn_mode == "dense_v" &&
-                   !cfg.network.nodusformer.dense_steps.has_value(),
-               "NodusFormer default QK64/V64, dense_v, R32 and auto dense_steps");
+                   !cfg.network.nodusformer.dense_steps.has_value() &&
+                   cfg.network.nodusformer.pair_rbf_profile == "legacy" &&
+                   !cfg.network.nodusformer.use_l0_residual &&
+                   !cfg.network.nodusformer.use_mb_jastrow &&
+                   cfg.network.nodusformer.mb_jastrow_hidden_dim == 48 &&
+                   !cfg.optim.kfac.center_diag &&
+                   !cfg.optim.ekspring.center_diag &&
+                   cfg.optim.ekspring.ekfac_mode == EkfacMode::TraceMatched &&
+                   std::abs(cfg.optim.ekspring.centered_shrink_tau - 0.15) < 1e-12 &&
+                   cfg.pretrain.optimizer == "adam" &&
+                   std::abs(cfg.pretrain.lr - 3.0e-4) < 1e-12,
+               "NodusFormer v2 & optimizer/pretrain defaults preserve strict legacy behavior");
   REQUIRE_TRUE(std::abs(cfg.optim.lr.delay - 100000.0) < 1e-12 &&
                    std::abs(cfg.optim.kfac.lr.delay - 100000.0) < 1e-12 &&
                    std::abs(cfg.optim.spring.lr.delay - 100000.0) < 1e-12 &&
@@ -1235,6 +1379,53 @@ void test_config_checkpoint_and_stats() {
     rejected = true;
   }
   REQUIRE_TRUE(rejected, "Validate mixed-case LapNet dimensions");
+
+  // 8b-1. NodusFormer v2 + O1/O2 optimizer + pretrain CLI/JSON round-trip & validation:
+  {
+    FermiNetConfig v2 = presets::make_ch4();
+    presets::apply_nodusformer_preset(v2);
+    v2.apply_cli_override("--config.network.nodusformer.pair_rbf_profile=CORE_RESOLVED");
+    v2.apply_cli_override("--config.network.nodusformer.use_l0_residual=true");
+    v2.apply_cli_override("--config.network.nodusformer.use_mb_jastrow=true");
+    v2.apply_cli_override("--config.network.nodusformer.mb_jastrow_hidden_dim=64");
+    v2.apply_cli_override("--config.optim.optimizer=ekspring");
+    v2.apply_cli_override("--config.optim.kfac.center_diag=true");
+    v2.apply_cli_override("--config.optim.ekspring.ekfac_mode=centered_shrink");
+    v2.apply_cli_override("--config.optim.ekspring.centered_shrink_tau=0.25");
+    v2.apply_cli_override("--config.optim.ekspring.center_diag=true");
+    v2.apply_cli_override("--config.pretrain.optimizer=lamb");
+    v2.apply_cli_override("--config.pretrain.lr=2e-3");
+    v2.validate(1);
+    const FermiNetConfig v2_rt = FermiNetConfig::from_json(v2.to_json());
+    v2_rt.validate(1);
+    REQUIRE_TRUE(v2_rt.network.nodusformer.pair_rbf_profile == "core_resolved" &&
+                     v2_rt.network.nodusformer.use_l0_residual &&
+                     v2_rt.network.nodusformer.use_mb_jastrow &&
+                     v2_rt.network.nodusformer.mb_jastrow_hidden_dim == 64 &&
+                     v2_rt.optim.kfac.center_diag &&
+                     v2_rt.optim.ekspring.ekfac_mode == EkfacMode::CenteredShrink &&
+                     std::abs(v2_rt.optim.ekspring.centered_shrink_tau - 0.25) < 1e-12 &&
+                     v2_rt.optim.ekspring.center_diag &&
+                     v2_rt.pretrain.optimizer == "lamb" &&
+                     std::abs(v2_rt.pretrain.lr - 2e-3) < 1e-12,
+                 "NodusFormer v2 + O1/O2 + pretrain JSON round-trip");
+
+    auto expect_bad = [&](FermiNetConfig bad, const char* msg) {
+      bool threw = false;
+      try {
+        bad.validate(1);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      REQUIRE_TRUE(threw, msg);
+    };
+    { auto b = v2_rt; b.network.nodusformer.pair_rbf_profile = "bad"; expect_bad(b, "invalid pair_rbf_profile"); }
+    { auto b = v2_rt; b.network.nodusformer.mb_jastrow_hidden_dim = 0; expect_bad(b, "mb_jastrow_hidden_dim < 1"); }
+    { auto b = v2_rt; b.optim.ekspring.centered_shrink_tau = -0.1; expect_bad(b, "centered_shrink_tau < 0"); }
+    { auto b = v2_rt; b.optim.ekspring.centered_shrink_tau = 1.2; expect_bad(b, "centered_shrink_tau > 1"); }
+    { auto b = v2_rt; b.pretrain.optimizer = "sgd"; expect_bad(b, "invalid pretrain.optimizer"); }
+    { auto b = v2_rt; b.pretrain.lr = 0.0; expect_bad(b, "pretrain.lr <= 0"); }
+  }
 
   // 8b-2. FiR-NodusFormer preset, dense_steps null vs [], JSON round-trip & validation:
   {
@@ -1738,6 +1929,181 @@ void test_npy_and_npz_hardening() {
                "JSON escape round-trip preserves control chars & UTF-8");
 }
 
+void test_ekspring_det_weights_controls() {
+  // 1. Config JSON round-trip & validation guards for det_weights_*, lowrank_v_damping_mult & normalize_lowrank_heads:
+  FermiNetConfig cfg = presets::make_ch4();
+  REQUIRE_TRUE(!cfg.network.nodusformer.normalize_lowrank_heads,
+               "normalize_lowrank_heads must default to false");
+  cfg.optim.optimizer = "ekspring";
+  cfg.optim.ekspring.det_weights_damping_mult = 50.0;
+  cfg.optim.ekspring.lowrank_v_damping_mult = 10.0;
+  cfg.optim.ekspring.det_weights_wd = 0.005;
+  cfg.apply_cli_override("network.nodusformer.normalize_lowrank_heads=true");
+  cfg.apply_cli_override("network.nodusformer.use_det_weights=true");
+  cfg.apply_cli_override("optim.det_homeostat_floor=-2.0");
+  cfg.apply_cli_override("optim.det_homeostat_rate=0.05");
+  cfg.apply_cli_override("optim.det_homeostat_max_step=0.02");
+  cfg.apply_cli_override("optim.det_homeostat_stop_step=45000");
+  REQUIRE_TRUE(cfg.network.nodusformer.normalize_lowrank_heads,
+               "normalize_lowrank_heads CLI override must set true");
+  cfg.validate();
+  const auto cfg_rt = FermiNetConfig::from_json(cfg.to_json());
+  REQUIRE_TRUE(cfg_rt.network.nodusformer.normalize_lowrank_heads,
+               "normalize_lowrank_heads JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_floor, -2.0, 1.0e-15,
+               "det_homeostat_floor JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_rate, 0.05, 1.0e-15,
+               "det_homeostat_rate JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.det_homeostat_max_step, 0.02, 1.0e-15,
+               "det_homeostat_max_step JSON round-trip");
+  REQUIRE_TRUE(cfg_rt.optim.det_homeostat_stop_step == 45000,
+               "det_homeostat_stop_step JSON round-trip");
+  {
+    auto expect_bad = [](const FermiNetConfig& bad, const char* msg) {
+      bool threw = false;
+      try { bad.validate(); } catch (const std::invalid_argument&) { threw = true; }
+      REQUIRE_TRUE(threw, msg);
+    };
+    FermiNetConfig b1 = cfg; b1.optim.det_homeostat_floor = 0.1;
+    expect_bad(b1, "Positive det_homeostat_floor must throw");
+    FermiNetConfig b2 = cfg; b2.optim.det_homeostat_rate = 0.0;
+    expect_bad(b2, "Non-positive det_homeostat_rate must throw");
+    FermiNetConfig b3 = cfg; b3.optim.det_homeostat_max_step = -0.01;
+    expect_bad(b3, "Non-positive det_homeostat_max_step must throw");
+    FermiNetConfig b4 = cfg; b4.optim.det_homeostat_stop_step = -1;
+    expect_bad(b4, "Negative det_homeostat_stop_step must throw");
+    FermiNetConfig b5 = cfg;
+    b5.network.network_type = "nodusformer";
+    b5.network.nodusformer.use_det_weights = false;
+    expect_bad(b5, "det_homeostat_floor < 0 without use_det_weights on NodusFormer must throw");
+  }
+  REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_damping_mult, 50.0, 1.0e-15,
+               "det_weights_damping_mult JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.ekspring.lowrank_v_damping_mult, 10.0, 1.0e-15,
+               "lowrank_v_damping_mult JSON round-trip");
+  REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_wd, 0.005, 1.0e-15,
+               "det_weights_wd JSON round-trip");
+
+  for (double bad_m : {0.0, -5.0, std::numeric_limits<double>::quiet_NaN()}) {
+    FermiNetConfig bad = cfg;
+    bad.optim.ekspring.det_weights_damping_mult = bad_m;
+    bool threw = false;
+    try { bad.validate(); } catch (const std::invalid_argument&) { threw = true; }
+    REQUIRE_TRUE(threw, "Invalid det_weights_damping_mult must throw");
+
+    FermiNetConfig bad_lv = cfg;
+    bad_lv.optim.ekspring.lowrank_v_damping_mult = bad_m;
+    bool threw_lv = false;
+    try { bad_lv.validate(); } catch (const std::invalid_argument&) { threw_lv = true; }
+    REQUIRE_TRUE(threw_lv, "Invalid lowrank_v_damping_mult must throw");
+  }
+  for (double bad_w : {-1.0e-4, std::numeric_limits<double>::quiet_NaN()}) {
+    FermiNetConfig bad = cfg;
+    bad.optim.ekspring.det_weights_wd = bad_w;
+    bool threw = false;
+    try { bad.validate(); } catch (const std::invalid_argument&) { threw = true; }
+    REQUIRE_TRUE(threw, "Invalid det_weights_wd must throw");
+  }
+
+  // 2. Mask + span builder & exact step scaling/WD behavior on CPU EkSpringOptimizer:
+  std::vector<ParamBlockMeta> blocks = {
+      {"layer0/w", 0, 16, 4, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 4}},
+      {"envelope_1e/pi", 16, 8, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {8}},
+      {"det_log_weights", 24, 6, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {6}},
+      {"lowrank_v", 30, 8, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {8}},
+  };
+  const std::size_t P = 38;
+  std::vector<std::uint8_t> dmask;
+  std::vector<double> dmult;
+  std::vector<std::pair<std::size_t, std::size_t>> dw_spans;
+  build_ekspring_diag_masks(blocks, P, 10.0, 5.0, dmask, dmult, 50.0, &dw_spans, 12.0);
+  REQUIRE_TRUE(dw_spans.size() == 1 && dw_spans[0].first == 24 && dw_spans[0].second == 6,
+               "det_weight_spans matches det_log_weights block only");
+  for (std::size_t j = 0; j < 16; ++j) REQUIRE_NEAR(dmult[j], 1.0, 1.0e-15, "dense mult=1");
+  for (std::size_t j = 16; j < 24; ++j) REQUIRE_NEAR(dmult[j], 10.0, 1.0e-15, "env_pi mult=10");
+  for (std::size_t j = 24; j < 30; ++j) REQUIRE_NEAR(dmult[j], 50.0, 1.0e-15, "det_w mult=50");
+  for (std::size_t j = 30; j < 38; ++j) REQUIRE_NEAR(dmult[j], 12.0, 1.0e-15, "lowrank_v mult=12");
+
+  core::PCG64 rng(4242);
+  const std::size_t B = 12, r = 6;
+  std::vector<double> p0(P, 0.2);
+  for (std::size_t k = 0; k < 6; ++k) p0[24 + k] = -2.0 * static_cast<double>(k);
+  std::vector<double> grad(P);
+  rng.fill_normal(grad.data(), P, 0.0, 0.05);
+  core::Tensor<double> X0({B, 4}, false), dY0({B, 4}, false);
+  core::Tensor<double> d_env({B, 8}, false), d_dw({B, 6}, false), d_lv({B, 8}, false),
+      O_sub({r, P}, false);
+  rng.fill_normal(X0.data(), X0.size(), 0.0, 0.5);
+  rng.fill_normal(dY0.data(), dY0.size(), 0.0, 0.3);
+  rng.fill_normal(d_env.data(), d_env.size(), 0.0, 0.2);
+  // Small scores on det_log_weights & lowrank_v mimicking low-curvature regime (ek_diag ~ 1e-5 << id_w = 1e-3):
+  rng.fill_normal(d_dw.data(), d_dw.size(), 0.0, 3.0e-3);
+  rng.fill_normal(d_lv.data(), d_lv.size(), 0.0, 3.0e-3);
+  rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.05);
+  for (std::size_t i = 0; i < r; ++i) {
+    rng.fill_normal(O_sub.matrix_view().row_ptr(i) + 24, 14, 0.0, 3.0e-3);
+  }
+
+  auto run_once = [&](double dw_mult, double dw_wd, double lv_mult) {
+    EkSpringConfig ek;
+    ek.lr = {0.05, 0.0, 10000.0};
+    ek.subsample_size = r;
+    ek.alpha = {0.0, AlphaScheduleMode::Fixed, 0.0, 1.0, 10000.0};  // pure EK-FAC diagonal decoupling
+    ek.mean_score_weight = 0.0;
+    ek.momentum = {0.0, 0.0, 1};
+    ek.damping.mode = DampingMode::Fixed;
+    ek.damping.damping = 1.0e-3;
+    ek.norm_anneal = {0.0, 0.0, 1};
+    ek.trust_region_mode = TrustRegionMetric::None;
+    ek.use_oos_trust_region = false;
+    ek.diag_raw_ekfac = true;
+    ek.envelope_pi_damping_mult = 10.0;
+    ek.det_weights_damping_mult = dw_mult;
+    ek.lowrank_v_damping_mult = lv_mult;
+    ek.det_weights_wd = dw_wd;
+    std::vector<double> p = p0;
+    EkSpringOptimizer opt(ek, blocks, P, p.data());
+    opt.estimator().begin_batch();
+    for (std::size_t b = 0; b < B; ++b) {
+      opt.estimator().accumulate_dense(0, X0.matrix_view().row_slice(b, 1), false,
+                                       dY0.matrix_view().row_slice(b, 1));
+      opt.estimator().accumulate_diagonal(1, d_env.matrix_view().row_ptr(b), nullptr, 8);
+      opt.estimator().accumulate_diagonal(2, d_dw.matrix_view().row_ptr(b), nullptr, 6);
+      opt.estimator().accumulate_diagonal(3, d_lv.matrix_view().row_ptr(b), nullptr, 8);
+    }
+    opt.step_from_subsample(p.data(), grad.data(), O_sub.matrix_view(), {}, B, true, -10.0, 0.5);
+    return p;
+  };
+
+  const auto p_base = run_once(1.0, 0.0, 1.0);
+  const auto p_damp = run_once(50.0, 0.0, 10.0);
+  const auto p_wd = run_once(50.0, 0.5, 10.0);
+
+  double n_base = 0.0, n_damp = 0.0, lv_base = 0.0, lv_damp = 0.0;
+  for (std::size_t j = 24; j < 30; ++j) {
+    n_base += (p_base[j] - p0[j]) * (p_base[j] - p0[j]);
+    n_damp += (p_damp[j] - p0[j]) * (p_damp[j] - p0[j]);
+  }
+  for (std::size_t j = 30; j < 38; ++j) {
+    lv_base += (p_base[j] - p0[j]) * (p_base[j] - p0[j]);
+    lv_damp += (p_damp[j] - p0[j]) * (p_damp[j] - p0[j]);
+  }
+  REQUIRE_TRUE(std::sqrt(n_damp) < 0.05 * std::sqrt(n_base),
+               "det_weights_damping_mult=50 must strongly damp low-curvature det_log_weights");
+  REQUIRE_TRUE(std::sqrt(lv_damp) < 0.15 * std::sqrt(lv_base),
+               "lowrank_v_damping_mult=10 must damp low-curvature lowrank_v by ~10x");
+  REQUIRE_TRUE(max_abs_diff(p_base.data(), p_damp.data(), 24) < 1.0e-6,
+               "det_weights/lowrank_v damping_mult must leave other blocks decoupled (alpha_t=1e-7)");
+  REQUIRE_TRUE(max_abs_diff(p_damp.data(), p_wd.data(), 24) == 0.0 &&
+                   max_abs_diff(p_damp.data() + 30, p_wd.data() + 30, 8) == 0.0,
+               "det_weights_wd must leave non-det_log_weights blocks (incl. lowrank_v) bit-exact");
+  const double dw_coeff = 0.05 * 0.5;
+  for (std::size_t j = 24; j < 30; ++j) {
+    REQUIRE_NEAR(p_wd[j] - p_damp[j], -dw_coeff * p0[j], 1.0e-14,
+                 "det_weights_wd exact decoupled L2 decay on det_log_weights");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1766,7 +2132,8 @@ int main() {
 
   test_config_checkpoint_and_stats();
   test_npy_and_npz_hardening();
-  std::printf("[PASS] 8. FermiNetConfig (all 20 presets + JSON/CLI), init_electrons, .npz ckpt & stats\n");
+  test_ekspring_det_weights_controls();
+  std::printf("[PASS] 8. FermiNetConfig (all 20 presets + JSON/CLI), init_electrons, .npz ckpt, stats & det_weights controls\n");
 
   bench_optimizers();
   std::printf("=== ALL ferminet_opt TESTS PASSED (100%%) ===\n");

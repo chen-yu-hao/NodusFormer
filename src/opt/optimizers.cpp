@@ -877,6 +877,14 @@ EkSpringOptimizer::EkSpringOptimizer(EkSpringConfig cfg,
     : cfg_(cfg),
       estimator_(blocks, num_params),
       wd_mask_(build_weight_decay_mask(blocks, num_params)) {
+  if (cfg_.diag_raw_ekfac || cfg_.envelope_pi_damping_mult != 1.0 ||
+      cfg_.envelope_sigma_damping_mult != 1.0 || cfg_.det_weights_damping_mult != 1.0 ||
+      cfg_.lowrank_v_damping_mult != 1.0 || cfg_.det_weights_wd > 0.0) {
+    build_ekspring_diag_masks(blocks, num_params, cfg_.envelope_pi_damping_mult,
+                              cfg_.envelope_sigma_damping_mult, diag_mask_, damp_mult_,
+                              cfg_.det_weights_damping_mult, &det_weight_spans_,
+                              cfg_.lowrank_v_damping_mult);
+  }
   state_.step = 0;
   state_.ekfac_step = 0;
   state_.velocity.assign(num_params, 0.0);
@@ -889,7 +897,7 @@ EkSpringOptimizer::EkSpringOptimizer(EkSpringConfig cfg,
 
 void EkSpringOptimizer::warmup_curvature(std::size_t full_batch_walkers, bool refresh_eigenbases) {
   if (full_batch_walkers > 0) {
-    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
+    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   if (refresh_eigenbases) {
     if (state_.kfac_diag.size() != estimator_.num_params()) {
@@ -929,12 +937,24 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   const AdaptiveVarState adaptive_var_backup = state_.adaptive_var;
 
   const std::int64_t t = state_.step;
-  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale;
   const double alpha_t = std::clamp(cfg_.alpha.eval(t), 1.0e-7, 1.0 - 1.0e-6);
   const double one_m_alpha = 1.0 - alpha_t;
   const double rho_t = one_m_alpha / alpha_t;
   const double mu_t = (t == 0) ? 0.0 : cfg_.momentum.eval(t);
-  const double lam_t = compute_damping(cfg_.damping, t, 0.0, clipped_variance, &state_.adaptive_var);
+  double lam_t = 0.0;
+  double lr_coscale = 1.0;
+  const std::size_t B_eff = (full_batch_walkers > 0) ? full_batch_walkers : r;
+  if (cfg_.damping.mode == DampingMode::Adaptive) {
+    const auto dres = compute_coscaled_adaptive_damping(
+        cfg_.damping, t, clipped_variance, B_eff, cfg_.damping_noise_floor_scale,
+        cfg_.lr_damping_coscale, &state_.adaptive_var);
+    lam_t = dres.lam;
+    lr_coscale = dres.lr_coscale;
+  } else {
+    lam_t = compute_damping(cfg_.damping, t, 0.0, clipped_variance, &state_.adaptive_var);
+    lr_coscale = compute_lr_damping_coscale(cfg_.damping, t, cfg_.lr_damping_coscale);
+  }
+  const double eff_lr = cfg_.lr.eval(t) * cfg_.step_scale * lr_coscale;
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
   // Trap A: Lazy Kronecker covariance & eigenbasis refresh (+ cold-start warmup).
@@ -942,7 +962,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   // covariance + eigenbasis refresh whenever the eigenbases are not populated yet.
   const bool eig_missing = !estimator_.eigenbases_ready();
   if (kfac_stats_accumulated && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
-    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay);
+    estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
     estimator_.update_eigenbases();
@@ -1000,21 +1020,36 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> diag_eig(P, 0.0);
   if (cfg_.use_ekfac) {
     estimator_.calibrate_ekfac_diag(ekfac_hat.data(), state_.kfac_diag.data(),
-                                    cfg_.ekfac_mode, diag_eig.data());
+                                    cfg_.ekfac_mode, diag_eig.data(), cfg_.centered_shrink_tau);
   } else {
     diag_eig = state_.kfac_diag;
   }
 
   std::vector<double> m_cross(P, id_w);
   if (cfg_.use_pi_damping) {
-    estimator_.compute_pi_damping_cross(state_.kfac_diag.data(), id_w, m_cross.data());
+    const bool use_centered_pi = cfg_.use_ekfac && (cfg_.ekfac_mode == EkfacMode::CenteredShrink);
+    estimator_.compute_pi_damping_cross(state_.kfac_diag.data(), id_w, m_cross.data(), use_centered_pi);
   }
 
+  const bool has_diag_override = cfg_.diag_raw_ekfac && (diag_mask_.size() == P);
+  const bool has_damp_mult =
+      (damp_mult_.size() == P) &&
+      (cfg_.envelope_pi_damping_mult != 1.0 || cfg_.envelope_sigma_damping_mult != 1.0 ||
+       cfg_.det_weights_damping_mult != 1.0 || cfg_.lowrank_v_damping_mult != 1.0);
   std::vector<double> m_diag(P, 0.0);
   std::vector<double> m_inv_sqrt(P, 0.0);
   std::vector<double> m_sqrt(P, 0.0);
   for (std::size_t j = 0; j < P; ++j) {
-    const double mj = std::max(diag_eig[j] + m_cross[j], 1.0e-30);
+    double deig = diag_eig[j];
+    double mc = m_cross[j];
+    const double mult = has_damp_mult ? damp_mult_[j] : 1.0;
+    if (has_diag_override && diag_mask_[j] != 0u) {
+      deig = cfg_.use_ekfac ? ekfac_hat[j] : state_.kfac_diag[j];
+      mc = mult * id_w;
+    } else if (has_damp_mult && mult != 1.0) {
+      mc = std::max(mc - id_w, 0.0) + mult * id_w;
+    }
+    const double mj = std::max(deig + mc, 1.0e-30);
     m_diag[j] = mj;
     m_sqrt[j] = std::sqrt(mj);
     m_inv_sqrt[j] = 1.0 / m_sqrt[j];
@@ -1091,8 +1126,8 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
   std::vector<double> v_raw(P, 0.0);
   estimator_.lift_from_eigenbasis(u_unwhitened.data(), v_raw.data());
 
-  // Trap C: Cosine-annealed `nc_t` + OOS empirical Fubini-Study trust region + decoupled anti-windup:
-  const double nc_t = cfg_.norm_anneal.eval(t);
+  // Trap C: Cosine-annealed `nc_t` (co-scaled by `lr_coscale^2`) + OOS empirical FS TR + anti-windup:
+  const double nc_t = cfg_.norm_anneal.eval(t) * (lr_coscale * lr_coscale);
   const double u_norm_sq = core::linalg::dot(P, u_k.data(), u_k.data());
   // Exact identity `A_r u_k = rho_t w_1`!
   const double ar_uk_sq = (rho_t * rho_t) * core::linalg::dot(m_tot, w1.data(), w1.data());
@@ -1309,6 +1344,15 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
                           state_.anchor_params, estimator_.blocks(), P, w_wd);
     const double wd_coeff = std::min(eff_lr * cfg_.weight_decay, 0.5);
     core::linalg::axpy(P, -wd_coeff, w_wd.data(), delta_theta.data());
+  }
+  if (cfg_.det_weights_wd > 0.0 && !det_weight_spans_.empty()) {
+    const double dw_coeff = std::min(eff_lr * cfg_.det_weights_wd, 0.5);
+    for (const auto& sp : det_weight_spans_) {
+      const std::size_t end = std::min(sp.first + sp.second, P);
+      for (std::size_t j = sp.first; j < end; ++j) {
+        delta_theta[j] -= dw_coeff * params_inout[j];
+      }
+    }
   }
 
   const bool finite_ok = std::isfinite(loss_re) && all_finite(delta_theta.data(), P) &&
