@@ -1287,7 +1287,7 @@ void GpuTrainer<T>::build_optimizer() {
     d_sub_R_.resize(r * D, false, ctx_.stream());
     d_sub_O_.resize(r * P, false, ctx_.stream());
     d_sub_idx_.resize(r, false, ctx_.stream());
-    if (resolved_ec.use_oos_trust_region && B > r) {
+    if ((resolved_ec.use_oos_trust_region || resolved_ec.geodesic_oos_guard) && B > r) {
       const std::size_t r_oos_req = (resolved_ec.oos_subsample_size > 0)
                                         ? static_cast<std::size_t>(resolved_ec.oos_subsample_size)
                                         : r;
@@ -3409,7 +3409,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
                                      nullptr, need_cov ? &kfac_stats_ : nullptr);
           core::PCG64 sub_rng = core::PCG64::for_walker(
               base_seed, static_cast<std::uint64_t>(ekspring_->step_count()), 0xE459ULL);
-          if (ecfg.use_oos_trust_region && B > r) {
+          if ((ecfg.use_oos_trust_region || ecfg.geodesic_oos_guard) && B > r) {
             const std::size_t oos_target =
                 (ecfg.oos_subsample_size > 0) ? ecfg.oos_subsample_size : r;
             r_oos = std::min(oos_target, B - r);
@@ -3457,7 +3457,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
           }
 
           std::vector<std::size_t> oos_idx;
-          if (ecfg.use_oos_trust_region && B > r) {
+          if ((ecfg.use_oos_trust_region || ecfg.geodesic_oos_guard) && B > r) {
             const std::size_t oos_target =
                 (ecfg.oos_subsample_size > 0) ? ecfg.oos_subsample_size : r;
             r_oos = std::min(oos_target, B - r);

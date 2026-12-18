@@ -10990,71 +10990,6 @@ inline double robust_winsorized_var_host(std::vector<double>& x, double clip_mad
   return (std::isfinite(out) && out >= 0.0) ? out : std::numeric_limits<double>::quiet_NaN();
 }
 
-/// Robust (median + MAD) outlier clipping, exact FP64 centering, and `1 / n_valid` scaling of
-/// per-walker second-directional curvature `f2[0..B_geo)` to produce zero-mean covariance VJP
-/// weights `w_geo[b] = (f2_clip[b] - mean) / n_valid` (`0` for non-finite entries).
-template <typename T>
-inline bool robust_clip_center_scale_f2_host(const std::vector<T>& h_f2,
-                                             double clip_mad_mult,
-                                             std::vector<T>& h_w_out) {
-  const std::size_t n = h_f2.size();
-  h_w_out.assign(n, T(0));
-  std::vector<double> fin;
-  fin.reserve(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    const double v = static_cast<double>(h_f2[i]);
-    if (std::isfinite(v)) fin.push_back(v);
-  }
-  const std::size_t m = fin.size();
-  if (m < 2) return false;
-
-  double lo = -1.0e300;
-  double hi = +1.0e300;
-  if (clip_mad_mult > 0.0) {
-    std::vector<double> tmp(fin);
-    auto median_of = [](std::vector<double>& v) {
-      const std::size_t h = v.size() / 2;
-      std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h), v.end());
-      double med = v[h];
-      if ((v.size() % 2) == 0) {
-        med = 0.5 * (med + *std::max_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h)));
-      }
-      return med;
-    };
-    const double med = median_of(tmp);
-    double mean_abs = 0.0;
-    for (std::size_t i = 0; i < m; ++i) {
-      tmp[i] = std::abs(fin[i] - med);
-      mean_abs += tmp[i];
-    }
-    mean_abs /= static_cast<double>(m);
-    const double mad = median_of(tmp);
-    double half_w = 1.0e300;
-    if (mad > 0.0) {
-      half_w = clip_mad_mult * 1.4826 * mad;
-    } else if (mean_abs > 0.0) {
-      half_w = clip_mad_mult * mean_abs;
-    }
-    lo = med - half_w;
-    hi = med + half_w;
-  }
-
-  double sum = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    const double v = static_cast<double>(h_f2[i]);
-    if (std::isfinite(v)) sum += std::clamp(v, lo, hi);
-  }
-  const double mean = sum / static_cast<double>(m);
-  const double inv_m = 1.0 / static_cast<double>(m);
-  for (std::size_t i = 0; i < n; ++i) {
-    const double v = static_cast<double>(h_f2[i]);
-    if (std::isfinite(v)) {
-      h_w_out[i] = static_cast<T>((std::clamp(v, lo, hi) - mean) * inv_m);
-    }
-  }
-  return true;
-}
-
 template <typename T>
 __global__ void whiten_vec_kernel(const T* in,
                                   const T* m_inv_sqrt,
@@ -12902,8 +12837,10 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
       DeviceArenaScope prep_scope(ctx.arena());
       T* d_mu = ctx.arena().alloc<T>(P);
       subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
-      const T inv_sqrt_r_t =
-          static_cast<T>(1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1))));
+      const double denom_r =
+          static_cast<double>(use_ck ? std::max<std::size_t>(r > 1 ? (r - 1) : 1, 1)
+                                     : std::max<std::size_t>(r, 1));
+      const T inv_sqrt_r_t = static_cast<T>(1.0 / std::sqrt(denom_r));
       const dim3 grid(p_blk, static_cast<unsigned int>(r));
       subsample_center_scale_native_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
           d_O_sub_r_x_p, d_mu, inv_sqrt_r_t, U_cur_v);
@@ -14898,9 +14835,14 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
   const double ps_c_o = lc_ov_.active ? lc_ov_.ps_clip_c_o : cfg_.robust.ps_clip_c_o;
   const double ps_c_e = lc_ov_.active ? lc_ov_.ps_clip_c_e : cfg_.robust.ps_clip_c_e;
 
-  // Lazy Kronecker covariance & eigenbasis refresh:
+  // Lazy Kronecker covariance & eigenbasis refresh (+ `CK-EKFAC`):
+  const bool use_ck = cfg_.centered_marginal_kfac;
   const bool eig_missing = !curv_.eigenbases_ready();
-  if (!kfac_inputs.empty() && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
+  if (use_ck) {
+    if (r > 0 && P > 0 && (eig_missing || cfg_.should_update_cov(t))) {
+      curv_.update_ema_from_centered_scores(ctx, d_O_sub_r_x_p, cfg_.cov_ema_decay);
+    }
+  } else if (!kfac_inputs.empty() && full_batch_walkers > 0 && (eig_missing || cfg_.should_update_cov(t))) {
     curv_.update_ema(ctx, kfac_inputs, cfg_.cov_ema_decay);
   }
   if (eig_missing || cfg_.should_update_eig(t)) {
@@ -14921,8 +14863,10 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
     DeviceArenaScope prep_scope(ctx.arena());
     T* d_mu = ctx.arena().alloc<T>(P);
     subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
-    const T inv_sqrt_r_t =
-        static_cast<T>(1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1))));
+    const double denom_r =
+        static_cast<double>(use_ck ? std::max<std::size_t>(r > 1 ? (r - 1) : 1, 1)
+                                   : std::max<std::size_t>(r, 1));
+    const T inv_sqrt_r_t = static_cast<T>(1.0 / std::sqrt(denom_r));
     const dim3 grid(p_blk, static_cast<unsigned int>(r));
     subsample_center_scale_native_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
         d_O_sub_r_x_p, d_mu, inv_sqrt_r_t, U_r_v);
@@ -14947,7 +14891,7 @@ std::vector<SecondOrderCandidateOut> GpuEkSpringOptimizer<T>::prepare_and_genera
       U_r_v, d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), d_ekfac_hat, beta_ek,
       inv_bias_ek);
   const bool use_centered_pi =
-      cfg_.use_ekfac && (cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink);
+      !use_ck && cfg_.use_ekfac && (cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink);
   if (cfg_.use_ekfac) {
     curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig,
                                cfg_.centered_shrink_tau);
@@ -15737,10 +15681,15 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
           : (cfg_.round2.two_way_damping ? lam_base : std::max(lam_base, lam_floor_t));
   const double id_w = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
 
-  // 2. Refresh Kronecker curvature EMA & eigenbases on EK-SPRING's lazy schedule:
+  // 2. Refresh Kronecker curvature EMA & eigenbases on EK-SPRING's lazy schedule (+ `CK-EKFAC`):
+  const bool use_ck = cfg_.centered_marginal_kfac;
   const bool eig_missing = !curv_.eigenbases_ready();
-  if (!kfac_inputs.empty() && full_batch_walkers > 0 &&
-      (eig_missing || cfg_.should_update_cov(t))) {
+  if (use_ck) {
+    if (r > 0 && P > 0 && (eig_missing || (!skip_eigen_refresh && cfg_.should_update_cov(t)))) {
+      curv_.update_ema_from_centered_scores(ctx, d_O_sub_r_x_p, cfg_.cov_ema_decay);
+    }
+  } else if (!kfac_inputs.empty() && full_batch_walkers > 0 &&
+             (eig_missing || cfg_.should_update_cov(t))) {
     curv_.update_ema(ctx, kfac_inputs, cfg_.cov_ema_decay);
   }
   if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
@@ -15805,8 +15754,10 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
     DeviceArenaScope prep_scope(ctx.arena());
     T* d_mu = ctx.arena().alloc<T>(P);
     subsample_col_mean_kernel<T><<<p_blk, kBlockThreads, 0, ctx.stream()>>>(d_O_sub_r_x_p, d_mu);
-    const T inv_sqrt_r_t =
-        static_cast<T>(1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1))));
+    const double denom_r =
+        static_cast<double>(use_ck ? std::max<std::size_t>(r > 1 ? (r - 1) : 1, 1)
+                                   : std::max<std::size_t>(r, 1));
+    const T inv_sqrt_r_t = static_cast<T>(1.0 / std::sqrt(denom_r));
     const dim3 grid(p_blk, static_cast<unsigned int>(r));
     subsample_center_scale_native_kernel<T><<<grid, kBlockThreads, 0, ctx.stream()>>>(
         d_O_sub_r_x_p, d_mu, inv_sqrt_r_t, U_cur_v);
@@ -15846,7 +15797,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
         U_cur_v, d_ekfac_diag_ema_.data(), d_ekfac_ema_backup_.data(), d_ekfac_hat, beta_ek,
         inv_bias_ek);
     const bool use_centered_pi =
-        cfg_.use_ekfac && (cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink);
+        !use_ck && cfg_.use_ekfac && (cfg_.ekfac_mode == ferminet::opt::EkfacMode::CenteredShrink);
     if (cfg_.use_ekfac) {
       curv_.calibrate_ekfac_diag(ctx, d_ekfac_hat, d_kfac_diag_.data(), cfg_.ekfac_mode, d_diag_eig,
                                  cfg_.centered_shrink_tau);
@@ -16202,7 +16153,9 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
 
         fd_4pt_bilinear_kernel<T><<<r_blk, kBlockThreads, 0, ctx.stream()>>>(
             d_lp_pp, d_lp_pm, d_lp_mp, d_lp_mm, fd_scale, r, d_f2);
-        const double inv_sqrt_r = 1.0 / std::sqrt(static_cast<double>(std::max<std::size_t>(r, 1)));
+        const double inv_sqrt_r =
+            1.0 / std::sqrt(static_cast<double>(use_ck ? std::max<std::size_t>(r > 1 ? (r - 1) : 1, 1)
+                                                       : std::max<std::size_t>(r, 1)));
         center_scale_1d_kernel<T><<<1, kBlockThreads, 0, ctx.stream()>>>(d_f2, r, inv_sqrt_r, d_F2_bar);
 
         const T* d_f2_solve_rhs = d_F2_bar;
@@ -16308,13 +16261,14 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
             for (std::size_t i = 0; i < r; ++i) max_2dl = std::max(max_2dl, 2.0 * (dl[i] - mean_dl));
             double s1 = 0.0, s2 = 0.0, lin_sq = 0.0, def_sq = 0.0;
             const double sqrt_r = std::sqrt(static_cast<double>(r));
+            const double sqrt_lin_r = 1.0 / inv_sqrt_r;
             for (std::size_t i = 0; i < r; ++i) {
               const double d_act = dl[i] - mean_dl;
               const double u = std::exp(2.0 * d_act - max_2dl);
               s1 += u;
               s2 += u * u;
               const double d_lin =
-                  (sqrt_r / (use_r2_aug ? r2_sqrt_beta0 : 1.0)) * static_cast<double>(h_y_lin[i]);
+                  (sqrt_lin_r / (use_r2_aug ? r2_sqrt_beta0 : 1.0)) * static_cast<double>(h_y_lin[i]);
               lin_sq += d_lin * d_lin;
               def_sq += (d_act - d_lin) * (d_act - d_lin);
             }

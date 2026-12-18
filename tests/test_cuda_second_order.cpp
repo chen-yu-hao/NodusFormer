@@ -16,6 +16,7 @@
 #include "ferminet/cuda/opt_second_order.hpp"
 #include "ferminet/cuda/runtime.hpp"
 #include "ferminet/cuda/trainer.hpp"
+#include "ferminet/opt/checkpoint.hpp"
 #include "ferminet/opt/config.hpp"
 
 namespace {
@@ -854,6 +855,64 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
                 e_first3, e_last3, static_cast<long long>(so->cs_accepts),
                 static_cast<long long>(so->cs_steps), static_cast<long long>(so->slm_accepts),
                 static_cast<long long>(so->slm_steps));
+  }
+  // 5G. He RES (CK-EKFAC) + combined CS-LM-TR + FD SLM (FP32) — verifies CK-EKFAC populates
+  // non-zero Kronecker curvature inside prepare_and_generate_candidates even with skipped kfac_stats_:
+  {
+    auto cfg = make_tiny_smoke_cfg("he", "res", 128);
+    cfg.optim.res.ck_ekfac = true;
+    cfg.optim.res.subsample_size = 32;
+    cfg.optim.res.ring_slots = 1;
+    cfg.optim.res.rnc_order = 1;
+    cfg.optim.res.cov_warmup_steps = 4;
+    cfg.optim.res.eig_update_every = 3;
+    cfg.optim.second_order.cs_tr = true;
+    cfg.optim.second_order.cs_every = 1;
+    cfg.optim.second_order.cs_ess_min = 0.70;
+    cfg.optim.second_order.slm = true;
+    cfg.optim.second_order.slm_every = 3;
+    cfg.optim.second_order.slm_warmup_steps = 1;
+    cfg.optim.second_order.slm_dim = 5;
+    cfg.sync_subconfigs();
+    std::printf("[test 5] He RES (CK-EKFAC) + CS-LM-TR + FD SLM (FP32)...\n");
+    GpuTrainerOptions opts;
+    opts.seed = 42;
+    opts.device_id = gpu_id;
+    opts.precision = CudaPrecision::kFp32;
+    opts.verbose = false;
+    opts.write_outputs = false;
+    opts.workspace_bytes = 512ULL << 20;
+    GpuTrainer<float> tr(cfg, opts);
+    tr.initialize();
+    tr.burn_in(10);
+    const auto hist = tr.run(8);
+    bool all_fin = (hist.size() == 8);
+    for (const auto& s : hist) {
+      if (!s.finite || !std::isfinite(s.energy) || !std::isfinite(s.variance)) all_fin = false;
+    }
+    const auto* so = tr.second_order_state();
+    CHECK(all_fin, "RES (CK-EKFAC) + CS-LM-TR + SLM steps must all be finite");
+    CHECK(so != nullptr && so->cs_steps > 0 && so->slm_steps > 0,
+          "RES (CK-EKFAC) must execute both CS-LM-TR and SLM steps");
+    const std::string tmp_dir = "/tmp/ferminet_test_res_so_ck";
+    const std::string ckpt_path = tr.save_checkpoint(tmp_dir);
+    const auto restored = ferminet::opt::load_checkpoint_npz(ckpt_path);
+    const auto& payload = restored.payload;
+    std::remove(ckpt_path.c_str());
+    const auto it_kd = payload.opt_tensors.find("ekspring_kfac_diag");
+    const auto it_ck = payload.opt_tensors.find("ekspring_ck_mode");
+    double kd_sum = 0.0;
+    if (it_kd != payload.opt_tensors.end()) {
+      for (std::size_t i = 0; i < it_kd->second.size(); ++i) kd_sum += it_kd->second[i];
+    }
+    CHECK(it_ck != payload.opt_tensors.end() && it_ck->second.size() == 1 && it_ck->second[0] > 0.5,
+          "RES + second_order checkpoint must persist ekspring_ck_mode == 1");
+    CHECK(kd_sum > 1.0e-6,
+          "RES + second_order (CK-EKFAC) must populate non-zero ekspring_kfac_diag");
+    std::printf("  -> E: %.5f -> %.5f Ha | cs=%lld slm=%lld | kfac_diag_sum=%.3e OK\n",
+                hist.front().energy, hist.back().energy,
+                so ? static_cast<long long>(so->cs_steps) : 0LL,
+                so ? static_cast<long long>(so->slm_steps) : 0LL, kd_sum);
   }
 
   // Regression: zero-weight walkers with non-finite energies must NOT trigger 0.0 * NaN poisoning

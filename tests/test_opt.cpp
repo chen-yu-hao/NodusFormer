@@ -3757,6 +3757,60 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
                 param_err, vel_err);
     std::remove(ckpt_path.c_str());
   }
+
+  // 6. !oos_invalid gating of det_weights_wd (invalid OOS rollback must NOT decay det_log_weights):
+  {
+    std::vector<ParamBlockMeta> blocks = {
+        {"layer0/w", 0, 16, 4, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 4}},
+        {"det_log_weights", 16, 6, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {6}},
+        {"lowrank_v", 22, 8, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {8}},
+    };
+    const std::size_t P = 30, B = 24, r = 8;
+    EkSpringConfig cfg;
+    cfg.centered_marginal_kfac = true;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = true;
+    cfg.subsample_size = r;
+    cfg.lr = {0.05, 0.0, 10000.0};
+    cfg.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+    cfg.momentum = {0.85, 0.85, 1};
+    cfg.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 1.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    cfg.norm_anneal = {1.0e-2, 1.0e-2, 10000};
+    cfg.use_oos_trust_region = true;
+    cfg.use_geodesic = false;
+    cfg.det_weights_wd = 0.5;
+
+    core::PCG64 rng(9091);
+    std::vector<double> p(P, 0.25);
+    for (std::size_t k = 0; k < 6; ++k) p[16 + k] = -1.2 * static_cast<double>(k + 1);
+    EkSpringOptimizer opt(cfg, blocks, P, p.data());
+
+    core::Tensor<double> O_sub({r, P}, false), O_oos({r, P}, false);
+    rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.3);
+    rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.3);
+    std::vector<double> g(P, 0.0);
+    rng.fill_normal(g.data(), P, 0.0, 0.1);
+
+    const auto st0 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B,
+                                             false, -5.0, 0.2, nullptr, nullptr, nullptr, false,
+                                             O_oos.matrix_view());
+    REQUIRE_TRUE(!st0.nan_rolled_back, "CPU valid OOS step with det_weights_wd must succeed");
+
+    // Step 1: corrupt O_oos with NaN -> oos_invalid must roll back and skip det_weights_wd completely:
+    const std::vector<double> p_before = p;
+    O_oos(0, 0) = std::numeric_limits<double>::quiet_NaN();
+    const auto st1 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B,
+                                             false, -5.0, 0.2, nullptr, nullptr, nullptr, false,
+                                             O_oos.matrix_view());
+    REQUIRE_TRUE(st1.nan_rolled_back, "CPU NaN OOS must trigger nan_rolled_back");
+    REQUIRE_NEAR(st1.trust_scale, 0.0, 1.0e-15, "CPU NaN OOS must zero trust_scale");
+    REQUIRE_NEAR(st1.buffer_scale, 0.0, 1.0e-15, "CPU NaN OOS must zero buffer_scale");
+    double max_drift = 0.0;
+    for (std::size_t j = 0; j < P; ++j) max_drift = std::max(max_drift, std::abs(p[j] - p_before[j]));
+    REQUIRE_TRUE(max_drift == 0.0,
+                 "CPU invalid OOS rollback must leave all params (including det_log_weights) bit-exact");
+    std::printf("  [CPU !oos_invalid det_weights_wd Gating] max_drift=%.2e OK\n", max_drift);
+  }
 }
 
 }  // namespace

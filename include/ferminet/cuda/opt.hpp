@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -798,7 +800,6 @@ class GpuSpringOptimizer {
   // Optional CS-LM-TR dynamic overrides (`<= 0` = disabled):
   double damping_override_ = -1.0;
   double nc_override_ = -1.0;
-  double adaptive_nc_ = -1.0;  ///< Unified manifold-defect adaptive FS trust-region radius (`<0` = init)
 };
 
 /// GPU 1-step cubic Newton-Schulz constant-Frobenius-norm sphere-tangent isotropy target
@@ -1350,5 +1351,90 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
                                           double* unweighted_mean_out = nullptr,
                                           double* unweighted_var_out = nullptr,
                                           const double* d_base_weights_f64 = nullptr);
+
+/// Robust (median + MAD) outlier clipping, exact FP64 centering, and `1 / n_valid` scaling of
+/// per-walker second-directional curvature `f2[0..B_geo)` to produce zero-mean covariance VJP
+/// weights `w_geo[b] = (f2_clip[b] - mean) / n_valid` (`0` for non-finite entries).
+/// Mirrors CPU `src/opt/rnc.cpp::robust_clip_center_scale_f2`, returning `false` (with zeroed
+/// `h_w_out`) whenever intermediate statistics or output weights become non-finite.
+template <typename T>
+inline bool robust_clip_center_scale_f2_host(const std::vector<T>& h_f2,
+                                             double clip_mad_mult,
+                                             std::vector<T>& h_w_out) {
+  const std::size_t n = h_f2.size();
+  h_w_out.assign(n, T(0));
+  std::vector<double> fin;
+  fin.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double v = static_cast<double>(h_f2[i]);
+    if (std::isfinite(v)) fin.push_back(v);
+  }
+  const std::size_t m = fin.size();
+  if (m < 2) return false;
+
+  const bool do_clip = std::isfinite(clip_mad_mult) && (clip_mad_mult > 0.0);
+  double lo = -1.0e300;
+  double hi = +1.0e300;
+  if (do_clip) {
+    std::vector<double> tmp(fin);
+    auto median_of = [](std::vector<double>& v) {
+      const std::size_t h = v.size() / 2;
+      std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h), v.end());
+      double med = v[h];
+      if ((v.size() % 2) == 0) {
+        med = 0.5 * (med + *std::max_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h)));
+      }
+      return med;
+    };
+    const double med = median_of(tmp);
+    double mean_abs = 0.0;
+    for (std::size_t i = 0; i < m; ++i) {
+      tmp[i] = std::abs(fin[i] - med);
+      mean_abs += tmp[i];
+    }
+    mean_abs /= static_cast<double>(m);
+    const double mad = median_of(tmp);
+    double half_w = 1.0e300;
+    if (mad > 0.0) {
+      half_w = clip_mad_mult * 1.4826 * mad;
+    } else if (mean_abs > 0.0) {
+      half_w = clip_mad_mult * mean_abs;
+    }
+    if (!std::isfinite(med) || !std::isfinite(half_w)) {
+      return false;
+    }
+    lo = med - half_w;
+    hi = med + half_w;
+    if (!std::isfinite(lo) || !std::isfinite(hi)) {
+      return false;
+    }
+  }
+
+  double sum = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double v = static_cast<double>(h_f2[i]);
+    if (std::isfinite(v)) {
+      sum += do_clip ? std::clamp(v, lo, hi) : v;
+    }
+  }
+  if (!std::isfinite(sum)) return false;
+  const double mean = sum / static_cast<double>(m);
+  if (!std::isfinite(mean)) return false;
+  const double inv_m = 1.0 / static_cast<double>(m);
+  for (std::size_t i = 0; i < n; ++i) {
+    const double v = static_cast<double>(h_f2[i]);
+    if (std::isfinite(v)) {
+      const double vc = do_clip ? std::clamp(v, lo, hi) : v;
+      const double w_d = (vc - mean) * inv_m;
+      const T w_t = static_cast<T>(w_d);
+      if (!std::isfinite(w_d) || !std::isfinite(static_cast<double>(w_t))) {
+        h_w_out.assign(n, T(0));
+        return false;
+      }
+      h_w_out[i] = w_t;
+    }
+  }
+  return true;
+}
 
 }  // namespace ferminet::cuda::opt

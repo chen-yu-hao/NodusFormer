@@ -682,6 +682,68 @@ void test_multiref_benchmark_restore() {
   std::printf("[multiref restore] pmove=%.6f max_param_error=%.3e\n", a.pmove, err);
 }
 
+void test_gpu_trainer_res_geodesic_oos_guard_without_oos_tr() {
+  // Regression for Finding #1: GpuTrainer must allocate & sample disjoint OOS walkers (r_oos > 0)
+  // whenever `geodesic_oos_guard=true` even when `use_oos_trust_region=false` (otherwise r_oos==0
+  // silently falls back to an in-sample guard identical to `geodesic_oos_guard=false`).
+  auto make_cfg = [](bool oos_guard) {
+    auto cfg = make_test_cfg("he", 32, "res");
+    opt::presets::apply_nodusformer_preset(cfg);
+    cfg.network.determinants = 4;
+    cfg.network.nodusformer.num_layers = 2;
+    cfg.network.nodusformer.embed_dim = 32;
+    cfg.network.nodusformer.num_heads = 2;
+    cfg.network.nodusformer.heads_dim = 16;
+    cfg.network.nodusformer.mlp_hidden_dims = {32};
+    cfg.network.nodusformer.lowrank_rank = 4;
+    cfg.mcmc.burn_in = 5;
+    cfg.mcmc.steps = 2;
+    cfg.optim.res.subsample_size = 8;
+    cfg.optim.res.ring_slots = 1;
+    cfg.optim.res.rnc_order = 2;
+    cfg.optim.res.ck_ekfac = true;
+    cfg.optim.res.use_oos_trust_region = false;
+    cfg.optim.res.oos_subsample_size = 8;
+    cfg.optim.res.geodesic_oos_guard = oos_guard;
+    cfg.optim.res.geodesic_self_curvature = true;
+    cfg.optim.res.geodesic_compare_tangent = true;
+    cfg.optim.res.geodesic_warmup_steps = 0;
+    cfg.optim.res.adaptive_fs_tr = true;
+    cfg.optim.lr.rate = 0.05;
+    cfg.sync_subconfigs();
+    return cfg;
+  };
+
+  const auto opts = make_gpu_opts(cuda::CudaPrecision::kFp64, 31415);
+  cuda::GpuTrainer<double> tr_insample(make_cfg(false), opts);
+  cuda::GpuTrainer<double> tr_oosguard(make_cfg(true), opts);
+  tr_insample.initialize();
+  tr_oosguard.initialize();
+  tr_insample.burn_in(5);
+  tr_oosguard.burn_in(5);
+
+  const auto h_in = tr_insample.run(4);
+  const auto h_oos = tr_oosguard.run(4);
+  CHECK(h_in.size() == 4 && h_oos.size() == 4, "Expected 4 steps in both runs");
+  bool all_fin = true;
+  double max_guard_diff = 0.0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    if (!h_in[i].finite || !h_oos[i].finite || !std::isfinite(h_in[i].energy) ||
+        !std::isfinite(h_oos[i].energy)) {
+      all_fin = false;
+    }
+    max_guard_diff = std::max(max_guard_diff,
+                              std::abs(h_in[i].opt.rnc.ess - h_oos[i].opt.rnc.ess) +
+                                  std::abs(h_in[i].opt.rnc.defect - h_oos[i].opt.rnc.defect));
+  }
+  CHECK(all_fin, "GpuTrainer RES with use_oos_trust_region=false, geodesic_oos_guard=true must be finite");
+  CHECK(max_guard_diff > 1.0e-9,
+        "geodesic_oos_guard=true with use_oos_trust_region=false must evaluate disjoint OOS guard (diff=%.3e)",
+        max_guard_diff);
+  std::printf("[RES geodesic_oos_guard w/o OOS-TR] E_in=%.5f E_oos=%.5f guard_diff=%.3e OK\n",
+              h_in.back().energy, h_oos.back().energy, max_guard_diff);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -703,6 +765,7 @@ int main(int argc, char** argv) {
     test_nodusformer_gpu_kfac_and_spring();
     test_nodusformer_ekspring_semh_and_ema();
     test_fir_nodusformer_ekspring_and_rollback_ema();
+    test_gpu_trainer_res_geodesic_oos_guard_without_oos_tr();
 
     if (g_fail == 0) {
       std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");

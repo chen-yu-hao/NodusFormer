@@ -4294,6 +4294,394 @@ void test_cuda_ring_reenable_and_md_drift_flush(CudaContext& ctx) {
   run_cuda_ring_reenable_and_drift_typed<float>(ctx, "FP32");
 }
 
+template <typename T>
+void run_cuda_pr50_audit_regressions_typed(CudaContext& ctx, const char* label) {
+  const bool is_f64 = std::is_same_v<T, double>;
+  const double tol = is_f64 ? 1.0e-11 : 2.0e-4;
+
+  // Mixed block layout including DenseKronecker (+bias), QmcBlockedDense, ScaleShiftDiagonal,
+  // det_log_weights (Diagonal), and uncovered params:
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  {
+    ParamBlockMeta b;
+    b.name = "dense_ck";
+    b.kfac_type = ParamBlockType::DenseKronecker;
+    b.offset = off;
+    b.in_dim = 8;
+    b.out_dim = 6;
+    b.size = 54;
+    b.has_bias = true;
+    b.bias_offset = off + 48;
+    b.shape = {8, 6};
+    blocks.push_back(b);
+    off += 54;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "qmc_ck";
+    b.kfac_type = ParamBlockType::QmcBlockedDense;
+    b.offset = off;
+    b.in_dim = 3;
+    b.out_dim = 6;
+    b.repeat_count = 2;
+    b.size = 36;
+    b.shape = {3, 3, 2, 2};
+    blocks.push_back(b);
+    off += 36;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "scale_ck";
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.offset = off;
+    b.size = 8;
+    blocks.push_back(b);
+    off += 8;
+  }
+  const std::size_t off_det = off;
+  {
+    ParamBlockMeta b;
+    b.name = "det_log_weights";
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.offset = off;
+    b.size = 6;
+    blocks.push_back(b);
+    off += 6;
+  }
+  const std::size_t P = off + 4;  // 108
+  const std::size_t r = 16;
+  const std::size_t B = 48;
+
+  core::PCG64 rng(20261218ULL);
+  std::vector<double> p0(P, 0.0), g0(P, 0.0), O0(r * P, 0.0), shift(P, 0.0);
+  rng.fill_normal(p0.data(), P, 0.0, 0.25);
+  for (std::size_t k = 0; k < 6; ++k) p0[off_det + k] = -1.2 * static_cast<double>(k + 1);
+  rng.fill_normal(g0.data(), P, 0.0, 0.1);
+  rng.fill_normal(O0.data(), r * P, 0.0, 0.35);
+  for (std::size_t j = 0; j < P; ++j) shift[j] = 7.5 * rng.normal();
+  std::vector<double> O0_shift(r * P, 0.0);
+  for (std::size_t i = 0; i < r; ++i) {
+    for (std::size_t j = 0; j < P; ++j) O0_shift[i * P + j] = O0[i * P + j] + shift[j];
+  }
+
+  auto to_t = [](const std::vector<double>& v) {
+    std::vector<T> out(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) out[i] = static_cast<T>(v[i]);
+    return out;
+  };
+  const auto p0_t = to_t(p0), g0_t = to_t(g0), O0_t = to_t(O0), O0s_t = to_t(O0_shift);
+
+  // (A) CK-EKFAC in prepare_and_generate_candidates (empty kfac_inputs, shift invariance, parity vs step_from_subsample):
+  {
+    EkSpringConfig cfg;
+    cfg.centered_marginal_kfac = true;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = true;
+    cfg.cov_update_every = 1;
+    cfg.eig_update_every = 1;
+    cfg.cov_warmup_steps = 2;
+    cfg.ring_slots = 1;
+    cfg.subsample_size = r;
+    cfg.lr = {0.04, 0.0, 10000.0};
+    cfg.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+    cfg.momentum = {0.80, 0.80, 1};
+    cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+    cfg.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 1.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    cfg.norm_anneal = {1.0e-2, 1.0e-2, 10000};
+    cfg.use_oos_trust_region = false;
+    cfg.use_geodesic = false;
+
+    DeviceBuffer<T> dp_ref, dp_cand, dp_shift, dg, dO, dOs, d_del0, d_vel0, d_del1, d_vel1;
+    dp_ref.upload(p0_t.data(), P, ctx.stream());
+    dp_cand.upload(p0_t.data(), P, ctx.stream());
+    dp_shift.upload(p0_t.data(), P, ctx.stream());
+    dg.upload(g0_t.data(), P, ctx.stream());
+    dO.upload(O0_t.data(), r * P, ctx.stream());
+    dOs.upload(O0s_t.data(), r * P, ctx.stream());
+    d_del0.resize(P, true, ctx.stream());
+    d_vel0.resize(P, true, ctx.stream());
+    d_del1.resize(P, true, ctx.stream());
+    d_vel1.resize(P, true, ctx.stream());
+
+    GpuEkSpringOptimizer<T> opt_ref(cfg, blocks, P, &ctx, dp_ref.data());
+    GpuEkSpringOptimizer<T> opt_cand(cfg, blocks, P, &ctx, dp_cand.data());
+    GpuEkSpringOptimizer<T> opt_shift(cfg, blocks, P, &ctx, dp_shift.data());
+
+    const std::vector<GpuKfacBlockInput<T>> empty_kfac;
+    SecondOrderCandidateSpec spec{};
+    spec.damping = 1.0e-3;
+    spec.nc = 1.0e-2;
+    spec.scale_mult = 1.0;
+    spec.include_momentum = true;
+    spec.apply_wd = true;
+    std::vector<SecondOrderCandidateSpec> specs = {spec};
+
+    for (int s = 0; s < 3; ++s) {
+      opt_ref.step_from_subsample(ctx, dp_ref.data(), dg.data(), dO.matrix_view(r, P),
+                                  empty_kfac, B, -5.0, 0.25);
+      T* del_ptr0[1] = {d_del0.data()};
+      T* vel_ptr0[1] = {d_vel0.data()};
+      const auto c0 = opt_cand.prepare_and_generate_candidates(
+          ctx, dp_cand.data(), dg.data(), dO.matrix_view(r, P), empty_kfac, B, -5.0, 0.25,
+          specs, del_ptr0, vel_ptr0);
+      REQUIRE_TRUE(c0.size() == 1 && c0[0].valid,
+                   "CK-EKFAC prepare_and_generate_candidates must produce valid candidate with empty kfac_inputs");
+      opt_cand.commit_candidate(ctx, dp_cand.data(), d_del0.data(), d_vel0.data());
+
+      T* del_ptr1[1] = {d_del1.data()};
+      T* vel_ptr1[1] = {d_vel1.data()};
+      const auto c1 = opt_shift.prepare_and_generate_candidates(
+          ctx, dp_shift.data(), dg.data(), dOs.matrix_view(r, P), empty_kfac, B, -5.0, 0.25,
+          specs, del_ptr1, vel_ptr1);
+      REQUIRE_TRUE(c1.size() == 1 && c1[0].valid,
+                   "CK-EKFAC prepare_and_generate_candidates (shifted) must produce valid candidate");
+      opt_shift.commit_candidate(ctx, dp_shift.data(), d_del1.data(), d_vel1.data());
+    }
+
+    const auto st_cand = opt_cand.download_state(ctx);
+    double kfac_diag_sum = 0.0;
+    for (double v : st_cand.kfac_diag) kfac_diag_sum += v;
+    REQUIRE_TRUE(opt_cand.curvature().eigenbases_ready() && kfac_diag_sum > 1.0e-6,
+                 "CK-EKFAC prepare_and_generate_candidates must populate non-zero Kronecker kfac_diag");
+
+    const auto h_ref = download_as_f64(ctx, dp_ref);
+    const auto h_cand = download_as_f64(ctx, dp_cand);
+    const auto h_shift = download_as_f64(ctx, dp_shift);
+    const double err_ref = max_abs_diff(h_ref.data(), h_cand.data(), P);
+    const double err_shift = max_abs_diff(h_cand.data(), h_shift.data(), P);
+    REQUIRE_TRUE(err_ref < tol, "CK-EKFAC prepare_and_generate_candidates must match step_from_subsample");
+    REQUIRE_TRUE(err_shift < tol, "CK-EKFAC prepare_and_generate_candidates must be shift-invariant (O -> O + c)");
+    std::printf("  [CK-EKFAC second_order candidates (%s)] kdiag_sum=%.3e | ref_err=%.2e | shift_err=%.2e OK\n",
+                label, kfac_diag_sum, err_ref, err_shift);
+  }
+
+  // (B) CK-EKFAC in step_progressive_adam (empty kfac_inputs, shift invariance, q_max=0 parity):
+  {
+    EkSpringConfig cfg;
+    cfg.centered_marginal_kfac = true;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = true;
+    cfg.cov_update_every = 1;
+    cfg.eig_update_every = 1;
+    cfg.cov_warmup_steps = 2;
+    cfg.ring_slots = 1;
+    cfg.subsample_size = r;
+    cfg.lr = {0.04, 0.0, 10000.0};
+    cfg.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+    cfg.momentum = {0.80, 0.80, 1};
+    cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+    cfg.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 1.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    cfg.norm_anneal = {1.0e-2, 1.0e-2, 10000};
+    cfg.use_oos_trust_region = false;
+    cfg.use_geodesic = false;
+
+    AdamEkSpringConfig pa_cfg{};
+    pa_cfg.q_max = 0.0;        // pure EK-SPRING gate -> exact match with step_from_subsample!
+    pa_cfg.fs_scale = 1.0;
+    pa_cfg.adam_damping = 0.0;
+
+    DeviceBuffer<T> dp_ref, dp_pa, dp_shift, dg, dO, dOs;
+    dp_ref.upload(p0_t.data(), P, ctx.stream());
+    dp_pa.upload(p0_t.data(), P, ctx.stream());
+    dp_shift.upload(p0_t.data(), P, ctx.stream());
+    dg.upload(g0_t.data(), P, ctx.stream());
+    dO.upload(O0_t.data(), r * P, ctx.stream());
+    dOs.upload(O0s_t.data(), r * P, ctx.stream());
+
+    GpuEkSpringOptimizer<T> opt_ref(cfg, blocks, P, &ctx, dp_ref.data());
+    GpuEkSpringOptimizer<T> opt_pa(cfg, blocks, P, &ctx, dp_pa.data());
+    GpuEkSpringOptimizer<T> opt_shift(cfg, blocks, P, &ctx, dp_shift.data());
+
+    const std::vector<GpuKfacBlockInput<T>> empty_kfac;
+    for (int s = 0; s < 3; ++s) {
+      opt_ref.step_from_subsample(ctx, dp_ref.data(), dg.data(), dO.matrix_view(r, P),
+                                  empty_kfac, B, -5.0, 0.25);
+      opt_pa.step_progressive_adam(ctx, dp_pa.data(), dg.data(), dO.matrix_view(r, P),
+                                   empty_kfac, B, -5.0, 0.25, pa_cfg);
+      opt_shift.step_progressive_adam(ctx, dp_shift.data(), dg.data(), dOs.matrix_view(r, P),
+                                      empty_kfac, B, -5.0, 0.25, pa_cfg);
+    }
+
+    const auto st_pa = opt_pa.download_state(ctx);
+    double kfac_diag_sum = 0.0;
+    for (double v : st_pa.kfac_diag) kfac_diag_sum += v;
+    REQUIRE_TRUE(opt_pa.curvature().eigenbases_ready() && kfac_diag_sum > 1.0e-6,
+                 "CK-EKFAC step_progressive_adam must populate non-zero Kronecker kfac_diag");
+
+    const auto h_ref = download_as_f64(ctx, dp_ref);
+    const auto h_pa = download_as_f64(ctx, dp_pa);
+    const auto h_shift = download_as_f64(ctx, dp_shift);
+    const double err_ref = max_abs_diff(h_ref.data(), h_pa.data(), P);
+    const double err_shift = max_abs_diff(h_pa.data(), h_shift.data(), P);
+    REQUIRE_TRUE(err_ref < tol, "CK-EKFAC step_progressive_adam (q_max=0) must match step_from_subsample");
+    REQUIRE_TRUE(err_shift < tol, "CK-EKFAC step_progressive_adam must be shift-invariant (O -> O + c)");
+    std::printf("  [CK-EKFAC step_progressive_adam (%s)] kdiag_sum=%.3e | q0_err=%.2e | shift_err=%.2e OK\n",
+                label, kfac_diag_sum, err_ref, err_shift);
+  }
+
+  // (C) !oos_invalid gating of det_weights_wd in step_from_subsample & step_progressive_adam:
+  {
+    FermiNetConfig fcfg = presets::make_atom("Be");
+    fcfg.optim.ekspring.centered_marginal_kfac = true;
+    fcfg.optim.ekspring.ekfac_mode = EkfacMode::Raw;
+    fcfg.optim.ekspring.use_pi_damping = true;
+    fcfg.optim.ekspring.subsample_size = r;
+    fcfg.optim.ekspring.lr = {0.05, 0.0, 10000.0};
+    fcfg.optim.ekspring.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+    fcfg.optim.ekspring.momentum = {0.85, 0.85, 1};
+    fcfg.optim.ekspring.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 1.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    fcfg.optim.ekspring.norm_anneal = {1.0e-2, 1.0e-2, 10000};
+    fcfg.optim.ekspring.use_oos_trust_region = true;
+    fcfg.optim.ekspring.use_geodesic = false;
+    fcfg.optim.ekspring.det_weights_wd = 0.5;
+    fcfg.optim.adam_ekspring.q_max = 0.5;
+
+    std::vector<double> O_oos_bad(r * P, 0.0);
+    rng.fill_normal(O_oos_bad.data(), r * P, 0.0, 0.35);
+    const auto O_oos_good_t = to_t(O_oos_bad);
+    O_oos_bad[0] = std::numeric_limits<double>::quiet_NaN();
+    const auto O_oos_bad_t = to_t(O_oos_bad);
+
+    DeviceBuffer<T> dp_ek, dp_pa, dg, dO, dO_oos_good, dO_oos_bad;
+    dp_ek.upload(p0_t.data(), P, ctx.stream());
+    dp_pa.upload(p0_t.data(), P, ctx.stream());
+    dg.upload(g0_t.data(), P, ctx.stream());
+    dO.upload(O0_t.data(), r * P, ctx.stream());
+    dO_oos_good.upload(O_oos_good_t.data(), r * P, ctx.stream());
+    dO_oos_bad.upload(O_oos_bad_t.data(), r * P, ctx.stream());
+
+    GpuEkSpringOptimizer<T> opt_ek(fcfg.optim.ekspring, blocks, P, &ctx, dp_ek.data());
+    GpuEkSpringOptimizer<T> opt_pa(fcfg, blocks, P, &ctx, dp_pa.data());
+    const std::vector<GpuKfacBlockInput<T>> empty_kfac;
+
+    // Step 0: valid OOS -> succeeds:
+    const auto st_ek0 = opt_ek.step_from_subsample(
+        ctx, dp_ek.data(), dg.data(), dO.matrix_view(r, P), empty_kfac, B, -5.0, 0.25, false,
+        dO_oos_good.matrix_view(r, P));
+    REQUIRE_TRUE(!st_ek0.nan_rolled_back, "CUDA valid OOS step_from_subsample must succeed");
+    const auto p_ek_before = download_as_f64(ctx, dp_ek);
+
+    // Step 1: NaN OOS -> oos_invalid rollback must leave det_log_weights bit-exact:
+    const auto st_ek1 = opt_ek.step_from_subsample(
+        ctx, dp_ek.data(), dg.data(), dO.matrix_view(r, P), empty_kfac, B, -5.0, 0.25, false,
+        dO_oos_bad.matrix_view(r, P));
+    REQUIRE_TRUE(st_ek1.nan_rolled_back, "CUDA NaN OOS step_from_subsample must roll back");
+    const auto p_ek_after = download_as_f64(ctx, dp_ek);
+    REQUIRE_TRUE(max_abs_diff(p_ek_before.data(), p_ek_after.data(), P) == 0.0,
+                 "CUDA invalid OOS rollback in step_from_subsample must skip det_weights_wd completely");
+
+    // Same for step_progressive_adam with NaN OOS log_psi callback:
+    const auto p_pa_before = download_as_f64(ctx, dp_pa);
+    GpuLogPsiAtParamsFn<T> nan_oos_cb = [r](CudaContext& c, const T*, T* d_out) {
+      std::vector<T> h_nan(r, static_cast<T>(std::numeric_limits<double>::quiet_NaN()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out, h_nan.data(), r * sizeof(T),
+                                          cudaMemcpyHostToDevice, c.stream()));
+    };
+    const auto st_pa1 = opt_pa.step_progressive_adam(
+        ctx, dp_pa.data(), dg.data(), dO.matrix_view(r, P), empty_kfac, B, -5.0, 0.25,
+        fcfg.optim.adam_ekspring, false, r, nan_oos_cb);
+    REQUIRE_TRUE(st_pa1.nan_rolled_back, "CUDA NaN OOS step_progressive_adam must roll back");
+    const auto p_pa_after = download_as_f64(ctx, dp_pa);
+    REQUIRE_TRUE(max_abs_diff(p_pa_before.data(), p_pa_after.data(), P) == 0.0,
+                 "CUDA invalid OOS rollback in step_progressive_adam must skip det_weights_wd completely");
+    std::printf("  [CUDA !oos_invalid det_weights_wd Gating (%s)] step_from_subsample & prog_adam bit-exact OK\n",
+                label);
+  }
+}
+
+void test_pr50_audit_regressions_gpu(CudaContext& ctx) {
+  run_cuda_pr50_audit_regressions_typed<double>(ctx, "FP64");
+  run_cuda_pr50_audit_regressions_typed<float>(ctx, "FP32");
+
+  // (D) CUDA robust_clip_center_scale_f2_host non-finite overflow guards & clip_mad_mult <= 0 no-clamp:
+  {
+    std::vector<double> w_out;
+    // 1. Overflow in half_w = clip_mad_mult * 1.4826 * mad:
+    const std::vector<double> f2_huge_spread = {1.0e308, -1.0e308, 1.0e308, -1.0e308};
+    const bool ok_spread = robust_clip_center_scale_f2_host<double>(f2_huge_spread, 5.0, w_out);
+    REQUIRE_TRUE(!ok_spread, "robust_clip_center_scale_f2_host must return false on half_w overflow");
+    for (double w : w_out) REQUIRE_TRUE(w == 0.0 && std::isfinite(w), "Overflow must zero h_w_out");
+
+    // 2. Overflow in sum / mean when clip_mad_mult == 0:
+    const std::vector<double> f2_sum_ovf = {1.0e308, 1.0e308, 1.0e308, 0.0};
+    const bool ok_sum = robust_clip_center_scale_f2_host<double>(f2_sum_ovf, 0.0, w_out);
+    REQUIRE_TRUE(!ok_sum, "robust_clip_center_scale_f2_host must return false on sum overflow");
+    for (double w : w_out) REQUIRE_TRUE(w == 0.0 && std::isfinite(w), "Sum overflow must zero h_w_out");
+
+    // 3. Overflow in hi = med + half_w (both med and half_w finite, sum overflows):
+    const std::vector<double> f2_hi_ovf = {1.2e308, 1.4e308, 1.6e308, 1.6e308};
+    const bool ok_hi = robust_clip_center_scale_f2_host<double>(f2_hi_ovf, 5.0, w_out);
+    REQUIRE_TRUE(!ok_hi, "robust_clip_center_scale_f2_host must return false on med + half_w overflow");
+
+    // 4. clip_mad_mult <= 0 must NOT clamp values above 1e300:
+    const std::vector<double> f2_large_ok = {1.0e305, 3.0e305, 5.0e305, 7.0e305};
+    const bool ok_noclip = robust_clip_center_scale_f2_host<double>(f2_large_ok, 0.0, w_out);
+    REQUIRE_TRUE(ok_noclip, "clip_mad_mult=0 must accept finite values > 1e300 without overflow");
+    REQUIRE_TRUE(std::abs(w_out[0] - (-3.0e305 / 4.0)) < 1.0e292 &&
+                     std::abs(w_out[3] - (+3.0e305 / 4.0)) < 1.0e292,
+                 "clip_mad_mult <= 0 must not clamp inputs to [-1e300, 1e300]");
+
+    // 5. End-to-end GpuEkSpringOptimizer VJP geodesic handles extreme f2 overflow without NaN VJP weights:
+    const std::size_t P = 16, r = 8, B = 16;
+    std::vector<ParamBlockMeta> blks = {
+        {"w0", 0, 16, 4, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 4}},
+    };
+    EkSpringConfig gcfg;
+    gcfg.centered_marginal_kfac = true;
+    gcfg.ekfac_mode = EkfacMode::Raw;
+    gcfg.subsample_size = r;
+    gcfg.lr = {0.02, 0.0, 10000.0};
+    gcfg.damping = {1.0e-2, DampingMode::Fixed, 1.0e-2, 1.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    gcfg.norm_anneal = {1.0e-2, 1.0e-2, 10000};
+    gcfg.use_oos_trust_region = false;
+    gcfg.use_geodesic = true;
+    gcfg.geodesic_full_batch_vjp = true;
+    gcfg.geodesic_self_curvature = true;
+    gcfg.geodesic_warmup_steps = 0;
+    gcfg.geodesic_clip_mad = 5.0;
+
+    core::PCG64 rng_ovf(5150);
+    std::vector<double> p_ovf(P, 0.1), g_ovf(P, 0.0), O_ovf(r * P, 0.0);
+    rng_ovf.fill_normal(g_ovf.data(), P, 0.0, 0.2);
+    rng_ovf.fill_normal(O_ovf.data(), r * P, 0.0, 0.4);
+    DeviceBuffer<double> dp, dg, dO;
+    dp.upload(p_ovf.data(), P, ctx.stream());
+    dg.upload(g_ovf.data(), P, ctx.stream());
+    dO.upload(O_ovf.data(), r * P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_ovf(gcfg, blks, P, &ctx, dp.data());
+
+    bool vjp_grad_called = false;
+    EkSpringStepHooks<double> hooks{};
+    hooks.geo_vjp_walkers = 4;
+    hooks.geo_vjp_multi_fn = [](CudaContext& c, std::size_t n_pts, const double* const*,
+                                double* const* d_out_list) {
+      // Return huge alternating log_psi values so finite-diff f2 overflows +/-1e308:
+      std::vector<double> h_zero(4, 0.0);
+      std::vector<double> h_huge = {1.0e305, -1.0e305, 1.0e305, -1.0e305};
+      for (std::size_t k = 0; k < n_pts; ++k) {
+        const auto& src = (k == 0) ? h_zero : h_huge;
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out_list[k], src.data(), 4 * sizeof(double),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+    hooks.geo_vjp_grad_fn = [&vjp_grad_called](CudaContext&, const double*, double*) {
+      vjp_grad_called = true;
+    };
+    const std::vector<GpuKfacBlockInput<double>> empty_kfac;
+    const auto st_ovf = opt_ovf.step_from_subsample(
+        ctx, dp.data(), dg.data(), dO.matrix_view(r, P), empty_kfac, B, -3.0, 0.1, false,
+        {}, 0, {}, {}, hooks);
+    REQUIRE_TRUE(!vjp_grad_called,
+                 "Overflowed f2 must short-circuit before calling geo_vjp_grad_fn with NaN weights");
+    REQUIRE_TRUE(!st_ovf.nan_rolled_back && st_ovf.rnc.accel_scale == 0.0,
+                 "Overflowed f2 must safely skip geodesic acceleration and finish clean 1st-order step");
+    const auto p_after = download_as_f64(ctx, dp);
+    for (double v : p_after) REQUIRE_TRUE(std::isfinite(v), "Parameters must stay finite after f2 overflow");
+    std::printf("  [CUDA robust_clip_center_scale_f2_host Overflow & No-Clamp Guards] OK\n");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4345,6 +4733,9 @@ int main() {
 
   test_cuda_ring_reenable_and_md_drift_flush(ctx);
   std::printf("[PASS] 11. CUDA Ring Re-Enable Regression (FP64/FP32) & m_diag Drift Auto-Flush\n");
+
+  test_pr50_audit_regressions_gpu(ctx);
+  std::printf("[PASS] 12. PR #50 Audit Regressions (CK-EKFAC second_order/prog_adam, !oos_invalid det_weights_wd, f2 overflow guards)\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");

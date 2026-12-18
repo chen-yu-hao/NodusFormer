@@ -168,6 +168,9 @@ bool robust_clip_center_scale_f2(const std::vector<double>& f2,
     }
     lo = med - half_w;
     hi = med + half_w;
+    if (!std::isfinite(lo) || !std::isfinite(hi)) {
+      return false;
+    }
   }
 
   double sum = 0.0;
