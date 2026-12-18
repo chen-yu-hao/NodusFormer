@@ -1038,7 +1038,7 @@ void clamp_jastrow_params_cuda(CudaContext& ctx, GpuWavefunction<T>& wf, double 
   if (wf.num_params() == 0) return;
   const T mv = static_cast<T>(min_alpha);
   for (const auto& blk : wf.param_blocks()) {
-    if (blk.name.find("jastrow") != std::string::npos && blk.size > 0) {
+    if (blk.name.rfind("jastrow/", 0) == 0 && blk.size > 0) {
       const unsigned int blocks = static_cast<unsigned int>((blk.size + kThreads - 1) / kThreads);
       clamp_min_range_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
           wf.d_params(), blk.offset, blk.size, mv);
@@ -1875,7 +1875,8 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
     std::uint64_t step_idx,
     T* d_E_L_out,
     T* d_grad_params_out,
-    DeviceKfacStats<T>* kfac_stats) const {
+    DeviceKfacStats<T>* kfac_stats,
+    T* d_log_abs_out) const {
   const std::size_t k_anc = anchors_.size();
   const std::size_t n_symm = cfg_.symmetry_config.has_value() ? cfg_.symmetry_config->n_ops() : 0;
   const std::size_t P = wf.num_params();
@@ -1893,7 +1894,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
   DeviceArenaScope scope(ctx.arena());
   T* d_el = (d_E_L_out != nullptr) ? d_E_L_out : ctx.arena().alloc<T>(B);
   T* d_s_psi = ctx.arena().alloc<T>(B);
-  T* d_la_psi = ctx.arena().alloc<T>(B);
+  T* d_la_psi = (d_log_abs_out != nullptr) ? d_log_abs_out : ctx.arena().alloc<T>(B);
 
   const GpuJetBatchFn<T> jet_fn = [&wf](CudaContext& c, std::size_t b_cnt, const T* d_r, T* d_s,
                                         T* d_la, T* d_g, T* d_lap, const T* d_chol) {
@@ -3085,6 +3086,20 @@ void GpuStateTraceWavefunction<T>::eval_param_grad_batch_view(
 }
 
 template <typename T>
+void slice_replica_coords_cuda(CudaContext& ctx,
+                               std::size_t B,
+                               std::size_t S,
+                               std::size_t D1,
+                               std::size_t replica_idx,
+                               const T* d_R_concat,
+                               T* d_R_j_out) {
+  if (B == 0 || D1 == 0) return;
+  const unsigned int blocks = static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads);
+  slice_replica_coords_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
+      B, S, D1, replica_idx, d_R_concat, d_R_j_out);
+}
+
+template <typename T>
 GpuMultiStateEnergyStats eval_multistate_local_energy_cuda(CudaContext& ctx,
                                                            const GpuWavefunction<T>& base_wf,
                                                            const GpuLocalEnergy<T>& single_state_ham,
@@ -3831,6 +3846,8 @@ GpuPostConvergenceReport evaluate_post_convergence_diagnostics_cuda(
   template class GpuMaxMinEvaluator<T>;                                                           \
   template class GpuTotalAnsatzWavefunction<T>;                                                   \
   template class GpuStateTraceWavefunction<T>;                                                    \
+  template void slice_replica_coords_cuda<T>(CudaContext&, std::size_t, std::size_t, std::size_t, \
+                                             std::size_t, const T*, T*);                          \
   template GpuMultiStateEnergyStats eval_multistate_local_energy_cuda<T>(                         \
       CudaContext&, const GpuWavefunction<T>&, const GpuLocalEnergy<T>&, std::size_t, const T*,   \
       std::uint64_t, std::uint64_t, T*, T*);                                                      \

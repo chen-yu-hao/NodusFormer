@@ -71,6 +71,9 @@ void dsyevd_(const char* jobz, const char* uplo, const int* n, double* a, const 
 void dgesvd_(const char* jobu, const char* jobvt, const int* m, const int* n,
              double* a, const int* lda, double* s, double* u, const int* ldu,
              double* vt, const int* ldvt, double* work, const int* lwork, int* info);
+void dgeev_(const char* jobvl, const char* jobvr, const int* n, double* a, const int* lda,
+            double* wr, double* wi, double* vl, const int* ldvl, double* vr, const int* ldvr,
+            double* work, const int* lwork, int* info);
 }
 
 namespace ferminet::core::linalg {
@@ -979,6 +982,147 @@ int svd_thin(ConstMatrixView A,
     copy_from_contiguous(vt_f_ptr, U);
   }
   return 0;
+}
+
+RealEigResult eig_real(ConstMatrixView A, Arena* scratch) {
+  assert(A.rows() == A.cols());
+  const std::size_t N = A.rows();
+  RealEigResult out;
+  out.eigvals_re.assign(N, 0.0);
+  out.eigvals_im.assign(N, 0.0);
+  out.eigvecs_re.resize({N, N}, true);
+  out.eigvecs_im.resize({N, N}, true);
+  if (N == 0) {
+    out.info = 0;
+    return out;
+  }
+  for (std::size_t r = 0; r < N; ++r) {
+    for (std::size_t c = 0; c < N; ++c) {
+      if (!std::isfinite(A(r, c))) {
+        out.info = -1;
+        return out;
+      }
+    }
+  }
+  if (N == 1) {
+    out.eigvals_re[0] = A(0, 0);
+    out.eigvals_im[0] = 0.0;
+    out.eigvecs_re(0, 0) = 1.0;
+    out.eigvecs_im(0, 0) = 0.0;
+    out.info = 0;
+    return out;
+  }
+
+  const char jobvl = 'N';
+  const char jobvr = 'V';
+  const int n = static_cast<int>(N);
+  const int one = 1;
+  double wkopt = 0.0;
+  const int minus_one = -1;
+  int info = 0;
+  dgeev_(&jobvl, &jobvr, &n, nullptr, &n, nullptr, nullptr, nullptr, &one, nullptr, &n,
+         &wkopt, &minus_one, &info);
+  const int lwork = std::max(static_cast<int>(wkopt), std::max(4 * n, 1));
+
+  std::vector<double> heap_a, heap_vr, heap_wr, heap_wi, heap_work;
+  double* a_col = nullptr;
+  double* vr_col = nullptr;
+  double* wr = nullptr;
+  double* wi = nullptr;
+  double* work = nullptr;
+
+  std::optional<ArenaScope> scope;
+  if (scratch != nullptr) {
+    scope.emplace(*scratch);
+    a_col = scratch->alloc<double>(N * N);
+    vr_col = scratch->alloc<double>(N * N);
+    wr = scratch->alloc<double>(N);
+    wi = scratch->alloc<double>(N);
+    work = scratch->alloc<double>(static_cast<std::size_t>(lwork));
+  } else {
+    heap_a.resize(N * N);
+    heap_vr.resize(N * N);
+    heap_wr.resize(N);
+    heap_wi.resize(N);
+    heap_work.resize(static_cast<std::size_t>(lwork));
+    a_col = heap_a.data();
+    vr_col = heap_vr.data();
+    wr = heap_wr.data();
+    wi = heap_wi.data();
+    work = heap_work.data();
+  }
+
+  // Convert row-major `A(r, c)` to Fortran column-major `a_col[c * N + r]`.
+  for (std::size_t r = 0; r < N; ++r) {
+    for (std::size_t c = 0; c < N; ++c) {
+      a_col[c * N + r] = A(r, c);
+    }
+  }
+
+  dgeev_(&jobvl, &jobvr, &n, a_col, &n, wr, wi, nullptr, &one, vr_col, &n,
+         work, &lwork, &info);
+  out.info = info;
+  if (info != 0) {
+    return out;
+  }
+
+  // Unpack right eigenvectors from LAPACK compact real-Schur storage.
+  std::vector<double> raw_vr_re(N * N, 0.0);
+  std::vector<double> raw_vr_im(N * N, 0.0);
+  for (std::size_t j = 0; j < N;) {
+    if (wi[j] != 0.0 && j + 1 < N) {
+      for (std::size_t i = 0; i < N; ++i) {
+        const double re = vr_col[j * N + i];
+        const double im = vr_col[(j + 1) * N + i];
+        raw_vr_re[j * N + i] = re;
+        raw_vr_im[j * N + i] = im;
+        raw_vr_re[(j + 1) * N + i] = re;
+        raw_vr_im[(j + 1) * N + i] = -im;
+      }
+      j += 2;
+    } else {
+      for (std::size_t i = 0; i < N; ++i) {
+        raw_vr_re[j * N + i] = vr_col[j * N + i];
+        raw_vr_im[j * N + i] = 0.0;
+      }
+      j += 1;
+    }
+  }
+
+  // Sort eigenpairs ascending by `wr` (tie-breaking by `wi`).
+  std::vector<std::size_t> order(N);
+  for (std::size_t j = 0; j < N; ++j) order[j] = j;
+  std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    if (wr[a] != wr[b]) return wr[a] < wr[b];
+    return wi[a] < wi[b];
+  });
+
+  for (std::size_t k = 0; k < N; ++k) {
+    const std::size_t src = order[k];
+    out.eigvals_re[k] = wr[src];
+    out.eigvals_im[k] = wi[src];
+    // Canonicalize unit-norm column sign so the largest-magnitude real/complex entry is positive.
+    double norm_sq = 0.0;
+    double best_abs = -1.0;
+    double lead_re = 1.0;
+    for (std::size_t i = 0; i < N; ++i) {
+      const double re = raw_vr_re[src * N + i];
+      const double im = raw_vr_im[src * N + i];
+      const double mag = std::hypot(re, im);
+      norm_sq += re * re + im * im;
+      if (mag > best_abs) {
+        best_abs = mag;
+        lead_re = re;
+      }
+    }
+    const double inv_norm = (norm_sq > 0.0) ? (1.0 / std::sqrt(norm_sq)) : 1.0;
+    const double sign = (lead_re < 0.0) ? -1.0 : 1.0;
+    for (std::size_t i = 0; i < N; ++i) {
+      out.eigvecs_re(i, k) = raw_vr_re[src * N + i] * inv_norm * sign;
+      out.eigvecs_im(i, k) = raw_vr_im[src * N + i] * inv_norm * sign;
+    }
+  }
+  return out;
 }
 
 }  // namespace ferminet::core::linalg

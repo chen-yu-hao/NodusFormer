@@ -13,8 +13,10 @@
 #include <memory>
 #include <vector>
 
+#include "ferminet/core/linalg.hpp"
 #include "ferminet/cuda/excited.hpp"
 #include "ferminet/cuda/trainer.hpp"
+#include "ferminet/ham/hf.hpp"
 #include "ferminet/ham/observables.hpp"
 #include "ferminet/net/ferminet.hpp"
 #include "ferminet/net/psiformer.hpp"
@@ -720,6 +722,229 @@ void test_e2e_gpu_trainer_he_excited() {
         "He 1s2p ^1P odd parity preserved");
 }
 
+// -----------------------------------------------------------------------------
+// 8. Multi-State CISD/SCF Pretraining & Full S x S Energy Matrix Diagonalization
+// -----------------------------------------------------------------------------
+void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
+  std::printf("\n=== 8. Multi-State CISD Pretraining & Full SxS Energy Matrix Diagonalization ===\n");
+
+  // 8a. `core::linalg::eig_real` non-symmetric real eigensolver (real + complex pairs)
+  {
+    // Non-symmetric 3x3 matrix `M = P * diag(-2.5, -1.0, 0.75) * P^{-1}` with non-orthogonal `P`:
+    core::Tensor<double> A({3, 3}, false);
+    // P = [[1, 1, 0], [0, 1, 1], [1, 0, 2]], det(P) = 3
+    // Verify directly via residual ||A v - lambda v||!
+    const double P_arr[9] = {1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 2.0};
+    const double Pinv[9] = {
+         2.0 / 3.0, -2.0 / 3.0,  1.0 / 3.0,
+         1.0 / 3.0,  2.0 / 3.0, -1.0 / 3.0,
+        -1.0 / 3.0,  1.0 / 3.0,  1.0 / 3.0};
+    const double D_arr[3] = {-2.5, -1.0, 0.75};
+    for (std::size_t r = 0; r < 3; ++r) {
+      for (std::size_t c = 0; c < 3; ++c) {
+        double v = 0.0;
+        for (std::size_t k = 0; k < 3; ++k) v += P_arr[r * 3 + k] * D_arr[k] * Pinv[k * 3 + c];
+        A(r, c) = v;
+      }
+    }
+    const auto eig = core::linalg::eig_real(A.matrix_view());
+    CHECK(eig.info == 0, "eig_real failed with info=%d", eig.info);
+    double max_ev_err = 0.0, max_res = 0.0;
+    for (std::size_t k = 0; k < 3; ++k) {
+      max_ev_err = std::max(max_ev_err, std::abs(eig.eigvals_re[k] - D_arr[k]));
+      CHECK(std::abs(eig.eigvals_im[k]) < 1.0e-12, "Expected real eigenvalue");
+      for (std::size_t r = 0; r < 3; ++r) {
+        double av = 0.0;
+        for (std::size_t c = 0; c < 3; ++c) av += A(r, c) * eig.eigvecs_re(c, k);
+        max_res = std::max(max_res, std::abs(av - eig.eigvals_re[k] * eig.eigvecs_re(r, k)));
+      }
+    }
+    CHECK(max_ev_err < 1.0e-12 && max_res < 1.0e-12,
+          "eig_real non-symmetric accuracy failed: ev=%.2e res=%.2e", max_ev_err, max_res);
+  }
+
+  // 8b. Built-in C++ CISD on H2 (R = 1.4 bohr, STO-3G: 4 dets = exact FCI!) + GpuScfTarget multi-state parity
+  SystemSpec h2;
+  h2.ndim = 3;
+  h2.nspins = {1, 1};
+  h2.atoms.push_back(Atom{"H", 1, {0.0, 0.0, -0.7}});
+  h2.atoms.push_back(Atom{"H", 1, {0.0, 0.0, 0.7}});
+  const ham::AOBasis h2_basis = ham::AOBasis::sto3g(h2, false);
+  const ham::CisdResult cisd = ham::run_cisd(h2, h2_basis, /*num_states=*/3);
+  CHECK(cisd.converged && cisd.spec.num_states == 3 && cisd.spec.num_dets >= 3,
+        "H2 STO-3G CISD failed: conv=%d S=%zu K=%zu",
+        static_cast<int>(cisd.converged), cisd.spec.num_states, cisd.spec.num_dets);
+  CHECK(cisd.state_energies[0] < cisd.hf_energy - 1.0e-2 &&
+            cisd.state_energies[0] < cisd.state_energies[1] &&
+            cisd.state_energies[1] < cisd.state_energies[2],
+        "H2 STO-3G CISD ordering invalid: HF=%.6f, E=[%.6f, %.6f, %.6f]",
+        cisd.hf_energy, cisd.state_energies[0], cisd.state_energies[1], cisd.state_energies[2]);
+  std::printf("  H2 STO-3G CISD (S=%zu, K=%zu): HF=%.6f, E0=%.6f, E1=%.6f, E2=%.6f Ha\n",
+              cisd.spec.num_states, cisd.spec.num_dets, cisd.hf_energy,
+              cisd.state_energies[0], cisd.state_energies[1], cisd.state_energies[2]);
+
+  // Verify GpuScfTarget::eval_total_ansatz_log_psi_batch matches CPU EnsembleWavefunction(ScfWavefunction)
+  {
+    ham::ScfWavefunction cpu_scf(cisd.spec);
+    vmc::EnsembleWavefunction cpu_ens(cpu_scf);
+    cuda::GpuScfTarget<double> gpu_scf(cisd.spec);
+    constexpr std::size_t B = 16;
+    const std::size_t SD = 3 * h2.coord_dim();
+    core::Tensor<double> X({B, SD}, false);
+    core::PCG64 rng(2026ULL, 99ULL);
+    rng.fill_normal(X.data(), X.size(), 0.0, 1.0);
+    cuda::DeviceBuffer<double> d_X(B * SD), d_s(B), d_la(B);
+    d_X.upload(X.data(), B * SD, ctx.stream());
+    gpu_scf.eval_total_ansatz_log_psi_batch(ctx, B, 3, d_X.data(), d_s.data(), d_la.data());
+    std::vector<double> hs(B), hla(B);
+    d_s.download(hs.data(), B, ctx.stream());
+    d_la.download(hla.data(), B, ctx.stream());
+    ctx.synchronize();
+    core::Arena arena(1 << 20);
+    double max_err = 0.0;
+    for (std::size_t b = 0; b < B; ++b) {
+      core::ArenaScope sc(arena);
+      const PsiVal pv = cpu_ens.eval_log_psi(core::ConstMatrixView(X.data() + b * SD, 6, 3), arena);
+      max_err = std::max(max_err, std::abs(hla[b] - pv.log_abs));
+    }
+    std::printf("  GpuScfTarget total-ansatz (S=3 CISD) max |d log|Psi|| = %.2e\n", max_err);
+    CHECK(max_err < 1.0e-11, "GpuScfTarget total-ansatz parity failed: %.2e", max_err);
+  }
+
+  // 8c. End-to-End Multi-State CISD Pretraining + NodusFormer v2 + RES + GPU/CPU Energy Matrix Parity
+  opt::FermiNetConfig cfg = opt::presets::make_diatomic("H", "H", 1.4, "bohr");
+  cfg.system.states = 3;
+  cfg.batch_size = 64;
+  cfg.network.network_type = "nodusformer";
+  cfg.network.determinants = 4;
+  cfg.network.nodusformer.num_layers = 2;
+  cfg.network.nodusformer.embed_dim = 16;
+  cfg.network.nodusformer.num_heads = 2;
+  cfg.network.nodusformer.heads_dim = 8;
+  cfg.network.nodusformer.qk_dim = 8;
+  cfg.network.nodusformer.lowrank_rank = 4;
+  cfg.network.nodusformer.mlp_hidden_dims = {16};
+  cfg.network.nodusformer.use_mb_jastrow = true;
+  cfg.network.nodusformer.use_en_jastrow = true;
+  cfg.network.nodusformer.use_det_weights = true;
+  cfg.pretrain.method = "cisd";
+  cfg.pretrain.iterations = 35;
+  cfg.pretrain.lr = 3.0e-3;
+  cfg.pretrain.scf_fraction = 0.5;
+  cfg.optim.objective = "vmc";
+  cfg.optim.optimizer = "res";
+  cfg.optim.iterations = 6;
+  cfg.optim.ema_decay = 0.9;
+  cfg.optim.ema_start_step = 0;
+  cfg.mcmc.kernel = "rwmh";
+  cfg.mcmc.steps = 5;
+  cfg.mcmc.burn_in = 10;
+
+  // FP64 GPU Trainer: auto-CISD pretrain -> burn_in -> RES steps -> GPU/CPU energy matrix parity
+  cuda::GpuTrainerOptions gopts;
+  gopts.precision = cuda::CudaPrecision::kFp64;
+  gopts.seed = 2026ULL;
+  gopts.verbose = false;
+  gopts.write_outputs = false;
+  cuda::CudaTrainerRunner gpu_runner(cfg, gopts);
+  gpu_runner.initialize();
+  const auto pre_hist = gpu_runner.pretrain();
+  CHECK(pre_hist.losses.size() == 35 &&
+            std::isfinite(pre_hist.losses.front()) && std::isfinite(pre_hist.losses.back()) &&
+            pre_hist.losses.back() < 0.25 * pre_hist.losses.front(),
+        "GPU multi-state CISD pretrain failed to converge: %.4e -> %.4e",
+        pre_hist.losses.empty() ? -1.0 : pre_hist.losses.front(),
+        pre_hist.losses.empty() ? -1.0 : pre_hist.losses.back());
+  if (!pre_hist.losses.empty()) {
+    std::printf("  GPU NodusFormer v2 (S=3) CISD pretrain MSE: %.4e -> %.4e\n",
+                pre_hist.losses.front(), pre_hist.losses.back());
+  }
+
+  gpu_runner.burn_in(10);
+  const auto steps = gpu_runner.run(4);
+  CHECK(steps.size() == 4 && steps.back().finite && steps.back().state_energies.size() == 3,
+        "GPU NodusFormer v2 + RES NES-VMC steps failed");
+
+  const std::vector<double> params_before = gpu_runner.download_params();
+  const core::Tensor<double> walkers_before = gpu_runner.download_walkers();
+
+  const auto gpu_rep_1 = gpu_runner.evaluate_energy_matrix(/*num_sweeps=*/1);
+  const auto gpu_rep_multi = gpu_runner.evaluate_energy_matrix(/*num_sweeps=*/4, /*mcmc_steps=*/3);
+  const auto gpu_rep_ema = gpu_runner.evaluate_energy_matrix(/*num_sweeps=*/1, -1, /*use_ema=*/true);
+
+  const std::vector<double> params_after = gpu_runner.download_params();
+  const core::Tensor<double> walkers_after = gpu_runner.download_walkers();
+  double max_p_drift = 0.0, max_w_drift = 0.0;
+  for (std::size_t i = 0; i < params_before.size(); ++i) {
+    max_p_drift = std::max(max_p_drift, std::abs(params_before[i] - params_after[i]));
+  }
+  for (std::size_t i = 0; i < walkers_before.size(); ++i) {
+    max_w_drift = std::max(max_w_drift, std::abs(walkers_before.data()[i] - walkers_after.data()[i]));
+  }
+  CHECK(max_p_drift == 0.0 && max_w_drift == 0.0,
+        "evaluate_energy_matrix mutated trainer state! dp=%.2e dw=%.2e", max_p_drift, max_w_drift);
+
+  CHECK(gpu_rep_1.eig_info == 0 && gpu_rep_1.num_states == 3 &&
+            gpu_rep_1.num_valid_samples == 64 && gpu_rep_1.eigenvalues_re.size() == 3,
+        "GPU evaluate_energy_matrix(1 sweep) invalid");
+  const double eig_sum = gpu_rep_1.eigenvalues_re[0] + gpu_rep_1.eigenvalues_re[1] + gpu_rep_1.eigenvalues_re[2];
+  CHECK(std::abs(eig_sum - gpu_rep_1.trace_energy) < 1.0e-10,
+        "sum(eigvals) != Tr(E_mat): %.12f vs %.12f", eig_sum, gpu_rep_1.trace_energy);
+  CHECK(gpu_rep_multi.eig_info == 0 && gpu_rep_multi.num_sweeps == 4 &&
+            gpu_rep_multi.num_valid_samples == 256 && gpu_rep_multi.mean_pmove > 0.0,
+        "GPU evaluate_energy_matrix(4 sweeps) invalid");
+  CHECK(gpu_rep_ema.eig_info == 0 && gpu_rep_ema.used_ema_params,
+        "GPU evaluate_energy_matrix(use_ema=true) invalid");
+
+  // Exact GPU vs CPU Trainer parity on identical params & walkers!
+  train::TrainerOptions copts;
+  copts.seed = 2026ULL;
+  copts.verbose = false;
+  copts.write_outputs = false;
+  train::Trainer cpu_trainer(cfg, copts);
+  cpu_trainer.initialize();
+  const auto cpu_pre = cpu_trainer.pretrain(5);
+  CHECK(cpu_pre.losses.size() == 5 && std::isfinite(cpu_pre.losses.back()),
+        "CPU multi-state CISD pretrain failed");
+  cpu_trainer.wavefunction().set_params(params_before.data());
+  std::copy(walkers_before.data(), walkers_before.data() + walkers_before.size(),
+            cpu_trainer.walkers().data());
+  const auto cpu_rep_1 = cpu_trainer.evaluate_energy_matrix(/*num_sweeps=*/1);
+  double max_mat_diff = 0.0, max_eig_diff = 0.0;
+  for (std::size_t idx = 0; idx < 9; ++idx) {
+    max_mat_diff = std::max(max_mat_diff,
+                            std::abs(gpu_rep_1.energy_matrix.data()[idx] -
+                                     cpu_rep_1.energy_matrix.data()[idx]));
+  }
+  for (std::size_t s = 0; s < 3; ++s) {
+    max_eig_diff = std::max(max_eig_diff,
+                            std::abs(gpu_rep_1.eigenvalues_re[s] - cpu_rep_1.eigenvalues_re[s]));
+  }
+  std::printf("  GPU vs CPU E_mat parity: max|dE_mat|=%.2e, max|dEig|=%.2e | "
+              "Eigs=[%.4f, %.4f, %.4f] +/- [%.4f, %.4f, %.4f]\n",
+              max_mat_diff, max_eig_diff,
+              gpu_rep_multi.eigenvalues_re[0], gpu_rep_multi.eigenvalues_re[1], gpu_rep_multi.eigenvalues_re[2],
+              gpu_rep_multi.eigenvalues_se[0], gpu_rep_multi.eigenvalues_se[1], gpu_rep_multi.eigenvalues_se[2]);
+  CHECK(max_mat_diff < 1.0e-9 && max_eig_diff < 1.0e-9,
+        "GPU vs CPU evaluate_energy_matrix parity failed: mat=%.2e eig=%.2e",
+        max_mat_diff, max_eig_diff);
+
+  // 8d. FP32 -> FP64 promotion on `evaluate_energy_matrix(..., promote_fp64=true)`
+  cuda::GpuTrainerOptions f32_opts = gopts;
+  f32_opts.precision = cuda::CudaPrecision::kFp32;
+  cuda::CudaTrainerRunner f32_runner(cfg, f32_opts);
+  f32_runner.initialize();
+  f32_runner.upload_params(params_before.data(), params_before.size());
+  f32_runner.upload_walkers(walkers_before.data(), walkers_before.size());
+  const auto f64_prom = f32_runner.evaluate_energy_matrix(1, -1, false, /*promote_fp64=*/true);
+  double prom_diff = 0.0;
+  for (std::size_t s = 0; s < 3; ++s) {
+    prom_diff = std::max(prom_diff, std::abs(f64_prom.eigenvalues_re[s] - gpu_rep_1.eigenvalues_re[s]));
+  }
+  CHECK(f64_prom.promoted_fp64 && f64_prom.eig_info == 0 && prom_diff < 1.0e-4,
+        "FP32->FP64 promote evaluate_energy_matrix failed: diff=%.2e", prom_diff);
+}
+
 }  // namespace
 
 int main() {
@@ -737,11 +962,12 @@ int main() {
   test_gpu_maxmin_evaluator(ctx);
   test_gpu_multistate_nes_and_overlap(ctx);
   test_e2e_gpu_trainer_he_excited();
+  test_multistate_cisd_pretrain_and_energy_matrix(ctx);
 
   if (g_fail > 0) {
     std::fprintf(stderr, "\n[FAILED] %d checks failed in test_cuda_excited!\n", g_fail);
     return 1;
   }
-  std::printf("\n[PASS] All 7 GPU C++/CUDA excited-state test suites passed!\n");
+  std::printf("\n[PASS] All 8 GPU C++/CUDA excited-state test suites passed!\n");
   return 0;
 }

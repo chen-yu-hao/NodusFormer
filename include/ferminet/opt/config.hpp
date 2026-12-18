@@ -481,7 +481,7 @@ struct LogConfig {
 };
 
 struct PretrainConfig {
-  std::string method = "hf";        ///< `"hf"` or `"none"`
+  std::string method = "hf";        ///< `"hf"`, `"cisd"`, or `"none"`
   int iterations = 1000;
   std::string basis = "sto-6g";
   double scf_fraction = 0.0;

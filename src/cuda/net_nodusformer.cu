@@ -8190,8 +8190,7 @@ __global__ void nf_orb_mse_loss_cot_warp_kernel(std::size_t B_c,
     const std::size_t k = sk % K_det;
     const std::size_t i = ij / ne;
     const std::size_t j = ij % ne;
-    const std::size_t t_idx =
-        (K_state == 1 && kdet_scf > 1) ? (b * kdet_scf + (k % kdet_scf)) : (b * K_state + s);
+    const std::size_t t_idx = (b * K_state + s) * kdet_scf + (k % kdet_scf);
 
     double t_val = 0.0;
     if (i < na && j < na && target_alpha != nullptr) {
@@ -14960,8 +14959,8 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_multidet_batch(CudaContext& ctx
   if (B == 0) return 0.0;
   const std::size_t D = 3 * sys_.num_electrons();
   const std::size_t K_state = lay_.num_states;
-  const std::size_t eff_kdet = (K_state == 1 && kdet_scf > 1) ? kdet_scf : 1;
-  const std::size_t t_stride = (eff_kdet > 1) ? eff_kdet : K_state;
+  const std::size_t eff_kdet = (kdet_scf > 1) ? kdet_scf : 1;
+  const std::size_t t_stride = K_state * eff_kdet;
   const std::size_t na = sys_.n_alpha();
   const std::size_t nb = sys_.n_beta();
   const std::size_t chunk = this->vjp_chunk_size_;

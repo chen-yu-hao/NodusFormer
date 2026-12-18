@@ -4468,6 +4468,131 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
 // `GpuScfTarget<T>` Implementation
 // =============================================================================
 
+namespace {
+
+constexpr int kMaxScfMetaStates = 16;
+
+template <typename T>
+__global__ void scf_gather_planned_targets_kernel(std::size_t B,
+                                                  int K_det,
+                                                  int M_slots,
+                                                  int n_spin,
+                                                  bool apply_col0_sign,
+                                                  const T* src_b_k_n_n,
+                                                  const int* slot_det_idx,
+                                                  const double* slot_scale,
+                                                  const double* slot_col0_sign,
+                                                  T* dst_b_m_n_n) {
+  const std::size_t nn = static_cast<std::size_t>(n_spin * n_spin);
+  const std::size_t total = B * static_cast<std::size_t>(M_slots) * nn;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const std::size_t ij = idx % nn;
+  const std::size_t bm = idx / nn;
+  const std::size_t b = bm / static_cast<std::size_t>(M_slots);
+  const int m = static_cast<int>(bm % static_cast<std::size_t>(M_slots));
+  const int j = static_cast<int>(ij % static_cast<std::size_t>(n_spin));
+  const int k = slot_det_idx[m];
+  double factor = slot_scale[m];
+  if (apply_col0_sign && j == 0) {
+    factor *= slot_col0_sign[m];
+  }
+  const std::size_t src_off = (b * static_cast<std::size_t>(K_det) + static_cast<std::size_t>(k)) * nn + ij;
+  dst_b_m_n_n[idx] = static_cast<T>(static_cast<double>(src_b_k_n_n[src_off]) * factor);
+}
+
+template <typename T>
+__global__ void scf_slice_replica_coords_kernel(std::size_t B,
+                                                std::size_t S,
+                                                std::size_t D1,
+                                                std::size_t j,
+                                                const T* R_concat,
+                                                T* R_j_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = B * D1;
+  if (idx >= total) return;
+  const std::size_t b = idx / D1;
+  const std::size_t d = idx % D1;
+  R_j_out[idx] = R_concat[(b * S + j) * D1 + d];
+}
+
+template <typename T>
+__global__ void scf_total_ansatz_slogdet_kernel(std::size_t B,
+                                                int S,
+                                                const T* s_ji_s_s_b,
+                                                const T* la_ji_s_s_b,
+                                                T* sign_out,
+                                                T* log_abs_out) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+
+  double l_max = -INFINITY;
+  for (int j = 0; j < S; ++j) {
+    for (int i = 0; i < S; ++i) {
+      const std::size_t off = static_cast<std::size_t>(j * S + i) * B + b;
+      const double s = static_cast<double>(s_ji_s_s_b[off]);
+      const double la = static_cast<double>(la_ji_s_s_b[off]);
+      if (s != 0.0 && isfinite(la) && la > l_max) l_max = la;
+    }
+  }
+  if (!isfinite(l_max)) {
+    if (sign_out != nullptr) sign_out[b] = T(0);
+    if (log_abs_out != nullptr) log_abs_out[b] = static_cast<T>(-INFINITY);
+    return;
+  }
+
+  double A[kMaxScfMetaStates * kMaxScfMetaStates];
+  for (int j = 0; j < S; ++j) {
+    for (int i = 0; i < S; ++i) {
+      const std::size_t off = static_cast<std::size_t>(j * S + i) * B + b;
+      const double s = static_cast<double>(s_ji_s_s_b[off]);
+      const double la = static_cast<double>(la_ji_s_s_b[off]);
+      A[j * S + i] = (s != 0.0 && isfinite(la)) ? (s * exp(la - l_max)) : 0.0;
+    }
+  }
+
+  double sgn = 1.0;
+  double lad = 0.0;
+  for (int col = 0; col < S; ++col) {
+    int piv = col;
+    double best = fabs(A[col * S + col]);
+    for (int r = col + 1; r < S; ++r) {
+      const double v = fabs(A[r * S + col]);
+      if (v > best) {
+        best = v;
+        piv = r;
+      }
+    }
+    if (best < 1.0e-300 || !isfinite(best)) {
+      if (sign_out != nullptr) sign_out[b] = T(0);
+      if (log_abs_out != nullptr) log_abs_out[b] = static_cast<T>(-INFINITY);
+      return;
+    }
+    if (piv != col) {
+      sgn = -sgn;
+      for (int c = col; c < S; ++c) {
+        const double tmp = A[col * S + c];
+        A[col * S + c] = A[piv * S + c];
+        A[piv * S + c] = tmp;
+      }
+    }
+    const double diag = A[col * S + col];
+    if (diag < 0.0) sgn = -sgn;
+    lad += log(fabs(diag));
+    const double inv_diag = 1.0 / diag;
+    for (int r = col + 1; r < S; ++r) {
+      const double f = A[r * S + col] * inv_diag;
+      for (int c = col + 1; c < S; ++c) {
+        A[r * S + c] -= f * A[col * S + c];
+      }
+    }
+  }
+  if (sign_out != nullptr) sign_out[b] = static_cast<T>(sgn);
+  if (log_abs_out != nullptr) log_abs_out[b] = static_cast<T>(lad + static_cast<double>(S) * l_max);
+}
+
+}  // namespace
+
 template <typename T>
 struct GpuScfTarget<T>::Impl {
   int n_ao = 0;
@@ -4476,6 +4601,7 @@ struct GpuScfTarget<T>::Impl {
   int n_beta = 0;
   int ne = 0;
   int K_det = 1;
+  int S_states = 1;
   bool pbc_enabled = false;
   int n_pbc_shifts = 1;
 
@@ -4492,8 +4618,16 @@ struct GpuScfTarget<T>::Impl {
   DeviceBuffer<T> d_C_occ_beta_t;
   DeviceBuffer<double> d_C_occ_alpha_f64;
   DeviceBuffer<double> d_C_occ_beta_f64;
-  DeviceBuffer<T> d_ci_weights_t;
+  DeviceBuffer<T> d_ci_weights_t;      ///< `[S_states * K_det]`
   DeviceBuffer<double> d_ci_weights_f64;
+
+  // Cached GPU upload of the active `MultiStatePretrainPlan` (zero PCIe copy per pretrain step!)
+  std::vector<int> cached_plan_det_idx;
+  std::vector<double> cached_plan_scales;
+  std::vector<double> cached_plan_signs;
+  DeviceBuffer<int> d_plan_det_idx;
+  DeviceBuffer<double> d_plan_scales;
+  DeviceBuffer<double> d_plan_signs;
 };
 
 template <typename T>
@@ -4521,6 +4655,7 @@ void GpuScfTarget<T>::upload_basis_and_mos() {
   impl_->n_beta = spec_.system.nspins[1];
   impl_->ne = impl_->n_alpha + impl_->n_beta;
   impl_->K_det = static_cast<int>(spec_.num_dets);
+  impl_->S_states = static_cast<int>(spec_.num_states);
 
   if (spec_.occ_alpha.empty() && impl_->n_alpha > 0) {
     spec_.occ_alpha.resize(static_cast<std::size_t>(impl_->K_det * impl_->n_alpha));
@@ -4538,8 +4673,15 @@ void GpuScfTarget<T>::upload_basis_and_mos() {
       }
     }
   }
+  const std::size_t expected_w = static_cast<std::size_t>(impl_->S_states * impl_->K_det);
   if (spec_.ci_weights.empty()) {
-    spec_.ci_weights.assign(static_cast<std::size_t>(impl_->K_det), 1.0);
+    spec_.ci_weights.assign(expected_w, 0.0);
+    for (int s = 0; s < impl_->S_states; ++s) {
+      const int k = std::min(s, impl_->K_det - 1);
+      spec_.ci_weights[static_cast<std::size_t>(s * impl_->K_det + k)] = 1.0;
+    }
+  } else if (spec_.ci_weights.size() < expected_w) {
+    throw std::invalid_argument("GpuScfTarget: ci_weights size must be >= num_states * num_dets");
   }
 
   const bool is_cart = spec_.basis.is_cartesian();
@@ -4646,12 +4788,13 @@ void GpuScfTarget<T>::upload_basis_and_mos() {
   pack_spin_mos(mo_b, spec_.occ_beta, impl_->n_beta,
                 impl_->d_C_occ_beta_t, impl_->d_C_occ_beta_f64);
 
-  std::vector<T> h_w(static_cast<std::size_t>(impl_->K_det), T(1));
-  for (int k = 0; k < impl_->K_det; ++k) {
-    h_w[static_cast<std::size_t>(k)] = static_cast<T>(spec_.ci_weights[static_cast<std::size_t>(k)]);
+  const std::size_t total_w = static_cast<std::size_t>(impl_->S_states * impl_->K_det);
+  std::vector<T> h_w(total_w, T(0));
+  for (std::size_t i = 0; i < total_w; ++i) {
+    h_w[i] = static_cast<T>(spec_.ci_weights[i]);
   }
   impl_->d_ci_weights_t.upload(h_w.data(), h_w.size());
-  impl_->d_ci_weights_f64.upload(spec_.ci_weights.data(), static_cast<std::size_t>(impl_->K_det));
+  impl_->d_ci_weights_f64.upload(spec_.ci_weights.data(), total_w);
 }
 
 template <typename T>
@@ -4710,6 +4853,61 @@ void GpuScfTarget<T>::eval_target_matrices_batch(CudaContext& ctx,
 
   eval_channel(0, impl_->n_alpha, impl_->d_C_occ_alpha_t.data(), d_target_alpha_out);
   eval_channel(impl_->n_alpha, impl_->n_beta, impl_->d_C_occ_beta_t.data(), d_target_beta_out);
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_planned_target_matrices_batch(CudaContext& ctx,
+                                                         std::size_t batch_size,
+                                                         const T* d_R_b_x_d,
+                                                         const ham::MultiStatePretrainPlan& plan,
+                                                         T* d_target_alpha_out,
+                                                         T* d_target_beta_out) const {
+  const std::size_t M_slots = plan.det_indices.size();
+  if (batch_size == 0 || M_slots == 0) return;
+
+  std::vector<int> h_idx(M_slots, 0);
+  for (std::size_t m = 0; m < M_slots; ++m) {
+    const std::size_t k = std::min(plan.det_indices[m], static_cast<std::size_t>(impl_->K_det - 1));
+    h_idx[m] = static_cast<int>(k);
+  }
+  if (impl_->cached_plan_det_idx != h_idx || impl_->cached_plan_scales != plan.orb_scales ||
+      impl_->cached_plan_signs != plan.col0_signs) {
+    impl_->cached_plan_det_idx = h_idx;
+    impl_->cached_plan_scales = plan.orb_scales;
+    impl_->cached_plan_signs = plan.col0_signs;
+    impl_->d_plan_det_idx.upload(impl_->cached_plan_det_idx.data(), M_slots);
+    impl_->d_plan_scales.upload(impl_->cached_plan_scales.data(), M_slots);
+    impl_->d_plan_signs.upload(impl_->cached_plan_signs.data(), M_slots);
+  }
+
+  DeviceArenaScope scope(ctx.arena());
+  const std::size_t na = static_cast<std::size_t>(impl_->n_alpha);
+  const std::size_t nb = static_cast<std::size_t>(impl_->n_beta);
+  T* d_raw_a = (na > 0 && d_target_alpha_out != nullptr)
+                   ? ctx.arena().alloc<T>(batch_size * static_cast<std::size_t>(impl_->K_det) * na * na)
+                   : nullptr;
+  T* d_raw_b = (nb > 0 && d_target_beta_out != nullptr)
+                   ? ctx.arena().alloc<T>(batch_size * static_cast<std::size_t>(impl_->K_det) * nb * nb)
+                   : nullptr;
+  eval_target_matrices_batch(ctx, batch_size, d_R_b_x_d, d_raw_a, d_raw_b);
+
+  const unsigned int threads = 256;
+  if (d_raw_a != nullptr) {
+    const std::size_t total_a = batch_size * M_slots * na * na;
+    const unsigned int blocks_a = static_cast<unsigned int>((total_a + threads - 1) / threads);
+    scf_gather_planned_targets_kernel<T><<<blocks_a, threads, 0, ctx.stream()>>>(
+        batch_size, impl_->K_det, static_cast<int>(M_slots), impl_->n_alpha,
+        /*apply_col0_sign=*/true, d_raw_a, impl_->d_plan_det_idx.data(),
+        impl_->d_plan_scales.data(), impl_->d_plan_signs.data(), d_target_alpha_out);
+  }
+  if (d_raw_b != nullptr) {
+    const std::size_t total_b = batch_size * M_slots * nb * nb;
+    const unsigned int blocks_b = static_cast<unsigned int>((total_b + threads - 1) / threads);
+    scf_gather_planned_targets_kernel<T><<<blocks_b, threads, 0, ctx.stream()>>>(
+        batch_size, impl_->K_det, static_cast<int>(M_slots), impl_->n_beta,
+        /*apply_col0_sign=*/(na == 0), d_raw_b, impl_->d_plan_det_idx.data(),
+        impl_->d_plan_scales.data(), impl_->d_plan_signs.data(), d_target_beta_out);
+  }
 }
 
 template <typename T>
@@ -4783,6 +4981,100 @@ void GpuScfTarget<T>::eval_log_psi_batch(CudaContext& ctx,
         impl_->d_ci_weights_t.data(), nullptr,
         d_sign_out + b0, d_log_abs_out + b0, nullptr, nullptr);
   }
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_states_log_psi_batch(CudaContext& ctx,
+                                                std::size_t batch_size,
+                                                std::size_t num_states_eval,
+                                                const T* d_R_b_x_d,
+                                                T* d_sign_s_x_b_out,
+                                                T* d_log_abs_s_x_b_out) const {
+  if (batch_size == 0 || num_states_eval == 0) return;
+  if (num_states_eval > static_cast<std::size_t>(impl_->S_states)) {
+    throw std::invalid_argument(
+        "GpuScfTarget::eval_states_log_psi_batch: requested states exceed spec.num_states");
+  }
+  constexpr std::size_t kChunk = 4096;
+  for (std::size_t b0 = 0; b0 < batch_size; b0 += kChunk) {
+    const std::size_t bc = std::min(kChunk, batch_size - b0);
+    DeviceArenaScope scope(ctx.arena());
+    DeviceJetView<T> jet_a{}, jet_b{};
+    if (impl_->n_alpha > 0) {
+      jet_a = make_device_arena_jet<T>(
+          ctx.arena(), bc, 0, static_cast<std::size_t>(impl_->K_det),
+          static_cast<std::size_t>(impl_->n_alpha * impl_->n_alpha), true, ctx.stream());
+      T* d_ta = ctx.arena().alloc<T>(
+          bc * static_cast<std::size_t>(impl_->K_det * impl_->n_alpha * impl_->n_alpha));
+      eval_target_matrices_batch(ctx, bc, d_R_b_x_d + b0 * coord_dim(), d_ta, nullptr);
+      const std::size_t row_bytes =
+          static_cast<std::size_t>(impl_->K_det * impl_->n_alpha * impl_->n_alpha) * sizeof(T);
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+          jet_a.data(), 2 * row_bytes, d_ta, row_bytes, row_bytes, bc,
+          cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+    if (impl_->n_beta > 0) {
+      jet_b = make_device_arena_jet<T>(
+          ctx.arena(), bc, 0, static_cast<std::size_t>(impl_->K_det),
+          static_cast<std::size_t>(impl_->n_beta * impl_->n_beta), true, ctx.stream());
+      T* d_tb = ctx.arena().alloc<T>(
+          bc * static_cast<std::size_t>(impl_->K_det * impl_->n_beta * impl_->n_beta));
+      eval_target_matrices_batch(ctx, bc, d_R_b_x_d + b0 * coord_dim(), nullptr, d_tb);
+      const std::size_t row_bytes =
+          static_cast<std::size_t>(impl_->K_det * impl_->n_beta * impl_->n_beta) * sizeof(T);
+      FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+          jet_b.data(), 2 * row_bytes, d_tb, row_bytes, row_bytes, bc,
+          cudaMemcpyDeviceToDevice, ctx.stream()));
+    }
+
+    for (std::size_t s = 0; s < num_states_eval; ++s) {
+      const T* w_s = impl_->d_ci_weights_t.data() + s * static_cast<std::size_t>(impl_->K_det);
+      cuda_slater_spin_block_slogdet_jet_vjp<T>(
+          ctx, jet_a, static_cast<std::size_t>(impl_->n_alpha),
+          jet_b, static_cast<std::size_t>(impl_->n_beta),
+          w_s, nullptr,
+          d_sign_s_x_b_out + s * batch_size + b0,
+          d_log_abs_s_x_b_out + s * batch_size + b0,
+          nullptr, nullptr);
+    }
+  }
+}
+
+template <typename T>
+void GpuScfTarget<T>::eval_total_ansatz_log_psi_batch(CudaContext& ctx,
+                                                      std::size_t batch_size,
+                                                      std::size_t num_states_eval,
+                                                      const T* d_R_b_x_sd,
+                                                      T* d_sign_out,
+                                                      T* d_log_abs_out) const {
+  if (batch_size == 0) return;
+  if (num_states_eval <= 1) {
+    eval_log_psi_batch(ctx, batch_size, d_R_b_x_sd, d_sign_out, d_log_abs_out);
+    return;
+  }
+  if (num_states_eval > static_cast<std::size_t>(kMaxScfMetaStates)) {
+    throw std::invalid_argument(
+        "GpuScfTarget::eval_total_ansatz_log_psi_batch requires num_states <= 16");
+  }
+  const std::size_t S = num_states_eval;
+  const std::size_t D1 = coord_dim();
+  DeviceArenaScope scope(ctx.arena());
+  T* d_R_j = ctx.arena().alloc<T>(batch_size * D1);
+  T* d_s_ji = ctx.arena().alloc<T>(S * S * batch_size);
+  T* d_la_ji = ctx.arena().alloc<T>(S * S * batch_size);
+
+  const unsigned int threads = 256;
+  const unsigned int r_blocks = static_cast<unsigned int>((batch_size * D1 + threads - 1) / threads);
+  for (std::size_t j = 0; j < S; ++j) {
+    scf_slice_replica_coords_kernel<T><<<r_blocks, threads, 0, ctx.stream()>>>(
+        batch_size, S, D1, j, d_R_b_x_sd, d_R_j);
+    eval_states_log_psi_batch(ctx, batch_size, S, d_R_j,
+                              d_s_ji + j * S * batch_size,
+                              d_la_ji + j * S * batch_size);
+  }
+  const unsigned int b_blocks = static_cast<unsigned int>((batch_size + threads - 1) / threads);
+  scf_total_ansatz_slogdet_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(
+      batch_size, static_cast<int>(S), d_s_ji, d_la_ji, d_sign_out, d_log_abs_out);
 }
 
 template <typename T>

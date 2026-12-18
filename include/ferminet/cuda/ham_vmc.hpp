@@ -400,6 +400,7 @@ class GpuScfTarget {
   const SystemSpec& system() const noexcept { return spec_.system; }
   std::size_t num_ao() const noexcept { return spec_.basis.num_ao(); }
   std::size_t num_dets() const noexcept { return spec_.num_dets; }
+  std::size_t num_states() const noexcept { return spec_.num_states; }
   std::size_t num_alpha() const noexcept { return static_cast<std::size_t>(spec_.system.nspins[0]); }
   std::size_t num_beta() const noexcept { return static_cast<std::size_t>(spec_.system.nspins[1]); }
   std::size_t num_electrons() const noexcept { return spec_.system.num_electrons(); }
@@ -416,6 +417,15 @@ class GpuScfTarget {
                                   T* d_target_alpha_out,
                                   T* d_target_beta_out) const;
 
+  /// Evaluate planned multi-state / CISD orbital target matrices `[B, S * kdet_per_state, n_s, n_s]`
+  /// directly in VRAM (applying `plan.det_indices`, `plan.orb_scales`, and column-0 `plan.col0_signs`).
+  void eval_planned_target_matrices_batch(CudaContext& ctx,
+                                          std::size_t batch_size,
+                                          const T* d_R_b_x_d,
+                                          const ham::MultiStatePretrainPlan& plan,
+                                          T* d_target_alpha_out,
+                                          T* d_target_beta_out) const;
+
   void eval_full_det_target_batch(CudaContext& ctx,
                                   std::size_t batch_size,
                                   const T* d_R_b_x_d,
@@ -426,6 +436,23 @@ class GpuScfTarget {
                           const T* d_R_b_x_d,
                           T* d_sign_out,
                           T* d_log_abs_out) const;
+
+  /// Evaluate `(sign, ln|Psi_s(R)|)` across `num_states_eval` states (`<= num_states()`) in `[S, B]` layout.
+  void eval_states_log_psi_batch(CudaContext& ctx,
+                                 std::size_t batch_size,
+                                 std::size_t num_states_eval,
+                                 const T* d_R_b_x_d,
+                                 T* d_sign_s_x_b_out,
+                                 T* d_log_abs_s_x_b_out) const;
+
+  /// Evaluate `S x S` meta-Slater determinant `det_{j,i}[Psi^{SCF}_i(R^{(j)})]` on stacked `[B, S * D]`
+  /// walkers directly in VRAM (for multi-state pretraining MCMC mixture sampling with `scf_fraction > 0`).
+  void eval_total_ansatz_log_psi_batch(CudaContext& ctx,
+                                       std::size_t batch_size,
+                                       std::size_t num_states_eval,
+                                       const T* d_R_b_x_sd,
+                                       T* d_sign_out,
+                                       T* d_log_abs_out) const;
 
   void eval_jet_batch(CudaContext& ctx,
                       std::size_t batch_size,

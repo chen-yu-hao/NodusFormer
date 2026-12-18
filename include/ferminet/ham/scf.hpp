@@ -46,6 +46,38 @@ void generate_scf_excitations(int n_alpha,
                               std::vector<int>& occ_alpha_out,
                               std::vector<int>& occ_beta_out);
 
+/// Mapping from a multi-state SCF/CISD `ScfSpec` onto `(S, kdet_per_state)` neural orbital targets.
+/// When `multi_det_per_state == true` (true multi-det CISD/CASCI with `net_dets >= 2`), each neural
+/// determinant slot `k` of state `s` matches determinant `det_indices[s * kdet_per_state + k]` scaled
+/// by `orb_scales[...]` with column-0 sign `col0_signs[...]` so `sum_k det(A_{s,k}) ~ sum_m c_{s,m} D_m`.
+/// Otherwise (`kdet_per_state == 1`), each state `s` maps to a distinct dominant determinant
+/// `det_indices[s]` with `orb_scales = 1.0`, `col0_signs = +1.0`.
+struct MultiStatePretrainPlan {
+  std::size_t num_states = 1;
+  std::size_t kdet_per_state = 1;
+  std::vector<std::size_t> det_indices;  ///< `[num_states * kdet_per_state]`
+  std::vector<double> orb_scales;        ///< `[num_states * kdet_per_state]`
+  std::vector<double> col0_signs;        ///< `[num_states * kdet_per_state]`
+  bool multi_det_per_state = false;
+};
+
+/// Construct a linearly independent per-state (or per-state multi-det CISD) orbital pretraining plan.
+MultiStatePretrainPlan build_multistate_pretrain_plan(const ScfSpec& spec,
+                                                      std::size_t target_states,
+                                                      std::size_t net_dets,
+                                                      bool allow_multidet_per_state);
+
+/// Ensure `spec` has multi-state determinants for `target_states >= 2`:
+/// - If `spec.num_dets >= target_states`: preserves user determinants and promotes `num_states = target_states`
+///   with diagonal identity CI weights if `spec.num_states < target_states`.
+/// - If `spec.num_dets < target_states`: expands via ordered spin-preserving single/double excitations
+///   from `mo_coeff_{alpha,beta}` (using `mo_energy_{alpha,beta}` if non-empty).
+ScfSpec prepare_multistate_scf_spec(ScfSpec spec,
+                                    std::size_t target_states,
+                                    const std::vector<double>& mo_energy_alpha = {},
+                                    const std::vector<double>& mo_energy_beta = {},
+                                    std::uint64_t seed = 42);
+
 /// Incremental single-electron Sherman-Morrison state for `ScfWavefunction` (`O(K * N_s)` ratios!).
 class ScfSingleElectronState final : public SingleElectronState {
  public:

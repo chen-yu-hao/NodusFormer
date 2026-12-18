@@ -788,9 +788,12 @@ double compute_pulay_error(core::ConstMatrixView F,
 
 }  // namespace
 
-HartreeFockResult run_hartree_fock(const SystemSpec& sys,
-                                   const AOBasis& basis,
-                                   const HartreeFockOptions& opts) {
+HartreeFockResult run_hartree_fock_impl(const SystemSpec& sys,
+                                        const AOBasis& basis,
+                                        const HartreeFockOptions& opts,
+                                        core::Tensor<double>* hcore_out,
+                                        core::Tensor<double>* eri_out,
+                                        double* e_nuc_out) {
   const std::size_t N = basis.num_ao();
   const std::size_t n_up_orig = static_cast<std::size_t>(sys.nspins[0]);
   const std::size_t n_dn_orig = static_cast<std::size_t>(sys.nspins[1]);
@@ -808,6 +811,9 @@ HartreeFockResult run_hartree_fock(const SystemSpec& sys,
   compute_1e_integrals(sys, flat_shells, N, S, Hcore);
   compute_2e_integrals(flat_shells, N, eri);
   const double e_nuc = potential_nuclear_nuclear_obc(sys);
+  if (hcore_out != nullptr) *hcore_out = Hcore;
+  if (eri_out != nullptr) *eri_out = eri;
+  if (e_nuc_out != nullptr) *e_nuc_out = e_nuc;
 
   // Canonical symmetric orthogonalizer `X = U * diag(s^{-1/2})` retaining `s_k >= 1e-8`
   core::Tensor<double> S_vecs({N, N});
@@ -1092,6 +1098,460 @@ HartreeFockResult run_hartree_fock(const SystemSpec& sys,
   res.spec.mo_coeff_alpha = Ca;
   res.spec.mo_coeff_beta = Cb;
   return res;
+}
+
+namespace {
+
+core::Tensor<double> transform_h1_mo(const core::Tensor<double>& h_ao,
+                                     const core::Tensor<double>& C) {
+  const std::size_t N = C.dim(0);
+  const std::size_t M = C.dim(1);
+  core::Tensor<double> tmp({M, N}, true);
+  core::Tensor<double> out({M, M}, true);
+  core::linalg::gemm(C.matrix_view(), h_ao.matrix_view(), tmp.matrix_view(), 1.0, 0.0,
+                     core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+  core::linalg::gemm(tmp.matrix_view(), C.matrix_view(), out.matrix_view(), 1.0, 0.0,
+                     core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans);
+  return out;
+}
+
+/// 4-index chemist-notation MO ERI transformation `(p q | r s)` for `(C1, C1 | C2, C2)`.
+core::Tensor<double> transform_eri_mo(const core::Tensor<double>& eri_ao,
+                                      const core::Tensor<double>& C1,
+                                      const core::Tensor<double>& C2) {
+  const std::size_t N = C1.dim(0);
+  const std::size_t M1 = C1.dim(1);
+  const std::size_t M2 = C2.dim(1);
+  const std::size_t N2 = N * N;
+  const std::size_t N3 = N2 * N;
+
+  core::Tensor<double> t1({M1, N3}, false);
+  core::linalg::gemm(C1.matrix_view(), core::ConstMatrixView(eri_ao.data(), N, N3),
+                     t1.matrix_view(), 1.0, 0.0,
+                     core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+
+  core::Tensor<double> t2({M1 * M1, N2}, false);
+  for (std::size_t p = 0; p < M1; ++p) {
+    core::linalg::gemm(C1.matrix_view(), core::ConstMatrixView(t1.data() + p * N3, N, N2),
+                       core::MatrixView<double>(t2.data() + p * M1 * N2, M1, N2), 1.0, 0.0,
+                       core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+  }
+
+  core::Tensor<double> t3({M1 * M1 * M2, N}, false);
+  for (std::size_t pq = 0; pq < M1 * M1; ++pq) {
+    core::linalg::gemm(C2.matrix_view(), core::ConstMatrixView(t2.data() + pq * N2, N, N),
+                       core::MatrixView<double>(t3.data() + pq * M2 * N, M2, N), 1.0, 0.0,
+                       core::linalg::Transpose::kTrans, core::linalg::Transpose::kNoTrans);
+  }
+
+  core::Tensor<double> out({M1, M1, M2, M2}, false);
+  core::linalg::gemm(t3.matrix_view(), C2.matrix_view(),
+                     core::MatrixView<double>(out.data(), M1 * M1 * M2, M2), 1.0, 0.0,
+                     core::linalg::Transpose::kNoTrans, core::linalg::Transpose::kNoTrans);
+  return out;
+}
+
+struct SpinDiffInfo {
+  int count = 0;
+  int rem_orb[2] = {0, 0};
+  int rem_pos[2] = {0, 0};
+  int add_orb[2] = {0, 0};
+  int add_pos[2] = {0, 0};
+};
+
+/// Compare two sorted occupation lists `a` and `b` of equal length (early-exit if `diff > 2`).
+SpinDiffInfo diff_sorted_occ(const std::vector<int>& a, const std::vector<int>& b) noexcept {
+  SpinDiffInfo d{};
+  const std::size_t n = a.size();
+  std::size_t ia = 0, ib = 0;
+  int n_rem = 0, n_add = 0;
+  while (ia < n && ib < n) {
+    if (a[ia] == b[ib]) {
+      ++ia;
+      ++ib;
+    } else if (a[ia] < b[ib]) {
+      if (n_rem < 2) {
+        d.rem_orb[n_rem] = a[ia];
+        d.rem_pos[n_rem] = static_cast<int>(ia);
+      }
+      ++n_rem;
+      ++ia;
+    } else {
+      if (n_add < 2) {
+        d.add_orb[n_add] = b[ib];
+        d.add_pos[n_add] = static_cast<int>(ib);
+      }
+      ++n_add;
+      ++ib;
+    }
+    if (n_rem > 2 || n_add > 2) {
+      d.count = 3;
+      return d;
+    }
+  }
+  while (ia < n) {
+    if (n_rem < 2) {
+      d.rem_orb[n_rem] = a[ia];
+      d.rem_pos[n_rem] = static_cast<int>(ia);
+    }
+    ++n_rem;
+    ++ia;
+    if (n_rem > 2) {
+      d.count = 3;
+      return d;
+    }
+  }
+  while (ib < n) {
+    if (n_add < 2) {
+      d.add_orb[n_add] = b[ib];
+      d.add_pos[n_add] = static_cast<int>(ib);
+    }
+    ++n_add;
+    ++ib;
+    if (n_add > 2) {
+      d.count = 3;
+      return d;
+    }
+  }
+  d.count = n_rem;  // Equal-length lists always satisfy `n_rem == n_add`.
+  return d;
+}
+
+double slater_condon_element(const std::vector<int>& a_i,
+                             const std::vector<int>& b_i,
+                             const std::vector<int>& a_j,
+                             const std::vector<int>& b_j,
+                             const core::Tensor<double>& h_a,
+                             const core::Tensor<double>& h_b,
+                             const core::Tensor<double>& g_aa,
+                             const core::Tensor<double>& g_bb,
+                             const core::Tensor<double>& g_ab) noexcept {
+  const SpinDiffInfo da = diff_sorted_occ(a_i, a_j);
+  if (da.count > 2) return 0.0;
+  const SpinDiffInfo db = diff_sorted_occ(b_i, b_j);
+  const int diff = da.count + db.count;
+  if (diff > 2) return 0.0;
+
+  if (diff == 0) {
+    double e = 0.0;
+    for (int i : a_i) e += h_a(static_cast<std::size_t>(i), static_cast<std::size_t>(i));
+    for (int j : b_i) e += h_b(static_cast<std::size_t>(j), static_cast<std::size_t>(j));
+    for (std::size_t idx1 = 0; idx1 < a_i.size(); ++idx1) {
+      const std::size_t p = static_cast<std::size_t>(a_i[idx1]);
+      for (std::size_t idx2 = idx1 + 1; idx2 < a_i.size(); ++idx2) {
+        const std::size_t q = static_cast<std::size_t>(a_i[idx2]);
+        e += g_aa(p, p, q, q) - g_aa(p, q, q, p);
+      }
+    }
+    for (std::size_t idx1 = 0; idx1 < b_i.size(); ++idx1) {
+      const std::size_t p = static_cast<std::size_t>(b_i[idx1]);
+      for (std::size_t idx2 = idx1 + 1; idx2 < b_i.size(); ++idx2) {
+        const std::size_t q = static_cast<std::size_t>(b_i[idx2]);
+        e += g_bb(p, p, q, q) - g_bb(p, q, q, p);
+      }
+    }
+    for (int ia : a_i) {
+      const std::size_t p = static_cast<std::size_t>(ia);
+      for (int ib : b_i) {
+        const std::size_t q = static_cast<std::size_t>(ib);
+        e += g_ab(p, p, q, q);
+      }
+    }
+    return e;
+  }
+
+  if (da.count == 1 && db.count == 0) {
+    const std::size_t p = static_cast<std::size_t>(da.rem_orb[0]);
+    const std::size_t r = static_cast<std::size_t>(da.add_orb[0]);
+    const double sgn = ((da.rem_pos[0] + da.add_pos[0]) & 1) ? -1.0 : 1.0;
+    double val = h_a(p, r);
+    for (std::size_t idx = 0; idx < a_i.size(); ++idx) {
+      if (static_cast<int>(idx) == da.rem_pos[0]) continue;
+      const std::size_t q = static_cast<std::size_t>(a_i[idx]);
+      val += g_aa(p, r, q, q) - g_aa(p, q, q, r);
+    }
+    for (int ib : b_i) {
+      const std::size_t q = static_cast<std::size_t>(ib);
+      val += g_ab(p, r, q, q);
+    }
+    return sgn * val;
+  }
+
+  if (da.count == 0 && db.count == 1) {
+    const std::size_t q = static_cast<std::size_t>(db.rem_orb[0]);
+    const std::size_t s = static_cast<std::size_t>(db.add_orb[0]);
+    const double sgn = ((db.rem_pos[0] + db.add_pos[0]) & 1) ? -1.0 : 1.0;
+    double val = h_b(q, s);
+    for (std::size_t idx = 0; idx < b_i.size(); ++idx) {
+      if (static_cast<int>(idx) == db.rem_pos[0]) continue;
+      const std::size_t t = static_cast<std::size_t>(b_i[idx]);
+      val += g_bb(q, s, t, t) - g_bb(q, t, t, s);
+    }
+    for (int ia : a_i) {
+      const std::size_t t = static_cast<std::size_t>(ia);
+      val += g_ab(t, t, q, s);
+    }
+    return sgn * val;
+  }
+
+  if (da.count == 2 && db.count == 0) {
+    const std::size_t p1 = static_cast<std::size_t>(da.rem_orb[0]);
+    const std::size_t p2 = static_cast<std::size_t>(da.rem_orb[1]);
+    const std::size_t r1 = static_cast<std::size_t>(da.add_orb[0]);
+    const std::size_t r2 = static_cast<std::size_t>(da.add_orb[1]);
+    const int swaps = da.rem_pos[0] + da.rem_pos[1] + da.add_pos[0] + da.add_pos[1];
+    const double sgn = (swaps & 1) ? -1.0 : 1.0;
+    return sgn * (g_aa(p1, r1, p2, r2) - g_aa(p1, r2, p2, r1));
+  }
+
+  if (da.count == 0 && db.count == 2) {
+    const std::size_t q1 = static_cast<std::size_t>(db.rem_orb[0]);
+    const std::size_t q2 = static_cast<std::size_t>(db.rem_orb[1]);
+    const std::size_t s1 = static_cast<std::size_t>(db.add_orb[0]);
+    const std::size_t s2 = static_cast<std::size_t>(db.add_orb[1]);
+    const int swaps = db.rem_pos[0] + db.rem_pos[1] + db.add_pos[0] + db.add_pos[1];
+    const double sgn = (swaps & 1) ? -1.0 : 1.0;
+    return sgn * (g_bb(q1, s1, q2, s2) - g_bb(q1, s2, q2, s1));
+  }
+
+  // `da.count == 1 && db.count == 1`
+  const std::size_t p = static_cast<std::size_t>(da.rem_orb[0]);
+  const std::size_t r = static_cast<std::size_t>(da.add_orb[0]);
+  const std::size_t q = static_cast<std::size_t>(db.rem_orb[0]);
+  const std::size_t s = static_cast<std::size_t>(db.add_orb[0]);
+  const int swaps = da.rem_pos[0] + da.add_pos[0] + db.rem_pos[0] + db.add_pos[0];
+  const double sgn = (swaps & 1) ? -1.0 : 1.0;
+  return sgn * g_ab(p, r, q, s);
+}
+
+}  // namespace
+
+HartreeFockResult run_hartree_fock(const SystemSpec& sys,
+                                   const AOBasis& basis,
+                                   const HartreeFockOptions& opts) {
+  return run_hartree_fock_impl(sys, basis, opts, nullptr, nullptr, nullptr);
+}
+
+CisdResult run_cisd(const SystemSpec& sys,
+                    const AOBasis& basis,
+                    std::size_t num_states,
+                    const CisdOptions& opts) {
+  const std::size_t req_states = std::max<std::size_t>(1, num_states);
+  core::Tensor<double> Hcore, eri;
+  double e_nuc = 0.0;
+  HartreeFockResult hf = run_hartree_fock_impl(sys, basis, opts.hf, &Hcore, &eri, &e_nuc);
+
+  CisdResult out;
+  out.spec = hf.spec;
+  out.hf_energy = hf.energy;
+  out.mo_energy_alpha = hf.mo_energy_alpha;
+  out.mo_energy_beta = hf.mo_energy_beta;
+  out.converged = hf.converged;
+
+  const int na = sys.nspins[0];
+  const int nb = sys.nspins[1];
+  const int nmo_a = static_cast<int>(hf.spec.mo_coeff_alpha.dim(1));
+  const int nmo_b = (!hf.spec.restricted && !hf.spec.mo_coeff_beta.empty())
+                        ? static_cast<int>(hf.spec.mo_coeff_beta.dim(1))
+                        : nmo_a;
+
+  struct DetItem {
+    double mo_sum = 0.0;
+    std::vector<int> oa;
+    std::vector<int> ob;
+  };
+
+  std::vector<int> ref_a(static_cast<std::size_t>(na));
+  std::vector<int> ref_b(static_cast<std::size_t>(nb));
+  for (int i = 0; i < na; ++i) ref_a[static_cast<std::size_t>(i)] = i;
+  for (int j = 0; j < nb; ++j) ref_b[static_cast<std::size_t>(j)] = j;
+
+  auto mo_energy_sum = [&](const std::vector<int>& oa, const std::vector<int>& ob) {
+    double s = 0.0;
+    for (int i : oa) {
+      s += (static_cast<std::size_t>(i) < hf.mo_energy_alpha.size())
+               ? hf.mo_energy_alpha[static_cast<std::size_t>(i)]
+               : static_cast<double>(i);
+    }
+    for (int j : ob) {
+      s += (static_cast<std::size_t>(j) < hf.mo_energy_beta.size())
+               ? hf.mo_energy_beta[static_cast<std::size_t>(j)]
+               : static_cast<double>(j);
+    }
+    return s;
+  };
+
+  std::vector<DetItem> dets;
+  dets.push_back(DetItem{mo_energy_sum(ref_a, ref_b), ref_a, ref_b});
+
+  // Single excitations
+  for (int i = 0; i < na; ++i) {
+    for (int a = na; a < nmo_a; ++a) {
+      auto oa = ref_a;
+      oa[static_cast<std::size_t>(i)] = a;
+      std::sort(oa.begin(), oa.end());
+      dets.push_back(DetItem{mo_energy_sum(oa, ref_b), std::move(oa), ref_b});
+    }
+  }
+  for (int j = 0; j < nb; ++j) {
+    for (int b = nb; b < nmo_b; ++b) {
+      auto ob = ref_b;
+      ob[static_cast<std::size_t>(j)] = b;
+      std::sort(ob.begin(), ob.end());
+      dets.push_back(DetItem{mo_energy_sum(ref_a, ob), ref_a, std::move(ob)});
+    }
+  }
+
+  // Double excitations (ab, aa, bb)
+  if (opts.include_doubles) {
+    for (int i = 0; i < na; ++i) {
+      for (int a = na; a < nmo_a; ++a) {
+        auto oa = ref_a;
+        oa[static_cast<std::size_t>(i)] = a;
+        std::sort(oa.begin(), oa.end());
+        for (int j = 0; j < nb; ++j) {
+          for (int b = nb; b < nmo_b; ++b) {
+            auto ob = ref_b;
+            ob[static_cast<std::size_t>(j)] = b;
+            std::sort(ob.begin(), ob.end());
+            dets.push_back(DetItem{mo_energy_sum(oa, ob), oa, std::move(ob)});
+          }
+        }
+      }
+    }
+    for (int i1 = 0; i1 < na; ++i1) {
+      for (int i2 = i1 + 1; i2 < na; ++i2) {
+        for (int a1 = na; a1 < nmo_a; ++a1) {
+          for (int a2 = a1 + 1; a2 < nmo_a; ++a2) {
+            auto oa = ref_a;
+            oa[static_cast<std::size_t>(i1)] = a1;
+            oa[static_cast<std::size_t>(i2)] = a2;
+            std::sort(oa.begin(), oa.end());
+            dets.push_back(DetItem{mo_energy_sum(oa, ref_b), std::move(oa), ref_b});
+          }
+        }
+      }
+    }
+    for (int j1 = 0; j1 < nb; ++j1) {
+      for (int j2 = j1 + 1; j2 < nb; ++j2) {
+        for (int b1 = nb; b1 < nmo_b; ++b1) {
+          for (int b2 = b1 + 1; b2 < nmo_b; ++b2) {
+            auto ob = ref_b;
+            ob[static_cast<std::size_t>(j1)] = b1;
+            ob[static_cast<std::size_t>(j2)] = b2;
+            std::sort(ob.begin(), ob.end());
+            dets.push_back(DetItem{mo_energy_sum(ref_a, ob), ref_a, std::move(ob)});
+          }
+        }
+      }
+    }
+  }
+
+  // Keep reference determinant first, sort excited determinants by orbital energy sum, and cap to `max_dets`.
+  if (dets.size() > 1) {
+    std::stable_sort(dets.begin() + 1, dets.end(), [](const DetItem& x, const DetItem& y) {
+      return x.mo_sum < y.mo_sum;
+    });
+  }
+  const std::size_t det_cap = std::max(req_states, std::max<std::size_t>(1, opts.max_dets));
+  if (dets.size() > det_cap) {
+    dets.resize(det_cap);
+  }
+
+  const std::size_t K_all = dets.size();
+  const std::size_t S_actual = std::min(req_states, K_all);
+  if (K_all == 1) {
+    out.spec.num_dets = 1;
+    out.spec.num_states = 1;
+    out.spec.occ_alpha = ref_a;
+    out.spec.occ_beta = ref_b;
+    out.spec.ci_weights = {1.0};
+    out.state_energies = {hf.energy};
+    return out;
+  }
+
+  const core::Tensor<double>& Ca = hf.spec.mo_coeff_alpha;
+  const bool same_mo = hf.spec.restricted || hf.spec.mo_coeff_beta.empty();
+  const core::Tensor<double>& Cb = same_mo ? Ca : hf.spec.mo_coeff_beta;
+
+  const core::Tensor<double> h_a = transform_h1_mo(Hcore, Ca);
+  const core::Tensor<double> h_b = same_mo ? h_a : transform_h1_mo(Hcore, Cb);
+  const core::Tensor<double> g_aa = transform_eri_mo(eri, Ca, Ca);
+  const core::Tensor<double> g_bb = same_mo ? g_aa : transform_eri_mo(eri, Cb, Cb);
+  const core::Tensor<double> g_ab = same_mo ? g_aa : transform_eri_mo(eri, Ca, Cb);
+
+  core::Tensor<double> H_ci({K_all, K_all}, true);
+  for (std::size_t i = 0; i < K_all; ++i) {
+    H_ci(i, i) = slater_condon_element(dets[i].oa, dets[i].ob, dets[i].oa, dets[i].ob,
+                                       h_a, h_b, g_aa, g_bb, g_ab) +
+                 e_nuc;
+    for (std::size_t j = i + 1; j < K_all; ++j) {
+      const double hij = slater_condon_element(dets[i].oa, dets[i].ob, dets[j].oa, dets[j].ob,
+                                               h_a, h_b, g_aa, g_bb, g_ab);
+      H_ci(i, j) = hij;
+      H_ci(j, i) = hij;
+    }
+  }
+
+  std::vector<double> eigvals(K_all, 0.0);
+  core::Tensor<double> eigvecs({K_all, K_all}, true);
+  const int info = core::linalg::eigh_symmetric(H_ci.matrix_view(), eigvals.data(),
+                                                eigvecs.matrix_view(), nullptr);
+  if (info != 0) {
+    out.converged = false;
+    return out;
+  }
+
+  // Prune zero-weight determinants across the retained `S_actual` eigenstates for compact GPU/CPU eval.
+  std::vector<std::size_t> kept_idx;
+  kept_idx.reserve(K_all);
+  for (std::size_t k = 0; k < K_all; ++k) {
+    double max_w = 0.0;
+    for (std::size_t s = 0; s < S_actual; ++s) {
+      max_w = std::max(max_w, std::abs(eigvecs(k, s)));
+    }
+    if (max_w >= 1.0e-10) {
+      kept_idx.push_back(k);
+    }
+  }
+  if (kept_idx.size() < S_actual) {
+    kept_idx.clear();
+    for (std::size_t k = 0; k < K_all; ++k) kept_idx.push_back(k);
+  }
+
+  const std::size_t K_kept = kept_idx.size();
+  out.spec.num_dets = K_kept;
+  out.spec.num_states = S_actual;
+  out.spec.occ_alpha.clear();
+  out.spec.occ_beta.clear();
+  out.spec.occ_alpha.reserve(K_kept * static_cast<std::size_t>(na));
+  out.spec.occ_beta.reserve(K_kept * static_cast<std::size_t>(nb));
+  for (std::size_t k : kept_idx) {
+    out.spec.occ_alpha.insert(out.spec.occ_alpha.end(), dets[k].oa.begin(), dets[k].oa.end());
+    out.spec.occ_beta.insert(out.spec.occ_beta.end(), dets[k].ob.begin(), dets[k].ob.end());
+  }
+
+  out.spec.ci_weights.assign(S_actual * K_kept, 0.0);
+  out.state_energies.assign(eigvals.begin(), eigvals.begin() + static_cast<std::ptrdiff_t>(S_actual));
+  for (std::size_t s = 0; s < S_actual; ++s) {
+    double norm_sq = 0.0;
+    double lead_val = 1.0;
+    double lead_abs = -1.0;
+    for (std::size_t j = 0; j < K_kept; ++j) {
+      const double c = eigvecs(kept_idx[j], s);
+      norm_sq += c * c;
+      if (std::abs(c) > lead_abs) {
+        lead_abs = std::abs(c);
+        lead_val = c;
+      }
+    }
+    const double inv_n = (norm_sq > 0.0) ? (1.0 / std::sqrt(norm_sq)) : 1.0;
+    const double sgn = (lead_val < 0.0) ? -1.0 : 1.0;
+    for (std::size_t j = 0; j < K_kept; ++j) {
+      out.spec.ci_weights[s * K_kept + j] = eigvecs(kept_idx[j], s) * inv_n * sgn;
+    }
+  }
+  return out;
 }
 
 }  // namespace ferminet::ham

@@ -1140,9 +1140,10 @@ void GpuTrainer<T>::build_optimizer() {
       (cfg_.system.states < 2) &&
       (opt_type_ == "ekspring" || opt_type_ == "res" || opt_type_ == "proximal_ekspring" ||
        opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring") &&
-      (resolved_ec.adaptive_fs_tr ||
+      (resolved_ec.adaptive_fs_tr || resolved_ec.use_oos_trust_region ||
        (resolved_ec.use_geodesic &&
         (resolved_ec.geodesic_self_curvature || resolved_ec.geodesic_compare_tangent ||
+         resolved_ec.geodesic_full_batch_vjp ||
          resolved_ec.geodesic_guard.min_ess > 0.0 ||
          resolved_ec.geodesic_guard.max_defect > 0.0)));
   const auto& r2cfg = oc.round2;
@@ -1270,9 +1271,13 @@ void GpuTrainer<T>::build_optimizer() {
       throw std::invalid_argument(
           "GpuTrainer: RES/EK-SPRING targets real scalar wavefunctions; use kfac, spring, adam, or lamb for 2c spinors");
     }
-    if (anchor_eval_ || maxmin_eval_ || overlap_eval_) {
+    if (maxmin_eval_ || overlap_eval_) {
       throw std::invalid_argument(
-          "GpuTrainer: RES/EK-SPRING supports objective='vmc' without basis_anchor/maxmin/point-group symmetry; use kfac, adam, or lamb");
+          "GpuTrainer: RES/EK-SPRING supports single-state 'vmc' and 'basis_anchor' (not maxmin/vmc_overlap); use kfac, adam, or lamb");
+    }
+    if (anchor_eval_ && want_lifecycle) {
+      throw std::invalid_argument(
+          "GpuTrainer: lifecycle_ekspring targets ground-state VMC only; use optim.optimizer='res' or 'ekspring' with basis_anchor");
     }
     d_grad_.resize(P, true, ctx_.stream());
     kfac_stats_.init(blocks);
@@ -1408,7 +1413,8 @@ void GpuTrainer<T>::initialize() {
 
 #ifdef FERMINET_CUDA_TRAIN_HAS_HF
   const bool is_so_ecp = (lower(cfg_.system.relativistic.hamiltonian) == "so_ecp");
-  if (lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
+  const std::string pre_method_lc = lower(cfg_.pretrain.method);
+  if ((pre_method_lc == "hf" || pre_method_lc == "cisd") && !sys_.pbc.enabled &&
       cfg_.system.ecp.empty() && !cfg_.system.gen_ecp.enabled &&
       !cfg_.system.pseudo_hamiltonian.enabled && !is_so_ecp &&
       custom_ecp_specs_.empty() && pp_per_element_.empty()) {
@@ -1449,23 +1455,76 @@ void GpuTrainer<T>::initialize() {
     } else if (!spinor_wf_ && !has_scf_spec_) {
       try {
         const ham::AOBasis basis = ham::AOBasis::sto3g(sys_);
-        ham::HartreeFockResult hf = ham::run_hartree_fock(sys_, basis);
-        if (hf.converged) {
-          scf_spec_ = std::move(hf.spec);
-          has_scf_spec_ = true;
-          if (opts_.verbose) {
-            std::printf("[gpu_trainer] Hartree-Fock (STO-3G) E = %.8f Ha\n", hf.energy);
+        const std::string pre_m = lower(cfg_.pretrain.method);
+        if (cfg_.system.states >= 2 && (pre_m == "cisd" || basis.num_ao() <= 24)) {
+          ham::CisdResult cisd = ham::run_cisd(sys_, basis, num_states_);
+          if (cisd.converged) {
+            scf_spec_ = std::move(cisd.spec);
+            has_scf_spec_ = true;
+            if (opts_.verbose) {
+              std::printf("[gpu_trainer] CISD (STO-3G, S=%zu, K=%zu) E =",
+                          scf_spec_.num_states, scf_spec_.num_dets);
+              for (double es : cisd.state_energies) std::printf(" %.6f", es);
+              std::printf(" Ha\n");
+            }
+          }
+        } else {
+          ham::HartreeFockResult hf = ham::run_hartree_fock(sys_, basis);
+          if (hf.converged) {
+            scf_spec_ = (cfg_.system.states >= 2)
+                            ? ham::prepare_multistate_scf_spec(
+                                  std::move(hf.spec), num_states_, hf.mo_energy_alpha,
+                                  hf.mo_energy_beta, opts_.seed)
+                            : std::move(hf.spec);
+            has_scf_spec_ = true;
+            if (opts_.verbose) {
+              std::printf("[gpu_trainer] Hartree-Fock (STO-3G) E = %.8f Ha\n", hf.energy);
+            }
           }
         }
       } catch (const std::exception& e) {
         if (opts_.verbose) {
-          std::printf("[gpu_trainer] Hartree-Fock unavailable: %s\n", e.what());
+          std::printf("[gpu_trainer] Hartree-Fock/CISD unavailable: %s\n", e.what());
         }
       }
     }
   }
 #endif
   if (has_scf_spec_ && !spinor_wf_) {
+    if (cfg_.system.states >= 2) {
+      const std::string pre_m = lower(cfg_.pretrain.method);
+      if (scf_spec_.num_dets < num_states_) {
+        bool upgraded_cisd = false;
+#ifdef FERMINET_CUDA_TRAIN_HAS_HF
+        if (pre_m == "cisd" && !sys_.pbc.enabled && scf_spec_.basis.num_ao() > 0 &&
+            scf_spec_.basis.num_ao() <= 24 && cfg_.system.ecp.empty() &&
+            !cfg_.system.gen_ecp.enabled && !cfg_.system.pseudo_hamiltonian.enabled &&
+            custom_ecp_specs_.empty() && pp_per_element_.empty()) {
+          try {
+            ham::CisdResult cisd = ham::run_cisd(sys_, scf_spec_.basis, num_states_);
+            if (cisd.converged && cisd.spec.num_dets >= num_states_) {
+              scf_spec_ = std::move(cisd.spec);
+              upgraded_cisd = true;
+              if (opts_.verbose) {
+                std::printf("[gpu_trainer] CISD (custom basis, S=%zu, K=%zu) E =",
+                            scf_spec_.num_states, scf_spec_.num_dets);
+                for (double es : cisd.state_energies) std::printf(" %.6f", es);
+                std::printf(" Ha\n");
+              }
+            }
+          } catch (const std::exception&) {
+          }
+        }
+#endif
+        if (!upgraded_cisd) {
+          scf_spec_ = ham::prepare_multistate_scf_spec(std::move(scf_spec_), num_states_, {}, {},
+                                                       opts_.seed);
+        }
+      } else if (scf_spec_.num_states < num_states_) {
+        scf_spec_ = ham::prepare_multistate_scf_spec(std::move(scf_spec_), num_states_, {}, {},
+                                                     opts_.seed);
+      }
+    }
     scf_target_ = std::make_unique<GpuScfTarget<T>>(scf_spec_);
   }
   if (has_ghf_spec_ && spinor_wf_) {
@@ -1587,7 +1646,8 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
     return hist;
   }
 
-  if (lower(cfg_.pretrain.method) != "hf") return hist;
+  const std::string pre_m_lc = lower(cfg_.pretrain.method);
+  if (pre_m_lc != "hf" && pre_m_lc != "cisd") return hist;
 
   // VRAM 2-Component Spinor GHF Orbital-MSE Pretraining:
   if (spinor_wf_) {
@@ -1663,8 +1723,162 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
     return hist;
   }
 
-  if (!scf_target_ || cfg_.system.states >= 2) {
-    if (opts_.verbose) std::printf("[gpu_trainer] pretrain skipped: no single-state SCF reference\n");
+  if (!scf_target_) {
+    if (opts_.verbose) std::printf("[gpu_trainer] pretrain skipped: no SCF/CISD reference\n");
+    return hist;
+  }
+
+  // Multi-state SCF / CISD pretraining (`system.states >= 2`, NES-VMC & `vmc_overlap`):
+  if (cfg_.system.states >= 2) {
+    const std::size_t S = num_states_;
+    if (scf_target_->num_dets() < S) {
+      if (opts_.verbose) {
+        std::printf(
+            "[gpu_trainer] multi-state pretrain skipped: SCF/CISD reference has only %zu "
+            "determinant(s) for states=%zu (provide a larger PySCF basis/CISD via set_scf)\n",
+            scf_target_->num_dets(), S);
+      }
+      return hist;
+    }
+
+    const auto t0 = Clock::now();
+    const std::size_t B = cfg_.batch_size;
+    const std::size_t D1 = sys_.coord_dim();
+    const std::size_t D = sample_coord_dim_;
+    const std::size_t P = base_wf_->num_params();
+    const std::size_t na = sys_.n_alpha();
+    const std::size_t nb = sys_.n_beta();
+
+    auto* gnf_base = dynamic_cast<GpuNodusFormer<T>*>(base_wf_.get());
+    const ham::MultiStatePretrainPlan plan = ham::build_multistate_pretrain_plan(
+        scf_target_->spec(), S, base_wf_->determinants(), gnf_base != nullptr);
+    const std::size_t M_slots = plan.det_indices.size();
+
+    DeviceBuffer<T> d_R_c(B * D1);
+    DeviceBuffer<T> d_ta(na > 0 ? B * M_slots * na * na : 0);
+    DeviceBuffer<T> d_tb(nb > 0 ? B * M_slots * nb * nb : 0);
+    DeviceBuffer<T> d_pgrad(P, true, ctx_.stream());
+    DeviceBuffer<T> d_pgrad_c(P, true, ctx_.stream());
+
+    const std::string pre_opt_name = lower(cfg_.pretrain.optimizer);
+    const bool use_pre_lamb = (pre_opt_name == "lamb");
+    const double pre_lr = (cfg_.pretrain.lr > 0.0) ? cfg_.pretrain.lr : 3.0e-4;
+    ferminet::opt::AdamConfig pre_acfg;
+    pre_acfg.lr = {pre_lr, 0.0, 1.0};
+    pre_acfg.b1 = 0.9;
+    pre_acfg.b2 = 0.999;
+    pre_acfg.eps = 1e-8;
+    opt::GpuAdamOptimizer<T> pre_adam(pre_acfg, P, 0.0);
+    ferminet::opt::LambConfig pre_lcfg;
+    pre_lcfg.lr = {pre_lr, 0.0, 1.0};
+    pre_lcfg.b1 = 0.9;
+    pre_lcfg.b2 = 0.999;
+    pre_lcfg.eps = 1e-7;
+    opt::GpuLambOptimizer<T> pre_lamb(pre_lcfg, base_wf_->param_blocks(), P);
+    if (use_pre_lamb) {
+      pre_lamb.init(ctx_, P);
+    } else {
+      pre_adam.init(ctx_, P);
+    }
+
+    GpuSamplerOptions pre_sopts;
+    pre_sopts.sampler.kernel = vmc::SamplerKernel::kRwmh;
+    pre_sopts.sampler.steps = 1;
+    pre_sopts.sampler.blocks = 1;
+    pre_sopts.sampler.scale.use_nuclear_scale = false;
+    pre_sopts.sampler.adapt_mode = vmc::AdaptMode::kNone;
+    GpuSampler<T> pre_sampler(wf_->system(), pre_sopts);
+    GpuSamplerState<T> pre_sstate;
+    pre_sstate.init(B, D, 0.02, 0.0, 0.5);
+
+    const double scf_frac = std::clamp(cfg_.pretrain.scf_fraction, 0.0, 1.0);
+    const GpuScfTarget<T>* scf_ptr = scf_target_.get();
+    const GpuWavefunction<T>* wf_ptr = wf_.get();
+    const bool scf_has_s_states = (scf_ptr->num_states() >= S);
+
+    GpuLogPsiBatchFn<T> pre_log_psi_fn =
+        [wf_ptr, scf_ptr, scf_frac, S, scf_has_s_states](
+            CudaContext& c, std::size_t b_cnt, const T* d_r, T* d_s, T* d_la) {
+          if (scf_frac <= 0.0 || !scf_has_s_states) {
+            wf_ptr->eval_log_psi_batch(c, b_cnt, d_r, d_s, d_la);
+            return;
+          }
+          if (scf_frac >= 1.0) {
+            scf_ptr->eval_total_ansatz_log_psi_batch(c, b_cnt, S, d_r, d_s, d_la);
+            return;
+          }
+          DeviceArenaScope scope(c.arena());
+          T* nn_s = c.arena().alloc<T>(b_cnt);
+          T* nn_l = c.arena().alloc<T>(b_cnt);
+          T* sc_s = c.arena().alloc<T>(b_cnt);
+          T* sc_l = c.arena().alloc<T>(b_cnt);
+          wf_ptr->eval_log_psi_batch(c, b_cnt, d_r, nn_s, nn_l);
+          scf_ptr->eval_total_ansatz_log_psi_batch(c, b_cnt, S, d_r, sc_s, sc_l);
+          detail::blend_pretrain_log_psi_cuda<T>(c, b_cnt, scf_frac, nn_s, nn_l, sc_s, sc_l, d_s,
+                                                 d_la);
+        };
+
+    const int every = std::max(1, iters / 10);
+    hist.losses.reserve(static_cast<std::size_t>(iters));
+    hist.pmoves.reserve(static_cast<std::size_t>(iters));
+    const double inv_s = 1.0 / static_cast<double>(S);
+
+    for (int step_i = 0; step_i < iters; ++step_i) {
+      if (P > 0) {
+        FERMINET_CUDA_CHECK(cudaMemsetAsync(d_pgrad.data(), 0, P * sizeof(T), ctx_.stream()));
+      }
+      double loss = 0.0;
+      for (std::size_t c = 0; c < S; ++c) {
+        slice_replica_coords_cuda<T>(ctx_, B, S, D1, c, d_R_.data(), d_R_c.data());
+        scf_target_->eval_planned_target_matrices_batch(
+            ctx_, B, d_R_c.data(), plan, na > 0 ? d_ta.data() : nullptr,
+            nb > 0 ? d_tb.data() : nullptr);
+        double loss_c = 0.0;
+        if (plan.multi_det_per_state && gnf_base != nullptr) {
+          loss_c = gnf_base->eval_orbitals_mse_grad_multidet_batch(
+              ctx_, B, d_R_c.data(), plan.kdet_per_state,
+              na > 0 ? d_ta.data() : nullptr, nb > 0 ? d_tb.data() : nullptr, d_pgrad_c.data());
+        } else {
+          loss_c = base_wf_->eval_orbitals_mse_grad_batch(
+              ctx_, B, d_R_c.data(), na > 0 ? d_ta.data() : nullptr,
+              nb > 0 ? d_tb.data() : nullptr, d_pgrad_c.data());
+        }
+        loss += loss_c * inv_s;
+        if (P > 0) {
+          blas::axpy<T>(ctx_, P, static_cast<T>(inv_s), d_pgrad_c.data(), d_pgrad.data());
+        }
+      }
+      if (use_pre_lamb) {
+        pre_lamb.step(ctx_, base_wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
+      } else {
+        pre_adam.step(ctx_, base_wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
+      }
+
+      pre_sstate.invalidate_cache();
+      const vmc::SamplerDiagnostics diag =
+          pre_sampler.step(ctx_, B, d_R_.data(), pre_sstate, pre_log_psi_fn, GpuJetBatchFn<T>{},
+                           opts_.seed + 77ULL, static_cast<std::uint64_t>(step_i),
+                           /*should_adapt=*/false, /*reuse_cached_psi=*/false);
+
+      hist.losses.push_back(loss);
+      hist.pmoves.push_back(diag.pmove);
+      if (opts_.verbose && (step_i % every == 0 || step_i == iters - 1)) {
+        std::printf("[gpu_pretrain] iter %5d | multi-state (S=%zu%s) orbital MSE = %.6e | pmove = %.3f\n",
+                    step_i, S, plan.multi_det_per_state ? ", CISD-multidet" : "", loss, diag.pmove);
+      }
+    }
+
+    if (spring_) spring_->init(ctx_, P, wf_->d_params());
+    if (kspring_) kspring_->init(ctx_, P, wf_->d_params());
+    if (ekspring_) ekspring_->init(ctx_, P, wf_->d_params());
+    sampler_state_.invalidate_cache();
+    ctx_.synchronize();
+
+    if (opts_.verbose) {
+      std::printf("[gpu_trainer] multi-state pretrain (S=%zu, %s, %d iters) done in %.2f s\n",
+                  S, plan.multi_det_per_state ? "CISD-multidet" : "SCF/CISD", iters,
+                  ms_since(t0) / 1e3);
+    }
     return hist;
   }
 
@@ -2175,6 +2389,7 @@ void GpuTrainer<T>::rollback_to_good_snapshot(const char* reason) {
     ema_params_.clear();
   }
   reset_optimizer_velocity();
+  if (ekspring_) ekspring_->flush_history();
   sampler_state_.invalidate_cache();
   sampler_state_.momentum_valid = false;
   sampler_state_.has_prev_log_psi = false;
@@ -2550,9 +2765,13 @@ train::TrainStepStats GpuTrainer<T>::step() {
       }
     };
 
-    const bool want_grad = (opt_type_ == "adam" || opt_type_ == "lamb" || opt_type_ == "kfac");
+    const bool want_grad =
+        (opt_type_ == "adam" || opt_type_ == "lamb" || opt_type_ == "kfac" || ekspring_ != nullptr);
     const bool need_kfac_cov =
-        (opt_type_ == "kfac") && (kfac_->step_count() % std::max(1, kfac_->config().cov_update_every) == 0);
+        (kfac_ && (kfac_->step_count() % std::max(1, kfac_->config().cov_update_every) == 0)) ||
+        (ekspring_ && !ekspring_->config().centered_marginal_kfac &&
+         (ekspring_->config().should_update_cov(ekspring_->step_count()) ||
+          !ekspring_->curvature().eigenbases_ready()));
 
     // Save initial snapshot for `reset_if_nan` / symmetry `rollback_interval` when enabled:
     const bool use_rollback =
@@ -2585,9 +2804,10 @@ train::TrainStepStats GpuTrainer<T>::step() {
         st.energy_time_ms = energy_ms;
         st.update_time_ms = ms_since(t_u0);
       } else if (anchor_eval_) {
+        T* log_abs_ptr = (d_log_abs_.size() >= B) ? d_log_abs_.data() : nullptr;
         const auto aux = anchor_eval_->evaluate(
             ctx_, *wf_, *ham_, B, d_R_.data(), opts_.seed, step_idx, d_E_L_.data(),
-            grad_ptr, kstats_ptr);
+            grad_ptr, kstats_ptr, log_abs_ptr);
         const double energy_ms = ms_since(t_e0);
         const auto t_u0 = Clock::now();
 
@@ -2603,6 +2823,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
         if ((bad_step && cfg_.optim.reset_if_nan && has_good_snapshot_) ||
             (symm_violated && has_good_snapshot_)) {
           rollback_to_good_snapshot(symm_violated ? "symmetry violation" : "non-finite excited loss");
+          rolled_back = true;
           ctx_.synchronize();
         } else {
           if (use_rollback && !bad_step && P > 0 &&
@@ -2610,7 +2831,234 @@ train::TrainStepStats GpuTrainer<T>::step() {
                (t_ % cfg_.optim.symmetry.rollback_interval == 0))) {
             save_good_snapshot();
           }
-          apply_grad_step(aux.loss, aux.variance, need_kfac_cov, st);
+          if (ekspring_) {
+            const auto& ecfg = ekspring_->config();
+            const std::size_t r = std::min<std::size_t>(B, std::max<std::size_t>(1, ecfg.subsample_size));
+            const std::uint64_t base_seed = opts_.seed + static_cast<std::uint64_t>(step_idx);
+            std::size_t r_oos = 0;
+            const T* d_sub_R_eval = d_R_.data();
+
+            if (r < B) {
+              std::vector<std::size_t> sub_idx(r);
+              if (ecfg.subsample_mode == ferminet::opt::SubsampleMode::JitteredStratified) {
+                core::PCG64 sub_rng = core::PCG64::for_walker(
+                    base_seed, static_cast<std::uint64_t>(ekspring_->step_count()), 0xE459ULL);
+                for (std::size_t i = 0; i < r; ++i) {
+                  const std::size_t s0 = (i * B) / r;
+                  const std::size_t s1 = std::max(s0 + 1, ((i + 1) * B) / r);
+                  sub_idx[i] = s0 + static_cast<std::size_t>(sub_rng.bounded_u64(s1 - s0));
+                }
+              } else {
+                const std::size_t offset = (static_cast<std::size_t>(ekspring_->step_count()) * r) % B;
+                for (std::size_t i = 0; i < r; ++i) sub_idx[i] = (offset + i) % B;
+              }
+
+              std::vector<std::size_t> oos_idx;
+              if ((ecfg.use_oos_trust_region || ecfg.geodesic_oos_guard) && B > r) {
+                const std::size_t oos_target =
+                    (ecfg.oos_subsample_size > 0) ? ecfg.oos_subsample_size : r;
+                r_oos = std::min(oos_target, B - r);
+                oos_idx.reserve(r_oos);
+                if (ecfg.subsample_mode == ferminet::opt::SubsampleMode::JitteredStratified &&
+                    r_oos == r && B >= 2 * r) {
+                  core::PCG64 oos_rng = core::PCG64::for_walker(
+                      base_seed, static_cast<std::uint64_t>(ekspring_->step_count()), 0x005F5ULL);
+                  for (std::size_t i = 0; i < r; ++i) {
+                    const std::size_t s0 = (i * B) / r;
+                    const std::size_t s1 = std::max(s0 + 1, ((i + 1) * B) / r);
+                    const std::size_t len = s1 - s0;
+                    const std::size_t j1 = sub_idx[i] - s0;
+                    const std::size_t shift =
+                        (len > 1) ? (1 + static_cast<std::size_t>(oos_rng.bounded_u64(len - 1))) : 0;
+                    oos_idx.push_back(s0 + ((j1 + shift) % len));
+                  }
+                } else if (ecfg.subsample_mode == ferminet::opt::SubsampleMode::Contiguous &&
+                           B >= r + r_oos) {
+                  const std::size_t offset =
+                      ((static_cast<std::size_t>(ekspring_->step_count()) * r) + r) % B;
+                  for (std::size_t i = 0; i < r_oos; ++i) oos_idx.push_back((offset + i) % B);
+                } else {
+                  std::vector<std::uint8_t> is_sub(B, 0);
+                  for (std::size_t w : sub_idx) is_sub[w] = 1;
+                  std::vector<std::size_t> comp;
+                  comp.reserve(B - r);
+                  for (std::size_t w = 0; w < B; ++w) {
+                    if (!is_sub[w]) comp.push_back(w);
+                  }
+                  if (r_oos == comp.size()) {
+                    oos_idx = std::move(comp);
+                  } else {
+                    core::PCG64 oos_rng = core::PCG64::for_walker(
+                        base_seed, static_cast<std::uint64_t>(ekspring_->step_count()), 0x005F5ULL);
+                    for (std::size_t i = 0; i < r_oos; ++i) {
+                      const std::size_t s0 = (i * comp.size()) / r_oos;
+                      const std::size_t s1 = std::max(s0 + 1, ((i + 1) * comp.size()) / r_oos);
+                      oos_idx.push_back(
+                          comp[s0 + static_cast<std::size_t>(oos_rng.bounded_u64(s1 - s0))]);
+                    }
+                  }
+                }
+              }
+
+              const std::size_t idx_need = r + r_oos;
+              if (h_idx_pinned_.size() < idx_need) h_idx_pinned_.resize(idx_need);
+              std::size_t* h_stage = h_idx_pinned_.data();
+              std::copy(sub_idx.begin(), sub_idx.end(), h_stage);
+              if (r_oos > 0) std::copy(oos_idx.begin(), oos_idx.end(), h_stage + r);
+
+              d_sub_idx_.upload(h_stage, r, ctx_.stream());
+              detail::gather_walker_rows_cuda<T>(ctx_, r, D, d_R_.data(), d_sub_idx_.data(),
+                                                 d_sub_R_.data());
+              d_sub_R_eval = d_sub_R_.data();
+
+              if (r_oos > 0) {
+                if (d_oos_idx_.size() < r_oos) d_oos_idx_.resize(r_oos, false, ctx_.stream());
+                if (d_oos_R_.size() < r_oos * D) d_oos_R_.resize(r_oos * D, false, ctx_.stream());
+                d_oos_idx_.upload(h_stage + r, r_oos, ctx_.stream());
+                detail::gather_walker_rows_cuda<T>(ctx_, r_oos, D, d_R_.data(), d_oos_idx_.data(),
+                                                   d_oos_R_.data());
+              }
+            }
+
+            // Pure live-walker score matrix `d_sub_O_` [r, P] (unpolluted by anchor cache or symmetry ops):
+            wf_->eval_param_grad_batch(ctx_, r, d_sub_R_eval, nullptr, nullptr, d_sub_O_.data());
+
+            const auto kfac_inputs = need_kfac_cov ? make_kfac_inputs<T>(kfac_stats_)
+                                                   : std::vector<opt::GpuKfacBlockInput<T>>{};
+            GpuWavefunction<T>* wf_mut = wf_.get();
+            auto make_multi_log_psi_fn =
+                [wf_mut, P](const T* d_R_eval, std::size_t n_eval) -> opt::GpuLogPsiMultiParamsFn<T> {
+              return [wf_mut, d_R_eval, n_eval, P](CudaContext& c, std::size_t num_pts,
+                                                   const T* const* d_params_list,
+                                                   T* const* d_log_abs_list) {
+                if (num_pts == 0) return;
+                DeviceArenaScope scope(c.arena());
+                T* d_sign_tmp = c.arena().alloc<T>(n_eval);
+                T* d_wf_p = wf_mut->d_params();
+                bool any_diff = false;
+                for (std::size_t k = 0; k < num_pts; ++k) {
+                  if (d_params_list[k] != d_wf_p) {
+                    any_diff = true;
+                    break;
+                  }
+                }
+                T* d_saved = nullptr;
+                if (any_diff) {
+                  d_saved = c.arena().alloc<T>(P);
+                  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_saved, d_wf_p, P * sizeof(T),
+                                                      cudaMemcpyDeviceToDevice, c.stream()));
+                }
+                struct RestoreGuard {
+                  T* dst = nullptr;
+                  const T* src = nullptr;
+                  std::size_t bytes = 0;
+                  cudaStream_t stream = nullptr;
+                  bool active = false;
+                  ~RestoreGuard() noexcept {
+                    if (active && dst != nullptr && src != nullptr && bytes > 0) {
+                      (void)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
+                    }
+                  }
+                } guard{d_wf_p, d_saved, P * sizeof(T), c.stream(), any_diff};
+                for (std::size_t k = 0; k < num_pts; ++k) {
+                  if (d_params_list[k] != d_wf_p) {
+                    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_params_list[k], P * sizeof(T),
+                                                        cudaMemcpyDeviceToDevice, c.stream()));
+                  } else if (any_diff && k > 0) {
+                    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_saved, P * sizeof(T),
+                                                        cudaMemcpyDeviceToDevice, c.stream()));
+                  }
+                  wf_mut->eval_log_psi_batch(c, n_eval, d_R_eval, d_sign_tmp, d_log_abs_list[k]);
+                }
+                if (any_diff) {
+                  guard.active = false;
+                  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_wf_p, d_saved, P * sizeof(T),
+                                                      cudaMemcpyDeviceToDevice, c.stream()));
+                }
+              };
+            };
+
+            DeviceArenaScope hooks_scope(ctx_.arena());
+            opt::EkSpringStepHooks<T> hooks{};
+            const bool has_log_abs = (log_abs_ptr != nullptr);
+            if (r_oos > 0) {
+              hooks.oos_multi_fn = make_multi_log_psi_fn(d_oos_R_.data(), r_oos);
+              if (has_log_abs && (ecfg.use_oos_trust_region || ecfg.geodesic_oos_guard ||
+                                  ecfg.adaptive_fs_tr)) {
+                T* d_lp_oos0 = ctx_.arena().alloc<T>(r_oos);
+                detail::gather_walker_rows_cuda<T>(ctx_, r_oos, 1, log_abs_ptr, d_oos_idx_.data(),
+                                                   d_lp_oos0);
+                hooks.d_log_abs_oos0 = d_lp_oos0;
+              }
+            }
+            const std::int64_t min_geo_step =
+                ecfg.geodesic_self_curvature ? std::max<std::int64_t>(ecfg.geodesic_warmup_steps, 0)
+                                             : std::max<std::int64_t>(ecfg.geodesic_warmup_steps, 1);
+            const bool geo_active = ecfg.use_geodesic && (ekspring_->step_count() >= min_geo_step);
+            if (geo_active || ecfg.adaptive_fs_tr) {
+              hooks.sub_multi_fn = make_multi_log_psi_fn(d_sub_R_eval, r);
+              if (has_log_abs) {
+                if (r >= B) {
+                  hooks.d_log_abs_sub0 = log_abs_ptr;
+                } else {
+                  T* d_lp_sub0 = ctx_.arena().alloc<T>(r);
+                  detail::gather_walker_rows_cuda<T>(ctx_, r, 1, log_abs_ptr, d_sub_idx_.data(),
+                                                     d_lp_sub0);
+                  hooks.d_log_abs_sub0 = d_lp_sub0;
+                }
+              }
+            }
+            if (geo_active && ecfg.geodesic_full_batch_vjp && B > 0) {
+              const std::size_t b_geo =
+                  (ecfg.geodesic_vjp_batch_size > 0)
+                      ? std::min<std::size_t>(B, ecfg.geodesic_vjp_batch_size)
+                      : B;
+              hooks.geo_vjp_walkers = b_geo;
+              hooks.d_log_abs_geo0 = has_log_abs ? log_abs_ptr : nullptr;
+              hooks.geo_vjp_multi_fn = make_multi_log_psi_fn(d_R_.data(), b_geo);
+              const T* d_R_ptr = d_R_.data();
+              hooks.geo_vjp_grad_fn = [wf_mut, d_R_ptr, b_geo](CudaContext& c, const T* d_w,
+                                                               T* d_g_out) {
+                wf_mut->eval_param_grad_batch(c, b_geo, d_R_ptr, d_w, d_g_out);
+              };
+            }
+
+            auto scores = d_sub_O_.matrix_view(r, P);
+            const auto reuse_env = []() -> int {
+              const char* v = std::getenv("FERMINET_EKSPRING_REUSE_SCORES");
+              if (!v || !*v) return -1;
+              return std::atoi(v);
+            }();
+            bool want_reuse_scores = (reuse_env > 0);
+            if (reuse_env < 0) {
+              const std::size_t score_bytes = r * P * sizeof(T);
+              const std::size_t avail_vram =
+                  ctx_.free_and_total_vram().first + ctx_.arena().reusable_bytes();
+              want_reuse_scores = (score_bytes > 0) && (avail_vram < 3ULL * score_bytes);
+            }
+            if (want_reuse_scores) hooks.reusable_subsample_scores = scores;
+
+            if (opt_type_ == "adam_ekspring") {
+              st.opt = ekspring_->step_progressive_adam(
+                  ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B, aux.loss,
+                  aux.variance, cfg_.optim.adam_ekspring, /*skip_eigen_refresh=*/false, r_oos,
+                  opt::GpuLogPsiAtParamsFn<T>{}, hooks);
+            } else {
+              st.opt = ekspring_->step_from_subsample(
+                  ctx_, wf_->d_params(), d_grad_.data(), scores, kfac_inputs, B, aux.loss,
+                  aux.variance, /*skip_eigen_refresh=*/false, /*d_O_oos_r_x_p=*/{}, r_oos,
+                  opt::GpuLogPsiAtParamsFn<T>{}, opt::GpuLogPsiAtParamsFn<T>{}, hooks);
+            }
+            sampler_state_.invalidate_cache();
+
+            const bool opt_nan = st.opt.nan_rolled_back || !std::isfinite(st.opt.step_norm);
+            if (opt_nan && cfg_.optim.reset_if_nan && has_good_snapshot_) {
+              rollback_to_good_snapshot("non-finite optimizer update");
+              rolled_back = true;
+            }
+          } else {
+            apply_grad_step(aux.loss, aux.variance, need_kfac_cov, st);
+          }
           ctx_.synchronize();
         }
         st.energy = aux.energy;
@@ -2643,6 +3091,18 @@ train::TrainStepStats GpuTrainer<T>::step() {
       if (st.finite) ew_.update(st.energy);
       st.ewmean = ew_.mean;
       st.ewvar = ew_.variance;
+      const std::int64_t ema_start_step =
+          (cfg_.optim.ema_start_step >= 0) ? cfg_.optim.ema_start_step : (cfg_.optim.iterations / 2);
+      if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 &&
+          t_ >= ema_start_step && P > 0) {
+        const bool init_ema = (!ema_initialized_ || d_ema_params_.size() != P);
+        if (init_ema) d_ema_params_.resize(P, false, ctx_.stream());
+        detail::update_ema_params_f64_cuda<T>(ctx_, P, cfg_.optim.ema_decay, wf_->d_params(),
+                                              d_ema_params_.data(), init_ema);
+        ema_initialized_ = true;
+        ema_host_dirty_ = true;
+        st.ema_energy = st.ewmean;
+      }
       st.step_time_ms = ms_since(t_step0);
       log_step(st);
       ++t_;
@@ -4504,6 +4964,322 @@ GpuPostConvergenceReport GpuTrainer<T>::evaluate_excited_diagnostics(std::size_t
 }
 
 template <typename T>
+train::MultiStateEnergyMatrixReport GpuTrainer<T>::evaluate_energy_matrix(
+    int num_sweeps,
+    int mcmc_steps_per_sweep,
+    bool use_ema,
+    bool promote_fp64) {
+  initialize();
+  if (cfg_.system.states < 2) {
+    throw std::invalid_argument(
+        "GpuTrainer::evaluate_energy_matrix requires system.states >= 2");
+  }
+  if (num_sweeps < 1) {
+    throw std::invalid_argument(
+        "GpuTrainer::evaluate_energy_matrix requires num_sweeps >= 1");
+  }
+
+  // Always evaluate at exact physical Hamiltonian `(vee_scale=1.0, vee_soft_eps=0.0)`:
+  struct ExactHamGuard {
+    GpuLocalEnergy<T>* ham = nullptr;
+    double prev_s = 1.0;
+    double prev_eps = 0.0;
+    explicit ExactHamGuard(GpuLocalEnergy<T>* h)
+        : ham(h), prev_s(h ? h->vee_scale() : 1.0), prev_eps(h ? h->vee_soft_eps() : 0.0) {
+      if (ham && (prev_s != 1.0 || prev_eps != 0.0)) ham->set_vee_homotopy(1.0, 0.0);
+    }
+    ~ExactHamGuard() noexcept {
+      if (ham && (prev_s != 1.0 || prev_eps != 0.0)) ham->set_vee_homotopy(prev_s, prev_eps);
+    }
+  } ham_guard(ham_.get());
+
+  const std::size_t B = cfg_.batch_size;
+  const std::size_t S = num_states_;
+  const std::size_t SS = S * S;
+  const std::size_t D = sample_coord_dim_;
+  const std::size_t P = wf_->num_params();
+  const bool use_ema_actual = use_ema && ema_initialized_ && d_ema_params_.size() == P && P > 0;
+  const int eval_steps = (mcmc_steps_per_sweep >= 0) ? mcmc_steps_per_sweep : cfg_.mcmc.steps;
+  const double eval_width = mcmc_width();
+
+  auto make_eval_sampler_opts = [&]() {
+    const auto& mc = cfg_.mcmc;
+    GpuSamplerOptions sopts;
+    const bool is_legacy = (lower(mc.kernel) == "legacy");
+    if (is_legacy) {
+      sopts.sampler.kernel = vmc::SamplerKernel::kRwmh;
+      sopts.sampler.steps = std::max(1, eval_steps);
+      sopts.sampler.blocks = mc.blocks;
+      sopts.legacy_harmonic_scale = mc.scale_by_nuclear_distance;
+      sopts.legacy_padded_blocks = true;
+    } else {
+      sopts.sampler.kernel = parse_sampler_kernel(mc.kernel);
+      sopts.sampler.steps = std::max(1, eval_steps);
+      sopts.sampler.blocks = mc.blocks;
+      sopts.sampler.scale.use_nuclear_scale =
+          (lower(mc.scale_mode) != "none") && !sys_.atoms.empty();
+      const std::string sm = lower(mc.scale_mode);
+      sopts.sampler.scale.scale_mode = (sm == "min")        ? vmc::ScaleMode::kMin
+                                       : (sm == "harmonic") ? vmc::ScaleMode::kHarmonic
+                                                            : vmc::ScaleMode::kSoftmin;
+      sopts.sampler.unr_use_barker = (lower(mc.drift_damping) == "barker");
+      sopts.sampler.unr_max_global_drift_norm = mc.max_drift_norm;
+      sopts.sampler.unr_momentum_persistence = mc.momentum_persistence;
+      sopts.sampler.unr_metric_drift = mc.metric_drift;
+      sopts.sampler.single_electron_trials = std::max(1, mc.mtm_trials);
+    }
+    sopts.sampler.adapt_mode = vmc::AdaptMode::kNone;
+    return sopts;
+  };
+
+  auto run_eval = [&](auto* tag_ptr,
+                      const GpuWavefunction<std::remove_pointer_t<decltype(tag_ptr)>>& eval_base,
+                      const GpuWavefunction<std::remove_pointer_t<decltype(tag_ptr)>>& eval_sample,
+                      const GpuLocalEnergy<std::remove_pointer_t<decltype(tag_ptr)>>& eval_ham,
+                      std::remove_pointer_t<decltype(tag_ptr)>* d_R_eval,
+                      const std::vector<double>& is_weights,
+                      bool did_promote) -> train::MultiStateEnergyMatrixReport {
+    using U = std::remove_pointer_t<decltype(tag_ptr)>;
+    const std::size_t num_blocks =
+        (num_sweeps >= 2) ? static_cast<std::size_t>(num_sweeps) : std::min<std::size_t>(B, 32);
+    std::vector<std::vector<double>> block_mat_sums(num_blocks, std::vector<double>(SS, 0.0));
+    std::vector<double> block_weights(num_blocks, 0.0);
+
+    DeviceBuffer<U> d_tr(B, false, ctx_.stream());
+    DeviceBuffer<U> d_E_mat(B * SS, false, ctx_.stream());
+    std::vector<U> h_tr(B);
+    std::vector<U> h_mat(B * SS);
+
+    std::unique_ptr<GpuSampler<U>> eval_sampler;
+    GpuSamplerState<U> eval_sstate;
+    GpuLogPsiBatchFn<U> lp_fn;
+    GpuJetBatchFn<U> j_fn;
+    GpuValGradBatchFn<U> vg_fn;
+    if (num_sweeps > 1 && eval_steps > 0) {
+      eval_sampler = std::make_unique<GpuSampler<U>>(eval_sample.system(), make_eval_sampler_opts());
+      eval_sstate.init(B, D, eval_width, 0.0, eval_sampler->effective_target_pmove());
+      const GpuWavefunction<U>* swp = &eval_sample;
+      lp_fn = [swp](CudaContext& c, std::size_t bc, const U* dr, U* ds, U* dla) {
+        swp->eval_log_psi_batch(c, bc, dr, ds, dla);
+      };
+      j_fn = [swp](CudaContext& c, std::size_t bc, const U* dr, U* ds, U* dla, U* dg, U* dlap,
+                   const U* dchol) {
+        swp->eval_jet_batch(c, bc, dr, ds, dla, dg, dlap, dchol);
+      };
+      vg_fn = [swp](CudaContext& c, std::size_t bc, const U* dr, U* ds, U* dla, U* dg) {
+        swp->eval_val_grad_batch(c, bc, dr, ds, dla, dg);
+      };
+    }
+
+    std::size_t total_samples = 0;
+    std::size_t valid_samples = 0;
+    double tr_w_sum = 0.0;
+    double tr_sum = 0.0;
+    double tr_sq_sum = 0.0;
+    double pmove_sum = 0.0;
+    int pmove_cnt = 0;
+
+    for (int sw = 0; sw < num_sweeps; ++sw) {
+      if ((sw > 0 || (use_ema_actual && num_sweeps > 1)) && eval_sampler) {
+        const vmc::SamplerDiagnostics diag = eval_sampler->step(
+            ctx_, B, d_R_eval, eval_sstate, lp_fn, j_fn, opts_.seed ^ 0xE16E5ULL,
+            static_cast<std::uint64_t>(t_) + static_cast<std::uint64_t>(sw),
+            /*should_adapt=*/false, /*reuse_cached_psi=*/(sw > 0), vg_fn,
+            GpuSingleElectronBatchFn<U>{}, 2.0, nullptr);
+        pmove_sum += diag.pmove;
+        ++pmove_cnt;
+      }
+
+      eval_multistate_local_energy_cuda<U>(
+          ctx_, eval_base, eval_ham, B, d_R_eval, opts_.seed ^ 0xE16EAULL,
+          static_cast<std::uint64_t>(t_) + static_cast<std::uint64_t>(sw), d_tr.data(),
+          d_E_mat.data());
+
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_tr.data(), d_tr.data(), B * sizeof(U),
+                                          cudaMemcpyDeviceToHost, ctx_.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_mat.data(), d_E_mat.data(), B * SS * sizeof(U),
+                                          cudaMemcpyDeviceToHost, ctx_.stream()));
+      ctx_.synchronize();
+
+      total_samples += B;
+      for (std::size_t b = 0; b < B; ++b) {
+        const double tr_b = static_cast<double>(h_tr[b]);
+        bool ok = std::isfinite(tr_b);
+        if (ok) {
+          for (std::size_t idx = 0; idx < SS; ++idx) {
+            if (!std::isfinite(static_cast<double>(h_mat[b * SS + idx]))) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (!ok) continue;
+        const double wt = (num_sweeps == 1) ? is_weights[b] : 1.0;
+        if (wt <= 0.0 || !std::isfinite(wt)) continue;
+        ++valid_samples;
+        const std::size_t blk =
+            (num_sweeps >= 2) ? static_cast<std::size_t>(sw) : ((b * num_blocks) / B);
+        block_weights[blk] += wt;
+        for (std::size_t idx = 0; idx < SS; ++idx) {
+          block_mat_sums[blk][idx] += wt * static_cast<double>(h_mat[b * SS + idx]);
+        }
+        tr_w_sum += wt;
+        tr_sum += wt * tr_b;
+        tr_sq_sum += wt * tr_b * tr_b;
+      }
+    }
+
+    double trace_var = 0.0;
+    if (tr_w_sum > 0.0) {
+      const double mean_tr = tr_sum / tr_w_sum;
+      trace_var = std::max(0.0, tr_sq_sum / tr_w_sum - mean_tr * mean_tr);
+    }
+    const double mean_pm = (pmove_cnt > 0) ? (pmove_sum / static_cast<double>(pmove_cnt)) : 0.0;
+    return train::finalize_energy_matrix_report(S, total_samples, valid_samples, num_sweeps,
+                                                trace_var, mean_pm, use_ema_actual, did_promote,
+                                                block_mat_sums, block_weights);
+  };
+
+  auto compute_is_weights_from_log_abs = [&](const auto& h_lp_cur, const auto& h_lp_ema) {
+    std::vector<double> w(B, 1.0);
+    double max_lr = -std::numeric_limits<double>::infinity();
+    for (std::size_t b = 0; b < B; ++b) {
+      const double lc = static_cast<double>(h_lp_cur[b]);
+      const double le = static_cast<double>(h_lp_ema[b]);
+      if (std::isfinite(lc) && std::isfinite(le)) {
+        max_lr = std::max(max_lr, 2.0 * (le - lc));
+      }
+    }
+    for (std::size_t b = 0; b < B; ++b) {
+      const double lc = static_cast<double>(h_lp_cur[b]);
+      const double le = static_cast<double>(h_lp_ema[b]);
+      if (std::isfinite(lc) && std::isfinite(le) && std::isfinite(max_lr)) {
+        w[b] = std::exp(std::clamp(2.0 * (le - lc) - max_lr, -60.0, 0.0));
+      } else {
+        w[b] = 0.0;
+      }
+    }
+    return w;
+  };
+
+  if constexpr (std::is_same_v<T, float>) {
+    if (promote_fp64) {
+      std::shared_ptr<GpuWavefunction<double>> base_f64;
+      if (const auto* cfnf = dynamic_cast<const net::FirNodusFormerWavefunction*>(cpu_wf_init_.get())) {
+        base_f64 = std::make_shared<GpuFirNodusFormer<double>>(ctx_, *cfnf);
+      } else if (const auto* cnf = dynamic_cast<const net::NodusFormerWavefunction*>(cpu_wf_init_.get())) {
+        base_f64 = std::make_shared<GpuNodusFormer<double>>(ctx_, *cnf);
+      } else if (const auto* cp = dynamic_cast<const net::PsiformerWavefunction*>(cpu_wf_init_.get())) {
+        base_f64 = std::make_shared<GpuPsiformer<double>>(ctx_, *cp);
+      } else if (const auto* cf = dynamic_cast<const net::FermiNetWavefunction*>(cpu_wf_init_.get())) {
+        base_f64 = std::make_shared<GpuFermiNet<double>>(ctx_, *cf);
+      }
+      if (!base_f64) {
+        throw std::logic_error(
+            "GpuTrainer::evaluate_energy_matrix(promote_fp64=true): unsupported network backbone");
+      }
+      const std::size_t ne = sys_.num_electrons();
+      base_f64->set_chunk_sizes(4096, (ne >= 14) ? 64 : 128, (ne >= 14) ? 64 : 128);
+      if (cfg_.network.symmetry_projection.enabled) {
+        std::array<double, 3> proj_orig{0.0, 0.0, 0.0};
+        auto terms = build_hard_projector_terms(sys_, cfg_.network.symmetry_projection, proj_orig);
+        base_f64 = std::make_shared<GpuSymmetryProjectedWavefunction<double>>(
+            base_f64, std::move(terms), proj_orig);
+      }
+      std::shared_ptr<GpuWavefunction<double>> sample_f64 =
+          (cfg_.optim.objective == "vmc_overlap")
+              ? std::static_pointer_cast<GpuWavefunction<double>>(
+                    std::make_shared<GpuStateTraceWavefunction<double>>(base_f64))
+              : std::static_pointer_cast<GpuWavefunction<double>>(
+                    std::make_shared<GpuTotalAnsatzWavefunction<double>>(base_f64));
+
+      const core::Tensor<double> h_walkers = download_walkers();
+      DeviceBuffer<double> d_R_f64(h_walkers.size());
+      d_R_f64.upload(h_walkers.data(), h_walkers.size(), ctx_.stream());
+
+      std::vector<double> is_w(B, 1.0);
+      if (use_ema_actual) {
+        if (num_sweeps == 1) {
+          const std::vector<double> h_live = download_params();
+          base_f64->upload_params(ctx_, h_live.data());
+          DeviceBuffer<double> d_s(B), d_lp_cur(B), d_lp_ema(B);
+          sample_f64->eval_log_psi_batch(ctx_, B, d_R_f64.data(), d_s.data(), d_lp_cur.data());
+          base_f64->upload_params(ctx_, ema_params().data());
+          sample_f64->eval_log_psi_batch(ctx_, B, d_R_f64.data(), d_s.data(), d_lp_ema.data());
+          std::vector<double> h_cur(B), h_ema(B);
+          d_lp_cur.download(h_cur.data(), B, ctx_.stream());
+          d_lp_ema.download(h_ema.data(), B, ctx_.stream());
+          ctx_.synchronize();
+          is_w = compute_is_weights_from_log_abs(h_cur, h_ema);
+        } else {
+          base_f64->upload_params(ctx_, ema_params().data());
+        }
+      } else {
+        const std::vector<double> h_live = download_params();
+        base_f64->upload_params(ctx_, h_live.data());
+      }
+
+      GpuLocalEnergy<double> ham_f64(*cpu_ham_);
+      return run_eval(static_cast<double*>(nullptr), *base_f64, *sample_f64, ham_f64,
+                      d_R_f64.data(), is_w, /*did_promote=*/true);
+    }
+  }
+
+  // Native precision evaluation (`T = float` or `T = double`), zero side effects on live state:
+  DeviceBuffer<T> d_saved_params;
+  struct NativeParamRestore {
+    T* dst = nullptr;
+    const T* src = nullptr;
+    std::size_t bytes = 0;
+    cudaStream_t stream = nullptr;
+    bool active = false;
+    ~NativeParamRestore() noexcept {
+      if (active && dst != nullptr && src != nullptr && bytes > 0) {
+        (void)cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
+        (void)cudaStreamSynchronize(stream);
+      }
+    }
+  } param_restore{};
+
+  std::vector<double> is_w(B, 1.0);
+  if (use_ema_actual) {
+    d_saved_params.resize(P, false, ctx_.stream());
+    T* d_wf_p = wf_->d_params();
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_saved_params.data(), d_wf_p, P * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx_.stream()));
+    param_restore = {d_wf_p, d_saved_params.data(), P * sizeof(T), ctx_.stream(), true};
+
+    DeviceBuffer<T> d_s_tmp, d_lp_cur, d_lp_ema;
+    if (num_sweeps == 1) {
+      d_s_tmp.resize(B, false, ctx_.stream());
+      d_lp_cur.resize(B, false, ctx_.stream());
+      d_lp_ema.resize(B, false, ctx_.stream());
+      wf_->eval_log_psi_batch(ctx_, B, d_R_.data(), d_s_tmp.data(), d_lp_cur.data());
+    }
+    detail::cast_f64_to_t_cuda<T>(ctx_, P, d_ema_params_.data(), d_wf_p);
+    if (num_sweeps == 1) {
+      wf_->eval_log_psi_batch(ctx_, B, d_R_.data(), d_s_tmp.data(), d_lp_ema.data());
+      std::vector<T> h_cur(B), h_ema(B);
+      d_lp_cur.download(h_cur.data(), B, ctx_.stream());
+      d_lp_ema.download(h_ema.data(), B, ctx_.stream());
+      ctx_.synchronize();
+      is_w = compute_is_weights_from_log_abs(h_cur, h_ema);
+    }
+  }
+
+  DeviceBuffer<T> d_R_copy;
+  T* d_R_use = d_R_.data();
+  if (num_sweeps > 1) {
+    d_R_copy.resize(B * D, false, ctx_.stream());
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_R_copy.data(), d_R_.data(), B * D * sizeof(T),
+                                        cudaMemcpyDeviceToDevice, ctx_.stream()));
+    d_R_use = d_R_copy.data();
+  }
+  return run_eval(static_cast<T*>(nullptr), *base_wf_, *wf_, *ham_, d_R_use, is_w,
+                  /*did_promote=*/false);
+}
+
+template <typename T>
 train::BenchmarkReport GpuTrainer<T>::benchmark(int iters) {
   initialize();
   iters = std::max(1, iters);
@@ -5561,6 +6337,15 @@ GpuPostConvergenceReport CudaTrainerRunner::evaluate_excited_diagnostics(
     bool promote_fp64) {
   return f64_ ? f64_->evaluate_excited_diagnostics(n_energy_samples, n_guide_samples, promote_fp64)
               : f32_->evaluate_excited_diagnostics(n_energy_samples, n_guide_samples, promote_fp64);
+}
+
+train::MultiStateEnergyMatrixReport CudaTrainerRunner::evaluate_energy_matrix(
+    int num_sweeps,
+    int mcmc_steps_per_sweep,
+    bool use_ema,
+    bool promote_fp64) {
+  return f64_ ? f64_->evaluate_energy_matrix(num_sweeps, mcmc_steps_per_sweep, use_ema, promote_fp64)
+              : f32_->evaluate_energy_matrix(num_sweeps, mcmc_steps_per_sweep, use_ema, promote_fp64);
 }
 
 std::string CudaTrainerRunner::save_checkpoint(const std::string& dir) {
