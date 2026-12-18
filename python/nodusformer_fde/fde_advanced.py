@@ -1135,6 +1135,14 @@ def eval_damped_electric_field_kernel(
   d = np.asarray(diff_vec, dtype=np.float64)
   r2 = np.sum(d * d, axis=-1)
   r = np.sqrt(r2 + 1e-24)
+  if damping_mode not in ("tang_toennies", "thole_exp"):
+    raise ValueError(f"Unknown damping_mode={damping_mode!r}")
+  if float(a_damp) <= 0.0:
+    # A non-positive damping width disables short-range damping.  Keep this
+    # consistent with the native FDE evaluator and use the undamped Coulomb
+    # field, while retaining the finite-distance floor at the origin.
+    r_safe = np.maximum(np.sqrt(r2), 1e-4)
+    return d / (r_safe[..., None] ** 3)
   ar = float(a_damp) * r
 
   if damping_mode == "tang_toennies":
@@ -1153,18 +1161,16 @@ def eval_damped_electric_field_kernel(
       )
     return d * scale[..., None]
 
-  if damping_mode == "thole_exp":
-    ar3 = ar * ar * ar
-    small = ar < 0.05
-    scale = np.empty_like(r)
-    if np.any(~small):
-      scale[~small] = (1.0 - np.exp(-ar3[~small])) / (r[~small] ** 3)
-    if np.any(small):
-      s3 = ar3[small]
-      scale[small] = (float(a_damp) ** 3) * (1.0 - 0.5 * s3 + (s3 * s3) / 6.0)
-    return d * scale[..., None]
-
-  raise ValueError(f"Unknown damping_mode={damping_mode!r}")
+  # damping_mode == "thole_exp"
+  ar3 = ar * ar * ar
+  small = ar < 0.05
+  scale = np.empty_like(r)
+  if np.any(~small):
+    scale[~small] = (1.0 - np.exp(-ar3[~small])) / (r[~small] ** 3)
+  if np.any(small):
+    s3 = ar3[small]
+    scale[small] = (float(a_damp) ** 3) * (1.0 - 0.5 * s3 + (s3 * s3) / 6.0)
+  return d * scale[..., None]
 
 
 def eval_active_electric_field_walkers(

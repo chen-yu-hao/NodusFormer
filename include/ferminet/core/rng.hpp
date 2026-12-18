@@ -71,9 +71,13 @@ class PCG64 {
 
   void seed_rng(std::uint64_t seed, std::uint64_t stream = 1ULL) noexcept {
     SplitMix64 sm(seed);
-    const u128 init_state = (static_cast<u128>(sm.next()) << 64) | sm.next();
+    const std::uint64_t state_hi = sm.next();
+    const std::uint64_t state_lo = sm.next();
+    const u128 init_state = (static_cast<u128>(state_hi) << 64) | state_lo;
     SplitMix64 sm_inc(stream);
-    const u128 init_seq = (static_cast<u128>(sm_inc.next()) << 64) | sm_inc.next();
+    const std::uint64_t seq_hi = sm_inc.next();
+    const std::uint64_t seq_lo = sm_inc.next();
+    const u128 init_seq = (static_cast<u128>(seq_hi) << 64) | seq_lo;
     seed_128(init_state, init_seq);
   }
 
@@ -97,7 +101,8 @@ class PCG64 {
   /// Uniform 64-bit unsigned integer in `[0, 2^64 - 1]`.
   std::uint64_t next_u64() noexcept {
     step_state();
-    const std::uint64_t xorshifted = static_cast<std::uint64_t>((state_ >> 64U) ^ state_);
+    const std::uint64_t xorshifted =
+        static_cast<std::uint64_t>(state_ >> 64U) ^ static_cast<std::uint64_t>(state_);
     const unsigned int rot = static_cast<unsigned int>(state_ >> 122U);
     return (xorshifted >> rot) | (xorshifted << ((-rot) & 63U));
   }

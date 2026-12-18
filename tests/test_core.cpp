@@ -735,6 +735,20 @@ void test_jets_finite_difference() {
 // -----------------------------------------------------------------------------
 void test_rng_and_parallel() {
   std::printf("=== 4. Testing Deterministic PCG64 RNG & OpenMP Parallel Walker Executor ===\n");
+  // PCG-XSL-RR-128/64 reference sequence. This catches both the output
+  // projection and accidental compiler-dependent seed initialization.
+  {
+    PCG64 reference_rng(123456789ULL);
+    constexpr std::uint64_t kExpected[] = {
+        0x1106C6668E2C3A13ULL,
+        0x39B6B81155F0CB08ULL,
+        0x99FAE8DE88AEB806ULL,
+        0x05DBD192DD280C3AULL,
+    };
+    for (const std::uint64_t expected : kExpected) {
+      CHECK_TRUE(reference_rng.next_u64() == expected);
+    }
+  }
   PCG64 r1 = PCG64::for_walker(42ULL, 10ULL, 7ULL);
   PCG64 r2 = PCG64::for_walker(42ULL, 10ULL, 7ULL);
   PCG64 r3 = PCG64::for_walker(42ULL, 10ULL, 8ULL);
