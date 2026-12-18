@@ -181,8 +181,113 @@ def _normalize_native_options(precision, options, label):
     return precision
 
 
-def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0, workspace_mib=0, **options):
-    """Select native CUDA when available, with native FP64 CPU execution otherwise."""
+def _v2_tier_options(
+    *,
+    determinants,
+    embed_dim,
+    num_heads,
+    heads_dim,
+    qk_dim,
+    lowrank_rank,
+    attn_mode,
+    jastrow_hidden_dim,
+):
+    return {
+        'num_layers': 4,
+        'embed_dim': embed_dim,
+        'mlp_hidden_dims': [embed_dim],
+        'num_heads': num_heads,
+        'heads_dim': heads_dim,
+        'qk_dim': qk_dim,
+        'dense_steps': [1, 2, 3],
+        'use_layer_norm': True,
+        'lowrank_rank': lowrank_rank,
+        'use_neural_pair_jastrow': True,
+        'pair_jastrow_ctx_dim': 16,
+        'pair_jastrow_hidden_dim': jastrow_hidden_dim,
+        'pair_jastrow_scale': 0.5,
+        'pair_jastrow_r0': 3.5,
+        'determinants': determinants,
+        'bias_orbitals': True,
+        'envelope': 'isotropic',
+        'jastrow': 'simple_ee',
+        'rescale_inputs': True,
+        'attn_mode': attn_mode,
+        'use_attn_out_proj': True,
+        'use_det_weights': False,
+        'envelope_sigma_min': 0.05,
+        'pair_rbf_profile': 'core_resolved',
+        'use_l0_residual': True,
+        'use_mb_jastrow': True,
+        'mb_jastrow_hidden_dim': jastrow_hidden_dim,
+    }
+
+
+NODUSFORMER_PRESETS = {
+    's1': _v2_tier_options(
+        determinants=16, embed_dim=48, num_heads=4, heads_dim=16, qk_dim=16,
+        lowrank_rank=32, attn_mode='dense_v', jastrow_hidden_dim=48,
+    ),
+    's1_hybrid': _v2_tier_options(
+        determinants=16, embed_dim=48, num_heads=4, heads_dim=16, qk_dim=16,
+        lowrank_rank=32, attn_mode='hybrid', jastrow_hidden_dim=48,
+    ),
+    's2': _v2_tier_options(
+        determinants=24, embed_dim=64, num_heads=4, heads_dim=24, qk_dim=16,
+        lowrank_rank=32, attn_mode='dense_v', jastrow_hidden_dim=48,
+    ),
+    's2_hybrid': _v2_tier_options(
+        determinants=24, embed_dim=64, num_heads=4, heads_dim=24, qk_dim=16,
+        lowrank_rank=32, attn_mode='hybrid', jastrow_hidden_dim=48,
+    ),
+    's2_wide': _v2_tier_options(
+        determinants=24, embed_dim=64, num_heads=4, heads_dim=32, qk_dim=16,
+        lowrank_rank=32, attn_mode='dense_v', jastrow_hidden_dim=64,
+    ),
+    's2_wide_hybrid': _v2_tier_options(
+        determinants=24, embed_dim=64, num_heads=4, heads_dim=32, qk_dim=16,
+        lowrank_rank=32, attn_mode='hybrid', jastrow_hidden_dim=64,
+    ),
+}
+
+_PRESET_ALIASES = {
+    's1_dv64': 's1',
+    's1_hyb64': 's1_hybrid',
+    's2_dv96': 's2',
+    's2_hyb96': 's2_hybrid',
+    's2_dv128': 's2_wide',
+    's2_128': 's2_wide',
+    's2_hyb128': 's2_wide_hybrid',
+}
+
+
+def nodusformer_preset_options(preset):
+    """Return a copy of the NodusFormerWavefunction keyword options for a named tier preset."""
+    key = str(preset).strip().lower().replace('-', '_')
+    if key.startswith('nodusformer_'):
+        key = key[len('nodusformer_'):]
+    key = _PRESET_ALIASES.get(key, key)
+    if key not in NODUSFORMER_PRESETS:
+        valid = ', '.join(sorted(NODUSFORMER_PRESETS))
+        raise ValueError(f"Unknown NodusFormer preset {preset!r}; expected one of: {valid}")
+    opts = dict(NODUSFORMER_PRESETS[key])
+    opts['mlp_hidden_dims'] = list(opts['mlp_hidden_dims'])
+    opts['dense_steps'] = list(opts['dense_steps'])
+    return opts
+
+
+def make_nodusformer(nspins, charges, *, device='auto', precision='fp32', device_id=0,
+                     workspace_mib=0, preset=None, **options):
+    """Select native CUDA when available, with native FP64 CPU execution otherwise.
+
+    Pass ``preset='s1'`` or ``preset='s2'`` (or ``'s1_hybrid'``, ``'s2_hybrid'``,
+    ``'s2_wide'``, ``'s2_wide_hybrid'``) to select a thin-1e / fat-many-body
+    NodusFormer v2 architecture preset; explicit keyword arguments override preset fields.
+    """
+    if preset is not None:
+        merged = nodusformer_preset_options(preset)
+        merged.update(options)
+        options = merged
     precision = _normalize_native_options(precision, options, 'NodusFormer')
     return _NativeNodusFormer(
         nspins, charges, device, precision, device_id, workspace_mib, options, arch='nodusformer'

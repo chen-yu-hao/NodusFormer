@@ -571,6 +571,17 @@ void apply_nodusformer_preset(FermiNetConfig& cfg);
 /// Compact NodusFormer profile with lower Jet cost and physics-informed initialization.
 /// The legacy `apply_nodusformer_preset` remains unchanged for checkpoint compatibility.
 void apply_nodusformer_compact_preset(FermiNetConfig& cfg);
+/// Thin-1e / fat-many-body NodusFormer v2 S1 architecture preset
+/// (`d_g=48, H=4, hd=16 -> d_a=64, qk=16, K=16, R=32, dense_v, Wo=true`, core_resolved RBF,
+/// L0 residual, MB-Jastrow(48)). Leaves `system`, `optim`, `mcmc`, and `pretrain` untouched.
+void apply_nodusformer_s1_preset(FermiNetConfig& cfg);
+/// Thin-1e / fat-many-body NodusFormer v2 S2 architecture preset
+/// (`d_g=64, H=4, hd=24 -> d_a=96, qk=16, K=24, R=32, dense_v, Wo=true`, core_resolved RBF,
+/// L0 residual, MB-Jastrow(48)). Leaves `system`, `optim`, `mcmc`, and `pretrain` untouched.
+void apply_nodusformer_s2_preset(FermiNetConfig& cfg);
+/// Dispatch a named NodusFormer architecture preset (`"s1"`, `"s1_hybrid"`, `"s2"`, `"s2_hybrid"`,
+/// `"s2_wide"`, `"s2_wide_hybrid"`, `"compact"`, `"default"`, plus `-`/`_` and `nodusformer_*` aliases).
+void apply_nodusformer_tier_preset(FermiNetConfig& cfg, const std::string& tier);
 void apply_fir_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);

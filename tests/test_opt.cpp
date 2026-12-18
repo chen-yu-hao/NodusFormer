@@ -1458,6 +1458,107 @@ void test_config_checkpoint_and_stats() {
     { auto b = compact; b.network.nodusformer.pair_jastrow_scale = std::numeric_limits<double>::infinity(); expect_bad_nodus(b, "NodusFormer non-finite pair_jastrow_scale"); }
   }
 
+  // 8b-2b. Thin-1e / fat-many-body NodusFormer v2 S1 & S2 architecture presets:
+  {
+    FermiNetConfig s1 = presets::make_benzene(0);
+    s1.optim.optimizer = "lifecycle_ekspring";
+    s1.mcmc.kernel = "unr_ghmc";
+    s1.batch_size = 4096;
+    presets::apply_nodusformer_s1_preset(s1);
+    s1.validate(1);
+    const auto& nf1 = s1.network.nodusformer;
+    REQUIRE_TRUE(s1.network.network_type == "nodusformer" &&
+                     s1.network.determinants == 16 && s1.network.full_det &&
+                     s1.network.bias_orbitals && s1.network.rescale_inputs &&
+                     s1.network.envelope == "isotropic" && s1.network.jastrow == "simple_ee" &&
+                     nf1.num_layers == 4 && nf1.embed_dim == 48 &&
+                     nf1.mlp_hidden_dims == std::vector<int>({48}) &&
+                     nf1.num_heads == 4 && nf1.heads_dim == 16 && nf1.qk_dim == 16 &&
+                     nf1.lowrank_rank == 32 && nf1.dense_steps.has_value() &&
+                     *nf1.dense_steps == std::vector<int>({1, 2, 3}) &&
+                     nf1.attn_mode == "dense_v" && nf1.use_attn_out_proj &&
+                     !nf1.use_det_weights &&
+                     std::abs(nf1.envelope_sigma_min - 0.05) < 1e-12 &&
+                     nf1.use_neural_pair_jastrow && nf1.pair_jastrow_ctx_dim == 16 &&
+                     nf1.pair_jastrow_hidden_dim == 48 &&
+                     std::abs(nf1.pair_jastrow_scale - 0.5) < 1e-12 &&
+                     nf1.pair_rbf_profile == "core_resolved" &&
+                     nf1.use_l0_residual && nf1.use_mb_jastrow &&
+                     nf1.mb_jastrow_hidden_dim == 48 &&
+                     s1.optim.optimizer == "lifecycle_ekspring" &&
+                     s1.mcmc.kernel == "unr_ghmc" && s1.batch_size == 4096,
+                 "apply_nodusformer_s1_preset fields and non-network preservation");
+    const FermiNetConfig s1_rt = FermiNetConfig::from_json(s1.to_json());
+    s1_rt.validate(1);
+    REQUIRE_TRUE(s1_rt.to_json() == s1.to_json(), "S1 preset JSON round-trip");
+
+    // Applying S2 on top of compact must reset stale compact-only runtime flags.
+    FermiNetConfig s2 = presets::make_ch4();
+    presets::apply_nodusformer_compact_preset(s2);
+    presets::apply_nodusformer_s2_preset(s2);
+    s2.validate(1);
+    const auto& nf2 = s2.network.nodusformer;
+    REQUIRE_TRUE(s2.network.determinants == 24 && nf2.embed_dim == 64 &&
+                     nf2.mlp_hidden_dims == std::vector<int>({64}) &&
+                     nf2.num_heads == 4 && nf2.heads_dim == 24 && nf2.qk_dim == 16 &&
+                     nf2.lowrank_rank == 32 && nf2.attn_mode == "dense_v" &&
+                     nf2.use_attn_out_proj && nf2.pair_jastrow_hidden_dim == 48 &&
+                     nf2.mb_jastrow_hidden_dim == 48 &&
+                     !nf2.normalize_envelope_pi && !nf2.normalize_lowrank_heads &&
+                     !nf2.zora_envelope_init,
+                 "apply_nodusformer_s2_preset fields and clean reset");
+
+    // Tier dispatcher, aliases, hyphen/case normalization, and wide/hybrid variants.
+    FermiNetConfig alias_s1 = presets::make_benzene(0);
+    alias_s1.optim.optimizer = s1.optim.optimizer;
+    alias_s1.mcmc.kernel = s1.mcmc.kernel;
+    alias_s1.batch_size = s1.batch_size;
+    presets::apply_nodusformer_tier_preset(alias_s1, "NodusFormer-S1_dv64");
+    REQUIRE_TRUE(alias_s1.to_json() == s1.to_json(), "S1 tier alias normalization");
+
+    FermiNetConfig s1_hyb = presets::make_ch4();
+    presets::apply_nodusformer_tier_preset(s1_hyb, "s1-hybrid");
+    s1_hyb.validate(1);
+    REQUIRE_TRUE(s1_hyb.network.nodusformer.attn_mode == "hybrid" &&
+                     s1_hyb.network.nodusformer.embed_dim == 48 &&
+                     s1_hyb.network.nodusformer.heads_dim == 16,
+                 "s1_hybrid tier preset");
+
+    FermiNetConfig s2_hyb = presets::make_ch4();
+    presets::apply_nodusformer_tier_preset(s2_hyb, "s2_hyb96");
+    s2_hyb.validate(1);
+    REQUIRE_TRUE(s2_hyb.network.nodusformer.attn_mode == "hybrid" &&
+                     s2_hyb.network.determinants == 24 &&
+                     s2_hyb.network.nodusformer.heads_dim == 24,
+                 "s2_hybrid tier preset");
+
+    FermiNetConfig s2_w = presets::make_ch4();
+    presets::apply_nodusformer_tier_preset(s2_w, "s2-wide");
+    s2_w.validate(1);
+    REQUIRE_TRUE(s2_w.network.determinants == 24 && s2_w.network.nodusformer.embed_dim == 64 &&
+                     s2_w.network.nodusformer.heads_dim == 32 &&
+                     s2_w.network.nodusformer.attn_mode == "dense_v" &&
+                     s2_w.network.nodusformer.pair_jastrow_hidden_dim == 64 &&
+                     s2_w.network.nodusformer.mb_jastrow_hidden_dim == 64,
+                 "s2_wide tier preset");
+
+    FermiNetConfig s2_wh = presets::make_ch4();
+    presets::apply_nodusformer_tier_preset(s2_wh, "S2_HYB128");
+    s2_wh.validate(1);
+    REQUIRE_TRUE(s2_wh.network.nodusformer.attn_mode == "hybrid" &&
+                     s2_wh.network.nodusformer.heads_dim == 32 &&
+                     s2_wh.network.nodusformer.mb_jastrow_hidden_dim == 64,
+                 "s2_wide_hybrid tier preset");
+
+    bool threw_tier = false;
+    try {
+      presets::apply_nodusformer_tier_preset(s2_wh, "s99_unknown");
+    } catch (const std::invalid_argument&) {
+      threw_tier = true;
+    }
+    REQUIRE_TRUE(threw_tier, "unknown NodusFormer tier preset rejected");
+  }
+
   // 8b-3. FiR-NodusFormer preset, dense_steps null vs [], JSON round-trip & validation:
   {
     FermiNetConfig fir = presets::make_ch4();

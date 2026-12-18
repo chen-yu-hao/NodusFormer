@@ -28,10 +28,11 @@ namespace {
 void print_usage() {
   std::printf(
       "Usage: ferminet_cli [--preset=NAME | --config=FILE.json] [--config.a.b=VALUE ...] [options]\n"
-      "  --preset=NAME        he|li|be|c|n|o|ne|h2|lih|n2|ch4|h4|c_ccecp|atom|diatomic|...\n"
+      "  --preset=NAME        he|li|be|c|n|o|ne|h2|lih|n2|ch4|h4|benzene|c_ccecp|atom|diatomic|...\n"
       "  --config=FILE        JSON config (partial overrides on top of defaults/preset)\n"
       "  --config.a.b=VALUE   dotted-key override (e.g. --config.optim.optimizer=spring)\n"
-      "  --network=NAME       select the wavefunction architecture (ferminet|psiformer|lapnet|nodusformer|fir_nodusformer)\n"
+      "  --network=NAME       wavefunction architecture (ferminet|psiformer|lapnet|nodusformer|nodusformer_s1|nodusformer_s2|fir_nodusformer)\n"
+      "  --nodusformer-preset=TIER  NodusFormer v2 arch tier before overrides (s1|s1_hybrid|s2|s2_hybrid|s2_wide|s2_wide_hybrid|compact)\n"
       "  --optimizer=NAME     select the optimizer (res|ekspring|kfac|spring|kspring|lifecycle_ekspring|adam|lamb|none)\n"
       "  --correlated         NodusFormer with orbital bias, pair Jastrow and EK-SPRING (before overrides)\n"
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
@@ -57,6 +58,15 @@ bool starts_with(const std::string& s, const char* p) { return s.rfind(p, 0) == 
 
 std::string to_lower(std::string s) {
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return s;
+}
+
+std::string canonical_nf_preset_key(std::string s) {
+  s = to_lower(std::move(s));
+  for (char& c : s) {
+    if (c == '-') c = '_';
+  }
+  if (starts_with(s, "nodusformer_")) s.erase(0, std::strlen("nodusformer_"));
   return s;
 }
 
@@ -89,7 +99,7 @@ void print_tail_summary(const std::vector<ferminet::train::TrainStepStats>& hist
 
 int main(int argc, char** argv) {
   using namespace ferminet;
-  std::string preset, config_path;
+  std::string preset, config_path, nf_preset;
   std::string device = "auto";
   std::string precision;
   bool precision_set = false;
@@ -107,7 +117,39 @@ int main(int argc, char** argv) {
     else if (starts_with(a, "--preset=")) preset = a.substr(9);
     else if (starts_with(a, "--config=")) config_path = a.substr(9);
     else if (starts_with(a, "--config.")) overrides.push_back(a.substr(9));
-    else if (starts_with(a, "--network=")) overrides.push_back("network.network_type=" + a.substr(10));
+    else if (starts_with(a, "--nodusformer-preset=")) {
+      const std::string val = a.substr(std::strlen("--nodusformer-preset="));
+      if (!nf_preset.empty() && canonical_nf_preset_key(nf_preset) != canonical_nf_preset_key(val)) {
+        std::fprintf(stderr, "Conflicting NodusFormer presets: '%s' vs '%s'\n",
+                     nf_preset.c_str(), val.c_str());
+        return 2;
+      }
+      nf_preset = val;
+    }
+    else if (starts_with(a, "--nf-preset=")) {
+      const std::string val = a.substr(std::strlen("--nf-preset="));
+      if (!nf_preset.empty() && canonical_nf_preset_key(nf_preset) != canonical_nf_preset_key(val)) {
+        std::fprintf(stderr, "Conflicting NodusFormer presets: '%s' vs '%s'\n",
+                     nf_preset.c_str(), val.c_str());
+        return 2;
+      }
+      nf_preset = val;
+    }
+    else if (starts_with(a, "--network=")) {
+      const std::string net_val = a.substr(10);
+      const std::string net_lc = to_lower(net_val);
+      if (starts_with(net_lc, "nodusformer_") || starts_with(net_lc, "nodusformer-")) {
+        if (!nf_preset.empty() &&
+            canonical_nf_preset_key(nf_preset) != canonical_nf_preset_key(net_val)) {
+          std::fprintf(stderr, "Conflicting NodusFormer presets: '%s' vs '%s'\n",
+                       nf_preset.c_str(), net_val.c_str());
+          return 2;
+        }
+        nf_preset = net_val;
+      } else {
+        overrides.push_back("network.network_type=" + net_val);
+      }
+    }
     else if (starts_with(a, "--optimizer=")) overrides.push_back("optim.optimizer=" + to_lower(a.substr(12)));
     else if (starts_with(a, "--device=")) device = to_lower(a.substr(9));
     else if (starts_with(a, "--gpu-workspace-mib=")) {
@@ -151,6 +193,9 @@ int main(int argc, char** argv) {
       cfg.network.bias_orbitals = true;
       cfg.network.nodusformer.use_neural_pair_jastrow = true;
       opt::presets::apply_ekspring_preset(cfg);
+    }
+    if (!nf_preset.empty()) {
+      opt::presets::apply_nodusformer_tier_preset(cfg, nf_preset);
     }
     for (const auto& ov : overrides) cfg.apply_cli_override(ov);
     if (no_pretrain) cfg.pretrain.method = "none";

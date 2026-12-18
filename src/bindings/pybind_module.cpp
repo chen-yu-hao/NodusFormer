@@ -1539,6 +1539,27 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              c.sync_subconfigs();
            }, py::arg("key"), py::arg("value"), "Dotted-key override, e.g. cfg.set('optim.optimizer', 'spring')")
       .def("validate", [](const opt::FermiNetConfig& c) { c.validate(); })
+      .def("apply_nodusformer_preset",
+           [](opt::FermiNetConfig& c, const std::string& tier) -> opt::FermiNetConfig& {
+             opt::presets::apply_nodusformer_tier_preset(c, tier);
+             return c;
+           },
+           py::arg("tier") = "", py::return_value_policy::reference_internal,
+           "Apply a NodusFormer architecture preset ('', 's1', 's1_hybrid', 's2', 's2_hybrid', 's2_wide', 's2_wide_hybrid', 'compact')")
+      .def("apply_nodusformer_s1",
+           [](opt::FermiNetConfig& c) -> opt::FermiNetConfig& {
+             opt::presets::apply_nodusformer_s1_preset(c);
+             return c;
+           },
+           py::return_value_policy::reference_internal,
+           "Apply the thin-1e / fat-many-body NodusFormer v2 S1 architecture preset (d_g=48, H=4, hd=16, qk=16, K=16, R=32, dense_v, Wo=True)")
+      .def("apply_nodusformer_s2",
+           [](opt::FermiNetConfig& c) -> opt::FermiNetConfig& {
+             opt::presets::apply_nodusformer_s2_preset(c);
+             return c;
+           },
+           py::return_value_policy::reference_internal,
+           "Apply the thin-1e / fat-many-body NodusFormer v2 S2 architecture preset (d_g=64, H=4, hd=24, qk=16, K=24, R=32, dense_v, Wo=True)")
       .def("apply_res",
            [](opt::FermiNetConfig& c, std::size_t H, std::size_t r, int K, bool ck_ekfac) {
              opt::presets::apply_res_preset(c, H, r, K, ck_ekfac);
