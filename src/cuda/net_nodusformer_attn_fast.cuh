@@ -9,6 +9,8 @@
 #include <vector>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -72,6 +74,23 @@ __device__ __forceinline__ T warp_max_af(T val) {
     if (other > val) val = other;
   }
   return val;
+}
+
+inline bool env_flag_enabled(const char* name) noexcept {
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0') return false;
+  if (v[0] == '0' && v[1] == '\0') return false;
+  if (std::strcmp(v, "false") == 0 || std::strcmp(v, "FALSE") == 0 ||
+      std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
+      std::strcmp(v, "no") == 0 || std::strcmp(v, "NO") == 0) {
+    return false;
+  }
+  return true;
+}
+
+inline bool disable_fast_dense_v() noexcept {
+  static const bool kDisabled = env_flag_enabled("FERMINET_DISABLE_FAST_DENSE_V");
+  return kDisabled;
 }
 
 template <int KernelTag, typename T, typename KernelFn>
@@ -6921,6 +6940,7 @@ __global__ __launch_bounds__(128, 4) void fused_sparse_add_tanh_res_rmsnorm_jet_
     if (lane == 0) s_red[0][wid] = w_ms;
     __syncthreads();
     const T tot_ms = (s_red[0][0] + s_red[0][1]) + (s_red[0][2] + s_red[0][3]);
+    __syncthreads();
     s = af_rsqrt(tot_ms * kInvC + kEps);
     s2 = s * s;
     yu0 *= s;
@@ -7420,6 +7440,7 @@ __global__ __launch_bounds__(64, 6) void fused_sparse_add_tanh_res_rmsnorm_jet_t
     if (lane == 0) s_red[0][wid] = w_ms;
     __syncthreads();
     s = af_rsqrt((s_red[0][0] + s_red[0][1]) * kInvC + kEps);
+    __syncthreads();
     s2 = s * s;
     if (active) {
       yu0 *= s;
@@ -8557,8 +8578,8 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
     }
   }
 
-  static const bool kDisableFastQk16 = (std::getenv("FERMINET_DISABLE_FAST_DENSE_V") != nullptr);
-  if (!kDisableFastQk16 && !head_major && qk_dim > detail_attn::kMaxFastQk && qk_dim <= 16) {
+  if (!detail_attn::disable_fast_dense_v() && !head_major && qk_dim > detail_attn::kMaxFastQk &&
+      qk_dim <= 16) {
     constexpr int kMaxQk16 = 16;
     const std::size_t warp_stride = 2 * ne + 6 * kMaxQk16;
     const std::size_t smem_v32 =
@@ -8872,8 +8893,8 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
     }
   }
 
-  static const bool kDisableFastQk16 = (std::getenv("FERMINET_DISABLE_FAST_DENSE_V") != nullptr);
-  if (!kDisableFastQk16 && !head_major && qk_dim > detail_attn::kMaxFastQk && qk_dim <= 16) {
+  if (!detail_attn::disable_fast_dense_v() && !head_major && qk_dim > detail_attn::kMaxFastQk &&
+      qk_dim <= 16) {
     constexpr int kMaxQk16 = 16;
     const std::size_t warp_stride = 2 * ne + 5 * kMaxQk16 + kMaxQk16 * kMaxQk16;
     const std::size_t smem_v32 =
@@ -9242,12 +9263,11 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
                                              saved_attended, saved_tanh, saved_pre, saved_post);
     }
   } else if (C <= 128) {
-    static const bool kDisableFastCvec = (std::getenv("FERMINET_DISABLE_FAST_DENSE_V") != nullptr);
     const bool al16 = (reinterpret_cast<std::uintptr_t>(a_tm) % 16u == 0u) &&
                       (reinterpret_cast<std::uintptr_t>(ha_tm) % 16u == 0u);
     const bool spin_al16 =
         (a_spin_ec_out != nullptr) && (reinterpret_cast<std::uintptr_t>(a_spin_ec_out) % 16u == 0u);
-    if (!kDisableFastCvec && (C == 96 || C == 128) && al16) {
+    if (!detail_attn::disable_fast_dense_v() && (C == 96 || C == 128) && al16) {
       auto run_cvec = [&](auto tag_c) -> bool {
         constexpr int kCFix = decltype(tag_c)::value;
         if constexpr (std::is_same_v<T, float>) {
@@ -15114,9 +15134,9 @@ inline bool linear_tc(CudaContext& ctx,
     // On Hopper (sm_90, 67 TFLOP/s FP32 FFMA), SGEMM is already memory-bound for narrow `K`/`N`
     // (`K <= 128`), so skipping the extra 3x-FP16 activation split HBM pass is strictly faster.
     if (M < 512 || N < 32 || K < 32 || K * N < 4096) return false;
-    static const bool kDisableFastSm90Skip =
-        (std::getenv("FERMINET_DISABLE_FAST_DENSE_V") != nullptr);
-    if (!kDisableFastSm90Skip && ctx.props().major >= 9 && K <= 128 && N <= 128) return false;
+    if (!detail_attn::disable_fast_dense_v() && ctx.props().major >= 9 && K <= 128 && N <= 128) {
+      return false;
+    }
     const std::size_t K_pad = (K + 15u) & ~std::size_t(15u);
     DeviceArenaScope sc(ctx.arena());
     __half* A_hi = ctx.arena().alloc<__half>(M * K_pad);
@@ -16972,28 +16992,26 @@ inline void launch_dense_v_scores(CudaContext& ctx,
                                   T* saved_probs) {
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  static const bool kDisableFastDv = (std::getenv("FERMINET_DISABLE_FAST_DENSE_V") != nullptr);
-  if (!kDisableFastDv && ne > 0 && ne <= 64 && qk_dim > 0 && qk_dim <= 16) {
+  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
+  if (!detail_attn::disable_fast_dense_v() && ne > 0 && ne <= 64 && qk_dim > 0 && qk_dim <= 16) {
     const std::size_t max_qk = (qk_dim <= 8) ? 8 : 16;
     const std::size_t coop_smem = (5 * ne * max_qk + 4 * (8 * ne + 5 * max_qk)) * sizeof(T);
-    if (coop_smem <= max_smem) {
-      auto run_coop = [&](auto tag_qk) {
+    if (coop_smem <= max_dyn_smem) {
+      auto run_coop = [&](auto tag_qk, auto tag_cid) {
         constexpr int kMaxQk = decltype(tag_qk)::value;
+        constexpr int kCid = decltype(tag_cid)::value;
         auto kern = dense_v_sparse_scores_coop_kernel<T, kMaxQk>;
-        if (coop_smem > def_smem) {
-          cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-          FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-          if (cap_st == cudaStreamCaptureStatusNone) {
-            FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-                kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(coop_smem)));
-          }
-        }
+        detail_attn::configure_attn_kernel_smem<kCid, T>(ctx.device_id(), kern, coop_smem, def_smem,
+                                                         ctx.stream());
         kern<<<static_cast<unsigned int>(B_c * H), 128, coop_smem, ctx.stream()>>>(
             B_c, ne, H, qk_dim, q_5p, k_5p, b_hm_all, h_tot, bias_col0, s_buf, dqk_c_s_buf,
             s_qdk_buf, ls_buf, saved_probs);
       };
-      if (qk_dim <= 8) run_coop(std::integral_constant<int, 8>{});
-      else run_coop(std::integral_constant<int, 16>{});
+      if (qk_dim <= 8) {
+        run_coop(std::integral_constant<int, 8>{}, std::integral_constant<int, 146>{});
+      } else {
+        run_coop(std::integral_constant<int, 16>{}, std::integral_constant<int, 147>{});
+      }
       return;
     }
   }
@@ -17730,27 +17748,30 @@ inline void preconfigure_dense_v_scores_smem(const CudaContext& ctx, std::size_t
         detail_dense_v::dense_v_sparse_scores_jet_kernel<T>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
   }
+  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
   if (ne > 0 && ne <= 64) {
     const std::size_t sc8 = (5 * ne * 8 + 4 * (8 * ne + 5 * 8)) * sizeof(T);
     const std::size_t sc16 = (5 * ne * 16 + 4 * (8 * ne + 5 * 16)) * sizeof(T);
-    if (sc8 > def_smem && sc8 <= max_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 8>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sc8)));
+    if (sc8 <= max_dyn_smem) {
+      detail_attn::configure_attn_kernel_smem<146, T>(
+          ctx.device_id(), detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 8>, sc8, def_smem,
+          ctx.stream());
     }
-    if (sc16 > def_smem && sc16 <= max_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 16>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sc16)));
+    if (sc16 <= max_dyn_smem) {
+      detail_attn::configure_attn_kernel_smem<147, T>(
+          ctx.device_id(), detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 16>, sc16, def_smem,
+          ctx.stream());
     }
-    const std::size_t vl32 = 4 * ne * 32 * sizeof(T);
-    if (vl32 > def_smem && vl32 <= max_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_dense_v::dense_v_val_lap_coop_kernel<T, false>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(vl32)));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_dense_v::dense_v_val_lap_coop_kernel<T, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(vl32)));
+    // Clamp to `max_dyn_smem` so GPUs where `hd == 32` exceeds opt-in SMEM still preconfigure
+    // the maximum legal dynamic SMEM for smaller `hd < 32` before CUDA graph capture.
+    const std::size_t vl_cap = std::min<std::size_t>(4 * ne * 32 * sizeof(T), max_dyn_smem);
+    if (vl_cap > 0) {
+      detail_attn::configure_attn_kernel_smem<148, T>(
+          ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, false>, vl_cap, def_smem,
+          ctx.stream());
+      detail_attn::configure_attn_kernel_smem<149, T>(
+          ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, true>, vl_cap, def_smem,
+          ctx.stream());
     }
   }
   if constexpr (std::is_same_v<T, float>) {
@@ -17877,17 +17898,17 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
       s_qdk_buf, ls_buf, saved_probs);
 
   const std::size_t d_a = H * hd;
-  static const bool kDisableFastDv = (std::getenv("FERMINET_DISABLE_FAST_DENSE_V") != nullptr);
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
   const std::size_t tile_smem = 16 * d_a * sizeof(T);
   const std::size_t vl_smem = 4 * ne * hd * sizeof(T);
   const bool tiled_eligible =
-      TokenMajor && !kDisableFastDv && ((hd * sizeof(T)) % 16u == 0u) &&
-      ((d_a * sizeof(T)) % 16u == 0u) &&
+      TokenMajor && !detail_attn::disable_fast_dense_v() && (v_a_and_sv_scratch != out_buf) &&
+      ((hd * sizeof(T)) % 16u == 0u) && ((d_a * sizeof(T)) % 16u == 0u) &&
       (reinterpret_cast<std::uintptr_t>(v_a_and_sv_scratch) % 16u == 0u) &&
       (reinterpret_cast<std::uintptr_t>(out_buf) % 16u == 0u) && (hd <= 32) && (ne <= 64) &&
-      (tile_smem <= def_smem) && (vl_smem <= max_smem);
+      (tile_smem <= def_smem) && (vl_smem <= max_dyn_smem);
   // Fast zero-transpose fused FP32 engine for `d_a in {64, 96, 128, 256}` & small `ne`:
   // For `ne > 32` with `hd <= 32` (e.g. 42e benzene), tiled coalesced cuBLAS `S @ v_hm` beats
   // SIMT `ne x ne` loops + `atomicAdd` contention by >2x on H200.
@@ -17962,15 +17983,10 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
         ne, static_cast<long long>(nn), v_hm, n_pl * hd, static_cast<long long>(ne * n_pl * hd),
         T(0), sv_hm, n_pl * hd, static_cast<long long>(ne * n_pl * hd), bh_tot);
 
-    if (vl_smem > def_smem) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-      if (cap_st == cudaStreamCaptureStatusNone) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            detail_dense_v::dense_v_val_lap_coop_kernel<T, AccumOut>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(vl_smem)));
-      }
-    }
+    constexpr int kVlCid = AccumOut ? 149 : 148;
+    detail_attn::configure_attn_kernel_smem<kVlCid, T>(
+        ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, AccumOut>, vl_smem,
+        def_smem, ctx.stream());
     detail_dense_v::dense_v_val_lap_coop_kernel<T, AccumOut>
         <<<static_cast<unsigned int>(bh_tot), 128, vl_smem, ctx.stream()>>>(
             bh_tot, ne, H, hd, v_hm, sv_hm, v_val_hm, v_gdiag_hm, dqk_c_s_buf, s_qdk_buf, ls_buf,
