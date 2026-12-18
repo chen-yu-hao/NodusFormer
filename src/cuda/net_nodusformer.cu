@@ -5459,6 +5459,37 @@ __global__ void transpose_a_tm_to_spin_ec_kernel(std::size_t B_c,
   a_spin_ec[ch_off + ((b * n_pl + pl) * ns_ch + il) * d_a + c] = a_tm[idx];
 }
 
+template <typename T>
+__global__ __launch_bounds__(64) void transpose_a_tm_to_spin_ec_vec_kernel(
+    std::size_t tok_off,
+    std::size_t tok_sub,
+    std::size_t B_c,
+    std::size_t ne,
+    std::size_t n_pl,
+    std::size_t d_a,
+    std::size_t ns0,
+    const T* __restrict__ a_tm,
+    T* __restrict__ a_spin_ec) {
+  using Vec = std::conditional_t<std::is_same_v<T, float>, float4, double2>;
+  constexpr std::size_t kVec = sizeof(Vec) / sizeof(T);
+  const std::size_t pl = static_cast<std::size_t>(blockIdx.x);
+  const std::size_t tok_loc = static_cast<std::size_t>(blockIdx.y);
+  if (pl >= n_pl || tok_loc >= tok_sub) return;
+  const std::size_t tok = tok_off + tok_loc;
+  const std::size_t b = tok / ne;
+  const std::size_t i = tok - b * ne;
+  const bool is_ch1 = (i >= ns0);
+  const std::size_t ns_ch = is_ch1 ? (ne - ns0) : ns0;
+  const std::size_t il = is_ch1 ? (i - ns0) : i;
+  const std::size_t ch_off = is_ch1 ? (ns0 * B_c * n_pl * d_a) : 0;
+  const std::size_t vec_da = d_a / kVec;
+  const Vec* src = reinterpret_cast<const Vec*>(a_tm + (tok * n_pl + pl) * d_a);
+  Vec* dst = reinterpret_cast<Vec*>(a_spin_ec + ch_off + ((b * n_pl + pl) * ns_ch + il) * d_a);
+  for (std::size_t vc = static_cast<std::size_t>(threadIdx.x); vc < vec_da; vc += 64) {
+    dst[vc] = src[vc];
+  }
+}
+
 // Pack `g_5p[B_c * 5, ne, d_g]` into spin-contiguous `[B_c * 5 * ns, d_g]` for giant flat `orbital_1e` GEMM:
 template <typename T>
 __global__ void pack_g5p_spin_kernel(std::size_t bp_tot,
@@ -11291,10 +11322,10 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
   const std::size_t K_tile =
       (!lr_iso_or_null || ne <= 32 || use_fp64_large_rank16 || use_fused_olr_traces_fp32)
           ? k_tot
-          : (zero_scatter_lr_tm && ne <= 64
+          : (zero_scatter_lr_tm && rank == 16 && ne <= 64
                  ? k_tot
-                 : (zero_scatter_lr_tm && ne <= 108 ? std::min<std::size_t>(8, k_tot)
-                                                    : std::min<std::size_t>(4, k_tot)));
+                 : (zero_scatter_lr_tm && rank == 16 && ne <= 108 ? std::min<std::size_t>(8, k_tot)
+                                                                  : std::min<std::size_t>(4, k_tot)));
   const std::size_t n_olr_total = k_tot * rank;
   const bool narrow_olr = n_olr_total == 64 && any_dense_v && cfg_.use_attn_out_proj &&
                           compact_projected_q && H == 4 && cfg_.qk_dim == 8;
@@ -12162,10 +12193,23 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
         }
       }
       if (use_spin_ec_lr && !fuse_olr_into_last_dense && !wrote_a_spin_ec) {
-        const std::size_t n_elems = B_c * ne * (D + 2) * d_a;
-        transpose_a_tm_to_spin_ec_kernel<T>
-            <<<static_cast<unsigned int>((n_elems + 255) / 256), 256, 0, ctx.stream()>>>(
-                B_c, ne, D + 2, d_a, ns0, a_tm, a_spin_ec);
+        if (((d_a * sizeof(T)) % 16u == 0u) &&
+            (reinterpret_cast<std::uintptr_t>(a_tm) % 16u == 0u) &&
+            (reinterpret_cast<std::uintptr_t>(a_spin_ec) % 16u == 0u)) {
+          constexpr std::size_t kMaxGridY = 32768;
+          const std::size_t bn = B_c * ne;
+          for (std::size_t tok0 = 0; tok0 < bn; tok0 += kMaxGridY) {
+            const std::size_t tok_sub = std::min<std::size_t>(kMaxGridY, bn - tok0);
+            const dim3 grid(static_cast<unsigned int>(D + 2), static_cast<unsigned int>(tok_sub));
+            transpose_a_tm_to_spin_ec_vec_kernel<T><<<grid, 64, 0, ctx.stream()>>>(
+                tok0, tok_sub, B_c, ne, D + 2, d_a, ns0, a_tm, a_spin_ec);
+          }
+        } else {
+          const std::size_t n_elems = B_c * ne * (D + 2) * d_a;
+          transpose_a_tm_to_spin_ec_kernel<T>
+              <<<static_cast<unsigned int>((n_elems + 255) / 256), 256, 0, ctx.stream()>>>(
+                  B_c, ne, D + 2, d_a, ns0, a_tm, a_spin_ec);
+        }
       }
     }  // `backbone_scope` freed!
 
@@ -13769,6 +13813,7 @@ void GpuNodusFormer<T>::eval_param_grad_chunk(CudaContext& ctx,
         eval_en_jastrow_primal_accum_kernel<T>
             <<<static_cast<unsigned int>((B_c * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
                 B_c, ne, na, P + lay_.off_en_jastrow, d_r_ae, d_log_abs_c);
+      }
     }
     if (lay_.has_det_weights) {
       detail::commit_per_walker_param_block<T>(
