@@ -1758,7 +1758,6 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
     DeviceBuffer<T> d_ta(na > 0 ? B * M_slots * na * na : 0);
     DeviceBuffer<T> d_tb(nb > 0 ? B * M_slots * nb * nb : 0);
     DeviceBuffer<T> d_pgrad(P, true, ctx_.stream());
-    DeviceBuffer<T> d_pgrad_c(P, true, ctx_.stream());
 
     const std::string pre_opt_name = lower(cfg_.pretrain.optimizer);
     const bool use_pre_lamb = (pre_opt_name == "lamb");
@@ -1818,35 +1817,28 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
                                                  d_la);
         };
 
-    const int every = std::max(1, iters / 10);
+    const int every = (iters >= 500) ? 100 : std::max(1, iters / 10);
     hist.losses.reserve(static_cast<std::size_t>(iters));
     hist.pmoves.reserve(static_cast<std::size_t>(iters));
-    const double inv_s = 1.0 / static_cast<double>(S);
 
     for (int step_i = 0; step_i < iters; ++step_i) {
-      if (P > 0) {
-        FERMINET_CUDA_CHECK(cudaMemsetAsync(d_pgrad.data(), 0, P * sizeof(T), ctx_.stream()));
-      }
+      // All S replicas in the meta-determinant share the exact same single-replica marginal
+      // distribution; rotating one replica `c = step_i % S` per step supervises all S states'
+      // orbitals simultaneously on B configurations with Sx lower pretraining cost.
+      const std::size_t c = static_cast<std::size_t>(step_i) % S;
+      slice_replica_coords_cuda<T>(ctx_, B, S, D1, c, d_R_.data(), d_R_c.data());
+      scf_target_->eval_planned_target_matrices_batch(
+          ctx_, B, d_R_c.data(), plan, na > 0 ? d_ta.data() : nullptr,
+          nb > 0 ? d_tb.data() : nullptr);
       double loss = 0.0;
-      for (std::size_t c = 0; c < S; ++c) {
-        slice_replica_coords_cuda<T>(ctx_, B, S, D1, c, d_R_.data(), d_R_c.data());
-        scf_target_->eval_planned_target_matrices_batch(
-            ctx_, B, d_R_c.data(), plan, na > 0 ? d_ta.data() : nullptr,
-            nb > 0 ? d_tb.data() : nullptr);
-        double loss_c = 0.0;
-        if (plan.multi_det_per_state && gnf_base != nullptr) {
-          loss_c = gnf_base->eval_orbitals_mse_grad_multidet_batch(
-              ctx_, B, d_R_c.data(), plan.kdet_per_state,
-              na > 0 ? d_ta.data() : nullptr, nb > 0 ? d_tb.data() : nullptr, d_pgrad_c.data());
-        } else {
-          loss_c = base_wf_->eval_orbitals_mse_grad_batch(
-              ctx_, B, d_R_c.data(), na > 0 ? d_ta.data() : nullptr,
-              nb > 0 ? d_tb.data() : nullptr, d_pgrad_c.data());
-        }
-        loss += loss_c * inv_s;
-        if (P > 0) {
-          blas::axpy<T>(ctx_, P, static_cast<T>(inv_s), d_pgrad_c.data(), d_pgrad.data());
-        }
+      if (plan.multi_det_per_state && gnf_base != nullptr) {
+        loss = gnf_base->eval_orbitals_mse_grad_multidet_batch(
+            ctx_, B, d_R_c.data(), plan.kdet_per_state,
+            na > 0 ? d_ta.data() : nullptr, nb > 0 ? d_tb.data() : nullptr, d_pgrad.data());
+      } else {
+        loss = base_wf_->eval_orbitals_mse_grad_batch(
+            ctx_, B, d_R_c.data(), na > 0 ? d_ta.data() : nullptr,
+            nb > 0 ? d_tb.data() : nullptr, d_pgrad.data());
       }
       if (use_pre_lamb) {
         pre_lamb.step(ctx_, base_wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
@@ -1863,8 +1855,11 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
       hist.losses.push_back(loss);
       hist.pmoves.push_back(diag.pmove);
       if (opts_.verbose && (step_i % every == 0 || step_i == iters - 1)) {
-        std::printf("[gpu_pretrain] iter %5d | multi-state (S=%zu%s) orbital MSE = %.6e | pmove = %.3f\n",
-                    step_i, S, plan.multi_det_per_state ? ", CISD-multidet" : "", loss, diag.pmove);
+        const double el_s = ms_since(t0) / 1e3;
+        std::printf("[gpu_pretrain] iter %5d/%d | multi-state (S=%zu%s) orbital MSE = %.6e | pmove = %.3f | %.1fs\n",
+                    step_i, iters, S, plan.multi_det_per_state ? ", CISD-multidet" : "", loss,
+                    diag.pmove, el_s);
+        std::fflush(stdout);
       }
     }
 
@@ -1878,6 +1873,7 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
       std::printf("[gpu_trainer] multi-state pretrain (S=%zu, %s, %d iters) done in %.2f s\n",
                   S, plan.multi_det_per_state ? "CISD-multidet" : "SCF/CISD", iters,
                   ms_since(t0) / 1e3);
+      std::fflush(stdout);
     }
     return hist;
   }
