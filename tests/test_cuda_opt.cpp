@@ -2261,6 +2261,8 @@ void test_centered_diag_and_centered_shrink_gpu(CudaContext& ctx) {
       REQUIRE_TRUE(e32 < 1.0e-5, "GPU FP32 CenteredShrink parity violated");
     }
   }
+}
+
 void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
   std::vector<ParamBlockMeta> blocks = {
       {"layer0/w", 0, 16, 4, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 4}},
