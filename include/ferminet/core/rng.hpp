@@ -101,8 +101,8 @@ class PCG64 {
   /// Uniform 64-bit unsigned integer in `[0, 2^64 - 1]`.
   std::uint64_t next_u64() noexcept {
     step_state();
-    const std::uint64_t xorshifted = static_cast<std::uint64_t>(
-        ((state_ >> 64U) ^ state_) >> 64U);
+    const std::uint64_t xorshifted =
+        static_cast<std::uint64_t>(state_ >> 64U) ^ static_cast<std::uint64_t>(state_);
     const unsigned int rot = static_cast<unsigned int>(state_ >> 122U);
     return (xorshifted >> rot) | (xorshifted << ((-rot) & 63U));
   }

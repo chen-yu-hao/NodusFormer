@@ -740,10 +740,10 @@ void test_rng_and_parallel() {
   {
     PCG64 reference_rng(123456789ULL);
     constexpr std::uint64_t kExpected[] = {
-        0xFEDBF5FAC3CAB159ULL,
-        0x1FD4DCBC8C439E36ULL,
-        0x604B7EC7432D9F2CULL,
-        0x4F385B6EEF7632E9ULL,
+        0x1106C6668E2C3A13ULL,
+        0x39B6B81155F0CB08ULL,
+        0x99FAE8DE88AEB806ULL,
+        0x05DBD192DD280C3AULL,
     };
     for (const std::uint64_t expected : kExpected) {
       CHECK_TRUE(reference_rng.next_u64() == expected);

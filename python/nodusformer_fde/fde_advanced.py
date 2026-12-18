@@ -1161,18 +1161,16 @@ def eval_damped_electric_field_kernel(
       )
     return d * scale[..., None]
 
-  if damping_mode == "thole_exp":
-    ar3 = ar * ar * ar
-    small = ar < 0.05
-    scale = np.empty_like(r)
-    if np.any(~small):
-      scale[~small] = (1.0 - np.exp(-ar3[~small])) / (r[~small] ** 3)
-    if np.any(small):
-      s3 = ar3[small]
-      scale[small] = (float(a_damp) ** 3) * (1.0 - 0.5 * s3 + (s3 * s3) / 6.0)
-    return d * scale[..., None]
-
-  raise ValueError(f"Unknown damping_mode={damping_mode!r}")
+  # damping_mode == "thole_exp"
+  ar3 = ar * ar * ar
+  small = ar < 0.05
+  scale = np.empty_like(r)
+  if np.any(~small):
+    scale[~small] = (1.0 - np.exp(-ar3[~small])) / (r[~small] ** 3)
+  if np.any(small):
+    s3 = ar3[small]
+    scale[small] = (float(a_damp) ** 3) * (1.0 - 0.5 * s3 + (s3 * s3) / 6.0)
+  return d * scale[..., None]
 
 
 def eval_active_electric_field_walkers(
