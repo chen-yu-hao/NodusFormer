@@ -987,6 +987,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (!std::isfinite(rc.ekfac_ema_decay) || rc.ekfac_ema_decay <= 0.0 || rc.ekfac_ema_decay > 1.0) {
       throw std::invalid_argument("optim.res.ekfac_ema_decay must be in (0, 1]");
     }
+    if (!std::isfinite(rc.centered_shrink_tau) || rc.centered_shrink_tau < 0.0 ||
+        rc.centered_shrink_tau > 1.0) {
+      throw std::invalid_argument("optim.res.centered_shrink_tau must be finite and in [0.0, 1.0]");
+    }
     if (!std::isfinite(rc.oos_fs_scale) || rc.oos_fs_scale <= 0.0) {
       throw std::invalid_argument("optim.res.oos_fs_scale must be finite and > 0");
     }
@@ -2251,6 +2255,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.res.cov_warmup_steps") cfg.optim.res.cov_warmup_steps = as_int();
   else if (key == "optim.res.use_ekfac") cfg.optim.res.use_ekfac = as_bool();
   else if (key == "optim.res.ekfac_mode") cfg.optim.res.ekfac_mode = parse_ekfac_mode(raw_val);
+  else if (key == "optim.res.centered_shrink_tau") cfg.optim.res.centered_shrink_tau = as_dbl();
   else if (key == "optim.res.use_pi_damping") cfg.optim.res.use_pi_damping = as_bool();
   else if (key == "optim.res.ekfac_ema_decay") cfg.optim.res.ekfac_ema_decay = as_dbl();
   else if (key == "optim.res.use_oos_trust_region") cfg.optim.res.use_oos_trust_region = as_bool();
@@ -3034,6 +3039,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"l2_reg\": " << optim.res.l2_reg
     << ", \"use_ekfac\": " << (optim.res.use_ekfac ? "true" : "false")
     << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.res.ekfac_mode))
+    << ", \"centered_shrink_tau\": " << optim.res.centered_shrink_tau
     << ", \"use_pi_damping\": " << (optim.res.use_pi_damping ? "true" : "false")
     << ", \"cov_ema_decay\": " << optim.res.cov_ema_decay
     << ", \"ekfac_ema_decay\": " << optim.res.ekfac_ema_decay
@@ -3747,11 +3753,12 @@ void apply_res_preset(FermiNetConfig& cfg,
                       int rnc_order,
                       bool ck_ekfac) {
   cfg.optim.optimizer = "res";
+  cfg.optim.lr = {0.05, 1.0, 10000.0};
   cfg.optim.clip_local_energy = 5.0;
-  cfg.optim.clip_median = false;
+  cfg.optim.clip_median = true;
   cfg.optim.center_at_clip = true;
-  cfg.optim.ema_decay = 0.0;
-  cfg.optim.ema_start_step = -1;
+  cfg.optim.ema_decay = 0.999;
+  cfg.optim.ema_start_step = 0;
   cfg.optim.robust = RobustOptConfig{};
   cfg.optim.round2 = Round2OptConfig{};
   cfg.optim.lifecycle = LifecycleOptConfig{};
@@ -3762,41 +3769,13 @@ void apply_res_preset(FermiNetConfig& cfg,
   rc.subsample_size = subsample_size;
   rc.ring_slots = ring_slots;
   rc.ck_ekfac = ck_ekfac;
-  rc.subsample_mode = SubsampleMode::Contiguous;
-  rc.ekfac_mode = EkfacMode::Raw;
-  rc.use_pi_damping = true;
-  rc.cov_update_every = 5;
-  rc.eig_update_every = 0;  // auto: 25 when H == 1, 500 when H > 1
-  rc.cov_warmup_steps = 50;
-  rc.ring_decay = 0.95;
-  rc.ring_geodesic_sigma_fs = 0.10;
-  rc.ring_reset_fs_norm = 0.0;
-  rc.ring_vram_budget_gib = 6.0;
-  rc.momentum_gain_mode = MomentumGainMode::UnitEma;
-  rc.momentum = {0.92, 0.0, 200};
-  rc.alpha = {0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
-  rc.norm_anneal = {1.0e-3, 1.0e-3, 10000};
-  rc.use_oos_trust_region = true;
-  rc.oos_fs_scale = 2.2;
-  if (ring_slots > 1) {
-    // Validated RES (H > 1, e.g. H = 16) deep-ring recipe:
-    cfg.optim.lr = {0.012, 1.0, 100000.0};
-    rc.damping = {1.0e-4, DampingMode::Adaptive, 5.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
-  } else {
-    // Validated RES (H = 1) universal fast recipe:
-    cfg.optim.lr = {0.05, 1.0, 100000.0};
-    rc.damping = {1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
-  }
   cfg.optim.res = rc;
   cfg.sync_subconfigs();
 }
 
 void apply_ekspring_p1_preset(FermiNetConfig& cfg) {
-  // Compatibility alias pointing to RES (H = 16, r = 128, K = 2, CK-EKFAC) + immediate FP64 EMA:
+  // Compatibility alias pointing to RES (H = 16, r = 128, K = 2, CK-EKFAC + CenteredShrink + EMA):
   apply_res_preset(cfg, /*ring_slots=*/16, /*subsample_size=*/128, /*rnc_order=*/2, /*ck_ekfac=*/true);
-  cfg.optim.ema_decay = 0.999;
-  cfg.optim.ema_start_step = 0;
-  cfg.sync_subconfigs();
 }
 
 void apply_modern_sampler_preset(FermiNetConfig& cfg, bool enable_smc) {

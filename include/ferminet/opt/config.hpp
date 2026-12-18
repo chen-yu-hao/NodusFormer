@@ -587,7 +587,7 @@ void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);
 void apply_ekspring_preset(FermiNetConfig& cfg);
 void apply_res_preset(FermiNetConfig& cfg,
-                      std::size_t ring_slots = 1,
+                      std::size_t ring_slots = 16,
                       std::size_t subsample_size = 128,
                       int rnc_order = 2,
                       bool ck_ekfac = true);

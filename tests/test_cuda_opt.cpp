@@ -2715,13 +2715,18 @@ void test_res_optimizer_gpu(CudaContext& ctx) {
   const std::size_t H = 4;
   const std::size_t B = 64;
 
-  // 1. Construct directly from `FermiNetConfig` via `apply_res_preset` (H=4, K=2, CK-EKFAC) & K=1:
+  // 1. Construct directly from `FermiNetConfig` via `apply_res_preset` (H=4, K=2, CK-EKFAC + CenteredShrink) & K=1:
   FermiNetConfig fcfg = presets::make_ch4();
   presets::apply_res_preset(fcfg, /*ring_slots=*/H, /*subsample_size=*/r, /*rnc_order=*/2,
                             /*ck_ekfac=*/true);
   fcfg.optim.res.use_oos_trust_region = false;
   fcfg.optim.res.cov_warmup_steps = 0;
   fcfg.optim.res.geodesic_warmup_steps = 7;
+  fcfg.optim.res.geodesic_full_batch_vjp = false;
+  fcfg.optim.res.geodesic_self_curvature = false;
+  fcfg.optim.res.geodesic_compare_tangent = false;
+  fcfg.optim.res.geodesic_oos_guard = false;
+  fcfg.optim.res.geodesic_damping = 0.0;
   fcfg.optim.res.geodesic_max_ratio = 100.0;  // unclamped to verify exact GPU 1/sw_cur scaling!
   fcfg.optim.res.geodesic_guard.min_ess = 0.0;
   fcfg.optim.res.geodesic_guard.max_defect = 0.0;
@@ -2774,9 +2779,12 @@ void test_res_optimizer_gpu(CudaContext& ctx) {
   d_p_k1.upload(init_p.data(), P, ctx.stream());
   GpuEkSpringOptimizer<double> gpu_k2(fcfg, blocks, P, &ctx, d_p_k2.data());
   GpuEkSpringOptimizer<double> gpu_k1(fcfg_k1, blocks, P, &ctx, d_p_k1.data());
-  REQUIRE_TRUE(gpu_k2.config().centered_marginal_kfac && gpu_k2.config().ring_slots == H &&
+  REQUIRE_TRUE(gpu_k2.config().centered_marginal_kfac &&
+                   gpu_k2.config().ekfac_mode == EkfacMode::CenteredShrink &&
+                   std::abs(gpu_k2.config().centered_shrink_tau - 0.15) < 1.0e-15 &&
+                   gpu_k2.config().ring_slots == H &&
                    gpu_k2.config().eig_update_every == 500 && gpu_k2.config().use_geodesic,
-               "GpuEkSpringOptimizer(FermiNetConfig) resolves RES H=4 K=2 config");
+               "GpuEkSpringOptimizer(FermiNetConfig) resolves RES H=4 K=2 CK-EKFAC + CenteredShrink config");
   REQUIRE_TRUE(!gpu_k1.config().use_geodesic, "GpuEkSpringOptimizer(FermiNetConfig) resolves RES K=1");
 
   EkSpringStepHooks<double> hooks{};

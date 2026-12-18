@@ -1138,7 +1138,8 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
 
   std::vector<double> m_cross(P, id_w);
   if (cfg_.use_pi_damping) {
-    const bool use_centered_pi = cfg_.use_ekfac && (cfg_.ekfac_mode == EkfacMode::CenteredShrink);
+    const bool use_centered_pi =
+        !use_ck && cfg_.use_ekfac && (cfg_.ekfac_mode == EkfacMode::CenteredShrink);
     estimator_.compute_pi_damping_cross(state_.kfac_diag.data(), id_w, m_cross.data(), use_centered_pi);
   }
 

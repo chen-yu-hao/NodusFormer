@@ -2237,7 +2237,7 @@ void test_ekspring_det_weights_controls() {
 }
 
 void test_ekspring_p1_centered_ring() {
-  // 1. Compatibility alias `apply_ekspring_p1_preset` -> RES (H=16, r=128, K=2, CK-EKFAC + immediate EMA):
+  // 1. Compatibility alias `apply_ekspring_p1_preset` -> RES (H=16, r=128, K=2, CK-EKFAC + CenteredShrink + EMA):
   FermiNetConfig cfg = presets::make_ch4();
   cfg.apply_cli_override("optim.round2.history_len=4");
   cfg.apply_cli_override("optim.robust.ps_clip=true");
@@ -2247,18 +2247,21 @@ void test_ekspring_p1_centered_ring() {
   REQUIRE_TRUE(cfg.optim.optimizer == "res", "P-I alias optimizer == res");
   REQUIRE_NEAR(cfg.optim.ema_decay, 0.999, 1.0e-15, "P-I ema_decay");
   REQUIRE_TRUE(cfg.optim.ema_start_step == 0, "P-I ema_start_step == 0");
-  REQUIRE_NEAR(cfg.optim.lr.rate, 0.012, 1.0e-15, "P-I lr.rate");
+  REQUIRE_TRUE(cfg.optim.clip_median, "P-I clip_median == true");
+  REQUIRE_NEAR(cfg.optim.lr.rate, 0.05, 1.0e-15, "P-I lr.rate");
   REQUIRE_NEAR(cfg.optim.lr.decay, 1.0, 1.0e-15, "P-I lr.decay");
-  REQUIRE_NEAR(cfg.optim.lr.delay, 100000.0, 1.0e-15, "P-I lr.delay");
+  REQUIRE_NEAR(cfg.optim.lr.delay, 10000.0, 1.0e-15, "P-I lr.delay");
   REQUIRE_TRUE(cfg.mcmc.steps == 5, "P-I mcmc.steps == 5");
   REQUIRE_TRUE(cfg.optim.round2.history_len == 0 && !cfg.optim.robust.ps_clip &&
                    !cfg.optim.lifecycle.enabled,
                "P-I alias clears round2/robust/lifecycle overrides");
 
   const EkSpringConfig ec = cfg.optim.resolved_ekspring_config();
-  REQUIRE_TRUE(ec.centered_marginal_kfac && ec.ekfac_mode == EkfacMode::Raw && ec.use_pi_damping,
-               "P-I CK-EKFAC flags");
-  REQUIRE_TRUE(ec.cov_update_every == 5 && ec.eig_update_every == 500 && ec.cov_warmup_steps == 50,
+  REQUIRE_TRUE(ec.centered_marginal_kfac && ec.ekfac_mode == EkfacMode::CenteredShrink &&
+                   ec.use_pi_damping,
+               "P-I CK-EKFAC + CenteredShrink flags");
+  REQUIRE_NEAR(ec.centered_shrink_tau, 0.15, 1.0e-15, "P-I centered_shrink_tau");
+  REQUIRE_TRUE(ec.cov_update_every == 5 && ec.eig_update_every == 500 && ec.cov_warmup_steps == 0,
                "P-I curvature cadence");
   REQUIRE_TRUE(ec.ring_slots == 16 && ec.subsample_mode == SubsampleMode::Contiguous &&
                    ec.momentum_gain_mode == MomentumGainMode::UnitEma,
@@ -2266,25 +2269,32 @@ void test_ekspring_p1_centered_ring() {
   REQUIRE_NEAR(ec.ring_decay, 0.95, 1.0e-15, "P-I ring_decay");
   REQUIRE_NEAR(ec.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "P-I ring_geodesic_sigma_fs");
   REQUIRE_NEAR(ec.ring_vram_budget_gib, 6.0, 1.0e-15, "P-I ring_vram_budget_gib");
-  REQUIRE_NEAR(ec.damping.damping, 1.0e-4, 1.0e-15, "P-I damping");
-  REQUIRE_NEAR(ec.damping.damping_min, 5.0e-5, 1.0e-15, "P-I damping_min");
+  REQUIRE_NEAR(ec.damping.damping, 5.0e-4, 1.0e-15, "P-I damping");
+  REQUIRE_NEAR(ec.damping.damping_min, 1.0e-4, 1.0e-15, "P-I damping_min");
   REQUIRE_NEAR(ec.damping.damping_decay, 1.5, 1.0e-15, "P-I damping_decay");
-  REQUIRE_NEAR(ec.damping.damping_delay, 10000.0, 1.0e-15, "P-I damping_delay");
-  REQUIRE_TRUE(ec.damping.mode == DampingMode::Adaptive && ec.use_oos_trust_region && ec.use_geodesic,
-               "P-I damping mode / OOS / geodesic");
+  REQUIRE_NEAR(ec.damping.damping_delay, 5000.0, 1.0e-15, "P-I damping_delay");
+  REQUIRE_NEAR(ec.norm_anneal.nc_init, 2.0e-3, 1.0e-15, "P-I nc_init");
+  REQUIRE_NEAR(ec.norm_anneal.nc_min, 5.0e-4, 1.0e-15, "P-I nc_min");
+  REQUIRE_TRUE(ec.damping.mode == DampingMode::Adaptive && ec.use_oos_trust_region &&
+                   ec.use_geodesic && ec.geodesic_full_batch_vjp && ec.geodesic_self_curvature &&
+                   ec.geodesic_compare_tangent && ec.geodesic_oos_guard,
+               "P-I damping mode / OOS / VJP-Wiener geodesic");
+  REQUIRE_NEAR(ec.geodesic_damping, 0.1, 1.0e-15, "P-I geodesic_damping");
+  REQUIRE_TRUE(ec.geodesic_warmup_steps == 25, "P-I geodesic_warmup_steps == 25");
 
   const FermiNetConfig rt = FermiNetConfig::from_json(cfg.to_json());
   rt.validate();
   const EkSpringConfig rt_ec = rt.optim.resolved_ekspring_config();
   REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.ema_start_step == 0 &&
-                   rt_ec.centered_marginal_kfac && rt_ec.ring_slots == 16 &&
-                   rt_ec.eig_update_every == 500 &&
+                   rt_ec.centered_marginal_kfac && rt_ec.ekfac_mode == EkfacMode::CenteredShrink &&
+                   rt_ec.ring_slots == 16 && rt_ec.eig_update_every == 500 &&
                    rt_ec.subsample_mode == SubsampleMode::Contiguous &&
                    rt_ec.damping.mode == DampingMode::Adaptive,
                "P-I JSON round-trip flags");
+  REQUIRE_NEAR(rt_ec.centered_shrink_tau, 0.15, 1.0e-15, "P-I JSON round-trip centered_shrink_tau");
   REQUIRE_NEAR(rt_ec.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "P-I JSON round-trip sigma_fs");
   REQUIRE_NEAR(rt_ec.damping.damping_decay, 1.5, 1.0e-15, "P-I JSON round-trip damping_decay");
-  REQUIRE_NEAR(rt_ec.damping.damping_delay, 10000.0, 1.0e-15, "P-I JSON round-trip damping_delay");
+  REQUIRE_NEAR(rt_ec.damping.damping_delay, 5000.0, 1.0e-15, "P-I JSON round-trip damping_delay");
 
   // Validation guards (both legacy optim.ekspring.* and optim.res.*):
   auto expect_invalid = [&](const FermiNetConfig& base, const std::string& ov, const char* msg) {
@@ -2514,7 +2524,7 @@ void test_ekspring_p1_centered_ring() {
 }
 
 void test_res_optimizer() {
-  // 1. Default `optim.optimizer = "res"` contract (K=2, r=128, H=1, CK-EKFAC) & auto eig_update_every:
+  // 1. Default `optim.optimizer = "res"` contract (H=16, r=128, K=2 VJP-Wiener, CK-EKFAC + CenteredShrink):
   FermiNetConfig cfg = presets::make_ch4();
   cfg.apply_cli_override("optim.optimizer=res");
   cfg.validate();
@@ -2522,75 +2532,101 @@ void test_res_optimizer() {
   REQUIRE_TRUE(cfg.optim.optimizer == "res", "RES optimizer name");
   REQUIRE_TRUE(cfg.optim.res.rnc_order == 2, "RES default K == 2");
   REQUIRE_TRUE(cfg.optim.res.subsample_size == 128, "RES default r == 128");
-  REQUIRE_TRUE(cfg.optim.res.ring_slots == 1, "RES default H == 1");
+  REQUIRE_TRUE(cfg.optim.res.ring_slots == 16, "RES default H == 16");
   REQUIRE_TRUE(cfg.optim.res.ck_ekfac, "RES default CK-EKFAC == true");
+  REQUIRE_TRUE(cfg.optim.res.ekfac_mode == EkfacMode::CenteredShrink,
+               "RES default ekfac_mode == CenteredShrink");
+  REQUIRE_NEAR(cfg.optim.res.centered_shrink_tau, 0.15, 1.0e-15,
+               "RES default centered_shrink_tau == 0.15");
   REQUIRE_TRUE(cfg.optim.res.eig_update_every == 0, "RES default eig_update_every == 0 (auto)");
-  REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 25, "RES auto eig_update_every(H=1) == 25");
+  REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 500, "RES auto eig_update_every(H=16) == 500");
+  REQUIRE_TRUE(cfg.optim.res.cov_warmup_steps == 0, "RES default cov_warmup_steps == 0");
   REQUIRE_NEAR(cfg.optim.lr.rate, 0.05, 1.0e-15, "RES default lr == 0.05");
-  REQUIRE_NEAR(cfg.optim.ema_decay, 0.0, 1.0e-15, "RES default ema_decay == 0.0");
+  REQUIRE_NEAR(cfg.optim.res.damping.damping, 5.0e-4, 1.0e-15, "RES default damping == 5e-4");
+  REQUIRE_NEAR(cfg.optim.res.damping.damping_min, 1.0e-4, 1.0e-15, "RES default min_damping == 1e-4");
+  REQUIRE_NEAR(cfg.optim.res.damping.damping_decay, 1.5, 1.0e-15, "RES default damping_decay == 1.5");
+  REQUIRE_NEAR(cfg.optim.res.damping.damping_delay, 5000.0, 1.0e-15, "RES default damping_delay == 5000");
+  REQUIRE_NEAR(cfg.optim.res.norm_anneal.nc_init, 2.0e-3, 1.0e-15, "RES default nc_init == 2e-3");
+  REQUIRE_NEAR(cfg.optim.res.norm_anneal.nc_min, 5.0e-4, 1.0e-15, "RES default nc_min == 5e-4");
+  REQUIRE_TRUE(cfg.optim.res.geodesic_full_batch_vjp && cfg.optim.res.geodesic_self_curvature &&
+                   cfg.optim.res.geodesic_compare_tangent && cfg.optim.res.geodesic_oos_guard,
+               "RES default VJP-Wiener + Self2pt + OOS-Cmp enabled");
+  REQUIRE_NEAR(cfg.optim.res.geodesic_damping, 0.1, 1.0e-15, "RES default geodesic_damping == 0.1");
+  REQUIRE_TRUE(cfg.optim.res.geodesic_warmup_steps == 25, "RES default geodesic_warmup_steps == 25");
+  REQUIRE_TRUE(cfg.optim.res.geodesic_vjp_batch_size == 1024, "RES default geodesic_vjp_batch_size == 1024");
 
-  const EkSpringConfig ec_h1 = cfg.optim.resolved_ekspring_config();
-  REQUIRE_TRUE(ec_h1.use_geodesic && ec_h1.geodesic_guard.order == 2 && ec_h1.subsample_size == 128 &&
-                   ec_h1.ring_slots == 1 && ec_h1.centered_marginal_kfac &&
-                   ec_h1.ekfac_mode == EkfacMode::Raw && ec_h1.use_pi_damping &&
-                   ec_h1.subsample_mode == SubsampleMode::Contiguous &&
-                   ec_h1.eig_update_every == 25,
-               "RES default resolved EkSpringConfig (H=1)");
-  REQUIRE_NEAR(ec_h1.ring_decay, 0.95, 1.0e-15, "RES armed ring_decay");
-  REQUIRE_NEAR(ec_h1.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "RES armed ring_geodesic_sigma_fs");
+  const EkSpringConfig ec_def = cfg.optim.resolved_ekspring_config();
+  REQUIRE_TRUE(ec_def.use_geodesic && ec_def.geodesic_guard.order == 2 && ec_def.subsample_size == 128 &&
+                   ec_def.ring_slots == 16 && ec_def.centered_marginal_kfac &&
+                   ec_def.ekfac_mode == EkfacMode::CenteredShrink && ec_def.use_pi_damping &&
+                   ec_def.subsample_mode == SubsampleMode::Contiguous &&
+                   ec_def.eig_update_every == 500,
+               "RES default resolved EkSpringConfig (H=16)");
+  REQUIRE_NEAR(ec_def.centered_shrink_tau, 0.15, 1.0e-15, "RES resolved centered_shrink_tau");
+  REQUIRE_NEAR(ec_def.ring_decay, 0.95, 1.0e-15, "RES armed ring_decay");
+  REQUIRE_NEAR(ec_def.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "RES armed ring_geodesic_sigma_fs");
 
-  // Raising H > 1 via concise paper-symbol alias (`H`) automatically switches eig_update_every -> 500:
-  cfg.apply_cli_override("optim.res.H=16");
+  // Lowering H -> 1 via concise paper-symbol alias (`H`) automatically switches eig_update_every -> 25:
+  cfg.apply_cli_override("optim.res.H=1");
   cfg.apply_cli_override("optim.res.r=256");
   cfg.apply_cli_override("optim.res.K=1");
   cfg.validate();
-  REQUIRE_TRUE(cfg.optim.res.ring_slots == 16 && cfg.optim.res.subsample_size == 256 &&
+  REQUIRE_TRUE(cfg.optim.res.ring_slots == 1 && cfg.optim.res.subsample_size == 256 &&
                    cfg.optim.res.rnc_order == 1,
                "RES concise aliases H/r/K parsed");
-  REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 500, "RES auto eig_update_every(H=16) == 500");
+  REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 25, "RES auto eig_update_every(H=1) == 25");
   const EkSpringConfig ec_k1 = cfg.optim.resolved_ekspring_config();
-  REQUIRE_TRUE(!ec_k1.use_geodesic && ec_k1.geodesic_guard.order == 1 && ec_k1.ring_slots == 16 &&
-                   ec_k1.subsample_size == 256 && ec_k1.eig_update_every == 500,
-               "RES K=1 disables geodesic and H=16 auto-selects eig_update_every=500");
+  REQUIRE_TRUE(!ec_k1.use_geodesic && ec_k1.geodesic_guard.order == 1 && ec_k1.ring_slots == 1 &&
+                   ec_k1.subsample_size == 256 && ec_k1.eig_update_every == 25,
+               "RES K=1 disables geodesic and H=1 auto-selects eig_update_every=25");
 
-  // Explicit eig_update_every overrides auto; descriptive aliases work & JSON round-trips cleanly:
+  // Explicit eig_update_every & centered_shrink_tau override + JSON round-trip:
+  cfg.apply_cli_override("optim.res.H=16");
   cfg.apply_cli_override("optim.res.eig_update_every=100");
   cfg.apply_cli_override("optim.res.rnc_order=2");
   cfg.apply_cli_override("optim.res.centered_marginal_kfac=false");
+  cfg.apply_cli_override("optim.res.centered_shrink_tau=0.25");
   const FermiNetConfig rt = FermiNetConfig::from_json(cfg.to_json());
   rt.validate();
   REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.res.rnc_order == 2 &&
                    rt.optim.res.subsample_size == 256 && rt.optim.res.ring_slots == 16 &&
                    !rt.optim.res.ck_ekfac && rt.optim.res.resolved_eig_update_every() == 100,
                "RES JSON round-trip preserves all fields");
+  REQUIRE_NEAR(rt.optim.res.centered_shrink_tau, 0.25, 1.0e-15,
+               "RES JSON round-trip preserves centered_shrink_tau");
 
-  // 2. `apply_res_preset` (H=1 universal vs H=16 deep-ring):
+  // 2. `apply_res_preset` (default H=16 universal vs explicit H=1 single-factor ablation):
+  FermiNetConfig p_def = presets::make_ch4();
+  presets::apply_res_preset(p_def);
+  p_def.validate();
+  REQUIRE_TRUE(p_def.optim.optimizer == "res" && p_def.optim.res.ring_slots == 16 &&
+                   p_def.optim.res.subsample_size == 128 && p_def.optim.res.rnc_order == 2 &&
+                   p_def.optim.res.ck_ekfac && p_def.optim.res.ekfac_mode == EkfacMode::CenteredShrink &&
+                   p_def.optim.res.resolved_eig_update_every() == 500 && p_def.optim.clip_median,
+               "apply_res_preset() default H=16 core params");
+  REQUIRE_NEAR(p_def.optim.lr.rate, 0.05, 1.0e-15, "apply_res_preset() lr");
+  REQUIRE_NEAR(p_def.optim.lr.delay, 10000.0, 1.0e-15, "apply_res_preset() lr.delay");
+  REQUIRE_NEAR(p_def.optim.res.damping.damping, 5.0e-4, 1.0e-15, "apply_res_preset() damping");
+  REQUIRE_NEAR(p_def.optim.res.damping.damping_min, 1.0e-4, 1.0e-15, "apply_res_preset() min_damping");
+  REQUIRE_NEAR(p_def.optim.res.damping.damping_decay, 1.5, 1.0e-15, "apply_res_preset() damping_decay");
+  REQUIRE_NEAR(p_def.optim.ema_decay, 0.999, 1.0e-15, "apply_res_preset() ema on");
+  REQUIRE_TRUE(p_def.optim.ema_start_step == 0, "apply_res_preset() ema_start_step == 0");
+
   FermiNetConfig p_h1 = presets::make_ch4();
-  presets::apply_res_preset(p_h1);
+  presets::apply_res_preset(p_h1, /*ring_slots=*/1, /*subsample_size=*/128, /*rnc_order=*/2,
+                            /*ck_ekfac=*/true);
   p_h1.validate();
   REQUIRE_TRUE(p_h1.optim.optimizer == "res" && p_h1.optim.res.ring_slots == 1 &&
-                   p_h1.optim.res.subsample_size == 128 && p_h1.optim.res.rnc_order == 2 &&
-                   p_h1.optim.res.ck_ekfac && p_h1.optim.res.resolved_eig_update_every() == 25,
-               "apply_res_preset(H=1) core params");
-  REQUIRE_NEAR(p_h1.optim.lr.rate, 0.05, 1.0e-15, "apply_res_preset(H=1) lr");
-  REQUIRE_NEAR(p_h1.optim.res.damping.damping, 1.0e-3, 1.0e-15, "apply_res_preset(H=1) damping");
-  REQUIRE_NEAR(p_h1.optim.ema_decay, 0.0, 1.0e-15, "apply_res_preset(H=1) ema off");
-
-  FermiNetConfig p_h16 = presets::make_ch4();
-  presets::apply_res_preset(p_h16, /*ring_slots=*/16, /*subsample_size=*/128, /*rnc_order=*/2,
-                            /*ck_ekfac=*/true);
-  p_h16.validate();
-  REQUIRE_TRUE(p_h16.optim.optimizer == "res" && p_h16.optim.res.ring_slots == 16 &&
-                   p_h16.optim.res.resolved_eig_update_every() == 500,
-               "apply_res_preset(H=16) deep-ring cadence");
-  REQUIRE_NEAR(p_h16.optim.lr.rate, 0.012, 1.0e-15, "apply_res_preset(H=16) lr");
-  REQUIRE_NEAR(p_h16.optim.res.damping.damping, 1.0e-4, 1.0e-15, "apply_res_preset(H=16) damping");
-  REQUIRE_NEAR(p_h16.optim.res.damping.damping_decay, 1.5, 1.0e-15, "apply_res_preset(H=16) damping_decay");
-  REQUIRE_NEAR(p_h16.optim.ema_decay, 0.0, 1.0e-15, "apply_res_preset(H=16) ema opt-in");
+                   p_h1.optim.res.resolved_eig_update_every() == 25,
+               "apply_res_preset(H=1) single-step cadence");
+  REQUIRE_NEAR(p_h1.optim.lr.rate, 0.05, 1.0e-15, "apply_res_preset(H=1) unified lr");
+  REQUIRE_NEAR(p_h1.optim.res.damping.damping, 5.0e-4, 1.0e-15, "apply_res_preset(H=1) unified damping");
+  REQUIRE_NEAR(p_h1.optim.res.damping.damping_decay, 1.5, 1.0e-15, "apply_res_preset(H=1) unified damping_decay");
+  REQUIRE_NEAR(p_h1.optim.ema_decay, 0.999, 1.0e-15, "apply_res_preset(H=1) unified ema");
 
   // 3. Validation guards:
   auto expect_invalid = [&](const std::string& ov, const char* msg) {
-    FermiNetConfig bad = p_h1;
+    FermiNetConfig bad = p_def;
     bool threw = false;
     try {
       bad.apply_cli_override(ov);
@@ -2606,6 +2642,8 @@ void test_res_optimizer() {
   expect_invalid("optim.res.H=0", "RES H=0 must throw");
   expect_invalid("optim.res.H=65", "RES H=65 must throw");
   expect_invalid("optim.res.eig_update_every=-1", "RES eig_update_every=-1 must throw");
+  expect_invalid("optim.res.centered_shrink_tau=-0.1", "RES negative centered_shrink_tau must throw");
+  expect_invalid("optim.res.centered_shrink_tau=1.5", "RES centered_shrink_tau>1 must throw");
   expect_invalid("optim.objective=wqmc", "RES + wqmc must throw");
   expect_invalid("network.spinor=true", "RES + 2c spinor must throw");
 
@@ -2664,6 +2702,11 @@ void test_res_optimizer() {
     rc.lr = {0.02, 1.0, 100000.0};
     rc.geodesic_max_ratio = 100.0;  // unclamped geo_scale == 1.0 so exact magnitude is tested!
     rc.geodesic_warmup_steps = 7;   // fires ONLY at step t=7 (after t=4 cold-start flush -> ring_L == 4!)
+    rc.geodesic_full_batch_vjp = false;
+    rc.geodesic_self_curvature = false;
+    rc.geodesic_compare_tangent = false;
+    rc.geodesic_oos_guard = false;
+    rc.geodesic_damping = 0.0;
     rc.geodesic_guard.min_ess = 0.0;
     rc.geodesic_guard.max_defect = 0.0;
 

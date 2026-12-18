@@ -922,17 +922,18 @@ struct EkSpringConfig {
 // Unifies:
 //   - Centered Kronecker-Marginal EKFAC (`ck_ekfac = true`, exact Bessel-centered marginals + pi-damping)
 //   - Hybrid cross-layer Woodbury QGT (`subsample_size` = r, default 128)
-//   - Geodesic-decayed Streaming Fisher Ring (`ring_slots` = H, default 1; tunable H in [1, 64])
-//   - Cross-step polarized 2nd-order Riemann Normal Coordinates geodesic (`rnc_order` = K,
-//     default 2; K = 1 disables geodesic for 1st-order tangent ablation) + OOS-FS trust region
+//   - Geodesic-decayed Streaming Fisher Ring (`ring_slots` = H, default 16; tunable H in [1, 64])
+//   - Centered Kronecker-Marginal EKFAC (`ck_ekfac` = true) with `CenteredShrink` (`tau = 0.15`)
+//   - Full-batch VJP-Wiener (`geodesic_damping = 0.1`) + Self2pt + OOS-Cmp 2nd-order RNC geodesic
+//     (`rnc_order` = K, default 2; K = 1 disables geodesic) + annealed OOS-FS trust region
 //   - Primal-space sign-flip invariant momentum (`UnitEma`, mu = 0.92)
 struct ResConfig {
-  LrScheduleConfig lr{0.05, 1.0, 100000.0};
+  LrScheduleConfig lr{0.05, 1.0, 10000.0};
   double step_scale = 1.0;
 
   int rnc_order = 2;                     ///< `K` in {1, 2}: `2` = polarized 2nd-order RNC geodesic; `1` = tangent step
   std::size_t subsample_size = 128;      ///< `r` >= 1: cross-layer Woodbury subsample rank
-  std::size_t ring_slots = 1;            ///< `H` in [1, 64]: geodesic streaming Fisher ring depth (`1` = single-step)
+  std::size_t ring_slots = 16;           ///< `H` in [1, 64]: geodesic streaming Fisher ring depth (`1` = single-step)
   bool ck_ekfac = true;                  ///< Centered Kronecker-Marginal EKFAC (`CK-EKFAC`)
 
   SubsampleMode subsample_mode = SubsampleMode::Contiguous;
@@ -941,19 +942,20 @@ struct ResConfig {
   MomentumScheduleConfig momentum{0.92, 0.0, 200};
   MomentumGainMode momentum_gain_mode = MomentumGainMode::UnitEma;
 
-  DampingConfig damping{1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+  DampingConfig damping{5.0e-4, DampingMode::Adaptive, 1.0e-4, 100.0, 1.5, 5000.0, 1.0e-3, 0.95};
   double l2_reg = 0.0;
 
   double cov_ema_decay = 0.95;
   int cov_update_every = 5;
   int eig_update_every = 0;              ///< `0` = auto (`25` when `H == 1`, `500` when `H > 1`); `> 0` = explicit
-  int cov_warmup_steps = 50;
+  int cov_warmup_steps = 0;
   bool use_ekfac = true;
-  EkfacMode ekfac_mode = EkfacMode::Raw;
+  EkfacMode ekfac_mode = EkfacMode::CenteredShrink;
+  double centered_shrink_tau = 0.15;     ///< Shrinkage toward centered Kronecker spectrum in `CenteredShrink` mode
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
 
-  CosineAnnealConfig norm_anneal{1.0e-3, 1.0e-3, 10000};
+  CosineAnnealConfig norm_anneal{2.0e-3, 5.0e-4, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
   bool use_oos_trust_region = true;
   std::size_t oos_subsample_size = 0;    ///< `0` -> matches `subsample_size` (`r`)
@@ -966,22 +968,22 @@ struct ResConfig {
   double mean_score_weight = 0.0;
 
   double clip_local_energy = 5.0;
-  bool clip_from_median = false;
+  bool clip_from_median = true;
   bool center_at_clipped_energy = true;
 
   double weight_decay = 0.0;
   WeightDecayMode weight_decay_mode = WeightDecayMode::Decoupled;
 
   double geodesic_max_ratio = 0.5;
-  std::int64_t geodesic_warmup_steps = 100;
-  bool geodesic_full_batch_vjp = false;
-  std::size_t geodesic_vjp_batch_size = 0;
-  bool geodesic_self_curvature = false;
-  bool geodesic_compare_tangent = false;
+  std::int64_t geodesic_warmup_steps = 25;
+  bool geodesic_full_batch_vjp = true;
+  std::size_t geodesic_vjp_batch_size = 1024;  ///< `0` = full batch `B`; `> 0` caps at `min(B, vjp_batch_size)` (~5.5% overhead at B=4096)
+  bool geodesic_self_curvature = true;
+  bool geodesic_compare_tangent = true;
   double geodesic_min_fs_norm = 0.0;
   double geodesic_clip_mad = 5.0;
-  double geodesic_damping = 0.0;
-  bool geodesic_oos_guard = false;
+  double geodesic_damping = 0.1;
+  bool geodesic_oos_guard = true;
   RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
 
   bool adaptive_fs_tr = false;
@@ -1022,6 +1024,7 @@ struct ResConfig {
     ec.cov_warmup_steps = cov_warmup_steps;
     ec.use_ekfac = use_ekfac;
     ec.ekfac_mode = ekfac_mode;
+    ec.centered_shrink_tau = centered_shrink_tau;
     ec.use_pi_damping = use_pi_damping;
     ec.ekfac_ema_decay = ekfac_ema_decay;
     ec.norm_anneal = norm_anneal;

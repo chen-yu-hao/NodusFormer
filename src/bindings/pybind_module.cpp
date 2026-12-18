@@ -1564,11 +1564,11 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            [](opt::FermiNetConfig& c, std::size_t H, std::size_t r, int K, bool ck_ekfac) {
              opt::presets::apply_res_preset(c, H, r, K, ck_ekfac);
            },
-           py::arg("H") = 1, py::arg("r") = 128, py::arg("K") = 2, py::arg("ck_ekfac") = true,
-           "Apply the RES (RNC-EKFAC-SPRING) optimizer preset (default K=2, r=128, H=1, CK-EKFAC; H>1 uses deep-ring recipe)")
+           py::arg("H") = 16, py::arg("r") = 128, py::arg("K") = 2, py::arg("ck_ekfac") = true,
+           "Apply the RES (RNC-EKFAC-SPRING) optimizer preset (default H=16 geodesic ring, r=128, K=2 VJP-Wiener, CK-EKFAC + CenteredShrink(0.15), damping 5e-4->1e-4, nc 2e-3->5e-4, EMA=0.999)")
       .def("apply_principled_p1",
            [](opt::FermiNetConfig& c) { opt::presets::apply_ekspring_p1_preset(c); },
-           "Compatibility alias for RES (H=16, r=128, K=2, CK-EKFAC) with immediate FP64 EMA")
+           "Compatibility alias for apply_res(H=16, r=128, K=2, ck_ekfac=True)")
       .def("system_spec", [](const opt::FermiNetConfig& c) { return c.system.to_system_spec(); })
       .def("set_system", [](opt::FermiNetConfig& c, const SystemSpec& s) {
              c.system.molecule = s.atoms;
