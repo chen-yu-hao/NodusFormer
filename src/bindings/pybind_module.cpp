@@ -20,12 +20,14 @@
 #include <link.h>
 #endif
 
+#include "ferminet/core/linalg.hpp"
 #include "ferminet/core/parallel.hpp"
 #include "ferminet/ham/core_hole.hpp"
 #include "ferminet/ham/fde.hpp"
 #include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/gto.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
+#include "ferminet/ham/hf.hpp"
 #include "ferminet/ham/relativistic.hpp"
 #include "ferminet/ham/scf.hpp"
 #include "ferminet/net/ferminet.hpp"
@@ -267,6 +269,34 @@ py::dict core_hole_summary_dict(const ham::CoreHoleBatchSummary& r) {
   d["var_lam_n"] = r.var_lam_n;
   d["max_chi_excl"] = r.max_chi_excl;
   d["lam"] = r.lam;
+  return d;
+}
+
+py::dict energy_matrix_report_dict(const train::MultiStateEnergyMatrixReport& r) {
+  py::dict d;
+  d["num_states"] = r.num_states;
+  d["num_samples"] = r.num_samples;
+  d["num_valid_samples"] = r.num_valid_samples;
+  d["num_sweeps"] = r.num_sweeps;
+  d["trace_energy"] = r.trace_energy;
+  d["trace_variance"] = r.trace_variance;
+  d["trace_se"] = r.trace_se;
+  d["max_imag_eigval"] = r.max_imag_eigval;
+  d["asymmetry_norm"] = r.asymmetry_norm;
+  d["mean_pmove"] = r.mean_pmove;
+  d["used_ema_params"] = r.used_ema_params;
+  d["promoted_fp64"] = r.promoted_fp64;
+  d["eig_info"] = r.eig_info;
+  d["energy_matrix"] = tensor_to_np(r.energy_matrix);
+  d["energy_matrix_se"] = tensor_to_np(r.energy_matrix_se);
+  d["diag_energies"] = vec_to_np(r.diag_energies);
+  d["eigenvalues_re"] = vec_to_np(r.eigenvalues_re);
+  d["eigenvalues_im"] = vec_to_np(r.eigenvalues_im);
+  d["eigenvalues_se"] = vec_to_np(r.eigenvalues_se);
+  d["excitation_energies"] = vec_to_np(r.excitation_energies);
+  d["excitation_energies_se"] = vec_to_np(r.excitation_energies_se);
+  d["eigenvectors_re"] = tensor_to_np(r.eigenvectors_re);
+  d["eigenvectors_im"] = tensor_to_np(r.eigenvectors_im);
   return d;
 }
 
@@ -2136,6 +2166,75 @@ PYBIND11_MODULE(ferminet_cpp, m) {
            "Single- or multi-determinant Slater wavefunction on an arbitrary PySCF AOBasis")
       .def_property_readonly("basis", &ham::ScfWavefunction::basis, py::return_value_policy::copy);
 
+  m.def("run_cisd",
+        [](const SystemSpec& sys, py::object basis_obj, std::size_t num_states,
+           bool restricted, std::size_t max_dets, bool include_doubles) {
+          ham::AOBasis basis = basis_obj.is_none()
+                                   ? ham::AOBasis::sto3g(sys, false)
+                                   : basis_obj.cast<ham::AOBasis>();
+          ham::CisdOptions opts;
+          opts.hf.restricted = restricted;
+          opts.max_dets = max_dets;
+          opts.include_doubles = include_doubles;
+          ham::CisdResult res;
+          {
+            py::gil_scoped_release g;
+            res = ham::run_cisd(sys, basis, num_states, opts);
+          }
+          py::dict d;
+          d["converged"] = res.converged;
+          d["hf_energy"] = res.hf_energy;
+          d["num_states"] = res.spec.num_states;
+          d["num_dets"] = res.spec.num_dets;
+          d["state_energies"] = vec_to_np(res.state_energies);
+          d["mo_energy_alpha"] = vec_to_np(res.mo_energy_alpha);
+          d["mo_energy_beta"] = vec_to_np(res.mo_energy_beta);
+          d["scf_wavefunction"] = std::make_shared<ham::ScfWavefunction>(std::move(res.spec));
+          return d;
+        },
+        py::arg("system"), py::arg("basis") = py::none(), py::arg("num_states") = 2,
+        py::arg("restricted") = true, py::arg("max_dets") = 512,
+        py::arg("include_doubles") = true,
+        "Run analytic-GTO HF + CIS/CISD diagonalization and return multi-state ScfWavefunction & energies");
+
+  m.def("diagonalize_energy_matrix",
+        [](F64Array e_mat) {
+          if (e_mat.ndim() != 2 || e_mat.shape(0) != e_mat.shape(1)) {
+            throw std::invalid_argument("diagonalize_energy_matrix requires a square [S, S] array");
+          }
+          const std::size_t S = static_cast<std::size_t>(e_mat.shape(0));
+          core::linalg::RealEigResult eig;
+          {
+            py::gil_scoped_release g;
+            eig = core::linalg::eig_real(core::ConstMatrixView(e_mat.data(), S, S));
+          }
+          double asym_sq = 0.0;
+          for (std::size_t r = 0; r < S; ++r) {
+            for (std::size_t c = 0; c < S; ++c) {
+              const double diff = e_mat.at(r, c) - e_mat.at(c, r);
+              asym_sq += diff * diff;
+            }
+          }
+          double max_im = 0.0;
+          std::vector<double> gaps(S, 0.0);
+          for (std::size_t s = 0; s < S; ++s) {
+            max_im = std::max(max_im, std::abs(eig.eigvals_im[s]));
+            if (S > 0) gaps[s] = eig.eigvals_re[s] - eig.eigvals_re[0];
+          }
+          py::dict d;
+          d["info"] = eig.info;
+          d["eigenvalues_re"] = vec_to_np(eig.eigvals_re);
+          d["eigenvalues_im"] = vec_to_np(eig.eigvals_im);
+          d["excitation_energies"] = vec_to_np(gaps);
+          d["eigenvectors_re"] = tensor_to_np(eig.eigvecs_re);
+          d["eigenvectors_im"] = tensor_to_np(eig.eigvecs_im);
+          d["max_imag_eigval"] = max_im;
+          d["asymmetry_norm"] = std::sqrt(asym_sq);
+          return d;
+        },
+        py::arg("energy_matrix"),
+        "Diagonalize a general real S x S NES-VMC energy matrix via LAPACK dgeev");
+
   // --------------------------------------------------------------------------- Custom ECPs & Link-Atom Pseudopotentials
   py::class_<ham::ECPGaussianTerm>(m, "ECPGaussianTerm")
       .def(py::init([](int l, int n, double alpha, double coeff) {
@@ -3917,9 +4016,31 @@ PYBIND11_MODULE(ferminet_cpp, m) {
                d["max_chi_excl"] = vec_to_np(mex);
                d["lam"] = vec_to_np(lamv);
              }
+             if (!h.empty() && !h[0].state_energies.empty()) {
+               const std::size_t ns = h[0].state_energies.size();
+               core::Tensor<double> se_mat({h.size(), ns}, true);
+               for (std::size_t i = 0; i < h.size(); ++i) {
+                 for (std::size_t s = 0; s < std::min(ns, h[i].state_energies.size()); ++s) {
+                   se_mat(i, s) = h[i].state_energies[s];
+                 }
+               }
+               d["state_energies"] = tensor_to_np(se_mat);
+             }
              return d;
            }, py::arg("num_steps") = -1)
       .def("evaluate_energy", [](train::Trainer& t) { py::gil_scoped_release g; return t.evaluate_energy(); })
+      .def("evaluate_energy_matrix",
+           [](train::Trainer& t, int num_sweeps, int mcmc_steps_per_sweep, bool use_ema) {
+             train::MultiStateEnergyMatrixReport rep;
+             {
+               py::gil_scoped_release g;
+               rep = t.evaluate_energy_matrix(num_sweeps, mcmc_steps_per_sweep, use_ema);
+             }
+             return energy_matrix_report_dict(rep);
+           },
+           py::arg("num_sweeps") = 1, py::arg("mcmc_steps_per_sweep") = -1,
+           py::arg("use_ema") = false,
+           "Evaluate full S x S NES-VMC energy matrix E[Psi^{-1} H Psi] and diagonalize with jackknife SEs")
       .def("evaluate_core_hole", [](train::Trainer& t) {
              ham::CoreHoleBatchSummary s;
              { py::gil_scoped_release g; s = t.evaluate_core_hole(); }
@@ -4205,10 +4326,33 @@ PYBIND11_MODULE(ferminet_cpp, m) {
              if (any_lc) {
                d["lifecycle_phase"] = vec_to_np(lph);
              }
+             if (!h.empty() && !h[0].state_energies.empty()) {
+               const std::size_t ns = h[0].state_energies.size();
+               core::Tensor<double> se_mat({h.size(), ns}, true);
+               for (std::size_t i = 0; i < h.size(); ++i) {
+                 for (std::size_t s = 0; s < std::min(ns, h[i].state_energies.size()); ++s) {
+                   se_mat(i, s) = h[i].state_energies[s];
+                 }
+               }
+               d["state_energies"] = tensor_to_np(se_mat);
+             }
              return d;
            }, py::arg("num_steps") = -1)
       .def("evaluate_energy", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; return t.evaluate_energy(); })
       .def("evaluate_ema_energy", [](cuda::CudaTrainerRunner& t) { py::gil_scoped_release g; return t.evaluate_ema_energy(); })
+      .def("evaluate_energy_matrix",
+           [](cuda::CudaTrainerRunner& t, int num_sweeps, int mcmc_steps_per_sweep,
+              bool use_ema, bool promote_fp64) {
+             train::MultiStateEnergyMatrixReport rep;
+             {
+               py::gil_scoped_release g;
+               rep = t.evaluate_energy_matrix(num_sweeps, mcmc_steps_per_sweep, use_ema, promote_fp64);
+             }
+             return energy_matrix_report_dict(rep);
+           },
+           py::arg("num_sweeps") = 1, py::arg("mcmc_steps_per_sweep") = -1,
+           py::arg("use_ema") = false, py::arg("promote_fp64") = false,
+           "Evaluate full S x S NES-VMC energy matrix E[Psi^{-1} H Psi] in VRAM and diagonalize with jackknife SEs")
       .def("evaluate_core_hole", [](cuda::CudaTrainerRunner& t) {
              ham::CoreHoleBatchSummary s;
              { py::gil_scoped_release g; s = t.evaluate_core_hole(); }

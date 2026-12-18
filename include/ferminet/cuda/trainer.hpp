@@ -182,6 +182,13 @@ class GpuTrainer {
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
                                                         bool promote_fp64 = true);
+  /// Evaluate full `S x S` NES-VMC local energy matrix `E[Psi^{-1} H Psi]` in VRAM and diagonalize
+  /// (`dgeev`) with jackknife standard errors for individual state energies and excitation gaps.
+  /// Preserves live parameters and walkers (zero side effects on training state).
+  train::MultiStateEnergyMatrixReport evaluate_energy_matrix(int num_sweeps = 1,
+                                                             int mcmc_steps_per_sweep = -1,
+                                                             bool use_ema = false,
+                                                             bool promote_fp64 = false);
 
   std::string save_checkpoint(const std::string& dir = "");
   bool restore_checkpoint(const std::string& npz_path);
@@ -470,6 +477,10 @@ class CudaTrainerRunner {
   GpuPostConvergenceReport evaluate_excited_diagnostics(std::size_t n_energy_samples = 2048,
                                                         std::size_t n_guide_samples = 2048,
                                                         bool promote_fp64 = true);
+  train::MultiStateEnergyMatrixReport evaluate_energy_matrix(int num_sweeps = 1,
+                                                             int mcmc_steps_per_sweep = -1,
+                                                             bool use_ema = false,
+                                                             bool promote_fp64 = false);
 
   std::string save_checkpoint(const std::string& dir = "");
   bool restore_checkpoint(const std::string& npz_path);

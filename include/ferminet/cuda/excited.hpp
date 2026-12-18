@@ -288,7 +288,8 @@ class GpuBasisAnchoredEvaluator {
                                    std::uint64_t step_idx,
                                    T* d_E_L_out = nullptr,
                                    T* d_grad_params_out = nullptr,
-                                   DeviceKfacStats<T>* kfac_stats = nullptr) const;
+                                   DeviceKfacStats<T>* kfac_stats = nullptr,
+                                   T* d_log_abs_out = nullptr) const;
 
  private:
   std::vector<GpuAnchorSpec<T>> anchors_;
@@ -477,6 +478,16 @@ struct GpuMultiStateEnergyStats {
   double trace_mean = 0.0;
   std::vector<double> state_energies;  ///< `[S]` batch-averaged diagonal `(Psi^{-1} H Psi)_{s,s}`
 };
+
+/// Slice replica `j` (`0 <= j < S`) of shape `[B, D1]` from stacked multi-state walkers `[B, S * D1]`.
+template <typename T>
+void slice_replica_coords_cuda(CudaContext& ctx,
+                               std::size_t B,
+                               std::size_t S,
+                               std::size_t D1,
+                               std::size_t replica_idx,
+                               const T* d_R_concat,
+                               T* d_R_j_out);
 
 /// Evaluate NES-VMC `[B, S, S]` local energy matrix `E_mat(b) = M(b)^{-1} * (H Psi)(b)` in VRAM,
 /// writing `d_trace_E_L_out[b] = Tr(E_mat(b))` (`[B]`) and returning diagonal `state_energies`.

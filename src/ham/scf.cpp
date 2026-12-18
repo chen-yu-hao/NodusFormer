@@ -93,6 +93,34 @@ void generate_scf_excitations(int n_alpha,
         }
       }
     }
+    // Same-spin alpha-alpha double excitations
+    for (int i1 = 0; i1 < n_alpha; ++i1) {
+      for (int i2 = i1 + 1; i2 < n_alpha; ++i2) {
+        for (int a1 = n_alpha; a1 < n_mo_alpha; ++a1) {
+          for (int a2 = a1 + 1; a2 < n_mo_alpha; ++a2) {
+            auto oa = base_a;
+            oa[static_cast<std::size_t>(i1)] = a1;
+            oa[static_cast<std::size_t>(i2)] = a2;
+            std::sort(oa.begin(), oa.end());
+            cands.push_back(DetCandidate{calc_energy(oa, base_b), std::move(oa), base_b});
+          }
+        }
+      }
+    }
+    // Same-spin beta-beta double excitations
+    for (int j1 = 0; j1 < n_beta; ++j1) {
+      for (int j2 = j1 + 1; j2 < n_beta; ++j2) {
+        for (int b1 = n_beta; b1 < n_mo_beta; ++b1) {
+          for (int b2 = b1 + 1; b2 < n_mo_beta; ++b2) {
+            auto ob = base_b;
+            ob[static_cast<std::size_t>(j1)] = b1;
+            ob[static_cast<std::size_t>(j2)] = b2;
+            std::sort(ob.begin(), ob.end());
+            cands.push_back(DetCandidate{calc_energy(base_a, ob), base_a, std::move(ob)});
+          }
+        }
+      }
+    }
     std::stable_sort(cands.begin(), cands.end(),
                      [](const DetCandidate& x, const DetCandidate& y) { return x.energy < y.energy; });
     if (cands.size() > max_dets) {
@@ -143,6 +171,174 @@ void generate_scf_excitations(int n_alpha,
     occ_alpha_out.insert(occ_alpha_out.end(), c.occ_a.begin(), c.occ_a.end());
     occ_beta_out.insert(occ_beta_out.end(), c.occ_b.begin(), c.occ_b.end());
   }
+}
+
+MultiStatePretrainPlan build_multistate_pretrain_plan(const ScfSpec& spec,
+                                                      std::size_t target_states,
+                                                      std::size_t net_dets,
+                                                      bool allow_multidet_per_state) {
+  const std::size_t S = std::max<std::size_t>(1, target_states);
+  const std::size_t K = std::max<std::size_t>(1, spec.num_dets);
+  const std::size_t ne = std::max<std::size_t>(1, spec.system.num_electrons());
+  const bool has_state_ci =
+      (spec.num_states >= S && spec.ci_weights.size() >= S * K);
+
+  // Check whether any state has >= 2 significant CI determinants (true CISD / CASCI multi-det state).
+  bool any_multidet_state = false;
+  if (allow_multidet_per_state && net_dets >= 2 && has_state_ci && K >= 2) {
+    for (std::size_t s = 0; s < S; ++s) {
+      const double* cw = spec.ci_weights.data() + s * K;
+      double max_c = 0.0;
+      for (std::size_t k = 0; k < K; ++k) max_c = std::max(max_c, std::abs(cw[k]));
+      if (max_c <= 0.0) continue;
+      std::size_t n_sig = 0;
+      for (std::size_t k = 0; k < K; ++k) {
+        if (std::abs(cw[k]) >= 1.0e-3 * max_c) ++n_sig;
+      }
+      if (n_sig >= 2) {
+        any_multidet_state = true;
+        break;
+      }
+    }
+  }
+
+  MultiStatePretrainPlan plan;
+  plan.num_states = S;
+
+  if (any_multidet_state) {
+    plan.kdet_per_state = net_dets;
+    plan.multi_det_per_state = true;
+    plan.det_indices.assign(S * net_dets, 0);
+    plan.orb_scales.assign(S * net_dets, 1.0);
+    plan.col0_signs.assign(S * net_dets, 1.0);
+    const double inv_ne = 1.0 / static_cast<double>(ne);
+
+    for (std::size_t s = 0; s < S; ++s) {
+      const double* cw = spec.ci_weights.data() + s * K;
+      double max_c = 0.0;
+      for (std::size_t k = 0; k < K; ++k) max_c = std::max(max_c, std::abs(cw[k]));
+      std::vector<std::pair<double, std::size_t>> active;
+      for (std::size_t k = 0; k < K; ++k) {
+        if (max_c > 0.0 && std::abs(cw[k]) >= 1.0e-3 * max_c) {
+          active.emplace_back(cw[k], k);
+        }
+      }
+      if (active.empty()) {
+        active.emplace_back(1.0, std::min(s, K - 1));
+      }
+      std::stable_sort(active.begin(), active.end(), [](const auto& a, const auto& b) {
+        return std::abs(a.first) > std::abs(b.first);
+      });
+      const std::size_t M = std::min(net_dets, active.size());
+      std::vector<std::size_t> counts(M, 0);
+      for (std::size_t j = 0; j < net_dets; ++j) {
+        ++counts[j % M];
+      }
+      double max_eff = 0.0;
+      std::vector<double> w_eff(M, 0.0);
+      for (std::size_t m = 0; m < M; ++m) {
+        w_eff[m] = active[m].first / static_cast<double>(counts[m]);
+        max_eff = std::max(max_eff, std::abs(w_eff[m]));
+      }
+      if (max_eff <= 0.0) max_eff = 1.0;
+
+      for (std::size_t j = 0; j < net_dets; ++j) {
+        const std::size_t m = j % M;
+        const double w_rel = w_eff[m] / max_eff;
+        const std::size_t slot = s * net_dets + j;
+        plan.det_indices[slot] = active[m].second;
+        plan.orb_scales[slot] = (M > 1) ? std::pow(std::max(std::abs(w_rel), 1.0e-12), inv_ne) : 1.0;
+        plan.col0_signs[slot] = (M > 1 && w_rel < 0.0) ? -1.0 : 1.0;
+      }
+    }
+    return plan;
+  }
+
+  // Single target determinant per state (`kdet_per_state == 1`) with greedy distinct assignment
+  // so states sharing equal-weight determinants (e.g. singlet/triplet pairs) span the exact subspace.
+  plan.kdet_per_state = 1;
+  plan.multi_det_per_state = false;
+  plan.det_indices.assign(S, 0);
+  plan.orb_scales.assign(S, 1.0);
+  plan.col0_signs.assign(S, 1.0);
+
+  if (has_state_ci) {
+    std::vector<bool> used(K, false);
+    for (std::size_t s = 0; s < S; ++s) {
+      const double* cw = spec.ci_weights.data() + s * K;
+      std::size_t best_unused = K;
+      double best_unused_w = -1.0;
+      std::size_t best_any = std::min(s, K - 1);
+      double best_any_w = -1.0;
+      for (std::size_t k = 0; k < K; ++k) {
+        const double w = std::abs(cw[k]);
+        if (w > best_any_w) {
+          best_any_w = w;
+          best_any = k;
+        }
+        if (!used[k] && w > best_unused_w) {
+          best_unused_w = w;
+          best_unused = k;
+        }
+      }
+      const std::size_t chosen = (best_unused < K && best_unused_w > 0.0) ? best_unused : best_any;
+      plan.det_indices[s] = chosen;
+      used[chosen] = true;
+    }
+  } else {
+    for (std::size_t s = 0; s < S; ++s) {
+      plan.det_indices[s] = std::min(s, K - 1);
+    }
+  }
+  return plan;
+}
+
+ScfSpec prepare_multistate_scf_spec(ScfSpec spec,
+                                    std::size_t target_states,
+                                    const std::vector<double>& mo_energy_alpha,
+                                    const std::vector<double>& mo_energy_beta,
+                                    std::uint64_t seed) {
+  const std::size_t S = std::max<std::size_t>(1, target_states);
+  if (spec.num_dets == 0) spec.num_dets = 1;
+  if (spec.num_states == 0) spec.num_states = 1;
+  if (S <= 1) return spec;
+
+  const int na = spec.system.nspins[0];
+  const int nb = spec.system.nspins[1];
+  const int nmo_a = static_cast<int>(spec.mo_coeff_alpha.dim(1));
+  const int nmo_b = (!spec.restricted && !spec.mo_coeff_beta.empty())
+                        ? static_cast<int>(spec.mo_coeff_beta.dim(1))
+                        : nmo_a;
+
+  if (spec.num_dets < S) {
+    std::vector<int> oa, ob;
+    core::PCG64 rng(seed ^ 0x5CF1E5ULL);
+    generate_scf_excitations(na, nb, nmo_a, nmo_b, mo_energy_alpha, mo_energy_beta, S,
+                             /*ordered=*/true, rng, oa, ob);
+    const std::size_t n_gen =
+        (na > 0) ? (oa.size() / static_cast<std::size_t>(na))
+                 : ((nb > 0) ? (ob.size() / static_cast<std::size_t>(nb)) : 1);
+    if (n_gen > spec.num_dets) {
+      spec.num_dets = n_gen;
+      spec.occ_alpha = std::move(oa);
+      spec.occ_beta = std::move(ob);
+      spec.num_states = std::min(S, n_gen);
+      spec.ci_weights.assign(spec.num_states * spec.num_dets, 0.0);
+      for (std::size_t s = 0; s < spec.num_states; ++s) {
+        spec.ci_weights[s * spec.num_dets + s] = 1.0;
+      }
+      return spec;
+    }
+  }
+
+  if (spec.num_states < S && spec.num_dets >= S) {
+    spec.num_states = S;
+    spec.ci_weights.assign(S * spec.num_dets, 0.0);
+    for (std::size_t s = 0; s < S; ++s) {
+      spec.ci_weights[s * spec.num_dets + s] = 1.0;
+    }
+  }
+  return spec;
 }
 
 ScfWavefunction::ScfWavefunction(ScfSpec spec) : spec_(std::move(spec)) {

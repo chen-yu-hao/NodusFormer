@@ -94,6 +94,49 @@ struct TrainStepStats {
   bool finite = true;
 };
 
+/// Full `S x S` multi-state local energy matrix evaluation and non-symmetric eigenspectrum
+/// (`Pfau et al., Science 2024` NES-VMC: `E_mat = E[Psi^{-1} H Psi]`, eigenvalues via LAPACK `dgeev`,
+/// and leave-one-block-out jackknife standard errors for individual states and excitation gaps).
+struct MultiStateEnergyMatrixReport {
+  std::size_t num_states = 0;            ///< Number of states `S`
+  std::size_t num_samples = 0;           ///< Total walker evaluations (`num_sweeps * B`)
+  std::size_t num_valid_samples = 0;     ///< Finite walker evaluations included in the average
+  int num_sweeps = 1;                    ///< Number of MCMC evaluation sweeps accumulated
+  double trace_energy = 0.0;             ///< `Tr(E_mat) = sum_s Re(lambda_s)`
+  double trace_variance = 0.0;           ///< Per-walker variance of `Tr(E_loc)`
+  double trace_se = 0.0;                 ///< Jackknife standard error of `Tr(E_mat)`
+  double max_imag_eigval = 0.0;          ///< `max_s |Im(lambda_s)|` (`0` for exact real spectrum)
+  double asymmetry_norm = 0.0;           ///< Frobenius norm `||E_mat - E_mat^T||_F`
+  double mean_pmove = 0.0;               ///< Mean MCMC acceptance across evaluation sweeps (`0` if 1 snapshot)
+  bool used_ema_params = false;          ///< Whether EMA parameters were evaluated
+  bool promoted_fp64 = false;            ///< Whether FP32 GPU state was promoted to FP64 for evaluation
+  int eig_info = 0;                      ///< LAPACK `dgeev` return code (`0` = success)
+  core::Tensor<double> energy_matrix;    ///< `[S, S]` mean `E[Psi^{-1} H Psi]`
+  core::Tensor<double> energy_matrix_se; ///< `[S, S]` jackknife elementwise standard error
+  std::vector<double> diag_energies;     ///< `[S]` diagonal `(E_mat)_{s,s}`
+  std::vector<double> eigenvalues_re;    ///< `[S]` ascending real parts of `eig(E_mat)`
+  std::vector<double> eigenvalues_im;    ///< `[S]` imaginary parts of `eig(E_mat)`
+  std::vector<double> eigenvalues_se;    ///< `[S]` jackknife SE of `Re(lambda_s)`
+  std::vector<double> excitation_energies;    ///< `[S]` vertical gaps `Re(lambda_s - lambda_0)`
+  std::vector<double> excitation_energies_se; ///< `[S]` correlated jackknife SE of `lambda_s - lambda_0`
+  core::Tensor<double> eigenvectors_re;  ///< `[S, S]` right eigenvectors (columns), real part
+  core::Tensor<double> eigenvectors_im;  ///< `[S, S]` right eigenvectors (columns), imag part
+};
+
+/// Diagonalize `S x S` multi-state local energy matrix samples from `M` block weighted sums and
+/// compute leave-one-block-out jackknife standard errors for `E_mat`, eigenvalues, and excitation gaps.
+MultiStateEnergyMatrixReport finalize_energy_matrix_report(
+    std::size_t num_states,
+    std::size_t total_samples,
+    std::size_t valid_samples,
+    int num_sweeps,
+    double trace_variance,
+    double mean_pmove,
+    bool used_ema_params,
+    bool promoted_fp64,
+    const std::vector<std::vector<double>>& block_mat_sums,
+    const std::vector<double>& block_weights);
+
 /// Wall-clock benchmark of the core training stages at the current state (ms per call).
 struct BenchmarkReport {
   std::size_t batch_size = 0;
@@ -178,6 +221,13 @@ class Trainer {
 
   /// Measure stage timings (`iters` repetitions each) without changing parameters.
   BenchmarkReport benchmark(int iters = 5);
+
+  /// Evaluate the full `S x S` NES-VMC local energy matrix `E[Psi^{-1} H Psi]` and diagonalize it
+  /// (`dgeev`) with jackknife standard errors for individual state energies and excitation gaps.
+  /// Preserves live parameters and walkers (no side effects on training state).
+  MultiStateEnergyMatrixReport evaluate_energy_matrix(int num_sweeps = 1,
+                                                      int mcmc_steps_per_sweep = -1,
+                                                      bool use_ema = false);
 
   // ---------------------------------------------------------------------------
   // Checkpointing

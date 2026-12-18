@@ -1045,7 +1045,8 @@ void Trainer::initialize() {
 
 #ifdef FERMINET_TRAIN_HAS_HF
   const bool is_so_ecp = (lower(cfg_.system.relativistic.hamiltonian) == "so_ecp");
-  if (lower(cfg_.pretrain.method) == "hf" && !sys_.pbc.enabled &&
+  const std::string pre_method_lc = lower(cfg_.pretrain.method);
+  if ((pre_method_lc == "hf" || pre_method_lc == "cisd") && !sys_.pbc.enabled &&
       cfg_.system.ecp.empty() && !cfg_.system.gen_ecp.enabled &&
       !cfg_.system.pseudo_hamiltonian.enabled && !is_so_ecp &&
       custom_ecp_specs_.empty() && pp_per_element_.empty()) {
@@ -1082,17 +1083,65 @@ void Trainer::initialize() {
     } else if (!spinor_wf_ && !scf_wf_) {
       try {
         const ham::AOBasis basis = ham::AOBasis::sto3g(sys_);
-        ham::HartreeFockResult hf = ham::run_hartree_fock(sys_, basis);
-        if (hf.converged) {
-          scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(hf.spec));
-          if (opts_.verbose) std::printf("[trainer] Hartree-Fock (STO-3G) E = %.8f Ha\n", hf.energy);
+        const std::string pre_m = lower(cfg_.pretrain.method);
+        if (cfg_.system.states >= 2 && (pre_m == "cisd" || basis.num_ao() <= 24)) {
+          ham::CisdResult cisd = ham::run_cisd(sys_, basis, num_states_);
+          if (cisd.converged) {
+            scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(cisd.spec));
+            if (opts_.verbose) {
+              std::printf("[trainer] CISD (STO-3G, S=%zu, K=%zu) E =",
+                          scf_wf_->num_states(), scf_wf_->num_dets());
+              for (double es : cisd.state_energies) std::printf(" %.6f", es);
+              std::printf(" Ha\n");
+            }
+          }
+        } else {
+          ham::HartreeFockResult hf = ham::run_hartree_fock(sys_, basis);
+          if (hf.converged) {
+            ham::ScfSpec sp = (cfg_.system.states >= 2)
+                                  ? ham::prepare_multistate_scf_spec(
+                                        std::move(hf.spec), num_states_, hf.mo_energy_alpha,
+                                        hf.mo_energy_beta, opts_.seed)
+                                  : std::move(hf.spec);
+            scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(sp));
+            if (opts_.verbose) std::printf("[trainer] Hartree-Fock (STO-3G) E = %.8f Ha\n", hf.energy);
+          }
         }
       } catch (const std::exception& e) {
-        if (opts_.verbose) std::printf("[trainer] Hartree-Fock unavailable: %s\n", e.what());
+        if (opts_.verbose) std::printf("[trainer] Hartree-Fock/CISD unavailable: %s\n", e.what());
       }
     }
   }
 #endif
+  if (scf_wf_ && !spinor_wf_ && cfg_.system.states >= 2) {
+    ham::ScfSpec sp = scf_wf_->spec();
+    const std::string pre_m = lower(cfg_.pretrain.method);
+    if (sp.num_dets < num_states_) {
+      bool upgraded_cisd = false;
+#ifdef FERMINET_TRAIN_HAS_HF
+      if (pre_m == "cisd" && !sys_.pbc.enabled && sp.basis.num_ao() > 0 &&
+          sp.basis.num_ao() <= 24 && cfg_.system.ecp.empty() &&
+          !cfg_.system.gen_ecp.enabled && !cfg_.system.pseudo_hamiltonian.enabled &&
+          custom_ecp_specs_.empty() && pp_per_element_.empty()) {
+        try {
+          ham::CisdResult cisd = ham::run_cisd(sys_, sp.basis, num_states_);
+          if (cisd.converged && cisd.spec.num_dets >= num_states_) {
+            sp = std::move(cisd.spec);
+            upgraded_cisd = true;
+          }
+        } catch (const std::exception&) {
+        }
+      }
+#endif
+      if (!upgraded_cisd) {
+        sp = ham::prepare_multistate_scf_spec(std::move(sp), num_states_, {}, {}, opts_.seed);
+      }
+      scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(sp));
+    } else if (sp.num_states < num_states_) {
+      sp = ham::prepare_multistate_scf_spec(std::move(sp), num_states_, {}, {}, opts_.seed);
+      scf_wf_ = std::make_shared<ham::ScfWavefunction>(std::move(sp));
+    }
+  }
 
   build_sampler();
   build_optimizer();
@@ -1225,7 +1274,8 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   initialize();
   vmc::PretrainHistory hist;
   const int iters = (iterations >= 0) ? iterations : cfg_.pretrain.iterations;
-  if (lower(cfg_.pretrain.method) != "hf" || iters <= 0 || t_ > 0) return hist;
+  const std::string pre_m_lc = lower(cfg_.pretrain.method);
+  if ((pre_m_lc != "hf" && pre_m_lc != "cisd") || iters <= 0 || t_ > 0) return hist;
 
   // Two-component Spinor 2c-GHF orbital-MSE pretraining (`spinor.py::make_ghf_pretrain_step`):
   if (spinor_wf_) {
@@ -1304,11 +1354,17 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
   }
 
   if (!scf_wf_) {
-    if (opts_.verbose) std::printf("[trainer] pretrain skipped: no SCF reference (set_scf_spec)\n");
+    if (opts_.verbose) std::printf("[trainer] pretrain skipped: no SCF/CISD reference (set_scf_spec)\n");
     return hist;
   }
-  if (cfg_.system.states > 0) {
-    if (opts_.verbose) std::printf("[trainer] pretrain skipped: multi-state reference not supported\n");
+  const std::size_t S_pre = (cfg_.system.states > 0) ? num_states_ : 1;
+  if (cfg_.system.states >= 2 && scf_wf_->num_dets() < S_pre) {
+    if (opts_.verbose) {
+      std::printf(
+          "[trainer] multi-state pretrain skipped: SCF/CISD reference has only %zu "
+          "determinant(s) for states=%zu (provide a larger PySCF basis/CISD via set_scf)\n",
+          scf_wf_->num_dets(), S_pre);
+    }
     return hist;
   }
   const auto t0 = Clock::now();
@@ -1331,22 +1387,69 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
     const std::size_t ndet = static_cast<std::size_t>(cfg_.network.determinants);
     const ham::ScfWavefunction* scf = scf_wf_.get();
     const std::size_t kdet = scf->num_dets();
+    const ham::MultiStatePretrainPlan plan =
+        ham::build_multistate_pretrain_plan(scf->spec(), S_pre, ndet, /*allow_multidet_per_state=*/true);
 
-    vmc::OrbitalTargetFn target = [scf, na, nb, kdet](core::ConstMatrixView R, vmc::ScfTargetOrbitals& out,
-                                                      core::Arena& arena) {
+    vmc::OrbitalTargetFn target = [scf, na, nb, kdet, plan](
+                                      core::ConstMatrixView R, vmc::ScfTargetOrbitals& out,
+                                      core::Arena& arena) {
       core::ArenaScope scope(arena);
       std::vector<core::MatrixView<double>> va(kdet), vb(kdet);
       for (std::size_t k = 0; k < kdet; ++k) {
-        va[k] = core::make_arena_matrix<double>(arena, na, na);
-        vb[k] = core::make_arena_matrix<double>(arena, nb, nb);
+        if (na) va[k] = core::make_arena_matrix<double>(arena, na, na);
+        if (nb) vb[k] = core::make_arena_matrix<double>(arena, nb, nb);
       }
       scf->eval_slater_matrices(R, na ? va.data() : nullptr, nb ? vb.data() : nullptr, arena);
-      if (na) { out.alpha.resize({1, na, na}, false); std::memcpy(out.alpha.data(), va[0].data(), na * na * sizeof(double)); }
-      if (nb) { out.beta.resize({1, nb, nb}, false); std::memcpy(out.beta.data(), vb[0].data(), nb * nb * sizeof(double)); }
+      const std::size_t S = plan.num_states;
+      const std::size_t ks = plan.kdet_per_state;
+      if (na) {
+        if (plan.multi_det_per_state) {
+          out.alpha.resize({S, ks, na, na}, false);
+        } else {
+          out.alpha.resize({S, na, na}, false);
+        }
+        for (std::size_t s = 0; s < S; ++s) {
+          for (std::size_t m = 0; m < ks; ++m) {
+            const std::size_t slot = s * ks + m;
+            const std::size_t dk = std::min(plan.det_indices[slot], kdet - 1);
+            const double sc = plan.orb_scales[slot];
+            const double c0s = plan.col0_signs[slot];
+            for (std::size_t i = 0; i < na; ++i) {
+              for (std::size_t j = 0; j < na; ++j) {
+                const double val = va[dk](i, j) * sc * ((j == 0) ? c0s : 1.0);
+                if (plan.multi_det_per_state) out.alpha(s, m, i, j) = val;
+                else out.alpha(s, i, j) = val;
+              }
+            }
+          }
+        }
+      }
+      if (nb) {
+        if (plan.multi_det_per_state) {
+          out.beta.resize({S, ks, nb, nb}, false);
+        } else {
+          out.beta.resize({S, nb, nb}, false);
+        }
+        for (std::size_t s = 0; s < S; ++s) {
+          for (std::size_t m = 0; m < ks; ++m) {
+            const std::size_t slot = s * ks + m;
+            const std::size_t dk = std::min(plan.det_indices[slot], kdet - 1);
+            const double sc = plan.orb_scales[slot];
+            const double c0s = (na == 0) ? plan.col0_signs[slot] : 1.0;
+            for (std::size_t i = 0; i < nb; ++i) {
+              for (std::size_t j = 0; j < nb; ++j) {
+                const double val = vb[dk](i, j) * sc * ((j == 0) ? c0s : 1.0);
+                if (plan.multi_det_per_state) out.beta(s, m, i, j) = val;
+                else out.beta(s, i, j) = val;
+              }
+            }
+          }
+        }
+      }
     };
 
     auto to_netorbs = [=](const std::vector<core::Tensor<double>>& o, vmc::NetworkOrbitals& dst) {
-      dst.allocate(1, ndet, na, nb, full_det, false, false);
+      dst.allocate(S_pre, ndet, na, nb, full_det, false, false);
       if (full_det) {
         std::memcpy(dst.full_re.data(), o[0].data(), o[0].size() * sizeof(double));
         return;
@@ -1374,7 +1477,7 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
         net_mk = [&](const std::vector<core::Tensor<double>>& o, std::vector<core::Tensor<double>>& cot) {
           to_netorbs(o, fwd);
           vmc::NetworkOrbitals c;
-          c.allocate(1, ndet, na, nb, full_det, false, true);
+          c.allocate(S_pre, ndet, na, nb, full_det, false, true);
           mk(fwd, c);
           from_netorbs(c, cot);
         };
@@ -1395,13 +1498,26 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
       if (!net_mk) to_netorbs(orbs, fwd);
     };
 
+    vmc::ScfLogPsiFn custom_scf_lp{};
+    std::unique_ptr<vmc::EnsembleWavefunction> scf_ens;
+    if (cfg_.system.states >= 2 && scf->num_states() == S_pre) {
+      scf_ens = std::make_unique<vmc::EnsembleWavefunction>(*scf);
+      const vmc::EnsembleWavefunction* scf_ens_ptr = scf_ens.get();
+      custom_scf_lp = [scf_ens_ptr](core::ConstMatrixView X, core::Arena& arena) -> double {
+        const PsiVal pv = scf_ens_ptr->eval_log_psi(X, arena);
+        return (!pv.is_complex && pv.sign_or_phase == 0.0)
+                   ? -std::numeric_limits<double>::infinity()
+                   : pv.log_abs;
+      };
+    }
+
     vmc::PretrainConfig pc;
     pc.iterations = iters;
     pc.learning_rate = (cfg_.pretrain.lr > 0.0) ? cfg_.pretrain.lr : 3.0e-4;
     pc.scf_fraction = cfg_.pretrain.scf_fraction;
     pc.full_det = full_det;
-    pc.states = 0;
-    vmc::Pretrainer pre(target, vjp, pc);
+    pc.states = cfg_.system.states;
+    vmc::Pretrainer pre(target, vjp, pc, std::move(custom_scf_lp));
     const int every = std::max(1, iters / 10);
     hist = pre.run(*wf_, walkers_.matrix_view(), opts_.seed + 77,
                    [&](int s, double loss, double pmove) {
@@ -1413,7 +1529,9 @@ vmc::PretrainHistory Trainer::pretrain(int iterations) {
     wf_->get_params(theta_.data());
     if (optb_ && optb_->spring) optb_->spring->init(wf_->num_params(), theta_.data());
     if (opts_.verbose) {
-      std::printf("[trainer] pretrain (orbital MSE, %d iters) done in %.1f s\n", iters, ms_since(t0) / 1e3);
+      std::printf("[trainer] pretrain (S=%zu%s orbital MSE, %d iters) done in %.1f s\n",
+                  S_pre, plan.multi_det_per_state ? ", CISD-multidet" : "", iters,
+                  ms_since(t0) / 1e3);
     }
     return hist;
   }
@@ -2664,6 +2782,341 @@ BenchmarkReport Trainer::benchmark(int iters) {
   wf_->set_params(saved_theta.data());
   opts_.verbose = verbose;
   return rep;
+}
+
+// =============================================================================
+// Full S x S Multi-State Energy Matrix Evaluation & Eigenvalue Diagonalization
+// =============================================================================
+
+MultiStateEnergyMatrixReport finalize_energy_matrix_report(
+    std::size_t num_states,
+    std::size_t total_samples,
+    std::size_t valid_samples,
+    int num_sweeps,
+    double trace_variance,
+    double mean_pmove,
+    bool used_ema_params,
+    bool promoted_fp64,
+    const std::vector<std::vector<double>>& block_mat_sums,
+    const std::vector<double>& block_weights) {
+  MultiStateEnergyMatrixReport rep;
+  const std::size_t S = num_states;
+  const std::size_t SS = S * S;
+  rep.num_states = S;
+  rep.num_samples = total_samples;
+  rep.num_valid_samples = valid_samples;
+  rep.num_sweeps = num_sweeps;
+  rep.trace_variance = trace_variance;
+  rep.mean_pmove = mean_pmove;
+  rep.used_ema_params = used_ema_params;
+  rep.promoted_fp64 = promoted_fp64;
+  rep.energy_matrix.resize({S, S}, true);
+  rep.energy_matrix_se.resize({S, S}, true);
+  rep.diag_energies.assign(S, 0.0);
+  rep.eigenvalues_re.assign(S, 0.0);
+  rep.eigenvalues_im.assign(S, 0.0);
+  rep.eigenvalues_se.assign(S, 0.0);
+  rep.excitation_energies.assign(S, 0.0);
+  rep.excitation_energies_se.assign(S, 0.0);
+  rep.eigenvectors_re.resize({S, S}, true);
+  rep.eigenvectors_im.resize({S, S}, true);
+  if (S == 0) return rep;
+
+  std::vector<std::size_t> active_blocks;
+  active_blocks.reserve(block_weights.size());
+  std::vector<double> total_mat_sum(SS, 0.0);
+  double total_w = 0.0;
+  for (std::size_t m = 0; m < block_weights.size(); ++m) {
+    if (m < block_mat_sums.size() && block_mat_sums[m].size() == SS &&
+        block_weights[m] > 0.0 && std::isfinite(block_weights[m])) {
+      active_blocks.push_back(m);
+      total_w += block_weights[m];
+      for (std::size_t idx = 0; idx < SS; ++idx) {
+        total_mat_sum[idx] += block_mat_sums[m][idx];
+      }
+    }
+  }
+  if (active_blocks.empty() || total_w <= 0.0) {
+    rep.eig_info = -1;
+    return rep;
+  }
+
+  for (std::size_t r = 0; r < S; ++r) {
+    for (std::size_t c = 0; c < S; ++c) {
+      rep.energy_matrix(r, c) = total_mat_sum[r * S + c] / total_w;
+    }
+    rep.diag_energies[r] = rep.energy_matrix(r, r);
+    rep.trace_energy += rep.energy_matrix(r, r);
+  }
+  double asym_sq = 0.0;
+  for (std::size_t r = 0; r < S; ++r) {
+    for (std::size_t c = 0; c < S; ++c) {
+      const double diff = rep.energy_matrix(r, c) - rep.energy_matrix(c, r);
+      asym_sq += diff * diff;
+    }
+  }
+  rep.asymmetry_norm = std::sqrt(asym_sq);
+
+  const core::linalg::RealEigResult eig = core::linalg::eig_real(rep.energy_matrix.matrix_view());
+  rep.eig_info = eig.info;
+  if (eig.info == 0) {
+    rep.eigenvalues_re = eig.eigvals_re;
+    rep.eigenvalues_im = eig.eigvals_im;
+    rep.eigenvectors_re = eig.eigvecs_re;
+    rep.eigenvectors_im = eig.eigvecs_im;
+    for (std::size_t s = 0; s < S; ++s) {
+      rep.max_imag_eigval = std::max(rep.max_imag_eigval, std::abs(eig.eigvals_im[s]));
+      rep.excitation_energies[s] = eig.eigvals_re[s] - eig.eigvals_re[0];
+    }
+  }
+
+  // Leave-one-block-out jackknife standard errors across active blocks (`M >= 2`).
+  const std::size_t M = active_blocks.size();
+  if (M >= 2) {
+    std::vector<std::vector<double>> loo_mat;
+    std::vector<double> loo_tr;
+    std::vector<std::vector<double>> loo_lam;
+    std::vector<std::vector<double>> loo_gap;
+    loo_mat.reserve(M);
+    loo_tr.reserve(M);
+    loo_lam.reserve(M);
+    loo_gap.reserve(M);
+
+    core::Tensor<double> E_loo({S, S}, false);
+    for (std::size_t idx_b = 0; idx_b < M; ++idx_b) {
+      const std::size_t m = active_blocks[idx_b];
+      const double w_loo = total_w - block_weights[m];
+      if (w_loo <= 0.0) continue;
+      std::vector<double> em(SS, 0.0);
+      double tr_l = 0.0;
+      for (std::size_t r = 0; r < S; ++r) {
+        for (std::size_t c = 0; c < S; ++c) {
+          const double v = (total_mat_sum[r * S + c] - block_mat_sums[m][r * S + c]) / w_loo;
+          E_loo(r, c) = v;
+          em[r * S + c] = v;
+        }
+        tr_l += E_loo(r, r);
+      }
+      loo_mat.push_back(std::move(em));
+      loo_tr.push_back(tr_l);
+      const core::linalg::RealEigResult eig_l = core::linalg::eig_real(E_loo.matrix_view());
+      if (eig_l.info == 0) {
+        loo_lam.push_back(eig_l.eigvals_re);
+        std::vector<double> g(S, 0.0);
+        for (std::size_t s = 0; s < S; ++s) g[s] = eig_l.eigvals_re[s] - eig_l.eigvals_re[0];
+        loo_gap.push_back(std::move(g));
+      }
+    }
+
+    auto jackknife_se = [](const std::vector<double>& vals) -> double {
+      const std::size_t n = vals.size();
+      if (n < 2) return 0.0;
+      double mean = 0.0;
+      for (double v : vals) mean += v;
+      mean /= static_cast<double>(n);
+      double ss = 0.0;
+      for (double v : vals) {
+        const double d = v - mean;
+        ss += d * d;
+      }
+      return std::sqrt((static_cast<double>(n - 1) / static_cast<double>(n)) * ss);
+    };
+
+    rep.trace_se = jackknife_se(loo_tr);
+    if (loo_mat.size() >= 2) {
+      std::vector<double> col(loo_mat.size());
+      for (std::size_t r = 0; r < S; ++r) {
+        for (std::size_t c = 0; c < S; ++c) {
+          for (std::size_t g = 0; g < loo_mat.size(); ++g) col[g] = loo_mat[g][r * S + c];
+          rep.energy_matrix_se(r, c) = jackknife_se(col);
+        }
+      }
+    }
+    if (loo_lam.size() >= 2) {
+      std::vector<double> col(loo_lam.size());
+      for (std::size_t s = 0; s < S; ++s) {
+        for (std::size_t g = 0; g < loo_lam.size(); ++g) col[g] = loo_lam[g][s];
+        rep.eigenvalues_se[s] = jackknife_se(col);
+      }
+    }
+    if (loo_gap.size() >= 2) {
+      std::vector<double> col(loo_gap.size());
+      for (std::size_t s = 0; s < S; ++s) {
+        for (std::size_t g = 0; g < loo_gap.size(); ++g) col[g] = loo_gap[g][s];
+        rep.excitation_energies_se[s] = (s == 0) ? 0.0 : jackknife_se(col);
+      }
+    }
+  }
+  return rep;
+}
+
+MultiStateEnergyMatrixReport Trainer::evaluate_energy_matrix(int num_sweeps,
+                                                             int mcmc_steps_per_sweep,
+                                                             bool use_ema) {
+  initialize();
+  if (cfg_.system.states < 2) {
+    throw std::invalid_argument("Trainer::evaluate_energy_matrix requires system.states >= 2");
+  }
+  if (num_sweeps < 1) {
+    throw std::invalid_argument("Trainer::evaluate_energy_matrix requires num_sweeps >= 1");
+  }
+  const std::size_t S = num_states_;
+  const std::size_t SS = S * S;
+  const std::size_t B = walkers_.dim(0);
+  const std::size_t ne = sys_.num_electrons();
+  const std::size_t P = wf_->num_params();
+  const bool use_ema_actual = use_ema && ema_initialized_ && ema_params_.size() == P && P > 0;
+
+  // Save live walkers and parameters so evaluation has zero side effects on training state.
+  core::Tensor<double> eval_walkers = walkers_;
+  std::vector<double> saved_params(P, 0.0);
+  if (P > 0) wf_->get_params(saved_params.data());
+  struct ParamRestoreGuard {
+    Wavefunction* wf = nullptr;
+    const std::vector<double>* saved = nullptr;
+    bool active = false;
+    ~ParamRestoreGuard() noexcept {
+      if (active && wf != nullptr && saved != nullptr && !saved->empty()) {
+        wf->set_params(saved->data());
+      }
+    }
+  } param_guard{wf_.get(), &saved_params, false};
+
+  std::vector<double> is_weights(B, 1.0);
+  if (use_ema_actual) {
+    std::vector<double> lp_cur(B, 0.0);
+    if (num_sweeps == 1) {
+      const Wavefunction* swf = sample_wf_.get();
+      core::parallel_for_walkers(
+          B, opts_.seed ^ 0xE16E0ULL, static_cast<std::uint64_t>(t_),
+          [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+            const core::ConstMatrixView X(eval_walkers.data() + w * eval_walkers.dim(1), S * ne, 3);
+            const PsiVal pv = swf->eval_log_psi(X, arena);
+            lp_cur[w] = (!pv.is_complex && pv.sign_or_phase == 0.0)
+                            ? -std::numeric_limits<double>::infinity()
+                            : pv.log_abs;
+          },
+          pool_, opts_.num_threads);
+    }
+    wf_->set_params(ema_params_.data());
+    param_guard.active = true;
+    if (num_sweeps == 1) {
+      const Wavefunction* swf = sample_wf_.get();
+      std::vector<double> lp_ema(B, 0.0);
+      core::parallel_for_walkers(
+          B, opts_.seed ^ 0xE16E1ULL, static_cast<std::uint64_t>(t_),
+          [&](std::size_t w, core::Arena& arena, core::PCG64&) {
+            const core::ConstMatrixView X(eval_walkers.data() + w * eval_walkers.dim(1), S * ne, 3);
+            const PsiVal pv = swf->eval_log_psi(X, arena);
+            lp_ema[w] = (!pv.is_complex && pv.sign_or_phase == 0.0)
+                            ? -std::numeric_limits<double>::infinity()
+                            : pv.log_abs;
+          },
+          pool_, opts_.num_threads);
+      double max_lr = -std::numeric_limits<double>::infinity();
+      for (std::size_t w = 0; w < B; ++w) {
+        if (std::isfinite(lp_cur[w]) && std::isfinite(lp_ema[w])) {
+          max_lr = std::max(max_lr, 2.0 * (lp_ema[w] - lp_cur[w]));
+        }
+      }
+      for (std::size_t w = 0; w < B; ++w) {
+        if (std::isfinite(lp_cur[w]) && std::isfinite(lp_ema[w]) && std::isfinite(max_lr)) {
+          const double d = std::clamp(2.0 * (lp_ema[w] - lp_cur[w]) - max_lr, -60.0, 0.0);
+          is_weights[w] = std::exp(d);
+        } else {
+          is_weights[w] = 0.0;
+        }
+      }
+    }
+  }
+
+  const std::size_t num_blocks =
+      (num_sweeps >= 2) ? static_cast<std::size_t>(num_sweeps) : std::min<std::size_t>(B, 32);
+  std::vector<std::vector<double>> block_mat_sums(num_blocks, std::vector<double>(SS, 0.0));
+  std::vector<double> block_weights(num_blocks, 0.0);
+
+  const int eval_steps = (mcmc_steps_per_sweep >= 0) ? mcmc_steps_per_sweep : cfg_.mcmc.steps;
+  vmc::LegacyMcmcConfig eval_legacy_cfg;
+  eval_legacy_cfg.steps = std::max(1, eval_steps);
+  eval_legacy_cfg.blocks = 1;
+  eval_legacy_cfg.scale_by_nuclear_distance = cfg_.mcmc.scale_by_nuclear_distance;
+  const double eval_width = mcmc_width();
+
+  std::size_t total_samples = 0;
+  std::size_t valid_samples = 0;
+  double tr_w_sum = 0.0;
+  double tr_sum = 0.0;
+  double tr_sq_sum = 0.0;
+  double pmove_sum = 0.0;
+  int pmove_cnt = 0;
+
+  std::vector<double> sweep_mats(B * SS, 0.0);
+  std::vector<double> sweep_tr(B, 0.0);
+  std::vector<std::uint8_t> sweep_valid(B, 0);
+
+  const ham::LocalEnergyEvaluator* h = ham_.get();
+  const Wavefunction* base = wf_.get();
+
+  for (int sw = 0; sw < num_sweeps; ++sw) {
+    if ((sw > 0 || (use_ema_actual && num_sweeps > 1)) && eval_steps > 0) {
+      const double pm = vmc::legacy_mcmc_step(
+          *sample_wf_, eval_walkers.matrix_view(), eval_width, eval_legacy_cfg,
+          opts_.seed ^ 0xE16E5ULL, static_cast<std::uint64_t>(t_) + static_cast<std::uint64_t>(sw),
+          pool_);
+      pmove_sum += pm;
+      ++pmove_cnt;
+    }
+
+    core::parallel_for_walkers(
+        B, opts_.seed ^ 0xE16EAULL, static_cast<std::uint64_t>(t_) + static_cast<std::uint64_t>(sw),
+        [&](std::size_t w, core::Arena& arena, core::PCG64& rng) {
+          const core::ConstMatrixView X(eval_walkers.data() + w * eval_walkers.dim(1), S * ne, 3);
+          ham::MultiStateEnergyResult res;
+          h->eval_walker_multistate(*base, X, rng, arena, res);
+          bool ok = std::isfinite(res.trace_re) && res.E_re.size() == SS;
+          if (ok) {
+            for (std::size_t idx = 0; idx < SS; ++idx) {
+              if (!std::isfinite(res.E_re.data()[idx])) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          sweep_valid[w] = ok ? 1 : 0;
+          if (ok) {
+            sweep_tr[w] = res.trace_re;
+            std::memcpy(sweep_mats.data() + w * SS, res.E_re.data(), SS * sizeof(double));
+          }
+        },
+        pool_, opts_.num_threads);
+
+    total_samples += B;
+    for (std::size_t w = 0; w < B; ++w) {
+      if (!sweep_valid[w]) continue;
+      const double wt = (num_sweeps == 1) ? is_weights[w] : 1.0;
+      if (wt <= 0.0 || !std::isfinite(wt)) continue;
+      ++valid_samples;
+      const std::size_t blk =
+          (num_sweeps >= 2) ? static_cast<std::size_t>(sw) : ((w * num_blocks) / B);
+      block_weights[blk] += wt;
+      for (std::size_t idx = 0; idx < SS; ++idx) {
+        block_mat_sums[blk][idx] += wt * sweep_mats[w * SS + idx];
+      }
+      tr_w_sum += wt;
+      tr_sum += wt * sweep_tr[w];
+      tr_sq_sum += wt * sweep_tr[w] * sweep_tr[w];
+    }
+  }
+
+  double trace_var = 0.0;
+  if (tr_w_sum > 0.0) {
+    const double mean_tr = tr_sum / tr_w_sum;
+    trace_var = std::max(0.0, tr_sq_sum / tr_w_sum - mean_tr * mean_tr);
+  }
+  const double mean_pm = (pmove_cnt > 0) ? (pmove_sum / static_cast<double>(pmove_cnt)) : 0.0;
+  return finalize_energy_matrix_report(S, total_samples, valid_samples, num_sweeps, trace_var,
+                                       mean_pm, use_ema_actual, /*promoted_fp64=*/false,
+                                       block_mat_sums, block_weights);
 }
 
 // =============================================================================

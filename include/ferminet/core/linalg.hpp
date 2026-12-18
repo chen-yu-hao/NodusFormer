@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <limits>
 #include <utility>
+#include <vector>
 
 #include "ferminet/core/arena.hpp"
 #include "ferminet/core/tensor.hpp"
@@ -237,5 +238,19 @@ int svd_thin(ConstMatrixView A,
              double* S,
              MatrixView<double> Vt,
              Arena* scratch = nullptr);
+
+/// General real non-symmetric eigendecomposition result (`dgeev`):
+/// `A * v_k = (eigvals_re[k] + i * eigvals_im[k]) * v_k`, sorted ascending by `eigvals_re`.
+struct RealEigResult {
+  std::vector<double> eigvals_re;  ///< `[N]` real parts of eigenvalues (ascending)
+  std::vector<double> eigvals_im;  ///< `[N]` imaginary parts of eigenvalues
+  Tensor<double> eigvecs_re;       ///< `[N, N]` row-major right eigenvectors (columns), real part
+  Tensor<double> eigvecs_im;       ///< `[N, N]` row-major right eigenvectors (columns), imag part
+  int info = 0;                    ///< LAPACK `dgeev` info (`0` = success)
+};
+
+/// General real non-symmetric eigensolver (`dgeev`) for square row-major `A` (`N x N`).
+/// Eigenvalues and right eigenvectors are sorted in ascending order of `eigvals_re`.
+RealEigResult eig_real(ConstMatrixView A, Arena* scratch = nullptr);
 
 }  // namespace ferminet::core::linalg

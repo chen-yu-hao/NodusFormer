@@ -1038,7 +1038,7 @@ void clamp_jastrow_params_cuda(CudaContext& ctx, GpuWavefunction<T>& wf, double 
   if (wf.num_params() == 0) return;
   const T mv = static_cast<T>(min_alpha);
   for (const auto& blk : wf.param_blocks()) {
-    if (blk.name.find("jastrow") != std::string::npos && blk.size > 0) {
+    if (blk.name.rfind("jastrow/", 0) == 0 && blk.size > 0) {
       const unsigned int blocks = static_cast<unsigned int>((blk.size + kThreads - 1) / kThreads);
       clamp_min_range_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
           wf.d_params(), blk.offset, blk.size, mv);
@@ -1875,7 +1875,8 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
     std::uint64_t step_idx,
     T* d_E_L_out,
     T* d_grad_params_out,
-    DeviceKfacStats<T>* kfac_stats) const {
+    DeviceKfacStats<T>* kfac_stats,
+    T* d_log_abs_out) const {
   const std::size_t k_anc = anchors_.size();
   const std::size_t n_symm = cfg_.symmetry_config.has_value() ? cfg_.symmetry_config->n_ops() : 0;
   const std::size_t P = wf.num_params();
@@ -1893,7 +1894,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
   DeviceArenaScope scope(ctx.arena());
   T* d_el = (d_E_L_out != nullptr) ? d_E_L_out : ctx.arena().alloc<T>(B);
   T* d_s_psi = ctx.arena().alloc<T>(B);
-  T* d_la_psi = ctx.arena().alloc<T>(B);
+  T* d_la_psi = (d_log_abs_out != nullptr) ? d_log_abs_out : ctx.arena().alloc<T>(B);
 
   const GpuJetBatchFn<T> jet_fn = [&wf](CudaContext& c, std::size_t b_cnt, const T* d_r, T* d_s,
                                         T* d_la, T* d_g, T* d_lap, const T* d_chol) {
@@ -2883,12 +2884,13 @@ void GpuTotalAnsatzWavefunction<T>::eval_param_grad_batch_view(
   const std::size_t D1 = inner_->system().coord_dim();
   const std::size_t P = num_params();
 
+  const bool fast_states_vjp = inner_->supports_states_param_grad();
   DeviceArenaScope scope(ctx.arena());
   T* d_R_reps = ctx.arena().alloc<T>(S * B * D1);
   T* d_s_ji = ctx.arena().alloc<T>(S * S * B);
   T* d_la_ji = ctx.arena().alloc<T>(S * S * B);
-  T* d_w_ji = ctx.arena().alloc<T>(S * S * B);
-  T* d_unit_w = !d_spring_O_out.empty() ? ctx.arena().alloc<T>(S * S * B) : nullptr;
+  T* d_w_ji = fast_states_vjp ? nullptr : ctx.arena().alloc<T>(S * S * B);
+  T* d_unit_w = (fast_states_vjp || !d_spring_O_out.empty()) ? ctx.arena().alloc<T>(S * S * B) : nullptr;
 
   for (std::size_t j = 0; j < S; ++j) {
     T* R_j = d_R_reps + j * B * D1;
@@ -2899,11 +2901,16 @@ void GpuTotalAnsatzWavefunction<T>::eval_param_grad_batch_view(
   }
 
   const unsigned int b_blocks = static_cast<unsigned int>((B + kThreads - 1) / kThreads);
-  total_ansatz_primal_and_cofactors_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
-      B, static_cast<int>(S), d_s_ji, d_la_ji, d_walker_weights, d_sign_out, d_log_abs_out, d_w_ji);
-  if (d_unit_w != nullptr) {
+  if (fast_states_vjp) {
     total_ansatz_primal_and_cofactors_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
-        B, static_cast<int>(S), d_s_ji, d_la_ji, nullptr, nullptr, nullptr, d_unit_w);
+        B, static_cast<int>(S), d_s_ji, d_la_ji, nullptr, d_sign_out, d_log_abs_out, d_unit_w);
+  } else {
+    total_ansatz_primal_and_cofactors_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
+        B, static_cast<int>(S), d_s_ji, d_la_ji, d_walker_weights, d_sign_out, d_log_abs_out, d_w_ji);
+    if (d_unit_w != nullptr) {
+      total_ansatz_primal_and_cofactors_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
+          B, static_cast<int>(S), d_s_ji, d_la_ji, nullptr, nullptr, nullptr, d_unit_w);
+    }
   }
 
   if (d_grad_params_out != nullptr && P > 0) {
@@ -2920,22 +2927,41 @@ void GpuTotalAnsatzWavefunction<T>::eval_param_grad_batch_view(
       !d_spring_O_out.empty() ? make_device_arena_matrix<T>(ctx.arena(), B, P, false, ctx.stream())
                               : DeviceMatrixView<T>{};
 
-  for (std::size_t j = 0; j < S; ++j) {
-    const T* R_j = d_R_reps + j * B * D1;
-    for (std::size_t i = 0; i < S; ++i) {
-      typename GpuWavefunction<T>::ScopedActiveState guard(*inner_, i);
-      const T* w_slice = d_w_ji + (j * S + i) * B;
-      inner_->eval_param_grad_batch_view(
-          ctx, B, R_j, w_slice, d_tmp_g, o_tmp, (j == 0 && i == 0) ? kfac_stats : nullptr);
+  if (fast_states_vjp) {
+    for (std::size_t j = 0; j < S; ++j) {
+      const T* R_j = d_R_reps + j * B * D1;
+      const T* u_j = d_unit_w + j * S * B;
+      inner_->eval_states_param_grad_batch_view(
+          ctx, B, R_j, u_j, d_walker_weights, d_tmp_g, o_tmp, (j == 0) ? kfac_stats : nullptr);
       if (d_tmp_g != nullptr) blas::axpy<T>(ctx, P, T(1), d_tmp_g, d_grad_params_out);
       if (!d_spring_O_out.empty()) {
-        std::vector<T> h_uw(B);
-        FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_uw.data(), d_unit_w + (j * S + i) * B, B * sizeof(T),
-                                            cudaMemcpyDeviceToHost, ctx.stream()));
-        ctx.synchronize();
-        for (std::size_t b = 0; b < B; ++b) {
-          if (h_uw[b] != T(0)) {
-            blas::axpy<T>(ctx, P, h_uw[b], o_tmp.row_ptr(b), d_spring_O_out.row_ptr(b));
+        if (d_spring_O_out.ld() == P && o_tmp.ld() == P) {
+          blas::axpy<T>(ctx, B * P, T(1), o_tmp.data(), d_spring_O_out.data());
+        } else {
+          for (std::size_t b = 0; b < B; ++b) {
+            blas::axpy<T>(ctx, P, T(1), o_tmp.row_ptr(b), d_spring_O_out.row_ptr(b));
+          }
+        }
+      }
+    }
+  } else {
+    for (std::size_t j = 0; j < S; ++j) {
+      const T* R_j = d_R_reps + j * B * D1;
+      for (std::size_t i = 0; i < S; ++i) {
+        typename GpuWavefunction<T>::ScopedActiveState guard(*inner_, i);
+        const T* w_slice = d_w_ji + (j * S + i) * B;
+        inner_->eval_param_grad_batch_view(
+            ctx, B, R_j, w_slice, d_tmp_g, o_tmp, (j == 0 && i == 0) ? kfac_stats : nullptr);
+        if (d_tmp_g != nullptr) blas::axpy<T>(ctx, P, T(1), d_tmp_g, d_grad_params_out);
+        if (!d_spring_O_out.empty()) {
+          std::vector<T> h_uw(B);
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_uw.data(), d_unit_w + (j * S + i) * B, B * sizeof(T),
+                                              cudaMemcpyDeviceToHost, ctx.stream()));
+          ctx.synchronize();
+          for (std::size_t b = 0; b < B; ++b) {
+            if (h_uw[b] != T(0)) {
+              blas::axpy<T>(ctx, P, h_uw[b], o_tmp.row_ptr(b), d_spring_O_out.row_ptr(b));
+            }
           }
         }
       }
@@ -3085,6 +3111,20 @@ void GpuStateTraceWavefunction<T>::eval_param_grad_batch_view(
 }
 
 template <typename T>
+void slice_replica_coords_cuda(CudaContext& ctx,
+                               std::size_t B,
+                               std::size_t S,
+                               std::size_t D1,
+                               std::size_t replica_idx,
+                               const T* d_R_concat,
+                               T* d_R_j_out) {
+  if (B == 0 || D1 == 0) return;
+  const unsigned int blocks = static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads);
+  slice_replica_coords_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
+      B, S, D1, replica_idx, d_R_concat, d_R_j_out);
+}
+
+template <typename T>
 GpuMultiStateEnergyStats eval_multistate_local_energy_cuda(CudaContext& ctx,
                                                            const GpuWavefunction<T>& base_wf,
                                                            const GpuLocalEnergy<T>& single_state_ham,
@@ -3105,17 +3145,50 @@ GpuMultiStateEnergyStats eval_multistate_local_energy_cuda(CudaContext& ctx,
   T* d_s_ji = ctx.arena().alloc<T>(S * S * B);
   T* d_la_ji = ctx.arena().alloc<T>(S * S * B);
   T* d_el_ji = ctx.arena().alloc<T>(S * S * B);
+  // Fixed-address scratch `[S, B]` / `[S, B * D1]` shared across all replicas `j` so
+  // `base_wf.eval_states_jet_batch` hits a single captured CUDA Graph across every replica & step!
+  T* d_s_j_cache = ctx.arena().alloc<T>(S * B);
+  T* d_la_j_cache = ctx.arena().alloc<T>(S * B);
+  T* d_g_j_cache = ctx.arena().alloc<T>(S * B * D1);
+  T* d_lap_j_cache = ctx.arena().alloc<T>(S * B);
 
   for (std::size_t j = 0; j < S; ++j) {
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_b_x_sd, d_R_j);
 
+    bool states_jet_ready = false;
+    const T* cached_chol = nullptr;
     for (std::size_t i = 0; i < S; ++i) {
       typename GpuWavefunction<T>::ScopedActiveState guard(base_wf, i);
-      const GpuJetBatchFn<T> jet_fn = [&base_wf](CudaContext& c, std::size_t bc, const T* dr,
-                                                 T* ds, T* dla, T* dg, T* dlap, const T* dchol) {
-        base_wf.eval_jet_batch(c, bc, dr, ds, dla, dg, dlap, dchol);
+      const GpuJetBatchFn<T> jet_fn = [&](CudaContext& c, std::size_t bc, const T* dr,
+                                          T* ds, T* dla, T* dg, T* dlap, const T* dchol) {
+        if (bc == B && dr == d_R_j && (!states_jet_ready || dchol == cached_chol)) {
+          if (!states_jet_ready) {
+            base_wf.eval_states_jet_batch(c, B, d_R_j, d_s_j_cache, d_la_j_cache, d_g_j_cache,
+                                          d_lap_j_cache, dchol);
+            states_jet_ready = true;
+            cached_chol = dchol;
+          }
+          if (ds != nullptr) {
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(ds, d_s_j_cache + i * B, B * sizeof(T),
+                                                cudaMemcpyDeviceToDevice, c.stream()));
+          }
+          if (dla != nullptr) {
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(dla, d_la_j_cache + i * B, B * sizeof(T),
+                                                cudaMemcpyDeviceToDevice, c.stream()));
+          }
+          if (dg != nullptr) {
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(dg, d_g_j_cache + i * B * D1, B * D1 * sizeof(T),
+                                                cudaMemcpyDeviceToDevice, c.stream()));
+          }
+          if (dlap != nullptr) {
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(dlap, d_lap_j_cache + i * B, B * sizeof(T),
+                                                cudaMemcpyDeviceToDevice, c.stream()));
+          }
+        } else {
+          base_wf.eval_jet_batch(c, bc, dr, ds, dla, dg, dlap, dchol);
+        }
       };
       const GpuLogPsiBatchFn<T> log_fn = [&base_wf](CudaContext& c, std::size_t bc, const T* dr,
                                                     T* ds, T* dla) {
@@ -3831,6 +3904,8 @@ GpuPostConvergenceReport evaluate_post_convergence_diagnostics_cuda(
   template class GpuMaxMinEvaluator<T>;                                                           \
   template class GpuTotalAnsatzWavefunction<T>;                                                   \
   template class GpuStateTraceWavefunction<T>;                                                    \
+  template void slice_replica_coords_cuda<T>(CudaContext&, std::size_t, std::size_t, std::size_t, \
+                                             std::size_t, const T*, T*);                          \
   template GpuMultiStateEnergyStats eval_multistate_local_energy_cuda<T>(                         \
       CudaContext&, const GpuWavefunction<T>&, const GpuLocalEnergy<T>&, std::size_t, const T*,   \
       std::uint64_t, std::uint64_t, T*, T*);                                                      \

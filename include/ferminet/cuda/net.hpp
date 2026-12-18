@@ -407,6 +407,12 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                           T* d_sign,
                           T* d_log_abs) const override;
 
+  void eval_states_log_psi_batch(CudaContext& ctx,
+                                 std::size_t B,
+                                 const T* d_R,
+                                 T* d_sign_s_x_b,
+                                 T* d_log_abs_s_x_b) const override;
+
   bool supports_single_electron_batch() const noexcept override;
 
   void eval_single_electron_batch(CudaContext& ctx,
@@ -438,6 +444,26 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                       T* d_grad_r,
                       T* d_lap_r,
                       const T* d_metric_chol_LT = nullptr) const override;
+
+  void eval_states_jet_batch(CudaContext& ctx,
+                             std::size_t B,
+                             const T* d_R,
+                             T* d_sign_s_x_b,
+                             T* d_log_abs_s_x_b,
+                             T* d_grad_r_s_x_bd,
+                             T* d_lap_r_s_x_b,
+                             const T* d_metric_chol_LT = nullptr) const override;
+
+  bool supports_states_param_grad() const noexcept override { return lay_.num_states >= 2; }
+
+  void eval_states_param_grad_batch_view(CudaContext& ctx,
+                                         std::size_t B,
+                                         const T* d_R,
+                                         const T* d_state_coeffs_s_x_b,
+                                         const T* d_walker_weights,
+                                         T* d_grad_params_out,
+                                         DeviceMatrixView<T> d_spring_O_out,
+                                         DeviceKfacStats<T>* kfac_stats = nullptr) const override;
 
   void eval_param_grad_batch_view(CudaContext& ctx,
                                   std::size_t B,
@@ -596,7 +622,9 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                std::size_t B_c,
                                const T* d_R_c,
                                T* d_sign_c,
-                               T* d_log_abs_c) const;
+                               T* d_log_abs_c,
+                               bool all_states = false,
+                               std::size_t state_stride = 0) const;
 
   void eval_log_psi_chunk(CudaContext& ctx,
                           std::size_t B_c,
@@ -630,7 +658,19 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                       T* d_lap_c,
                       const T* d_metric_c,
                       bool record = false,
-                      std::size_t offset = 0) const;
+                      std::size_t offset = 0,
+                      bool all_states = false,
+                      std::size_t state_stride = 0) const;
+
+  void eval_jet_batch_impl(CudaContext& ctx,
+                           std::size_t B,
+                           const T* d_R,
+                           T* d_sign,
+                           T* d_log_abs,
+                           T* d_grad_r,
+                           T* d_lap_r,
+                           const T* d_metric_chol_LT,
+                           bool all_states) const;
 
   void eval_param_grad_chunk(CudaContext& ctx,
                              std::size_t B_c,
@@ -644,7 +684,20 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                              T* d_sign_c,
                              T* d_log_abs_c,
                              bool reuse = false,
-                             std::size_t offset = 0) const;
+                             std::size_t offset = 0,
+                             const T* d_state_coeffs_c = nullptr,
+                             std::size_t state_coeff_stride = 0) const;
+
+  void eval_param_grad_batch_view_impl(CudaContext& ctx,
+                                       std::size_t B,
+                                       const T* d_R,
+                                       const T* d_state_coeffs_s_x_b,
+                                       const T* d_walker_weights,
+                                       T* d_grad_params_out,
+                                       DeviceMatrixView<T> d_spring_O_out,
+                                       DeviceKfacStats<T>* kfac_stats,
+                                       T* d_sign_out,
+                                       T* d_log_abs_out) const;
 
   double eval_orbitals_mse_grad_chunk(CudaContext& ctx,
                                       std::size_t B_c,

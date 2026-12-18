@@ -281,11 +281,15 @@ double eval_scf_slater_log_psi(const OrbitalTargetFn& target_fn,
   for (std::size_t i = 0; i < K; ++i) {
     core::ConstMatrixView R_i(X.data() + i * D, ne, ndim);
     target_fn(R_i, targ, arena);
+    const std::size_t a_stride =
+        (na > 0 && targ.alpha.rank() == 4) ? (targ.alpha.dim(1) * na * na) : (na * na);
+    const std::size_t b_stride =
+        (nb > 0 && targ.beta.rank() == 4) ? (targ.beta.dim(1) * nb * nb) : (nb * nb);
     for (std::size_t j = 0; j < K; ++j) {
       double s_ij = 1.0;
       double l_ij = 0.0;
       if (na > 0) {
-        core::ConstMatrixView A(targ.alpha.data() + j * na * na, na, na);
+        core::ConstMatrixView A(targ.alpha.data() + j * a_stride, na, na);
         const auto ra = core::linalg::slogdet(A, &arena);
         if (ra.sign == 0.0 || !std::isfinite(ra.logabsdet)) {
           s_ij = 0.0;
@@ -296,7 +300,7 @@ double eval_scf_slater_log_psi(const OrbitalTargetFn& target_fn,
         }
       }
       if (nb > 0 && s_ij != 0.0) {
-        core::ConstMatrixView B(targ.beta.data() + j * nb * nb, nb, nb);
+        core::ConstMatrixView B(targ.beta.data() + j * b_stride, nb, nb);
         const auto rb = core::linalg::slogdet(B, &arena);
         if (rb.sign == 0.0 || !std::isfinite(rb.logabsdet)) {
           s_ij = 0.0;
@@ -394,19 +398,26 @@ double Pretrainer::evaluate_loss_and_grad(const Wavefunction& wf,
             }
 
             double l_acc = 0.0;
+            const bool a_is_4d = (target.alpha.rank() == 4);
+            const bool b_is_4d = (target.beta.rank() == 4);
+            const std::size_t k_targ_a = a_is_4d ? target.alpha.dim(1) : 1;
+            const std::size_t k_targ_b = b_is_4d ? target.beta.dim(1) : 1;
             if (cfg_.full_det) {
               const double denom =
                   static_cast<double>(B * K_cfg * K_state * ndet * ne * ne);
               const double inv_n = 1.0 / denom;
               for (std::size_t s = 0; s < K_state; ++s) {
                 for (std::size_t k = 0; k < ndet; ++k) {
+                  const std::size_t ka = k % k_targ_a;
+                  const std::size_t kb = k % k_targ_b;
                   for (std::size_t i = 0; i < ne; ++i) {
                     for (std::size_t j = 0; j < ne; ++j) {
                       double t_val = 0.0;
                       if (i < na && j < na) {
-                        t_val = target.alpha(s, i, j);
+                        t_val = a_is_4d ? target.alpha(s, ka, i, j) : target.alpha(s, i, j);
                       } else if (i >= na && j >= na) {
-                        t_val = target.beta(s, i - na, j - na);
+                        t_val = b_is_4d ? target.beta(s, kb, i - na, j - na)
+                                        : target.beta(s, i - na, j - na);
                       }
                       const double d_re = orbs.full_re(s, k, i, j) - t_val;
                       const double d_im = orbs.is_complex ? orbs.full_im(s, k, i, j) : 0.0;
@@ -427,9 +438,12 @@ double Pretrainer::evaluate_loss_and_grad(const Wavefunction& wf,
                     1.0 / static_cast<double>(B * K_cfg * K_state * ndet * na * na);
                 for (std::size_t s = 0; s < K_state; ++s) {
                   for (std::size_t k = 0; k < ndet; ++k) {
+                    const std::size_t ka = k % k_targ_a;
                     for (std::size_t i = 0; i < na; ++i) {
                       for (std::size_t j = 0; j < na; ++j) {
-                        const double d_re = orbs.alpha_re(s, k, i, j) - target.alpha(s, i, j);
+                        const double t_val =
+                            a_is_4d ? target.alpha(s, ka, i, j) : target.alpha(s, i, j);
+                        const double d_re = orbs.alpha_re(s, k, i, j) - t_val;
                         const double d_im = orbs.is_complex ? orbs.alpha_im(s, k, i, j) : 0.0;
                         l_acc += (d_re * d_re + d_im * d_im) * inv_na;
                         if (cot_ptr != nullptr) {
@@ -448,9 +462,12 @@ double Pretrainer::evaluate_loss_and_grad(const Wavefunction& wf,
                     1.0 / static_cast<double>(B * K_cfg * K_state * ndet * nb * nb);
                 for (std::size_t s = 0; s < K_state; ++s) {
                   for (std::size_t k = 0; k < ndet; ++k) {
+                    const std::size_t kb = k % k_targ_b;
                     for (std::size_t i = 0; i < nb; ++i) {
                       for (std::size_t j = 0; j < nb; ++j) {
-                        const double d_re = orbs.beta_re(s, k, i, j) - target.beta(s, i, j);
+                        const double t_val =
+                            b_is_4d ? target.beta(s, kb, i, j) : target.beta(s, i, j);
+                        const double d_re = orbs.beta_re(s, k, i, j) - t_val;
                         const double d_im = orbs.is_complex ? orbs.beta_im(s, k, i, j) : 0.0;
                         l_acc += (d_re * d_re + d_im * d_im) * inv_nb;
                         if (cot_ptr != nullptr) {
