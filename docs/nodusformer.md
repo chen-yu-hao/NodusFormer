@@ -72,6 +72,49 @@ ferminet::opt::presets::apply_nodusformer_compact_preset(cfg);
 The compact profile is opt-in so existing checkpoints and benchmark presets
 retain their previous dimensions.
 
+### Thin-1e / Fat-Many-Body S1 & S2 Architecture Presets
+
+For all-electron molecules (such as benzene, $\text{C}_6\text{H}_6$, 42e), shifting parameter
+capacity out of the 1-electron MLP (`embed_dim`) into multi-hop `dense_v`/`hybrid` attention
+with cross-head output projection (`use_attn_out_proj=true`, `H=4`, `qk_dim=16`, `R=32`) and
+NodusFormer v2 features (`core_resolved` RBF, `use_l0_residual=true`, `use_mb_jastrow=true`,
+`pair_jastrow_scale=0.5`, `envelope_sigma_min=0.05`, `bias_orbitals=true`) is exposed through
+opt-in S1/S2 architecture presets (leaving `system`, `optim`, `mcmc`, and `pretrain` untouched):
+
+| Preset (`--nodusformer-preset` / `preset=`) | Aliases | $d_g$ | $H \times d_v$ ($d_a$) | $d_{qk}$ | $K$ | $R$ | `attn_mode` | `Wo` | Jastrow $d_h$ | $\text{C}_6\text{H}_6$ Params |
+|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|
+| `s1` | `s1_dv64`, `nodusformer_s1` | 48 | $4 \times 16$ (64) | 16 | 16 | 32 | `dense_v` | `true` | 48 | 329,410 |
+| `s1_hybrid` | `s1_hyb64` | 48 | $4 \times 16$ (64) | 16 | 16 | 32 | `hybrid` | `true` | 48 | 329,410 |
+| `s2` | `s2_dv96`, `nodusformer_s2` | 64 | $4 \times 24$ (96) | 16 | 24 | 32 | `dense_v` | `true` | 48 | 617,026 |
+| `s2_hybrid` | `s2_hyb96` | 64 | $4 \times 24$ (96) | 16 | 24 | 32 | `hybrid` | `true` | 48 | 613,954 |
+| `s2_wide` | `s2_dv128`, `s2_128` | 64 | $4 \times 32$ (128) | 16 | 24 | 32 | `dense_v` | `true` | 64 | 759,138 |
+| `s2_wide_hybrid` | `s2_hyb128` | 64 | $4 \times 32$ (128) | 16 | 24 | 32 | `hybrid` | `true` | 64 | 750,946 |
+
+Usage across C++, CLI, and Python:
+
+```cpp
+ferminet::opt::presets::apply_nodusformer_s1_preset(cfg);       // or apply_nodusformer_s2_preset(cfg)
+ferminet::opt::presets::apply_nodusformer_tier_preset(cfg, "s2_wide");
+```
+
+```bash
+# CLI: compose with any system preset (explicit --config.* overrides still take precedence)
+./build_cuda/ferminet_cli --preset=benzene --nodusformer-preset=s2 --optimizer=lifecycle_ekspring --dump_config
+./build_cuda/ferminet_cli --preset=ch4 --network=nodusformer_s1 --device=cuda --steps=1000
+```
+
+```python
+import ferminet_cpp as fc
+from nodusformer import make_nodusformer
+
+# 1. Full trainer configuration
+cfg = fc.FermiNetConfig.preset("benzene").apply_nodusformer_s2()
+# or: cfg.apply_nodusformer_preset("s2_wide")
+
+# 2. Native local-energy factory (explicit kwargs override preset fields)
+net = make_nodusformer((21, 21), [6, 1] * 6, preset="s2", device="cuda")
+```
+
 ---
 
 ## 2. Implementation Map

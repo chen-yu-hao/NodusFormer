@@ -3601,6 +3601,122 @@ void apply_nodusformer_compact_preset(FermiNetConfig& cfg) {
   cfg.sync_subconfigs();
 }
 
+namespace {
+
+void apply_nodusformer_v2_tier(FermiNetConfig& cfg,
+                               int determinants,
+                               int embed_dim,
+                               int num_heads,
+                               int heads_dim,
+                               int qk_dim,
+                               int lowrank_rank,
+                               const char* attn_mode,
+                               int jastrow_hidden_dim) {
+  cfg.network.network_type = "nodusformer";
+  cfg.network.determinants = determinants;
+  cfg.network.full_det = true;
+  cfg.network.bias_orbitals = true;
+  cfg.network.rescale_inputs = true;
+  cfg.network.envelope = "isotropic";
+  cfg.network.jastrow = "simple_ee";
+
+  // Thin-1e / fat-many-body NodusFormer v2: shift parameter budget from the 1e MLP
+  // into multi-hop dense_v/hybrid attention with cross-head output projection Wo,
+  // paired with core_resolved RBF, L0 residual skip, and permutation-invariant MB-Jastrow.
+  NodusFormerArchConfig nf{};
+  nf.num_layers = 4;
+  nf.embed_dim = embed_dim;
+  nf.mlp_hidden_dims = {embed_dim};
+  nf.num_heads = num_heads;
+  nf.heads_dim = heads_dim;
+  nf.qk_dim = qk_dim;
+  nf.dense_steps = std::vector<int>{1, 2, 3};
+  nf.use_layer_norm = true;
+  nf.lowrank_rank = lowrank_rank;
+  nf.use_neural_pair_jastrow = true;
+  nf.pair_jastrow_ctx_dim = 16;
+  nf.pair_jastrow_hidden_dim = jastrow_hidden_dim;
+  nf.pair_jastrow_scale = 0.5;
+  nf.pair_jastrow_r0 = 3.5;
+  nf.attn_mode = attn_mode;
+  nf.use_attn_out_proj = true;
+  nf.use_det_weights = false;
+  nf.envelope_sigma_min = 0.05;
+  nf.pair_rbf_profile = "core_resolved";
+  nf.use_l0_residual = true;
+  nf.use_mb_jastrow = true;
+  nf.mb_jastrow_hidden_dim = jastrow_hidden_dim;
+  cfg.network.nodusformer = std::move(nf);
+  cfg.sync_subconfigs();
+}
+
+std::string normalize_nf_tier_name(const std::string& raw) {
+  std::string t;
+  t.reserve(raw.size());
+  for (unsigned char c : raw) {
+    if (std::isspace(c)) continue;
+    t.push_back(c == '-' ? '_' : static_cast<char>(std::tolower(c)));
+  }
+  const std::string prefix = "nodusformer_";
+  if (t.rfind(prefix, 0) == 0) {
+    t.erase(0, prefix.size());
+  }
+  return t;
+}
+
+}  // namespace
+
+void apply_nodusformer_s1_preset(FermiNetConfig& cfg) {
+  apply_nodusformer_v2_tier(cfg, /*determinants=*/16, /*embed_dim=*/48, /*num_heads=*/4,
+                            /*heads_dim=*/16, /*qk_dim=*/16, /*lowrank_rank=*/32,
+                            /*attn_mode=*/"dense_v", /*jastrow_hidden_dim=*/48);
+}
+
+void apply_nodusformer_s2_preset(FermiNetConfig& cfg) {
+  apply_nodusformer_v2_tier(cfg, /*determinants=*/24, /*embed_dim=*/64, /*num_heads=*/4,
+                            /*heads_dim=*/24, /*qk_dim=*/16, /*lowrank_rank=*/32,
+                            /*attn_mode=*/"dense_v", /*jastrow_hidden_dim=*/48);
+}
+
+void apply_nodusformer_tier_preset(FermiNetConfig& cfg, const std::string& tier) {
+  const std::string t = normalize_nf_tier_name(tier);
+  if (t.empty() || t == "default" || t == "legacy") {
+    apply_nodusformer_preset(cfg);
+    return;
+  }
+  if (t == "compact") {
+    apply_nodusformer_compact_preset(cfg);
+    return;
+  }
+  if (t == "s1" || t == "s1_dv64") {
+    apply_nodusformer_s1_preset(cfg);
+    return;
+  }
+  if (t == "s1_hybrid" || t == "s1_hyb64") {
+    apply_nodusformer_v2_tier(cfg, 16, 48, 4, 16, 16, 32, "hybrid", 48);
+    return;
+  }
+  if (t == "s2" || t == "s2_dv96") {
+    apply_nodusformer_s2_preset(cfg);
+    return;
+  }
+  if (t == "s2_hybrid" || t == "s2_hyb96") {
+    apply_nodusformer_v2_tier(cfg, 24, 64, 4, 24, 16, 32, "hybrid", 48);
+    return;
+  }
+  if (t == "s2_wide" || t == "s2_dv128" || t == "s2_128") {
+    apply_nodusformer_v2_tier(cfg, 24, 64, 4, 32, 16, 32, "dense_v", 64);
+    return;
+  }
+  if (t == "s2_wide_hybrid" || t == "s2_hyb128") {
+    apply_nodusformer_v2_tier(cfg, 24, 64, 4, 32, 16, 32, "hybrid", 64);
+    return;
+  }
+  throw std::invalid_argument(
+      "Unknown NodusFormer architecture preset '" + tier +
+      "'; expected one of: s1, s1_hybrid, s2, s2_hybrid, s2_wide, s2_wide_hybrid, compact, default");
+}
+
 void apply_fir_nodusformer_preset(FermiNetConfig& cfg) {
   cfg.network.network_type = "fir_nodusformer";
   cfg.network.full_det = true;

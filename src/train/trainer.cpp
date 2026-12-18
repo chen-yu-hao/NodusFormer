@@ -2948,6 +2948,11 @@ opt::FermiNetConfig make_preset(const std::string& name) {
   if (n == "n2") return opt::presets::make_diatomic("N", "N", 2.074);
   if (n == "ch4") return opt::presets::make_ch4();
   if (n == "h4") return opt::presets::make_h4();
+  if (n == "benzene") {
+    opt::FermiNetConfig c = opt::presets::make_benzene(/*num_states=*/0);
+    c.config_module = "ferminet.configs.benzene";
+    return c;
+  }
   if (n == "c_ccecp" || n == "c-ccecp") {
     opt::FermiNetConfig c = opt::presets::make_atom("C");
     c.system.ecp = "ccecp";

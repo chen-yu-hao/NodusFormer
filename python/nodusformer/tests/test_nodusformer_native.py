@@ -206,3 +206,104 @@ def test_multiref_native_options_and_config_roundtrip():
     bad_cfg2.set('network.nodusformer.envelope_sigma_min', -0.01)
     with pytest.raises(ValueError):
         bad_cfg2.validate()
+
+
+def test_nodusformer_s1_s2_presets_and_param_counts():
+    import json
+    import pytest
+    import ferminet_cpp as fc
+    from nodusformer import NODUSFORMER_PRESETS, nodusformer_preset_options
+
+    expected_benzene_np = {
+        's1': 329_410,
+        's1_hybrid': 329_410,
+        's2': 617_026,
+        's2_hybrid': 613_954,
+        's2_wide': 759_138,
+        's2_wide_hybrid': 750_946,
+    }
+    assert set(NODUSFORMER_PRESETS.keys()) == set(expected_benzene_np.keys())
+
+    # Ground-state benzene system preset + S1/S2 architecture presets must match exact param counts.
+    bz_cfg = fc.FermiNetConfig.preset('benzene')
+    bz_spec = bz_cfg.system_spec()
+    assert bz_spec.num_electrons() == 42 and bz_spec.num_atoms() == 12
+    assert json.loads(bz_cfg.to_json())['system']['states'] == 0
+
+    bz_charges = [a.charge for a in bz_spec.atoms]
+    for tier, exp_np in expected_benzene_np.items():
+        cfg = fc.FermiNetConfig.preset('benzene').apply_nodusformer_preset(tier)
+        cfg.validate()
+        parsed = json.loads(cfg.to_json())
+        nc = parsed['network']
+        nf = nc['nodusformer']
+        opts = nodusformer_preset_options(tier)
+
+        assert nc['network_type'] == 'nodusformer'
+        assert nc['determinants'] == opts['determinants']
+        assert nc['bias_orbitals'] is True
+        assert nf['embed_dim'] == opts['embed_dim']
+        assert nf['num_heads'] == opts['num_heads']
+        assert nf['heads_dim'] == opts['heads_dim']
+        assert nf['qk_dim'] == opts['qk_dim']
+        assert nf['lowrank_rank'] == opts['lowrank_rank']
+        assert nf['attn_mode'] == opts['attn_mode']
+        assert nf['use_attn_out_proj'] is True
+        assert nf['pair_rbf_profile'] == 'core_resolved'
+        assert nf['use_l0_residual'] is True
+        assert nf['use_mb_jastrow'] is True
+        assert nf['mb_jastrow_hidden_dim'] == opts['mb_jastrow_hidden_dim']
+        assert nf['pair_jastrow_hidden_dim'] == opts['pair_jastrow_hidden_dim']
+        assert abs(nf['pair_jastrow_scale'] - 0.5) < 1e-12
+        assert abs(nf['envelope_sigma_min'] - 0.05) < 1e-12
+
+        wf = fc.NodusFormerWavefunction(bz_spec, **opts)
+        assert wf.num_params == exp_np, f'{tier}: got {wf.num_params}, expected {exp_np}'
+
+        net = make_nodusformer((21, 21), bz_charges, device='cpu', preset=tier)
+        assert net.init(42).size == exp_np
+
+    # Convenience methods, aliases, and explicit kwarg override precedence.
+    c_s1 = fc.FermiNetConfig.preset('ch4').apply_nodusformer_s1()
+    c_s1_alias = fc.FermiNetConfig.preset('ch4').apply_nodusformer_preset('NodusFormer-S1_dv64')
+    assert c_s1.to_json() == c_s1_alias.to_json()
+
+    c_s2 = fc.FermiNetConfig.preset('ch4').apply_nodusformer_s2()
+    c_s2_alias = fc.FermiNetConfig.preset('ch4').apply_nodusformer_preset('s2-dv96')
+    assert c_s2.to_json() == c_s2_alias.to_json()
+
+    assert nodusformer_preset_options('nodusformer-s2-dv128') == nodusformer_preset_options('s2_wide')
+
+    # End-to-end local energy evaluation + override precedence on LiH (CPU).
+    atoms_lih = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 3.015]], dtype=np.float64)
+    pos_lih = np.array([0.2, 0.1, -0.3, -0.3, 0.4, 0.2, 0.1, -0.2, 2.8, -0.2, 0.3, 3.1], dtype=np.float64)
+    for tier in ('s1', 's2'):
+        net = make_nodusformer((2, 2), [3.0, 1.0], device='cpu', preset=tier, determinants=2, lowrank_rank=4)
+        p = net.init(13)
+        e = net.local_energy(p, pos_lih, atoms_lih)
+        assert np.isfinite(e), f'non-finite local energy for preset={tier}'
+
+    with pytest.raises(ValueError):
+        nodusformer_preset_options('unknown_tier')
+    with pytest.raises(ValueError):
+        fc.FermiNetConfig.preset('ch4').apply_nodusformer_preset('unknown_tier')
+
+    # Verify CLI preset flags and override precedence when ferminet_cli is built.
+    import subprocess
+    cli_candidates = [ROOT / d / 'ferminet_cli' for d in ('build', 'build_cuda', 'build_cpu')]
+    cli = next((p for p in cli_candidates if p.is_file()), None)
+    if cli is not None:
+        out_s2 = json.loads(subprocess.check_output(
+            [str(cli), '--preset=benzene', '--nodusformer-preset=s2', '--network=nodusformer_s2',
+             '--config.network.nodusformer.attn_mode=hybrid', '--dump_config'],
+            text=True,
+        ))
+        assert out_s2['system']['states'] == 0
+        assert out_s2['network']['determinants'] == 24
+        assert out_s2['network']['nodusformer']['heads_dim'] == 24
+        assert out_s2['network']['nodusformer']['attn_mode'] == 'hybrid'
+        bad = subprocess.run(
+            [str(cli), '--preset=ch4', '--nodusformer-preset=s1', '--network=nodusformer_s2', '--dump_config'],
+            capture_output=True, text=True,
+        )
+        assert bad.returncode != 0
