@@ -15,6 +15,7 @@ for p in (str(PY_ROOT), FERMINET_ROOT):
   if p and os.path.isdir(p) and p not in sys.path:
     sys.path.insert(0, p)
 
+import folx
 import jax
 jax.config.update('jax_enable_x64', True)
 import jax.numpy as jnp
@@ -26,7 +27,7 @@ from ferminet import curvature_tags_and_blocks
 from ferminet import hamiltonian
 from ferminet import networks
 from nodusformer.jax_reference import NodusFormerOptions, make_nodusformer
-from nodusformer.nodusformer import _logsumexp_from_slogdet
+from nodusformer.nodusformer import _logsumexp_from_slogdet, _nodusformer_slogdet
 
 
 def test_antisymmetry_and_folx_parity():
@@ -311,6 +312,111 @@ def test_logsumexp_handles_all_singular_determinants():
   )
   assert float(sign) == 1.0
   assert abs(float(logabs)) < 1e-12
+
+  # A zero-sign entry with large finite logdet must be ignored in max_ld (C++ parity).
+  sign, logabs = _logsumexp_from_slogdet(
+      jnp.array([0.0, 1.0], dtype=jnp.float64),
+      jnp.array([1.0e3, 0.0], dtype=jnp.float64),
+  )
+  assert float(sign) == 1.0
+  assert abs(float(logabs)) < 1e-12
+
+
+def test_logsumexp_and_lowrank_slogdet_finite_grads_and_folx():
+  """Verify jax.grad and folx.forward_laplacian stay finite at singular nodes."""
+  # 1. Partial-singular with det_log_weights: singular det gets -1/K weight grad.
+  s_partial = jnp.array([0.0, 1.0, -1.0], dtype=jnp.float64)
+  ld_partial = jnp.array([-jnp.inf, 0.5, -0.2], dtype=jnp.float64)
+  w_partial = jnp.array([0.3, -0.1, 0.2], dtype=jnp.float64)
+  grad_ld, grad_w = jax.grad(
+      lambda ld, w: _logsumexp_from_slogdet(s_partial, ld, det_log_weights=w)[1],
+      argnums=(0, 1),
+  )(ld_partial, w_partial)
+  assert bool(jnp.all(jnp.isfinite(grad_ld)))
+  assert bool(jnp.all(jnp.isfinite(grad_w)))
+  assert float(grad_ld[0]) == 0.0
+  assert abs(float(grad_w[0]) - (-1.0 / 3.0)) < 1e-12
+  assert abs(float(jnp.sum(grad_w))) < 1e-12
+
+  eps = 1e-6
+  for k in range(3):
+    dw = jnp.zeros((3,), dtype=jnp.float64).at[k].set(eps)
+    val_p = _logsumexp_from_slogdet(s_partial, ld_partial, det_log_weights=w_partial + dw)[1]
+    val_m = _logsumexp_from_slogdet(s_partial, ld_partial, det_log_weights=w_partial - dw)[1]
+    fd = float((val_p - val_m) / (2.0 * eps))
+    assert abs(float(grad_w[k]) - fd) < 1e-8
+
+  # 2. All-singular: double-where guard must keep reverse-mode gradients finite.
+  s_zero = jnp.zeros((2,), dtype=jnp.float64)
+  ld_zero = jnp.full((2,), -jnp.inf, dtype=jnp.float64)
+  w_zero = jnp.array([0.1, -0.1], dtype=jnp.float64)
+  g_ld_zero, g_w_zero = jax.grad(
+      lambda ld, w: _logsumexp_from_slogdet(s_zero, ld, det_log_weights=w)[1],
+      argnums=(0, 1),
+  )(ld_zero, w_zero)
+  assert bool(jnp.all(jnp.isfinite(g_ld_zero))) and bool(jnp.all(g_ld_zero == 0.0))
+  assert bool(jnp.all(jnp.isfinite(g_w_zero))) and bool(jnp.all(g_w_zero == 0.0))
+
+  # 3. Exact nodal cancellation (res == 0 with finite logdets): no NaN in jax.grad.
+  s_cancel = jnp.array([1.0, -1.0], dtype=jnp.float64)
+  ld_cancel = jnp.array([0.5, 0.5], dtype=jnp.float64)
+  w_cancel = jnp.array([0.2, 0.2], dtype=jnp.float64)
+  sign_c, logabs_c = _logsumexp_from_slogdet(
+      s_cancel, ld_cancel, det_log_weights=w_cancel
+  )
+  assert float(sign_c) == 0.0
+  assert bool(jnp.isneginf(logabs_c))
+  g_ld_c, g_w_c = jax.grad(
+      lambda ld, w: _logsumexp_from_slogdet(s_cancel, ld, det_log_weights=w)[1],
+      argnums=(0, 1),
+  )(ld_cancel, w_cancel)
+  assert bool(jnp.all(jnp.isfinite(g_ld_c))) and bool(jnp.all(g_ld_c == 0.0))
+  assert bool(jnp.all(jnp.isfinite(g_w_c))) and bool(jnp.all(g_w_c == 0.0))
+
+  # 4. folx.forward_laplacian through _nodusformer_slogdet + _logsumexp_from_slogdet.
+  pos = jnp.array([0.4, -0.2, 0.3, -0.5, 0.6, -0.1], dtype=jnp.float64)
+  w_det = jnp.array([0.25, -0.25], dtype=jnp.float64)
+  v_const = jnp.array(
+      [[[0.0, 0.0]], [[0.3, -0.4]]], dtype=jnp.float64
+  )  # (K=2, R=1, N=2)
+
+  def _make_fn(all_singular: bool):
+    scale_k = jnp.array(
+        [0.0, 0.0] if all_singular else [0.0, 1.0], dtype=jnp.float64
+    )
+
+    def _fn(r_flat):
+      r = r_flat.reshape(2, 3)
+      row_feat = jnp.stack(
+          [
+              1.2 + 0.5 * r[:, 0] - 0.3 * r[:, 1] + 0.2 * r[:, 2],
+              -0.4 + 0.2 * r[:, 0] + 0.7 * r[:, 1] + 0.4 * r[:, 2],
+          ],
+          axis=-1,
+      )
+      a_1e = scale_k[:, None, None] * jnp.stack([row_feat, row_feat], axis=0)
+      mean_r = jnp.mean(r, axis=0, keepdims=True)
+      p_base = jnp.sum((r + 0.5 * mean_r) ** 2, axis=-1, keepdims=True)
+      p_dense = scale_k[:, None, None] * jnp.stack([p_base, p_base], axis=0)
+      sign, ld = _nodusformer_slogdet(a_1e, p_dense, v_const)
+      return _logsumexp_from_slogdet(sign, ld, det_log_weights=w_det)[1]
+
+    return _fn
+
+  fn_partial = _make_fn(all_singular=False)
+  fl_partial = folx.forward_laplacian(fn_partial)(pos)
+  ref_val = fn_partial(pos)
+  ref_grad = jax.grad(fn_partial)(pos)
+  ref_lap = jnp.trace(jax.hessian(fn_partial)(pos))
+  assert abs(float(fl_partial.x - ref_val)) < 1e-11
+  assert float(jnp.max(jnp.abs(fl_partial.jacobian.dense_array - ref_grad))) < 1e-10
+  assert abs(float(fl_partial.laplacian - ref_lap)) < 1e-10
+
+  fn_all_sing = _make_fn(all_singular=True)
+  fl_all_sing = folx.forward_laplacian(fn_all_sing)(pos)
+  assert bool(jnp.isneginf(fl_all_sing.x))
+  assert bool(jnp.all(jnp.isfinite(fl_all_sing.jacobian.dense_array)))
+  assert bool(jnp.isfinite(fl_all_sing.laplacian))
 
 
 if __name__ == '__main__':

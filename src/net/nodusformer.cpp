@@ -4144,13 +4144,16 @@ void NodusFormerWavefunction::run_vjp_impl(
       const double inv_sum = 1.0 / sum;
       const double inv_k = 1.0 / static_cast<double>(K);
       for (std::size_t k = 0; k < K; ++k) {
-        if (signs_k[k0 + k] == 0.0) continue;
-        const double wk = signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld) * inv_sum;
+        const bool is_singular = (signs_k[k0 + k] == 0.0);
+        const double wk = is_singular
+                              ? 0.0
+                              : (signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld) * inv_sum);
         if (dw_local) {
           const double dwk = wk - inv_k;
           dw_local[k0 + k] = dwk;
           dp_s[lay_.off_det_log_weights + k0 + k] += dwk;
         }
+        if (is_singular) continue;
         const double* inv_mat = ainv_k + (k0 + k) * N * N;
         double* dA_k = dA_buf + (k0 + k) * N * N;
         // d(log|det A|) / dA = A^{-T}

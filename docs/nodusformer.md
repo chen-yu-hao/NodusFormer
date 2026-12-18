@@ -58,9 +58,11 @@ selects a lower-cost configuration for exploratory runs. It uses
 `heads_dim=16`, `qk_dim=8`, `lowrank_rank=16`, `dense_steps=(1,3)`, and
 `attn_mode="dense_q"`. The profile recovers expressiveness with the L0
 one-electron residual, core-resolved pair RBFs, and the many-body Jastrow.
-It also enables per-column envelope normalization, low-rank head
-normalization, ZORA-style envelope initialization, and LAMB/HF
-pretraining. These initialization transforms are smooth and keep the
+It also enables runtime per-column envelope RMS normalization
+(`normalize_envelope_pi`), runtime low-rank head RMS normalization
+(`normalize_lowrank_heads`), ZORA-style envelope initialization
+(`zora_envelope_init`), and LAMB/HF pretraining. These runtime
+normalizations and initialization settings are smooth and keep the
 parameter layout compatible with the selected configuration.
 
 ```cpp

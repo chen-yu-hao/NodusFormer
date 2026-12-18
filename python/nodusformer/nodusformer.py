@@ -1690,17 +1690,22 @@ def _logsumexp_from_slogdet(
   def _combine(s_arr, ld_arr, w_arr=None):
     if w_arr is not None:
       ld_arr = ld_arr + (w_arr - jnp.mean(w_arr))
-    finite_ld = jnp.isfinite(ld_arr)
-    max_ld = jnp.max(jnp.where(finite_ld, ld_arr, -jnp.inf))
+    valid = jnp.isfinite(ld_arr) & jnp.isfinite(s_arr) & (s_arr != 0.0)
+    safe_ld = jnp.where(valid, ld_arr, jnp.asarray(0.0, dtype=ld_arr.dtype))
+    max_ld = jnp.max(jnp.where(valid, safe_ld, -jnp.inf))
     finite_max = jnp.isfinite(max_ld)
     safe_max = jnp.where(finite_max, max_ld, jnp.asarray(0.0, dtype=ld_arr.dtype))
-    scaled = jnp.where(finite_ld & finite_max, ld_arr - safe_max, -jnp.inf)
-    res = jnp.sum(s_arr * jnp.exp(scaled))
+    scaled = jnp.where(valid & finite_max, safe_ld - safe_max, -jnp.inf)
+    safe_s = jnp.where(valid, s_arr, jnp.asarray(0.0, dtype=s_arr.dtype))
+    res = jnp.sum(safe_s * jnp.exp(scaled))
     finite_res = jnp.isfinite(res) & (res != 0.0)
     sign = jnp.where(finite_res, jnp.sign(res), jnp.asarray(0.0, dtype=res.dtype))
+    # Double-where guard before abs/log so res == 0 (all-singular or exact nodal
+    # cancellation) does not emit NaNs in jax.grad or folx Forward-Laplacian.
+    safe_res = jnp.where(finite_res, res, jnp.asarray(1.0, dtype=res.dtype))
     logabs = jnp.where(
         finite_res,
-        jnp.log(jnp.abs(res)) + safe_max,
+        jnp.log(jnp.abs(safe_res)) + safe_max,
         jnp.asarray(-jnp.inf, dtype=ld_arr.dtype),
     )
     return sign, logabs
