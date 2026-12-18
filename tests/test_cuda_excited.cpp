@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <random>
 #include <vector>
 
 #include "ferminet/core/linalg.hpp"
@@ -19,6 +20,7 @@
 #include "ferminet/ham/hf.hpp"
 #include "ferminet/ham/observables.hpp"
 #include "ferminet/net/ferminet.hpp"
+#include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
 #include "ferminet/net/symmetry.hpp"
 #include "ferminet/train/trainer.hpp"
@@ -945,6 +947,244 @@ void test_multistate_cisd_pretrain_and_energy_matrix(cuda::CudaContext& ctx) {
         "FP32->FP64 promote evaluate_energy_matrix failed: diff=%.2e", prom_diff);
 }
 
+void test_nodusformer_shared_backbone_multistate_parity(cuda::CudaContext& ctx) {
+  std::printf("\n=== 9. GpuNodusFormer Shared-Backbone Multi-State Parity (Forward, Jet+Graph, VJP 4-Mode) ===\n");
+  SystemSpec sys;
+  sys.atoms = {
+      Atom("Li", 3, {0.0, 0.0, 0.0}, 3.0),
+      Atom("H", 1, {0.0, 0.0, 3.015}, 1.0),
+  };
+  sys.nspins = {2, 2};
+  sys.ndim = 3;
+
+  net::NodusFormerConfig ncfg;
+  ncfg.states = 4;
+  ncfg.determinants = 4;
+  ncfg.num_layers = 2;
+  ncfg.embed_dim = 16;
+  ncfg.num_heads = 2;
+  ncfg.heads_dim = 8;
+  ncfg.qk_dim = 8;
+  ncfg.dense_steps = {1};
+  ncfg.lowrank_rank = 8;
+  ncfg.attn_mode = "dense_v";
+  ncfg.use_attn_out_proj = true;
+  ncfg.pair_rbf_profile = "core_resolved";
+  ncfg.use_l0_residual = true;
+  ncfg.use_neural_pair_jastrow = true;
+  ncfg.pair_jastrow_hidden_dim = 16;
+  ncfg.pair_jastrow_scale = 0.5;
+  ncfg.use_mb_jastrow = true;
+  ncfg.mb_jastrow_hidden_dim = 16;
+  ncfg.use_en_jastrow = true;
+  ncfg.en_jastrow_init_cusp_frac = 0.25;
+  ncfg.use_det_weights = true;
+  ncfg.jastrow = net::JastrowKind::kSimpleEE;
+  ncfg.envelope.kind = net::EnvelopeKind::kIsotropic;
+  ncfg.envelope_sigma_min = 0.05;
+  ncfg.state_scale = {0.15, -0.25, 0.35, -0.05};
+
+  auto gpu_wf = std::make_shared<cuda::GpuNodusFormer<double>>(ctx, sys, ncfg, 12345ULL);
+  const std::size_t S = gpu_wf->num_states();
+  const std::size_t D = sys.coord_dim();
+  const std::size_t P = gpu_wf->num_params();
+  const std::size_t B = 12;
+  CHECK(S == 4 && gpu_wf->supports_states_param_grad(), "GpuNodusFormer multi-state setup failed");
+
+  // Perturb det_log_weights and en_jastrow non-trivially so all terms are active!
+  std::vector<double> h_params(P);
+  gpu_wf->download_params(ctx, h_params.data());
+  std::mt19937_64 rng(9911ULL);
+  std::normal_distribution<double> norm01(0.0, 1.0);
+  auto randn = [&]() { return norm01(rng); };
+  for (std::size_t p = 0; p < P; ++p) {
+    if (std::abs(h_params[p]) < 1.0e-12) h_params[p] = 0.1 * randn();
+  }
+  gpu_wf->upload_params(ctx, h_params.data());
+
+  std::vector<double> h_R(B * D);
+  for (double& x : h_R) x = 0.8 * randn();
+  cuda::DeviceBuffer<double> d_R;
+  d_R.upload(h_R.data(), h_R.size(), ctx.stream());
+
+  // 9a. `eval_states_log_psi_batch` vs naive `for s: eval_log_psi_batch`
+  cuda::DeviceBuffer<double> d_s_fast(S * B), d_l_fast(S * B);
+  gpu_wf->eval_states_log_psi_batch(ctx, B, d_R.data(), d_s_fast.data(), d_l_fast.data());
+  std::vector<double> h_s_fast(S * B), h_l_fast(S * B);
+  d_s_fast.download(h_s_fast.data(), S * B, ctx.stream());
+  d_l_fast.download(h_l_fast.data(), S * B, ctx.stream());
+  ctx.synchronize();
+
+  double max_lp_err = 0.0;
+  int sign_mism = 0;
+  cuda::DeviceBuffer<double> d_s1(B), d_l1(B);
+  std::vector<double> h_s1(B), h_l1(B);
+  for (std::size_t s = 0; s < S; ++s) {
+    cuda::GpuWavefunction<double>::ScopedActiveState guard(*gpu_wf, s);
+    gpu_wf->eval_log_psi_batch(ctx, B, d_R.data(), d_s1.data(), d_l1.data());
+    d_s1.download(h_s1.data(), B, ctx.stream());
+    d_l1.download(h_l1.data(), B, ctx.stream());
+    ctx.synchronize();
+    for (std::size_t b = 0; b < B; ++b) {
+      if (h_s_fast[s * B + b] != h_s1[b]) ++sign_mism;
+      max_lp_err = std::max(max_lp_err, std::abs(h_l_fast[s * B + b] - h_l1[b]));
+    }
+  }
+  CHECK(sign_mism == 0 && max_lp_err < 1.0e-12,
+        "eval_states_log_psi_batch parity failed: sign_mism=%d max_err=%.2e", sign_mism, max_lp_err);
+
+  // 9b. `eval_states_jet_batch` (4 calls to exercise eager + warm + graph capture + graph replay!)
+  cuda::DeviceBuffer<double> d_sj(S * B), d_lj(S * B), d_gj(S * B * D), d_lapj(S * B);
+  for (int rep = 0; rep < 4; ++rep) {
+    gpu_wf->eval_states_jet_batch(ctx, B, d_R.data(), d_sj.data(), d_lj.data(), d_gj.data(),
+                                  d_lapj.data());
+  }
+  std::vector<double> h_sj(S * B), h_lj(S * B), h_gj(S * B * D), h_lapj(S * B);
+  d_sj.download(h_sj.data(), S * B, ctx.stream());
+  d_lj.download(h_lj.data(), S * B, ctx.stream());
+  d_gj.download(h_gj.data(), S * B * D, ctx.stream());
+  d_lapj.download(h_lapj.data(), S * B, ctx.stream());
+  ctx.synchronize();
+
+  double max_jl_err = 0.0, max_jg_err = 0.0, max_jlap_err = 0.0;
+  cuda::DeviceBuffer<double> d_g1(B * D), d_lap1(B);
+  std::vector<double> h_g1(B * D), h_lap1(B);
+  for (std::size_t s = 0; s < S; ++s) {
+    cuda::GpuWavefunction<double>::ScopedActiveState guard(*gpu_wf, s);
+    gpu_wf->eval_jet_batch(ctx, B, d_R.data(), d_s1.data(), d_l1.data(), d_g1.data(), d_lap1.data());
+    d_l1.download(h_l1.data(), B, ctx.stream());
+    d_g1.download(h_g1.data(), B * D, ctx.stream());
+    d_lap1.download(h_lap1.data(), B, ctx.stream());
+    ctx.synchronize();
+    for (std::size_t b = 0; b < B; ++b) {
+      max_jl_err = std::max(max_jl_err, std::abs(h_lj[s * B + b] - h_l1[b]));
+      max_jlap_err = std::max(max_jlap_err, std::abs(h_lapj[s * B + b] - h_lap1[b]));
+      for (std::size_t d = 0; d < D; ++d) {
+        max_jg_err = std::max(max_jg_err, std::abs(h_gj[(s * B + b) * D + d] - h_g1[b * D + d]));
+      }
+    }
+  }
+  CHECK(max_jl_err < 1.0e-12 && max_jg_err < 1.0e-11 && max_jlap_err < 1.0e-10,
+        "eval_states_jet_batch parity failed: lp=%.2e g=%.2e lap=%.2e",
+        max_jl_err, max_jg_err, max_jlap_err);
+
+  // 9c. `eval_states_param_grad_batch_view` in ALL 4 modes with non-unit sum state coeffs!
+  std::vector<double> h_sc(S * B), h_w(B);
+  for (double& x : h_sc) x = randn();
+  for (double& x : h_w) x = 0.5 + randn();
+  cuda::DeviceBuffer<double> d_sc, d_w;
+  d_sc.upload(h_sc.data(), h_sc.size(), ctx.stream());
+  d_w.upload(h_w.data(), h_w.size(), ctx.stream());
+
+  // Compute exact naive reference `ref_O[B, P]` and `ref_g[P]` by looping `s = 0..S-1`.
+  std::vector<double> ref_O(B * P, 0.0), ref_g(P, 0.0);
+  cuda::DeviceBuffer<double> d_O1(B * P);
+  std::vector<double> h_O1(B * P);
+  for (std::size_t s = 0; s < S; ++s) {
+    cuda::GpuWavefunction<double>::ScopedActiveState guard(*gpu_wf, s);
+    gpu_wf->eval_param_grad_batch_view(ctx, B, d_R.data(), nullptr, nullptr,
+                                       d_O1.matrix_view(B, P));
+    d_O1.download(h_O1.data(), B * P, ctx.stream());
+    ctx.synchronize();
+    for (std::size_t b = 0; b < B; ++b) {
+      const double csb = h_sc[s * B + b];
+      for (std::size_t p = 0; p < P; ++p) {
+        ref_O[b * P + p] += csb * h_O1[b * P + p];
+      }
+    }
+  }
+  for (std::size_t b = 0; b < B; ++b) {
+    for (std::size_t p = 0; p < P; ++p) ref_g[p] += h_w[b] * ref_O[b * P + p];
+  }
+
+  cuda::DeviceBuffer<double> d_g_out(P), d_O_out(B * P);
+  std::vector<double> h_g_out(P), h_O_out(B * P);
+  cuda::DeviceKfacStats<double> kstats;
+  kstats.init(gpu_wf->param_blocks());
+
+  auto max_diff = [](const std::vector<double>& a, const std::vector<double>& b) {
+    double m = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) m = std::max(m, std::abs(a[i] - b[i]));
+    return m;
+  };
+
+  // Mode A: pure grad (no spring, no kfac)
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(),
+                                            d_g_out.data(), {}, nullptr);
+  d_g_out.download(h_g_out.data(), P, ctx.stream());
+  ctx.synchronize();
+  const double err_mode_a = max_diff(h_g_out, ref_g);
+
+  // Mode B: kfac + grad (no spring)
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(),
+                                            d_g_out.data(), {}, &kstats);
+  d_g_out.download(h_g_out.data(), P, ctx.stream());
+  ctx.synchronize();
+  const double err_mode_b = max_diff(h_g_out, ref_g);
+
+  // Mode C: spring only (w = null, grad = null)
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), nullptr,
+                                            nullptr, d_O_out.matrix_view(B, P), nullptr);
+  d_O_out.download(h_O_out.data(), B * P, ctx.stream());
+  ctx.synchronize();
+  const double err_mode_c = max_diff(h_O_out, ref_O);
+
+  // Mode D: spring + grad + kfac (w != null)
+  gpu_wf->eval_states_param_grad_batch_view(ctx, B, d_R.data(), d_sc.data(), d_w.data(),
+                                            d_g_out.data(), d_O_out.matrix_view(B, P), &kstats);
+  d_g_out.download(h_g_out.data(), P, ctx.stream());
+  d_O_out.download(h_O_out.data(), B * P, ctx.stream());
+  ctx.synchronize();
+  const double err_mode_d_g = max_diff(h_g_out, ref_g);
+  const double err_mode_d_o = max_diff(h_O_out, ref_O);
+
+  // 9d. GpuTotalAnsatzWavefunction<double> wrapping GpuNodusFormer vs CPU TotalAnsatzWavefunction
+  auto cpu_base = std::make_shared<net::NodusFormerWavefunction>(sys, ncfg, 12345ULL);
+  cpu_base->set_params(h_params.data());
+  net::TotalAnsatzWavefunction cpu_meta(cpu_base);
+  cuda::GpuTotalAnsatzWavefunction<double> gpu_meta(gpu_wf);
+  const std::size_t B_meta = 4;
+  std::vector<double> h_R_meta(B_meta * S * D);
+  for (double& x : h_R_meta) x = 0.8 * randn();
+  std::vector<double> h_w_meta = {1.2, -0.7, 0.4, 0.9};
+  cuda::DeviceBuffer<double> d_Rm, d_wm, d_gm(P), d_Om(B_meta * P);
+  d_Rm.upload(h_R_meta.data(), h_R_meta.size(), ctx.stream());
+  d_wm.upload(h_w_meta.data(), h_w_meta.size(), ctx.stream());
+  gpu_meta.eval_param_grad_batch_view(ctx, B_meta, d_Rm.data(), d_wm.data(), d_gm.data(),
+                                      d_Om.matrix_view(B_meta, P));
+  std::vector<double> h_gm(P), h_Om(B_meta * P);
+  d_gm.download(h_gm.data(), P, ctx.stream());
+  d_Om.download(h_Om.data(), B_meta * P, ctx.stream());
+  ctx.synchronize();
+
+  std::vector<double> cpu_gm(P, 0.0), cpu_Om(B_meta * P, 0.0);
+  core::Tensor<double> tmp_g({P}, true);
+  core::Arena cpu_arena;
+  for (std::size_t b = 0; b < B_meta; ++b) {
+    cpu_arena.reset();
+    cpu_meta.eval_param_grad(
+        core::ConstMatrixView(h_R_meta.data() + b * S * D, S * sys.num_electrons(), 3),
+        tmp_g.data(), nullptr, cpu_arena);
+    for (std::size_t p = 0; p < P; ++p) {
+      cpu_Om[b * P + p] = tmp_g.data()[p];
+      cpu_gm[p] += h_w_meta[b] * tmp_g.data()[p];
+    }
+  }
+  const double err_meta_g = max_diff(h_gm, cpu_gm);
+  const double err_meta_o = max_diff(h_Om, cpu_Om);
+
+  std::printf("  log_psi=%.2e | jet(lp=%.2e, g=%.2e, lap=%.2e)\n",
+              max_lp_err, max_jl_err, max_jg_err, max_jlap_err);
+  std::printf("  VJP modes: A=%.2e B=%.2e C=%.2e D=(g:%.2e, O:%.2e) | TotalAnsatz vs CPU: g=%.2e O=%.2e\n",
+              err_mode_a, err_mode_b, err_mode_c, err_mode_d_g, err_mode_d_o, err_meta_g, err_meta_o);
+  CHECK(err_mode_a < 1.0e-11 && err_mode_b < 1.0e-11 && err_mode_c < 1.0e-11 &&
+            err_mode_d_g < 1.0e-11 && err_mode_d_o < 1.0e-11,
+        "eval_states_param_grad_batch_view 4-mode parity failed");
+  CHECK(err_meta_g < 1.0e-10 && err_meta_o < 1.0e-10,
+        "GpuTotalAnsatzWavefunction<NodusFormer> vs CPU VJP parity failed: g=%.2e O=%.2e",
+        err_meta_g, err_meta_o);
+}
+
 }  // namespace
 
 int main() {
@@ -963,11 +1203,12 @@ int main() {
   test_gpu_multistate_nes_and_overlap(ctx);
   test_e2e_gpu_trainer_he_excited();
   test_multistate_cisd_pretrain_and_energy_matrix(ctx);
+  test_nodusformer_shared_backbone_multistate_parity(ctx);
 
   if (g_fail > 0) {
     std::fprintf(stderr, "\n[FAILED] %d checks failed in test_cuda_excited!\n", g_fail);
     return 1;
   }
-  std::printf("\n[PASS] All 8 GPU C++/CUDA excited-state test suites passed!\n");
+  std::printf("\n[PASS] All 9 GPU C++/CUDA excited-state test suites passed!\n");
   return 0;
 }

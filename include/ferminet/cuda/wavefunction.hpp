@@ -375,6 +375,25 @@ class GpuWavefunction {
     }
   }
 
+  /// Whether this wavefunction implements a shared-backbone weighted multi-state VJP via
+  /// `eval_states_param_grad_batch_view` (eliminating Sx redundant backbone passes in NES-VMC).
+  virtual bool supports_states_param_grad() const noexcept { return false; }
+
+  /// Shared-backbone weighted multi-state VJP across all `S = num_states()` states on `d_R` `[B, D]`:
+  ///   `O_b = sum_{s=0}^{S-1} c_{s,b} * d ln|psi_s(R_b)| / d theta`,
+  ///   `grad = sum_{b=0}^{B-1} w_b * O_b`,
+  /// where `d_state_coeffs_s_x_b` has contiguous `[S, B]` layout (`c_{s,b}` at `s * B + b`).
+  virtual void eval_states_param_grad_batch_view(CudaContext& /*ctx*/,
+                                                 std::size_t /*B*/,
+                                                 const T* /*d_R*/,
+                                                 const T* /*d_state_coeffs_s_x_b*/,
+                                                 const T* /*d_walker_weights*/,
+                                                 T* /*d_grad_params_out*/,
+                                                 DeviceMatrixView<T> /*d_spring_O_out*/,
+                                                 DeviceKfacStats<T>* /*kfac_stats*/ = nullptr) const {
+    throw std::logic_error("eval_states_param_grad_batch_view not implemented for this wavefunction");
+  }
+
  protected:
   enum Phase : std::size_t { Forward, Jet, Vjp, Pretrain };
   static unsigned vjp_mode(const DeviceKfacStats<T>* stats,
