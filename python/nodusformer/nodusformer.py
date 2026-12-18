@@ -1470,25 +1470,32 @@ def _lowrank_slogdet_fl(args, kwargs, sparsity_threshold):
     mat = a0 + jnp.einsum('kir,krj->kij', p0, v_arg)
     lu, piv = jax.scipy.linalg.lu_factor(mat)
     diag = jnp.diagonal(lu, axis1=-2, axis2=-1)
-    is_zero = jnp.any(diag == jnp.asarray(0.0, dtype=mat.dtype), axis=-1)
+    is_singular = jnp.any(
+        (diag == jnp.asarray(0.0, dtype=mat.dtype)) | ~jnp.isfinite(diag),
+        axis=-1,
+    )
     iota = jnp.arange(n, dtype=piv.dtype)[None, :]
     parity = (
         jnp.count_nonzero(piv != iota, axis=-1)
         + jnp.count_nonzero(diag < 0, axis=-1)
     )
     sign = jnp.where(
-        is_zero,
+        is_singular,
         jnp.asarray(0.0, dtype=mat.dtype),
         jnp.asarray(1 - 2 * (parity % 2), dtype=mat.dtype),
     )
-    safe_diag = jnp.where(diag == 0, jnp.ones_like(diag), diag)
+    safe_diag = jnp.where(is_singular[..., None], jnp.ones_like(diag), diag)
     logdet = jnp.where(
-        is_zero,
+        is_singular,
         jnp.asarray(-jnp.inf, dtype=mat.dtype),
         jnp.sum(jnp.log(jnp.abs(safe_diag)), axis=-1),
     )
     eye = jnp.broadcast_to(jnp.eye(n, dtype=mat.dtype), mat.shape)
     m_inv = jax.scipy.linalg.lu_solve((lu, piv), eye)  # (K, N, N)
+    # A singular determinant has zero weight in the determinant mixture.  Mask
+    # its inverse before forming derivatives so LU's undefined/partial inverse
+    # cannot propagate NaNs through the Forward-Laplacian rule.
+    m_inv = jnp.where(is_singular[:, None, None], jnp.zeros_like(m_inv), m_inv)
     b_mat = jnp.einsum('krj,kji->kri', v_arg, m_inv)  # V @ A^{-1}, (K, R, N)
 
     # First derivative: d log|det A| / d r_{e,c}
@@ -1683,9 +1690,25 @@ def _logsumexp_from_slogdet(
   def _combine(s_arr, ld_arr, w_arr=None):
     if w_arr is not None:
       ld_arr = ld_arr + (w_arr - jnp.mean(w_arr))
-    max_ld = jnp.max(ld_arr)
-    res = jnp.sum(s_arr * jnp.exp(ld_arr - max_ld))
-    return jnp.sign(res), jnp.log(jnp.abs(res)) + max_ld
+    valid = jnp.isfinite(ld_arr) & jnp.isfinite(s_arr) & (s_arr != 0.0)
+    safe_ld = jnp.where(valid, ld_arr, jnp.asarray(0.0, dtype=ld_arr.dtype))
+    max_ld = jnp.max(jnp.where(valid, safe_ld, -jnp.inf))
+    finite_max = jnp.isfinite(max_ld)
+    safe_max = jnp.where(finite_max, max_ld, jnp.asarray(0.0, dtype=ld_arr.dtype))
+    scaled = jnp.where(valid & finite_max, safe_ld - safe_max, -jnp.inf)
+    safe_s = jnp.where(valid, s_arr, jnp.asarray(0.0, dtype=s_arr.dtype))
+    res = jnp.sum(safe_s * jnp.exp(scaled))
+    finite_res = jnp.isfinite(res) & (res != 0.0)
+    sign = jnp.where(finite_res, jnp.sign(res), jnp.asarray(0.0, dtype=res.dtype))
+    # Double-where guard before abs/log so res == 0 (all-singular or exact nodal
+    # cancellation) does not emit NaNs in jax.grad or folx Forward-Laplacian.
+    safe_res = jnp.where(finite_res, res, jnp.asarray(1.0, dtype=res.dtype))
+    logabs = jnp.where(
+        finite_res,
+        jnp.log(jnp.abs(safe_res)) + safe_max,
+        jnp.asarray(-jnp.inf, dtype=ld_arr.dtype),
+    )
+    return sign, logabs
 
   if states:
     s_r = sign.reshape(states, -1)
@@ -2010,10 +2033,36 @@ def make_fermi_net(
     )
   if num_layers < 1:
     raise ValueError(f'num_layers must be >= 1, got {num_layers}.')
+  if embed_dim < 1 or num_heads < 1 or heads_dim < 1 or qk_dim < 1:
+    raise ValueError(
+        'embed_dim, num_heads, heads_dim, and qk_dim must all be >= 1; '
+        f'got embed_dim={embed_dim}, num_heads={num_heads}, '
+        f'heads_dim={heads_dim}, qk_dim={qk_dim}.'
+    )
+  invalid_mlp_dims = [width for width in mlp_hidden_dims if width < 1]
+  if invalid_mlp_dims:
+    raise ValueError(
+        'mlp_hidden_dims entries must all be >= 1; '
+        f'got invalid entries {invalid_mlp_dims}.'
+    )
   if lowrank_rank < 1:
     raise ValueError(f'lowrank_rank must be >= 1, got {lowrank_rank}.')
-  if pair_jastrow_r0 <= 0.0:
-    raise ValueError(f'pair_jastrow_r0 must be > 0, got {pair_jastrow_r0}.')
+  if not np.isfinite(pair_jastrow_scale):
+    raise ValueError(
+        f'pair_jastrow_scale must be finite, got {pair_jastrow_scale}.'
+    )
+  if not np.isfinite(pair_jastrow_r0) or pair_jastrow_r0 <= 0.0:
+    raise ValueError(
+        f'pair_jastrow_r0 must be finite and > 0, got {pair_jastrow_r0}.'
+    )
+  if use_neural_pair_jastrow and (
+      pair_jastrow_ctx_dim < 1 or pair_jastrow_hidden_dim < 1
+  ):
+    raise ValueError(
+        'pair_jastrow_ctx_dim and pair_jastrow_hidden_dim must both be >= 1 '
+        f'when use_neural_pair_jastrow=True; got ctx_dim={pair_jastrow_ctx_dim}, '
+        f'hidden_dim={pair_jastrow_hidden_dim}.'
+    )
   if determinants < 1:
     raise ValueError(f'determinants must be >= 1, got {determinants}.')
   attn_mode_norm = attn_mode.lower()

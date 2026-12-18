@@ -1420,6 +1420,10 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   if (sys_.pbc.enabled) {
     throw std::invalid_argument("NodusFormerWavefunction: PBC (lattice) is not supported");
   }
+  if (cfg_.feature_layer.kind != FeatureLayerKind::kStandard) {
+    throw std::invalid_argument(
+        "NodusFormerWavefunction: only kStandard OBC features are supported");
+  }
   if (cfg_.num_layers < 1) {
     throw std::invalid_argument("NodusFormerWavefunction: num_layers must be >= 1");
   }
@@ -1429,14 +1433,38 @@ NodusFormerWavefunction::NodusFormerWavefunction(SystemSpec sys,
   if (cfg_.lowrank_rank < 1) {
     throw std::invalid_argument("NodusFormerWavefunction: lowrank_rank must be >= 1");
   }
+  if (cfg_.embed_dim < 1 || cfg_.num_heads < 1 || cfg_.heads_dim < 1 || cfg_.qk_dim < 1) {
+    throw std::invalid_argument(
+        "NodusFormerWavefunction: embed_dim, num_heads, heads_dim, and qk_dim must all be >= 1");
+  }
+  for (std::size_t width : cfg_.mlp_hidden_dims) {
+    if (width < 1) {
+      throw std::invalid_argument(
+          "NodusFormerWavefunction: mlp_hidden_dims entries must all be >= 1");
+    }
+  }
+  if (cfg_.use_neural_pair_jastrow &&
+      (cfg_.pair_jastrow_ctx_dim < 1 || cfg_.pair_jastrow_hidden_dim < 1)) {
+    throw std::invalid_argument(
+        "NodusFormerWavefunction: pair Jastrow context and hidden dimensions must be >= 1");
+  }
+  if (!std::isfinite(cfg_.pair_jastrow_scale)) {
+    throw std::invalid_argument("NodusFormerWavefunction: pair_jastrow_scale must be finite");
+  }
   if (!std::isfinite(cfg_.pair_jastrow_cutoff) || cfg_.pair_jastrow_cutoff < 0.0) {
     throw std::invalid_argument("pair_jastrow_cutoff must be finite and >= 0");
   }
-  if (cfg_.pair_jastrow_r0 <= 0.0) {
+  if (!std::isfinite(cfg_.pair_jastrow_r0) || cfg_.pair_jastrow_r0 <= 0.0) {
     throw std::invalid_argument("NodusFormerWavefunction: pair_jastrow_r0 must be > 0");
   }
-  if (EnvelopeSpec::stage_for(cfg_.envelope.kind) != EnvelopeApplyStage::kPreDeterminant) {
-    throw std::invalid_argument("NodusFormerWavefunction: requires PRE_DETERMINANT envelope");
+  if (cfg_.jastrow == JastrowKind::kSpatialEE) {
+    throw std::invalid_argument(
+        "NodusFormerWavefunction: spatial_ee Jastrow is unsupported; use simple_ee or none");
+  }
+  if (EnvelopeSpec::stage_for(cfg_.envelope.kind) != EnvelopeApplyStage::kPreDeterminant ||
+      cfg_.envelope.kind == EnvelopeKind::kPbcMultiwave) {
+    throw std::invalid_argument(
+        "NodusFormerWavefunction: requires an OBC PRE_DETERMINANT envelope");
   }
   std::transform(cfg_.attn_mode.begin(), cfg_.attn_mode.end(), cfg_.attn_mode.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -2399,8 +2427,8 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
                        v_ptr + k * rank * N, N,
                        1.0, mat_k.data(), N);
     const auto sd = core::linalg::slogdet(mat_k, &arena);
-    signs_k[k] = sd.sign;
-    logdets_k[k] = sd.logabsdet;
+    signs_k[k] = (std::isfinite(sd.sign) && std::isfinite(sd.logabsdet)) ? sd.sign : 0.0;
+    logdets_k[k] = (signs_k[k] == 0.0) ? -std::numeric_limits<double>::infinity() : sd.logabsdet;
   }
 
   double j_total = j_mb;
@@ -2430,14 +2458,17 @@ void NodusFormerWavefunction::eval_states_primal(core::ConstMatrixView R, PsiVal
     }
     double max_ld = -std::numeric_limits<double>::infinity();
     for (std::size_t k = 0; k < K; ++k) {
+      if (signs_k[k0 + k] == 0.0) continue;
       if (eff_ld[k] > max_ld) max_ld = eff_ld[k];
     }
     double sum = 0.0;
     if (std::isfinite(max_ld)) {
       for (std::size_t k = 0; k < K; ++k) {
+        if (signs_k[k0 + k] == 0.0) continue;
         sum += signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld);
       }
     }
+    if (!std::isfinite(sum)) sum = 0.0;
     double sign = (sum > 0.0) ? 1.0 : ((sum < 0.0) ? -1.0 : 0.0);
     double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity()
                                   : (std::log(std::abs(sum)) + max_ld);
@@ -2932,6 +2963,15 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     const auto sd = core::linalg::slogdet_and_inv(mat_k, minv_k, &arena);
     signs_k[k] = sd.sign;
     logdets_k[k] = sd.logabsdet;
+    if (sd.sign == 0.0 || !std::isfinite(sd.sign) || !std::isfinite(sd.logabsdet)) {
+      // A singular determinant has zero mixture weight. Do not use the
+      // partial LU contents left in minv_k for Forward-Laplacian terms.
+      signs_k[k] = 0.0;
+      logdets_k[k] = -std::numeric_limits<double>::infinity();
+      std::memset(dlog_k + k * D, 0, D * sizeof(double));
+      llog_k[k] = 0.0;
+      continue;
+    }
 
     // B = V @ A^{-1} : [R, N]
     core::linalg::gemm(core::ConstMatrixView(v_k, rank, N), minv_k, bmat_k);
@@ -3167,14 +3207,17 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     }
     double max_ld = -std::numeric_limits<double>::infinity();
     for (std::size_t k = 0; k < K; ++k) {
+      if (signs_k[k0 + k] == 0.0) continue;
       if (eff_ld[k] > max_ld) max_ld = eff_ld[k];
     }
     double sum_s = 0.0;
     if (std::isfinite(max_ld)) {
       for (std::size_t k = 0; k < K; ++k) {
+        if (signs_k[k0 + k] == 0.0) continue;
         sum_s += signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld);
       }
     }
+    if (!std::isfinite(sum_s)) sum_s = 0.0;
     double sign = (sum_s > 0.0) ? 1.0 : ((sum_s < 0.0) ? -1.0 : 0.0);
     double log_out = (sum_s == 0.0) ? -std::numeric_limits<double>::infinity()
                                     : (std::log(std::abs(sum_s)) + max_ld);
@@ -3185,10 +3228,15 @@ void NodusFormerWavefunction::eval_states_jet(core::ConstMatrixView R,
     if (sum_s != 0.0 && std::isfinite(max_ld)) {
       const double inv_sum = 1.0 / sum_s;
       for (std::size_t k = 0; k < K; ++k) {
+        if (signs_k[k0 + k] == 0.0) {
+          w_k[k] = 0.0;
+          continue;
+        }
         w_k[k] = signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld) * inv_sum;
       }
       double sum_w_g2 = 0.0;
       for (std::size_t k = 0; k < K; ++k) {
+        if (signs_k[k0 + k] == 0.0) continue;
         const double wk = w_k[k];
         const double* dk = dlog_k + (k0 + k) * D;
         double gk2 = 0.0;
@@ -4038,8 +4086,8 @@ void NodusFormerWavefunction::run_vjp_impl(
     core::ConstMatrixView Ak(full_orb.data() + k * N * N, N, N);
     core::MatrixView<double> Invk(ainv_k + k * N * N, N, N);
     const auto sd = core::linalg::slogdet_and_inv(Ak, Invk, &arena);
-    signs_k[k] = sd.sign;
-    logdets_k[k] = sd.logabsdet;
+    signs_k[k] = (std::isfinite(sd.sign) && std::isfinite(sd.logabsdet)) ? sd.sign : 0.0;
+    logdets_k[k] = (signs_k[k] == 0.0) ? -std::numeric_limits<double>::infinity() : sd.logabsdet;
   }
 
   double j_total = nj_val + mb_val;
@@ -4069,14 +4117,17 @@ void NodusFormerWavefunction::run_vjp_impl(
     }
     double max_ld = -std::numeric_limits<double>::infinity();
     for (std::size_t k = 0; k < K; ++k) {
+      if (signs_k[k0 + k] == 0.0) continue;
       if (eff_ld[k] > max_ld) max_ld = eff_ld[k];
     }
     double sum = 0.0;
     if (std::isfinite(max_ld)) {
       for (std::size_t k = 0; k < K; ++k) {
+        if (signs_k[k0 + k] == 0.0) continue;
         sum += signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld);
       }
     }
+    if (!std::isfinite(sum)) sum = 0.0;
     double sign = (sum > 0.0) ? 1.0 : ((sum < 0.0) ? -1.0 : 0.0);
     double log_out = (sum == 0.0) ? -std::numeric_limits<double>::infinity()
                                   : (std::log(std::abs(sum)) + max_ld);
@@ -4093,12 +4144,16 @@ void NodusFormerWavefunction::run_vjp_impl(
       const double inv_sum = 1.0 / sum;
       const double inv_k = 1.0 / static_cast<double>(K);
       for (std::size_t k = 0; k < K; ++k) {
-        const double wk = signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld) * inv_sum;
+        const bool is_singular = (signs_k[k0 + k] == 0.0);
+        const double wk = is_singular
+                              ? 0.0
+                              : (signs_k[k0 + k] * std::exp(eff_ld[k] - max_ld) * inv_sum);
         if (dw_local) {
           const double dwk = wk - inv_k;
           dw_local[k0 + k] = dwk;
           dp_s[lay_.off_det_log_weights + k0 + k] += dwk;
         }
+        if (is_singular) continue;
         const double* inv_mat = ainv_k + (k0 + k) * N * N;
         double* dA_k = dA_buf + (k0 + k) * N * N;
         // d(log|det A|) / dA = A^{-T}

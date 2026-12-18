@@ -561,6 +561,9 @@ FermiNetConfig make_li_wqmc();
 // Excited-state benchmark suite (`configs/excited/*`):
 void apply_psiformer_preset(FermiNetConfig& cfg);
 void apply_nodusformer_preset(FermiNetConfig& cfg);
+/// Compact NodusFormer profile with lower Jet cost and physics-informed initialization.
+/// The legacy `apply_nodusformer_preset` remains unchanged for checkpoint compatibility.
+void apply_nodusformer_compact_preset(FermiNetConfig& cfg);
 void apply_fir_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);

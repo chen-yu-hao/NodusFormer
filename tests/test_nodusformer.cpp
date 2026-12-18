@@ -3,12 +3,15 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "ferminet/core/arena.hpp"
+#include "ferminet/core/linalg.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/pair_damping.hpp"
@@ -1243,6 +1246,506 @@ void test_nodusformer_v2_switches() {
   }
 }
 
+void test_singular_determinants_and_nodal_stability() {
+  SystemSpec li;
+  li.atoms = {Atom{"Li", 3, {0.0, 0.0, 0.0}}};
+  li.nspins = {2, 1};
+  const std::size_t N = li.num_electrons();
+  const std::size_t D = 3 * N;
+  const std::vector<double> r_li = {0.42, -0.31, 0.53, -0.61, 0.24, -0.44, 0.19, 0.72, -0.15};
+  core::ConstMatrixView R(r_li.data(), N, 3);
+  core::Arena arena(16ULL << 20);
+
+  auto make_small_cfg = [](std::size_t K, std::size_t states = 0) {
+    NodusFormerConfig c;
+    c.determinants = K;
+    c.states = states;
+    c.num_layers = 2;
+    c.embed_dim = 8;
+    c.num_heads = 2;
+    c.heads_dim = 4;
+    c.qk_dim = 4;
+    c.mlp_hidden_dims = {8};
+    c.dense_steps = {1};
+    c.use_layer_norm = true;
+    c.lowrank_rank = 2;
+    c.use_neural_pair_jastrow = true;
+    c.pair_jastrow_ctx_dim = 4;
+    c.pair_jastrow_hidden_dim = 6;
+    c.jastrow = JastrowKind::kSimpleEE;
+    c.bias_orbitals = true;
+    c.attn_mode = "dense_q";
+    c.use_det_weights = true;
+    return c;
+  };
+
+  auto zero_det = [&](std::vector<double>& params, const NodusFormerWavefunction& wf, std::size_t k) {
+    const auto& lay = wf.layout();
+    const std::size_t k_tot = lay.k_tot;
+    const std::size_t rank = wf.config().lowrank_rank;
+    for (std::size_t ch = 0; ch < lay.orbital_1e.size(); ++ch) {
+      const auto& o1 = lay.orbital_1e[ch];
+      for (std::size_t row = 0; row < o1.in_dim; ++row) {
+        for (std::size_t j = 0; j < N; ++j) {
+          params[o1.off_w + row * (k_tot * N) + k * N + j] = 0.0;
+        }
+      }
+      if (o1.has_bias) {
+        for (std::size_t j = 0; j < N; ++j) params[o1.off_b + k * N + j] = 0.0;
+      }
+      const auto& olr = lay.orbital_lr[ch];
+      for (std::size_t row = 0; row < olr.in_dim; ++row) {
+        for (std::size_t r = 0; r < rank; ++r) {
+          params[olr.off_w + row * (k_tot * rank) + k * rank + r] = 0.0;
+        }
+      }
+    }
+    for (std::size_t idx = 0; idx < rank * N; ++idx) {
+      params[lay.off_lowrank_v + k * rank * N + idx] = 0.0;
+    }
+  };
+
+  auto zero_det_col = [&](std::vector<double>& params, const NodusFormerWavefunction& wf,
+                          std::size_t k, std::size_t col) {
+    const auto& lay = wf.layout();
+    const std::size_t k_tot = lay.k_tot;
+    const std::size_t rank = wf.config().lowrank_rank;
+    for (std::size_t ch = 0; ch < lay.orbital_1e.size(); ++ch) {
+      const auto& o1 = lay.orbital_1e[ch];
+      for (std::size_t row = 0; row < o1.in_dim; ++row) {
+        params[o1.off_w + row * (k_tot * N) + k * N + col] = 0.0;
+      }
+      if (o1.has_bias) params[o1.off_b + k * N + col] = 0.0;
+    }
+    for (std::size_t r = 0; r < rank; ++r) {
+      params[lay.off_lowrank_v + k * rank * N + r * N + col] = 0.0;
+    }
+  };
+
+  auto all_finite = [](const double* p, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!std::isfinite(p[i])) return false;
+    }
+    return true;
+  };
+
+  // (a) Partial-singular (rank-0 det 0 == 0, K=3, use_det_weights=true):
+  //     Exact primal, Jet FD, VJP FD, shift-invariant det_log_weights (-1/K), and KFAC parity.
+  {
+    const std::size_t K = 3;
+    NodusFormerWavefunction wf(li, make_small_cfg(K), 101);
+    std::vector<double> params(wf.num_params());
+    wf.get_params(params.data());
+    const auto& lay = wf.layout();
+    params[lay.off_det_log_weights + 0] = 0.35;
+    params[lay.off_det_log_weights + 1] = -0.25;
+    params[lay.off_det_log_weights + 2] = 0.15;
+    zero_det(params, wf, 0);
+    wf.set_params(params.data());
+
+    const auto orbs = wf.eval_orbitals(R, arena);
+    const auto sd0 = core::linalg::slogdet(core::ConstMatrixView(orbs[0].data(), N, N), &arena);
+    const auto sd1 = core::linalg::slogdet(core::ConstMatrixView(orbs[0].data() + N * N, N, N), &arena);
+    const auto sd2 = core::linalg::slogdet(core::ConstMatrixView(orbs[0].data() + 2 * N * N, N, N), &arena);
+    if (sd0.sign != 0.0 || sd1.sign == 0.0 || sd2.sign == 0.0 ||
+        !std::isfinite(sd1.logabsdet) || !std::isfinite(sd2.logabsdet)) {
+      std::cerr << "[FAIL] partial-singular setup did not produce 1 singular + 2 active dets\n";
+      std::exit(1);
+    }
+
+    const PsiVal psi_p = wf.eval_log_psi(R, arena);
+    std::vector<double> grad(D, 0.0);
+    const JetEvalResult jet = wf.eval_jet(R, grad.data(), nullptr, arena);
+    std::vector<double> dp(wf.num_params(), 0.0);
+    DummyKfac kfac(wf.param_blocks().size());
+    const PsiVal psi_g = wf.eval_param_grad(R, dp.data(), nullptr, arena, &kfac);
+
+    if (psi_p.sign_or_phase == 0.0 || !std::isfinite(psi_p.log_abs) ||
+        jet.psi.sign_or_phase != psi_p.sign_or_phase ||
+        psi_g.sign_or_phase != psi_p.sign_or_phase ||
+        std::abs(jet.psi.log_abs - psi_p.log_abs) > 1e-13 ||
+        std::abs(psi_g.log_abs - psi_p.log_abs) > 1e-13 ||
+        !all_finite(grad.data(), D) || !std::isfinite(jet.lap_log_abs) ||
+        !all_finite(dp.data(), dp.size())) {
+      std::cerr << "[FAIL] partial-singular (rank-0) primal/jet/vjp mismatch or non-finite\n";
+      std::exit(1);
+    }
+
+    // Shift-invariant det_log_weights gradient: singular det 0 must have exact grad = -1/K!
+    const double dw0 = dp[lay.off_det_log_weights + 0];
+    const double dw1 = dp[lay.off_det_log_weights + 1];
+    const double dw2 = dp[lay.off_det_log_weights + 2];
+    const double inv_k = 1.0 / static_cast<double>(K);
+    if (std::abs(dw0 - (-inv_k)) > 1e-13 || std::abs(dw0 + dw1 + dw2) > 1e-13) {
+      std::cerr << "[FAIL] partial-singular det_log_weights gradient violated shift invariance: "
+                << dw0 << ", " << dw1 << ", " << dw2 << "\n";
+      std::exit(1);
+    }
+    if (kfac.diag_hits[lay.blk_det_log_weights] != 1 ||
+        kfac.diag_last[lay.blk_det_log_weights].size() != K ||
+        std::abs(kfac.diag_last[lay.blk_det_log_weights][0] - dw0) > 1e-13 ||
+        std::abs(kfac.diag_last[lay.blk_det_log_weights][1] - dw1) > 1e-13 ||
+        std::abs(kfac.diag_last[lay.blk_det_log_weights][2] - dw2) > 1e-13) {
+      std::cerr << "[FAIL] partial-singular KFAC det_log_weights diagonal mismatch\n";
+      std::exit(1);
+    }
+
+    // Coordinate FD for Jet grad & Laplacian
+    const double h_r = 1e-5;
+    double fd_lap = 0.0;
+    double max_grad_err = 0.0;
+    for (std::size_t d = 0; d < D; ++d) {
+      auto rp = r_li;
+      auto rm = r_li;
+      rp[d] += h_r;
+      rm[d] -= h_r;
+      const double lp = wf.eval_log_psi(core::ConstMatrixView(rp.data(), N, 3), arena).log_abs;
+      const double lm = wf.eval_log_psi(core::ConstMatrixView(rm.data(), N, 3), arena).log_abs;
+      const double fd_g = (lp - lm) / (2.0 * h_r);
+      fd_lap += (lp - 2.0 * psi_p.log_abs + lm) / (h_r * h_r);
+      max_grad_err = std::max(max_grad_err, std::abs(grad[d] - fd_g) / std::max(1.0, std::abs(fd_g)));
+    }
+    const double lap_err = std::abs(jet.lap_log_abs - fd_lap) / std::max(1.0, std::abs(fd_lap));
+    if (max_grad_err > 1e-6 || lap_err > 1e-5) {
+      std::cerr << "[FAIL] partial-singular Jet FD mismatch: grad=" << max_grad_err
+                << " lap=" << lap_err << "\n";
+      std::exit(1);
+    }
+
+    // Parameter FD across all det_log_weights + representative weights in every branch (incl. det 0)
+    const std::size_t rank = wf.config().lowrank_rank;
+    std::vector<std::size_t> probe = {
+        lay.off_det_log_weights + 0,
+        lay.off_det_log_weights + 1,
+        lay.off_det_log_weights + 2,
+        lay.embed.off_w,
+        lay.mlp[0][0].off_w,
+        lay.attn_l0.q_w.off_w,
+        lay.dense_attn[0].k_w.off_w,
+        lay.orbital_1e[0].off_w + 0,                // singular det 0
+        lay.orbital_1e[0].off_w + N,                // active det 1
+        lay.orbital_1e[0].off_b + 0,                // singular det 0 bias
+        lay.orbital_1e[0].off_b + N,                // active det 1 bias
+        lay.orbital_lr[0].off_w + 0,                // singular det 0
+        lay.orbital_lr[0].off_w + rank,             // active det 1
+        lay.off_lowrank_v + 0,                      // singular det 0
+        lay.off_lowrank_v + rank * N,               // active det 1
+        lay.nj.w1.off_w,
+        lay.jas_spec.off_ee_par,
+        lay.jas_spec.off_ee_anti,
+    };
+    const double h_p = 1e-6;
+    double max_dp_err = 0.0;
+    for (std::size_t idx : probe) {
+      std::vector<double> pp = params;
+      std::vector<double> pm = params;
+      pp[idx] += h_p;
+      pm[idx] -= h_p;
+      wf.set_params(pp.data());
+      const double lp = wf.eval_log_psi(R, arena).log_abs;
+      wf.set_params(pm.data());
+      const double lm = wf.eval_log_psi(R, arena).log_abs;
+      const double fd = (lp - lm) / (2.0 * h_p);
+      max_dp_err = std::max(max_dp_err, std::abs(dp[idx] - fd) / std::max(1.0, std::abs(fd)));
+    }
+    wf.set_params(params.data());
+    if (max_dp_err > 1e-6) {
+      std::cerr << "[FAIL] partial-singular VJP FD mismatch: max_dp_err=" << max_dp_err << "\n";
+      std::exit(1);
+    }
+    std::printf("[PASS] singular_partial_rank0   | grad=%.2e lap=%.2e dp=%.2e dw0=%.6f\n",
+                max_grad_err, lap_err, max_dp_err, dw0);
+  }
+
+  // (b) Partial-singular (rank N-1: single zero column in det 0 -> non-zero singular LU):
+  //     Verify LU partial inverse does not leak NaNs into Jet or VJP and det_log_weights stay exact.
+  {
+    const std::size_t K = 3;
+    NodusFormerWavefunction wf(li, make_small_cfg(K), 107);
+    std::vector<double> params(wf.num_params());
+    wf.get_params(params.data());
+    const auto& lay = wf.layout();
+    params[lay.off_det_log_weights + 0] = -0.4;
+    params[lay.off_det_log_weights + 1] = 0.2;
+    params[lay.off_det_log_weights + 2] = 0.2;
+    zero_det_col(params, wf, 0, 0);
+    wf.set_params(params.data());
+
+    const auto orbs = wf.eval_orbitals(R, arena);
+    double max_nonzero_a0 = 0.0;
+    for (std::size_t i = 0; i < N * N; ++i) {
+      max_nonzero_a0 = std::max(max_nonzero_a0, std::abs(orbs[0].data()[i]));
+    }
+    const auto sd0 = core::linalg::slogdet(core::ConstMatrixView(orbs[0].data(), N, N), &arena);
+    if (max_nonzero_a0 < 1e-6 || sd0.sign != 0.0) {
+      std::cerr << "[FAIL] rank-(N-1) singular setup failed\n";
+      std::exit(1);
+    }
+
+    const PsiVal psi_p = wf.eval_log_psi(R, arena);
+    std::vector<double> grad(D, 0.0);
+    const JetEvalResult jet = wf.eval_jet(R, grad.data(), nullptr, arena);
+    std::vector<double> dp(wf.num_params(), 0.0);
+    const PsiVal psi_g = wf.eval_param_grad(R, dp.data(), nullptr, arena);
+    if (psi_p.sign_or_phase == 0.0 || !std::isfinite(psi_p.log_abs) ||
+        std::abs(jet.psi.log_abs - psi_p.log_abs) > 1e-13 ||
+        std::abs(psi_g.log_abs - psi_p.log_abs) > 1e-13 ||
+        !all_finite(grad.data(), D) || !std::isfinite(jet.lap_log_abs) ||
+        !all_finite(dp.data(), dp.size())) {
+      std::cerr << "[FAIL] rank-(N-1) partial-singular produced NaN/Inf or primal mismatch\n";
+      std::exit(1);
+    }
+
+    const double dw0 = dp[lay.off_det_log_weights + 0];
+    const double dw1 = dp[lay.off_det_log_weights + 1];
+    const double dw2 = dp[lay.off_det_log_weights + 2];
+    if (std::abs(dw0 - (-1.0 / 3.0)) > 1e-13 || std::abs(dw0 + dw1 + dw2) > 1e-13) {
+      std::cerr << "[FAIL] rank-(N-1) det_log_weights gradient mismatch: "
+                << dw0 << ", " << dw1 << ", " << dw2 << "\n";
+      std::exit(1);
+    }
+    const double h_p = 1e-6;
+    for (std::size_t k = 0; k < K; ++k) {
+      auto pp = params;
+      auto pm = params;
+      pp[lay.off_det_log_weights + k] += h_p;
+      pm[lay.off_det_log_weights + k] -= h_p;
+      wf.set_params(pp.data());
+      const double lp = wf.eval_log_psi(R, arena).log_abs;
+      wf.set_params(pm.data());
+      const double lm = wf.eval_log_psi(R, arena).log_abs;
+      const double fd = (lp - lm) / (2.0 * h_p);
+      if (std::abs(dp[lay.off_det_log_weights + k] - fd) > 1e-7) {
+        std::cerr << "[FAIL] rank-(N-1) det_log_weights FD mismatch at k=" << k << "\n";
+        std::exit(1);
+      }
+    }
+    std::printf("[PASS] singular_partial_rankNm1 | NaN-free Jet/VJP & exact dw0=%.6f\n", dw0);
+  }
+
+  // (c) Multi-state (states=2, K=3, use_det_weights=true):
+  //     State 0 partial-singular + State 1 all-singular across eval_states_{log_psi,jet,param_grad}.
+  {
+    const std::size_t S = 2;
+    const std::size_t K = 3;
+    NodusFormerWavefunction wf(li, make_small_cfg(K, S), 113);
+    std::vector<double> params(wf.num_params());
+    wf.get_params(params.data());
+    const auto& lay = wf.layout();
+    for (std::size_t i = 0; i < S * K; ++i) {
+      params[lay.off_det_log_weights + i] = 0.1 * static_cast<double>(i) - 0.25;
+    }
+    zero_det(params, wf, 0);          // state 0: det 0 singular, dets 1..2 active
+    zero_det(params, wf, K + 0);      // state 1: all 3 dets singular
+    zero_det(params, wf, K + 1);
+    zero_det(params, wf, K + 2);
+    wf.set_params(params.data());
+
+    std::vector<PsiVal> states_p(S);
+    wf.eval_states_log_psi(R, states_p.data(), arena);
+
+    std::vector<JetEvalResult> jets(S);
+    core::Tensor<double> grads({S, D});
+    wf.eval_states_jet(R, jets.data(), grads.matrix_view(), core::MatrixView<double>{}, arena);
+
+    std::vector<PsiVal> states_g(S);
+    core::Tensor<double> dps({S, wf.num_params()});
+    DummyKfac kfac(wf.param_blocks().size());
+    wf.eval_states_param_grad(R, states_g.data(), dps.matrix_view(), core::MatrixView<double>{},
+                              arena, &kfac);
+
+    // State 0: partial-singular finite + exact -1/K weight grad
+    if (states_p[0].sign_or_phase == 0.0 || !std::isfinite(states_p[0].log_abs) ||
+        std::abs(jets[0].psi.log_abs - states_p[0].log_abs) > 1e-13 ||
+        std::abs(states_g[0].log_abs - states_p[0].log_abs) > 1e-13 ||
+        !all_finite(grads.matrix_view().row_ptr(0), D) || !std::isfinite(jets[0].lap_log_abs) ||
+        !all_finite(dps.matrix_view().row_ptr(0), wf.num_params())) {
+      std::cerr << "[FAIL] multi-state state 0 (partial-singular) mismatch or non-finite\n";
+      std::exit(1);
+    }
+    const double s0_dw0 = dps(0, lay.off_det_log_weights + 0);
+    const double s0_dw1 = dps(0, lay.off_det_log_weights + 1);
+    const double s0_dw2 = dps(0, lay.off_det_log_weights + 2);
+    if (std::abs(s0_dw0 - (-1.0 / 3.0)) > 1e-13 || std::abs(s0_dw0 + s0_dw1 + s0_dw2) > 1e-13) {
+      std::cerr << "[FAIL] multi-state state 0 det_log_weights grad mismatch\n";
+      std::exit(1);
+    }
+
+    // State 1: all-singular -> sign == 0, log_abs == -inf, finite grad/lap/dtheta, 0 weight grads
+    auto is_neg_inf = [](double x) { return std::isinf(x) && x < 0.0; };
+    if (states_p[1].sign_or_phase != 0.0 || !is_neg_inf(states_p[1].log_abs) ||
+        jets[1].psi.sign_or_phase != 0.0 || !is_neg_inf(jets[1].psi.log_abs) ||
+        states_g[1].sign_or_phase != 0.0 || !is_neg_inf(states_g[1].log_abs) ||
+        !all_finite(grads.matrix_view().row_ptr(1), D) || !std::isfinite(jets[1].lap_log_abs) ||
+        !all_finite(dps.matrix_view().row_ptr(1), wf.num_params()) ||
+        dps(1, lay.off_det_log_weights + K + 0) != 0.0 ||
+        dps(1, lay.off_det_log_weights + K + 1) != 0.0 ||
+        dps(1, lay.off_det_log_weights + K + 2) != 0.0) {
+      std::cerr << "[FAIL] multi-state state 1 (all-singular) violated zero-psi/finite contract\n";
+      std::exit(1);
+    }
+    std::printf("[PASS] singular_multistate      | state0 partial (-1/3) & state1 all-singular (-inf, NaN-free)\n");
+  }
+
+  // (d) Exact nodal cancellation (K=2, non-singular det(A_1) == -det(A_0), sum == 0):
+  //     Verify primal, Jet, and VJP emit sign=0, log_abs=-inf, and finite derivatives.
+  {
+    const std::size_t K = 2;
+    auto cfg = make_small_cfg(K);
+    cfg.envelope.kind = EnvelopeKind::kNull;
+    NodusFormerWavefunction wf(li, cfg, 127);
+    std::vector<double> params(wf.num_params());
+    wf.get_params(params.data());
+    const auto& lay = wf.layout();
+    const std::size_t rank = wf.config().lowrank_rank;
+
+    // Equal det_log_weights and A_1 == A_0 with column 0 negated => det(A_1) == -det(A_0).
+    params[lay.off_det_log_weights + 0] = 0.2;
+    params[lay.off_det_log_weights + 1] = 0.2;
+    for (std::size_t ch = 0; ch < lay.orbital_1e.size(); ++ch) {
+      const auto& o1 = lay.orbital_1e[ch];
+      for (std::size_t row = 0; row < o1.in_dim; ++row) {
+        for (std::size_t j = 0; j < N; ++j) {
+          const double v = params[o1.off_w + row * (K * N) + 0 * N + j];
+          params[o1.off_w + row * (K * N) + 1 * N + j] = (j == 0) ? -v : v;
+        }
+      }
+      if (o1.has_bias) {
+        for (std::size_t j = 0; j < N; ++j) {
+          const double v = params[o1.off_b + 0 * N + j];
+          params[o1.off_b + 1 * N + j] = (j == 0) ? -v : v;
+        }
+      }
+      const auto& olr = lay.orbital_lr[ch];
+      for (std::size_t row = 0; row < olr.in_dim; ++row) {
+        for (std::size_t r = 0; r < rank; ++r) {
+          params[olr.off_w + row * (K * rank) + 1 * rank + r] =
+              params[olr.off_w + row * (K * rank) + 0 * rank + r];
+        }
+      }
+    }
+    for (std::size_t r = 0; r < rank; ++r) {
+      for (std::size_t j = 0; j < N; ++j) {
+        const double v = params[lay.off_lowrank_v + 0 * rank * N + r * N + j];
+        params[lay.off_lowrank_v + 1 * rank * N + r * N + j] = (j == 0) ? -v : v;
+      }
+    }
+    wf.set_params(params.data());
+
+    const auto orbs = wf.eval_orbitals(R, arena);
+    const auto sd0 = core::linalg::slogdet(core::ConstMatrixView(orbs[0].data(), N, N), &arena);
+    const auto sd1 = core::linalg::slogdet(core::ConstMatrixView(orbs[0].data() + N * N, N, N), &arena);
+    if (sd0.sign == 0.0 || sd1.sign != -sd0.sign ||
+        std::abs(sd0.logabsdet - sd1.logabsdet) > 1e-13) {
+      std::cerr << "[FAIL] nodal cancellation setup did not yield opposite-sign equal-mag dets\n";
+      std::exit(1);
+    }
+
+    const PsiVal psi_p = wf.eval_log_psi(R, arena);
+    std::vector<double> grad(D, 0.0);
+    const JetEvalResult jet = wf.eval_jet(R, grad.data(), nullptr, arena);
+    std::vector<double> dp(wf.num_params(), 0.0);
+    const PsiVal psi_g = wf.eval_param_grad(R, dp.data(), nullptr, arena);
+
+    auto is_neg_inf = [](double x) { return std::isinf(x) && x < 0.0; };
+    if (psi_p.sign_or_phase != 0.0 || !is_neg_inf(psi_p.log_abs) ||
+        jet.psi.sign_or_phase != 0.0 || !is_neg_inf(jet.psi.log_abs) ||
+        psi_g.sign_or_phase != 0.0 || !is_neg_inf(psi_g.log_abs) ||
+        !all_finite(grad.data(), D) || !std::isfinite(jet.lap_log_abs) ||
+        !all_finite(dp.data(), dp.size()) ||
+        dp[lay.off_det_log_weights + 0] != 0.0 || dp[lay.off_det_log_weights + 1] != 0.0) {
+      std::cerr << "[FAIL] exact nodal cancellation violated zero-psi/finite contract\n";
+      std::exit(1);
+    }
+    std::printf("[PASS] singular_nodal_cancel    | non-singular det(A0)+det(A1)==0 -> -inf, NaN-free\n");
+  }
+}
+
+void test_constructor_validation_guards() {
+  SystemSpec he;
+  he.atoms = {Atom{"He", 2, {0.0, 0.0, 0.0}}};
+  he.nspins = {1, 1};
+
+  auto valid_cfg = []() {
+    NodusFormerConfig c;
+    c.determinants = 2;
+    c.num_layers = 2;
+    c.embed_dim = 8;
+    c.num_heads = 2;
+    c.heads_dim = 4;
+    c.qk_dim = 4;
+    c.mlp_hidden_dims = {8};
+    c.dense_steps = {1};
+    c.lowrank_rank = 2;
+    c.use_neural_pair_jastrow = true;
+    c.pair_jastrow_ctx_dim = 4;
+    c.pair_jastrow_hidden_dim = 6;
+    return c;
+  };
+
+  auto expect_throws = [&](const SystemSpec& sys, const NodusFormerConfig& cfg, const char* label) {
+    bool threw = false;
+    try {
+      NodusFormerWavefunction wf(sys, cfg, 7);
+      (void)wf;
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    if (!threw) {
+      std::cerr << "[FAIL] NodusFormerWavefunction ctor did not throw for: " << label << "\n";
+      std::exit(1);
+    }
+  };
+
+  // PBC system rejected
+  {
+    SystemSpec pbc = he;
+    pbc.pbc.enabled = true;
+    expect_throws(pbc, valid_cfg(), "pbc.enabled=true");
+  }
+  // Non-standard feature layer rejected
+  {
+    auto c = valid_cfg();
+    c.feature_layer.kind = FeatureLayerKind::kPbc;
+    expect_throws(he, c, "FeatureLayerKind::kPbc");
+  }
+  // Zero architectural dimensions rejected
+  { auto c = valid_cfg(); c.embed_dim = 0; expect_throws(he, c, "embed_dim=0"); }
+  { auto c = valid_cfg(); c.num_heads = 0; expect_throws(he, c, "num_heads=0"); }
+  { auto c = valid_cfg(); c.heads_dim = 0; expect_throws(he, c, "heads_dim=0"); }
+  { auto c = valid_cfg(); c.qk_dim = 0; expect_throws(he, c, "qk_dim=0"); }
+  { auto c = valid_cfg(); c.mlp_hidden_dims = {8, 0}; expect_throws(he, c, "mlp_hidden_dims has 0"); }
+  // Neural pair Jastrow dims required when enabled
+  { auto c = valid_cfg(); c.pair_jastrow_ctx_dim = 0; expect_throws(he, c, "pair_jastrow_ctx_dim=0"); }
+  { auto c = valid_cfg(); c.pair_jastrow_hidden_dim = 0; expect_throws(he, c, "pair_jastrow_hidden_dim=0"); }
+  // Non-finite pair Jastrow scale / non-finite or non-positive r0 rejected
+  { auto c = valid_cfg(); c.pair_jastrow_scale = std::numeric_limits<double>::quiet_NaN(); expect_throws(he, c, "pair_jastrow_scale=NaN"); }
+  { auto c = valid_cfg(); c.pair_jastrow_scale = std::numeric_limits<double>::infinity(); expect_throws(he, c, "pair_jastrow_scale=+inf"); }
+  { auto c = valid_cfg(); c.pair_jastrow_r0 = std::numeric_limits<double>::quiet_NaN(); expect_throws(he, c, "pair_jastrow_r0=NaN"); }
+  { auto c = valid_cfg(); c.pair_jastrow_r0 = std::numeric_limits<double>::infinity(); expect_throws(he, c, "pair_jastrow_r0=+inf"); }
+  { auto c = valid_cfg(); c.pair_jastrow_r0 = 0.0; expect_throws(he, c, "pair_jastrow_r0=0"); }
+  { auto c = valid_cfg(); c.pair_jastrow_r0 = -1.0; expect_throws(he, c, "pair_jastrow_r0<0"); }
+  // Unsupported Jastrow and envelope kinds rejected
+  { auto c = valid_cfg(); c.jastrow = JastrowKind::kSpatialEE; expect_throws(he, c, "JastrowKind::kSpatialEE"); }
+  { auto c = valid_cfg(); c.envelope.kind = EnvelopeKind::kPbcMultiwave; expect_throws(he, c, "EnvelopeKind::kPbcMultiwave"); }
+  { auto c = valid_cfg(); c.envelope.kind = EnvelopeKind::kSto; expect_throws(he, c, "EnvelopeKind::kSto (PRE_ORBITAL)"); }
+  { auto c = valid_cfg(); c.envelope.kind = EnvelopeKind::kStoPoly; expect_throws(he, c, "EnvelopeKind::kStoPoly (PRE_ORBITAL)"); }
+
+  // Positive control: pair Jastrow dims ignored when neural pair Jastrow is disabled.
+  {
+    auto c = valid_cfg();
+    c.use_neural_pair_jastrow = false;
+    c.pair_jastrow_ctx_dim = 0;
+    c.pair_jastrow_hidden_dim = 0;
+    NodusFormerWavefunction wf(he, c, 7);
+    if (wf.layout().nj.enabled) {
+      std::cerr << "[FAIL] neural pair Jastrow should be disabled\n";
+      std::exit(1);
+    }
+  }
+  std::printf("[PASS] ctor_validation_guards   | all invalid Feature/Jastrow/Envelope/dim/NaN configs rejected\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1458,6 +1961,10 @@ int main() {
 
   // 9. NodusFormer v2 switches (A1 core_resolved, A2 use_l0_residual, A3 use_mb_jastrow)
   test_nodusformer_v2_switches();
+
+  // 10. Singular determinant / nodal stability (primal, Jet, VJP w/ det_log_weights) & ctor guards
+  test_singular_determinants_and_nodal_stability();
+  test_constructor_validation_guards();
 
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");
   return 0;

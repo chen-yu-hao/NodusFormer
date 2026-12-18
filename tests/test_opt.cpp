@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -1427,7 +1428,37 @@ void test_config_checkpoint_and_stats() {
     { auto b = v2_rt; b.pretrain.lr = 0.0; expect_bad(b, "pretrain.lr <= 0"); }
   }
 
-  // 8b-2. FiR-NodusFormer preset, dense_steps null vs [], JSON round-trip & validation:
+  // 8b-2. Compact NodusFormer profile keeps the legacy preset unchanged while
+  // reducing dense Jet cost and enabling physics-informed initialization.
+  {
+    FermiNetConfig compact = presets::make_ch4();
+    presets::apply_nodusformer_compact_preset(compact);
+    const auto& nf = compact.network.nodusformer;
+    REQUIRE_TRUE(compact.network.network_type == "nodusformer" && nf.heads_dim == 16 &&
+                     nf.qk_dim == 8 && nf.lowrank_rank == 16 && nf.attn_mode == "dense_q" &&
+                     nf.dense_steps.has_value() && *nf.dense_steps == std::vector<int>({1, 3}) &&
+                     nf.use_l0_residual && nf.use_mb_jastrow && nf.normalize_envelope_pi &&
+                     nf.normalize_lowrank_heads && nf.zora_envelope_init &&
+                     compact.pretrain.optimizer == "lamb",
+                 "apply_nodusformer_compact_preset defaults");
+    compact.validate(1);
+
+    auto expect_bad_nodus = [&](FermiNetConfig bad, const char* msg) {
+      bool threw = false;
+      try {
+        bad.validate(1);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      REQUIRE_TRUE(threw, msg);
+    };
+    { auto b = compact; b.network.nodusformer.embed_dim = 0; expect_bad_nodus(b, "NodusFormer embed_dim < 1"); }
+    { auto b = compact; b.network.nodusformer.mlp_hidden_dims = {0}; expect_bad_nodus(b, "NodusFormer MLP width < 1"); }
+    { auto b = compact; b.network.nodusformer.pair_jastrow_r0 = std::numeric_limits<double>::quiet_NaN(); expect_bad_nodus(b, "NodusFormer non-finite pair_jastrow_r0"); }
+    { auto b = compact; b.network.nodusformer.pair_jastrow_scale = std::numeric_limits<double>::infinity(); expect_bad_nodus(b, "NodusFormer non-finite pair_jastrow_scale"); }
+  }
+
+  // 8b-3. FiR-NodusFormer preset, dense_steps null vs [], JSON round-trip & validation:
   {
     FermiNetConfig fir = presets::make_ch4();
     presets::apply_fir_nodusformer_preset(fir);
