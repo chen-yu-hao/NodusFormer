@@ -32,6 +32,7 @@ void print_usage() {
       "  --config=FILE        JSON config (partial overrides on top of defaults/preset)\n"
       "  --config.a.b=VALUE   dotted-key override (e.g. --config.optim.optimizer=spring)\n"
       "  --network=NAME       select the wavefunction architecture (ferminet|psiformer|lapnet|nodusformer|fir_nodusformer)\n"
+      "  --optimizer=NAME     select the optimizer (res|ekspring|kfac|spring|kspring|lifecycle_ekspring|adam|lamb|none)\n"
       "  --correlated         NodusFormer with orbital bias, pair Jastrow and EK-SPRING (before overrides)\n"
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
       "  --gpu-workspace-mib=N  per-chunk scratch target (default: automatic from available VRAM)\n"
@@ -107,6 +108,7 @@ int main(int argc, char** argv) {
     else if (starts_with(a, "--config=")) config_path = a.substr(9);
     else if (starts_with(a, "--config.")) overrides.push_back(a.substr(9));
     else if (starts_with(a, "--network=")) overrides.push_back("network.network_type=" + a.substr(10));
+    else if (starts_with(a, "--optimizer=")) overrides.push_back("optim.optimizer=" + to_lower(a.substr(12)));
     else if (starts_with(a, "--device=")) device = to_lower(a.substr(9));
     else if (starts_with(a, "--gpu-workspace-mib=")) {
       const char* end = a.data() + a.size();
@@ -179,8 +181,8 @@ int main(int argc, char** argv) {
             : (!cfg.network.complex_output && (obj_lc == "vmc" || obj_lc == "vmc_overlap") &&
                (cfg.system.states <= 16) && (!rel_active || cfg.system.states <= 1) &&
                (opt_lc == "spring" || opt_lc == "kfac" || opt_lc == "kspring" ||
-                opt_lc == "ekspring" || opt_lc == "proximal_ekspring" || opt_lc == "adam_ekspring" ||
-                opt_lc == "lifecycle_ekspring" ||
+                opt_lc == "ekspring" || opt_lc == "res" || opt_lc == "proximal_ekspring" ||
+                opt_lc == "adam_ekspring" || opt_lc == "lifecycle_ekspring" ||
                 opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none"));
     if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {

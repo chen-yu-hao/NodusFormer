@@ -59,6 +59,16 @@ class RncCurveEvaluator {
                                double* f2_re_out,
                                double* f2_im_out) const = 0;
 
+  /// Optional full-batch VJP geodesic curvature force `g_geo = Cov_{B_geo}[nabla log|psi|, f2]` (`[P]`).
+  /// Returns `true` if supported and populated `g_geo_out[0..P-1]`, `false` to use legacy `eval_d2_log_psi`.
+  virtual bool eval_full_batch_d2_vjp(const double* /*theta*/,
+                                      const double* /*v1*/,
+                                      const double* /*v2*/,
+                                      double /*clip_mad*/,
+                                      double* /*g_geo_out*/) const {
+    return false;
+  }
+
   /// Third directional derivative along quadratic curve `gamma_2(s) = theta + s*delta1 + 0.5*s^2*delta2`:
   /// `f3[i] = (d^3 / ds^3) ln Psi(x_i; gamma_2(s)) |_{s=0} = D^3 ln Psi[delta1^3] + 3 D^2 ln Psi[delta1, delta2]`.
   virtual void eval_d3_curve_log_psi(const double* theta,
@@ -81,10 +91,20 @@ class RncCurveEvaluator {
 /// while restoring the wavefunction's original parameters on return!
 class WavefunctionCurveEvaluator final : public RncCurveEvaluator {
  public:
+  /// Optional cached `(cached_theta, cached_log_psi0[B], cached_O_re[B,P])` must remain valid and
+  /// unmodified for the evaluator's lifetime when provided.
   WavefunctionCurveEvaluator(Wavefunction& wf,
                              core::ConstMatrixView positions,
-                             int num_threads = 0) noexcept
-      : wf_(wf), positions_(positions), num_threads_(num_threads) {}
+                             int num_threads = 0,
+                             const double* cached_theta = nullptr,
+                             const double* cached_log_psi0 = nullptr,
+                             core::ConstMatrixView cached_O_re = {}) noexcept
+      : wf_(wf),
+        positions_(positions),
+        num_threads_(num_threads),
+        cached_theta_(cached_theta),
+        cached_log_psi0_(cached_log_psi0),
+        cached_O_re_(cached_O_re) {}
 
   std::size_t num_walkers() const noexcept override { return positions_.rows(); }
   std::size_t num_params() const noexcept override { return wf_.num_params(); }
@@ -99,6 +119,12 @@ class WavefunctionCurveEvaluator final : public RncCurveEvaluator {
                        const double* v2,
                        double* f2_re_out,
                        double* f2_im_out) const override;
+
+  bool eval_full_batch_d2_vjp(const double* theta,
+                              const double* v1,
+                              const double* v2,
+                              double clip_mad,
+                              double* g_geo_out) const override;
 
   void eval_d3_curve_log_psi(const double* theta,
                              const double* delta1,
@@ -116,6 +142,9 @@ class WavefunctionCurveEvaluator final : public RncCurveEvaluator {
   Wavefunction& wf_;
   core::ConstMatrixView positions_;
   int num_threads_ = 0;
+  const double* cached_theta_ = nullptr;
+  const double* cached_log_psi0_ = nullptr;
+  core::ConstMatrixView cached_O_re_{};
 };
 
 /// Forward-only importance-sampling ESS & manifold-defect backtracking curve search (`rnc.py:553-687`):

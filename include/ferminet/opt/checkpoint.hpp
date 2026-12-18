@@ -21,7 +21,7 @@ struct CheckpointPayload {
   std::vector<double> params;            ///< `[P]` flat contiguous parameter vector
   double mcmc_width = 0.02;
 
-  std::string optimizer_type = "none";   ///< `"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"none"`
+  std::string optimizer_type = "none";   ///< `"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"res"|"none"`
   std::string sampler_kernel;            ///< `"legacy"|"rwmh"|"multiscale_rwmh"|"unr_mala"|"unr_ghmc"|...`
   std::map<std::string, core::Tensor<double>> opt_tensors;  ///< Named optimizer state arrays (`opt/*`)
   std::map<std::string, core::Tensor<double>> extra_tensors;///< Optional `sampler/*`, `density/*`, `param_leaf/*`

@@ -1134,13 +1134,17 @@ void GpuTrainer<T>::build_optimizer() {
     d_E_eff_.resize(B, true, ctx_.stream());
   }
   const auto& lcfg = oc.landscape;
+  const ferminet::opt::EkSpringConfig resolved_ec = oc.resolved_ekspring_config();
   const bool want_lifecycle = (opt_type_ == "lifecycle_ekspring") || oc.lifecycle.enabled;
   const bool need_ekspring_log_abs =
       (cfg_.system.states < 2) &&
-      (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+      (opt_type_ == "ekspring" || opt_type_ == "res" || opt_type_ == "proximal_ekspring" ||
        opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring") &&
-      oc.ekspring.use_geodesic &&
-      (oc.ekspring.geodesic_guard.min_ess > 0.0 || oc.ekspring.geodesic_guard.max_defect > 0.0);
+      (resolved_ec.adaptive_fs_tr ||
+       (resolved_ec.use_geodesic &&
+        (resolved_ec.geodesic_self_curvature || resolved_ec.geodesic_compare_tangent ||
+         resolved_ec.geodesic_guard.min_ess > 0.0 ||
+         resolved_ec.geodesic_guard.max_defect > 0.0)));
   const auto& r2cfg = oc.round2;
   const bool need_landscape_log_abs =
       (cfg_.system.states < 2) && !spinor_wf_ &&
@@ -1260,15 +1264,15 @@ void GpuTrainer<T>::build_optimizer() {
     d_sub_R_.resize(r * D, false, ctx_.stream());
     d_sub_O_.resize(r * P, false, ctx_.stream());
     d_sub_idx_.resize(r, false, ctx_.stream());
-  } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+  } else if (opt_type_ == "ekspring" || opt_type_ == "res" || opt_type_ == "proximal_ekspring" ||
              opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring") {
     if (spinor_wf_) {
       throw std::invalid_argument(
-          "GpuTrainer: EK-SPRING targets real scalar wavefunctions; use kfac, spring, adam, or lamb for 2c spinors");
+          "GpuTrainer: RES/EK-SPRING targets real scalar wavefunctions; use kfac, spring, adam, or lamb for 2c spinors");
     }
     if (anchor_eval_ || maxmin_eval_ || overlap_eval_) {
       throw std::invalid_argument(
-          "GpuTrainer: EK-SPRING supports objective='vmc' without basis_anchor/maxmin/point-group symmetry; use kfac, adam, or lamb");
+          "GpuTrainer: RES/EK-SPRING supports objective='vmc' without basis_anchor/maxmin/point-group symmetry; use kfac, adam, or lamb");
     }
     d_grad_.resize(P, true, ctx_.stream());
     kfac_stats_.init(blocks);
@@ -1279,13 +1283,13 @@ void GpuTrainer<T>::build_optimizer() {
       d_ps_energy_w_.resize(B, false, ctx_.stream());
     }
     const std::size_t r =
-        std::min<std::size_t>(B, std::max<std::size_t>(1, oc.ekspring.subsample_size));
+        std::min<std::size_t>(B, std::max<std::size_t>(1, resolved_ec.subsample_size));
     d_sub_R_.resize(r * D, false, ctx_.stream());
     d_sub_O_.resize(r * P, false, ctx_.stream());
     d_sub_idx_.resize(r, false, ctx_.stream());
-    if (oc.ekspring.use_oos_trust_region && B > r) {
-      const std::size_t r_oos_req = (oc.ekspring.oos_subsample_size > 0)
-                                        ? static_cast<std::size_t>(oc.ekspring.oos_subsample_size)
+    if (resolved_ec.use_oos_trust_region && B > r) {
+      const std::size_t r_oos_req = (resolved_ec.oos_subsample_size > 0)
+                                        ? static_cast<std::size_t>(resolved_ec.oos_subsample_size)
                                         : r;
       const std::size_t r_oos = std::min<std::size_t>(B - r, std::max<std::size_t>(1, r_oos_req));
       d_oos_R_.resize(r_oos * D, false, ctx_.stream());
@@ -1311,7 +1315,7 @@ void GpuTrainer<T>::build_optimizer() {
     }
   } else if (opt_type_ != "none") {
     throw std::invalid_argument(
-        "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, adam_ekspring, lifecycle_ekspring, adam, lamb, none}; got: " +
+        "GpuTrainer supports optim.optimizer in {spring, kfac, kspring, ekspring, res, adam_ekspring, lifecycle_ekspring, adam, lamb, none}; got: " +
         oc.optimizer);
   }
   lifecycle_restored_from_ckpt_ = false;
@@ -1320,12 +1324,12 @@ void GpuTrainer<T>::build_optimizer() {
     ferminet::opt::LifecycleOptConfig lfc = oc.lifecycle;
     lfc.enabled = true;
     const std::size_t r_sub =
-        std::min<std::size_t>(B, std::max<std::size_t>(1, oc.ekspring.subsample_size));
+        std::min<std::size_t>(B, std::max<std::size_t>(1, resolved_ec.subsample_size));
     const std::int64_t init_horizon =
         (lfc.total_iterations > 0) ? lfc.total_iterations : std::max<std::int64_t>(oc.iterations, 1);
     const std::size_t free_vram = ctx_.free_and_total_vram().first;
     lifecycle_ctrl_.initialize(
-        lfc, static_cast<int>(sys_.num_electrons()), init_horizon, oc.ekspring.alpha.alpha,
+        lfc, static_cast<int>(sys_.num_electrons()), init_horizon, resolved_ec.alpha.alpha,
         r_sub, P, sizeof(T), free_vram);
   } else {
     lifecycle_ctrl_.disable();
@@ -1873,11 +1877,36 @@ void GpuTrainer<T>::warmup_curvature(int steps) {
   const auto t0 = Clock::now();
   const std::size_t B = cfg_.batch_size;
   if (B == 0) return;
-  FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_weights_.data(), 0, B * sizeof(T), ctx_.stream()));
+  const bool ck_ekspring = (ekspring_ && ekspring_->config().centered_marginal_kfac);
+  if (!ck_ekspring) {
+    FERMINET_CUDA_CHECK(cudaMemsetAsync(d_grad_weights_.data(), 0, B * sizeof(T), ctx_.stream()));
+  }
+  const std::size_t P = wf_->num_params();
+  const std::size_t D = sample_coord_dim_;
+  const std::size_t r_ck =
+      ck_ekspring ? std::min<std::size_t>(B, std::max<std::size_t>(1, ekspring_->config().subsample_size))
+                  : 0;
   double pm = 0.0;
   for (int s = 0; s < steps; ++s) {
     pm = run_mcmc_step(0xC000000ULL + static_cast<std::uint64_t>(s), /*should_adapt=*/true,
                        /*reuse_cached_psi=*/(s > 0 || sampler_state_.cache_valid));
+    if (ck_ekspring) {
+      const T* d_sub_R_eval = d_R_.data();
+      if (r_ck < B) {
+        const std::size_t offset = (static_cast<std::size_t>(s) * r_ck) % B;
+        std::vector<std::size_t> h_idx(r_ck);
+        for (std::size_t i = 0; i < r_ck; ++i) h_idx[i] = (offset + i) % B;
+        d_sub_idx_.upload(h_idx.data(), r_ck, ctx_.stream());
+        detail::gather_walker_rows_cuda<T>(ctx_, r_ck, D, d_R_.data(), d_sub_idx_.data(),
+                                           d_sub_R_.data());
+        d_sub_R_eval = d_sub_R_.data();
+      }
+      wf_->eval_param_grad_batch(ctx_, r_ck, d_sub_R_eval, nullptr, nullptr, d_sub_O_.data());
+      ekspring_->warmup_curvature_from_scores(
+          ctx_, ConstDeviceMatrixView<T>(d_sub_O_.data(), r_ck, P, P),
+          /*refresh_eigenbases=*/(s + 1 == steps));
+      continue;
+    }
     wf_->eval_param_grad_batch(ctx_, B, d_R_.data(), d_grad_weights_.data(), d_grad_.data(),
                                nullptr, &kfac_stats_);
     const auto kfac_inputs = make_kfac_inputs<T>(kfac_stats_);
@@ -2665,9 +2694,13 @@ train::TrainStepStats GpuTrainer<T>::step() {
                          (core_hole_eval_ != nullptr) || (symm_obs_ != nullptr) ||
                          (s2_eval_ != nullptr));
     const bool need_ekspring_log_abs =
-        single_state && (ekspring_ != nullptr) && ekspring_->config().use_geodesic &&
-        (ekspring_->config().geodesic_guard.min_ess > 0.0 ||
-         ekspring_->config().geodesic_guard.max_defect > 0.0);
+        single_state && (ekspring_ != nullptr) &&
+        (ekspring_->config().adaptive_fs_tr ||
+         (ekspring_->config().use_geodesic &&
+          (ekspring_->config().geodesic_self_curvature ||
+           ekspring_->config().geodesic_compare_tangent ||
+           ekspring_->config().geodesic_guard.min_ess > 0.0 ||
+           ekspring_->config().geodesic_guard.max_defect > 0.0)));
     const bool need_landscape_log_abs =
         single_state && (tempered_active_this_step || pt_active_this_step || K_inner > 1 ||
                          (cfg_.optim.ema_decay > 0.0 && lcfg.ema_eval_every > 0));
@@ -2679,12 +2712,13 @@ train::TrainStepStats GpuTrainer<T>::step() {
 
     const bool need_grad_w = (opt_type_ == "adam" || opt_type_ == "lamb" || opt_type_ == "kfac" ||
                               opt_type_ == "kspring" || opt_type_ == "ekspring" ||
+                              opt_type_ == "res" ||
                               opt_type_ == "proximal_ekspring" || opt_type_ == "adam_ekspring" ||
                               opt_type_ == "lifecycle_ekspring");
     const bool need_spring_eps = (opt_type_ == "spring" && !spring_use_sharded_);
     const bool use_ek_ps_clip_e =
         (lifecycle_active ? lc_ctrl.use_ps_clip : cfg_.optim.robust.ps_clip) &&
-        (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+        (opt_type_ == "ekspring" || opt_type_ == "res" || opt_type_ == "proximal_ekspring" ||
          opt_type_ == "lifecycle_ekspring");
     const double ek_ps_clip_c_e =
         lifecycle_active ? lc_ctrl.ps_clip_c_e : cfg_.optim.robust.ps_clip_c_e;
@@ -3344,7 +3378,7 @@ train::TrainStepStats GpuTrainer<T>::step() {
                                                d_sub_O_.matrix_view(r, P), kfac_inputs, B,
                                                lstats.energy_mean, lstats.energy_var);
         sampler_state_.invalidate_cache();
-      } else if (opt_type_ == "ekspring" || opt_type_ == "proximal_ekspring" ||
+      } else if (opt_type_ == "ekspring" || opt_type_ == "res" || opt_type_ == "proximal_ekspring" ||
                  opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring") {
         if (lifecycle_active) {
           ekspring_->set_lifecycle_overrides(
@@ -3358,8 +3392,10 @@ train::TrainStepStats GpuTrainer<T>::step() {
         const auto& ecfg = ekspring_->config();
         // Force a covariance batch when eigenbases are missing (same-optimizer checkpoint restore does
         // not serialize Kronecker EMAs), so `update_eigenbases()` never runs on all-zero factors.
-        const bool need_cov = ecfg.should_update_cov(ekspring_->step_count()) ||
-                              !ekspring_->curvature().eigenbases_ready();
+        // Skip `DeviceKfacStats` entirely when `centered_marginal_kfac` builds curvature from `d_sub_O_`.
+        const bool need_cov = !ecfg.centered_marginal_kfac &&
+                              (ecfg.should_update_cov(ekspring_->step_count()) ||
+                               !ekspring_->curvature().eigenbases_ready());
         const std::size_t r = std::min<std::size_t>(B, std::max<std::size_t>(1, ecfg.subsample_size));
         const std::uint64_t base_seed = opts_.seed + static_cast<std::uint64_t>(step_idx);
 
@@ -3606,11 +3642,18 @@ train::TrainStepStats GpuTrainer<T>::step() {
         }
         if (r_oos > 0) {
           hooks.oos_multi_fn = make_multi_log_psi_fn(d_oos_R_.data(), r_oos);
+          if (need_ekspring_log_abs && (ecfg.geodesic_oos_guard || ecfg.adaptive_fs_tr)) {
+            T* d_lp_oos0 = ctx_.arena().alloc<T>(r_oos);
+            detail::gather_walker_rows_cuda<T>(ctx_, r_oos, 1, d_log_abs_.data(), d_oos_idx_.data(),
+                                               d_lp_oos0);
+            hooks.d_log_abs_oos0 = d_lp_oos0;
+          }
         }
-        const bool geo_active =
-            ecfg.use_geodesic &&
-            ekspring_->step_count() >= std::max<std::int64_t>(ecfg.geodesic_warmup_steps, 1);
-        if (geo_active) {
+        const std::int64_t min_geo_step =
+            ecfg.geodesic_self_curvature ? std::max<std::int64_t>(ecfg.geodesic_warmup_steps, 0)
+                                         : std::max<std::int64_t>(ecfg.geodesic_warmup_steps, 1);
+        const bool geo_active = ecfg.use_geodesic && (ekspring_->step_count() >= min_geo_step);
+        if (geo_active || ecfg.adaptive_fs_tr) {
           hooks.sub_multi_fn = make_multi_log_psi_fn(d_sub_R_eval, r);
           if (need_ekspring_log_abs) {
             if (r >= B && !use_is_weights) {
@@ -3622,6 +3665,20 @@ train::TrainStepStats GpuTrainer<T>::step() {
               hooks.d_log_abs_sub0 = d_lp_sub0;
             }
           }
+        }
+        if (geo_active && ecfg.geodesic_full_batch_vjp && B > 0) {
+          const std::size_t b_geo =
+              (ecfg.geodesic_vjp_batch_size > 0)
+                  ? std::min<std::size_t>(B, ecfg.geodesic_vjp_batch_size)
+                  : B;
+          hooks.geo_vjp_walkers = b_geo;
+          hooks.d_log_abs_geo0 = need_ekspring_log_abs ? d_log_abs_.data() : nullptr;
+          hooks.geo_vjp_multi_fn = make_multi_log_psi_fn(d_R_.data(), b_geo);
+          const T* d_R_ptr = d_R_.data();
+          hooks.geo_vjp_grad_fn = [wf_mut, d_R_ptr, b_geo](CudaContext& c, const T* d_w,
+                                                           T* d_g_out) {
+            wf_mut->eval_param_grad_batch(c, b_geo, d_R_ptr, d_w, d_g_out);
+          };
         }
 
         auto scores = d_sub_O_.matrix_view(r, P);
@@ -3868,8 +3925,8 @@ train::TrainStepStats GpuTrainer<T>::step() {
           const bool pre_scaled =
               !ran_second_order_step &&
               (opt_type_ == "spring" || opt_type_ == "kspring" || opt_type_ == "ekspring" ||
-               opt_type_ == "proximal_ekspring" || opt_type_ == "adam_ekspring" ||
-               opt_type_ == "lifecycle_ekspring");
+               opt_type_ == "res" || opt_type_ == "proximal_ekspring" ||
+               opt_type_ == "adam_ekspring" || opt_type_ == "lifecycle_ekspring");
           const double scale =
               pre_scaled ? (std::max(0.0, st.opt.learning_rate) * std::max(0.0, st.opt.trust_scale))
                          : 1.0;
@@ -4108,8 +4165,10 @@ train::TrainStepStats GpuTrainer<T>::step() {
   }
 
   const std::int64_t ema_start_step =
-      (lcfg.ema_eval_every > 0) ? (std::max<std::int64_t>(landscape_horizon_, 1) / 2)
-                                : (cfg_.optim.iterations / 2);
+      (cfg_.optim.ema_start_step >= 0)
+          ? cfg_.optim.ema_start_step
+          : ((lcfg.ema_eval_every > 0) ? (std::max<std::int64_t>(landscape_horizon_, 1) / 2)
+                                       : (cfg_.optim.iterations / 2));
   if (st.finite && !rolled_back && cfg_.optim.ema_decay > 0.0 &&
       t_ >= ema_start_step && P > 0) {
     const bool init_ema = (!ema_initialized_ || d_ema_params_.size() != P);
@@ -4978,6 +5037,16 @@ ferminet::opt::CheckpointPayload GpuTrainer<T>::make_checkpoint_payload() {
     av[1] = st.adaptive_var.ref_energy_var;
     av[2] = st.adaptive_var.initialized ? 1.0 : 0.0;
     p.opt_tensors["ekspring_adaptive_var"] = std::move(av);
+    if (ekspring_->config().centered_marginal_kfac) {
+      core::Tensor<double> ckm({1}, false);
+      ckm[0] = 1.0;
+      p.opt_tensors["ekspring_ck_mode"] = std::move(ckm);
+    }
+    if (st.adaptive_nc > 0.0 && std::isfinite(st.adaptive_nc)) {
+      core::Tensor<double> anc({1}, false);
+      anc[0] = st.adaptive_nc;
+      p.opt_tensors["ekspring_adaptive_nc"] = std::move(anc);
+    }
     core::Tensor<double> rm({5}, false);
     rm[0] = st.prime_mu;
     rm[1] = st.last_ms_lambda;
@@ -5119,6 +5188,7 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
   if (spring_) spring_->set_round2_state(ferminet::opt::Round2AdaptiveState{});
   if (ekspring_) {
     ekspring_->flush_history();
+    ekspring_->flush_ring();
     ekspring_->set_round2_state(ferminet::opt::Round2AdaptiveState{});
   }
   t_ = r.t_init;
@@ -5196,6 +5266,15 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
           it != p.opt_tensors.end() && it->second.size() == 1) {
         st.ekfac_step = static_cast<std::int64_t>(it->second[0]);
       }
+      const bool ck_saved =
+          (p.opt_tensors.find("ekspring_ck_mode") != p.opt_tensors.end() &&
+           p.opt_tensors.at("ekspring_ck_mode").size() == 1 &&
+           p.opt_tensors.at("ekspring_ck_mode")[0] > 0.5);
+      if (ekspring_->config().centered_marginal_kfac != ck_saved) {
+        std::fill(st.kfac_diag.begin(), st.kfac_diag.end(), 0.0);
+        std::fill(st.ekfac_diag_ema.begin(), st.ekfac_diag_ema.end(), 0.0);
+        st.ekfac_step = 0;
+      }
       if (auto it = p.opt_tensors.find("robust_meta");
           it != p.opt_tensors.end() && it->second.size() >= 5) {
         st.prime_mu = it->second[0];
@@ -5208,6 +5287,11 @@ bool GpuTrainer<T>::restore_checkpoint(const std::string& npz_path) {
         st.adaptive_var.ema_energy_var = it->second[0];
         st.adaptive_var.ref_energy_var = it->second[1];
         st.adaptive_var.initialized = (it->second[2] > 0.5);
+      }
+      if (auto it = p.opt_tensors.find("ekspring_adaptive_nc");
+          it != p.opt_tensors.end() && it->second.size() == 1 &&
+          std::isfinite(it->second[0]) && it->second[0] > 0.0) {
+        st.adaptive_nc = it->second[0];
       }
       st.step = opt_step;
       ekspring_->upload_state(ctx_, st);

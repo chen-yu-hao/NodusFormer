@@ -91,6 +91,104 @@ double d_norm(const double* v, const double* d, std::size_t P) noexcept {
   return std::sqrt(std::max(s, 0.0));
 }
 
+bool params_match_cache(const double* theta, const double* cached_theta, std::size_t P) noexcept {
+  if (theta == nullptr || cached_theta == nullptr) return false;
+  if (theta == cached_theta) return true;
+  for (std::size_t j = 0; j < P; ++j) {
+    if (theta[j] != cached_theta[j]) return false;
+  }
+  return true;
+}
+
+void eval_log_psi_real_batch(Wavefunction& wf,
+                             core::ConstMatrixView positions,
+                             const double* theta,
+                             double* log_re_out,
+                             int num_threads) {
+  const std::size_t B = positions.rows();
+  if (B == 0) return;
+  const std::size_t ne = wf.system().num_electrons();
+  const std::size_t nd = static_cast<std::size_t>(wf.system().ndim);
+  wf.set_params(theta);
+  core::parallel_for_walkers(
+      B, 0, 0,
+      [&](std::size_t w, core::Arena& arena, core::PCG64& /*rng*/) {
+        core::ConstMatrixView R_w(positions.row_ptr(w), ne, nd);
+        const PsiVal p = wf.eval_log_psi(R_w, arena);
+        log_re_out[w] = p.log_abs;
+      },
+      core::global_arena_pool(), num_threads);
+}
+
+/// Robust (median + MAD) outlier clipping, exact FP64 centering, and `1 / n_valid` scaling of
+/// per-walker second-directional curvature `f2[0..B)` matching CUDA `robust_clip_center_scale_f2_host`.
+bool robust_clip_center_scale_f2(const std::vector<double>& f2,
+                                 double clip_mad_mult,
+                                 std::vector<double>& w_out) {
+  const std::size_t n = f2.size();
+  w_out.assign(n, 0.0);
+  std::vector<double> fin;
+  fin.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (std::isfinite(f2[i])) fin.push_back(f2[i]);
+  }
+  const std::size_t m = fin.size();
+  if (m < 2) return false;
+
+  const bool do_clip = std::isfinite(clip_mad_mult) && (clip_mad_mult > 0.0);
+  double lo = -1.0e300;
+  double hi = +1.0e300;
+  if (do_clip) {
+    std::vector<double> tmp(fin);
+    auto median_of = [](std::vector<double>& v) {
+      const std::size_t h = v.size() / 2;
+      std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h), v.end());
+      double med = v[h];
+      if ((v.size() % 2) == 0) {
+        med = 0.5 * (med + *std::max_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(h)));
+      }
+      return med;
+    };
+    const double med = median_of(tmp);
+    double mean_abs = 0.0;
+    for (std::size_t i = 0; i < m; ++i) {
+      tmp[i] = std::abs(fin[i] - med);
+      mean_abs += tmp[i];
+    }
+    mean_abs /= static_cast<double>(m);
+    const double mad = median_of(tmp);
+    double half_w = 1.0e300;
+    if (mad > 0.0) {
+      half_w = clip_mad_mult * 1.4826 * mad;
+    } else if (mean_abs > 0.0) {
+      half_w = clip_mad_mult * mean_abs;
+    }
+    if (!std::isfinite(med) || !std::isfinite(half_w)) {
+      return false;
+    }
+    lo = med - half_w;
+    hi = med + half_w;
+  }
+
+  double sum = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (std::isfinite(f2[i])) {
+      sum += do_clip ? std::clamp(f2[i], lo, hi) : f2[i];
+    }
+  }
+  if (!std::isfinite(sum)) return false;
+  const double mean = sum / static_cast<double>(m);
+  if (!std::isfinite(mean)) return false;
+  const double inv_m = 1.0 / static_cast<double>(m);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (std::isfinite(f2[i])) {
+      const double vc = do_clip ? std::clamp(f2[i], lo, hi) : f2[i];
+      w_out[i] = (vc - mean) * inv_m;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -100,13 +198,20 @@ double d_norm(const double* v, const double* d, std::size_t P) noexcept {
 void WavefunctionCurveEvaluator::eval_log_psi(const double* theta,
                                               double* log_re_out,
                                               double* log_im_out) const {
+  const std::size_t B = positions_.rows();
+  if (B == 0) return;
+  const std::size_t P = wf_.num_params();
+  const bool cmplx = wf_.is_complex();
+  if (!cmplx && cached_log_psi0_ != nullptr && params_match_cache(theta, cached_theta_, P)) {
+    std::memcpy(log_re_out, cached_log_psi0_, B * sizeof(double));
+    return;
+  }
+
   ScopedWavefunctionParams guard(wf_);
   wf_.set_params(theta);
 
-  const std::size_t B = positions_.rows();
   const std::size_t ne = wf_.system().num_electrons();
   const std::size_t nd = static_cast<std::size_t>(wf_.system().ndim);
-  const bool cmplx = wf_.is_complex();
 
   core::parallel_for_walkers(
       B, 0, 0,
@@ -168,6 +273,162 @@ void WavefunctionCurveEvaluator::eval_d2_log_psi(const double* theta,
       f2_im_out[i] = factor * (gp_im[i] - gm_im[i]);
     }
   }
+}
+
+bool WavefunctionCurveEvaluator::eval_full_batch_d2_vjp(const double* theta,
+                                                        const double* v1,
+                                                        const double* v2,
+                                                        double clip_mad,
+                                                        double* g_geo_out) const {
+  const std::size_t B = positions_.rows();
+  const std::size_t P = wf_.num_params();
+  if (g_geo_out != nullptr && P > 0) {
+    std::memset(g_geo_out, 0, P * sizeof(double));
+  }
+  if (theta == nullptr || v1 == nullptr || v2 == nullptr || g_geo_out == nullptr) {
+    return false;
+  }
+  if (wf_.is_complex() || B < 2 || P == 0) {
+    return false;
+  }
+  for (std::size_t j = 0; j < P; ++j) {
+    if (!std::isfinite(theta[j]) || !std::isfinite(v1[j]) || !std::isfinite(v2[j])) {
+      return false;
+    }
+  }
+
+  const double n1 = core::linalg::nrm2(P, v1);
+  const double n2 = core::linalg::nrm2(P, v2);
+  if (!std::isfinite(n1) || !std::isfinite(n2)) {
+    return false;
+  }
+  if (n1 <= 1.0e-30 || n2 <= 1.0e-30) {
+    return true;
+  }
+
+  bool is_self = (v1 == v2);
+  if (!is_self) {
+    is_self = true;
+    for (std::size_t j = 0; j < P; ++j) {
+      if (v1[j] != v2[j]) {
+        is_self = false;
+        break;
+      }
+    }
+  }
+
+  const bool cache_ok = params_match_cache(theta, cached_theta_, P);
+
+  ScopedWavefunctionParams guard(wf_);
+
+  const double theta_rms =
+      std::max(1.0, core::linalg::nrm2(P, theta) / std::sqrt(static_cast<double>(P)));
+  const double h = 1.0e-4 * theta_rms;
+
+  std::vector<double> f2(B, 0.0);
+  if (is_self) {
+    const double s1 = h / n1;
+    std::vector<double> theta_p(P), theta_m(P);
+    for (std::size_t j = 0; j < P; ++j) {
+      theta_p[j] = theta[j] + s1 * v1[j];
+      theta_m[j] = theta[j] - s1 * v1[j];
+    }
+
+    std::vector<double> lp0_buf;
+    const double* lp0 = nullptr;
+    if (cache_ok && cached_log_psi0_ != nullptr) {
+      lp0 = cached_log_psi0_;
+    } else {
+      lp0_buf.resize(B, 0.0);
+      eval_log_psi_real_batch(wf_, positions_, theta, lp0_buf.data(), num_threads_);
+      lp0 = lp0_buf.data();
+    }
+
+    std::vector<double> lp_p(B, 0.0), lp_m(B, 0.0);
+    eval_log_psi_real_batch(wf_, positions_, theta_p.data(), lp_p.data(), num_threads_);
+    eval_log_psi_real_batch(wf_, positions_, theta_m.data(), lp_m.data(), num_threads_);
+
+    const double scale = (n1 / h) * (n1 / h);
+    for (std::size_t i = 0; i < B; ++i) {
+      f2[i] = ((lp_p[i] - lp0[i]) + (lp_m[i] - lp0[i])) * scale;
+    }
+  } else {
+    const double s1 = h / n1;
+    const double s2 = h / n2;
+    std::vector<double> th_pp(P), th_pm(P), th_mp(P), th_mm(P);
+    for (std::size_t j = 0; j < P; ++j) {
+      const double dv1 = s1 * v1[j];
+      const double dv2 = s2 * v2[j];
+      th_pp[j] = theta[j] + dv1 + dv2;
+      th_pm[j] = theta[j] + dv1 - dv2;
+      th_mp[j] = theta[j] - dv1 + dv2;
+      th_mm[j] = theta[j] - dv1 - dv2;
+    }
+
+    std::vector<double> lp_pp(B, 0.0), lp_pm(B, 0.0), lp_mp(B, 0.0), lp_mm(B, 0.0);
+    eval_log_psi_real_batch(wf_, positions_, th_pp.data(), lp_pp.data(), num_threads_);
+    eval_log_psi_real_batch(wf_, positions_, th_pm.data(), lp_pm.data(), num_threads_);
+    eval_log_psi_real_batch(wf_, positions_, th_mp.data(), lp_mp.data(), num_threads_);
+    eval_log_psi_real_batch(wf_, positions_, th_mm.data(), lp_mm.data(), num_threads_);
+
+    const double scale = (n1 / (2.0 * h)) * (n2 / (2.0 * h));
+    for (std::size_t i = 0; i < B; ++i) {
+      f2[i] = ((lp_pp[i] - lp_pm[i]) - (lp_mp[i] - lp_mm[i])) * scale;
+    }
+  }
+
+  std::vector<double> w_geo;
+  if (!robust_clip_center_scale_f2(f2, clip_mad, w_geo)) {
+    return false;
+  }
+
+  if (cache_ok && !cached_O_re_.empty() && cached_O_re_.rows() == B && cached_O_re_.cols() == P) {
+    core::linalg::ScopedBlasSingleThread blas_guard;
+    core::linalg::gemv(core::linalg::Transpose::kTrans, cached_O_re_,
+                       w_geo.data(), g_geo_out, 1.0, 0.0);
+  } else {
+    wf_.set_params(theta);
+    const std::size_t ne = wf_.system().num_electrons();
+    const std::size_t nd = static_cast<std::size_t>(wf_.system().ndim);
+    const int nthreads = num_threads_ > 0 ? num_threads_ : core::max_threads();
+    const std::size_t nt = static_cast<std::size_t>(std::max(nthreads, 1));
+    std::vector<std::vector<double>> thread_g(nt, std::vector<double>(P, 0.0));
+
+    core::parallel_for_walkers(
+        B, 0, 0,
+        [&](std::size_t w, core::Arena& arena, core::PCG64& /*rng*/) {
+          const double ww = w_geo[w];
+          if (ww == 0.0) return;
+          core::ConstMatrixView R_w(positions_.row_ptr(w), ne, nd);
+          double* g_re = arena.alloc<double>(P);
+          wf_.eval_param_grad(R_w, g_re, nullptr, arena, nullptr);
+          const int raw_tid = core::thread_id();
+          const std::size_t tid =
+              (nt > 1 && B > 1 && raw_tid >= 0 && static_cast<std::size_t>(raw_tid) < nt)
+                  ? static_cast<std::size_t>(raw_tid)
+                  : 0;
+          double* dst = thread_g[tid].data();
+          for (std::size_t j = 0; j < P; ++j) {
+            dst[j] += ww * g_re[j];
+          }
+        },
+        core::global_arena_pool(), nthreads, core::WalkerSchedule::kStatic);
+
+    for (std::size_t t = 0; t < nt; ++t) {
+      const double* src = thread_g[t].data();
+      for (std::size_t j = 0; j < P; ++j) {
+        g_geo_out[j] += src[j];
+      }
+    }
+  }
+
+  for (std::size_t j = 0; j < P; ++j) {
+    if (!std::isfinite(g_geo_out[j])) {
+      std::memset(g_geo_out, 0, P * sizeof(double));
+      return false;
+    }
+  }
+  return true;
 }
 
 void WavefunctionCurveEvaluator::eval_d3_curve_log_psi(const double* theta,

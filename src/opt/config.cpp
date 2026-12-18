@@ -365,14 +365,20 @@ void FermiNetConfig::sync_subconfigs() noexcept {
   optim.ekspring.clip_local_energy = optim.clip_local_energy;
   optim.ekspring.clip_from_median = optim.clip_median;
   optim.ekspring.center_at_clipped_energy = optim.center_at_clip;
+  optim.res.lr = optim.lr;
+  optim.res.clip_local_energy = optim.clip_local_energy;
+  optim.res.clip_from_median = optim.clip_median;
+  optim.res.center_at_clipped_energy = optim.center_at_clip;
   RobustOptConfig r_synced = optim.robust;
   if (r_synced.total_iterations <= 0) r_synced.total_iterations = optim.iterations;
   optim.spring.robust = r_synced;
   optim.ekspring.robust = r_synced;
+  optim.res.robust = r_synced;
   Round2OptConfig r2_synced = optim.round2;
   if (r2_synced.total_iterations <= 0) r2_synced.total_iterations = optim.iterations;
   optim.spring.round2 = r2_synced;
   optim.ekspring.round2 = r2_synced;
+  optim.res.round2 = r2_synced;
   if (optim.optimizer == "lifecycle_ekspring") {
     optim.lifecycle.enabled = true;
   }
@@ -403,13 +409,15 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (optim.objective == "wqmc" &&
       (optim.optimizer == "spring" || optim.optimizer == "kspring" ||
-       optim.optimizer == "ekspring" || optim.optimizer == "proximal_ekspring" ||
+       optim.optimizer == "ekspring" || optim.optimizer == "res" ||
+       optim.optimizer == "proximal_ekspring" ||
        optim.optimizer == "adam_ekspring" || optim.optimizer == "lifecycle_ekspring")) {
-    throw std::invalid_argument("SPRING family optimizers cannot be combined with objective='wqmc'");
+    throw std::invalid_argument("SPRING/RES family optimizers cannot be combined with objective='wqmc'");
   }
   if (optim.optimizer != "none" && optim.optimizer != "adam" && optim.optimizer != "lamb" &&
       optim.optimizer != "kfac" && optim.optimizer != "spring" && optim.optimizer != "kspring" &&
-      optim.optimizer != "ekspring" && optim.optimizer != "proximal_ekspring" &&
+      optim.optimizer != "ekspring" && optim.optimizer != "res" &&
+      optim.optimizer != "proximal_ekspring" &&
       optim.optimizer != "adam_ekspring" && optim.optimizer != "lifecycle_ekspring") {
     throw std::invalid_argument("Unrecognized optim.optimizer: " + optim.optimizer);
   }
@@ -457,9 +465,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   if (optim.second_order.any_enabled()) {
     const auto& so = optim.second_order;
     if (optim.optimizer != "spring" && optim.optimizer != "ekspring" &&
+        optim.optimizer != "res" &&
         optim.optimizer != "proximal_ekspring" && optim.optimizer != "adam_ekspring") {
       throw std::invalid_argument(
-          "optim.second_order.{cs_tr,slm} requires optim.optimizer in {spring, ekspring, proximal_ekspring, adam_ekspring}");
+          "optim.second_order.{cs_tr,slm} requires optim.optimizer in {spring, ekspring, res, proximal_ekspring, adam_ekspring}");
     }
     if (optim.objective != "vmc" || system.states >= 2 || use_complex || use_spinor ||
         optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
@@ -785,6 +794,7 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   if (use_spinor_cfg &&
       (optim.optimizer == "kspring" || optim.optimizer == "ekspring" ||
+       optim.optimizer == "res" ||
        optim.optimizer == "proximal_ekspring" || optim.optimizer == "adam_ekspring" ||
        optim.optimizer == "lifecycle_ekspring")) {
     throw std::invalid_argument(
@@ -885,6 +895,146 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     }
   }
   {
+    const auto& ec = optim.ekspring;
+    if (!std::isfinite(ec.damping.damping_decay) || ec.damping.damping_decay < 0.0) {
+      throw std::invalid_argument("optim.ekspring.damping_decay must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.damping.damping_delay) || ec.damping.damping_delay <= 0.0) {
+      throw std::invalid_argument("optim.ekspring.damping_delay must be finite and > 0");
+    }
+    if (ec.ring_slots < 1 || ec.ring_slots > 64) {
+      throw std::invalid_argument("optim.ekspring.ring_slots must be in [1, 64]");
+    }
+    if (!std::isfinite(ec.ring_decay) || ec.ring_decay <= 0.0 || ec.ring_decay > 1.0) {
+      throw std::invalid_argument("optim.ekspring.ring_decay must be in (0, 1]");
+    }
+    if (!std::isfinite(ec.ring_geodesic_sigma_fs) || ec.ring_geodesic_sigma_fs < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ring_geodesic_sigma_fs must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.ring_reset_fs_norm) || ec.ring_reset_fs_norm < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ring_reset_fs_norm must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.ring_vram_budget_gib) || ec.ring_vram_budget_gib < 0.0) {
+      throw std::invalid_argument("optim.ekspring.ring_vram_budget_gib must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.geodesic_max_ratio) || ec.geodesic_max_ratio < 0.0) {
+      throw std::invalid_argument("optim.ekspring.geodesic_max_ratio must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.geodesic_min_fs_norm) || ec.geodesic_min_fs_norm < 0.0) {
+      throw std::invalid_argument("optim.ekspring.geodesic_min_fs_norm must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.geodesic_clip_mad) || ec.geodesic_clip_mad < 0.0) {
+      throw std::invalid_argument("optim.ekspring.geodesic_clip_mad must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.geodesic_damping) || ec.geodesic_damping < 0.0) {
+      throw std::invalid_argument("optim.ekspring.geodesic_damping must be finite and >= 0");
+    }
+    if (!std::isfinite(ec.adaptive_fs_nc_min) || ec.adaptive_fs_nc_min <= 0.0 ||
+        !std::isfinite(ec.adaptive_fs_nc_max) || ec.adaptive_fs_nc_max < ec.adaptive_fs_nc_min) {
+      throw std::invalid_argument(
+          "optim.ekspring.adaptive_fs_nc_{min,max} must be finite with 0 < min <= max");
+    }
+    if (!std::isfinite(ec.adaptive_fs_target_defect) || ec.adaptive_fs_target_defect <= 0.0 ||
+        !std::isfinite(ec.adaptive_fs_min_ess) || ec.adaptive_fs_min_ess < 0.0 ||
+        ec.adaptive_fs_min_ess > 1.0 || !std::isfinite(ec.adaptive_fs_grow) ||
+        ec.adaptive_fs_grow < 1.0 || !std::isfinite(ec.adaptive_fs_shrink) ||
+        ec.adaptive_fs_shrink <= 0.0 || ec.adaptive_fs_shrink > 1.0) {
+      throw std::invalid_argument("Invalid optim.ekspring.adaptive_fs_* parameters");
+    }
+    if (ec.ring_slots > 1 && optim.round2.history_len > 0) {
+      throw std::invalid_argument(
+          "optim.ekspring.ring_slots > 1 cannot be combined with optim.round2.history_len > 0");
+    }
+  }
+  {
+    const auto& rc = optim.res;
+    if (rc.rnc_order != 1 && rc.rnc_order != 2) {
+      throw std::invalid_argument("optim.res.k (rnc_order) must be 1 or 2");
+    }
+    if (rc.subsample_size < 1) {
+      throw std::invalid_argument("optim.res.r (subsample_size) must be >= 1");
+    }
+    if (rc.ring_slots < 1 || rc.ring_slots > 64) {
+      throw std::invalid_argument("optim.res.h (ring_slots) must be in [1, 64]");
+    }
+    if (!std::isfinite(rc.alpha.alpha) || rc.alpha.alpha <= 0.0 || rc.alpha.alpha > 1.0) {
+      throw std::invalid_argument("optim.res.alpha must be finite and in (0, 1]");
+    }
+    if (!std::isfinite(rc.damping.damping) || rc.damping.damping <= 0.0) {
+      throw std::invalid_argument("optim.res.damping must be finite and > 0");
+    }
+    if (!std::isfinite(rc.damping.damping_min) || rc.damping.damping_min < 0.0) {
+      throw std::invalid_argument("optim.res.min_damping must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.damping.damping_decay) || rc.damping.damping_decay < 0.0) {
+      throw std::invalid_argument("optim.res.damping_decay must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.damping.damping_delay) || rc.damping.damping_delay <= 0.0) {
+      throw std::invalid_argument("optim.res.damping_delay must be finite and > 0");
+    }
+    if (rc.cov_update_every < 1) {
+      throw std::invalid_argument("optim.res.cov_update_every must be >= 1");
+    }
+    if (rc.eig_update_every < 0) {
+      throw std::invalid_argument("optim.res.eig_update_every must be >= 0 (0 = auto)");
+    }
+    if (rc.cov_warmup_steps < 0) {
+      throw std::invalid_argument("optim.res.cov_warmup_steps must be >= 0");
+    }
+    if (!std::isfinite(rc.cov_ema_decay) || rc.cov_ema_decay <= 0.0 || rc.cov_ema_decay > 1.0) {
+      throw std::invalid_argument("optim.res.cov_ema_decay must be in (0, 1]");
+    }
+    if (!std::isfinite(rc.ekfac_ema_decay) || rc.ekfac_ema_decay <= 0.0 || rc.ekfac_ema_decay > 1.0) {
+      throw std::invalid_argument("optim.res.ekfac_ema_decay must be in (0, 1]");
+    }
+    if (!std::isfinite(rc.oos_fs_scale) || rc.oos_fs_scale <= 0.0) {
+      throw std::invalid_argument("optim.res.oos_fs_scale must be finite and > 0");
+    }
+    if (!std::isfinite(rc.geodesic_max_ratio) || rc.geodesic_max_ratio < 0.0) {
+      throw std::invalid_argument("optim.res.geodesic_max_ratio must be finite and >= 0");
+    }
+    if (rc.geodesic_warmup_steps < 0) {
+      throw std::invalid_argument("optim.res.geodesic_warmup_steps must be >= 0");
+    }
+    if (!std::isfinite(rc.geodesic_min_fs_norm) || rc.geodesic_min_fs_norm < 0.0) {
+      throw std::invalid_argument("optim.res.geodesic_min_fs_norm must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.geodesic_clip_mad) || rc.geodesic_clip_mad < 0.0) {
+      throw std::invalid_argument("optim.res.geodesic_clip_mad must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.geodesic_damping) || rc.geodesic_damping < 0.0) {
+      throw std::invalid_argument("optim.res.geodesic_damping must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.adaptive_fs_nc_min) || rc.adaptive_fs_nc_min <= 0.0 ||
+        !std::isfinite(rc.adaptive_fs_nc_max) || rc.adaptive_fs_nc_max < rc.adaptive_fs_nc_min) {
+      throw std::invalid_argument(
+          "optim.res.adaptive_fs_nc_{min,max} must be finite with 0 < min <= max");
+    }
+    if (!std::isfinite(rc.adaptive_fs_target_defect) || rc.adaptive_fs_target_defect <= 0.0 ||
+        !std::isfinite(rc.adaptive_fs_min_ess) || rc.adaptive_fs_min_ess < 0.0 ||
+        rc.adaptive_fs_min_ess > 1.0 || !std::isfinite(rc.adaptive_fs_grow) ||
+        rc.adaptive_fs_grow < 1.0 || !std::isfinite(rc.adaptive_fs_shrink) ||
+        rc.adaptive_fs_shrink <= 0.0 || rc.adaptive_fs_shrink > 1.0) {
+      throw std::invalid_argument("Invalid optim.res.adaptive_fs_* parameters");
+    }
+    if (!std::isfinite(rc.ring_decay) || rc.ring_decay <= 0.0 || rc.ring_decay > 1.0) {
+      throw std::invalid_argument("optim.res.ring_decay must be in (0, 1]");
+    }
+    if (!std::isfinite(rc.ring_geodesic_sigma_fs) || rc.ring_geodesic_sigma_fs < 0.0) {
+      throw std::invalid_argument("optim.res.ring_geodesic_sigma_fs must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.ring_reset_fs_norm) || rc.ring_reset_fs_norm < 0.0) {
+      throw std::invalid_argument("optim.res.ring_reset_fs_norm must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.ring_vram_budget_gib) || rc.ring_vram_budget_gib < 0.0) {
+      throw std::invalid_argument("optim.res.ring_vram_budget_gib must be finite and >= 0");
+    }
+    if (optim.optimizer == "res" && rc.ring_slots > 1 && optim.round2.history_len > 0) {
+      throw std::invalid_argument(
+          "optim.res.h (ring_slots) > 1 cannot be combined with optim.round2.history_len > 0");
+    }
+  }
+  {
     const auto& rb = optim.robust;
     if (!std::isfinite(rb.ps_clip_c_o) || rb.ps_clip_c_o < 0.0 ||
         !std::isfinite(rb.ps_clip_c_e) || rb.ps_clip_c_e < 0.0) {
@@ -940,9 +1090,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument("optim.robust.sgdr_eval_warmup must be >= 1");
     }
     if (rb.any_enabled() && optim.optimizer != "spring" && optim.optimizer != "ekspring" &&
+        optim.optimizer != "res" &&
         optim.optimizer != "proximal_ekspring" && optim.optimizer != "lifecycle_ekspring") {
       throw std::invalid_argument(
-          "optim.robust.* is only supported with optim.optimizer in {'spring', 'ekspring', 'proximal_ekspring', 'lifecycle_ekspring'}");
+          "optim.robust.* is only supported with optim.optimizer in {'spring', 'ekspring', 'res', 'proximal_ekspring', 'lifecycle_ekspring'}");
     }
     if (use_complex && (rb.ms_sr || rb.prime_momentum || rb.fs_sgld || rb.sgdr_cycles >= 2)) {
       throw std::invalid_argument(
@@ -1163,18 +1314,19 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument("optim.round2.snr_warmup_steps must be >= 1");
     }
     const bool is_ek_opt = (optim.optimizer == "ekspring" ||
+                            optim.optimizer == "res" ||
                             optim.optimizer == "proximal_ekspring" ||
                             optim.optimizer == "adam_ekspring" ||
                             optim.optimizer == "lifecycle_ekspring");
     if ((r2.history_active() || r2.snr_trust_region) && !is_ek_opt) {
       throw std::invalid_argument(
           "optim.round2.{history_len,gauge_weight,snr_trust_region} require optim.optimizer in "
-          "{ekspring, proximal_ekspring, adam_ekspring, lifecycle_ekspring}");
+          "{ekspring, res, proximal_ekspring, adam_ekspring, lifecycle_ekspring}");
     }
     if (r2.two_way_damping && !is_ek_opt && optim.optimizer != "spring") {
       throw std::invalid_argument(
           "optim.round2.two_way_damping requires optim.optimizer in "
-          "{spring, ekspring, proximal_ekspring, adam_ekspring, lifecycle_ekspring}");
+          "{spring, ekspring, res, proximal_ekspring, adam_ekspring, lifecycle_ekspring}");
     }
     if ((r2.history_active() || r2.pt_active() || r2.two_way_damping || r2.snr_trust_region) &&
         (use_spinor || use_complex || system.states >= 2)) {
@@ -1186,11 +1338,12 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   // Full-Lifecycle Auto-Phase EK-SPRING (`optim.lifecycle.*` or `optimizer == "lifecycle_ekspring"`):
   if (optim.lifecycle.enabled || optim.optimizer == "lifecycle_ekspring") {
     const auto& lf = optim.lifecycle;
-    if (optim.optimizer != "ekspring" && optim.optimizer != "proximal_ekspring" &&
+    if (optim.optimizer != "ekspring" && optim.optimizer != "res" &&
+        optim.optimizer != "proximal_ekspring" &&
         optim.optimizer != "lifecycle_ekspring") {
       throw std::invalid_argument(
           "optim.lifecycle.enabled=true requires optim.optimizer in "
-          "{ekspring, proximal_ekspring, lifecycle_ekspring}");
+          "{ekspring, res, proximal_ekspring, lifecycle_ekspring}");
     }
     if (optim.objective != "vmc" || use_spinor || use_complex ||
         system.states >= 2 || optim.basis_anchor.enabled || optim.maxmin_anchor.enabled) {
@@ -1950,6 +2103,7 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.center_at_clip") cfg.optim.center_at_clip = as_bool();
   else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
   else if (key == "optim.ema_decay") cfg.optim.ema_decay = as_dbl();
+  else if (key == "optim.ema_start_step") cfg.optim.ema_start_step = as_i64();
   else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
   else if (key == "optim.restore_warmup_steps") cfg.optim.restore_warmup_steps = as_int();
   else if (key == "optim.init_warmup_steps") cfg.optim.init_warmup_steps = as_int();
@@ -1996,6 +2150,13 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.kspring.disjoint_grad") cfg.optim.kspring.disjoint_grad = as_bool();
   else if (key == "optim.kspring.rnc_order") cfg.optim.kspring.rnc.order = as_int();
   else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
+  else if (key == "optim.ekspring.subsample_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "jittered_stratified" || m == "stratified") cfg.optim.ekspring.subsample_mode = SubsampleMode::JitteredStratified;
+    else if (m == "contiguous" || m == "rotating") cfg.optim.ekspring.subsample_mode = SubsampleMode::Contiguous;
+    else throw std::invalid_argument("Unknown optim.ekspring.subsample_mode: " + raw_val);
+  }
   else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
   else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
   else if (key == "optim.ekspring.min_damping") cfg.optim.ekspring.damping.damping_min = as_dbl();
@@ -2038,11 +2199,112 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
     else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
   }
   else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
+  else if (key == "optim.ekspring.geodesic_max_ratio") cfg.optim.ekspring.geodesic_max_ratio = as_dbl();
+  else if (key == "optim.ekspring.geodesic_warmup_steps") cfg.optim.ekspring.geodesic_warmup_steps = as_i64();
+  else if (key == "optim.ekspring.geodesic_full_batch_vjp") cfg.optim.ekspring.geodesic_full_batch_vjp = as_bool();
+  else if (key == "optim.ekspring.geodesic_vjp_batch_size") cfg.optim.ekspring.geodesic_vjp_batch_size = as_u64();
+  else if (key == "optim.ekspring.geodesic_self_curvature") cfg.optim.ekspring.geodesic_self_curvature = as_bool();
+  else if (key == "optim.ekspring.geodesic_compare_tangent") cfg.optim.ekspring.geodesic_compare_tangent = as_bool();
+  else if (key == "optim.ekspring.geodesic_min_fs_norm") cfg.optim.ekspring.geodesic_min_fs_norm = as_dbl();
+  else if (key == "optim.ekspring.geodesic_clip_mad") cfg.optim.ekspring.geodesic_clip_mad = as_dbl();
+  else if (key == "optim.ekspring.geodesic_damping") cfg.optim.ekspring.geodesic_damping = as_dbl();
+  else if (key == "optim.ekspring.geodesic_oos_guard") cfg.optim.ekspring.geodesic_oos_guard = as_bool();
+  else if (key == "optim.ekspring.adaptive_fs_tr") cfg.optim.ekspring.adaptive_fs_tr = as_bool();
+  else if (key == "optim.ekspring.adaptive_fs_nc_min") cfg.optim.ekspring.adaptive_fs_nc_min = as_dbl();
+  else if (key == "optim.ekspring.adaptive_fs_nc_max") cfg.optim.ekspring.adaptive_fs_nc_max = as_dbl();
+  else if (key == "optim.ekspring.adaptive_fs_target_defect") cfg.optim.ekspring.adaptive_fs_target_defect = as_dbl();
+  else if (key == "optim.ekspring.adaptive_fs_min_ess") cfg.optim.ekspring.adaptive_fs_min_ess = as_dbl();
+  else if (key == "optim.ekspring.adaptive_fs_grow") cfg.optim.ekspring.adaptive_fs_grow = as_dbl();
+  else if (key == "optim.ekspring.adaptive_fs_shrink") cfg.optim.ekspring.adaptive_fs_shrink = as_dbl();
   else if (key == "optim.ekspring.geodesic_guard") {
     const bool en = as_bool();
     cfg.optim.ekspring.geodesic_guard.min_ess = en ? 0.85 : 0.0;
     cfg.optim.ekspring.geodesic_guard.max_defect = en ? 0.5 : 0.0;
   }
+  else if (key == "optim.ekspring.centered_marginal_kfac") cfg.optim.ekspring.centered_marginal_kfac = as_bool();
+  else if (key == "optim.ekspring.ring_slots") cfg.optim.ekspring.ring_slots = as_u64();
+  else if (key == "optim.ekspring.ring_decay") cfg.optim.ekspring.ring_decay = as_dbl();
+  else if (key == "optim.ekspring.ring_geodesic_sigma_fs") cfg.optim.ekspring.ring_geodesic_sigma_fs = as_dbl();
+  else if (key == "optim.ekspring.ring_reset_fs_norm") cfg.optim.ekspring.ring_reset_fs_norm = as_dbl();
+  else if (key == "optim.ekspring.ring_vram_budget_gib") cfg.optim.ekspring.ring_vram_budget_gib = as_dbl();
+  else if (key == "optim.res.k" || key == "optim.res.K" || key == "optim.res.rnc_order") cfg.optim.res.rnc_order = as_int();
+  else if (key == "optim.res.r" || key == "optim.res.subsample_size") cfg.optim.res.subsample_size = as_u64();
+  else if (key == "optim.res.h" || key == "optim.res.H" || key == "optim.res.ring_slots") cfg.optim.res.ring_slots = as_u64();
+  else if (key == "optim.res.ck_ekfac" || key == "optim.res.centered_marginal_kfac") cfg.optim.res.ck_ekfac = as_bool();
+  else if (key == "optim.res.subsample_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "jittered_stratified" || m == "stratified") cfg.optim.res.subsample_mode = SubsampleMode::JitteredStratified;
+    else if (m == "contiguous" || m == "rotating") cfg.optim.res.subsample_mode = SubsampleMode::Contiguous;
+    else throw std::invalid_argument("Unknown optim.res.subsample_mode: " + raw_val);
+  }
+  else if (key == "optim.res.alpha") cfg.optim.res.alpha.alpha = as_dbl();
+  else if (key == "optim.res.damping") cfg.optim.res.damping.damping = as_dbl();
+  else if (key == "optim.res.min_damping") cfg.optim.res.damping.damping_min = as_dbl();
+  else if (key == "optim.res.damping_mode") cfg.optim.res.damping.mode = parse_damping_mode(raw_val);
+  else if (key == "optim.res.damping_decay") cfg.optim.res.damping.damping_decay = as_dbl();
+  else if (key == "optim.res.damping_delay") cfg.optim.res.damping.damping_delay = as_dbl();
+  else if (key == "optim.res.l2_reg") cfg.optim.res.l2_reg = as_dbl();
+  else if (key == "optim.res.cov_ema_decay") cfg.optim.res.cov_ema_decay = as_dbl();
+  else if (key == "optim.res.cov_update_every") cfg.optim.res.cov_update_every = as_int();
+  else if (key == "optim.res.eig_update_every") cfg.optim.res.eig_update_every = as_int();
+  else if (key == "optim.res.cov_warmup_steps") cfg.optim.res.cov_warmup_steps = as_int();
+  else if (key == "optim.res.use_ekfac") cfg.optim.res.use_ekfac = as_bool();
+  else if (key == "optim.res.ekfac_mode") cfg.optim.res.ekfac_mode = parse_ekfac_mode(raw_val);
+  else if (key == "optim.res.use_pi_damping") cfg.optim.res.use_pi_damping = as_bool();
+  else if (key == "optim.res.ekfac_ema_decay") cfg.optim.res.ekfac_ema_decay = as_dbl();
+  else if (key == "optim.res.use_oos_trust_region") cfg.optim.res.use_oos_trust_region = as_bool();
+  else if (key == "optim.res.oos_subsample_size") cfg.optim.res.oos_subsample_size = as_u64();
+  else if (key == "optim.res.oos_fs_scale") cfg.optim.res.oos_fs_scale = as_dbl();
+  else if (key == "optim.res.constrain_momentum") cfg.optim.res.constrain_momentum = as_bool();
+  else if (key == "optim.res.disjoint_grad") cfg.optim.res.disjoint_grad = as_bool();
+  else if (key == "optim.res.momentum") cfg.optim.res.momentum.mu = as_dbl();
+  else if (key == "optim.res.momentum_init") cfg.optim.res.momentum.mu_init = as_dbl();
+  else if (key == "optim.res.momentum_warmup") cfg.optim.res.momentum.warmup_steps = as_i64();
+  else if (key == "optim.res.norm_constraint") cfg.optim.res.norm_anneal.nc_init = as_dbl();
+  else if (key == "optim.res.norm_constraint_min") cfg.optim.res.norm_anneal.nc_min = as_dbl();
+  else if (key == "optim.res.norm_constraint_anneal_steps" || key == "optim.res.norm_anneal_steps") {
+    cfg.optim.res.norm_anneal.anneal_steps = as_i64();
+  }
+  else if (key == "optim.res.anti_windup_factor") cfg.optim.res.anti_windup_factor = as_dbl();
+  else if (key == "optim.res.momentum_gain_mode") {
+    std::string m = raw_val;
+    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (m == "unit_ema" || m == "unitema") cfg.optim.res.momentum_gain_mode = MomentumGainMode::UnitEma;
+    else if (m == "calibrated") cfg.optim.res.momentum_gain_mode = MomentumGainMode::Calibrated;
+    else if (m == "ema") cfg.optim.res.momentum_gain_mode = MomentumGainMode::Ema;
+    else throw std::invalid_argument("Unknown optim.res.momentum_gain_mode: " + raw_val);
+  }
+  else if (key == "optim.res.weight_decay") cfg.optim.res.weight_decay = as_dbl();
+  else if (key == "optim.res.weight_decay_mode") cfg.optim.res.weight_decay_mode = parse_wd_mode(raw_val);
+  else if (key == "optim.res.mean_score_weight") cfg.optim.res.mean_score_weight = as_dbl();
+  else if (key == "optim.res.use_geodesic") cfg.optim.res.rnc_order = as_bool() ? 2 : 1;
+  else if (key == "optim.res.geodesic_max_ratio") cfg.optim.res.geodesic_max_ratio = as_dbl();
+  else if (key == "optim.res.geodesic_warmup_steps") cfg.optim.res.geodesic_warmup_steps = as_i64();
+  else if (key == "optim.res.geodesic_full_batch_vjp") cfg.optim.res.geodesic_full_batch_vjp = as_bool();
+  else if (key == "optim.res.geodesic_vjp_batch_size") cfg.optim.res.geodesic_vjp_batch_size = as_u64();
+  else if (key == "optim.res.geodesic_self_curvature") cfg.optim.res.geodesic_self_curvature = as_bool();
+  else if (key == "optim.res.geodesic_compare_tangent") cfg.optim.res.geodesic_compare_tangent = as_bool();
+  else if (key == "optim.res.geodesic_min_fs_norm") cfg.optim.res.geodesic_min_fs_norm = as_dbl();
+  else if (key == "optim.res.geodesic_clip_mad") cfg.optim.res.geodesic_clip_mad = as_dbl();
+  else if (key == "optim.res.geodesic_damping") cfg.optim.res.geodesic_damping = as_dbl();
+  else if (key == "optim.res.geodesic_oos_guard") cfg.optim.res.geodesic_oos_guard = as_bool();
+  else if (key == "optim.res.adaptive_fs_tr") cfg.optim.res.adaptive_fs_tr = as_bool();
+  else if (key == "optim.res.adaptive_fs_nc_min") cfg.optim.res.adaptive_fs_nc_min = as_dbl();
+  else if (key == "optim.res.adaptive_fs_nc_max") cfg.optim.res.adaptive_fs_nc_max = as_dbl();
+  else if (key == "optim.res.adaptive_fs_target_defect") cfg.optim.res.adaptive_fs_target_defect = as_dbl();
+  else if (key == "optim.res.adaptive_fs_min_ess") cfg.optim.res.adaptive_fs_min_ess = as_dbl();
+  else if (key == "optim.res.adaptive_fs_grow") cfg.optim.res.adaptive_fs_grow = as_dbl();
+  else if (key == "optim.res.adaptive_fs_shrink") cfg.optim.res.adaptive_fs_shrink = as_dbl();
+  else if (key == "optim.res.geodesic_guard") {
+    const bool en = as_bool();
+    cfg.optim.res.geodesic_guard.min_ess = en ? 0.85 : 0.0;
+    cfg.optim.res.geodesic_guard.max_defect = en ? 0.5 : 0.0;
+  }
+  else if (key == "optim.res.ring_decay") cfg.optim.res.ring_decay = as_dbl();
+  else if (key == "optim.res.ring_geodesic_sigma_fs") cfg.optim.res.ring_geodesic_sigma_fs = as_dbl();
+  else if (key == "optim.res.ring_reset_fs_norm") cfg.optim.res.ring_reset_fs_norm = as_dbl();
+  else if (key == "optim.res.ring_vram_budget_gib") cfg.optim.res.ring_vram_budget_gib = as_dbl();
   else if (key == "optim.adam_ekspring.b1") cfg.optim.adam_ekspring.b1 = as_dbl();
   else if (key == "optim.adam_ekspring.b2") cfg.optim.adam_ekspring.b2 = as_dbl();
   else if (key == "optim.adam_ekspring.eps_rel") cfg.optim.adam_ekspring.eps_rel = as_dbl();
@@ -2649,6 +2911,7 @@ std::string FermiNetConfig::to_json() const {
     << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
     << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
     << ", \"ema_decay\": " << optim.ema_decay
+    << ", \"ema_start_step\": " << optim.ema_start_step
     << ", \"spin_energy\": " << optim.spin_energy
     << ", \"restore_warmup_steps\": " << optim.restore_warmup_steps
     << ", \"init_warmup_steps\": " << optim.init_warmup_steps
@@ -2688,6 +2951,8 @@ std::string FermiNetConfig::to_json() const {
     << ", \"disjoint_grad\": " << (optim.kspring.disjoint_grad ? "true" : "false")
     << ", \"rnc_order\": " << optim.kspring.rnc.order << "},\n";
   o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
+    << ", \"subsample_mode\": "
+    << json_escape(optim.ekspring.subsample_mode == SubsampleMode::Contiguous ? "contiguous" : "jittered_stratified")
     << ", \"alpha\": " << optim.ekspring.alpha.alpha
     << ", \"damping\": " << optim.ekspring.damping.damping
     << ", \"min_damping\": " << optim.ekspring.damping.damping_min
@@ -2728,9 +2993,98 @@ std::string FermiNetConfig::to_json() const {
     << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min
     << ", \"norm_constraint_anneal_steps\": " << optim.ekspring.norm_anneal.anneal_steps
     << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
+    << ", \"geodesic_max_ratio\": " << optim.ekspring.geodesic_max_ratio
+    << ", \"geodesic_warmup_steps\": " << optim.ekspring.geodesic_warmup_steps
+    << ", \"geodesic_full_batch_vjp\": " << (optim.ekspring.geodesic_full_batch_vjp ? "true" : "false")
+    << ", \"geodesic_vjp_batch_size\": " << optim.ekspring.geodesic_vjp_batch_size
+    << ", \"geodesic_self_curvature\": " << (optim.ekspring.geodesic_self_curvature ? "true" : "false")
+    << ", \"geodesic_compare_tangent\": " << (optim.ekspring.geodesic_compare_tangent ? "true" : "false")
+    << ", \"geodesic_min_fs_norm\": " << optim.ekspring.geodesic_min_fs_norm
+    << ", \"geodesic_clip_mad\": " << optim.ekspring.geodesic_clip_mad
+    << ", \"geodesic_damping\": " << optim.ekspring.geodesic_damping
+    << ", \"geodesic_oos_guard\": " << (optim.ekspring.geodesic_oos_guard ? "true" : "false")
+    << ", \"adaptive_fs_tr\": " << (optim.ekspring.adaptive_fs_tr ? "true" : "false")
+    << ", \"adaptive_fs_nc_min\": " << optim.ekspring.adaptive_fs_nc_min
+    << ", \"adaptive_fs_nc_max\": " << optim.ekspring.adaptive_fs_nc_max
+    << ", \"adaptive_fs_target_defect\": " << optim.ekspring.adaptive_fs_target_defect
+    << ", \"adaptive_fs_min_ess\": " << optim.ekspring.adaptive_fs_min_ess
+    << ", \"adaptive_fs_grow\": " << optim.ekspring.adaptive_fs_grow
+    << ", \"adaptive_fs_shrink\": " << optim.ekspring.adaptive_fs_shrink
     << ", \"geodesic_guard\": "
     << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
-         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false") << "},\n";
+         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false")
+    << ", \"centered_marginal_kfac\": " << (optim.ekspring.centered_marginal_kfac ? "true" : "false")
+    << ", \"ring_slots\": " << optim.ekspring.ring_slots
+    << ", \"ring_decay\": " << optim.ekspring.ring_decay
+    << ", \"ring_geodesic_sigma_fs\": " << optim.ekspring.ring_geodesic_sigma_fs
+    << ", \"ring_reset_fs_norm\": " << optim.ekspring.ring_reset_fs_norm
+    << ", \"ring_vram_budget_gib\": " << optim.ekspring.ring_vram_budget_gib << "},\n";
+  o << "    \"res\": {\"k\": " << optim.res.rnc_order
+    << ", \"r\": " << optim.res.subsample_size
+    << ", \"h\": " << optim.res.ring_slots
+    << ", \"ck_ekfac\": " << (optim.res.ck_ekfac ? "true" : "false")
+    << ", \"subsample_mode\": "
+    << json_escape(optim.res.subsample_mode == SubsampleMode::Contiguous ? "contiguous" : "jittered_stratified")
+    << ", \"alpha\": " << optim.res.alpha.alpha
+    << ", \"damping\": " << optim.res.damping.damping
+    << ", \"min_damping\": " << optim.res.damping.damping_min
+    << ", \"damping_mode\": " << json_escape(damping_mode_str(optim.res.damping.mode))
+    << ", \"damping_decay\": " << optim.res.damping.damping_decay
+    << ", \"damping_delay\": " << optim.res.damping.damping_delay
+    << ", \"l2_reg\": " << optim.res.l2_reg
+    << ", \"use_ekfac\": " << (optim.res.use_ekfac ? "true" : "false")
+    << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.res.ekfac_mode))
+    << ", \"use_pi_damping\": " << (optim.res.use_pi_damping ? "true" : "false")
+    << ", \"cov_ema_decay\": " << optim.res.cov_ema_decay
+    << ", \"ekfac_ema_decay\": " << optim.res.ekfac_ema_decay
+    << ", \"eig_update_every\": " << optim.res.eig_update_every
+    << ", \"cov_update_every\": " << optim.res.cov_update_every
+    << ", \"cov_warmup_steps\": " << optim.res.cov_warmup_steps
+    << ", \"momentum\": " << optim.res.momentum.mu
+    << ", \"momentum_init\": " << optim.res.momentum.mu_init
+    << ", \"momentum_warmup\": " << optim.res.momentum.warmup_steps
+    << ", \"momentum_gain_mode\": "
+    << json_escape(optim.res.momentum_gain_mode == MomentumGainMode::UnitEma
+                       ? "unit_ema"
+                       : (optim.res.momentum_gain_mode == MomentumGainMode::Calibrated
+                              ? "calibrated"
+                              : "ema"))
+    << ", \"constrain_momentum\": " << (optim.res.constrain_momentum ? "true" : "false")
+    << ", \"anti_windup_factor\": " << optim.res.anti_windup_factor
+    << ", \"disjoint_grad\": " << (optim.res.disjoint_grad ? "true" : "false")
+    << ", \"norm_constraint\": " << optim.res.norm_anneal.nc_init
+    << ", \"norm_constraint_min\": " << optim.res.norm_anneal.nc_min
+    << ", \"norm_constraint_anneal_steps\": " << optim.res.norm_anneal.anneal_steps
+    << ", \"use_oos_trust_region\": " << (optim.res.use_oos_trust_region ? "true" : "false")
+    << ", \"oos_subsample_size\": " << optim.res.oos_subsample_size
+    << ", \"oos_fs_scale\": " << optim.res.oos_fs_scale
+    << ", \"geodesic_max_ratio\": " << optim.res.geodesic_max_ratio
+    << ", \"geodesic_warmup_steps\": " << optim.res.geodesic_warmup_steps
+    << ", \"geodesic_full_batch_vjp\": " << (optim.res.geodesic_full_batch_vjp ? "true" : "false")
+    << ", \"geodesic_vjp_batch_size\": " << optim.res.geodesic_vjp_batch_size
+    << ", \"geodesic_self_curvature\": " << (optim.res.geodesic_self_curvature ? "true" : "false")
+    << ", \"geodesic_compare_tangent\": " << (optim.res.geodesic_compare_tangent ? "true" : "false")
+    << ", \"geodesic_min_fs_norm\": " << optim.res.geodesic_min_fs_norm
+    << ", \"geodesic_clip_mad\": " << optim.res.geodesic_clip_mad
+    << ", \"geodesic_damping\": " << optim.res.geodesic_damping
+    << ", \"geodesic_oos_guard\": " << (optim.res.geodesic_oos_guard ? "true" : "false")
+    << ", \"adaptive_fs_tr\": " << (optim.res.adaptive_fs_tr ? "true" : "false")
+    << ", \"adaptive_fs_nc_min\": " << optim.res.adaptive_fs_nc_min
+    << ", \"adaptive_fs_nc_max\": " << optim.res.adaptive_fs_nc_max
+    << ", \"adaptive_fs_target_defect\": " << optim.res.adaptive_fs_target_defect
+    << ", \"adaptive_fs_min_ess\": " << optim.res.adaptive_fs_min_ess
+    << ", \"adaptive_fs_grow\": " << optim.res.adaptive_fs_grow
+    << ", \"adaptive_fs_shrink\": " << optim.res.adaptive_fs_shrink
+    << ", \"geodesic_guard\": "
+    << ((optim.res.geodesic_guard.min_ess > 0.0 ||
+         optim.res.geodesic_guard.max_defect > 0.0) ? "true" : "false")
+    << ", \"ring_decay\": " << optim.res.ring_decay
+    << ", \"ring_geodesic_sigma_fs\": " << optim.res.ring_geodesic_sigma_fs
+    << ", \"ring_reset_fs_norm\": " << optim.res.ring_reset_fs_norm
+    << ", \"ring_vram_budget_gib\": " << optim.res.ring_vram_budget_gib
+    << ", \"weight_decay\": " << optim.res.weight_decay
+    << ", \"weight_decay_mode\": " << json_escape(wd_mode_str(optim.res.weight_decay_mode))
+    << ", \"mean_score_weight\": " << optim.res.mean_score_weight << "},\n";
   o << "    \"adam_ekspring\": {\"b1\": " << optim.adam_ekspring.b1
     << ", \"b2\": " << optim.adam_ekspring.b2
     << ", \"eps_rel\": " << optim.adam_ekspring.eps_rel
@@ -3268,6 +3622,64 @@ void apply_kspring_preset(FermiNetConfig& cfg) {
 
 void apply_ekspring_preset(FermiNetConfig& cfg) {
   cfg.optim.optimizer = "ekspring";
+  cfg.sync_subconfigs();
+}
+
+void apply_res_preset(FermiNetConfig& cfg,
+                      std::size_t ring_slots,
+                      std::size_t subsample_size,
+                      int rnc_order,
+                      bool ck_ekfac) {
+  cfg.optim.optimizer = "res";
+  cfg.optim.clip_local_energy = 5.0;
+  cfg.optim.clip_median = false;
+  cfg.optim.center_at_clip = true;
+  cfg.optim.ema_decay = 0.0;
+  cfg.optim.ema_start_step = -1;
+  cfg.optim.robust = RobustOptConfig{};
+  cfg.optim.round2 = Round2OptConfig{};
+  cfg.optim.lifecycle = LifecycleOptConfig{};
+  cfg.mcmc.steps = 5;
+
+  ResConfig rc{};
+  rc.rnc_order = rnc_order;
+  rc.subsample_size = subsample_size;
+  rc.ring_slots = ring_slots;
+  rc.ck_ekfac = ck_ekfac;
+  rc.subsample_mode = SubsampleMode::Contiguous;
+  rc.ekfac_mode = EkfacMode::Raw;
+  rc.use_pi_damping = true;
+  rc.cov_update_every = 5;
+  rc.eig_update_every = 0;  // auto: 25 when H == 1, 500 when H > 1
+  rc.cov_warmup_steps = 50;
+  rc.ring_decay = 0.95;
+  rc.ring_geodesic_sigma_fs = 0.10;
+  rc.ring_reset_fs_norm = 0.0;
+  rc.ring_vram_budget_gib = 6.0;
+  rc.momentum_gain_mode = MomentumGainMode::UnitEma;
+  rc.momentum = {0.92, 0.0, 200};
+  rc.alpha = {0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
+  rc.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+  rc.use_oos_trust_region = true;
+  rc.oos_fs_scale = 2.2;
+  if (ring_slots > 1) {
+    // Validated RES (H > 1, e.g. H = 16) deep-ring recipe:
+    cfg.optim.lr = {0.012, 1.0, 100000.0};
+    rc.damping = {1.0e-4, DampingMode::Adaptive, 5.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
+  } else {
+    // Validated RES (H = 1) universal fast recipe:
+    cfg.optim.lr = {0.05, 1.0, 100000.0};
+    rc.damping = {1.0e-3, DampingMode::Adaptive, 5.0e-4, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+  }
+  cfg.optim.res = rc;
+  cfg.sync_subconfigs();
+}
+
+void apply_ekspring_p1_preset(FermiNetConfig& cfg) {
+  // Compatibility alias pointing to RES (H = 16, r = 128, K = 2, CK-EKFAC) + immediate FP64 EMA:
+  apply_res_preset(cfg, /*ring_slots=*/16, /*subsample_size=*/128, /*rnc_order=*/2, /*ck_ekfac=*/true);
+  cfg.optim.ema_decay = 0.999;
+  cfg.optim.ema_start_step = 0;
   cfg.sync_subconfigs();
 }
 

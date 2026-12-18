@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -272,6 +273,18 @@ class GpuKfacOptimizer {
                   const std::vector<GpuKfacBlockInput<T>>& block_inputs,
                   double cov_ema_decay);
 
+  /// Toggle exact Centered Kronecker-Marginal EKFAC (`CK-EKFAC`) mode on GPU:
+  /// sets descriptor `scale = 1.0`, extracts `(s_a * s_g) / tr(C_A)`, and computes centered
+  /// minimum-trace pi-damping (`pi_c = sqrt(d_g / d_a)` with `1 / tr(C_A)` normalization).
+  void set_centered_marginal_mode(CudaContext& ctx, bool enabled);
+  bool centered_marginal_mode() const noexcept { return centered_marginal_mode_; }
+
+  /// Update `(d_ema_a, d_ema_g, d_ema_diag)` directly from raw subsample scores `d_O_sub_r_x_p`
+  /// using exact Bessel-corrected centering `A_{m,j} = (O_{m,j} - O_mean_j) / sqrt(max(r - 1, 1))`.
+  void update_ema_from_centered_scores(CudaContext& ctx,
+                                       ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                       double cov_ema_decay);
+
   /// Update curvature inverses explicitly (useful for inspection / testing).
   void update_inverses(CudaContext& ctx, double identity_weight);
 
@@ -475,6 +488,7 @@ class GpuKfacOptimizer {
   bool inverses_ready_ = false;
   bool eigenbases_ready_ = false;
   bool has_centered_diag_ = false;
+  bool centered_marginal_mode_ = false;
   double last_identity_weight_ = 1.0e-3;
 
   std::vector<BlockStateGpu> states_;
@@ -784,6 +798,7 @@ class GpuSpringOptimizer {
   // Optional CS-LM-TR dynamic overrides (`<= 0` = disabled):
   double damping_override_ = -1.0;
   double nc_override_ = -1.0;
+  double adaptive_nc_ = -1.0;  ///< Unified manifold-defect adaptive FS trust-region radius (`<0` = init)
 };
 
 /// GPU 1-step cubic Newton-Schulz constant-Frobenius-norm sphere-tangent isotropy target
@@ -878,15 +893,26 @@ template <typename T = float>
 using GpuLogPsiMultiParamsFn = std::function<void(
     CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_log_abs_list)>;
 
+/// Optional weighted reverse-mode VJP callback computing `d_grad_out = sum_b d_weights[b] * nabla log|psi(R_b)|`
+/// at current parameters `theta_t` over `geo_vjp_walkers` walkers (zero `[B, P]` allocation).
+template <typename T = float>
+using GpuWeightedGradFn =
+    std::function<void(CudaContext& ctx, const T* d_weights, T* d_grad_out)>;
+
 /// Optional performance hooks for `GpuEkSpringOptimizer<T>::step_from_subsample` (all optional;
 /// default-constructed struct reproduces exact standard behavior).
 template <typename T = float>
 struct EkSpringStepHooks {
   DeviceMatrixView<T> reusable_subsample_scores{};
   const T* d_log_abs_sub0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `r` subsample walkers
+  const T* d_log_abs_oos0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `r_oos` disjoint OOS walkers
   const T* d_sub_local_energy = nullptr;    ///< Optional raw local energies `[r]` for subsample PS-Clip
   GpuLogPsiMultiParamsFn<T> oos_multi_fn{}; ///< Optional 2-pt batched OOS FD callback
-  GpuLogPsiMultiParamsFn<T> sub_multi_fn{}; ///< Optional 4-pt batched geodesic FD callback
+  GpuLogPsiMultiParamsFn<T> sub_multi_fn{}; ///< Optional batched subsample `log|psi|` callback
+  std::size_t geo_vjp_walkers = 0;          ///< Number of walkers `B_geo` for full-batch VJP geodesic force
+  const T* d_log_abs_geo0 = nullptr;        ///< Precomputed `log|psi|(theta_t)` on `B_geo` walkers (2-pt self FD)
+  GpuLogPsiMultiParamsFn<T> geo_vjp_multi_fn{}; ///< Batched `B_geo`-walker FD forward callback
+  GpuWeightedGradFn<T> geo_vjp_grad_fn{};       ///< `B_geo`-walker weighted VJP callback (`g_geo`)
 };
 
 /// 100% VRAM-resident Whitened Predictive-Residual `EK-SPRING v2` optimizer (`T = float` & `double`):
@@ -1088,6 +1114,9 @@ class GpuEkSpringOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
+  void flush_ring() noexcept;
+  std::size_t effective_ring_slots() const noexcept { return eff_ring_slots_; }
+  std::size_t ring_count() const noexcept { return ring_len_; }
   void reset_velocity(CudaContext& ctx);
   T* d_velocity() noexcept { return d_velocity_.data(); }
   T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
@@ -1097,6 +1126,11 @@ class GpuEkSpringOptimizer {
   void warmup_curvature(CudaContext& ctx,
                         const std::vector<GpuKfacBlockInput<T>>& kfac_inputs,
                         bool refresh_eigenbases);
+
+  /// Frozen-parameter curvature EMA warmup directly from raw subsample scores (`CK-EKFAC` mode).
+  void warmup_curvature_from_scores(CudaContext& ctx,
+                                    ConstDeviceMatrixView<T> d_O_sub_r_x_p,
+                                    bool refresh_eigenbases);
 
   /// Universal Progressive Fubini-Study-Matched `Adam-EK-SPRING` step (`optim.optimizer = "adam_ekspring"`):
   /// automatically blends from exact EK-SPRING v2 Kaczmarz natural gradient in early high-SNR descent
@@ -1170,6 +1204,9 @@ class GpuEkSpringOptimizer {
     if (cfg_.round2.snr_trust_region) {
       auto r2s = r2_state_;
       return eval_snr_trust_region_nc_host(step_, base, cfg_.round2, r2s);
+    }
+    if (cfg_.adaptive_fs_tr && adaptive_nc_ > 0.0 && std::isfinite(adaptive_nc_)) {
+      return adaptive_nc_;
     }
     return base;
   }
@@ -1245,10 +1282,27 @@ class GpuEkSpringOptimizer {
   DeviceBuffer<double> d_scalars_;
   DeviceBuffer<int> d_info_;
 
-  // Persistent `[r, r]` FP64 SPD factorization buffers (zero per-step `cudaMalloc`/`cudaFree`!):
+  // Persistent `[R, R]` FP64 SPD factorization buffers (zero per-step `cudaMalloc`/`cudaFree`!):
   DeviceBuffer<double> d_gw_sym_;
   DeviceBuffer<double> d_gw_factor_;
   DeviceBuffer<double> d_gw_eigs_;
+
+  // Multi-step whitened geodesic ring buffer (BF16 `__nv_bfloat16` bits for `T=float`, FP64 for `T=double`):
+  using RingElemT = std::conditional_t<std::is_same_v<T, float>, std::uint16_t, double>;
+  DeviceBuffer<RingElemT> d_ring_A_;          ///< `[K * r, ring_ld_]` row-major contiguous ring
+  DeviceBuffer<double> d_ring_G_raw_;         ///< `[K * r, K * r]` persistent raw FP64 Gram
+  DeviceBuffer<double> d_ring_m_diag_ref_;    ///< `[P]` FP64 baseline `m_diag` snapshot at ring flush/init
+  bool ring_m_diag_ref_valid_ = false;
+  std::size_t ring_len_ = 0;
+  std::size_t ring_next_slot_ = 0;
+  std::size_t ring_r_ = 0;
+  std::size_t ring_P_ = 0;
+  std::size_t ring_ld_ = 0;
+  std::size_t eff_ring_slots_ = 1;
+  bool ring_packed_ = false;
+  double ring_last_id_w_ = -1.0;
+  double last_step_fs_norm_ = 0.0;
+  std::vector<double> ring_step_fs_sq_;
 
   // Universal Progressive FS-Matched Adam-EK-SPRING state (`optim.optimizer = "adam_ekspring"`):
   std::int64_t prog_adam_step_ = 0;
@@ -1265,6 +1319,7 @@ class GpuEkSpringOptimizer {
   // Optional CS-LM-TR dynamic overrides (`<= 0` = disabled):
   double damping_override_ = -1.0;
   double nc_override_ = -1.0;
+  double adaptive_nc_ = -1.0;  ///< Unified manifold-defect adaptive FS trust-region radius (`<0` = init)
 
   // Round-2 #R1 sliding-window history-QGT ring buffer (unwhitened centered eigenbasis projections):
   DeviceBuffer<T> d_hist_U_;

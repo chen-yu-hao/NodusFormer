@@ -2417,6 +2417,1883 @@ void test_ekspring_det_weights_controls_gpu(CudaContext& ctx) {
               err64, err32);
 }
 
+void test_ekspring_p1_centered_ring_gpu(CudaContext& ctx) {
+  // Mixed block layout with P > 512 covering DenseKronecker (+bias), QmcBlockedDense,
+  // ScaleShiftDiagonal, Diagonal, and uncovered params:
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  {
+    ParamBlockMeta b;
+    b.name = "dense_p1";
+    b.kfac_type = ParamBlockType::DenseKronecker;
+    b.offset = off;
+    b.in_dim = 24;
+    b.out_dim = 16;
+    b.size = 400;
+    b.has_bias = true;
+    b.bias_offset = off + 384;
+    b.shape = {24, 16};
+    blocks.push_back(b);
+    off += 400;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "qmc_p1";
+    b.kfac_type = ParamBlockType::QmcBlockedDense;
+    b.offset = off;
+    b.in_dim = 3;
+    b.out_dim = 12;  // 3 * n_orb (n_orb = 4)
+    b.repeat_count = 2;
+    b.size = 72;
+    b.shape = {3, 3, 2, 4};
+    blocks.push_back(b);
+    off += 72;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "scale_p1";
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.offset = off;
+    b.size = 24;
+    blocks.push_back(b);
+    off += 24;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "diag_p1";
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.offset = off;
+    b.size = 20;
+    blocks.push_back(b);
+    off += 20;
+  }
+  const std::size_t P = off + 12;  // 528 (> 512)
+  const std::size_t r = 24;
+  const std::size_t B = 96;
+  const int n_steps = 14;
+
+  EkSpringConfig cfg;
+  cfg.centered_marginal_kfac = true;
+  cfg.ekfac_mode = EkfacMode::Raw;
+  cfg.use_pi_damping = true;
+  cfg.cov_update_every = 2;
+  cfg.eig_update_every = 8;
+  cfg.cov_warmup_steps = 2;
+  cfg.ring_slots = 4;
+  cfg.ring_decay = 0.95;
+  cfg.ring_geodesic_sigma_fs = 0.10;
+  cfg.ring_vram_budget_gib = 6.0;
+  cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+  cfg.momentum = {0.92, 0.0, 6};
+  cfg.alpha = {0.20, AlphaScheduleMode::Fixed, 0.20, 1.0, 10000.0};
+  cfg.damping = {1.0e-4, DampingMode::Adaptive, 5.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
+  cfg.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+  cfg.lr = {0.012, 1.0, 100000.0};
+  cfg.use_oos_trust_region = false;
+  cfg.use_geodesic = false;
+
+  core::PCG64 rng(777888999ULL);
+  std::vector<double> init_p(P, 0.0);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.25);
+
+  std::vector<core::Tensor<double>> Os(n_steps);
+  std::vector<std::vector<double>> gs(n_steps, std::vector<double>(P, 0.0));
+  for (int s = 0; s < n_steps; ++s) {
+    Os[s] = core::Tensor<double>({r, P}, false);
+    rng.fill_normal(Os[s].data(), Os[s].size(), 0.0, 0.35);
+    // Inject large non-zero column mean to prove CK-EKFAC centering on GPU:
+    for (std::size_t j = 0; j < P; ++j) {
+      const double shift = 3.0 * std::sin(0.1 * static_cast<double>(j + s));
+      for (std::size_t i = 0; i < r; ++i) Os[s](i, j) += shift;
+    }
+    rng.fill_normal(gs[s].data(), P, 0.0, 0.15);
+  }
+
+  // CPU FP64 reference:
+  std::vector<double> p_cpu = init_p;
+  EkSpringOptimizer cpu_opt(cfg, blocks, P, p_cpu.data());
+  std::vector<OptimizerStepStats> cpu_stats(n_steps);
+  for (int s = 0; s < n_steps; ++s) {
+    cpu_stats[s] = cpu_opt.step_from_subsample(
+        p_cpu.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false, -10.0, 0.8 + 0.03 * s);
+    REQUIRE_TRUE(!cpu_stats[s].nan_rolled_back && std::isfinite(cpu_stats[s].step_norm),
+                 "CPU P-I step finite");
+  }
+
+  // GPU FP64 Path 2A (packed slabs) & Path 2B (reusable_subsample_scores) exact parity:
+  auto run_gpu_f64 = [&](bool use_path2b) -> std::vector<double> {
+    DeviceBuffer<double> d_p;
+    d_p.upload(init_p.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> gpu_opt(cfg, blocks, P, &ctx, d_p.data());
+    REQUIRE_TRUE(gpu_opt.effective_ring_slots() == 4, "GPU FP64 ring slots == 4");
+    DeviceBuffer<double> d_g(P), d_O(r * P);
+    for (int s = 0; s < n_steps; ++s) {
+      d_g.upload(gs[s].data(), P, ctx.stream());
+      d_O.upload(Os[s].data(), r * P, ctx.stream());
+      EkSpringStepHooks<double> hooks{};
+      if (use_path2b) hooks.reusable_subsample_scores = d_O.matrix_view(r, P);
+      const auto st = gpu_opt.step_from_subsample(
+          ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8 + 0.03 * s,
+          false, {}, 0, {}, {}, hooks);
+      REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm), "GPU FP64 P-I step finite");
+      REQUIRE_TRUE(std::abs(st.step_norm - cpu_stats[s].step_norm) < 1.0e-11,
+                   "GPU FP64 P-I step_norm parity < 1e-11");
+    }
+    return download_as_f64(ctx, d_p);
+  };
+  const auto p_gpu_2a = run_gpu_f64(false);
+  const auto p_gpu_2b = run_gpu_f64(true);
+  const double err_2a = max_abs_diff(p_gpu_2a.data(), p_cpu.data(), P);
+  const double err_2b = max_abs_diff(p_gpu_2b.data(), p_cpu.data(), P);
+  REQUIRE_TRUE(err_2a < 1.0e-11, "GPU FP64 Path 2A P-I param parity < 1e-11");
+  REQUIRE_TRUE(err_2b < 1.0e-11, "GPU FP64 Path 2B P-I param parity < 1e-11");
+
+  // GPU FP32 (BF16 Tensor Core Geodesic Ring) tracking + warmup_curvature_from_scores + NaN rollback:
+  {
+    const auto init_p_f = to_vec_T<float>(init_p);
+    DeviceBuffer<float> d_p;
+    d_p.upload(init_p_f.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<float> gpu_opt_f(cfg, blocks, P, &ctx, d_p.data());
+    REQUIRE_TRUE(gpu_opt_f.effective_ring_slots() == 4, "GPU FP32 BF16 ring slots == 4");
+    DeviceBuffer<float> d_g(P), d_O(r * P);
+    for (int s = 0; s < n_steps; ++s) {
+      const auto g_f = to_vec_T<float>(gs[s]);
+      std::vector<float> o_f(r * P);
+      for (std::size_t i = 0; i < r * P; ++i) o_f[i] = static_cast<float>(Os[s].data()[i]);
+      d_g.upload(g_f.data(), P, ctx.stream());
+      d_O.upload(o_f.data(), r * P, ctx.stream());
+      const auto st = gpu_opt_f.step_from_subsample(
+          ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8 + 0.03 * s);
+      REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm), "GPU FP32 BF16 ring step finite");
+    }
+    const auto p_gpu_f = download_as_f64(ctx, d_p);
+    const double rel_f32 = max_rel_or_abs_diff(p_gpu_f.data(), p_cpu.data(), P);
+    REQUIRE_TRUE(rel_f32 < 5.0e-3, "GPU FP32 BF16 ring tracks CPU FP64 within 5e-3");
+
+    // NaN rollback leaves parameters unchanged and flushes ring safely:
+    std::vector<float> g_nan(P, 0.0f);
+    g_nan[0] = std::numeric_limits<float>::quiet_NaN();
+    d_g.upload(g_nan.data(), P, ctx.stream());
+    const auto st_nan = gpu_opt_f.step_from_subsample(
+        ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8);
+    const auto p_after_nan = download_as_f64(ctx, d_p);
+    REQUIRE_TRUE(st_nan.nan_rolled_back && max_abs_diff(p_after_nan.data(), p_gpu_f.data(), P) == 0.0,
+                 "GPU FP32 P-I NaN rollback preserves params");
+
+    // `warmup_curvature_from_scores` refreshes eigenbases cleanly without advancing step_count:
+    const std::int64_t step_before = gpu_opt_f.step_count();
+    gpu_opt_f.warmup_curvature_from_scores(ctx, d_O.matrix_view(r, P), true);
+    REQUIRE_TRUE(gpu_opt_f.step_count() == step_before && gpu_opt_f.curvature().eigenbases_ready(),
+                 "GPU warmup_curvature_from_scores updates eigenbases without advancing step");
+    std::printf("  [EK-SPRING P-I CK-EKFAC + Ring] FP64 Path2A=%.2e Path2B=%.2e | FP32-BF16 rel=%.2e OK\n",
+                err_2a, err_2b, rel_f32);
+  }
+
+  // GPU FP64 Path 2A geodesic acceleration + ring guard parity (`ring_place_geo_rhs_f64_kernel`,
+  // `ekspring_ring_backproj_u2_kernel`, packed lift + nonkron scatter, `rho_over_sw * h_w1_ring`):
+  {
+    struct AnalyticQuadraticCurve final : public RncCurveEvaluator {
+      std::size_t r_w;
+      std::size_t P_w;
+      AnalyticQuadraticCurve(std::size_t rr, std::size_t pp) : r_w(rr), P_w(pp) {}
+      std::size_t num_walkers() const noexcept override { return r_w; }
+      std::size_t num_params() const noexcept override { return P_w; }
+      bool is_complex() const noexcept override { return false; }
+      void eval_log_psi(const double* th, double* re_out, double*) const override {
+        double n2 = 0.0;
+        for (std::size_t j = 0; j < P_w; ++j) n2 += th[j] * th[j];
+        for (std::size_t i = 0; i < r_w; ++i) {
+          re_out[i] = 0.005 * static_cast<double>(i + 1) * n2;
+        }
+      }
+      void eval_d2_log_psi(const double*, const double* v1, const double* v2, double* f2_re,
+                           double*) const override {
+        double dot = 0.0;
+        for (std::size_t j = 0; j < P_w; ++j) dot += v1[j] * v2[j];
+        for (std::size_t i = 0; i < r_w; ++i) {
+          f2_re[i] = 0.01 * static_cast<double>(i + 1) * dot;
+        }
+      }
+      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
+                                 double*) const override {
+        std::fill(f3_re, f3_re + r_w, 0.0);
+      }
+      void eval_weighted_hvp(const double*, const double*, const double*, const double*,
+                             double* out) const override {
+        std::fill(out, out + P_w, 0.0);
+      }
+    };
+
+    EkSpringConfig geo_cfg = cfg;
+    geo_cfg.use_geodesic = true;
+    geo_cfg.geodesic_warmup_steps = 1;
+    geo_cfg.geodesic_guard.min_ess = 0.5;
+    geo_cfg.geodesic_guard.max_defect = 50.0;  // evaluates defect & accepts geodesic accel
+
+    AnalyticQuadraticCurve cpu_curve(r, P);
+    std::vector<double> p_geo_cpu = init_p;
+    EkSpringOptimizer cpu_geo(geo_cfg, blocks, P, p_geo_cpu.data());
+
+    DeviceBuffer<double> d_p_geo;
+    d_p_geo.upload(init_p.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> gpu_geo(geo_cfg, blocks, P, &ctx, d_p_geo.data());
+    DeviceBuffer<double> d_g(P), d_O(r * P);
+
+    EkSpringStepHooks<double> ghooks{};
+    ghooks.sub_multi_fn = [P, r](CudaContext& c, std::size_t npts,
+                                 const double* const* p_list, double* const* lp_list) {
+      std::vector<double> hp(P), hlp(r);
+      for (std::size_t k = 0; k < npts; ++k) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), p_list[k], P * sizeof(double),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double n2 = 0.0;
+        for (std::size_t j = 0; j < P; ++j) n2 += hp[j] * hp[j];
+        for (std::size_t i = 0; i < r; ++i) hlp[i] = 0.005 * static_cast<double>(i + 1) * n2;
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(lp_list[k], hlp.data(), r * sizeof(double),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+
+    double max_def_err = 0.0;
+    int geo_accepted = 0;
+    for (int s = 0; s < 8; ++s) {
+      d_g.upload(gs[s].data(), P, ctx.stream());
+      d_O.upload(Os[s].data(), r * P, ctx.stream());
+      const auto st_c = cpu_geo.step_from_subsample(
+          p_geo_cpu.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false, -10.0,
+          0.8 + 0.03 * s, nullptr, nullptr, &cpu_curve);
+      const auto st_g = gpu_geo.step_from_subsample(
+          ctx, d_p_geo.data(), d_g.data(), d_O.matrix_view(r, P), {}, B, -10.0, 0.8 + 0.03 * s,
+          false, {}, 0, {}, {}, ghooks);
+      REQUIRE_TRUE(!st_g.nan_rolled_back && std::isfinite(st_g.step_norm),
+                   "GPU FP64 P-I geodesic+ring step finite");
+      if (s >= 1) {
+        REQUIRE_TRUE(st_g.rnc.accel_scale > 0.0 && st_g.rnc.backtracks == 0,
+                     "GPU P-I geodesic+ring acceleration must activate & pass guard");
+        max_def_err = std::max(max_def_err, std::abs(st_g.rnc.defect - st_c.rnc.defect));
+        ++geo_accepted;
+      }
+    }
+    const auto p_geo_gpu = download_as_f64(ctx, d_p_geo);
+    const double geo_err = max_abs_diff(p_geo_gpu.data(), p_geo_cpu.data(), P);
+    REQUIRE_TRUE(geo_accepted == 7 && geo_err < 1.0e-6 && max_def_err < 1.0e-6,
+                 "GPU FP64 P-I geodesic+ring params & guard defect parity < 1e-6");
+    std::printf("  [EK-SPRING P-I Geodesic+Ring] FP64 param_err=%.2e | defect_err=%.2e OK\n",
+                geo_err, max_def_err);
+  }
+}
+
+void test_res_optimizer_gpu(CudaContext& ctx) {
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  {
+    ParamBlockMeta b;
+    b.name = "dense0";
+    b.kfac_type = ParamBlockType::DenseKronecker;
+    b.offset = off;
+    b.in_dim = 6;
+    b.out_dim = 5;
+    b.size = 35;
+    b.has_bias = true;
+    b.bias_offset = off + 30;
+    b.shape = {6, 5};
+    blocks.push_back(b);
+    off += 35;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "scale0";
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.offset = off;
+    b.size = 8;
+    blocks.push_back(b);
+    off += 8;
+  }
+  const std::size_t P = off;
+  const std::size_t r = 10;
+  const std::size_t H = 4;
+  const std::size_t B = 64;
+
+  // 1. Construct directly from `FermiNetConfig` via `apply_res_preset` (H=4, K=2, CK-EKFAC) & K=1:
+  FermiNetConfig fcfg = presets::make_ch4();
+  presets::apply_res_preset(fcfg, /*ring_slots=*/H, /*subsample_size=*/r, /*rnc_order=*/2,
+                            /*ck_ekfac=*/true);
+  fcfg.optim.res.use_oos_trust_region = false;
+  fcfg.optim.res.cov_warmup_steps = 0;
+  fcfg.optim.res.geodesic_warmup_steps = 7;
+  fcfg.optim.res.geodesic_max_ratio = 100.0;  // unclamped to verify exact GPU 1/sw_cur scaling!
+  fcfg.optim.res.geodesic_guard.min_ess = 0.0;
+  fcfg.optim.res.geodesic_guard.max_defect = 0.0;
+  fcfg.optim.res.ring_geodesic_sigma_fs = 0.0;
+  fcfg.optim.res.ring_decay = 0.85;
+  fcfg.sync_subconfigs();
+  fcfg.validate();
+
+  FermiNetConfig fcfg_k1 = fcfg;
+  fcfg_k1.apply_cli_override("optim.res.K=1");
+  fcfg_k1.validate();
+
+  struct QuadraticCurve final : public RncCurveEvaluator {
+    std::size_t r_w, P_w;
+    QuadraticCurve(std::size_t rr, std::size_t pp) : r_w(rr), P_w(pp) {}
+    std::size_t num_walkers() const noexcept override { return r_w; }
+    std::size_t num_params() const noexcept override { return P_w; }
+    bool is_complex() const noexcept override { return false; }
+    void eval_log_psi(const double* th, double* re_out, double*) const override {
+      double n2 = 0.0;
+      for (std::size_t j = 0; j < P_w; ++j) n2 += th[j] * th[j];
+      for (std::size_t i = 0; i < r_w; ++i) re_out[i] = 0.02 * static_cast<double>(i + 1) * n2;
+    }
+    void eval_d2_log_psi(const double*, const double* v1, const double* v2,
+                         double* f2_re, double*) const override {
+      double dot = 0.0;
+      for (std::size_t j = 0; j < P_w; ++j) dot += v1[j] * v2[j];
+      for (std::size_t i = 0; i < r_w; ++i) f2_re[i] = 0.04 * static_cast<double>(i + 1) * dot;
+    }
+    void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
+                               double*) const override {
+      std::fill(f3_re, f3_re + r_w, 0.0);
+    }
+    void eval_weighted_hvp(const double*, const double*, const double*, const double*,
+                           double* out) const override {
+      std::fill(out, out + P_w, 0.0);
+    }
+  };
+
+  core::PCG64 rng(0x52455347ULL);
+  std::vector<double> init_p(P);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.25);
+
+  std::vector<double> p_cpu_k2 = init_p;
+  EkSpringOptimizer cpu_k2(fcfg.optim.resolved_ekspring_config(), blocks, P, p_cpu_k2.data());
+  QuadraticCurve cpu_curve(r, P);
+
+  DeviceBuffer<double> d_p_k2, d_p_k1;
+  d_p_k2.upload(init_p.data(), P, ctx.stream());
+  d_p_k1.upload(init_p.data(), P, ctx.stream());
+  GpuEkSpringOptimizer<double> gpu_k2(fcfg, blocks, P, &ctx, d_p_k2.data());
+  GpuEkSpringOptimizer<double> gpu_k1(fcfg_k1, blocks, P, &ctx, d_p_k1.data());
+  REQUIRE_TRUE(gpu_k2.config().centered_marginal_kfac && gpu_k2.config().ring_slots == H &&
+                   gpu_k2.config().eig_update_every == 500 && gpu_k2.config().use_geodesic,
+               "GpuEkSpringOptimizer(FermiNetConfig) resolves RES H=4 K=2 config");
+  REQUIRE_TRUE(!gpu_k1.config().use_geodesic, "GpuEkSpringOptimizer(FermiNetConfig) resolves RES K=1");
+
+  EkSpringStepHooks<double> hooks{};
+  hooks.sub_multi_fn = [P, r](CudaContext& c, std::size_t npts,
+                              const double* const* p_list, double* const* lp_list) {
+    std::vector<double> hp(P), hlp(r);
+    for (std::size_t k = 0; k < npts; ++k) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), p_list[k], P * sizeof(double),
+                                          cudaMemcpyDeviceToHost, c.stream()));
+      c.synchronize();
+      double n2 = 0.0;
+      for (std::size_t j = 0; j < P; ++j) n2 += hp[j] * hp[j];
+      for (std::size_t i = 0; i < r; ++i) hlp[i] = 0.02 * static_cast<double>(i + 1) * n2;
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(lp_list[k], hlp.data(), r * sizeof(double),
+                                          cudaMemcpyHostToDevice, c.stream()));
+    }
+  };
+
+  DeviceBuffer<double> d_g(P), d_O(r * P);
+  OptimizerStepStats last_k2_g{}, last_k1_g{};
+  for (int s = 0; s < 8; ++s) {
+    std::vector<double> g(P);
+    core::Tensor<double> O({r, P}, false);
+    rng.fill_normal(g.data(), P, 0.0, 0.2);
+    rng.fill_normal(O.data(), O.size(), 0.0, 0.35);
+    d_g.upload(g.data(), P, ctx.stream());
+    d_O.upload(O.data(), r * P, ctx.stream());
+
+    cpu_k2.step_from_subsample(p_cpu_k2.data(), g.data(), O.matrix_view(), {}, B, false,
+                               -10.0, 0.8 + 0.02 * s, nullptr, nullptr, &cpu_curve);
+    last_k2_g = gpu_k2.step_from_subsample(ctx, d_p_k2.data(), d_g.data(), d_O.matrix_view(r, P),
+                                           {}, B, -10.0, 0.8 + 0.02 * s, false, {}, 0, {}, {}, hooks);
+    last_k1_g = gpu_k1.step_from_subsample(ctx, d_p_k1.data(), d_g.data(), d_O.matrix_view(r, P),
+                                           {}, B, -10.0, 0.8 + 0.02 * s, false, {}, 0, {}, {}, hooks);
+  }
+  const auto p_gpu_k2 = download_as_f64(ctx, d_p_k2);
+  const auto p_gpu_k1 = download_as_f64(ctx, d_p_k1);
+  const double err_cpu_gpu = max_abs_diff(p_gpu_k2.data(), p_cpu_k2.data(), P);
+  const double diff_k2_k1 = max_abs_diff(p_gpu_k2.data(), p_gpu_k1.data(), P);
+  REQUIRE_TRUE(last_k1_g.rnc.accel_scale == 0.0 && last_k1_g.rnc.d2_norm_sq == 0.0,
+               "GPU RES K=1 produces zero geodesic accel");
+  REQUIRE_TRUE(std::abs(last_k2_g.rnc.accel_scale - 1.0) < 1.0e-12,
+               "GPU RES K=2 H=4 unclamped accel_scale == 1.0");
+  REQUIRE_TRUE(diff_k2_k1 > 1.0e-6, "GPU RES K=2 differs non-trivially from K=1");
+  REQUIRE_TRUE(err_cpu_gpu < 1.0e-6, "GPU RES H=4 K=2 matches CPU FP64 exact Ring RNC (< 1e-6)");
+  std::printf("  [RES GPU H=4 K=2 CK-EKFAC] CPU/GPU err=%.2e | ||K2-K1||_inf=%.2e OK\n",
+              err_cpu_gpu, diff_k2_k1);
+}
+
+void test_res_vjp_geodesic_and_adaptive_fs_gpu(CudaContext& ctx) {
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  {
+    ParamBlockMeta b;
+    b.name = "dense_vjp";
+    b.kfac_type = ParamBlockType::DenseKronecker;
+    b.offset = off;
+    b.in_dim = 24;
+    b.out_dim = 16;
+    b.size = 400;
+    b.has_bias = true;
+    b.bias_offset = off + 384;
+    b.shape = {24, 16};
+    blocks.push_back(b);
+    off += 400;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "qmc_vjp";
+    b.kfac_type = ParamBlockType::QmcBlockedDense;
+    b.offset = off;
+    b.in_dim = 3;
+    b.out_dim = 12;
+    b.repeat_count = 2;
+    b.size = 72;
+    b.shape = {3, 3, 2, 4};
+    blocks.push_back(b);
+    off += 72;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "scale_vjp";
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.offset = off;
+    b.size = 24;
+    blocks.push_back(b);
+    off += 24;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "diag_vjp";
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.offset = off;
+    b.size = 20;
+    blocks.push_back(b);
+    off += 20;
+  }
+  const std::size_t P = off + 12;  // 528
+  const std::size_t r = 24;
+  const std::size_t B_geo = 64;
+  const int n_steps = 7;
+
+  core::PCG64 rng(20261217ULL);
+  std::vector<double> init_p(P, 0.0);
+  rng.fill_normal(init_p.data(), P, 0.0, 0.25);
+
+  std::vector<core::Tensor<double>> Os(n_steps);
+  std::vector<std::vector<double>> gs(n_steps, std::vector<double>(P, 0.0));
+  for (int s = 0; s < n_steps; ++s) {
+    Os[s] = core::Tensor<double>({r, P}, false);
+    rng.fill_normal(Os[s].data(), Os[s].size(), 0.0, 0.30);
+    rng.fill_normal(gs[s].data(), P, 0.0, 0.12);
+  }
+
+  // Exact nonlinear quadratic model: `log|psi(R_b; th)| = c_b^T th + 0.5 * a_b * sum_j w_j th_j^2`.
+  std::vector<double> c_mat(B_geo * P, 0.0);
+  std::vector<double> a_vec(B_geo, 0.0);
+  std::vector<double> w_diag(P, 0.0);
+  rng.fill_normal(c_mat.data(), c_mat.size(), 0.0, 0.08);
+  for (std::size_t b = 0; b < B_geo; ++b) {
+    a_vec[b] = 1.5 * (static_cast<double>(b) - 0.5 * static_cast<double>(B_geo - 1)) /
+               static_cast<double>(B_geo);
+  }
+  for (std::size_t j = 0; j < P; ++j) {
+    w_diag[j] = 0.6 + 0.4 * std::sin(0.07 * static_cast<double>(j));
+  }
+
+  struct AnalyticVjpCurve final : public RncCurveEvaluator {
+    std::size_t r_sub, B_g, P_w;
+    const std::vector<double>& c_m;
+    const std::vector<double>& a_v;
+    const std::vector<double>& w_d;
+    AnalyticVjpCurve(std::size_t rs, std::size_t bg, std::size_t pw,
+                     const std::vector<double>& cm, const std::vector<double>& av,
+                     const std::vector<double>& wd)
+        : r_sub(rs), B_g(bg), P_w(pw), c_m(cm), a_v(av), w_d(wd) {}
+    std::size_t num_walkers() const noexcept override { return r_sub; }
+    std::size_t num_params() const noexcept override { return P_w; }
+    bool is_complex() const noexcept override { return false; }
+    void eval_log_psi(const double* th, double* re_out, double*) const override {
+      double q = 0.0;
+      for (std::size_t j = 0; j < P_w; ++j) q += w_d[j] * th[j] * th[j];
+      for (std::size_t b = 0; b < r_sub; ++b) {
+        double lin = 0.0;
+        const double* cb = c_m.data() + b * P_w;
+        for (std::size_t j = 0; j < P_w; ++j) lin += cb[j] * th[j];
+        re_out[b] = lin + 0.5 * a_v[b] * q;
+      }
+    }
+    void eval_d2_log_psi(const double*, const double* v1, const double* v2, double* f2_re,
+                         double*) const override {
+      double d = 0.0;
+      for (std::size_t j = 0; j < P_w; ++j) d += w_d[j] * v1[j] * v2[j];
+      for (std::size_t b = 0; b < r_sub; ++b) f2_re[b] = a_v[b] * d;
+    }
+    bool eval_full_batch_d2_vjp(const double* th, const double* v1, const double* v2,
+                                double /*clip_mad*/, double* g_geo_out) const override {
+      double d = 0.0;
+      for (std::size_t j = 0; j < P_w; ++j) d += w_d[j] * v1[j] * v2[j];
+      double mean_f2 = 0.0;
+      std::vector<double> f2(B_g, 0.0);
+      for (std::size_t b = 0; b < B_g; ++b) {
+        f2[b] = a_v[b] * d;
+        mean_f2 += f2[b];
+      }
+      mean_f2 /= static_cast<double>(B_g);
+      std::fill(g_geo_out, g_geo_out + P_w, 0.0);
+      const double inv_b = 1.0 / static_cast<double>(B_g);
+      for (std::size_t b = 0; b < B_g; ++b) {
+        const double wb = (f2[b] - mean_f2) * inv_b;
+        const double* cb = c_m.data() + b * P_w;
+        const double ab = a_v[b];
+        for (std::size_t j = 0; j < P_w; ++j) {
+          g_geo_out[j] += wb * (cb[j] + ab * w_d[j] * th[j]);
+        }
+      }
+      return true;
+    }
+    void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
+                               double*) const override {
+      std::fill(f3_re, f3_re + r_sub, 0.0);
+    }
+    void eval_weighted_hvp(const double*, const double*, const double*, const double*,
+                           double* out) const override {
+      std::fill(out, out + P_w, 0.0);
+    }
+  };
+
+  auto make_cfg = [&](int rs, bool use_geo, bool self_curv, bool cmp_tan, bool adapt_fs) {
+    EkSpringConfig c;
+    c.centered_marginal_kfac = true;
+    c.ekfac_mode = EkfacMode::Raw;
+    c.use_pi_damping = true;
+    c.cov_update_every = 2;
+    c.eig_update_every = 8;
+    c.cov_warmup_steps = 1;
+    c.ring_slots = rs;
+    c.ring_decay = 0.90;
+    c.ring_geodesic_sigma_fs = 0.12;
+    c.ring_vram_budget_gib = 6.0;
+    c.momentum_gain_mode = MomentumGainMode::UnitEma;
+    c.momentum = {0.85, 0.0, 4};
+    c.alpha = {0.20, AlphaScheduleMode::Fixed, 0.20, 1.0, 10000.0};
+    c.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
+    c.norm_anneal = {5.0e-3, 5.0e-3, 10000};
+    c.lr = {0.04, 1.0, 100000.0};
+    c.use_oos_trust_region = false;
+    c.use_geodesic = use_geo;
+    c.geodesic_full_batch_vjp = true;
+    c.geodesic_self_curvature = self_curv;
+    c.geodesic_compare_tangent = cmp_tan;
+    c.geodesic_clip_mad = 0.0;
+    c.geodesic_min_fs_norm = 0.0;
+    c.geodesic_warmup_steps = self_curv ? 0 : 1;
+    c.geodesic_max_ratio = 100.0;
+    c.geodesic_guard.min_ess = 0.2;
+    c.geodesic_guard.max_defect = 50.0;
+    c.adaptive_fs_tr = adapt_fs;
+    c.adaptive_fs_nc_min = 5.0e-4;
+    c.adaptive_fs_nc_max = 2.0e-2;
+    c.adaptive_fs_target_defect = 0.25;
+    c.adaptive_fs_min_ess = 0.80;
+    c.adaptive_fs_grow = 1.25;
+    c.adaptive_fs_shrink = 0.70;
+    return c;
+  };
+
+  auto make_hooks_f64 = [&](const double* d_p_cur, bool use_path2b,
+                            DeviceMatrixView<double> d_O_reuse,
+                            const double* d_lp0_geo_opt = nullptr) {
+    EkSpringStepHooks<double> h{};
+    if (use_path2b) h.reusable_subsample_scores = d_O_reuse;
+    h.geo_vjp_walkers = B_geo;
+    h.d_log_abs_geo0 = d_lp0_geo_opt;
+    auto eval_lp = [&c_mat, &a_vec, &w_diag, P](CudaContext& c, std::size_t n_w, std::size_t npts,
+                                                const double* const* p_list,
+                                                double* const* lp_list) {
+      std::vector<double> hp(P), hlp(n_w);
+      for (std::size_t k = 0; k < npts; ++k) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), p_list[k], P * sizeof(double),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double q = 0.0;
+        for (std::size_t j = 0; j < P; ++j) q += w_diag[j] * hp[j] * hp[j];
+        for (std::size_t b = 0; b < n_w; ++b) {
+          double lin = 0.0;
+          const double* cb = c_mat.data() + b * P;
+          for (std::size_t j = 0; j < P; ++j) lin += cb[j] * hp[j];
+          hlp[b] = lin + 0.5 * a_vec[b] * q;
+        }
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(lp_list[k], hlp.data(), n_w * sizeof(double),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+    h.sub_multi_fn = [eval_lp, r](CudaContext& c, std::size_t npts, const double* const* pl,
+                                  double* const* lpl) { eval_lp(c, r, npts, pl, lpl); };
+    h.geo_vjp_multi_fn = [eval_lp, B_geo](CudaContext& c, std::size_t npts,
+                                          const double* const* pl, double* const* lpl) {
+      eval_lp(c, B_geo, npts, pl, lpl);
+    };
+    h.geo_vjp_grad_fn = [&c_mat, &a_vec, &w_diag, P, B_geo, d_p_cur](
+                            CudaContext& c, const double* d_w, double* d_g_out) {
+      std::vector<double> hp(P), hw(B_geo), hg(P, 0.0);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_p_cur, P * sizeof(double),
+                                          cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hw.data(), d_w, B_geo * sizeof(double),
+                                          cudaMemcpyDeviceToHost, c.stream()));
+      c.synchronize();
+      for (std::size_t b = 0; b < B_geo; ++b) {
+        const double wb = hw[b];
+        const double* cb = c_mat.data() + b * P;
+        const double ab = a_vec[b];
+        for (std::size_t j = 0; j < P; ++j) {
+          hg[j] += wb * (cb[j] + ab * w_diag[j] * hp[j]);
+        }
+      }
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_g_out, hg.data(), P * sizeof(double),
+                                          cudaMemcpyHostToDevice, c.stream()));
+    };
+    return h;
+  };
+
+  AnalyticVjpCurve cpu_curve(r, B_geo, P, c_mat, a_vec, w_diag);
+
+  // Part A: Exact CPU vs GPU FP64 parity for BOTH `rs=4` & `rs=1`, BOTH Path 2A & 2B,
+  //         AND BOTH `self_curvature=true` (2-pt FD reusing `d_log_abs_geo0`) & `polarized=false`!
+  for (bool self_c : {false, true}) {
+    for (int rs : {4, 1}) {
+      const EkSpringConfig gcfg = make_cfg(rs, true, self_c, false, false);
+      std::vector<double> p_cpu = init_p;
+      EkSpringOptimizer cpu_opt(gcfg, blocks, P, p_cpu.data());
+      std::vector<OptimizerStepStats> st_cpu(n_steps);
+      for (int s = 0; s < n_steps; ++s) {
+        st_cpu[s] = cpu_opt.step_from_subsample(
+            p_cpu.data(), gs[s].data(), Os[s].matrix_view(), {}, B_geo, false, -10.0,
+            0.5 + 0.02 * s, nullptr, nullptr, &cpu_curve);
+      }
+      for (bool path2b : {false, true}) {
+        DeviceBuffer<double> d_p, d_lp0_geo(B_geo);
+        d_p.upload(init_p.data(), P, ctx.stream());
+        GpuEkSpringOptimizer<double> gpu_opt(gcfg, blocks, P, &ctx, d_p.data());
+        DeviceBuffer<double> d_g(P), d_O(r * P);
+        double max_d2_rel = 0.0, max_def_err = 0.0;
+        int n_acc = 0;
+        for (int s = 0; s < n_steps; ++s) {
+          d_g.upload(gs[s].data(), P, ctx.stream());
+          d_O.upload(Os[s].data(), r * P, ctx.stream());
+          // Populate cached `d_lp0_geo` when `self_c == true` to test zero-extra-pass reuse!
+          if (self_c) {
+            const auto hp_cur = download_as_f64(ctx, d_p);
+            std::vector<double> hlp0(B_geo);
+            double q = 0.0;
+            for (std::size_t j = 0; j < P; ++j) q += w_diag[j] * hp_cur[j] * hp_cur[j];
+            for (std::size_t b = 0; b < B_geo; ++b) {
+              double lin = 0.0;
+              const double* cb = c_mat.data() + b * P;
+              for (std::size_t j = 0; j < P; ++j) lin += cb[j] * hp_cur[j];
+              hlp0[b] = lin + 0.5 * a_vec[b] * q;
+            }
+            d_lp0_geo.upload(hlp0.data(), B_geo, ctx.stream());
+          }
+          auto hooks = make_hooks_f64(d_p.data(), path2b, d_O.matrix_view(r, P),
+                                      self_c ? d_lp0_geo.data() : nullptr);
+          const auto st_g = gpu_opt.step_from_subsample(
+              ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B_geo, -10.0, 0.5 + 0.02 * s,
+              false, {}, 0, {}, {}, hooks);
+          REQUIRE_TRUE(!st_g.nan_rolled_back && std::isfinite(st_g.step_norm),
+                       "GPU FP64 VJP geodesic step finite");
+          const bool expect_on = self_c ? (s >= 0) : (s >= 1);
+          if (expect_on) {
+            REQUIRE_TRUE(st_g.rnc.accel_scale > 0.0 && st_g.rnc.d2_norm_sq > 1.0e-12 &&
+                             st_g.rnc.backtracks == 0,
+                         "GPU FP64 VJP geodesic must activate cleanly");
+            const double d2_rel = std::abs(st_g.rnc.d2_norm_sq - st_cpu[s].rnc.d2_norm_sq) /
+                                  std::max(st_cpu[s].rnc.d2_norm_sq, 1.0e-30);
+            max_d2_rel = std::max(max_d2_rel, d2_rel);
+            max_def_err = std::max(max_def_err, std::abs(st_g.rnc.defect - st_cpu[s].rnc.defect));
+            ++n_acc;
+          }
+        }
+        const auto p_gpu = download_as_f64(ctx, d_p);
+        const double perr = max_abs_diff(p_gpu.data(), p_cpu.data(), P);
+        const int exp_acc = self_c ? n_steps : (n_steps - 1);
+        std::printf(
+            "  [VJP %s rs=%d %s] param_err=%.2e | d2_rel=%.2e | def_err=%.2e OK\n",
+            self_c ? "Self2pt" : "Polar4pt", rs, path2b ? "Path2B" : "Path2A", perr, max_d2_rel,
+            max_def_err);
+        const double d2_tol = 5.0e-5;
+        const double p_tol = 1.0e-6;
+        REQUIRE_TRUE(n_acc == exp_acc && perr < p_tol && max_d2_rel < d2_tol &&
+                         max_def_err < 5.0e-5,
+                     "GPU FP64 VJP geodesic parity vs CPU");
+      }
+    }
+  }
+
+  // Part B: Unified Manifold-Defect Adaptive FS Trust Region + Comparative Tangent Guard
+  //         Exact CPU vs GPU FP64 parity for BOTH `K = 1` and `K = 2`!
+  for (bool use_geo : {false, true}) {
+    const EkSpringConfig acfg = make_cfg(4, use_geo, /*self_curv=*/true,
+                                         /*cmp_tan=*/use_geo, /*adapt_fs=*/true);
+    std::vector<double> p_cpu = init_p;
+    EkSpringOptimizer cpu_opt(acfg, blocks, P, p_cpu.data());
+    DeviceBuffer<double> d_p;
+    d_p.upload(init_p.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> gpu_opt(acfg, blocks, P, &ctx, d_p.data());
+    DeviceBuffer<double> d_g(P), d_O(r * P);
+
+    double max_nc_err = 0.0, max_def_err = 0.0;
+    bool nc_changed = false;
+    const double nc0 = acfg.norm_anneal.nc_init;
+    for (int s = 0; s < n_steps; ++s) {
+      d_g.upload(gs[s].data(), P, ctx.stream());
+      d_O.upload(Os[s].data(), r * P, ctx.stream());
+      auto hooks = make_hooks_f64(d_p.data(), false, d_O.matrix_view(r, P));
+      const auto sc = cpu_opt.step_from_subsample(
+          p_cpu.data(), gs[s].data(), Os[s].matrix_view(), {}, B_geo, false, -10.0, 0.5 + 0.02 * s,
+          nullptr, nullptr, &cpu_curve);
+      const auto sg = gpu_opt.step_from_subsample(
+          ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B_geo, -10.0, 0.5 + 0.02 * s,
+          false, {}, 0, {}, {}, hooks);
+      max_nc_err = std::max(max_nc_err, std::abs(sg.norm_constraint - sc.norm_constraint));
+      max_def_err = std::max(max_def_err, std::abs(sg.rnc.defect - sc.rnc.defect));
+      if (std::abs(sg.norm_constraint - nc0) > 1.0e-12) nc_changed = true;
+    }
+    const auto p_gpu = download_as_f64(ctx, d_p);
+    const double perr = max_abs_diff(p_gpu.data(), p_cpu.data(), P);
+    const auto st_gpu = gpu_opt.download_state(ctx);
+    REQUIRE_TRUE(std::abs(st_gpu.adaptive_nc - cpu_opt.state().adaptive_nc) < 1.0e-12,
+                 "Adaptive FS TR state adaptive_nc CPU/GPU exact parity");
+    REQUIRE_TRUE(nc_changed && perr < 1.0e-6 && max_nc_err < 1.0e-12 && max_def_err < 5.0e-5,
+                 "Adaptive FS TR CPU/GPU parity & active nc adaptation");
+    std::printf(
+        "  [Adaptive FS-TR K=%d] param_err=%.2e | nc_err=%.2e | nc_final=%.4e OK\n",
+        use_geo ? 2 : 1, perr, max_nc_err, st_gpu.adaptive_nc);
+  }
+
+  // Part C: GPU FP32 BF16-Ring + 2-pt Self-Curvature + MAD Outlier Clip (1e5 spike) + Comparative Guard:
+  {
+    EkSpringConfig fcfg = make_cfg(4, true, true, true, true);
+    fcfg.geodesic_clip_mad = 5.0;
+    fcfg.geodesic_max_ratio = 0.5;
+    const auto init_f = to_vec_T<float>(init_p);
+    DeviceBuffer<float> d_p;
+    d_p.upload(init_f.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<float> gpu_opt(fcfg, blocks, P, &ctx, d_p.data());
+    DeviceBuffer<float> d_g(P), d_O(r * P);
+
+    bool inject_now = false;
+    EkSpringStepHooks<float> fh{};
+    fh.geo_vjp_walkers = B_geo;
+    auto eval_lp_f = [&c_mat, &a_vec, &w_diag, P](CudaContext& c, std::size_t n_w, std::size_t npts,
+                                                  const float* const* pl, float* const* lpl,
+                                                  bool inject_outlier) {
+      std::vector<float> hp(P), hlp(n_w);
+      for (std::size_t k = 0; k < npts; ++k) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), pl[k], P * sizeof(float),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double q = 0.0;
+        for (std::size_t j = 0; j < P; ++j) q += w_diag[j] * hp[j] * hp[j];
+        for (std::size_t b = 0; b < n_w; ++b) {
+          double lin = 0.0;
+          const double* cb = c_mat.data() + b * P;
+          for (std::size_t j = 0; j < P; ++j) lin += cb[j] * hp[j];
+          hlp[b] = static_cast<float>(lin + 0.5 * a_vec[b] * q);
+        }
+        if (inject_outlier && k == 1 && n_w == B_geo) hlp[0] += 1.0e5f;
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(lpl[k], hlp.data(), n_w * sizeof(float),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+    fh.sub_multi_fn = [eval_lp_f, r](CudaContext& c, std::size_t npts, const float* const* pl,
+                                     float* const* lpl) { eval_lp_f(c, r, npts, pl, lpl, false); };
+    fh.geo_vjp_multi_fn = [eval_lp_f, B_geo, &inject_now](CudaContext& c, std::size_t npts,
+                                                          const float* const* pl,
+                                                          float* const* lpl) {
+      eval_lp_f(c, B_geo, npts, pl, lpl, inject_now);
+    };
+    fh.geo_vjp_grad_fn = [&c_mat, &a_vec, &w_diag, P, B_geo, &d_p](
+                             CudaContext& c, const float* d_w, float* d_g_out) {
+      std::vector<float> hp(P), hw(B_geo), hg(P, 0.0f);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_p.data(), P * sizeof(float),
+                                          cudaMemcpyDeviceToHost, c.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hw.data(), d_w, B_geo * sizeof(float),
+                                          cudaMemcpyDeviceToHost, c.stream()));
+      c.synchronize();
+      for (std::size_t b = 0; b < B_geo; ++b) {
+        const double wb = hw[b];
+        const double* cb = c_mat.data() + b * P;
+        const double ab = a_vec[b];
+        for (std::size_t j = 0; j < P; ++j) {
+          hg[j] += static_cast<float>(wb * (cb[j] + ab * w_diag[j] * hp[j]));
+        }
+      }
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_g_out, hg.data(), P * sizeof(float),
+                                          cudaMemcpyHostToDevice, c.stream()));
+    };
+    for (int s = 0; s < 6; ++s) {
+      inject_now = (s == 5);
+      const auto gf = to_vec_T<float>(gs[s]);
+      std::vector<float> of(r * P);
+      for (std::size_t i = 0; i < r * P; ++i) of[i] = static_cast<float>(Os[s].data()[i]);
+      d_g.upload(gf.data(), P, ctx.stream());
+      d_O.upload(of.data(), r * P, ctx.stream());
+      const auto st = gpu_opt.step_from_subsample(
+          ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, B_geo, -10.0, 0.5 + 0.02 * s,
+          false, {}, 0, {}, {}, fh);
+      REQUIRE_TRUE(!st.nan_rolled_back && std::isfinite(st.step_norm) &&
+                       std::isfinite(st.rnc.d2_norm_sq),
+                   "GPU FP32 BF16-ring Self2pt VJP + MAD clip + Adaptive FS-TR finite");
+    }
+
+    // Explicit MAD clipping norm comparison (`clip_mad = 5.0` vs `clip_mad = 0.0` vs clean baseline)
+    // under an injected 1e5f outlier spike (unguarded + unclamped max_ratio so raw d2 norm is visible):
+    auto run_fp32_outlier_probe = [&](double clip_mad, bool inject_spike) {
+      EkSpringConfig mcfg = make_cfg(4, true, true, false, false);
+      mcfg.geodesic_clip_mad = clip_mad;
+      mcfg.geodesic_max_ratio = 1.0e6;
+      mcfg.geodesic_guard.min_ess = 0.0;
+      mcfg.geodesic_guard.max_defect = 0.0;
+      DeviceBuffer<float> d_pm;
+      d_pm.upload(init_f.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<float> mopt(mcfg, blocks, P, &ctx, d_pm.data());
+      DeviceBuffer<float> d_gm(P), d_Om(r * P);
+      bool spike_flag = false;
+      EkSpringStepHooks<float> mh{};
+      mh.geo_vjp_walkers = B_geo;
+      mh.geo_vjp_multi_fn = [eval_lp_f, B_geo, &spike_flag](
+                                CudaContext& c, std::size_t npts, const float* const* pl,
+                                float* const* lpl) {
+        eval_lp_f(c, B_geo, npts, pl, lpl, spike_flag);
+      };
+      mh.geo_vjp_grad_fn = [&c_mat, &a_vec, &w_diag, P, B_geo, &d_pm](
+                               CudaContext& c, const float* d_w, float* d_g_out) {
+        std::vector<float> hp(P), hw(B_geo), hg(P, 0.0f);
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_pm.data(), P * sizeof(float),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hw.data(), d_w, B_geo * sizeof(float),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        for (std::size_t b = 0; b < B_geo; ++b) {
+          const double wb = hw[b];
+          const double* cb = c_mat.data() + b * P;
+          const double ab = a_vec[b];
+          for (std::size_t j = 0; j < P; ++j) {
+            hg[j] += static_cast<float>(wb * (cb[j] + ab * w_diag[j] * hp[j]));
+          }
+        }
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_g_out, hg.data(), P * sizeof(float),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      };
+      OptimizerStepStats last_st{};
+      for (int s = 0; s < 6; ++s) {
+        spike_flag = (inject_spike && s == 5);
+        const auto gf = to_vec_T<float>(gs[s]);
+        std::vector<float> of(r * P);
+        for (std::size_t i = 0; i < r * P; ++i) of[i] = static_cast<float>(Os[s].data()[i]);
+        d_gm.upload(gf.data(), P, ctx.stream());
+        d_Om.upload(of.data(), r * P, ctx.stream());
+        last_st = mopt.step_from_subsample(ctx, d_pm.data(), d_gm.data(), d_Om.matrix_view(r, P),
+                                           {}, B_geo, -10.0, 0.5 + 0.02 * s, false, {}, 0, {}, {},
+                                           mh);
+      }
+      return last_st;
+    };
+    const auto st_clean = run_fp32_outlier_probe(5.0, false);
+    const auto st_clip = run_fp32_outlier_probe(5.0, true);
+    const auto st_unclip = run_fp32_outlier_probe(0.0, true);
+    const double d2_clean = std::sqrt(std::max(st_clean.rnc.d2_norm_sq, 0.0));
+    const double d2_clip = std::sqrt(std::max(st_clip.rnc.d2_norm_sq, 0.0));
+    const double d2_unclip = std::sqrt(std::max(st_unclip.rnc.d2_norm_sq, 0.0));
+    REQUIRE_TRUE(!st_clip.nan_rolled_back && std::isfinite(d2_clip) && std::isfinite(d2_unclip) &&
+                     d2_clean > 1.0e-6 && d2_clip < 0.01 * d2_unclip &&
+                     d2_clip < 5.0 * d2_clean,
+                 "FP32 MAD clip_mad=5.0 must strictly bound geodesic norm under 1e5 outlier vs clip_mad=0.0");
+
+    // Active comparative tangent guard rejection (`geodesic_compare_tangent = true` rejects worse geodesic):
+    {
+      EkSpringConfig c_tan = make_cfg(1, false, true, false, false);
+      c_tan.geodesic_max_ratio = 0.5;
+      DeviceBuffer<float> d_pt;
+      d_pt.upload(init_f.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<float> opt_t(c_tan, blocks, P, &ctx, d_pt.data());
+      const auto gf0 = to_vec_T<float>(gs[0]);
+      std::vector<float> of0(r * P);
+      for (std::size_t i = 0; i < r * P; ++i) of0[i] = static_cast<float>(Os[0].data()[i]);
+      d_g.upload(gf0.data(), P, ctx.stream());
+      d_O.upload(of0.data(), r * P, ctx.stream());
+      opt_t.step_from_subsample(ctx, d_pt.data(), d_g.data(), d_O.matrix_view(r, P), {}, B_geo,
+                                -10.0, 0.5);
+      const auto p_tan_f64 = download_as_f64(ctx, d_pt);
+
+      std::vector<double> u1_f(P, 0.0);
+      double a1_f = 0.0;
+      for (std::size_t j = 0; j < P; ++j) {
+        u1_f[j] = p_tan_f64[j] - static_cast<double>(init_f[j]);
+        a1_f += u1_f[j] * u1_f[j];
+      }
+      a1_f = std::sqrt(a1_f);
+      REQUIRE_TRUE(a1_f > 1.0e-6, "FP32 comparative guard needs non-zero tangent step");
+      for (std::size_t j = 0; j < P; ++j) u1_f[j] /= a1_f;
+
+      // Measure exact d2_perp_sq from an unguarded K=2 shadow run so penalty puts defect2 right in (1, 10):
+      double d2_perp_sq_ref = 0.0;
+      {
+        EkSpringConfig c_ug = make_cfg(1, true, true, false, false);
+        c_ug.geodesic_max_ratio = 0.5;
+        c_ug.geodesic_clip_mad = 5.0;
+        c_ug.geodesic_guard.min_ess = 0.0;
+        c_ug.geodesic_guard.max_defect = 0.0;
+        DeviceBuffer<float> d_pu;
+        d_pu.upload(init_f.data(), P, ctx.stream());
+        GpuEkSpringOptimizer<float> opt_u(c_ug, blocks, P, &ctx, d_pu.data());
+        EkSpringStepHooks<float> uh{};
+        uh.geo_vjp_walkers = B_geo;
+        uh.geo_vjp_multi_fn = [eval_lp_f, B_geo](CudaContext& c, std::size_t npts,
+                                                 const float* const* pl, float* const* lpl) {
+          eval_lp_f(c, B_geo, npts, pl, lpl, false);
+        };
+        uh.geo_vjp_grad_fn = [&c_mat, &a_vec, &w_diag, P, B_geo, &d_pu](
+                                 CudaContext& c, const float* d_w, float* d_g_out) {
+          std::vector<float> hp(P), hw(B_geo), hg(P, 0.0f);
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_pu.data(), P * sizeof(float),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hw.data(), d_w, B_geo * sizeof(float),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          for (std::size_t b = 0; b < B_geo; ++b) {
+            const double wb = hw[b];
+            const double* cb = c_mat.data() + b * P;
+            const double ab = a_vec[b];
+            for (std::size_t j = 0; j < P; ++j) {
+              hg[j] += static_cast<float>(wb * (cb[j] + ab * w_diag[j] * hp[j]));
+            }
+          }
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_g_out, hg.data(), P * sizeof(float),
+                                              cudaMemcpyHostToDevice, c.stream()));
+        };
+        opt_u.step_from_subsample(ctx, d_pu.data(), d_g.data(), d_O.matrix_view(r, P), {}, B_geo,
+                                  -10.0, 0.5, false, {}, 0, {}, {}, uh);
+        const auto p_u_f64 = download_as_f64(ctx, d_pu);
+        double d_par = 0.0, d_sq = 0.0;
+        for (std::size_t j = 0; j < P; ++j) {
+          const double dv = p_u_f64[j] - static_cast<double>(init_f[j]);
+          d_par += dv * u1_f[j];
+          d_sq += dv * dv;
+        }
+        d2_perp_sq_ref = std::max(d_sq - d_par * d_par, 0.0);
+        REQUIRE_TRUE(d2_perp_sq_ref > 1.0e-12, "FP32 comparative guard needs non-collinear delta2");
+      }
+      const double perp_pen_coeff = 0.15 / d2_perp_sq_ref;
+
+      // Guard callback: exact linear `O_sub * d` along `delta1` (defect1 ~ 0) + calibrated penalty off `u1` (defect2 ~ 3):
+      auto run_cmp_case = [&](bool cmp_tan, std::vector<double>& p_out) {
+        EkSpringConfig c_cmp = make_cfg(1, true, true, cmp_tan, false);
+        c_cmp.geodesic_max_ratio = 0.5;
+        c_cmp.geodesic_clip_mad = 5.0;
+        c_cmp.geodesic_guard.min_ess = 0.1;
+        c_cmp.geodesic_guard.max_defect = 50.0;
+        DeviceBuffer<float> d_pc;
+        d_pc.upload(init_f.data(), P, ctx.stream());
+        GpuEkSpringOptimizer<float> opt_c(c_cmp, blocks, P, &ctx, d_pc.data());
+        EkSpringStepHooks<float> ch{};
+        ch.geo_vjp_walkers = B_geo;
+        ch.geo_vjp_multi_fn = [eval_lp_f, B_geo](CudaContext& c, std::size_t npts,
+                                                 const float* const* pl, float* const* lpl) {
+          eval_lp_f(c, B_geo, npts, pl, lpl, false);
+        };
+        ch.geo_vjp_grad_fn = [&c_mat, &a_vec, &w_diag, P, B_geo, &d_pc](
+                                 CudaContext& c, const float* d_w, float* d_g_out) {
+          std::vector<float> hp(P), hw(B_geo), hg(P, 0.0f);
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), d_pc.data(), P * sizeof(float),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hw.data(), d_w, B_geo * sizeof(float),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          for (std::size_t b = 0; b < B_geo; ++b) {
+            const double wb = hw[b];
+            const double* cb = c_mat.data() + b * P;
+            const double ab = a_vec[b];
+            for (std::size_t j = 0; j < P; ++j) {
+              hg[j] += static_cast<float>(wb * (cb[j] + ab * w_diag[j] * hp[j]));
+            }
+          }
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_g_out, hg.data(), P * sizeof(float),
+                                              cudaMemcpyHostToDevice, c.stream()));
+        };
+        ch.sub_multi_fn = [&Os, &init_f, &u1_f, P, r, perp_pen_coeff](
+                              CudaContext& c, std::size_t npts, const float* const* pl,
+                              float* const* lpl) {
+          std::vector<float> hp(P), hlp(r);
+          for (std::size_t k = 0; k < npts; ++k) {
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), pl[k], P * sizeof(float),
+                                                cudaMemcpyDeviceToHost, c.stream()));
+            c.synchronize();
+            double d_par = 0.0, d_sq = 0.0;
+            std::vector<double> dv(P);
+            for (std::size_t j = 0; j < P; ++j) {
+              dv[j] = static_cast<double>(hp[j]) - static_cast<double>(init_f[j]);
+              d_par += dv[j] * u1_f[j];
+              d_sq += dv[j] * dv[j];
+            }
+            const double d_perp_sq = std::max(d_sq - d_par * d_par, 0.0);
+            for (std::size_t i = 0; i < r; ++i) {
+              double lin = 0.0;
+              const double* row = Os[0].matrix_view().row_ptr(i);
+              for (std::size_t j = 0; j < P; ++j) lin += row[j] * dv[j];
+              const double sgn = (i % 2 == 0) ? +1.0 : -1.0;
+              hlp[i] = static_cast<float>(lin + sgn * perp_pen_coeff * d_perp_sq);
+            }
+            FERMINET_CUDA_CHECK(cudaMemcpyAsync(lpl[k], hlp.data(), r * sizeof(float),
+                                                cudaMemcpyHostToDevice, c.stream()));
+          }
+        };
+        const auto st = opt_c.step_from_subsample(ctx, d_pc.data(), d_g.data(), d_O.matrix_view(r, P),
+                                                  {}, B_geo, -10.0, 0.5, false, {}, 0, {}, {}, ch);
+        p_out = download_as_f64(ctx, d_pc);
+        return st;
+      };
+      std::vector<double> p_nocmp, p_cmp;
+      const auto st_nocmp = run_cmp_case(false, p_nocmp);
+      const auto st_cmp = run_cmp_case(true, p_cmp);
+      REQUIRE_TRUE(st_nocmp.rnc.backtracks == 0 && st_nocmp.rnc.accel_scale > 0.0,
+                   "FP32 loose guard without compare_tangent accepts geodesic");
+      REQUIRE_TRUE(st_cmp.rnc.backtracks == 1 && st_cmp.rnc.accel_scale == 0.0 &&
+                       max_abs_diff(p_cmp.data(), p_tan_f64.data(), P) < 1.0e-5,
+                   "FP32 geodesic_compare_tangent=true must actively reject worse geodesic and fall back to tangent");
+    }
+    std::printf(
+        "  [VJP Self2pt FP32 BF16-Ring + MAD clip (%.2e vs %.2e, clean=%.2e) + Comparative Rejection] OK\n",
+        d2_clip, d2_unclip, d2_clean);
+  }
+
+  // Part D: Lazy `geodesic_min_fs_norm` skip gate parity on CPU & GPU:
+  {
+    EkSpringConfig c_gated = make_cfg(4, true, true, false, false);
+    c_gated.geodesic_min_fs_norm = 10.0;
+    EkSpringConfig c_off = make_cfg(4, false, false, false, false);
+    std::vector<double> p_off = init_p, p_cpu_g = init_p;
+    EkSpringOptimizer opt_off(c_off, blocks, P, p_off.data());
+    EkSpringOptimizer opt_cpu_g(c_gated, blocks, P, p_cpu_g.data());
+    DeviceBuffer<double> d_p_g;
+    d_p_g.upload(init_p.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_gpu_g(c_gated, blocks, P, &ctx, d_p_g.data());
+    DeviceBuffer<double> d_g(P), d_O(r * P);
+    for (int s = 0; s < 4; ++s) {
+      d_g.upload(gs[s].data(), P, ctx.stream());
+      d_O.upload(Os[s].data(), r * P, ctx.stream());
+      auto hooks = make_hooks_f64(d_p_g.data(), false, d_O.matrix_view(r, P));
+      opt_off.step_from_subsample(p_off.data(), gs[s].data(), Os[s].matrix_view(), {}, B_geo, false,
+                                  -10.0, 0.5 + 0.02 * s);
+      const auto sc = opt_cpu_g.step_from_subsample(
+          p_cpu_g.data(), gs[s].data(), Os[s].matrix_view(), {}, B_geo, false, -10.0,
+          0.5 + 0.02 * s, nullptr, nullptr, &cpu_curve);
+      const auto sg = opt_gpu_g.step_from_subsample(
+          ctx, d_p_g.data(), d_g.data(), d_O.matrix_view(r, P), {}, B_geo, -10.0, 0.5 + 0.02 * s,
+          false, {}, 0, {}, {}, hooks);
+      REQUIRE_TRUE(sc.rnc.accel_scale == 0.0 && sg.rnc.accel_scale == 0.0,
+                   "Lazy geodesic_min_fs_norm gate skips RNC identically on CPU & GPU");
+    }
+    const auto p_gpu_g = download_as_f64(ctx, d_p_g);
+    REQUIRE_TRUE(max_abs_diff(p_cpu_g.data(), p_off.data(), P) == 0.0 &&
+                     max_abs_diff(p_gpu_g.data(), p_off.data(), P) < 1.0e-11,
+                 "Lazy-gated RNC matches use_geodesic=false identically");
+    std::printf("  [VJP Geodesic Lazy FS-Norm Gate CPU/GPU] OK\n");
+  }
+}
+
+// =============================================================================
+// Test 9: Independent Analytical Fubini-Study Metric & Christoffel Geodesic (CUDA FP64)
+// =============================================================================
+
+void test_analytical_fubini_study_and_christoffel_geodesic_gpu(CudaContext& ctx) {
+  // Exact 16-point equal-weight Gaussian quadrature matching E[z^m] for m=1..5 to 1e-15:
+  const double v2[6] = {0.05, 0.15, 0.25, 0.40, 0.60, 0.85};
+  double s1 = 0.0, s2 = 0.0;
+  for (double u2 : v2) {
+    s1 += u2;
+    s2 += u2 * u2;
+  }
+  const double rem1 = 8.0 - s1;
+  const double rem2 = 24.0 - s2;
+  const double prod = 0.5 * (rem1 * rem1 - rem2);
+  const double disc = std::sqrt(rem1 * rem1 - 4.0 * prod);
+  const double pos_u[8] = {std::sqrt(v2[0]), std::sqrt(v2[1]), std::sqrt(v2[2]),
+                           std::sqrt(v2[3]), std::sqrt(v2[4]), std::sqrt(v2[5]),
+                           std::sqrt(0.5 * (rem1 - disc)), std::sqrt(0.5 * (rem1 + disc))};
+  std::vector<double> zs;
+  zs.reserve(16);
+  for (int i = 0; i < 8; ++i) {
+    zs.push_back(-pos_u[i]);
+    zs.push_back(+pos_u[i]);
+  }
+  const std::size_t B = zs.size();
+  const std::size_t P = 2;
+  const double inv_b = 1.0 / static_cast<double>(B);
+
+  const double th0_star = 0.3;
+  const double th1_star = -0.4;
+  const double alpha_star = std::exp(th0_star + 0.5 * th1_star);
+  const double mu_star = th1_star + 0.5 * th0_star * th0_star;
+  const double sigma = 1.0 / std::sqrt(2.0 * alpha_star);
+  const double omega = 1.5;
+  const double eta = 0.05;
+
+  const double a[2] = {1.0, 0.5};
+  const double m[2] = {th0_star, 1.0};
+  double g_mat[2][2]{};
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      g_mat[i][j] = 0.125 * a[i] * a[j] + 0.5 * alpha_star * m[i] * m[j];
+    }
+  }
+  const double det_g = g_mat[0][0] * g_mat[1][1] - g_mat[0][1] * g_mat[1][0];
+  double g_inv[2][2]{
+      {g_mat[1][1] / det_g, -g_mat[0][1] / det_g},
+      {-g_mat[1][0] / det_g, g_mat[0][0] / det_g},
+  };
+
+  std::vector<double> grad_exact(2, 0.0);
+  for (int i = 0; i < 2; ++i) {
+    grad_exact[i] = 0.5 * ((0.25 * alpha_star - 0.25 * omega * omega / alpha_star) * a[i] +
+                           omega * omega * mu_star * m[i]);
+  }
+  double delta1_exact[2]{
+      -eta * (g_inv[0][0] * grad_exact[0] + g_inv[0][1] * grad_exact[1]),
+      -eta * (g_inv[1][0] * grad_exact[0] + g_inv[1][1] * grad_exact[1]),
+  };
+  const double d1_ref_norm = std::hypot(delta1_exact[0], delta1_exact[1]);
+
+  std::vector<double> xs(B, 0.0);
+  for (std::size_t b = 0; b < B; ++b) xs[b] = mu_star + sigma * zs[b];
+
+  std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
+      "gaussian/params", 0, 2, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {2}}};
+
+  for (double kappa : {0.0, 1.5}) {
+    auto eval_lp_host = [&xs, th0_star, mu_star, kappa, B](const double* th, double* lp_out) {
+      const double alpha = std::exp(th[0] + 0.5 * th[1]);
+      const double mu = th[1] + 0.5 * th[0] * th[0];
+      const double dt0 = th[0] - th0_star;
+      for (std::size_t b = 0; b < B; ++b) {
+        const double d = xs[b] - mu;
+        const double ds = xs[b] - mu_star;
+        lp_out[b] = -0.5 * alpha * d * d + (kappa / 6.0) * dt0 * dt0 * ds * ds * ds;
+      }
+    };
+    auto eval_score_host = [&xs, th0_star, mu_star, kappa, B](const double* th, double* O_out) {
+      const double alpha = std::exp(th[0] + 0.5 * th[1]);
+      const double mu = th[1] + 0.5 * th[0] * th[0];
+      const double dt0 = th[0] - th0_star;
+      for (std::size_t b = 0; b < B; ++b) {
+        const double d = xs[b] - mu;
+        const double ds = xs[b] - mu_star;
+        O_out[2 * b + 0] = -0.5 * alpha * d * d + alpha * d * th[0] + (kappa / 3.0) * dt0 * ds * ds * ds;
+        O_out[2 * b + 1] = -0.25 * alpha * d * d + alpha * d;
+      }
+    };
+
+    const std::vector<double> th_star = {th0_star, th1_star};
+    std::vector<double> O_host(B * P, 0.0);
+    eval_score_host(th_star.data(), O_host.data());
+
+    // Closed-form Christoffel acceleration Delta_2^k = -Gamma^k_{ij} Delta_1^i Delta_1^j:
+    double gamma_lower[2][2][2]{};
+    for (int k = 0; k < 2; ++k) {
+      for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+          const double d00 = (i == 0 && j == 0) ? 1.0 : 0.0;
+          gamma_lower[k][i][j] =
+              0.125 * a[k] * a[i] * a[j] +
+              0.5 * alpha_star * m[k] * (a[i] * m[j] + a[j] * m[i] + d00) +
+              (kappa / (4.0 * alpha_star)) * m[k] * d00;
+        }
+      }
+    }
+    double delta2_exact[2] = {0.0, 0.0};
+    for (int k = 0; k < 2; ++k) {
+      for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+          const double gk = g_inv[k][0] * gamma_lower[0][i][j] + g_inv[k][1] * gamma_lower[1][i][j];
+          delta2_exact[k] -= gk * delta1_exact[i] * delta1_exact[j];
+        }
+      }
+    }
+    const double d2_ref_norm = std::hypot(delta2_exact[0], delta2_exact[1]);
+
+    EkSpringConfig base_cfg;
+    base_cfg.subsample_size = B;
+    base_cfg.centered_marginal_kfac = false;
+    base_cfg.alpha = {1.0, AlphaScheduleMode::Fixed, 1.0, 1.0, 10000.0};
+    base_cfg.damping = {1.0e-2, DampingMode::Fixed, 1.0e-2, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    base_cfg.use_ekfac = false;
+    base_cfg.use_pi_damping = false;
+    base_cfg.momentum = {0.0, 0.0, 0};
+    base_cfg.momentum_gain_mode = MomentumGainMode::Calibrated;
+    base_cfg.trust_region_mode = TrustRegionMetric::None;
+    base_cfg.use_oos_trust_region = false;
+    base_cfg.lr = {eta, 0.0, 10000.0};
+    base_cfg.ring_slots = 1;
+    base_cfg.geodesic_clip_mad = 0.0;
+    base_cfg.geodesic_damping = 0.0;
+    base_cfg.geodesic_self_curvature = true;
+    base_cfg.geodesic_warmup_steps = 0;
+    base_cfg.geodesic_max_ratio = 100.0;
+    base_cfg.geodesic_guard.min_ess = 0.0;
+    base_cfg.geodesic_guard.max_defect = 0.0;
+
+    DeviceBuffer<double> d_g, d_O;
+    d_g.upload(grad_exact.data(), P, ctx.stream());
+    d_O.upload(O_host.data(), B * P, ctx.stream());
+
+    // 1. Natural gradient step (K=1) on CUDA FP64:
+    EkSpringConfig cfg_k1 = base_cfg;
+    cfg_k1.use_geodesic = false;
+    DeviceBuffer<double> d_p1;
+    d_p1.upload(th_star.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> gpu_k1(cfg_k1, blocks, P, &ctx, d_p1.data());
+    gpu_k1.step_from_subsample(ctx, d_p1.data(), d_g.data(), d_O.matrix_view(B, P), {}, B, 0.0, 0.1);
+    const auto p_k1 = download_as_f64(ctx, d_p1);
+    const double d1_meas[2] = {p_k1[0] - th0_star, p_k1[1] - th1_star};
+    const double d1_rel_err =
+        std::hypot(d1_meas[0] - delta1_exact[0], d1_meas[1] - delta1_exact[1]) / d1_ref_norm;
+    REQUIRE_TRUE(d1_rel_err < 1.0e-5,
+                 "CUDA GpuEkSpringOptimizer<double> natural gradient must match -eta * g^{-1} grad");
+
+    // 2. 2nd-order RNC geodesic acceleration (K=2) on BOTH VJP and Subsample paths:
+    for (bool use_vjp : {false, true}) {
+      EkSpringConfig cfg_k2 = base_cfg;
+      cfg_k2.use_geodesic = true;
+      cfg_k2.geodesic_full_batch_vjp = use_vjp;
+      DeviceBuffer<double> d_p2;
+      d_p2.upload(th_star.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<double> gpu_k2(cfg_k2, blocks, P, &ctx, d_p2.data());
+
+      EkSpringStepHooks<double> gh{};
+      auto multi_eval = [eval_lp_host, B, P](CudaContext& c, std::size_t npts,
+                                             const double* const* pl, double* const* lpl) {
+        std::vector<double> hp(P), hlp(B);
+        for (std::size_t k = 0; k < npts; ++k) {
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), pl[k], P * sizeof(double),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          eval_lp_host(hp.data(), hlp.data());
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(lpl[k], hlp.data(), B * sizeof(double),
+                                              cudaMemcpyHostToDevice, c.stream()));
+        }
+      };
+      gh.sub_multi_fn = multi_eval;
+      if (use_vjp) {
+        gh.geo_vjp_walkers = B;
+        gh.geo_vjp_multi_fn = multi_eval;
+        gh.geo_vjp_grad_fn = [&O_host, B, P](CudaContext& c, const double* d_w, double* d_out) {
+          std::vector<double> hw(B), hg(P, 0.0);
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hw.data(), d_w, B * sizeof(double),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          for (std::size_t b = 0; b < B; ++b) {
+            hg[0] += hw[b] * O_host[2 * b + 0];
+            hg[1] += hw[b] * O_host[2 * b + 1];
+          }
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out, hg.data(), P * sizeof(double),
+                                              cudaMemcpyHostToDevice, c.stream()));
+        };
+      }
+      const auto st_k2 = gpu_k2.step_from_subsample(
+          ctx, d_p2.data(), d_g.data(), d_O.matrix_view(B, P), {}, B, 0.0, 0.1,
+          false, {}, 0, {}, {}, gh);
+      const auto p_k2 = download_as_f64(ctx, d_p2);
+      const double d2_meas[2] = {2.0 * (p_k2[0] - p_k1[0]), 2.0 * (p_k2[1] - p_k1[1])};
+      const double d2_rel_err =
+          std::hypot(d2_meas[0] - delta2_exact[0], d2_meas[1] - delta2_exact[1]) / d2_ref_norm;
+      std::printf("  [Analytical FS+Christoffel CUDA kappa=%.1f %s] d1_rel=%.2e | d2_rel=%.2e\n",
+                  kappa, use_vjp ? "VJP" : "Sub", d1_rel_err, d2_rel_err);
+      REQUIRE_TRUE(std::abs(st_k2.rnc.accel_scale - 1.0) < 1.0e-12 && d2_rel_err < 5.0e-5,
+                   "CUDA GpuEkSpringOptimizer<double> geodesic Delta_2 must match exact -Gamma^k_{ij} d1^i d1^j");
+    }
+    (void)inv_b;
+  }
+}
+
+// =============================================================================
+// Test 10: CUDA Disjoint OOS Guard + Adaptive FS-TR + Non-Finite OOS Protection
+// =============================================================================
+
+void test_cuda_oos_guard_and_nonfinite_oos(CudaContext& ctx) {
+  const std::size_t P = 16;
+  const std::size_t r = 8;
+  const std::size_t r_oos = 16;
+  std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
+      "diag_oos_gpu", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+
+  core::PCG64 rng(202610ULL);
+  core::Tensor<double> O_sub({r, P}, false), O_oos({r_oos, P}, false);
+  rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.25);
+  rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.25);
+  std::vector<double> g_all(P, 0.0), p0(P, 0.0);
+  rng.fill_normal(g_all.data(), P, 0.0, 0.15);
+  rng.fill_normal(p0.data(), P, 0.0, 0.2);
+
+  DeviceBuffer<double> d_g, d_O_sub, d_O_oos;
+  d_g.upload(g_all.data(), P, ctx.stream());
+  d_O_sub.upload(O_sub.data(), r * P, ctx.stream());
+  d_O_oos.upload(O_oos.data(), r_oos * P, ctx.stream());
+
+  EkSpringConfig cfg;
+  cfg.subsample_size = r;
+  cfg.centered_marginal_kfac = true;
+  cfg.ekfac_mode = EkfacMode::Raw;
+  cfg.use_pi_damping = false;
+  cfg.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+  cfg.damping = {1.0e-2, DampingMode::Fixed, 1.0e-2, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+  cfg.momentum = {0.0, 0.0, 0};
+  cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+  cfg.norm_anneal = {1.0e-3, 1.0e-3, 100};
+  cfg.lr = {0.20, 0.0, 10000.0};
+  cfg.use_oos_trust_region = true;
+  cfg.oos_fs_scale = 2.2;
+  cfg.use_geodesic = true;
+  cfg.geodesic_self_curvature = true;
+  cfg.geodesic_full_batch_vjp = true;
+  cfg.geodesic_clip_mad = 0.0;
+  cfg.geodesic_warmup_steps = 0;
+  cfg.geodesic_max_ratio = 0.25;
+  cfg.geodesic_compare_tangent = true;
+  cfg.geodesic_guard.min_ess = 0.85;
+  cfg.geodesic_guard.max_defect = 0.50;
+  cfg.adaptive_fs_tr = true;
+  cfg.adaptive_fs_nc_min = 2.0e-4;
+  cfg.adaptive_fs_nc_max = 1.0e-2;
+  cfg.adaptive_fs_target_defect = 0.25;
+  cfg.adaptive_fs_min_ess = 0.80;
+  cfg.adaptive_fs_grow = 1.25;
+  cfg.adaptive_fs_shrink = 0.70;
+
+  // Fixed VJP curvature model producing a clean non-collinear delta2:
+  std::vector<double> w_curv(P, 0.0);
+  for (std::size_t j = 0; j < P; ++j) w_curv[j] = 1.0 + 0.5 * std::sin(0.7 * static_cast<double>(j));
+  std::vector<double> a_geo(r, 0.0);
+  for (std::size_t i = 0; i < r; ++i) a_geo[i] = 20.0 * ((i % 2 == 0) ? +1.0 : -1.0);
+
+  auto make_vjp_fns = [&](EkSpringStepHooks<double>& h) {
+    h.geo_vjp_walkers = r;
+    h.geo_vjp_multi_fn = [&O_sub, &p0, &w_curv, &a_geo, P, r](
+                             CudaContext& c, std::size_t npts, const double* const* pl,
+                             double* const* lpl) {
+      std::vector<double> hp(P), hlp(r);
+      for (std::size_t k = 0; k < npts; ++k) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), pl[k], P * sizeof(double),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double q = 0.0;
+        std::vector<double> dv(P);
+        for (std::size_t j = 0; j < P; ++j) {
+          dv[j] = hp[j] - p0[j];
+          q += w_curv[j] * dv[j] * dv[j];
+        }
+        for (std::size_t i = 0; i < r; ++i) {
+          double lin = 0.0;
+          const double* row = O_sub.matrix_view().row_ptr(i);
+          for (std::size_t j = 0; j < P; ++j) lin += row[j] * dv[j];
+          hlp[i] = lin + 0.5 * a_geo[i] * q;
+        }
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(lpl[k], hlp.data(), r * sizeof(double),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+    h.geo_vjp_grad_fn = [&O_sub, P, r](CudaContext& c, const double* d_w, double* d_out) {
+      std::vector<double> hw(r), hg(P, 0.0);
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(hw.data(), d_w, r * sizeof(double),
+                                          cudaMemcpyDeviceToHost, c.stream()));
+      c.synchronize();
+      for (std::size_t i = 0; i < r; ++i) {
+        const double* row = O_sub.matrix_view().row_ptr(i);
+        for (std::size_t j = 0; j < P; ++j) hg[j] += hw[i] * row[j];
+      }
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_out, hg.data(), P * sizeof(double),
+                                          cudaMemcpyHostToDevice, c.stream()));
+    };
+  };
+
+  // Shadow K=1 and unguarded K=2 runs (with disjoint OOS FD callback!) to extract (delta1, delta2):
+  auto make_linear_multi = [&p0, P](const core::Tensor<double>& Om) {
+    const std::size_t n = Om.dim(0);
+    return [&Om, &p0, P, n](CudaContext& c, std::size_t npts, const double* const* pl,
+                            double* const* lpl) {
+      std::vector<double> hp(P), hlp(n);
+      for (std::size_t k = 0; k < npts; ++k) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), pl[k], P * sizeof(double),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        for (std::size_t i = 0; i < n; ++i) {
+          double lin = 0.0;
+          const double* row = Om.matrix_view().row_ptr(i);
+          for (std::size_t j = 0; j < P; ++j) lin += row[j] * (hp[j] - p0[j]);
+          hlp[i] = lin;
+        }
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(lpl[k], hlp.data(), n * sizeof(double),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+  };
+
+  std::vector<double> p_k1, p_k2_raw;
+  {
+    EkSpringConfig c1 = cfg;
+    c1.use_geodesic = false;
+    c1.adaptive_fs_tr = false;
+    DeviceBuffer<double> dp;
+    dp.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> o1(c1, blocks, P, &ctx, dp.data());
+    EkSpringStepHooks<double> h{};
+    h.oos_multi_fn = make_linear_multi(O_oos);
+    o1.step_from_subsample(ctx, dp.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+                           false, {}, r_oos, {}, {}, h);
+    p_k1 = download_as_f64(ctx, dp);
+  }
+  {
+    EkSpringConfig c2 = cfg;
+    c2.geodesic_compare_tangent = false;
+    c2.adaptive_fs_tr = false;
+    c2.geodesic_guard.min_ess = 0.0;
+    c2.geodesic_guard.max_defect = 0.0;
+    DeviceBuffer<double> dp;
+    dp.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> o2(c2, blocks, P, &ctx, dp.data());
+    EkSpringStepHooks<double> h{};
+    h.oos_multi_fn = make_linear_multi(O_oos);
+    make_vjp_fns(h);
+    o2.step_from_subsample(ctx, dp.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+                           false, {}, r_oos, {}, {}, h);
+    p_k2_raw = download_as_f64(ctx, dp);
+  }
+
+  std::vector<double> d1(P), d2(P), u1(P), u_perp(P);
+  double a1 = 0.0;
+  for (std::size_t j = 0; j < P; ++j) {
+    d1[j] = p_k1[j] - p0[j];
+    d2[j] = 2.0 * (p_k2_raw[j] - p_k1[j]);
+    a1 += d1[j] * d1[j];
+  }
+  a1 = std::sqrt(a1);
+  for (std::size_t j = 0; j < P; ++j) u1[j] = d1[j] / a1;
+  double d2_par = 0.0;
+  for (std::size_t j = 0; j < P; ++j) d2_par += d2[j] * u1[j];
+  double d2_perp_norm = 0.0;
+  for (std::size_t j = 0; j < P; ++j) {
+    u_perp[j] = d2[j] - d2_par * u1[j];
+    d2_perp_norm += u_perp[j] * u_perp[j];
+  }
+  d2_perp_norm = std::sqrt(d2_perp_norm);
+  REQUIRE_TRUE(a1 > 1.0e-5 && d2_perp_norm > 1.0e-5, "CUDA OOS guard test needs non-collinear d1/d2");
+  for (std::size_t j = 0; j < P; ++j) u_perp[j] /= d2_perp_norm;
+  const double b2 = 0.5 * d2_par;
+  const double c2 = 0.5 * d2_perp_norm;
+
+  // Homogeneous quadratic callback: exact 2-pt centered FD `j_oos == O_oos * v` + controllable defect1/defect2:
+  auto make_ctrl_multi = [&](const core::Tensor<double>& Om, double bad_geo, double bad_tan,
+                             double both_bad) -> GpuLogPsiMultiParamsFn<double> {
+    const std::size_t n = Om.dim(0);
+    const double ratio = (std::abs(a1 + b2) > 1.0e-15) ? (c2 / (a1 + b2)) : 0.0;
+    return [&Om, &p0, &u1, &u_perp, P, n, ratio, bad_geo, bad_tan, both_bad](
+               CudaContext& c, std::size_t npts, const double* const* pl, double* const* lpl) {
+      std::vector<double> hp(P), hlp(n), dv(P);
+      for (std::size_t k = 0; k < npts; ++k) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), pl[k], P * sizeof(double),
+                                            cudaMemcpyDeviceToHost, c.stream()));
+        c.synchronize();
+        double d_par = 0.0, d_perp = 0.0;
+        for (std::size_t j = 0; j < P; ++j) {
+          dv[j] = hp[j] - p0[j];
+          d_par += dv[j] * u1[j];
+          d_perp += dv[j] * u_perp[j];
+        }
+        const double tan_err = ratio * d_par - d_perp;
+        const double quad = bad_geo * (d_perp * d_perp) + bad_tan * (tan_err * tan_err) +
+                            both_bad * (d_par * d_par);
+        for (std::size_t i = 0; i < n; ++i) {
+          double lin = 0.0;
+          const double* row = Om.matrix_view().row_ptr(i);
+          for (std::size_t j = 0; j < P; ++j) lin += row[j] * dv[j];
+          const double sgn = (i % 2 == 0) ? +1.0 : -1.0;
+          hlp[i] = lin + sgn * quad;
+        }
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(lpl[k], hlp.data(), n * sizeof(double),
+                                            cudaMemcpyHostToDevice, c.stream()));
+      }
+    };
+  };
+
+  const double amp_bad_geo = 0.25 / (c2 * c2);
+  const double tan_scale = (c2 * a1) / std::max(std::abs(a1 + b2), 1.0e-12);
+  const double amp_bad_tan = 0.05 / (tan_scale * tan_scale);
+
+  // Case 1: Subsample favors geodesic, disjoint OOS callback penalizes geodesic:
+  {
+    auto sub_fn = make_ctrl_multi(O_sub, 0.0, amp_bad_tan, 0.0);
+    auto oos_fn = make_ctrl_multi(O_oos, amp_bad_geo, 0.0, 0.0);
+
+    EkSpringConfig c_sub = cfg;
+    c_sub.geodesic_oos_guard = false;
+    DeviceBuffer<double> d_ps;
+    d_ps.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_sub(c_sub, blocks, P, &ctx, d_ps.data());
+    EkSpringStepHooks<double> hs{};
+    hs.sub_multi_fn = sub_fn;
+    hs.oos_multi_fn = oos_fn;
+    make_vjp_fns(hs);
+    const auto st_sub = opt_sub.step_from_subsample(
+        ctx, d_ps.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+        false, {}, r_oos, {}, {}, hs);
+
+    EkSpringConfig c_oos = cfg;
+    c_oos.geodesic_oos_guard = true;
+    DeviceBuffer<double> d_po;
+    d_po.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_oos(c_oos, blocks, P, &ctx, d_po.data());
+    EkSpringStepHooks<double> ho{};
+    ho.sub_multi_fn = sub_fn;
+    ho.oos_multi_fn = oos_fn;
+    make_vjp_fns(ho);
+    const auto st_oos = opt_oos.step_from_subsample(
+        ctx, d_po.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+        false, {}, r_oos, {}, {}, ho);
+    const auto p_oos_out = download_as_f64(ctx, d_po);
+
+    REQUIRE_TRUE(st_sub.rnc.backtracks == 0 && st_sub.rnc.accel_scale > 0.0,
+                 "CUDA geodesic_oos_guard=false accepts on clean subsample");
+    REQUIRE_TRUE(st_oos.rnc.backtracks == 1 && st_oos.rnc.accel_scale == 0.0 &&
+                     st_oos.oos_fs_norm > 0.0 &&
+                     max_abs_diff(p_oos_out.data(), p_k1.data(), P) < 1.0e-11,
+                 "CUDA geodesic_oos_guard=true must reject strictly from disjoint OOS callback");
+  }
+
+  // Case 2 (vice versa): Subsample penalizes geodesic, disjoint OOS callback favors geodesic:
+  {
+    auto sub_fn = make_ctrl_multi(O_sub, amp_bad_geo, 0.0, 0.0);
+    auto oos_fn = make_ctrl_multi(O_oos, 0.0, amp_bad_tan, 0.0);
+
+    EkSpringConfig c_sub = cfg;
+    c_sub.geodesic_oos_guard = false;
+    DeviceBuffer<double> d_ps;
+    d_ps.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_sub(c_sub, blocks, P, &ctx, d_ps.data());
+    EkSpringStepHooks<double> hs{};
+    hs.sub_multi_fn = sub_fn;
+    hs.oos_multi_fn = oos_fn;
+    make_vjp_fns(hs);
+    const auto st_sub = opt_sub.step_from_subsample(
+        ctx, d_ps.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+        false, {}, r_oos, {}, {}, hs);
+
+    EkSpringConfig c_oos = cfg;
+    c_oos.geodesic_oos_guard = true;
+    DeviceBuffer<double> d_po;
+    d_po.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_oos(c_oos, blocks, P, &ctx, d_po.data());
+    EkSpringStepHooks<double> ho{};
+    ho.sub_multi_fn = sub_fn;
+    ho.oos_multi_fn = oos_fn;
+    make_vjp_fns(ho);
+    const auto st_oos = opt_oos.step_from_subsample(
+        ctx, d_po.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+        false, {}, r_oos, {}, {}, ho);
+    const auto p_oos_out = download_as_f64(ctx, d_po);
+
+    REQUIRE_TRUE(st_sub.rnc.backtracks == 1 && st_sub.rnc.accel_scale == 0.0,
+                 "CUDA geodesic_oos_guard=false rejects on bad subsample");
+    REQUIRE_TRUE(st_oos.rnc.backtracks == 0 && st_oos.rnc.accel_scale > 0.0 &&
+                     max_abs_diff(p_oos_out.data(), p_k2_raw.data(), P) < 1.0e-11,
+                 "CUDA geodesic_oos_guard=true accepts when disjoint OOS callback favors geodesic");
+  }
+
+  // Case 3: K=1 Adaptive FS-TR reacts strictly to disjoint OOS callback (not subsample):
+  {
+    const double amp_both = 0.25 / (a1 * a1);
+    auto sub_clean = make_ctrl_multi(O_sub, 0.0, 0.0, 0.0);
+    auto oos_bad = make_ctrl_multi(O_oos, 0.0, 0.0, amp_both);
+
+    EkSpringConfig c_s = cfg;
+    c_s.use_geodesic = false;
+    c_s.geodesic_oos_guard = false;
+    EkSpringConfig c_o = c_s;
+    c_o.geodesic_oos_guard = true;
+
+    DeviceBuffer<double> d_ps, d_po;
+    d_ps.upload(p0.data(), P, ctx.stream());
+    d_po.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_s(c_s, blocks, P, &ctx, d_ps.data());
+    GpuEkSpringOptimizer<double> opt_o(c_o, blocks, P, &ctx, d_po.data());
+    EkSpringStepHooks<double> h{};
+    h.sub_multi_fn = sub_clean;
+    h.oos_multi_fn = oos_bad;
+    opt_s.step_from_subsample(ctx, d_ps.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32,
+                              -5.0, 0.5, false, {}, r_oos, {}, {}, h);
+    opt_o.step_from_subsample(ctx, d_po.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32,
+                              -5.0, 0.5, false, {}, r_oos, {}, {}, h);
+    REQUIRE_TRUE(opt_s.download_state(ctx).adaptive_nc > cfg.norm_anneal.nc_init,
+                 "CUDA Adaptive FS-TR grows nc on clean subsample when oos_guard=false");
+    REQUIRE_TRUE(opt_o.download_state(ctx).adaptive_nc < cfg.norm_anneal.nc_init,
+                 "CUDA Adaptive FS-TR shrinks nc on high-defect disjoint OOS when oos_guard=true");
+  }
+
+  // Case 4: Non-finite OOS values (BOTH FD callback AND explicit d_O_oos, BOTH NaN & +Inf):
+  for (bool use_explicit : {false, true}) {
+    for (double bad_val : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+      EkSpringConfig c_nf = cfg;
+      c_nf.ring_slots = 4;
+      c_nf.cov_warmup_steps = 0;
+      c_nf.eig_update_every = 100;
+      c_nf.use_geodesic = true;
+      c_nf.geodesic_oos_guard = true;
+      c_nf.adaptive_fs_tr = true;
+      c_nf.norm_anneal = {2.0e-3, 2.0e-3, 100};
+
+      DeviceBuffer<double> dp;
+      dp.upload(p0.data(), P, ctx.stream());
+      GpuEkSpringOptimizer<double> opt(c_nf, blocks, P, &ctx, dp.data());
+
+      bool inject_bad = false;
+      EkSpringStepHooks<double> h{};
+      make_vjp_fns(h);
+      h.oos_multi_fn = [&O_oos, &p0, &inject_bad, bad_val, P, r_oos](
+                           CudaContext& c, std::size_t npts, const double* const* pl,
+                           double* const* lpl) {
+        std::vector<double> hp(P), hlp(r_oos);
+        for (std::size_t k = 0; k < npts; ++k) {
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(hp.data(), pl[k], P * sizeof(double),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          for (std::size_t i = 0; i < r_oos; ++i) {
+            double lin = 0.0;
+            const double* row = O_oos.matrix_view().row_ptr(i);
+            for (std::size_t j = 0; j < P; ++j) lin += row[j] * (hp[j] - p0[j]);
+            hlp[i] = lin;
+          }
+          if (inject_bad && k == 0) hlp[2] = bad_val;
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(lpl[k], hlp.data(), r_oos * sizeof(double),
+                                              cudaMemcpyHostToDevice, c.stream()));
+        }
+      };
+
+      // 2 clean steps to populate ring & adaptive_nc:
+      for (int s = 0; s < 2; ++s) {
+        opt.step_from_subsample(ctx, dp.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32,
+                                -5.0, 0.5, /*skip_eigen_refresh=*/(s > 0),
+                                use_explicit ? d_O_oos.matrix_view(r_oos, P)
+                                             : ConstDeviceMatrixView<double>{},
+                                r_oos, {}, {}, h);
+      }
+      REQUIRE_TRUE(opt.ring_count() == 2, "CUDA ring populated before non-finite OOS step");
+      const auto p_before = download_as_f64(ctx, dp);
+      const auto st_before = opt.download_state(ctx);
+
+      core::Tensor<double> O_oos_bad = O_oos;
+      O_oos_bad(2, 0) = bad_val;
+      DeviceBuffer<double> d_O_bad;
+      d_O_bad.upload(O_oos_bad.data(), r_oos * P, ctx.stream());
+      inject_bad = !use_explicit;
+
+      const auto st_bad = opt.step_from_subsample(
+          ctx, dp.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+          /*skip_eigen_refresh=*/true,
+          use_explicit ? d_O_bad.matrix_view(r_oos, P) : ConstDeviceMatrixView<double>{},
+          r_oos, {}, {}, h);
+      const auto p_after_bad = download_as_f64(ctx, dp);
+      const auto st_after_bad = opt.download_state(ctx);
+
+      REQUIRE_TRUE(st_bad.nan_rolled_back, "CUDA non-finite OOS must trigger safe nan_rolled_back=true");
+      REQUIRE_TRUE(st_bad.trust_scale == 0.0 && st_bad.buffer_scale == 0.0 &&
+                       st_bad.oos_fs_norm == 0.0 && st_bad.step_norm == 0.0 &&
+                       st_bad.rnc.accel_scale == 0.0,
+                   "CUDA non-finite OOS must zero step/trust/buffer scales and skip geodesic");
+      REQUIRE_TRUE(max_abs_diff(p_after_bad.data(), p_before.data(), P) == 0.0,
+                   "CUDA non-finite OOS must leave parameters completely untouched");
+      REQUIRE_TRUE(opt.ring_count() == 0, "CUDA non-finite OOS must flush ring");
+      REQUIRE_TRUE(st_after_bad.adaptive_nc < st_before.adaptive_nc,
+                   "CUDA non-finite OOS must shrink adaptive_nc safely");
+
+      // Next clean step must recover:
+      inject_bad = false;
+      const auto st_rec = opt.step_from_subsample(
+          ctx, dp.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+          /*skip_eigen_refresh=*/true,
+          use_explicit ? d_O_oos.matrix_view(r_oos, P) : ConstDeviceMatrixView<double>{},
+          r_oos, {}, {}, h);
+      const auto p_rec = download_as_f64(ctx, dp);
+      REQUIRE_TRUE(!st_rec.nan_rolled_back && std::isfinite(st_rec.step_norm) &&
+                       max_abs_diff(p_rec.data(), p_before.data(), P) > 1.0e-8,
+                   "CUDA GpuEkSpringOptimizer must recover cleanly after non-finite OOS");
+    }
+  }
+
+  // Case 5: Unified 10-MAD finite outlier parity between CPU & CUDA on explicit O_oos:
+  {
+    core::Tensor<double> O_oos_out = O_oos;
+    for (std::size_t j = 0; j < P; ++j) O_oos_out(0, j) *= 1.0e5;
+    DeviceBuffer<double> d_O_out;
+    d_O_out.upload(O_oos_out.data(), r_oos * P, ctx.stream());
+
+    EkSpringConfig c_par = cfg;
+    c_par.use_geodesic = false;
+    c_par.adaptive_fs_tr = false;
+    std::vector<double> p_cpu = p0;
+    EkSpringOptimizer opt_cpu(c_par, blocks, P, p_cpu.data());
+    DeviceBuffer<double> d_pg;
+    d_pg.upload(p0.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<double> opt_gpu(c_par, blocks, P, &ctx, d_pg.data());
+
+    const auto sc = opt_cpu.step_from_subsample(
+        p_cpu.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+        nullptr, nullptr, nullptr, false, O_oos_out.matrix_view(), {});
+    const auto sg = opt_gpu.step_from_subsample(
+        ctx, d_pg.data(), d_g.data(), d_O_sub.matrix_view(r, P), {}, 32, -5.0, 0.5,
+        false, d_O_out.matrix_view(r_oos, P));
+    const auto p_gpu = download_as_f64(ctx, d_pg);
+    REQUIRE_TRUE(!sg.nan_rolled_back &&
+                     std::abs(sg.oos_fs_norm - sc.oos_fs_norm) < 1.0e-10 &&
+                     max_abs_diff(p_gpu.data(), p_cpu.data(), P) < 1.0e-11,
+                 "CUDA & CPU explicit O_oos 10-MAD winsorized variance must match (< 1e-10)");
+  }
+  std::printf("  [CUDA Disjoint OOS Guard + Adaptive FS-TR + Non-Finite OOS + 10-MAD Parity] OK\n");
+}
+
+// =============================================================================
+// Test 11: CUDA Ring Incompatible->Compatible Re-Enable & m_diag Drift Auto-Flush
+// =============================================================================
+
+template <typename T>
+void run_cuda_ring_reenable_and_drift_typed(CudaContext& ctx, const char* label) {
+  const std::size_t P = 24;
+  const std::size_t r = 8;
+  std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
+      "diag_ring_reg", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+  core::PCG64 rng(202611ULL);
+  std::vector<double> p0(P, 0.0), g0(P, 0.0);
+  rng.fill_normal(p0.data(), P, 0.0, 0.2);
+  rng.fill_normal(g0.data(), P, 0.0, 0.1);
+
+  EkSpringConfig cfg;
+  cfg.subsample_size = r;
+  cfg.centered_marginal_kfac = true;
+  cfg.ekfac_mode = EkfacMode::Raw;
+  cfg.use_pi_damping = false;
+  cfg.ring_slots = 4;
+  cfg.cov_warmup_steps = 0;
+  cfg.eig_update_every = 100;
+  cfg.cov_update_every = 100;
+  cfg.ekfac_ema_decay = 0.20;
+  cfg.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+  cfg.ring_geodesic_sigma_fs = 0.0;
+  cfg.ring_reset_fs_norm = 0.0;
+  cfg.use_oos_trust_region = false;
+  cfg.use_geodesic = false;
+
+  core::Tensor<double> O_base({r, P}, false);
+  rng.fill_normal(O_base.data(), O_base.size(), 0.0, 0.3);
+  auto make_O = [&](double mult) {
+    core::Tensor<double> O_s({r, P}, false);
+    for (std::size_t idx = 0; idx < O_s.size(); ++idx) {
+      O_s.data()[idx] = mult * (O_base.data()[idx] + 0.01 * rng.normal());
+    }
+    return O_s;
+  };
+
+  // Part A: Ring incompatible -> compatible re-enable regression with UNCHANGED (r, P):
+  {
+    const auto p_t = to_vec_T<T>(p0);
+    const auto g_t = to_vec_T<T>(g0);
+    DeviceBuffer<T> d_p, d_g, d_O(r * P);
+    d_p.upload(p_t.data(), P, ctx.stream());
+    d_g.upload(g_t.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<T> opt(cfg, blocks, P, &ctx, d_p.data());
+
+    auto step_with_mult = [&](double mult, bool skip_eig) {
+      const auto O_s = make_O(mult);
+      std::vector<double> o_f64(O_s.data(), O_s.data() + r * P);
+      const auto o_t = to_vec_T<T>(o_f64);
+      d_O.upload(o_t.data(), r * P, ctx.stream());
+      return opt.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, 32,
+                                     -5.0, 0.5, skip_eig);
+    };
+
+    step_with_mult(1.0, false);
+    step_with_mult(1.0, true);
+    REQUIRE_TRUE(opt.effective_ring_slots() == 4 && opt.ring_count() == 2,
+                 "CUDA Ring active and accumulating before incompatible toggle");
+
+    // Temporarily force !ring_compatible via ps_clip lifecycle override with identical (r, P):
+    opt.set_lifecycle_overrides(/*active=*/true, /*use_history=*/false, /*history_len=*/0,
+                                /*alpha_eff=*/0.20, /*gauge_weight=*/0.0, /*use_ps_clip=*/true,
+                                /*use_two_way_damping=*/false, /*hold_rprog_unity=*/false,
+                                /*damping_min=*/1.0e-3, /*use_snr_tr=*/false, /*nc_min=*/1.0e-3,
+                                /*nc_max=*/1.0e-3, /*in_polish=*/false, /*polish_progress=*/0.0);
+    step_with_mult(1.0, true);
+    REQUIRE_TRUE(opt.effective_ring_slots() == 1 && opt.ring_count() == 0,
+                 "CUDA Ring drops to eff_ring_slots=1 and flushes when !ring_compatible");
+
+    // Restore compatibility with UNCHANGED (r, P) -> must re-enable to eff_ring_slots=4!
+    opt.clear_lifecycle_overrides();
+    step_with_mult(1.0, true);
+    REQUIRE_TRUE(opt.effective_ring_slots() == 4 && opt.ring_count() == 1,
+                 "CUDA Ring must genuinely re-enable (eff_ring_slots=4, ring_count=1) on restored compatibility");
+    step_with_mult(1.0, true);
+    REQUIRE_TRUE(opt.effective_ring_slots() == 4 && opt.ring_count() == 2,
+                 "CUDA Ring continues accumulating slot 2 after re-enable");
+    step_with_mult(1.0, true);
+    REQUIRE_TRUE(opt.effective_ring_slots() == 4 && opt.ring_count() == 3,
+                 "CUDA Ring continues accumulating slot 3 after re-enable");
+  }
+
+  // Part B: Ring m_diag drift auto-flush (rms_log_drift > 0.35) + CPU/GPU FP64 parity:
+  {
+    const auto p_t = to_vec_T<T>(p0);
+    const auto g_t = to_vec_T<T>(g0);
+    DeviceBuffer<T> d_p, d_g, d_O(r * P);
+    d_p.upload(p_t.data(), P, ctx.stream());
+    d_g.upload(g_t.data(), P, ctx.stream());
+    GpuEkSpringOptimizer<T> opt_gpu(cfg, blocks, P, &ctx, d_p.data());
+
+    std::vector<double> p_cpu = p0;
+    EkSpringOptimizer opt_cpu(cfg, blocks, P, p_cpu.data());
+
+    const double mults[6] = {1.0, 1.0, 1.0, 5.0, 5.0, 5.0};
+    const std::size_t expected_counts[6] = {1, 2, 3, 1, 2, 3};
+    for (int s = 0; s < 6; ++s) {
+      const auto O_s = make_O(mults[s]);
+      std::vector<double> o_vec(O_s.data(), O_s.data() + r * P);
+      const auto o_t = to_vec_T<T>(o_vec);
+      d_O.upload(o_t.data(), r * P, ctx.stream());
+
+      opt_gpu.step_from_subsample(ctx, d_p.data(), d_g.data(), d_O.matrix_view(r, P), {}, 32,
+                                  -5.0, 0.5, /*skip_eigen_refresh=*/(s > 0));
+      opt_cpu.step_from_subsample(p_cpu.data(), g0.data(), O_s.matrix_view(), {}, 32, false,
+                                  -5.0, 0.5, nullptr, nullptr, nullptr,
+                                  /*skip_eigen_refresh=*/(s > 0));
+      REQUIRE_TRUE(opt_gpu.ring_count() == expected_counts[s],
+                   "CUDA Ring m_diag drift flush must reset ring_count to 1 on drift and re-accumulate");
+      REQUIRE_TRUE(opt_cpu.ring_count() == expected_counts[s],
+                   "CPU Ring m_diag drift flush matches CUDA ring_count");
+    }
+    if constexpr (std::is_same_v<T, double>) {
+      const auto p_gpu = download_as_f64(ctx, d_p);
+      REQUIRE_TRUE(max_abs_diff(p_gpu.data(), p_cpu.data(), P) < 1.0e-10,
+                   "CUDA FP64 & CPU Ring m_diag drift auto-flush parameter parity (< 1e-10)");
+    }
+  }
+  std::printf("  [CUDA Ring Re-Enable (4->1->4) & m_diag Drift Auto-Flush (%s)] OK\n", label);
+}
+
+void test_cuda_ring_reenable_and_md_drift_flush(CudaContext& ctx) {
+  run_cuda_ring_reenable_and_drift_typed<double>(ctx, "FP64");
+  run_cuda_ring_reenable_and_drift_typed<float>(ctx, "FP32");
+}
+
 }  // namespace
 
 int main() {
@@ -2452,6 +4329,22 @@ int main() {
 
   test_centered_diag_and_centered_shrink_gpu(ctx);
   std::printf("[PASS] 7. O1 center_diag & O2 CenteredShrink CPU/GPU parity (KFAC + EK-SPRING Path 2A & 2B, FP64 & FP32)\n");
+
+  test_ekspring_p1_centered_ring_gpu(ctx);
+  test_res_optimizer_gpu(ctx);
+  std::printf("[PASS] 7. EK-SPRING P-I & RES (CK-EKFAC + BF16/FP64 Geodesic Ring + exact Ring RNC)\n");
+
+  test_res_vjp_geodesic_and_adaptive_fs_gpu(ctx);
+  std::printf("[PASS] 8. RES Full-Batch VJP Geodesic (Self2pt/Polar4pt, Path2A/2B, rs=1/4) + MAD Clip + Comparative Rejection + Adaptive FS-TR\n");
+
+  test_analytical_fubini_study_and_christoffel_geodesic_gpu(ctx);
+  std::printf("[PASS] 9. Analytical Fubini-Study metric & Christoffel geodesic verification on CUDA FP64 (kappa=0,1.5)\n");
+
+  test_cuda_oos_guard_and_nonfinite_oos(ctx);
+  std::printf("[PASS] 10. CUDA Disjoint OOS Guard, Adaptive FS-TR, Non-Finite OOS Protection & 10-MAD Parity\n");
+
+  test_cuda_ring_reenable_and_md_drift_flush(ctx);
+  std::printf("[PASS] 11. CUDA Ring Re-Enable Regression (FP64/FP32) & m_diag Drift Auto-Flush\n");
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");
