@@ -72,7 +72,7 @@ struct TrainStatsSchema {
   bool is_complex = false;
   bool modern_sampler = false;
   bool smc_enabled = false;
-  std::string optimizer = "kfac";  ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"`
+  std::string optimizer = "kfac";  ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"res"`
   std::size_t num_states = 0;      ///< `0` -> ground state; `K >= 1` -> `energy_0..K-1`, `variance_0..K-1`
   bool has_s2 = false;
   bool has_dipole = false;

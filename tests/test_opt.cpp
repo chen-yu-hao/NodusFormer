@@ -2135,6 +2135,1684 @@ void test_ekspring_det_weights_controls() {
   }
 }
 
+void test_ekspring_p1_centered_ring() {
+  // 1. Compatibility alias `apply_ekspring_p1_preset` -> RES (H=16, r=128, K=2, CK-EKFAC + immediate EMA):
+  FermiNetConfig cfg = presets::make_ch4();
+  cfg.apply_cli_override("optim.round2.history_len=4");
+  cfg.apply_cli_override("optim.robust.ps_clip=true");
+  presets::apply_ekspring_p1_preset(cfg);
+  cfg.validate();
+
+  REQUIRE_TRUE(cfg.optim.optimizer == "res", "P-I alias optimizer == res");
+  REQUIRE_NEAR(cfg.optim.ema_decay, 0.999, 1.0e-15, "P-I ema_decay");
+  REQUIRE_TRUE(cfg.optim.ema_start_step == 0, "P-I ema_start_step == 0");
+  REQUIRE_NEAR(cfg.optim.lr.rate, 0.012, 1.0e-15, "P-I lr.rate");
+  REQUIRE_NEAR(cfg.optim.lr.decay, 1.0, 1.0e-15, "P-I lr.decay");
+  REQUIRE_NEAR(cfg.optim.lr.delay, 100000.0, 1.0e-15, "P-I lr.delay");
+  REQUIRE_TRUE(cfg.mcmc.steps == 5, "P-I mcmc.steps == 5");
+  REQUIRE_TRUE(cfg.optim.round2.history_len == 0 && !cfg.optim.robust.ps_clip &&
+                   !cfg.optim.lifecycle.enabled,
+               "P-I alias clears round2/robust/lifecycle overrides");
+
+  const EkSpringConfig ec = cfg.optim.resolved_ekspring_config();
+  REQUIRE_TRUE(ec.centered_marginal_kfac && ec.ekfac_mode == EkfacMode::Raw && ec.use_pi_damping,
+               "P-I CK-EKFAC flags");
+  REQUIRE_TRUE(ec.cov_update_every == 5 && ec.eig_update_every == 500 && ec.cov_warmup_steps == 50,
+               "P-I curvature cadence");
+  REQUIRE_TRUE(ec.ring_slots == 16 && ec.subsample_mode == SubsampleMode::Contiguous &&
+                   ec.momentum_gain_mode == MomentumGainMode::UnitEma,
+               "P-I ring/subsample/momentum_gain_mode");
+  REQUIRE_NEAR(ec.ring_decay, 0.95, 1.0e-15, "P-I ring_decay");
+  REQUIRE_NEAR(ec.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "P-I ring_geodesic_sigma_fs");
+  REQUIRE_NEAR(ec.ring_vram_budget_gib, 6.0, 1.0e-15, "P-I ring_vram_budget_gib");
+  REQUIRE_NEAR(ec.damping.damping, 1.0e-4, 1.0e-15, "P-I damping");
+  REQUIRE_NEAR(ec.damping.damping_min, 5.0e-5, 1.0e-15, "P-I damping_min");
+  REQUIRE_NEAR(ec.damping.damping_decay, 1.5, 1.0e-15, "P-I damping_decay");
+  REQUIRE_NEAR(ec.damping.damping_delay, 10000.0, 1.0e-15, "P-I damping_delay");
+  REQUIRE_TRUE(ec.damping.mode == DampingMode::Adaptive && ec.use_oos_trust_region && ec.use_geodesic,
+               "P-I damping mode / OOS / geodesic");
+
+  const FermiNetConfig rt = FermiNetConfig::from_json(cfg.to_json());
+  rt.validate();
+  const EkSpringConfig rt_ec = rt.optim.resolved_ekspring_config();
+  REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.ema_start_step == 0 &&
+                   rt_ec.centered_marginal_kfac && rt_ec.ring_slots == 16 &&
+                   rt_ec.eig_update_every == 500 &&
+                   rt_ec.subsample_mode == SubsampleMode::Contiguous &&
+                   rt_ec.damping.mode == DampingMode::Adaptive,
+               "P-I JSON round-trip flags");
+  REQUIRE_NEAR(rt_ec.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "P-I JSON round-trip sigma_fs");
+  REQUIRE_NEAR(rt_ec.damping.damping_decay, 1.5, 1.0e-15, "P-I JSON round-trip damping_decay");
+  REQUIRE_NEAR(rt_ec.damping.damping_delay, 10000.0, 1.0e-15, "P-I JSON round-trip damping_delay");
+
+  // Validation guards (both legacy optim.ekspring.* and optim.res.*):
+  auto expect_invalid = [&](const FermiNetConfig& base, const std::string& ov, const char* msg) {
+    FermiNetConfig bad = base;
+    bool threw = false;
+    try {
+      bad.apply_cli_override(ov);
+      bad.validate();
+    } catch (...) {
+      threw = true;
+    }
+    REQUIRE_TRUE(threw, msg);
+  };
+  FermiNetConfig ek_base = presets::make_ch4();
+  ek_base.apply_cli_override("optim.optimizer=ekspring");
+  ek_base.apply_cli_override("optim.ekspring.ring_slots=16");
+  expect_invalid(ek_base, "optim.ekspring.ring_slots=0", "ekspring ring_slots=0 must throw");
+  expect_invalid(ek_base, "optim.ekspring.ring_slots=65", "ekspring ring_slots=65 must throw");
+  expect_invalid(ek_base, "optim.ekspring.ring_decay=0.0", "ekspring ring_decay=0 must throw");
+  expect_invalid(ek_base, "optim.ekspring.ring_geodesic_sigma_fs=-0.1", "ekspring negative sigma_fs must throw");
+  expect_invalid(ek_base, "optim.round2.history_len=4", "ekspring ring_slots>1 + round2.history_len>0 must throw");
+  expect_invalid(cfg, "optim.round2.history_len=4", "res H>1 + round2.history_len>0 must throw");
+
+  // 2. Auto-VRAM cap + `should_update_eig` gating + geodesic slot weight normalization:
+  REQUIRE_TRUE(compute_capped_ring_slots(16, 128, 1000000, 2, 6.0, 20ULL << 30) == 16,
+               "VRAM cap preserves K=16 under 6 GiB budget");
+  const std::size_t capped = compute_capped_ring_slots(16, 128, 1000000, 2, 0.5, 20ULL << 30);
+  REQUIRE_TRUE(capped >= 1 && capped < 16, "VRAM cap shrinks K when budget is tight");
+
+  EkSpringConfig leg_ec{};
+  leg_ec.eig_update_every = 500;
+  REQUIRE_TRUE(!leg_ec.should_update_eig(32) && !leg_ec.should_update_eig(64) &&
+                   !leg_ec.should_update_eig(128),
+               "Legacy should_update_eig unchanged at {32,64,128}");
+  REQUIRE_TRUE(ec.should_update_eig(32) && ec.should_update_eig(64) && ec.should_update_eig(128),
+               "CK-EKFAC should_update_eig fires at {32,64,128}");
+
+  std::vector<double> sw;
+  std::vector<double> fs_sq = {0.01, 0.04, 0.09, 0.02};
+  compute_ring_slot_weights(4, 2, 4, 0.95, 0.10, fs_sq, sw);
+  double sw_sum_sq = 0.0;
+  for (double w : sw) sw_sum_sq += w * w;
+  REQUIRE_NEAR(sw_sum_sq, 1.0, 1.0e-14, "Ring slot weights sum(w_s^2) == 1.0");
+  REQUIRE_TRUE(sw[2] > sw[1] && sw[1] > sw[0], "Ring slot weights monotonically favor newer slots");
+
+  // 3. Exact `CK-EKFAC` trace identity (`tr(K_c) / tr(ekfac_hat) == 1.0`) + shift invariance + sign-flip + NaN rollback:
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  {
+    ParamBlockMeta b;
+    b.name = "dense0";
+    b.kfac_type = ParamBlockType::DenseKronecker;
+    b.offset = off;
+    b.in_dim = 6;
+    b.out_dim = 5;
+    b.size = 35;
+    b.has_bias = true;
+    b.bias_offset = off + 30;
+    b.shape = {6, 5};
+    blocks.push_back(b);
+    off += 35;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "qmc0";
+    b.kfac_type = ParamBlockType::QmcBlockedDense;
+    b.offset = off;
+    b.in_dim = 3;
+    b.out_dim = 6;  // 3 * n_orb (n_orb = 2)
+    b.repeat_count = 2;
+    b.size = 36;
+    b.shape = {3, 3, 2, 2};
+    blocks.push_back(b);
+    off += 36;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "scale0";
+    b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+    b.offset = off;
+    b.size = 8;
+    blocks.push_back(b);
+    off += 8;
+  }
+  {
+    ParamBlockMeta b;
+    b.name = "diag0";
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.offset = off;
+    b.size = 7;
+    blocks.push_back(b);
+    off += 7;
+  }
+  const std::size_t P = off + 5;  // +5 uncovered params
+  const std::size_t r = 16;
+  const std::size_t B = 64;
+
+  core::PCG64 rng(20261216ULL);
+  core::Tensor<double> O_raw({r, P}, false);
+  rng.fill_normal(O_raw.data(), O_raw.size(), 0.0, 0.4);
+  std::vector<double> col_shift(P, 0.0);
+  for (std::size_t j = 0; j < P; ++j) col_shift[j] = 10.0 * rng.normal();
+  core::Tensor<double> O_shifted({r, P}, false);
+  for (std::size_t i = 0; i < r; ++i) {
+    for (std::size_t j = 0; j < P; ++j) {
+      O_shifted(i, j) = O_raw(i, j) + col_shift[j];
+    }
+  }
+
+  // Exact trace identity on single batch (`cov_ema_decay = 0.0` -> `C_A, C_G` exact sample marginals):
+  {
+    core::Tensor<double> O_bar({r, P}, false);
+    const double inv_r = 1.0 / static_cast<double>(r);
+    const double inv_sqrt_rm1 = 1.0 / std::sqrt(static_cast<double>(r - 1));
+    for (std::size_t j = 0; j < P; ++j) {
+      double mu = 0.0;
+      for (std::size_t i = 0; i < r; ++i) mu += O_raw(i, j);
+      mu *= inv_r;
+      for (std::size_t i = 0; i < r; ++i) O_bar(i, j) = (O_raw(i, j) - mu) * inv_sqrt_rm1;
+    }
+    KfacCurvatureEstimator est(blocks, P);
+    est.set_centered_marginal_mode(true);
+    est.update_ema_from_centered_scores(O_bar.matrix_view(), 0.0);
+    est.update_eigenbases();
+    std::vector<double> kfac_diag(P, 0.0);
+    est.extract_kfac_diag(kfac_diag.data());
+    core::Tensor<double> U_eig({r, P}, false);
+    est.project_batch_to_eigenbasis(O_bar.matrix_view(), U_eig.matrix_view());
+    std::vector<double> ekfac_hat(P, 0.0);
+    for (std::size_t j = 0; j < P; ++j) {
+      double s2 = 0.0;
+      for (std::size_t i = 0; i < r; ++i) s2 += U_eig(i, j) * U_eig(i, j);
+      ekfac_hat[j] = s2;
+    }
+    for (const auto& b : blocks) {
+      double tr_k = 0.0, tr_e = 0.0;
+      if (b.kfac_type == ParamBlockType::DenseKronecker ||
+          b.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+        const std::size_t w_sz = b.in_dim * b.out_dim;
+        for (std::size_t k = 0; k < w_sz; ++k) {
+          tr_k += kfac_diag[b.offset + k];
+          tr_e += ekfac_hat[b.offset + k];
+        }
+        if (b.has_bias) {
+          for (std::size_t k = 0; k < b.out_dim; ++k) {
+            tr_k += kfac_diag[b.bias_offset + k];
+            tr_e += ekfac_hat[b.bias_offset + k];
+          }
+        }
+      } else {
+        for (std::size_t k = 0; k < b.size; ++k) {
+          tr_k += kfac_diag[b.offset + k];
+          tr_e += ekfac_hat[b.offset + k];
+        }
+      }
+      REQUIRE_NEAR(tr_k / tr_e, 1.0, 1.0e-12, "CK-EKFAC exact trace ratio tr(K_c)/tr(ekfac_hat) == 1.0");
+    }
+  }
+
+  // Multi-step shift invariance (`O -> O + c`), sign-flip invariance, & NaN rollback with Geodesic Ring:
+  EkSpringConfig p1_cfg;
+  p1_cfg.centered_marginal_kfac = true;
+  p1_cfg.ekfac_mode = EkfacMode::Raw;
+  p1_cfg.use_pi_damping = true;
+  p1_cfg.cov_update_every = 2;
+  p1_cfg.eig_update_every = 5;
+  p1_cfg.cov_warmup_steps = 2;
+  p1_cfg.ring_slots = 4;
+  p1_cfg.ring_decay = 0.95;
+  p1_cfg.ring_geodesic_sigma_fs = 0.10;
+  p1_cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+  p1_cfg.momentum = {0.92, 0.0, 4};
+  p1_cfg.alpha = {0.20, AlphaScheduleMode::Fixed, 0.20, 1.0, 10000.0};
+  p1_cfg.damping = {1.0e-4, DampingMode::Adaptive, 5.0e-5, 100.0, 1.5, 10000.0, 1.0e-3, 0.95};
+  p1_cfg.norm_anneal = {1.0e-3, 1.0e-3, 10000};
+  p1_cfg.lr = {0.012, 1.0, 100000.0};
+  p1_cfg.use_oos_trust_region = false;
+  p1_cfg.use_geodesic = false;
+
+  std::vector<double> p_init(P, 0.0);
+  rng.fill_normal(p_init.data(), P, 0.0, 0.2);
+  std::vector<double> p_a = p_init, p_b = p_init, p_c = p_init;
+  EkSpringOptimizer opt_a(p1_cfg, blocks, P, p_a.data());
+  EkSpringOptimizer opt_b(p1_cfg, blocks, P, p_b.data());
+  EkSpringOptimizer opt_c(p1_cfg, blocks, P, p_c.data());
+
+  for (int s = 0; s < 8; ++s) {
+    core::Tensor<double> O_s({r, P}, false), O_sh({r, P}, false);
+    rng.fill_normal(O_s.data(), O_s.size(), 0.0, 0.3);
+    for (std::size_t i = 0; i < r; ++i) {
+      for (std::size_t j = 0; j < P; ++j) O_sh(i, j) = O_s(i, j) + col_shift[j];
+    }
+    std::vector<double> g(P, 0.0);
+    rng.fill_normal(g.data(), P, 0.0, 0.1);
+    const double var = 0.5 + 0.05 * s;
+
+    opt_a.step_from_subsample(p_a.data(), g.data(), O_s.matrix_view(), {}, B, false, -5.0, var);
+    opt_b.step_from_subsample(p_b.data(), g.data(), O_sh.matrix_view(), {}, B, false, -5.0, var);
+    opt_c.step_from_subsample(p_c.data(), g.data(), O_s.matrix_view(), {}, B, false, -5.0, var);
+
+    if (s == 0) {
+      // Flip eigenvector signs during warmup (t=1 < cov_warmup_steps=2 auto-flushes both rings,
+      // then s=1..4 accumulate L=1..4 slots in opposite-sign eigenbases!):
+      opt_c.estimator().flip_eigenbasis_signs_for_test(0, 0xCAFEBABEULL);
+      opt_c.estimator().flip_eigenbasis_signs_for_test(1, 0x12345678ULL);
+    }
+    REQUIRE_TRUE(max_abs_diff(p_a.data(), p_b.data(), P) < 1.0e-11,
+                 "CK-EKFAC + Ring must be shift-invariant under O -> O + c");
+    REQUIRE_TRUE(max_abs_diff(p_a.data(), p_c.data(), P) < 1.0e-12,
+                 "CK-EKFAC + Ring must be invariant under +/-1 eigenvector sign flips");
+  }
+
+  // NaN rollback leaves parameters unchanged and flushes ring safely:
+  std::vector<double> p_before_nan = p_a;
+  std::vector<double> g_nan(P, 0.0);
+  g_nan[0] = std::numeric_limits<double>::quiet_NaN();
+  const auto st_nan = opt_a.step_from_subsample(
+      p_a.data(), g_nan.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
+  REQUIRE_TRUE(st_nan.nan_rolled_back && max_abs_diff(p_a.data(), p_before_nan.data(), P) == 0.0,
+               "CK-EKFAC + Ring NaN rollback preserves params");
+  // Next valid step after rollback must succeed cleanly:
+  std::vector<double> g_ok(P, 0.05);
+  const auto st_after = opt_a.step_from_subsample(
+      p_a.data(), g_ok.data(), O_raw.matrix_view(), {}, B, false, -5.0, 0.5);
+  REQUIRE_TRUE(!st_after.nan_rolled_back && std::isfinite(st_after.step_norm),
+               "CK-EKFAC + Ring recovers cleanly after NaN rollback");
+}
+
+void test_res_optimizer() {
+  // 1. Default `optim.optimizer = "res"` contract (K=2, r=128, H=1, CK-EKFAC) & auto eig_update_every:
+  FermiNetConfig cfg = presets::make_ch4();
+  cfg.apply_cli_override("optim.optimizer=res");
+  cfg.validate();
+
+  REQUIRE_TRUE(cfg.optim.optimizer == "res", "RES optimizer name");
+  REQUIRE_TRUE(cfg.optim.res.rnc_order == 2, "RES default K == 2");
+  REQUIRE_TRUE(cfg.optim.res.subsample_size == 128, "RES default r == 128");
+  REQUIRE_TRUE(cfg.optim.res.ring_slots == 1, "RES default H == 1");
+  REQUIRE_TRUE(cfg.optim.res.ck_ekfac, "RES default CK-EKFAC == true");
+  REQUIRE_TRUE(cfg.optim.res.eig_update_every == 0, "RES default eig_update_every == 0 (auto)");
+  REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 25, "RES auto eig_update_every(H=1) == 25");
+  REQUIRE_NEAR(cfg.optim.lr.rate, 0.05, 1.0e-15, "RES default lr == 0.05");
+  REQUIRE_NEAR(cfg.optim.ema_decay, 0.0, 1.0e-15, "RES default ema_decay == 0.0");
+
+  const EkSpringConfig ec_h1 = cfg.optim.resolved_ekspring_config();
+  REQUIRE_TRUE(ec_h1.use_geodesic && ec_h1.geodesic_guard.order == 2 && ec_h1.subsample_size == 128 &&
+                   ec_h1.ring_slots == 1 && ec_h1.centered_marginal_kfac &&
+                   ec_h1.ekfac_mode == EkfacMode::Raw && ec_h1.use_pi_damping &&
+                   ec_h1.subsample_mode == SubsampleMode::Contiguous &&
+                   ec_h1.eig_update_every == 25,
+               "RES default resolved EkSpringConfig (H=1)");
+  REQUIRE_NEAR(ec_h1.ring_decay, 0.95, 1.0e-15, "RES armed ring_decay");
+  REQUIRE_NEAR(ec_h1.ring_geodesic_sigma_fs, 0.10, 1.0e-15, "RES armed ring_geodesic_sigma_fs");
+
+  // Raising H > 1 via concise paper-symbol alias (`H`) automatically switches eig_update_every -> 500:
+  cfg.apply_cli_override("optim.res.H=16");
+  cfg.apply_cli_override("optim.res.r=256");
+  cfg.apply_cli_override("optim.res.K=1");
+  cfg.validate();
+  REQUIRE_TRUE(cfg.optim.res.ring_slots == 16 && cfg.optim.res.subsample_size == 256 &&
+                   cfg.optim.res.rnc_order == 1,
+               "RES concise aliases H/r/K parsed");
+  REQUIRE_TRUE(cfg.optim.res.resolved_eig_update_every() == 500, "RES auto eig_update_every(H=16) == 500");
+  const EkSpringConfig ec_k1 = cfg.optim.resolved_ekspring_config();
+  REQUIRE_TRUE(!ec_k1.use_geodesic && ec_k1.geodesic_guard.order == 1 && ec_k1.ring_slots == 16 &&
+                   ec_k1.subsample_size == 256 && ec_k1.eig_update_every == 500,
+               "RES K=1 disables geodesic and H=16 auto-selects eig_update_every=500");
+
+  // Explicit eig_update_every overrides auto; descriptive aliases work & JSON round-trips cleanly:
+  cfg.apply_cli_override("optim.res.eig_update_every=100");
+  cfg.apply_cli_override("optim.res.rnc_order=2");
+  cfg.apply_cli_override("optim.res.centered_marginal_kfac=false");
+  const FermiNetConfig rt = FermiNetConfig::from_json(cfg.to_json());
+  rt.validate();
+  REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.res.rnc_order == 2 &&
+                   rt.optim.res.subsample_size == 256 && rt.optim.res.ring_slots == 16 &&
+                   !rt.optim.res.ck_ekfac && rt.optim.res.resolved_eig_update_every() == 100,
+               "RES JSON round-trip preserves all fields");
+
+  // 2. `apply_res_preset` (H=1 universal vs H=16 deep-ring):
+  FermiNetConfig p_h1 = presets::make_ch4();
+  presets::apply_res_preset(p_h1);
+  p_h1.validate();
+  REQUIRE_TRUE(p_h1.optim.optimizer == "res" && p_h1.optim.res.ring_slots == 1 &&
+                   p_h1.optim.res.subsample_size == 128 && p_h1.optim.res.rnc_order == 2 &&
+                   p_h1.optim.res.ck_ekfac && p_h1.optim.res.resolved_eig_update_every() == 25,
+               "apply_res_preset(H=1) core params");
+  REQUIRE_NEAR(p_h1.optim.lr.rate, 0.05, 1.0e-15, "apply_res_preset(H=1) lr");
+  REQUIRE_NEAR(p_h1.optim.res.damping.damping, 1.0e-3, 1.0e-15, "apply_res_preset(H=1) damping");
+  REQUIRE_NEAR(p_h1.optim.ema_decay, 0.0, 1.0e-15, "apply_res_preset(H=1) ema off");
+
+  FermiNetConfig p_h16 = presets::make_ch4();
+  presets::apply_res_preset(p_h16, /*ring_slots=*/16, /*subsample_size=*/128, /*rnc_order=*/2,
+                            /*ck_ekfac=*/true);
+  p_h16.validate();
+  REQUIRE_TRUE(p_h16.optim.optimizer == "res" && p_h16.optim.res.ring_slots == 16 &&
+                   p_h16.optim.res.resolved_eig_update_every() == 500,
+               "apply_res_preset(H=16) deep-ring cadence");
+  REQUIRE_NEAR(p_h16.optim.lr.rate, 0.012, 1.0e-15, "apply_res_preset(H=16) lr");
+  REQUIRE_NEAR(p_h16.optim.res.damping.damping, 1.0e-4, 1.0e-15, "apply_res_preset(H=16) damping");
+  REQUIRE_NEAR(p_h16.optim.res.damping.damping_decay, 1.5, 1.0e-15, "apply_res_preset(H=16) damping_decay");
+  REQUIRE_NEAR(p_h16.optim.ema_decay, 0.0, 1.0e-15, "apply_res_preset(H=16) ema opt-in");
+
+  // 3. Validation guards:
+  auto expect_invalid = [&](const std::string& ov, const char* msg) {
+    FermiNetConfig bad = p_h1;
+    bool threw = false;
+    try {
+      bad.apply_cli_override(ov);
+      bad.validate();
+    } catch (...) {
+      threw = true;
+    }
+    REQUIRE_TRUE(threw, msg);
+  };
+  expect_invalid("optim.res.K=0", "RES K=0 must throw");
+  expect_invalid("optim.res.K=3", "RES K=3 must throw");
+  expect_invalid("optim.res.r=0", "RES r=0 must throw");
+  expect_invalid("optim.res.H=0", "RES H=0 must throw");
+  expect_invalid("optim.res.H=65", "RES H=65 must throw");
+  expect_invalid("optim.res.eig_update_every=-1", "RES eig_update_every=-1 must throw");
+  expect_invalid("optim.objective=wqmc", "RES + wqmc must throw");
+  expect_invalid("network.spinor=true", "RES + 2c spinor must throw");
+
+  // 4. EXACT dense P x P verification of Ring RNC K=2 geodesic solve (directly guards `1/sw_cur` fix!):
+  //    Solves `[(1-alpha) M_k + alpha sum_s w_s J_s^T J_s] Delta_2 = -alpha J_cur^T F2_bar`
+  //    in primal parameter space (NO Woodbury) and verifies `2*(delta_K2 - delta_K1)` matches < 1e-11!
+  {
+    std::vector<ParamBlockMeta> blocks;
+    std::size_t off = 0;
+    {
+      ParamBlockMeta b;
+      b.name = "dense0";
+      b.kfac_type = ParamBlockType::DenseKronecker;
+      b.offset = off;
+      b.in_dim = 4;
+      b.out_dim = 3;
+      b.size = 15;
+      b.has_bias = true;
+      b.bias_offset = off + 12;
+      b.shape = {4, 3};
+      blocks.push_back(b);
+      off += 15;
+    }
+    {
+      ParamBlockMeta b;
+      b.name = "scale0";
+      b.kfac_type = ParamBlockType::ScaleShiftDiagonal;
+      b.offset = off;
+      b.size = 5;
+      blocks.push_back(b);
+      off += 5;
+    }
+    const std::size_t P = off;
+    const std::size_t r = 6;
+    const std::size_t H = 4;
+    const std::size_t B = 32;
+
+    ResConfig rc{};
+    rc.rnc_order = 2;
+    rc.subsample_size = r;
+    rc.ring_slots = H;
+    rc.ck_ekfac = true;
+    rc.ekfac_mode = EkfacMode::Raw;
+    rc.use_pi_damping = false;  // exact diagonal M_k in eigenbasis for closed-form dense P x P check
+    rc.alpha = {0.35, AlphaScheduleMode::Fixed, 0.35, 1.0, 10000.0};
+    rc.damping = {1.0e-2, DampingMode::Fixed, 1.0e-2, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    rc.momentum = {0.85, 0.85, 0};
+    rc.momentum_gain_mode = MomentumGainMode::UnitEma;
+    rc.cov_update_every = 100;
+    rc.eig_update_every = 200;
+    rc.cov_warmup_steps = 0;
+    rc.ring_decay = 0.85;
+    rc.ring_geodesic_sigma_fs = 0.0;
+    rc.use_oos_trust_region = false;
+    rc.norm_anneal = {100.0, 100.0, 1000};
+    rc.lr = {0.02, 1.0, 100000.0};
+    rc.geodesic_max_ratio = 100.0;  // unclamped geo_scale == 1.0 so exact magnitude is tested!
+    rc.geodesic_warmup_steps = 7;   // fires ONLY at step t=7 (after t=4 cold-start flush -> ring_L == 4!)
+    rc.geodesic_guard.min_ess = 0.0;
+    rc.geodesic_guard.max_defect = 0.0;
+
+    ResConfig rc_k1 = rc;
+    rc_k1.rnc_order = 1;
+
+    struct RecordingCurve final : public RncCurveEvaluator {
+      std::size_t r_w, P_w;
+      mutable std::vector<double> last_f2;
+      RecordingCurve(std::size_t rr, std::size_t pp) : r_w(rr), P_w(pp) {}
+      std::size_t num_walkers() const noexcept override { return r_w; }
+      std::size_t num_params() const noexcept override { return P_w; }
+      bool is_complex() const noexcept override { return false; }
+      void eval_log_psi(const double*, double* re_out, double*) const override {
+        std::fill(re_out, re_out + r_w, 0.0);
+      }
+      void eval_d2_log_psi(const double*, const double* v1, const double* v2,
+                           double* f2_re, double*) const override {
+        double dot = 0.0;
+        for (std::size_t j = 0; j < P_w; ++j) dot += v1[j] * v2[j];
+        last_f2.assign(r_w, 0.0);
+        for (std::size_t i = 0; i < r_w; ++i) {
+          f2_re[i] = (0.3 + 0.17 * static_cast<double>(i + 1)) * (dot + 0.05 * static_cast<double>(i));
+          last_f2[i] = f2_re[i];
+        }
+      }
+      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
+                                 double*) const override {
+        std::fill(f3_re, f3_re + r_w, 0.0);
+      }
+      void eval_weighted_hvp(const double*, const double*, const double*, const double*,
+                             double* out) const override {
+        std::fill(out, out + P_w, 0.0);
+      }
+    };
+
+    core::PCG64 rng(0x52455332ULL);
+    std::vector<double> p0(P, 0.0);
+    rng.fill_normal(p0.data(), P, 0.0, 0.25);
+    std::vector<double> p_k1 = p0, p_k2 = p0;
+
+    EkSpringOptimizer opt_k1(rc_k1.to_ekspring_config(), blocks, P, p_k1.data());
+    EkSpringOptimizer opt_k2(rc.to_ekspring_config(), blocks, P, p_k2.data());
+    RecordingCurve curve(r, P);
+
+    std::vector<core::Tensor<double>> Os(8);
+    std::vector<std::vector<double>> gs(8, std::vector<double>(P, 0.0));
+    for (int s = 0; s < 8; ++s) {
+      Os[s].resize({r, P}, false);
+      rng.fill_normal(Os[s].data(), Os[s].size(), 0.0, 0.4);
+      rng.fill_normal(gs[s].data(), P, 0.0, 0.15);
+    }
+
+    std::vector<std::vector<double>> m_diag_hist(H);
+    const double beta_ek = rc.ekfac_ema_decay;
+    const double lam_t = rc.damping.damping;
+    auto capture_m_diag = [&]() {
+      const double bias_ek = 1.0 - std::pow(beta_ek, static_cast<double>(opt_k1.state().ekfac_step));
+      std::vector<double> md(P, 0.0);
+      for (std::size_t j = 0; j < P; ++j) {
+        md[j] = std::max(opt_k1.state().ekfac_diag_ema[j] / std::max(bias_ek, 1.0e-12) + lam_t, 1.0e-12);
+      }
+      return md;
+    };
+
+    for (int s = 0; s < 7; ++s) {
+      opt_k1.step_from_subsample(p_k1.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false,
+                                 -5.0, 0.5, nullptr, nullptr, &curve);
+      opt_k2.step_from_subsample(p_k2.data(), gs[s].data(), Os[s].matrix_view(), {}, B, false,
+                                 -5.0, 0.5, nullptr, nullptr, &curve);
+      if (s >= 4) m_diag_hist[static_cast<std::size_t>(s - 4)] = capture_m_diag();
+    }
+    REQUIRE_TRUE(max_abs_diff(p_k1.data(), p_k2.data(), P) == 0.0,
+                 "RES K=1 and K=2 identical prior to geodesic step t=7");
+
+    const auto st_k1 = opt_k1.step_from_subsample(p_k1.data(), gs[7].data(), Os[7].matrix_view(), {},
+                                                  B, false, -5.0, 0.5, nullptr, nullptr, &curve);
+    const auto st_k2 = opt_k2.step_from_subsample(p_k2.data(), gs[7].data(), Os[7].matrix_view(), {},
+                                                  B, false, -5.0, 0.5, nullptr, nullptr, &curve);
+    m_diag_hist[3] = capture_m_diag();
+    REQUIRE_TRUE(st_k1.rnc.accel_scale == 0.0 && st_k1.rnc.d2_norm_sq == 0.0,
+                 "RES K=1 has zero geodesic acceleration");
+    REQUIRE_NEAR(st_k2.rnc.accel_scale, 1.0, 1.0e-15, "RES K=2 unclamped geo_scale == 1.0");
+
+    std::vector<double> delta2_meas(P, 0.0);
+    double d2_norm = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      delta2_meas[j] = 2.0 * (p_k2[j] - p_k1[j]);
+      d2_norm += delta2_meas[j] * delta2_meas[j];
+    }
+    REQUIRE_TRUE(std::sqrt(d2_norm) > 1.0e-6, "RES K=2 Ring geodesic delta2 must be non-trivial");
+
+    // Reconstruct exact dense whitened P x P matrix `M_w = rho_t I + sum_s w_s A_s^T A_s`
+    // and exact RHS `-A_cur^T F2_bar` (unweighted by sw_cur!) with NO Woodbury identity:
+    std::vector<double> sw;
+    compute_ring_slot_weights(H, 3, H, rc.ring_decay, 0.0, {}, sw);
+    REQUIRE_TRUE(sw[3] < 0.65, "H=4 current slot sw_cur < 0.65 (bug would cause >2.4x error)");
+    const double rho_t = (1.0 - rc.alpha.alpha) / rc.alpha.alpha;
+    const double inv_sqrt_rm1 = 1.0 / std::sqrt(static_cast<double>(r - 1));
+    core::Tensor<double> M_w({P, P}, true);
+    for (std::size_t j = 0; j < P; ++j) M_w(j, j) = rho_t;
+
+    std::vector<core::Tensor<double>> A_ring(H);
+    for (std::size_t slot = 0; slot < H; ++slot) {
+      const auto& O_s = Os[4 + slot];
+      A_ring[slot].resize({r, P}, false);
+      std::vector<double> mu(P, 0.0);
+      for (std::size_t i = 0; i < r; ++i) {
+        for (std::size_t j = 0; j < P; ++j) mu[j] += O_s(i, j) / static_cast<double>(r);
+      }
+      for (std::size_t i = 0; i < r; ++i) {
+        std::vector<double> row_bar(P, 0.0), row_eig(P, 0.0);
+        for (std::size_t j = 0; j < P; ++j) row_bar[j] = (O_s(i, j) - mu[j]) * inv_sqrt_rm1;
+        opt_k1.estimator().project_to_eigenbasis(row_bar.data(), row_eig.data());
+        for (std::size_t j = 0; j < P; ++j) {
+          A_ring[slot](i, j) = row_eig[j] / std::sqrt(m_diag_hist[slot][j]);
+        }
+      }
+      const double w_s = sw[slot] * sw[slot];
+      for (std::size_t i = 0; i < P; ++i) {
+        for (std::size_t j = 0; j < P; ++j) {
+          double acc = 0.0;
+          for (std::size_t k = 0; k < r; ++k) acc += A_ring[slot](k, i) * A_ring[slot](k, j);
+          M_w(i, j) += w_s * acc;
+        }
+      }
+    }
+
+    double f2_mean = 0.0;
+    for (double v : curve.last_f2) f2_mean += v;
+    f2_mean /= static_cast<double>(r);
+    std::vector<double> F2_bar_cur(r, 0.0);
+    for (std::size_t i = 0; i < r; ++i) F2_bar_cur[i] = (curve.last_f2[i] - f2_mean) * inv_sqrt_rm1;
+    std::vector<double> rhs2_w(P, 0.0);
+    for (std::size_t j = 0; j < P; ++j) {
+      double acc = 0.0;
+      for (std::size_t i = 0; i < r; ++i) acc += A_ring[3](i, j) * F2_bar_cur[i];
+      rhs2_w[j] = -acc;
+    }
+
+    std::vector<double> u2_exact(P, 0.0);
+    const int chol_info =
+        core::linalg::cholesky_solve_vec(M_w.matrix_view(), rhs2_w.data(), u2_exact.data(), 0.0);
+    REQUIRE_TRUE(chol_info == 0, "Dense P x P M_w Cholesky must succeed");
+    std::vector<double> u2_unw(P, 0.0), delta2_exact(P, 0.0);
+    for (std::size_t j = 0; j < P; ++j) u2_unw[j] = u2_exact[j] / std::sqrt(m_diag_hist[3][j]);
+    opt_k1.estimator().lift_from_eigenbasis(u2_unw.data(), delta2_exact.data());
+
+    const double err_d2 = max_abs_diff(delta2_meas.data(), delta2_exact.data(), P);
+    std::printf("  [RES H=4 Ring RNC Dense Check] sw_cur=%.4f | max_err=%.3e | ||d2||=%.3e\n",
+                sw[3], err_d2, std::sqrt(d2_norm));
+    REQUIRE_TRUE(err_d2 < 1.0e-11,
+                 "RES H=4 Ring RNC geodesic delta2 must match exact dense P x P solve (< 1e-11)");
+  }
+
+  // 5. Checkpoint cross-family compatibility (`res` <-> `ekspring`):
+  {
+    const std::string path = "/tmp/test_res_ckpt_compat.npz";
+    CheckpointPayload pl;
+    pl.step = 10;
+    pl.optimizer_type = "res";
+    pl.sampler_kernel = "unr_ghmc";
+    pl.params = {1.0, 2.0, 3.0, 4.0};
+    pl.positions = core::Tensor<double>({1, 6}, false);
+    for (std::size_t i = 0; i < 6; ++i) pl.positions[i] = 0.1 * static_cast<double>(i + 1);
+    core::Tensor<double> vel({4}, true);
+    core::Tensor<double> ck({1}, false);
+    ck[0] = 1.0;
+    pl.opt_tensors["ekspring_velocity"] = std::move(vel);
+    pl.opt_tensors["ekspring_ck_mode"] = std::move(ck);
+    save_checkpoint_npz(path, pl);
+
+    const auto r_same = load_checkpoint_npz(path, 1, "res", 4, "unr_ghmc");
+    const auto r_cross = load_checkpoint_npz(path, 1, "ekspring", 4, "unr_ghmc");
+    REQUIRE_TRUE(r_same.restored && r_same.opt_state_compatible, "res -> res ckpt compatible");
+    REQUIRE_TRUE(r_cross.restored && r_cross.opt_state_compatible, "res -> ekspring ckpt compatible");
+    std::remove(path.c_str());
+  }
+}
+
+// =============================================================================
+// Test 9: Independent Analytical Fubini-Study Metric & Christoffel Geodesic
+// =============================================================================
+// Curved 2-parameter Gaussian family on x in R:
+//   alpha(theta) = exp(theta_0 + 0.5 * theta_1),   mu(theta) = theta_1 + 0.5 * theta_0^2,
+//   log|psi_theta(x)| = -0.5 * alpha(theta) * (x - mu(theta))^2
+//                       + (kappa / 6) * (theta_0 - theta_0^*)^2 * (x - mu^*)^3.
+// At theta = theta^*:
+//   - Exact Born density is N(mu^*, sigma^2 = 1/(2 alpha^*)), z = (x - mu^*)/sigma ~ N(0,1).
+//   - Scores: O_i(x) = -(a_i/4) z^2 + m_i sqrt(alpha^*/2) z, a = (1, 0.5), m = (theta_0^*, 1).
+//   - Exact non-diagonal Fubini-Study metric:
+//       g_{ij}(theta^*) = (1/8) a_i a_j + (alpha^*/2) m_i m_j.
+//   - Exact 2nd-order RNC Christoffel symbols Gamma^k_{ij} = g^{kl} Cov(O_l, d_i d_j log|psi|):
+//       Gamma_{k,ij} = (1/8) a_k a_i a_j
+//                    + (alpha^*/2) m_k (a_i m_j + a_j m_i + delta_{i0} delta_{j0})
+//                    + (kappa / (4 alpha^*)) m_k delta_{i0} delta_{j0}.
+//   - kappa = 0 gives purely tangential 2nd derivative (manifold defect drops O(eta) -> O(eta^2));
+//     kappa > 0 injects a non-zero normal Hermite-3 component testing exact FS projection.
+
+class CurvedGaussianWavefunction final : public Wavefunction {
+ public:
+  CurvedGaussianWavefunction(double theta0_star, double theta1_star, double kappa)
+      : theta0_star_(theta0_star),
+        theta1_star_(theta1_star),
+        mu_star_(theta1_star + 0.5 * theta0_star * theta0_star),
+        kappa_(kappa),
+        params_{theta0_star, theta1_star} {
+    sys_.ndim = 3;
+    sys_.nspins = {1, 0};
+    sys_.atoms = {Atom("H", 1, {0.0, 0.0, 0.0})};
+    blocks_.push_back(ParamBlockMeta{
+        "gaussian/params", 0, 2, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {2}});
+  }
+
+  const SystemSpec& system() const noexcept override { return sys_; }
+  bool is_complex() const noexcept override { return false; }
+  std::size_t num_params() const noexcept override { return 2; }
+  const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
+
+  void get_params(double* out) const override {
+    out[0] = params_[0];
+    out[1] = params_[1];
+  }
+  void set_params(const double* in) override {
+    params_[0] = in[0];
+    params_[1] = in[1];
+  }
+
+  PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena& /*arena*/) const override {
+    const double x = R(0, 0);
+    const double th0 = params_[0];
+    const double th1 = params_[1];
+    const double alpha = std::exp(th0 + 0.5 * th1);
+    const double mu = th1 + 0.5 * th0 * th0;
+    const double d = x - mu;
+    const double ds = x - mu_star_;
+    const double dt0 = th0 - theta0_star_;
+    const double lp = -0.5 * alpha * d * d + (kappa_ / 6.0) * dt0 * dt0 * ds * ds * ds;
+    return PsiVal{1.0, lp, false};
+  }
+
+  JetEvalResult eval_jet(core::ConstMatrixView R,
+                         double*, double*, core::Arena& arena,
+                         const double*) const override {
+    JetEvalResult res;
+    res.psi = eval_log_psi(R, arena);
+    return res;
+  }
+
+  PsiVal eval_param_grad(core::ConstMatrixView R,
+                         double* dtheta_re,
+                         double* /*dtheta_im*/,
+                         core::Arena& arena,
+                         KfacBlockAccumulator* kfac_acc) const override {
+    const double x = R(0, 0);
+    const double th0 = params_[0];
+    const double th1 = params_[1];
+    const double alpha = std::exp(th0 + 0.5 * th1);
+    const double mu = th1 + 0.5 * th0 * th0;
+    const double d = x - mu;
+    const double ds = x - mu_star_;
+    const double dt0 = th0 - theta0_star_;
+    const double g0 = -0.5 * alpha * d * d + alpha * d * th0 + (kappa_ / 3.0) * dt0 * ds * ds * ds;
+    const double g1 = -0.25 * alpha * d * d + alpha * d;
+    if (dtheta_re != nullptr) {
+      dtheta_re[0] = g0;
+      dtheta_re[1] = g1;
+    }
+    if (kfac_acc != nullptr) {
+      const double g[2] = {g0, g1};
+      kfac_acc->accumulate_diagonal(0, g, nullptr, 2);
+    }
+    return eval_log_psi(R, arena);
+  }
+
+ private:
+  SystemSpec sys_;
+  std::vector<ParamBlockMeta> blocks_;
+  double theta0_star_ = 0.0;
+  double theta1_star_ = 0.0;
+  double mu_star_ = 0.0;
+  double kappa_ = 0.0;
+  std::vector<double> params_;
+};
+
+// Exact 16-point equal-weight symmetric Gaussian quadrature matching E[z^m] for m=1..5 to 1e-15.
+std::vector<double> make_exact_gaussian_quadrature_16() {
+  const double v2[6] = {0.05, 0.15, 0.25, 0.40, 0.60, 0.85};
+  double s1 = 0.0, s2 = 0.0;
+  for (double u2 : v2) {
+    s1 += u2;
+    s2 += u2 * u2;
+  }
+  const double rem1 = 8.0 - s1;       // 5.70
+  const double rem2 = 24.0 - s2;      // 22.67
+  const double prod = 0.5 * (rem1 * rem1 - rem2);
+  const double disc = std::sqrt(rem1 * rem1 - 4.0 * prod);
+  const double u7_sq = 0.5 * (rem1 - disc);
+  const double u8_sq = 0.5 * (rem1 + disc);
+  const double pos_u[8] = {std::sqrt(v2[0]), std::sqrt(v2[1]), std::sqrt(v2[2]), std::sqrt(v2[3]),
+                           std::sqrt(v2[4]), std::sqrt(v2[5]), std::sqrt(u7_sq), std::sqrt(u8_sq)};
+  std::vector<double> zs;
+  zs.reserve(16);
+  for (int i = 0; i < 8; ++i) {
+    zs.push_back(-pos_u[i]);
+    zs.push_back(+pos_u[i]);
+  }
+  return zs;
+}
+
+void test_analytical_fubini_study_and_christoffel_geodesic() {
+  const std::vector<double> zs = make_exact_gaussian_quadrature_16();
+  const std::size_t B = zs.size();
+  REQUIRE_TRUE(B == 16, "Exact 16-point Gaussian quadrature size");
+  double m1 = 0.0, m2 = 0.0, m3 = 0.0, m4 = 0.0, m5 = 0.0;
+  for (double z : zs) {
+    const double z2 = z * z;
+    m1 += z;
+    m2 += z2;
+    m3 += z2 * z;
+    m4 += z2 * z2;
+    m5 += z2 * z2 * z;
+  }
+  const double inv_b = 1.0 / static_cast<double>(B);
+  REQUIRE_NEAR(m1 * inv_b, 0.0, 1.0e-15, "Gaussian quad m1 == 0");
+  REQUIRE_NEAR(m2 * inv_b, 1.0, 1.0e-15, "Gaussian quad m2 == 1");
+  REQUIRE_NEAR(m3 * inv_b, 0.0, 1.0e-15, "Gaussian quad m3 == 0");
+  REQUIRE_NEAR(m4 * inv_b, 3.0, 1.0e-14, "Gaussian quad m4 == 3");
+  REQUIRE_NEAR(m5 * inv_b, 0.0, 1.0e-14, "Gaussian quad m5 == 0");
+
+  const double th0_star = 0.3;
+  const double th1_star = -0.4;
+  const double alpha_star = std::exp(th0_star + 0.5 * th1_star);
+  const double mu_star = th1_star + 0.5 * th0_star * th0_star;
+  const double sigma = 1.0 / std::sqrt(2.0 * alpha_star);
+  const double omega = 1.5;
+  const double eta = 0.05;
+
+  // Exact analytical Fubini-Study metric g_{ij}(theta^*) and its inverse g^{ij}:
+  const double a[2] = {1.0, 0.5};
+  const double m[2] = {th0_star, 1.0};
+  double g_mat[2][2]{};
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      g_mat[i][j] = 0.125 * a[i] * a[j] + 0.5 * alpha_star * m[i] * m[j];
+    }
+  }
+  REQUIRE_TRUE(std::abs(g_mat[0][1]) > 0.1, "Analytical FS metric must be genuinely non-diagonal");
+  const double det_g = g_mat[0][0] * g_mat[1][1] - g_mat[0][1] * g_mat[1][0];
+  double g_inv[2][2]{
+      {g_mat[1][1] / det_g, -g_mat[0][1] / det_g},
+      {-g_mat[1][0] / det_g, g_mat[0][0] / det_g},
+  };
+
+  // Exact 1D harmonic oscillator local energy & VMC gradient grad_all = (1/2) nabla E(theta^*):
+  double grad_exact[2]{};
+  for (int i = 0; i < 2; ++i) {
+    const double dE_di =
+        (0.25 * alpha_star - 0.25 * omega * omega / alpha_star) * a[i] + omega * omega * mu_star * m[i];
+    grad_exact[i] = 0.5 * dE_di;
+  }
+
+  double delta1_exact[2]{};
+  for (int k = 0; k < 2; ++k) {
+    delta1_exact[k] = -eta * (g_inv[k][0] * grad_exact[0] + g_inv[k][1] * grad_exact[1]);
+  }
+  const double d1_ref_norm = std::hypot(delta1_exact[0], delta1_exact[1]);
+  REQUIRE_TRUE(d1_ref_norm > 1.0e-3, "Analytical natural gradient step must be non-trivial");
+
+  core::Tensor<double> pos({B, 3}, true);
+  std::vector<double> el_re(B, 0.0);
+  double e_mean = 0.0;
+  for (std::size_t b = 0; b < B; ++b) {
+    const double x = mu_star + sigma * zs[b];
+    pos(b, 0) = x;
+    const double dx = x - mu_star;
+    el_re[b] = 0.5 * alpha_star - 0.5 * alpha_star * alpha_star * dx * dx + 0.5 * omega * omega * x * x;
+    e_mean += el_re[b] * inv_b;
+  }
+
+  for (double kappa : {0.0, 1.5}) {
+    CurvedGaussianWavefunction wf(th0_star, th1_star, kappa);
+    const std::size_t P = wf.num_params();
+    core::Tensor<double> O_mat({B, P}, false);
+    core::Arena arena;
+    for (std::size_t b = 0; b < B; ++b) {
+      arena.reset();
+      core::ConstMatrixView R_b(pos.matrix_view().row_ptr(b), 1, 3);
+      wf.eval_param_grad(R_b, O_mat.matrix_view().row_ptr(b), nullptr, arena, nullptr);
+    }
+
+    // Verify empirical covariance matches exact analytical FS metric g_{ij} and VMC gradient:
+    double O_mean[2] = {0.0, 0.0};
+    for (std::size_t b = 0; b < B; ++b) {
+      O_mean[0] += O_mat(b, 0) * inv_b;
+      O_mean[1] += O_mat(b, 1) * inv_b;
+    }
+    double g_emp[2][2]{};
+    double grad_emp[2]{};
+    for (std::size_t b = 0; b < B; ++b) {
+      const double o0 = O_mat(b, 0) - O_mean[0];
+      const double o1 = O_mat(b, 1) - O_mean[1];
+      g_emp[0][0] += o0 * o0 * inv_b;
+      g_emp[0][1] += o0 * o1 * inv_b;
+      g_emp[1][0] += o1 * o0 * inv_b;
+      g_emp[1][1] += o1 * o1 * inv_b;
+      grad_emp[0] += (el_re[b] - e_mean) * O_mat(b, 0) * inv_b;
+      grad_emp[1] += (el_re[b] - e_mean) * O_mat(b, 1) * inv_b;
+    }
+    for (int i = 0; i < 2; ++i) {
+      REQUIRE_NEAR(grad_emp[i], grad_exact[i], 1.0e-13, "Empirical VMC gradient matches exact analytical (1/2) dE");
+      for (int j = 0; j < 2; ++j) {
+        REQUIRE_NEAR(g_emp[i][j], g_mat[i][j], 1.0e-13, "Empirical Cov(O_i, O_j) matches analytical FS metric");
+      }
+    }
+
+    // Exact closed-form Christoffel symbols Gamma^k_{ij} = g^{kl} Cov(O_l, d_i d_j log|psi|):
+    double gamma_lower[2][2][2]{};
+    for (int k = 0; k < 2; ++k) {
+      for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+          const double d00 = (i == 0 && j == 0) ? 1.0 : 0.0;
+          gamma_lower[k][i][j] =
+              0.125 * a[k] * a[i] * a[j] +
+              0.5 * alpha_star * m[k] * (a[i] * m[j] + a[j] * m[i] + d00) +
+              (kappa / (4.0 * alpha_star)) * m[k] * d00;
+        }
+      }
+    }
+    double delta2_exact[2] = {0.0, 0.0};
+    for (int k = 0; k < 2; ++k) {
+      for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+          const double gamma_k_ij =
+              g_inv[k][0] * gamma_lower[0][i][j] + g_inv[k][1] * gamma_lower[1][i][j];
+          delta2_exact[k] -= gamma_k_ij * delta1_exact[i] * delta1_exact[j];
+        }
+      }
+    }
+    const double d2_ref_norm = std::hypot(delta2_exact[0], delta2_exact[1]);
+    REQUIRE_TRUE(d2_ref_norm > 1.0e-4, "Analytical Christoffel geodesic acceleration must be non-trivial");
+
+    // Configure EkSpringOptimizer in exact unregularized FS limit (alpha -> 1, no clipping/damping):
+    EkSpringConfig base_cfg;
+    base_cfg.subsample_size = B;
+    base_cfg.centered_marginal_kfac = false;
+    base_cfg.alpha = {1.0, AlphaScheduleMode::Fixed, 1.0, 1.0, 10000.0};
+    base_cfg.damping = {1.0e-2, DampingMode::Fixed, 1.0e-2, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    base_cfg.use_ekfac = false;
+    base_cfg.use_pi_damping = false;
+    base_cfg.momentum = {0.0, 0.0, 0};
+    base_cfg.momentum_gain_mode = MomentumGainMode::Calibrated;
+    base_cfg.trust_region_mode = TrustRegionMetric::None;
+    base_cfg.use_oos_trust_region = false;
+    base_cfg.lr = {eta, 0.0, 10000.0};
+    base_cfg.ring_slots = 1;
+    base_cfg.geodesic_clip_mad = 0.0;
+    base_cfg.geodesic_damping = 0.0;
+    base_cfg.geodesic_self_curvature = true;
+    base_cfg.geodesic_warmup_steps = 0;
+    base_cfg.geodesic_max_ratio = 100.0;
+    base_cfg.geodesic_guard.min_ess = 0.0;
+    base_cfg.geodesic_guard.max_defect = 0.0;
+
+    // 1. Natural gradient step (K=1):
+    EkSpringConfig cfg_k1 = base_cfg;
+    cfg_k1.use_geodesic = false;
+    std::vector<double> p_k1 = {th0_star, th1_star};
+    EkSpringOptimizer opt_k1(cfg_k1, wf.param_blocks(), P, p_k1.data());
+    opt_k1.step_from_subsample(p_k1.data(), grad_exact, O_mat.matrix_view(), {}, B, false, e_mean, 0.1);
+    const double delta1_meas[2] = {p_k1[0] - th0_star, p_k1[1] - th1_star};
+    const double d1_rel_err =
+        std::hypot(delta1_meas[0] - delta1_exact[0], delta1_meas[1] - delta1_exact[1]) / d1_ref_norm;
+    REQUIRE_TRUE(d1_rel_err < 1.0e-5,
+                 "CPU EkSpring natural gradient must match exact -eta * g^{-1} grad within 1e-5");
+
+    // 2. 2nd-order RNC geodesic acceleration (K=2), testing BOTH full-batch VJP and subsample paths:
+    WavefunctionCurveEvaluator wf_curve(wf, pos.matrix_view(), 2);
+    for (bool use_vjp : {false, true}) {
+      EkSpringConfig cfg_k2 = base_cfg;
+      cfg_k2.use_geodesic = true;
+      cfg_k2.geodesic_full_batch_vjp = use_vjp;
+      std::vector<double> p_k2 = {th0_star, th1_star};
+      EkSpringOptimizer opt_k2(cfg_k2, wf.param_blocks(), P, p_k2.data());
+      const auto st_k2 = opt_k2.step_from_subsample(
+          p_k2.data(), grad_exact, O_mat.matrix_view(), {}, B, false, e_mean, 0.1,
+          nullptr, nullptr, &wf_curve);
+      REQUIRE_NEAR(st_k2.rnc.accel_scale, 1.0, 1.0e-14, "Unclamped analytical geodesic accel_scale == 1");
+      const double delta2_meas[2] = {2.0 * (p_k2[0] - p_k1[0]), 2.0 * (p_k2[1] - p_k1[1])};
+      const double d2_rel_err =
+          std::hypot(delta2_meas[0] - delta2_exact[0], delta2_meas[1] - delta2_exact[1]) / d2_ref_norm;
+      std::printf("  [Analytical FS+Christoffel CPU kappa=%.1f %s] d1_rel=%.2e | d2_rel=%.2e\n",
+                  kappa, use_vjp ? "VJP" : "Sub", d1_rel_err, d2_rel_err);
+      REQUIRE_TRUE(d2_rel_err < 5.0e-5,
+                   "CPU EkSpring geodesic Delta_2 must match exact -Gamma^k_{ij} d1^i d1^j");
+
+      // For purely tangential curvature (kappa=0), verify geodesic step cuts manifold defect > 20x:
+      if (kappa == 0.0 && use_vjp) {
+        std::vector<double> lp0(B), lp1(B), lp2(B);
+        const double th_base[2] = {th0_star, th1_star};
+        wf_curve.eval_log_psi(th_base, lp0.data(), nullptr);
+        wf_curve.eval_log_psi(p_k1.data(), lp1.data(), nullptr);
+        wf_curve.eval_log_psi(p_k2.data(), lp2.data(), nullptr);
+        auto centered_defect = [&](const std::vector<double>& lp_try) {
+          double m_act = 0.0, m_lin = 0.0;
+          std::vector<double> act(B), lin(B);
+          for (std::size_t b = 0; b < B; ++b) {
+            act[b] = lp_try[b] - lp0[b];
+            lin[b] = O_mat(b, 0) * delta1_meas[0] + O_mat(b, 1) * delta1_meas[1];
+            m_act += act[b] * inv_b;
+            m_lin += lin[b] * inv_b;
+          }
+          double num = 0.0, den = 0.0;
+          for (std::size_t b = 0; b < B; ++b) {
+            const double da = act[b] - m_act;
+            const double dl = lin[b] - m_lin;
+            num += (da - dl) * (da - dl);
+            den += dl * dl;
+          }
+          return std::sqrt(num / std::max(den, 1.0e-30));
+        };
+        const double def1 = centered_defect(lp1);
+        const double def2 = centered_defect(lp2);
+        std::printf("  [Analytical Manifold Defect kappa=0] tangent=%.3e -> geodesic=%.3e (%.1fx lower)\n",
+                    def1, def2, def1 / std::max(def2, 1.0e-30));
+        REQUIRE_TRUE(def2 < 0.05 * def1, "Analytical geodesic step must reduce manifold defect by >20x");
+      }
+    }
+  }
+}
+
+// =============================================================================
+// Test 10: CPU Full-Batch VJP, Disjoint OOS Guard, Non-Finite OOS,
+//          Ring m_diag Drift Auto-Flush & Lightweight RES Checkpoint Continuity
+// =============================================================================
+
+void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
+  // ---------------------------------------------------------------------------
+  // 10a. Direct `WavefunctionCurveEvaluator::eval_full_batch_d2_vjp` verification
+  // ---------------------------------------------------------------------------
+  {
+    FiveBlockSyntheticWavefunction wf(false, 202601ULL);
+    const std::size_t B = 24;
+    const std::size_t P = wf.num_params();
+    core::PCG64 rng(202602ULL);
+    core::Tensor<double> pos = init_electrons(wf.system(), B, 0.55, rng);
+
+    std::vector<double> theta(P, 0.0), v1(P, 0.0), v2(P, 0.0);
+    wf.get_params(theta.data());
+    rng.fill_normal(v1.data(), P, 0.0, 0.02);
+    rng.fill_normal(v2.data(), P, 0.0, 0.02);
+
+    WavefunctionCurveEvaluator eval(wf, pos.matrix_view(), 2);
+
+    // Explicit reference scores O[b, j] at theta:
+    core::Tensor<double> O_all({B, P}, false);
+    core::Arena arena;
+    for (std::size_t b = 0; b < B; ++b) {
+      arena.reset();
+      core::ConstMatrixView R_b(pos.matrix_view().row_ptr(b), wf.system().num_electrons(),
+                                static_cast<std::size_t>(wf.system().ndim));
+      wf.eval_param_grad(R_b, O_all.matrix_view().row_ptr(b), nullptr, arena, nullptr);
+    }
+
+    for (bool self_curv : {false, true}) {
+      const double* d1_ptr = self_curv ? v2.data() : v1.data();
+      std::vector<double> g_vjp(P, 0.0);
+      const bool ok = eval.eval_full_batch_d2_vjp(theta.data(), d1_ptr, v2.data(), 0.0, g_vjp.data());
+      REQUIRE_TRUE(ok, "WavefunctionCurveEvaluator::eval_full_batch_d2_vjp must return true (no fallback)");
+
+      // Explicit reference: (1/B) sum_b (f2[b] - f2_bar) * O[b, j]:
+      std::vector<double> f2(B, 0.0);
+      eval.eval_d2_log_psi(theta.data(), d1_ptr, v2.data(), f2.data(), nullptr);
+      double f2_bar = 0.0;
+      for (double v : f2) f2_bar += v / static_cast<double>(B);
+      std::vector<double> g_ref(P, 0.0);
+      for (std::size_t b = 0; b < B; ++b) {
+        const double wb = (f2[b] - f2_bar) / static_cast<double>(B);
+        const double* Ob = O_all.matrix_view().row_ptr(b);
+        for (std::size_t j = 0; j < P; ++j) g_ref[j] += wb * Ob[j];
+      }
+      double ref_inf = 0.0;
+      for (double v : g_ref) ref_inf = std::max(ref_inf, std::abs(v));
+      const double rel_err = max_abs_diff(g_vjp.data(), g_ref.data(), P) / std::max(ref_inf, 1.0e-12);
+      std::printf("  [CPU eval_full_batch_d2_vjp %s] rel_err=%.2e | ||g_ref||_inf=%.3e\n",
+                  self_curv ? "Self2pt" : "Polar4pt", rel_err, ref_inf);
+      REQUIRE_TRUE(ref_inf > 1.0e-8 && rel_err < 1.0e-4,
+                   "CPU eval_full_batch_d2_vjp must match explicit (1/B) sum (f2-f2_bar) * O_i");
+
+      // Also check MAD-clipped call succeeds and restores wavefunction parameters verbatim:
+      std::vector<double> g_clip(P, 0.0);
+      REQUIRE_TRUE(eval.eval_full_batch_d2_vjp(theta.data(), d1_ptr, v2.data(), 5.0, g_clip.data()),
+                   "CPU eval_full_batch_d2_vjp with clip_mad=5.0 must return true");
+      for (double v : g_clip) REQUIRE_TRUE(std::isfinite(v), "MAD-clipped VJP output must be finite");
+      std::vector<double> theta_after(P, 0.0);
+      wf.get_params(theta_after.data());
+      REQUIRE_TRUE(max_abs_diff(theta_after.data(), theta.data(), P) == 0.0,
+                   "eval_full_batch_d2_vjp must restore wavefunction parameters");
+    }
+
+    // Verify EkSpringOptimizer::step_wavefunction uses full-batch VJP (differs from r-walker subsample):
+    std::vector<double> el_re(B, 0.0);
+    rng.fill_normal(el_re.data(), B, -7.2, 0.35);
+    EkSpringConfig c_vjp;
+    c_vjp.subsample_size = 6;
+    c_vjp.use_geodesic = true;
+    c_vjp.geodesic_self_curvature = true;
+    c_vjp.geodesic_warmup_steps = 0;
+    c_vjp.geodesic_full_batch_vjp = true;
+    c_vjp.geodesic_clip_mad = 0.0;
+    c_vjp.geodesic_guard.min_ess = 0.0;
+    c_vjp.geodesic_guard.max_defect = 0.0;
+    EkSpringConfig c_sub = c_vjp;
+    c_sub.geodesic_full_batch_vjp = false;
+
+    FiveBlockSyntheticWavefunction wf_vjp(false, 202601ULL), wf_sub(false, 202601ULL);
+    EkSpringOptimizer opt_vjp(c_vjp, wf_vjp.param_blocks(), P, theta.data());
+    EkSpringOptimizer opt_sub(c_sub, wf_sub.param_blocks(), P, theta.data());
+    const auto st_vjp = opt_vjp.step_wavefunction(wf_vjp, pos.matrix_view(), el_re.data(), nullptr, 77, 2);
+    const auto st_sub = opt_sub.step_wavefunction(wf_sub, pos.matrix_view(), el_re.data(), nullptr, 77, 2);
+    std::vector<double> pv(P), ps(P);
+    wf_vjp.get_params(pv.data());
+    wf_sub.get_params(ps.data());
+    REQUIRE_TRUE(st_vjp.rnc.accel_scale > 0.0 && st_vjp.rnc.d2_norm_sq > 0.0 &&
+                     st_sub.rnc.accel_scale > 0.0 && st_sub.rnc.d2_norm_sq > 0.0 &&
+                     max_abs_diff(pv.data(), ps.data(), P) > 1.0e-7,
+                 "CPU EkSpringOptimizer::step_wavefunction must execute true full-batch VJP (distinct from subsample)");
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10b. CPU Disjoint OOS Guard (`geodesic_oos_guard = true`) & Adaptive FS-TR
+  // ---------------------------------------------------------------------------
+  {
+    const std::size_t P = 12;
+    const std::size_t r = 8;
+    const std::size_t r_oos = 8;
+    std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
+        "diag_oos", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+
+    core::PCG64 rng(202603ULL);
+    core::Tensor<double> O_sub({r, P}, false), O_oos({r_oos, P}, false);
+    rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.25);
+    rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.25);
+    std::vector<double> g_all(P, 0.0), p0(P, 0.0);
+    rng.fill_normal(g_all.data(), P, 0.0, 0.15);
+    rng.fill_normal(p0.data(), P, 0.0, 0.2);
+
+    // Precompute exact delta1 (K=1) and unclamped delta2 (K=2) using a fixed curvature vector f2_fixed:
+    EkSpringConfig cfg;
+    cfg.subsample_size = r;
+    cfg.centered_marginal_kfac = true;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = false;
+    cfg.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+    cfg.damping = {1.0e-2, DampingMode::Fixed, 1.0e-2, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    cfg.momentum = {0.0, 0.0, 0};
+    cfg.momentum_gain_mode = MomentumGainMode::UnitEma;
+    cfg.norm_anneal = {1.0e-3, 1.0e-3, 100};
+    cfg.lr = {0.20, 0.0, 10000.0};
+    cfg.use_oos_trust_region = true;
+    cfg.oos_fs_scale = 2.2;
+    cfg.use_geodesic = true;
+    cfg.geodesic_self_curvature = true;
+    cfg.geodesic_full_batch_vjp = false;
+    cfg.geodesic_warmup_steps = 0;
+    cfg.geodesic_max_ratio = 0.25;
+    cfg.geodesic_compare_tangent = true;
+    cfg.geodesic_guard.min_ess = 0.85;
+    cfg.geodesic_guard.max_defect = 0.50;
+    cfg.adaptive_fs_tr = true;
+    cfg.adaptive_fs_nc_min = 2.0e-4;
+    cfg.adaptive_fs_nc_max = 1.0e-2;
+    cfg.adaptive_fs_target_defect = 0.25;
+    cfg.adaptive_fs_min_ess = 0.80;
+    cfg.adaptive_fs_grow = 1.25;
+    cfg.adaptive_fs_shrink = 0.70;
+
+    std::vector<double> f2_fixed(r, 0.0);
+    for (std::size_t i = 0; i < r; ++i) {
+      f2_fixed[i] = 0.06 * ((i % 2 == 0) ? +1.0 : -1.0) * (1.0 + 0.3 * static_cast<double>(i));
+    }
+
+    // Homogeneous quadratic perturbation curve: exact Jacobian O at theta_base, controllable defect1/defect2.
+    struct ControlledQuadraticCurve final : public RncCurveEvaluator {
+      core::ConstMatrixView O;
+      std::vector<double> th0, u1, u_perp, f2_vals;
+      double a1 = 0.0, b2 = 0.0, c2 = 0.0;
+      double bad_geo_amp = 0.0;
+      double bad_tan_amp = 0.0;
+      double both_bad_amp = 0.0;
+
+      std::size_t num_walkers() const noexcept override { return O.rows(); }
+      std::size_t num_params() const noexcept override { return O.cols(); }
+      bool is_complex() const noexcept override { return false; }
+
+      void eval_log_psi(const double* th, double* re_out, double*) const override {
+        const std::size_t n = O.rows();
+        const std::size_t p = O.cols();
+        std::vector<double> d(p, 0.0);
+        double d_par = 0.0, d_perp = 0.0;
+        for (std::size_t j = 0; j < p; ++j) {
+          d[j] = th[j] - th0[j];
+          d_par += d[j] * u1[j];
+          d_perp += d[j] * u_perp[j];
+        }
+        const double ratio = (std::abs(a1 + b2) > 1.0e-15) ? (c2 / (a1 + b2)) : 0.0;
+        const double tan_err_term = ratio * d_par - d_perp;  // 0 at trial2, nonzero at trial1
+        for (std::size_t i = 0; i < n; ++i) {
+          double lin = 0.0;
+          const double* row = O.row_ptr(i);
+          for (std::size_t j = 0; j < p; ++j) lin += row[j] * d[j];
+          const double sgn = (i % 2 == 0) ? +1.0 : -1.0;
+          const double quad =
+              bad_geo_amp * (d_perp * d_perp) +
+              bad_tan_amp * (tan_err_term * tan_err_term) +
+              both_bad_amp * (d_par * d_par);
+          re_out[i] = lin + sgn * quad;
+        }
+      }
+      void eval_d2_log_psi(const double*, const double*, const double*, double* f2_re,
+                           double*) const override {
+        for (std::size_t i = 0; i < O.rows(); ++i) {
+          f2_re[i] = (i < f2_vals.size()) ? f2_vals[i] : 0.0;
+        }
+      }
+      void eval_d3_curve_log_psi(const double*, const double*, const double*, double* f3_re,
+                                 double*) const override {
+        std::fill(f3_re, f3_re + O.rows(), 0.0);
+      }
+      void eval_weighted_hvp(const double*, const double*, const double*, const double*,
+                             double* out) const override {
+        std::fill(out, out + O.cols(), 0.0);
+      }
+    };
+
+    // Shadow K=1 and unguarded K=2 runs to determine exact (delta1, delta2) geometry:
+    std::vector<double> p_k1 = p0, p_k2_raw = p0;
+    {
+      EkSpringConfig c1 = cfg;
+      c1.use_geodesic = false;
+      c1.adaptive_fs_tr = false;
+      EkSpringOptimizer o1(c1, blocks, P, p_k1.data());
+      o1.step_from_subsample(p_k1.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                             nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
+    }
+    ControlledQuadraticCurve probe_curve;
+    probe_curve.O = O_sub.matrix_view();
+    probe_curve.th0 = p0;
+    probe_curve.u1.assign(P, 0.0);
+    probe_curve.u_perp.assign(P, 0.0);
+    probe_curve.f2_vals = f2_fixed;
+    {
+      EkSpringConfig c2 = cfg;
+      c2.geodesic_compare_tangent = false;
+      c2.adaptive_fs_tr = false;
+      c2.geodesic_guard.min_ess = 0.0;
+      c2.geodesic_guard.max_defect = 0.0;
+      EkSpringOptimizer o2(c2, blocks, P, p_k2_raw.data());
+      o2.step_from_subsample(p_k2_raw.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                             nullptr, nullptr, &probe_curve, false, O_oos.matrix_view(), {});
+    }
+
+    std::vector<double> d1(P), d2(P), u1(P), u_perp(P);
+    double a1 = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      d1[j] = p_k1[j] - p0[j];
+      d2[j] = 2.0 * (p_k2_raw[j] - p_k1[j]);
+      a1 += d1[j] * d1[j];
+    }
+    a1 = std::sqrt(a1);
+    for (std::size_t j = 0; j < P; ++j) u1[j] = d1[j] / a1;
+    double d2_par = 0.0;
+    for (std::size_t j = 0; j < P; ++j) d2_par += d2[j] * u1[j];
+    double d2_perp_norm = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      u_perp[j] = d2[j] - d2_par * u1[j];
+      d2_perp_norm += u_perp[j] * u_perp[j];
+    }
+    d2_perp_norm = std::sqrt(d2_perp_norm);
+    REQUIRE_TRUE(a1 > 1.0e-5 && d2_perp_norm > 1.0e-5, "OOS guard test needs non-collinear delta1 & delta2");
+    for (std::size_t j = 0; j < P; ++j) u_perp[j] /= d2_perp_norm;
+    const double b2 = 0.5 * d2_par;
+    const double c2 = 0.5 * d2_perp_norm;
+
+    auto make_curve = [&](core::ConstMatrixView Om, double bad_geo, double bad_tan, double both_bad) {
+      ControlledQuadraticCurve c;
+      c.O = Om;
+      c.th0 = p0;
+      c.u1 = u1;
+      c.u_perp = u_perp;
+      c.f2_vals = f2_fixed;
+      c.a1 = a1;
+      c.b2 = b2;
+      c.c2 = c2;
+      c.bad_geo_amp = bad_geo;
+      c.bad_tan_amp = bad_tan;
+      c.both_bad_amp = both_bad;
+      return c;
+    };
+
+    const double amp_bad_geo = 0.25 / (c2 * c2);
+    const double tan_scale = (c2 * a1) / std::max(std::abs(a1 + b2), 1.0e-12);
+    const double amp_bad_tan = 0.05 / (tan_scale * tan_scale);
+
+    // Case 1: Subsample favors geodesic (good geo, bad tan), while OOS penalizes geodesic (bad geo, good tan):
+    {
+      auto sub_c = make_curve(O_sub.matrix_view(), 0.0, amp_bad_tan, 0.0);
+      auto oos_c = make_curve(O_oos.matrix_view(), amp_bad_geo, 0.0, 0.0);
+
+      EkSpringConfig c_sub_guard = cfg;
+      c_sub_guard.geodesic_oos_guard = false;
+      std::vector<double> p_sub = p0;
+      EkSpringOptimizer opt_sub(c_sub_guard, blocks, P, p_sub.data());
+      const auto st_sub = opt_sub.step_from_subsample(
+          p_sub.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+
+      EkSpringConfig c_oos_guard = cfg;
+      c_oos_guard.geodesic_oos_guard = true;
+      std::vector<double> p_oos = p0;
+      EkSpringOptimizer opt_oos(c_oos_guard, blocks, P, p_oos.data());
+      const auto st_oos = opt_oos.step_from_subsample(
+          p_oos.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+
+      REQUIRE_TRUE(st_sub.rnc.backtracks == 0 && st_sub.rnc.accel_scale > 0.0,
+                   "CPU geodesic_oos_guard=false should accept when subsample looks good");
+      REQUIRE_TRUE(st_oos.rnc.backtracks == 1 && st_oos.rnc.accel_scale == 0.0 &&
+                       max_abs_diff(p_oos.data(), p_k1.data(), P) < 1.0e-13,
+                   "CPU geodesic_oos_guard=true must reject when disjoint OOS has large quadratic defect");
+    }
+
+    // Case 2 (vice versa): Subsample penalizes geodesic, while OOS favors geodesic:
+    {
+      auto sub_c = make_curve(O_sub.matrix_view(), amp_bad_geo, 0.0, 0.0);
+      auto oos_c = make_curve(O_oos.matrix_view(), 0.0, amp_bad_tan, 0.0);
+
+      EkSpringConfig c_sub_guard = cfg;
+      c_sub_guard.geodesic_oos_guard = false;
+      std::vector<double> p_sub = p0;
+      EkSpringOptimizer opt_sub(c_sub_guard, blocks, P, p_sub.data());
+      const auto st_sub = opt_sub.step_from_subsample(
+          p_sub.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+
+      EkSpringConfig c_oos_guard = cfg;
+      c_oos_guard.geodesic_oos_guard = true;
+      std::vector<double> p_oos = p0;
+      EkSpringOptimizer opt_oos(c_oos_guard, blocks, P, p_oos.data());
+      const auto st_oos = opt_oos.step_from_subsample(
+          p_oos.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, &sub_c, false, O_oos.matrix_view(), {}, &oos_c);
+
+      REQUIRE_TRUE(st_sub.rnc.backtracks == 1 && st_sub.rnc.accel_scale == 0.0,
+                   "CPU geodesic_oos_guard=false should reject when subsample has bad defect");
+      REQUIRE_TRUE(st_oos.rnc.backtracks == 0 && st_oos.rnc.accel_scale > 0.0 &&
+                       max_abs_diff(p_oos.data(), p_k2_raw.data(), P) < 1.0e-13,
+                   "CPU geodesic_oos_guard=true must accept when disjoint OOS favors geodesic");
+    }
+
+    // Case 3: Adaptive FS-TR (K=1) responds strictly to disjoint OOS defect (not subsample defect):
+    {
+      const double amp_both = 0.25 / (a1 * a1);
+      auto sub_clean = make_curve(O_sub.matrix_view(), 0.0, 0.0, 0.0);
+      auto oos_bad = make_curve(O_oos.matrix_view(), 0.0, 0.0, amp_both);
+      EkSpringConfig c_tr_sub = cfg;
+      c_tr_sub.use_geodesic = false;
+      c_tr_sub.geodesic_oos_guard = false;
+      EkSpringConfig c_tr_oos = c_tr_sub;
+      c_tr_oos.geodesic_oos_guard = true;
+
+      std::vector<double> p_ts = p0, p_to = p0;
+      EkSpringOptimizer opt_ts(c_tr_sub, blocks, P, p_ts.data());
+      EkSpringOptimizer opt_to(c_tr_oos, blocks, P, p_to.data());
+      opt_ts.step_from_subsample(p_ts.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                 nullptr, nullptr, &sub_clean, false, O_oos.matrix_view(), {}, &oos_bad);
+      opt_to.step_from_subsample(p_to.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                                 nullptr, nullptr, &sub_clean, false, O_oos.matrix_view(), {}, &oos_bad);
+      REQUIRE_TRUE(opt_ts.state().adaptive_nc > cfg.norm_anneal.nc_init,
+                   "Adaptive FS-TR with subsample guard grows nc on clean subsample");
+      REQUIRE_TRUE(opt_to.state().adaptive_nc < cfg.norm_anneal.nc_init,
+                   "Adaptive FS-TR with geodesic_oos_guard=true shrinks nc on high-defect disjoint OOS");
+    }
+    std::printf("  [CPU Disjoint OOS Guard + Adaptive FS-TR] Case 1/2/3 OK\n");
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10c. CPU Non-Finite OOS Handling & 10-MAD Finite Outlier Protection
+  // ---------------------------------------------------------------------------
+  {
+    const std::size_t P = 10;
+    const std::size_t r = 8;
+    const std::size_t r_oos = 24;
+    std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
+        "diag_nf", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+    core::PCG64 rng(202604ULL);
+    core::Tensor<double> O_sub({r, P}, false), O_oos({r_oos, P}, false);
+    rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.3);
+    rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.3);
+    std::vector<double> g_all(P, 0.0), p0(P, 0.0);
+    rng.fill_normal(g_all.data(), P, 0.0, 0.15);
+    rng.fill_normal(p0.data(), P, 0.0, 0.2);
+
+    EkSpringConfig c;
+    c.subsample_size = r;
+    c.centered_marginal_kfac = true;
+    c.ekfac_mode = EkfacMode::Raw;
+    c.use_pi_damping = false;
+    c.ring_slots = 4;
+    c.cov_warmup_steps = 0;
+    c.eig_update_every = 100;
+    c.damping = {1.0e-2, DampingMode::Fixed, 1.0e-2, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    c.use_oos_trust_region = true;
+    c.oos_fs_scale = 2.2;
+    c.use_geodesic = false;
+    c.adaptive_fs_tr = true;
+    c.adaptive_fs_nc_min = 1.0e-4;
+    c.adaptive_fs_nc_max = 1.0e-2;
+    c.norm_anneal = {2.0e-3, 2.0e-3, 100};
+
+    for (double bad_val : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+      std::vector<double> p = p0;
+      EkSpringOptimizer opt(c, blocks, P, p.data());
+      // Run 2 clean steps so ring_count == 2 and adaptive_nc is initialized:
+      opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                              nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
+      opt.step_from_subsample(p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+                              nullptr, nullptr, nullptr, true, O_oos.matrix_view(), {});
+      REQUIRE_TRUE(opt.ring_count() == 2, "Ring populated before non-finite OOS step");
+      const std::vector<double> p_before = p;
+      const std::vector<double> ema_before = opt.state().ekfac_diag_ema;
+      const double nc_before = opt.state().adaptive_nc;
+
+      core::Tensor<double> O_bad = O_oos;
+      O_bad(3, 0) = bad_val;
+      const auto st_bad = opt.step_from_subsample(
+          p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, nullptr, true, O_bad.matrix_view(), {});
+      REQUIRE_TRUE(st_bad.nan_rolled_back, "Non-finite OOS must set nan_rolled_back=true");
+      REQUIRE_TRUE(st_bad.trust_scale == 0.0 && st_bad.buffer_scale == 0.0 &&
+                       st_bad.oos_fs_norm == 0.0 && st_bad.step_norm == 0.0 &&
+                       st_bad.rnc.accel_scale == 0.0,
+                   "Non-finite OOS must zero step/trust/buffer scales and skip geodesic");
+      REQUIRE_TRUE(max_abs_diff(p.data(), p_before.data(), P) == 0.0,
+                   "Non-finite OOS must leave parameters completely untouched");
+      REQUIRE_TRUE(max_abs_diff(opt.state().ekfac_diag_ema.data(), ema_before.data(), P) == 0.0,
+                   "Non-finite OOS must roll back ekfac_diag_ema");
+      REQUIRE_TRUE(opt.ring_count() == 0, "Non-finite OOS must flush ring");
+      REQUIRE_TRUE(opt.state().adaptive_nc < nc_before,
+                   "Non-finite OOS must shrink adaptive_nc safely");
+
+      // Next clean step must recover:
+      const auto st_rec = opt.step_from_subsample(
+          p.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, nullptr, true, O_oos.matrix_view(), {});
+      REQUIRE_TRUE(!st_rec.nan_rolled_back && std::isfinite(st_rec.step_norm) &&
+                       max_abs_diff(p.data(), p_before.data(), P) > 1.0e-8,
+                   "CPU EkSpring must recover cleanly after non-finite OOS rollback");
+    }
+
+    // 10-MAD winsorized variance on a single extreme finite OOS outlier row:
+    {
+      std::vector<double> p_clean = p0, p_out = p0;
+      EkSpringOptimizer opt_clean(c, blocks, P, p_clean.data());
+      EkSpringOptimizer opt_out(c, blocks, P, p_out.data());
+      core::Tensor<double> O_outlier = O_oos;
+      for (std::size_t j = 0; j < P; ++j) O_outlier(0, j) *= 1.0e6;
+      const auto st_cl = opt_clean.step_from_subsample(
+          p_clean.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, nullptr, false, O_oos.matrix_view(), {});
+      const auto st_ou = opt_out.step_from_subsample(
+          p_out.data(), g_all.data(), O_sub.matrix_view(), {}, 32, false, -5.0, 0.5,
+          nullptr, nullptr, nullptr, false, O_outlier.matrix_view(), {});
+      REQUIRE_TRUE(!st_ou.nan_rolled_back && std::isfinite(st_ou.oos_fs_norm) &&
+                       st_ou.oos_fs_norm < 10.0 * std::max(st_cl.oos_fs_norm, 1.0e-6),
+                   "CPU 10-MAD winsorized OOS-TR must bound finite extreme outlier");
+    }
+    std::printf("  [CPU Non-Finite OOS Protection & 10-MAD Clipping] OK\n");
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10d. CPU Ring `m_diag` Drift Auto-Flush (`rms_log_drift > 0.35`)
+  // ---------------------------------------------------------------------------
+  {
+    const std::size_t P = 16;
+    const std::size_t r = 8;
+    std::vector<ParamBlockMeta> blocks = {ParamBlockMeta{
+        "diag_drift", 0, P, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {P}}};
+    core::PCG64 rng(202605ULL);
+    std::vector<double> p(P, 0.0), g(P, 0.0);
+    rng.fill_normal(p.data(), P, 0.0, 0.2);
+    rng.fill_normal(g.data(), P, 0.0, 0.1);
+
+    EkSpringConfig c;
+    c.subsample_size = r;
+    c.centered_marginal_kfac = true;
+    c.ekfac_mode = EkfacMode::Raw;
+    c.use_pi_damping = false;
+    c.ring_slots = 4;
+    c.cov_warmup_steps = 0;
+    c.eig_update_every = 100;
+    c.cov_update_every = 100;
+    c.ekfac_ema_decay = 0.20;
+    c.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    c.ring_geodesic_sigma_fs = 0.0;
+    c.ring_reset_fs_norm = 0.0;
+    c.use_oos_trust_region = false;
+    c.use_geodesic = false;
+
+    core::Tensor<double> O_base({r, P}, false);
+    rng.fill_normal(O_base.data(), O_base.size(), 0.0, 0.3);
+    auto make_O = [&](double mult) {
+      core::Tensor<double> O_s({r, P}, false);
+      for (std::size_t idx = 0; idx < O_s.size(); ++idx) {
+        O_s.data()[idx] = mult * (O_base.data()[idx] + 0.01 * rng.normal());
+      }
+      return O_s;
+    };
+
+    EkSpringOptimizer opt(c, blocks, P, p.data());
+    REQUIRE_TRUE(opt.effective_ring_slots() == 4, "CPU effective_ring_slots == 4");
+    for (int s = 0; s < 3; ++s) {
+      const auto O_s = make_O(1.0);
+      opt.step_from_subsample(p.data(), g.data(), O_s.matrix_view(), {}, 32, false, -5.0, 0.5,
+                              nullptr, nullptr, nullptr, /*skip_eigen_refresh=*/(s > 0));
+    }
+    REQUIRE_TRUE(opt.ring_count() == 3, "CPU ring accumulates 3 slots before m_diag drift");
+
+    // Induce large m_diag shift (5x score scale -> ~20x m_diag jump -> rms_log_drift ~ 3.0 >> 0.35)
+    // with eigenbasis refresh skipped and Fixed damping (id_w unchanged):
+    const auto O_big = make_O(5.0);
+    opt.step_from_subsample(p.data(), g.data(), O_big.matrix_view(), {}, 32, false, -5.0, 0.5,
+                            nullptr, nullptr, nullptr, /*skip_eigen_refresh=*/true);
+    REQUIRE_TRUE(opt.ring_count() == 1,
+                 "CPU Ring must auto-flush on m_diag rms_log_drift > 0.35 (ring_count -> 1)");
+
+    // Subsequent steps at the new scale stay within rms_log_drift ~ 0.20 < 0.35 of refreshed baseline:
+    for (int s = 0; s < 2; ++s) {
+      const auto O_big2 = make_O(5.0);
+      opt.step_from_subsample(p.data(), g.data(), O_big2.matrix_view(), {}, 32, false, -5.0, 0.5,
+                              nullptr, nullptr, nullptr, /*skip_eigen_refresh=*/true);
+    }
+    REQUIRE_TRUE(opt.ring_count() == 3,
+                 "CPU Ring resumes accumulating slots after m_diag drift auto-flush");
+    std::printf("  [CPU Ring m_diag Drift Auto-Flush] 3 -> flush(1) -> 3 OK\n");
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10e. Lightweight CPU RES Uninterrupted vs Checkpoint-Resumed Equivalence
+  //      (Runs in GitHub CPU CI via `test_opt` on every PR!)
+  // ---------------------------------------------------------------------------
+  {
+    const std::string ckpt_path =
+        (std::filesystem::temp_directory_path() / "ferminet_test_opt_res_ckpt_equiv.npz").string();
+    std::remove(ckpt_path.c_str());
+
+    const std::size_t B = 24;
+    const std::size_t r = 6;
+    core::PCG64 rng(202606ULL);
+    FiveBlockSyntheticWavefunction wf_ref(false, 7777ULL);
+    const std::size_t P = wf_ref.num_params();
+    core::Tensor<double> pos = init_electrons(wf_ref.system(), B, 0.55, rng);
+
+    // Deterministic synthetic local energies depending on current params (tests real trajectory coupling):
+    auto compute_el = [&](const Wavefunction& wf, std::int64_t step_idx) {
+      std::vector<double> el(B, 0.0);
+      core::Arena arena;
+      for (std::size_t b = 0; b < B; ++b) {
+        arena.reset();
+        core::ConstMatrixView R_b(pos.matrix_view().row_ptr(b), wf.system().num_electrons(),
+                                  static_cast<std::size_t>(wf.system().ndim));
+        const double lp = wf.eval_log_psi(R_b, arena).log_abs;
+        el[b] = -7.0 + 0.15 * std::sin(lp + 0.1 * static_cast<double>(step_idx + b));
+      }
+      return el;
+    };
+
+    ResConfig rc{};
+    rc.rnc_order = 2;
+    rc.subsample_size = r;
+    rc.ring_slots = 4;
+    rc.ck_ekfac = true;
+    rc.cov_ema_decay = 1.0e-30;  // strictly in (0, 1] with 1 + 1e-30 == 1 in FP64 -> exact single-step marginal
+    rc.cov_update_every = 1;
+    rc.eig_update_every = 8;     // refreshes at t=0,2,4 -> checkpoint at N1=4 aligns with t=4 refresh!
+    rc.cov_warmup_steps = 0;
+    rc.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 100.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    rc.geodesic_warmup_steps = 1;
+    rc.geodesic_full_batch_vjp = true;
+    rc.geodesic_oos_guard = true;
+    rc.geodesic_compare_tangent = true;
+    rc.adaptive_fs_tr = true;
+    rc.use_oos_trust_region = true;
+    const EkSpringConfig ec = rc.to_ekspring_config();
+
+    std::vector<double> p0(P, 0.0);
+    wf_ref.get_params(p0.data());
+
+    // Run A: uninterrupted N1 + N2 = 4 + 4 = 8 steps:
+    FiveBlockSyntheticWavefunction wf_a(false, 7777ULL);
+    EkSpringOptimizer opt_a(ec, wf_a.param_blocks(), P, p0.data());
+    std::vector<OptimizerStepStats> hist_a;
+    for (int s = 0; s < 8; ++s) {
+      const auto el = compute_el(wf_a, s);
+      hist_a.push_back(opt_a.step_wavefunction(wf_a, pos.matrix_view(), el.data(), nullptr,
+                                               500ULL + static_cast<std::uint64_t>(s), 1));
+    }
+
+    // Run B: N1 = 4 steps -> save .npz checkpoint -> load into fresh wf_b + opt_b -> N2 = 4 steps:
+    FiveBlockSyntheticWavefunction wf_b1(false, 7777ULL);
+    EkSpringOptimizer opt_b1(ec, wf_b1.param_blocks(), P, p0.data());
+    for (int s = 0; s < 4; ++s) {
+      const auto el = compute_el(wf_b1, s);
+      opt_b1.step_wavefunction(wf_b1, pos.matrix_view(), el.data(), nullptr,
+                               500ULL + static_cast<std::uint64_t>(s), 1);
+    }
+
+    CheckpointPayload pay;
+    pay.step = opt_b1.state().step - 1;
+    pay.optimizer_type = "res";
+    pay.sampler_kernel = "legacy";
+    pay.positions = pos;
+    pay.params.assign(P, 0.0);
+    wf_b1.get_params(pay.params.data());
+    auto put_vec = [&](const std::string& k, const std::vector<double>& v) {
+      core::Tensor<double> t({v.size()}, false);
+      std::copy(v.begin(), v.end(), t.data());
+      pay.opt_tensors[k] = std::move(t);
+    };
+    put_vec("ekspring_velocity", opt_b1.state().velocity);
+    put_vec("ekspring_kfac_diag", opt_b1.state().kfac_diag);
+    put_vec("ekspring_diag_ema", opt_b1.state().ekfac_diag_ema);
+    {
+      core::Tensor<double> t1({1}, false);
+      t1[0] = static_cast<double>(opt_b1.state().ekfac_step);
+      pay.opt_tensors["ekspring_ekfac_step"] = t1;
+      t1[0] = 1.0;
+      pay.opt_tensors["ekspring_ck_mode"] = t1;
+      t1[0] = opt_b1.state().adaptive_nc;
+      pay.opt_tensors["ekspring_adaptive_nc"] = t1;
+      t1[0] = static_cast<double>(opt_b1.state().step);
+      pay.opt_tensors["opt_step"] = t1;
+    }
+    save_checkpoint_npz(ckpt_path, pay);
+
+    const RestoreOutcome ro = load_checkpoint_npz(ckpt_path, B, "res", P, "legacy");
+    REQUIRE_TRUE(ro.restored && ro.opt_state_compatible && ro.t_init == 4,
+                 "RES lightweight checkpoint restore metadata");
+
+    FiveBlockSyntheticWavefunction wf_b2(false, 9999ULL);  // different init seed, overwritten by ckpt!
+    wf_b2.set_params(ro.payload.params.data());
+    EkSpringOptimizer opt_b2(ec, wf_b2.param_blocks(), P, ro.payload.params.data());
+    auto load_vec = [&](const std::string& k, std::vector<double>& dst) {
+      const auto& t = ro.payload.opt_tensors.at(k);
+      REQUIRE_TRUE(t.size() == dst.size(), "Restored RES tensor size");
+      std::copy(t.data(), t.data() + dst.size(), dst.begin());
+    };
+    load_vec("ekspring_velocity", opt_b2.state().velocity);
+    load_vec("ekspring_kfac_diag", opt_b2.state().kfac_diag);
+    load_vec("ekspring_diag_ema", opt_b2.state().ekfac_diag_ema);
+    opt_b2.state().ekfac_step = static_cast<std::int64_t>(ro.payload.opt_tensors.at("ekspring_ekfac_step")[0]);
+    opt_b2.state().adaptive_nc = ro.payload.opt_tensors.at("ekspring_adaptive_nc")[0];
+    opt_b2.state().step = static_cast<std::int64_t>(ro.payload.opt_tensors.at("opt_step")[0]);
+    opt_b2.flush_ring();
+
+    std::vector<OptimizerStepStats> hist_b;
+    for (int s = 4; s < 8; ++s) {
+      const auto el = compute_el(wf_b2, s);
+      hist_b.push_back(opt_b2.step_wavefunction(wf_b2, pos.matrix_view(), el.data(), nullptr,
+                                                500ULL + static_cast<std::uint64_t>(s), 1));
+    }
+
+    std::vector<double> pa(P), pb(P);
+    wf_a.get_params(pa.data());
+    wf_b2.get_params(pb.data());
+    const double param_err = max_abs_diff(pa.data(), pb.data(), P);
+    const double vel_err = max_abs_diff(opt_a.state().velocity.data(), opt_b2.state().velocity.data(), P);
+    REQUIRE_TRUE(opt_b2.state().step == opt_a.state().step && opt_b2.state().step == 8,
+                 "RES checkpoint-resumed step counter parity");
+    REQUIRE_TRUE(opt_b2.ring_count() == 4 && opt_a.ring_count() == 4,
+                 "RES H=4 ring refilled identically across resumed steps 4..7");
+    for (int k = 0; k < 4; ++k) {
+      REQUIRE_TRUE(hist_b[k].step == hist_a[4 + k].step, "Per-step counter match");
+      REQUIRE_NEAR(hist_b[k].step_norm, hist_a[4 + k].step_norm, 1.0e-11, "Resumed step_norm parity");
+      REQUIRE_NEAR(hist_b[k].oos_fs_norm, hist_a[4 + k].oos_fs_norm, 1.0e-11, "Resumed oos_fs_norm parity");
+      REQUIRE_NEAR(hist_b[k].rnc.d2_norm_sq, hist_a[4 + k].rnc.d2_norm_sq, 1.0e-11, "Resumed d2_norm_sq parity");
+    }
+    REQUIRE_TRUE(param_err < 1.0e-11 && vel_err < 1.0e-11,
+                 "CPU RES uninterrupted vs checkpoint-resumed params & velocity parity (< 1e-11)");
+    std::printf("  [CPU RES H=4 Checkpoint Equivalence] param_err=%.2e | vel_err=%.2e OK\n",
+                param_err, vel_err);
+    std::remove(ckpt_path.c_str());
+  }
+
+  // 6. !oos_invalid gating of det_weights_wd (invalid OOS rollback must NOT decay det_log_weights):
+  {
+    std::vector<ParamBlockMeta> blocks = {
+        {"layer0/w", 0, 16, 4, 4, 1, false, 0, true, ParamBlockType::DenseKronecker, {4, 4}},
+        {"det_log_weights", 16, 6, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {6}},
+        {"lowrank_v", 22, 8, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {8}},
+    };
+    const std::size_t P = 30, B = 24, r = 8;
+    EkSpringConfig cfg;
+    cfg.centered_marginal_kfac = true;
+    cfg.ekfac_mode = EkfacMode::Raw;
+    cfg.use_pi_damping = true;
+    cfg.subsample_size = r;
+    cfg.lr = {0.05, 0.0, 10000.0};
+    cfg.alpha = {0.25, AlphaScheduleMode::Fixed, 0.25, 1.0, 10000.0};
+    cfg.momentum = {0.85, 0.85, 1};
+    cfg.damping = {1.0e-3, DampingMode::Fixed, 1.0e-3, 1.0, 0.0, 10000.0, 1.0e-3, 0.95};
+    cfg.norm_anneal = {1.0e-2, 1.0e-2, 10000};
+    cfg.use_oos_trust_region = true;
+    cfg.use_geodesic = false;
+    cfg.det_weights_wd = 0.5;
+
+    core::PCG64 rng(9091);
+    std::vector<double> p(P, 0.25);
+    for (std::size_t k = 0; k < 6; ++k) p[16 + k] = -1.2 * static_cast<double>(k + 1);
+    EkSpringOptimizer opt(cfg, blocks, P, p.data());
+
+    core::Tensor<double> O_sub({r, P}, false), O_oos({r, P}, false);
+    rng.fill_normal(O_sub.data(), O_sub.size(), 0.0, 0.3);
+    rng.fill_normal(O_oos.data(), O_oos.size(), 0.0, 0.3);
+    std::vector<double> g(P, 0.0);
+    rng.fill_normal(g.data(), P, 0.0, 0.1);
+
+    const auto st0 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B,
+                                             false, -5.0, 0.2, nullptr, nullptr, nullptr, false,
+                                             O_oos.matrix_view());
+    REQUIRE_TRUE(!st0.nan_rolled_back, "CPU valid OOS step with det_weights_wd must succeed");
+
+    // Step 1: corrupt O_oos with NaN -> oos_invalid must roll back and skip det_weights_wd completely:
+    const std::vector<double> p_before = p;
+    O_oos(0, 0) = std::numeric_limits<double>::quiet_NaN();
+    const auto st1 = opt.step_from_subsample(p.data(), g.data(), O_sub.matrix_view(), {}, B,
+                                             false, -5.0, 0.2, nullptr, nullptr, nullptr, false,
+                                             O_oos.matrix_view());
+    REQUIRE_TRUE(st1.nan_rolled_back, "CPU NaN OOS must trigger nan_rolled_back");
+    REQUIRE_NEAR(st1.trust_scale, 0.0, 1.0e-15, "CPU NaN OOS must zero trust_scale");
+    REQUIRE_NEAR(st1.buffer_scale, 0.0, 1.0e-15, "CPU NaN OOS must zero buffer_scale");
+    double max_drift = 0.0;
+    for (std::size_t j = 0; j < P; ++j) max_drift = std::max(max_drift, std::abs(p[j] - p_before[j]));
+    REQUIRE_TRUE(max_drift == 0.0,
+                 "CPU invalid OOS rollback must leave all params (including det_log_weights) bit-exact");
+    std::printf("  [CPU !oos_invalid det_weights_wd Gating] max_drift=%.2e OK\n", max_drift);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2159,12 +3837,20 @@ int main() {
   std::printf("[PASS] 6. K-SPRING exact r x r Woodbury & disjoint_grad (< 1e-12 vs dense P x P)\n");
 
   test_ekspring_traps_and_sign_invariance();
-  std::printf("[PASS] 7. EK-SPRING Traps A/B/C, +/-1 eigenbasis sign-flip invariance & geodesic\n");
+  test_ekspring_p1_centered_ring();
+  test_res_optimizer();
+  std::printf("[PASS] 7. EK-SPRING & RES (K=2, r=128, H=1..16, CK-EKFAC, exact dense Ring RNC)\n");
 
   test_config_checkpoint_and_stats();
   test_npy_and_npz_hardening();
   test_ekspring_det_weights_controls();
   std::printf("[PASS] 8. FermiNetConfig (all 20 presets + JSON/CLI), init_electrons, .npz ckpt, stats & det_weights controls\n");
+
+  test_analytical_fubini_study_and_christoffel_geodesic();
+  std::printf("[PASS] 9. Analytical Fubini-Study metric & Christoffel geodesic verification (kappa=0,1.5)\n");
+
+  test_cpu_vjp_oos_guard_drift_and_res_ckpt();
+  std::printf("[PASS] 10. CPU Full-Batch VJP, Disjoint OOS Guard, Non-Finite OOS, Ring m_diag Drift & RES Ckpt\n");
 
   bench_optimizers();
   std::printf("=== ALL ferminet_opt TESTS PASSED (100%%) ===\n");

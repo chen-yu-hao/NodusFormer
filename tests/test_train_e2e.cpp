@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "ferminet/core/parallel.hpp"
+#include "ferminet/core/rng.hpp"
+#include "ferminet/opt/rnc.hpp"
 #include "ferminet/train/trainer.hpp"
 
 using namespace ferminet;
@@ -410,6 +412,229 @@ void test_nodusformer_e2e() {
   const auto hs = trs.run(5);
   std::printf("  NodusFormer/SPRING: E = %.5f Ha, pmove = %.3f\n", hs.back().energy, hs.back().pmove);
   CHECK(std::isfinite(hs.back().energy), "NodusFormer SPRING non-finite");
+
+  // RES optimizer (H=1 default & H=4 streaming ring + checkpoint continuity):
+  auto cr1 = c_rt;
+  cr1.pretrain.method = "none";
+  opt::presets::apply_res_preset(cr1, /*ring_slots=*/1, /*subsample_size=*/16, /*rnc_order=*/2,
+                                 /*ck_ekfac=*/true);
+  cr1.optim.res.geodesic_warmup_steps = 1;
+  cr1.log.save_path = "/tmp/test_res_e2e_ckpt";
+  std::filesystem::remove_all(cr1.log.save_path);
+  train::Trainer tr_r1(cr1, quiet_opts(83));
+  tr_r1.burn_in(10);
+  const auto hr1 = tr_r1.run(4);
+  CHECK(std::isfinite(hr1.back().energy), "NodusFormer RES (H=1) non-finite");
+  const std::string ckpt = tr_r1.save_checkpoint();
+
+  auto cr4 = c_rt;
+  cr4.pretrain.method = "none";
+  opt::presets::apply_res_preset(cr4, /*ring_slots=*/4, /*subsample_size=*/16, /*rnc_order=*/2,
+                                 /*ck_ekfac=*/true);
+  cr4.optim.res.cov_warmup_steps = 0;
+  cr4.optim.res.geodesic_warmup_steps = 1;
+  cr4.log.restore_path = ckpt;
+  train::Trainer tr_r4(cr4, quiet_opts(84));
+  tr_r4.initialize();
+  const auto hr4 = tr_r4.run(5);
+  std::printf("  NodusFormer/RES: H=1 E = %.5f Ha | H=4 (restored) E = %.5f Ha\n",
+              hr1.back().energy, hr4.back().energy);
+  CHECK(std::isfinite(hr4.back().energy), "NodusFormer RES (H=4) non-finite");
+  std::filesystem::remove_all(cr1.log.save_path);
+}
+
+void test_res_checkpoint_equivalence() {
+  std::printf("=== 12. Real-Wavefunction VJP & RES Uninterrupted vs Checkpoint-Resumed Equivalence ===\n");
+
+  // 12a. Direct `WavefunctionCurveEvaluator::eval_full_batch_d2_vjp` on real He FermiNet & Li NodusFormer:
+  auto verify_real_wf_vjp = [](const char* label, opt::FermiNetConfig cfg, std::uint64_t seed) {
+    train::TrainerOptions opts = quiet_opts(seed);
+    opts.verbose = false;
+    opts.num_threads = 2;
+    train::Trainer tr(cfg, opts);
+    tr.initialize();
+    tr.burn_in(5);
+
+    Wavefunction& wf = tr.wavefunction();
+    const core::Tensor<double>& pos = tr.walkers();
+    const std::size_t B = pos.dim(0);
+    const std::size_t P = wf.num_params();
+    const std::size_t ne = wf.system().num_electrons();
+    const std::size_t nd = static_cast<std::size_t>(wf.system().ndim);
+
+    std::vector<double> theta(P, 0.0), v1(P, 0.0), v2(P, 0.0);
+    wf.get_params(theta.data());
+    core::PCG64 rng(seed ^ 0xBEEFULL);
+    rng.fill_normal(v1.data(), P, 0.0, 0.005);
+    rng.fill_normal(v2.data(), P, 0.0, 0.005);
+
+    core::Tensor<double> O_all({B, P}, false);
+    core::Arena arena;
+    for (std::size_t b = 0; b < B; ++b) {
+      arena.reset();
+      core::ConstMatrixView R_b(pos.matrix_view().row_ptr(b), ne, nd);
+      wf.eval_param_grad(R_b, O_all.matrix_view().row_ptr(b), nullptr, arena, nullptr);
+    }
+
+    opt::WavefunctionCurveEvaluator eval(wf, pos.matrix_view(), 2);
+    for (bool self_curv : {false, true}) {
+      const double* d1 = self_curv ? v2.data() : v1.data();
+      std::vector<double> g_vjp(P, 0.0);
+      const bool ok = eval.eval_full_batch_d2_vjp(theta.data(), d1, v2.data(), 0.0, g_vjp.data());
+      CHECK(ok, "%s (%s) eval_full_batch_d2_vjp returned false", label, self_curv ? "Self2pt" : "Polar4pt");
+
+      std::vector<double> f2(B, 0.0);
+      eval.eval_d2_log_psi(theta.data(), d1, v2.data(), f2.data(), nullptr);
+      double f2_bar = 0.0;
+      for (double v : f2) f2_bar += v / static_cast<double>(B);
+      std::vector<double> g_ref(P, 0.0);
+      for (std::size_t b = 0; b < B; ++b) {
+        const double wb = (f2[b] - f2_bar) / static_cast<double>(B);
+        const double* Ob = O_all.matrix_view().row_ptr(b);
+        for (std::size_t j = 0; j < P; ++j) g_ref[j] += wb * Ob[j];
+      }
+      double max_err = 0.0, ref_inf = 0.0;
+      for (std::size_t j = 0; j < P; ++j) {
+        max_err = std::max(max_err, std::abs(g_vjp[j] - g_ref[j]));
+        ref_inf = std::max(ref_inf, std::abs(g_ref[j]));
+      }
+      const double rel_err = max_err / std::max(ref_inf, 1.0e-12);
+      std::printf("  [%s VJP %s] B=%zu P=%zu rel_err=%.2e\n",
+                  label, self_curv ? "Self2pt" : "Polar4pt", B, P, rel_err);
+      CHECK(ref_inf > 1.0e-8 && rel_err < 2.0e-4, "%s (%s) VJP mismatch rel_err=%.3e",
+            label, self_curv ? "Self2pt" : "Polar4pt", rel_err);
+
+      std::vector<double> theta_after(P, 0.0);
+      wf.get_params(theta_after.data());
+      double restore_err = 0.0;
+      for (std::size_t j = 0; j < P; ++j) restore_err = std::max(restore_err, std::abs(theta_after[j] - theta[j]));
+      CHECK(restore_err == 0.0, "%s eval_full_batch_d2_vjp altered wf params by %.3e", label, restore_err);
+    }
+  };
+
+  {
+    auto cf = small_config("he", 16, "res");
+    cf.network.determinants = 2;
+    cf.network.ferminet.hidden_dims = {{16, 8}, {16, 8}};
+    cf.sync_subconfigs();
+    verify_real_wf_vjp("He-FermiNet", cf, 901);
+  }
+  {
+    auto cn = small_config("li", 16, "res");
+    opt::presets::apply_nodusformer_preset(cn);
+    cn.network.determinants = 2;
+    cn.network.nodusformer.num_layers = 1;
+    cn.network.nodusformer.embed_dim = 16;
+    cn.network.nodusformer.num_heads = 2;
+    cn.network.nodusformer.heads_dim = 8;
+    cn.network.nodusformer.qk_dim = 4;
+    cn.network.nodusformer.mlp_hidden_dims = {16};
+    cn.network.nodusformer.dense_steps = std::vector<int>{};
+    cn.network.nodusformer.lowrank_rank = 4;
+    cn.network.nodusformer.pair_jastrow_ctx_dim = 4;
+    cn.network.nodusformer.pair_jastrow_hidden_dim = 8;
+    cn.sync_subconfigs();
+    verify_real_wf_vjp("Li-NodusFormer", cn, 902);
+  }
+
+  // 12b. Strict uninterrupted vs checkpoint-resumed `Trainer` equivalence for RES (H=1 and H=4):
+  auto run_res_ckpt_equiv = [](std::size_t ring_slots, std::int64_t n1, std::int64_t n2,
+                               int eig_every, std::uint64_t seed) {
+    const std::string dir =
+        (std::filesystem::temp_directory_path() /
+         ("ferminet_e2e_res_ckpt_H" + std::to_string(ring_slots)))
+            .string();
+    std::filesystem::remove_all(dir);
+
+    auto c = small_config("he", 32, "res");
+    c.network.determinants = 2;
+    c.network.ferminet.hidden_dims = {{16, 8}, {16, 8}};
+    c.mcmc.kernel = "legacy";
+    c.mcmc.steps = 5;
+    c.mcmc.adapt_frequency = 100;  // keep fixed move width during short equivalence window
+    opt::presets::apply_res_preset(c, /*ring_slots=*/ring_slots, /*subsample_size=*/8,
+                                   /*rnc_order=*/2, /*ck_ekfac=*/true);
+    c.optim.res.cov_ema_decay = 1.0e-30;  // strictly in (0, 1] with 1 + 1e-30 == 1 in FP64 -> exact single-step marginal
+    c.optim.res.cov_update_every = 1;
+    c.optim.res.eig_update_every = eig_every;
+    c.optim.res.cov_warmup_steps = 0;
+    c.optim.res.damping.mode = opt::DampingMode::Fixed;
+    c.optim.res.damping.damping = 1.0e-3;
+    c.optim.res.geodesic_warmup_steps = 1;
+    c.optim.res.geodesic_full_batch_vjp = true;
+    c.optim.res.geodesic_oos_guard = true;
+    c.optim.res.geodesic_compare_tangent = true;
+    c.optim.res.adaptive_fs_tr = true;
+    c.optim.res.use_oos_trust_region = true;
+    c.sync_subconfigs();
+
+    train::TrainerOptions opts = quiet_opts(seed);
+    opts.verbose = false;
+    opts.num_threads = 2;
+
+    // Uninterrupted run: N1 + N2 steps
+    train::Trainer tr_unint(c, opts);
+    tr_unint.burn_in(10);
+    const auto h_unint = tr_unint.run(n1 + n2);
+
+    // Split run: N1 steps -> save checkpoint -> fresh Trainer loads checkpoint -> N2 steps
+    train::Trainer tr_p1(c, opts);
+    tr_p1.burn_in(10);
+    (void)tr_p1.run(n1);
+    std::vector<double> p_at_save(tr_p1.wavefunction().num_params());
+    tr_p1.wavefunction().get_params(p_at_save.data());
+    (void)tr_p1.save_checkpoint(dir);
+
+    auto c_res = c;
+    c_res.log.restore_path = dir;
+    train::Trainer tr_p2(c_res, opts);
+    tr_p2.initialize();
+    CHECK(tr_p2.current_step() == n1, "RES H=%zu restored step=%lld (expected %lld)",
+          ring_slots, static_cast<long long>(tr_p2.current_step()), static_cast<long long>(n1));
+    std::vector<double> p_restored(tr_p2.wavefunction().num_params());
+    tr_p2.wavefunction().get_params(p_restored.data());
+    double max_restore_dp = 0.0;
+    for (std::size_t j = 0; j < p_at_save.size(); ++j) {
+      max_restore_dp = std::max(max_restore_dp, std::abs(p_at_save[j] - p_restored[j]));
+    }
+    CHECK(max_restore_dp == 0.0, "RES H=%zu restored params differ by %.3e", ring_slots, max_restore_dp);
+
+    const auto h_p2 = tr_p2.run(n2);
+    CHECK(tr_p2.current_step() == tr_unint.current_step() && tr_p2.current_step() == n1 + n2,
+          "RES H=%zu final step mismatch: resumed=%lld vs uninterrupted=%lld",
+          ring_slots, static_cast<long long>(tr_p2.current_step()),
+          static_cast<long long>(tr_unint.current_step()));
+
+    double max_e_diff = 0.0, max_sn_diff = 0.0, max_d2_diff = 0.0;
+    for (std::int64_t k = 0; k < n2; ++k) {
+      const auto& ref = h_unint[static_cast<std::size_t>(n1 + k)];
+      const auto& res = h_p2[static_cast<std::size_t>(k)];
+      CHECK(res.step == ref.step && res.finite, "RES H=%zu step=%lld mismatch or non-finite",
+            ring_slots, static_cast<long long>(ref.step));
+      max_e_diff = std::max(max_e_diff, std::abs(res.energy - ref.energy));
+      max_sn_diff = std::max(max_sn_diff, std::abs(res.opt.step_norm - ref.opt.step_norm));
+      max_d2_diff = std::max(max_d2_diff, std::abs(res.opt.rnc.d2_norm_sq - ref.opt.rnc.d2_norm_sq));
+    }
+
+    const std::size_t P = tr_unint.wavefunction().num_params();
+    std::vector<double> p_unint(P), p_resumed(P);
+    tr_unint.wavefunction().get_params(p_unint.data());
+    tr_p2.wavefunction().get_params(p_resumed.data());
+    double max_p_diff = 0.0;
+    for (std::size_t j = 0; j < P; ++j) {
+      max_p_diff = std::max(max_p_diff, std::abs(p_unint[j] - p_resumed[j]));
+    }
+    std::printf("  [Trainer RES H=%zu N1=%lld+N2=%lld] max_dP=%.2e | max_dE=%.2e | max_dStepNorm=%.2e | max_dD2=%.2e\n",
+                ring_slots, static_cast<long long>(n1), static_cast<long long>(n2),
+                max_p_diff, max_e_diff, max_sn_diff, max_d2_diff);
+    CHECK(max_p_diff < 1.0e-10 && max_e_diff < 1.0e-10 && max_sn_diff < 1.0e-10 && max_d2_diff < 1.0e-10,
+          "RES H=%zu uninterrupted vs resumed mismatch (dP=%.3e, dE=%.3e, dSN=%.3e, dD2=%.3e)",
+          ring_slots, max_p_diff, max_e_diff, max_sn_diff, max_d2_diff);
+    std::filesystem::remove_all(dir);
+  };
+
+  run_res_ckpt_equiv(/*ring_slots=*/1, /*n1=*/3, /*n2=*/3, /*eig_every=*/1, /*seed=*/911);
+  run_res_ckpt_equiv(/*ring_slots=*/4, /*n1=*/4, /*n2=*/4, /*eig_every=*/8, /*seed=*/912);
 }
 
 }  // namespace
@@ -423,7 +648,7 @@ int main(int argc, char** argv) {
       {"c_ccecp", test_c_ccecp},     {"ckpt", test_checkpoint_continuity},
       {"excited", test_excited_ensemble}, {"wqmc", test_wqmc},       {"anchors", test_anchors},
       {"psiformer", test_psiformer_modern_sampler}, {"pretrain", test_hf_pretrain},
-      {"nodusformer", test_nodusformer_e2e}};
+      {"nodusformer", test_nodusformer_e2e}, {"res_ckpt", test_res_checkpoint_equivalence}};
   const auto t0 = Clock::now();
   for (const auto& [name, fn] : tests) {
     if (!only.empty() && only != name) continue;

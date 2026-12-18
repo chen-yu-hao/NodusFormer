@@ -424,7 +424,7 @@ struct SecondOrderConfig {
 struct OptimConfig {
   std::string objective = "vmc";     ///< `"vmc"|"wqmc"|"vmc_overlap"`
   std::int64_t iterations = 1000000;
-  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"proximal_ekspring"|"adam_ekspring"|"lifecycle_ekspring"`
+  std::string optimizer = "kfac";    ///< `"none"|"adam"|"lamb"|"kfac"|"spring"|"kspring"|"ekspring"|"res"|"proximal_ekspring"|"adam_ekspring"|"lifecycle_ekspring"`
   int max_vmap_batch_size = 0;
   double clip_local_energy = 5.0;
   double clip_local_energy_late = 0.0; ///< `> 0` relaxes `clip_local_energy` linearly to this value starting at `clip_ramp_start` (`0` = off)
@@ -432,7 +432,8 @@ struct OptimConfig {
   bool clip_median = false;
   bool center_at_clip = true;
   bool reset_if_nan = false;
-  double ema_decay = 0.0;            ///< Second-half evaluation parameter EMA decay in `(0, 1)` (`0` disables)
+  double ema_decay = 0.0;            ///< Evaluation parameter EMA decay in `(0, 1)` (`0` disables)
+  std::int64_t ema_start_step = -1;  ///< `< 0`: legacy `iterations / 2`; `>= 0`: start EMA at explicit step (`0` = immediate)
   double spin_energy = 0.0;
   int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
   int init_warmup_steps = 0;         ///< `> 0` runs frozen-param curvature EMA warmup once before step 0
@@ -452,6 +453,7 @@ struct OptimConfig {
   SpringConfig spring{};
   KSpringConfig kspring{};
   EkSpringConfig ekspring{};
+  ResConfig res{};
   AdamEkSpringConfig adam_ekspring{};
   RobustOptConfig robust{};
   Round2OptConfig round2{};
@@ -464,6 +466,11 @@ struct OptimConfig {
   MaxMinAnchorConfig maxmin_anchor{};
   CoreHoleConfig core_hole{};
   LandscapeConfig landscape{};
+
+  /// Return the effective `EkSpringConfig` for `"res"` vs `"ekspring"`-family optimizers.
+  EkSpringConfig resolved_ekspring_config() const noexcept {
+    return (optimizer == "res") ? res.to_ekspring_config() : ekspring;
+  }
 };
 
 struct LogConfig {
@@ -568,6 +575,12 @@ void apply_fir_nodusformer_preset(FermiNetConfig& cfg);
 void apply_spring_preset(FermiNetConfig& cfg, int rnc_order = 1);
 void apply_kspring_preset(FermiNetConfig& cfg);
 void apply_ekspring_preset(FermiNetConfig& cfg);
+void apply_res_preset(FermiNetConfig& cfg,
+                      std::size_t ring_slots = 1,
+                      std::size_t subsample_size = 128,
+                      int rnc_order = 2,
+                      bool ck_ekfac = true);
+void apply_ekspring_p1_preset(FermiNetConfig& cfg);
 void apply_modern_sampler_preset(FermiNetConfig& cfg, bool enable_smc = false);
 
 FermiNetConfig make_excited_atom(const std::string& symbol = "C", int num_states = 3);
