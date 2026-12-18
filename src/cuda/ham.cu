@@ -4591,6 +4591,141 @@ __global__ void scf_total_ansatz_slogdet_kernel(std::size_t B,
   if (log_abs_out != nullptr) log_abs_out[b] = static_cast<T>(lad + static_cast<double>(S) * l_max);
 }
 
+__device__ inline void scf_small_slogdet_f64_dev(int n,
+                                                 double* M,
+                                                 double& sgn_out,
+                                                 double& log_abs_out) {
+  if (n <= 0) {
+    sgn_out = 1.0;
+    log_abs_out = 0.0;
+    return;
+  }
+  double sgn = 1.0;
+  double lad = 0.0;
+  for (int col = 0; col < n; ++col) {
+    int piv = col;
+    double best = fabs(M[col * n + col]);
+    for (int r = col + 1; r < n; ++r) {
+      const double v = fabs(M[r * n + col]);
+      if (v > best) {
+        best = v;
+        piv = r;
+      }
+    }
+    if (best < 1.0e-300 || !isfinite(best)) {
+      sgn_out = 0.0;
+      log_abs_out = -INFINITY;
+      return;
+    }
+    if (piv != col) {
+      sgn = -sgn;
+      for (int c = col; c < n; ++c) {
+        const double tmp = M[col * n + c];
+        M[col * n + c] = M[piv * n + c];
+        M[piv * n + c] = tmp;
+      }
+    }
+    const double diag = M[col * n + col];
+    if (diag < 0.0) sgn = -sgn;
+    lad += log(fabs(diag));
+    const double inv_diag = 1.0 / diag;
+    for (int r = col + 1; r < n; ++r) {
+      const double f = M[r * n + col] * inv_diag;
+      for (int c = col + 1; c < n; ++c) {
+        M[r * n + c] -= f * M[col * n + c];
+      }
+    }
+  }
+  sgn_out = sgn;
+  log_abs_out = lad;
+}
+
+template <typename T, int MaxN>
+__global__ void scf_spin_block_slogdet_batch_kernel(std::size_t bc,
+                                                    int K_det,
+                                                    int n_alpha,
+                                                    int n_beta,
+                                                    const T* __restrict__ d_ta,
+                                                    const T* __restrict__ d_tb,
+                                                    double* __restrict__ det_sign_out,
+                                                    double* __restrict__ det_log_abs_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = bc * static_cast<std::size_t>(K_det);
+  if (idx >= total) return;
+
+  double sgn_a = 1.0, log_a = 0.0;
+  double sgn_b = 1.0, log_b = 0.0;
+  double M[MaxN * MaxN];
+
+  if (n_alpha > 0 && d_ta != nullptr) {
+    const std::size_t nn = static_cast<std::size_t>(n_alpha * n_alpha);
+    const T* src = d_ta + idx * nn;
+    for (int i = 0; i < n_alpha * n_alpha; ++i) M[i] = static_cast<double>(src[i]);
+    scf_small_slogdet_f64_dev(n_alpha, M, sgn_a, log_a);
+  }
+  if (n_beta > 0 && d_tb != nullptr && sgn_a != 0.0) {
+    const std::size_t nn = static_cast<std::size_t>(n_beta * n_beta);
+    const T* src = d_tb + idx * nn;
+    for (int i = 0; i < n_beta * n_beta; ++i) M[i] = static_cast<double>(src[i]);
+    scf_small_slogdet_f64_dev(n_beta, M, sgn_b, log_b);
+  }
+  const double sgn = sgn_a * sgn_b;
+  det_sign_out[idx] = sgn;
+  det_log_abs_out[idx] = (sgn == 0.0) ? -INFINITY : (log_a + log_b);
+}
+
+template <typename T>
+__global__ void scf_combine_states_ci_kernel(std::size_t bc,
+                                             std::size_t batch_stride,
+                                             std::size_t num_states,
+                                             int K_det,
+                                             const double* __restrict__ det_sign,
+                                             const double* __restrict__ det_log_abs,
+                                             const T* __restrict__ ci_weights_s_x_k,
+                                             T* __restrict__ sign_s_x_b_out,
+                                             T* __restrict__ log_abs_s_x_b_out) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= bc * num_states) return;
+  const std::size_t s = idx / bc;
+  const std::size_t b = idx % bc;
+  const T* w_s = ci_weights_s_x_k + s * static_cast<std::size_t>(K_det);
+  const double* s_row = det_sign + b * static_cast<std::size_t>(K_det);
+  const double* l_row = det_log_abs + b * static_cast<std::size_t>(K_det);
+
+  double max_l = -INFINITY;
+  for (int k = 0; k < K_det; ++k) {
+    const double w = static_cast<double>(w_s[k]);
+    if (w == 0.0) continue;
+    const double lk = l_row[k];
+    if (s_row[k] != 0.0 && isfinite(lk)) {
+      const double eff = lk + log(fabs(w));
+      if (eff > max_l) max_l = eff;
+    }
+  }
+  if (!isfinite(max_l)) {
+    if (sign_s_x_b_out != nullptr) sign_s_x_b_out[s * batch_stride + b] = T(0);
+    if (log_abs_s_x_b_out != nullptr) {
+      log_abs_s_x_b_out[s * batch_stride + b] = static_cast<T>(-INFINITY);
+    }
+    return;
+  }
+  double sum = 0.0;
+  for (int k = 0; k < K_det; ++k) {
+    const double w = static_cast<double>(w_s[k]);
+    if (w == 0.0) continue;
+    const double lk = l_row[k];
+    if (s_row[k] != 0.0 && isfinite(lk)) {
+      const double eff = lk + log(fabs(w));
+      const double ws = (w > 0.0) ? 1.0 : -1.0;
+      sum += ws * s_row[k] * exp(eff - max_l);
+    }
+  }
+  const double sgn = (sum > 0.0) ? 1.0 : ((sum < 0.0) ? -1.0 : 0.0);
+  const double la = (sum == 0.0) ? -INFINITY : (log(fabs(sum)) + max_l);
+  if (sign_s_x_b_out != nullptr) sign_s_x_b_out[s * batch_stride + b] = static_cast<T>(sgn);
+  if (log_abs_s_x_b_out != nullptr) log_abs_s_x_b_out[s * batch_stride + b] = static_cast<T>(la);
+}
+
 }  // namespace
 
 template <typename T>
@@ -4996,42 +5131,71 @@ void GpuScfTarget<T>::eval_states_log_psi_batch(CudaContext& ctx,
         "GpuScfTarget::eval_states_log_psi_batch: requested states exceed spec.num_states");
   }
   constexpr std::size_t kChunk = 4096;
+  const int na = impl_->n_alpha;
+  const int nb = impl_->n_beta;
+  const int K = impl_->K_det;
+  const int max_n = std::max(na, nb);
+
   for (std::size_t b0 = 0; b0 < batch_size; b0 += kChunk) {
     const std::size_t bc = std::min(kChunk, batch_size - b0);
     DeviceArenaScope scope(ctx.arena());
+
+    // Compute alpha & beta orbital matrices in a single pass.
+    T* d_ta = (na > 0) ? ctx.arena().alloc<T>(bc * static_cast<std::size_t>(K * na * na)) : nullptr;
+    T* d_tb = (nb > 0) ? ctx.arena().alloc<T>(bc * static_cast<std::size_t>(K * nb * nb)) : nullptr;
+    eval_target_matrices_batch(ctx, bc, d_R_b_x_d + b0 * coord_dim(), d_ta, d_tb);
+
+    // Fast shared-determinant path: factor each of the `K` spin-block Slater determinants ONCE
+    // in FP64 registers and combine across all `S` states with `ci_weights[s, k]`.
+    if (max_n <= 16) {
+      const std::size_t n_dets = bc * static_cast<std::size_t>(K);
+      double* d_det_sgn = ctx.arena().alloc<double>(n_dets);
+      double* d_det_log = ctx.arena().alloc<double>(n_dets);
+      constexpr unsigned int kThr = 256;
+      const unsigned int det_blks = static_cast<unsigned int>((n_dets + kThr - 1) / kThr);
+      if (max_n <= 8) {
+        scf_spin_block_slogdet_batch_kernel<T, 8><<<det_blks, kThr, 0, ctx.stream()>>>(
+            bc, K, na, nb, d_ta, d_tb, d_det_sgn, d_det_log);
+      } else {
+        scf_spin_block_slogdet_batch_kernel<T, 16><<<det_blks, kThr, 0, ctx.stream()>>>(
+            bc, K, na, nb, d_ta, d_tb, d_det_sgn, d_det_log);
+      }
+      const std::size_t n_sb = bc * num_states_eval;
+      const unsigned int ci_blks = static_cast<unsigned int>((n_sb + kThr - 1) / kThr);
+      scf_combine_states_ci_kernel<T><<<ci_blks, kThr, 0, ctx.stream()>>>(
+          bc, batch_size, num_states_eval, K, d_det_sgn, d_det_log,
+          impl_->d_ci_weights_t.data(),
+          (d_sign_s_x_b_out != nullptr) ? (d_sign_s_x_b_out + b0) : nullptr,
+          (d_log_abs_s_x_b_out != nullptr) ? (d_log_abs_s_x_b_out + b0) : nullptr);
+      continue;
+    }
+
+    // Large-electron fallback (`max(n_alpha, n_beta) > 16`):
     DeviceJetView<T> jet_a{}, jet_b{};
-    if (impl_->n_alpha > 0) {
+    if (na > 0) {
       jet_a = make_device_arena_jet<T>(
-          ctx.arena(), bc, 0, static_cast<std::size_t>(impl_->K_det),
-          static_cast<std::size_t>(impl_->n_alpha * impl_->n_alpha), true, ctx.stream());
-      T* d_ta = ctx.arena().alloc<T>(
-          bc * static_cast<std::size_t>(impl_->K_det * impl_->n_alpha * impl_->n_alpha));
-      eval_target_matrices_batch(ctx, bc, d_R_b_x_d + b0 * coord_dim(), d_ta, nullptr);
-      const std::size_t row_bytes =
-          static_cast<std::size_t>(impl_->K_det * impl_->n_alpha * impl_->n_alpha) * sizeof(T);
+          ctx.arena(), bc, 0, static_cast<std::size_t>(K),
+          static_cast<std::size_t>(na * na), true, ctx.stream());
+      const std::size_t row_bytes = static_cast<std::size_t>(K * na * na) * sizeof(T);
       FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
           jet_a.data(), 2 * row_bytes, d_ta, row_bytes, row_bytes, bc,
           cudaMemcpyDeviceToDevice, ctx.stream()));
     }
-    if (impl_->n_beta > 0) {
+    if (nb > 0) {
       jet_b = make_device_arena_jet<T>(
-          ctx.arena(), bc, 0, static_cast<std::size_t>(impl_->K_det),
-          static_cast<std::size_t>(impl_->n_beta * impl_->n_beta), true, ctx.stream());
-      T* d_tb = ctx.arena().alloc<T>(
-          bc * static_cast<std::size_t>(impl_->K_det * impl_->n_beta * impl_->n_beta));
-      eval_target_matrices_batch(ctx, bc, d_R_b_x_d + b0 * coord_dim(), nullptr, d_tb);
-      const std::size_t row_bytes =
-          static_cast<std::size_t>(impl_->K_det * impl_->n_beta * impl_->n_beta) * sizeof(T);
+          ctx.arena(), bc, 0, static_cast<std::size_t>(K),
+          static_cast<std::size_t>(nb * nb), true, ctx.stream());
+      const std::size_t row_bytes = static_cast<std::size_t>(K * nb * nb) * sizeof(T);
       FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
           jet_b.data(), 2 * row_bytes, d_tb, row_bytes, row_bytes, bc,
           cudaMemcpyDeviceToDevice, ctx.stream()));
     }
 
     for (std::size_t s = 0; s < num_states_eval; ++s) {
-      const T* w_s = impl_->d_ci_weights_t.data() + s * static_cast<std::size_t>(impl_->K_det);
+      const T* w_s = impl_->d_ci_weights_t.data() + s * static_cast<std::size_t>(K);
       cuda_slater_spin_block_slogdet_jet_vjp<T>(
-          ctx, jet_a, static_cast<std::size_t>(impl_->n_alpha),
-          jet_b, static_cast<std::size_t>(impl_->n_beta),
+          ctx, jet_a, static_cast<std::size_t>(na),
+          jet_b, static_cast<std::size_t>(nb),
           w_s, nullptr,
           d_sign_s_x_b_out + s * batch_size + b0,
           d_log_abs_s_x_b_out + s * batch_size + b0,
