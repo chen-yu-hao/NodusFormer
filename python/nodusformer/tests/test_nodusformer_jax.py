@@ -403,11 +403,27 @@ def test_logsumexp_and_lowrank_slogdet_finite_grads_and_folx():
 
     return _fn
 
+  def _active_det_ref(r_flat):
+    r = r_flat.reshape(2, 3)
+    row_feat = jnp.stack(
+        [
+            1.2 + 0.5 * r[:, 0] - 0.3 * r[:, 1] + 0.2 * r[:, 2],
+            -0.4 + 0.2 * r[:, 0] + 0.7 * r[:, 1] + 0.4 * r[:, 2],
+        ],
+        axis=-1,
+    )
+    mean_r = jnp.mean(r, axis=0, keepdims=True)
+    p_base = jnp.sum((r + 0.5 * mean_r) ** 2, axis=-1, keepdims=True)
+    mat_active = row_feat + p_base @ v_const[1]
+    _, ld_active = jnp.linalg.slogdet(mat_active)
+    return ld_active + (w_det[1] - jnp.mean(w_det))
+
   fn_partial = _make_fn(all_singular=False)
   fl_partial = folx.forward_laplacian(fn_partial)(pos)
-  ref_val = fn_partial(pos)
-  ref_grad = jax.grad(fn_partial)(pos)
-  ref_lap = jnp.trace(jax.hessian(fn_partial)(pos))
+  ref_val = _active_det_ref(pos)
+  ref_grad = jax.grad(_active_det_ref)(pos)
+  ref_lap = jnp.trace(jax.hessian(_active_det_ref)(pos))
+  assert abs(float(fn_partial(pos) - ref_val)) < 1e-12
   assert abs(float(fl_partial.x - ref_val)) < 1e-11
   assert float(jnp.max(jnp.abs(fl_partial.jacobian.dense_array - ref_grad))) < 1e-10
   assert abs(float(fl_partial.laplacian - ref_lap)) < 1e-10
@@ -416,7 +432,9 @@ def test_logsumexp_and_lowrank_slogdet_finite_grads_and_folx():
   fl_all_sing = folx.forward_laplacian(fn_all_sing)(pos)
   assert bool(jnp.isneginf(fl_all_sing.x))
   assert bool(jnp.all(jnp.isfinite(fl_all_sing.jacobian.dense_array)))
+  assert bool(jnp.all(fl_all_sing.jacobian.dense_array == 0.0))
   assert bool(jnp.isfinite(fl_all_sing.laplacian))
+  assert float(fl_all_sing.laplacian) == 0.0
 
 
 if __name__ == '__main__':
