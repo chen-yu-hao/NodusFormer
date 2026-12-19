@@ -4204,4 +4204,278 @@ PsiVal NodusFormerWavefunction::eval_param_grad(core::ConstMatrixView R,
   return out;
 }
 
+NodusFormerWavefunction::DetMitosisPlan NodusFormerWavefunction::plan_det_mitosis(
+    const std::vector<double>& det_mean_probs,
+    double min_prob,
+    double noise_scale,
+    int max_per_event,
+    std::uint64_t rng_seed) {
+  DetMitosisPlan plan;
+  const std::size_t K = det_mean_probs.size();
+  if (K < 2 || max_per_event < 1 || !(min_prob > 0.0 && min_prob < 1.0)) return plan;
+
+  std::vector<std::size_t> dead;
+  std::vector<std::size_t> healthy;
+  const double parent_thresh = std::max(2.5 * min_prob, 1.0 / (2.0 * static_cast<double>(K)));
+  for (std::size_t k = 0; k < K; ++k) {
+    const double pk = det_mean_probs[k];
+    if (!std::isfinite(pk)) continue;
+    if (pk < min_prob) {
+      dead.push_back(k);
+    } else if (pk >= parent_thresh) {
+      healthy.push_back(k);
+    }
+  }
+  if (dead.empty() || healthy.empty()) return plan;
+
+  std::stable_sort(dead.begin(), dead.end(), [&](std::size_t a, std::size_t b) {
+    return det_mean_probs[a] < det_mean_probs[b];
+  });
+  std::stable_sort(healthy.begin(), healthy.end(), [&](std::size_t a, std::size_t b) {
+    return det_mean_probs[a] > det_mean_probs[b];
+  });
+
+  const std::size_t n_pairs = std::min<std::size_t>(
+      {dead.size(), healthy.size(), static_cast<std::size_t>(max_per_event)});
+  plan.parents.assign(healthy.begin(), healthy.begin() + static_cast<std::ptrdiff_t>(n_pairs));
+  plan.children.assign(dead.begin(), dead.begin() + static_cast<std::ptrdiff_t>(n_pairs));
+  plan.noise_scale = std::max(noise_scale, 0.0);
+  plan.rng_seed = rng_seed;
+  plan.applied = (n_pairs > 0);
+  return plan;
+}
+
+namespace {
+
+template <typename BufT>
+void copy_det_cols(BufT* buf,
+                   std::size_t off,
+                   std::size_t rows,
+                   std::size_t K,
+                   std::size_t M,
+                   std::size_t kp,
+                   std::size_t kd) {
+  if (buf == nullptr || rows == 0 || M == 0 || K == 0) return;
+  const std::size_t stride = K * M;
+  for (std::size_t r = 0; r < rows; ++r) {
+    BufT* row = buf + off + r * stride;
+    // Copy `kd <- kp` across primary params (mode 0), EMA/anchor (mode 1), symmetric velocity
+    // (`v_d <- v_p`, mode 2, preserving CoM momentum with zero relative kick), and diagonal
+    // curvature/2nd-moment EMA (mode 3/4, without shrinking parent `kp`).
+    for (std::size_t m = 0; m < M; ++m) row[kd * M + m] = row[kp * M + m];
+  }
+}
+
+template <typename BufT>
+void apply_env_mitosis(const EnvelopeSpec& spec,
+                       const std::vector<ParamBlockMeta>& blocks,
+                       BufT* buf,
+                       std::size_t K,
+                       std::size_t M,
+                       std::size_t kp,
+                       std::size_t kd,
+                       bool diagonal_blocks_only) {
+  if (spec.stage != EnvelopeApplyStage::kPreDeterminant || K == 0 || M == 0) return;
+  const std::size_t D_out = K * M;
+  const auto kind = spec.cfg.kind;
+  if (kind == EnvelopeKind::kNull) return;
+  for (const auto& cm : spec.channels) {
+    if (cm.out_dim != D_out) continue;
+    auto handle_blk = [&](std::size_t blk_idx, std::size_t off) {
+      if (blk_idx >= blocks.size()) return;
+      if (diagonal_blocks_only && blocks[blk_idx].kfac_type != ParamBlockType::Diagonal &&
+          blocks[blk_idx].kfac_type != ParamBlockType::ScaleShiftDiagonal) {
+        return;
+      }
+      const std::size_t sz = blocks[blk_idx].size;
+      if (sz == 0 || (sz % D_out) != 0) return;
+      copy_det_cols(buf, off, sz / D_out, K, M, kp, kd);
+    };
+    if (kind == EnvelopeKind::kBottleneck) {
+      // `pi` and `sigma` are shared across dets; only projection `w` (`[nenv, K*M]`) is per-det.
+      handle_blk(cm.blk_w, cm.off_w);
+    } else if (kind == EnvelopeKind::kPbcMultiwave) {
+      handle_blk(cm.blk_sigma, cm.off_sigma);
+    } else {
+      handle_blk(cm.blk_pi, cm.off_pi);
+      handle_blk(cm.blk_sigma, cm.off_sigma);
+    }
+  }
+}
+
+template <typename BufT>
+void apply_antithetic_ortho_noise_det_cols(BufT* buf,
+                                           std::size_t off,
+                                           std::size_t rows,
+                                           std::size_t K,
+                                           std::size_t M,
+                                           std::size_t kp,
+                                           std::size_t kd,
+                                           double noise_scale,
+                                           bool preserve_col_norm,
+                                           core::PCG64& rng) {
+  if (buf == nullptr || rows < 2 || M == 0 || K == 0 || !(noise_scale > 0.0)) return;
+  const std::size_t stride = K * M;
+  const double inv_hypot =
+      preserve_col_norm ? (1.0 / std::sqrt(1.0 + noise_scale * noise_scale)) : 1.0;
+  std::vector<double> wm(rows);
+  std::vector<double> zm(rows);
+  // Orthogonalize and RMS-scale `zm` against `wm` independently for each orbital/rank column `m`
+  // so tight core columns cannot drown diffuse valence columns and `<dz_{:,m}, W_{:,m}> == 0`
+  // holds columnwise (and therefore `<dW, W>_F == 0` globally).
+  for (std::size_t m = 0; m < M; ++m) {
+    double norm_w2 = 0.0;
+    for (std::size_t r = 0; r < rows; ++r) {
+      const double v = static_cast<double>(buf[off + r * stride + kp * M + m]);
+      wm[r] = v;
+      norm_w2 += v * v;
+    }
+    rng.fill_normal(zm.data(), rows, 0.0, 1.0);
+    if (!(norm_w2 > 1.0e-30)) continue;
+    double dot = 0.0;
+    for (std::size_t r = 0; r < rows; ++r) dot += zm[r] * wm[r];
+    const double proj = dot / norm_w2;
+    double norm_z2 = 0.0;
+    for (std::size_t r = 0; r < rows; ++r) {
+      zm[r] -= proj * wm[r];
+      norm_z2 += zm[r] * zm[r];
+    }
+    if (!(norm_z2 > 1.0e-30)) continue;
+    const double scale = noise_scale * std::sqrt(norm_w2 / norm_z2);
+    for (std::size_t r = 0; r < rows; ++r) {
+      const double dz = scale * zm[r];
+      const double v0 = wm[r];
+      buf[off + r * stride + kp * M + m] = static_cast<BufT>((v0 - dz) * inv_hypot);
+      buf[off + r * stride + kd * M + m] = static_cast<BufT>((v0 + dz) * inv_hypot);
+    }
+  }
+}
+
+template <typename BufT>
+void apply_det_mitosis_impl(const SystemSpec& sys,
+                            const NodusFormerConfig& cfg,
+                            const NodusFormerWavefunction::Layout& lay,
+                            const std::vector<ParamBlockMeta>& blocks,
+                            BufT* buf,
+                            const NodusFormerWavefunction::DetMitosisPlan& plan,
+                            int mode) {
+  if (!plan.applied || buf == nullptr || lay.num_states != 1 || !lay.has_det_weights) return;
+  const std::size_t K = cfg.determinants;
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t rank = cfg.lowrank_rank;
+  const std::size_t d_g = cfg.embed_dim;
+  const std::size_t d_a = lay.many_body_dim;
+  if (K < 2 || ne == 0 || plan.parents.size() != plan.children.size()) return;
+
+  const bool is_vel = (mode == 2);
+  const bool is_ekfac_curv = (mode == 3);
+  const bool is_param_curv = (mode == 4);
+  const bool is_any_curv = is_ekfac_curv || is_param_curv;
+  const bool add_noise = (mode == 0 && plan.noise_scale > 0.0);
+  const bool norm_lr_heads =
+      cfg.normalize_lowrank_heads && (rank > 0) && (d_a > 0) && (ne > 0);
+  core::PCG64 rng(plan.rng_seed ^ 0xA17174E71CULL);
+
+  for (std::size_t pi = 0; pi < plan.parents.size(); ++pi) {
+    const std::size_t kp = plan.parents[pi];
+    const std::size_t kd = plan.children[pi];
+    if (kp >= K || kd >= K || kp == kd) continue;
+
+    apply_env_mitosis(lay.env_1e_spec, blocks, buf, K, ne, kp, kd, is_ekfac_curv);
+    if (rank > 0) {
+      apply_env_mitosis(lay.env_lr_spec, blocks, buf, K, rank, kp, kd, is_ekfac_curv);
+    }
+
+    // In `mode == 3` (`ekfac_diag_ema`), `orbital_1e` (including bias row) and `orbital_lr`
+    // are stored in the joint `(Q_A x Q_G)` Kronecker eigenbasis where columns index sorted
+    // eigenvalues of `G`, NOT determinant `k`. Never overwrite Kronecker eigenbasis slots.
+    if (!is_ekfac_curv) {
+      for (std::size_t ch = 0; ch < lay.orbital_1e.size(); ++ch) {
+        const auto& o1 = lay.orbital_1e[ch];
+        copy_det_cols(buf, o1.off_w, d_g, K, ne, kp, kd);
+        if (o1.has_bias) {
+          copy_det_cols(buf, o1.off_b, 1, K, ne, kp, kd);
+        }
+        if (add_noise && rank == 0) {
+          apply_antithetic_ortho_noise_det_cols(buf, o1.off_w, d_g, K, ne, kp, kd,
+                                                plan.noise_scale, /*preserve_col_norm=*/false, rng);
+        }
+      }
+    }
+
+    if (rank > 0) {
+      if (!is_ekfac_curv) {
+        for (std::size_t ch = 0; ch < lay.orbital_lr.size(); ++ch) {
+          const auto& olr = lay.orbital_lr[ch];
+          copy_det_cols(buf, olr.off_w, d_a, K, rank, kp, kd);
+          if (add_noise) {
+            apply_antithetic_ortho_noise_det_cols(buf, olr.off_w, d_a, K, rank, kp, kd,
+                                                  plan.noise_scale, norm_lr_heads, rng);
+          }
+        }
+      }
+      if (!is_ekfac_curv || !cfg.lowrank_v_kfac_kronecker) {
+        const std::size_t sz_v = rank * ne;
+        BufT* v_base = buf + lay.off_lowrank_v;
+        for (std::size_t j = 0; j < sz_v; ++j) v_base[kd * sz_v + j] = v_base[kp * sz_v + j];
+      }
+    }
+
+    BufT* alpha = buf + lay.off_det_log_weights;
+    if (is_vel) {
+      alpha[kp] = BufT(0);
+      alpha[kd] = BufT(0);
+    } else if (is_any_curv) {
+      // Conservative 1.0x curvature copy (`kd <- kp`): prevents child overshoot without eroding parent.
+      alpha[kd] = alpha[kp];
+    } else {
+      const double a_split = static_cast<double>(alpha[kp]) - std::log(2.0);
+      alpha[kp] = static_cast<BufT>(a_split);
+      alpha[kd] = static_cast<BufT>(a_split);
+    }
+  }
+
+  if (!is_vel && !is_any_curv) {
+    // Zero-mean center `det_log_weights` (gauge-invariant, keeps `det_weights_wd` balanced):
+    BufT* alpha = buf + lay.off_det_log_weights;
+    double mean_a = 0.0;
+    for (std::size_t k = 0; k < K; ++k) mean_a += static_cast<double>(alpha[k]);
+    mean_a /= static_cast<double>(K);
+    if (std::isfinite(mean_a)) {
+      for (std::size_t k = 0; k < K; ++k) {
+        alpha[k] = static_cast<BufT>(static_cast<double>(alpha[k]) - mean_a);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void NodusFormerWavefunction::apply_det_mitosis_f64(const SystemSpec& sys,
+                                                    const NodusFormerConfig& cfg,
+                                                    const Layout& lay,
+                                                    const std::vector<ParamBlockMeta>& blocks,
+                                                    double* buf,
+                                                    const DetMitosisPlan& plan,
+                                                    int mode) {
+  apply_det_mitosis_impl<double>(sys, cfg, lay, blocks, buf, plan, mode);
+}
+
+void NodusFormerWavefunction::apply_det_mitosis_f32(const SystemSpec& sys,
+                                                    const NodusFormerConfig& cfg,
+                                                    const Layout& lay,
+                                                    const std::vector<ParamBlockMeta>& blocks,
+                                                    float* buf,
+                                                    const DetMitosisPlan& plan,
+                                                    int mode) {
+  apply_det_mitosis_impl<float>(sys, cfg, lay, blocks, buf, plan, mode);
+}
+
+void NodusFormerWavefunction::apply_det_mitosis(const DetMitosisPlan& plan) {
+  if (!plan.applied) return;
+  apply_det_mitosis_impl<double>(sys_, cfg_, lay_, blocks_, theta_.data(), plan, /*mode=*/0);
+  refresh_theta_eval();
+  ++param_version_;
+}
+
 }  // namespace ferminet::net

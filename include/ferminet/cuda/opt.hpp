@@ -106,6 +106,8 @@ class GpuAdamOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::AdamState& state);
   ferminet::opt::AdamState download_state(CudaContext& ctx) const;
+  double* d_mu() noexcept { return d_mu_.empty() ? nullptr : d_mu_.data(); }
+  double* d_nu() noexcept { return d_nu_.empty() ? nullptr : d_nu_.data(); }
 
  private:
   ferminet::opt::AdamConfig cfg_;
@@ -144,6 +146,8 @@ class GpuLambOptimizer {
 
   void upload_state(CudaContext& ctx, const ferminet::opt::AdamState& state);
   ferminet::opt::AdamState download_state(CudaContext& ctx) const;
+  double* d_mu() noexcept { return d_mu_.empty() ? nullptr : d_mu_.data(); }
+  double* d_nu() noexcept { return d_nu_.empty() ? nullptr : d_nu_.data(); }
 
  private:
   void rebuild_leaves(std::size_t num_params);
@@ -364,6 +368,43 @@ class GpuKfacOptimizer {
 
   bool eigenbases_ready() const noexcept { return eigenbases_ready_; }
   bool inverses_ready() const noexcept { return inverses_ready_; }
+  void invalidate_eigenbases() noexcept {
+    eigenbases_ready_ = false;
+    inverses_ready_ = false;
+  }
+
+  /// Congruently rescale `Diagonal`/`ScaleShiftDiagonal` block `block_idx`'s FP64 `d_ema_diag`
+  /// (`[rows, K * cols_per_det]`) by `h_det_inv_c2[k] = c_k^{-2}` for each determinant `k in [0, K)`.
+  void rescale_diag_block_det_cols(CudaContext& ctx,
+                                   std::size_t block_idx,
+                                   std::size_t rows,
+                                   std::size_t K,
+                                   std::size_t cols_per_det,
+                                   const double* h_det_inv_c2);
+
+  /// Congruently rescale `DenseKronecker`/`RepeatedDenseKronecker` block `block_idx`'s FP64 `d_ema_g`
+  /// (`[K * cols_per_det, K * cols_per_det]`) via `G'_{ij} = d_{i/M} * G_{ij} * d_{j/M}` (`d_k = c_k^{-1}`),
+  /// returning `Tr(G') / Tr(G)` (`1.0` when `Tr(G) <= 0`) and invalidating cached eigenbases/inverses.
+  double rescale_kron_g_det_cols(CudaContext& ctx,
+                                 std::size_t block_idx,
+                                 std::size_t K,
+                                 std::size_t cols_per_det,
+                                 const double* h_det_inv_c);
+
+  /// Uniformly rescale `SubKroneckerGpu` `(d_ema_a, d_ema_g)` of block `block_idx` by `(scale_a, scale_g)`.
+  void rescale_kron_block_scalars(CudaContext& ctx,
+                                  std::size_t block_idx,
+                                  double scale_a,
+                                  double scale_g);
+
+  /// Download helpers for curvature factor inspection & gauge-transport unit tests.
+  std::vector<double> download_block_ema_diag(CudaContext& ctx, std::size_t block_idx) const;
+  std::vector<double> download_block_ema_a(CudaContext& ctx,
+                                           std::size_t block_idx,
+                                           std::size_t sub_idx = 0) const;
+  std::vector<double> download_block_ema_g(CudaContext& ctx,
+                                           std::size_t block_idx,
+                                           std::size_t sub_idx = 0) const;
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
@@ -664,6 +705,9 @@ class GpuSpringOptimizer {
     nc_override_ = -1.0;
   }
   const T* d_phi_ptr() const noexcept { return d_phi_.data(); }
+  T* d_velocity() noexcept { return d_phi_.empty() ? nullptr : d_phi_.data(); }
+  T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
+  double* d_diag_fisher_ema() noexcept { return d_diag_ema_.empty() ? nullptr : d_diag_ema_.data(); }
   double current_effective_lr() const noexcept {
     const auto sgdr =
         ferminet::opt::eval_sgdr_schedule(step_, cfg_.robust.total_iterations, cfg_.robust);
@@ -810,6 +854,9 @@ void build_spherical_isotropy_target_gpu(CudaContext& ctx,
                                          const std::vector<ParamBlockMeta>& blocks,
                                          std::size_t num_params,
                                          T* d_g_sph_out);
+
+/// Multiply a contiguous FP64 device span `d_buf[0..count-1]` in-place by `scale`.
+void scale_f64_span_cuda(CudaContext& ctx, double* d_buf, std::size_t count, double scale);
 
 // =============================================================================
 // 4. VRAM-Resident GPU K-SPRING (`GpuKSpringOptimizer<T>`)
@@ -1121,6 +1168,7 @@ class GpuEkSpringOptimizer {
   void reset_velocity(CudaContext& ctx);
   T* d_velocity() noexcept { return d_velocity_.data(); }
   T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
+  double* d_ekfac_diag_ema() noexcept { return d_ekfac_diag_ema_.empty() ? nullptr : d_ekfac_diag_ema_.data(); }
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
   /// without touching parameters or advancing `step_`).

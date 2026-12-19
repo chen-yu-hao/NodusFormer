@@ -2445,6 +2445,145 @@ TrainStepStats Trainer::step() {
   st.ewmean = ew_.mean;
   st.ewvar = ew_.variance;
 
+  // Antithetic dead-determinant mitosis (CPU parity with GpuTrainer):
+  if (st.finite && optb_ && optb_->type != "none" &&
+      cfg_.optim.det_mitosis_every > 0 &&
+      ((t_ + 1) % cfg_.optim.det_mitosis_every == 0) &&
+      (cfg_.optim.det_mitosis_stop_step == 0 || t_ < cfg_.optim.det_mitosis_stop_step) &&
+      !spinor_wf_ && cfg_.system.states < 2) {
+    if (auto* nf = dynamic_cast<net::NodusFormerWavefunction*>(wf_.get())) {
+      const std::size_t K = nf->config().determinants;
+      const auto& lay = nf->layout();
+      const std::size_t B = walkers_.dim(0);
+      if (nf->config().use_det_weights && lay.has_det_weights && K > 1 &&
+          lay.num_states == 1 && B > 0) {
+        const std::size_t ne = sys_.num_electrons();
+        std::vector<double> raw_ld(B * K, -std::numeric_limits<double>::infinity());
+        core::parallel_for_walkers(
+            B, opts_.seed ^ 0xA171ULL, step_idx,
+            [&](std::size_t b, core::Arena& arena, core::PCG64&) {
+              const core::ConstMatrixView R(walkers_.data() + b * walkers_.dim(1), ne, 3);
+              const auto orbs = nf->eval_orbitals(R, arena);
+              if (orbs.empty() || orbs[0].size() < K * ne * ne) return;
+              for (std::size_t k = 0; k < K; ++k) {
+                const core::ConstMatrixView mat_k(orbs[0].data() + k * ne * ne, ne, ne);
+                raw_ld[b * K + k] = core::linalg::slogdet(mat_k, &arena).logabsdet;
+              }
+            },
+            pool_, opts_.num_threads);
+        const double* p_cur = nf->params_data();
+        std::vector<double> mean_p(K, 0.0);
+        std::size_t valid = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+          double max_e = -std::numeric_limits<double>::infinity();
+          for (std::size_t k = 0; k < K; ++k) {
+            const double v = raw_ld[b * K + k];
+            if (std::isfinite(v)) max_e = std::max(max_e, v + p_cur[lay.off_det_log_weights + k]);
+          }
+          if (!std::isfinite(max_e)) continue;
+          double sum_a = 0.0;
+          std::vector<double> pw(K, 0.0);
+          for (std::size_t k = 0; k < K; ++k) {
+            const double v = raw_ld[b * K + k];
+            if (std::isfinite(v)) {
+              pw[k] = std::exp((v + p_cur[lay.off_det_log_weights + k]) - max_e);
+              sum_a += pw[k];
+            }
+          }
+          if (!(sum_a > 0.0)) continue;
+          for (std::size_t k = 0; k < K; ++k) mean_p[k] += pw[k] / sum_a;
+          ++valid;
+        }
+        if (valid > 0) {
+          for (double& mp : mean_p) mp /= static_cast<double>(valid);
+          const std::uint64_t m_seed =
+              opts_.seed ^ (static_cast<std::uint64_t>(t_ + 1) * 0x9e3779b97f4a7c15ULL);
+          const auto mplan = net::NodusFormerWavefunction::plan_det_mitosis(
+              mean_p, cfg_.optim.det_mitosis_min_prob, cfg_.optim.det_mitosis_noise,
+              cfg_.optim.det_mitosis_max_per_event, m_seed);
+          if (mplan.applied) {
+            const std::size_t P_cur = wf_->num_params();
+            nf->apply_det_mitosis(mplan);
+            if (ema_initialized_ && ema_params_.size() == P_cur) {
+              net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                  sys_, nf->config(), lay, nf->param_blocks(), ema_params_.data(), mplan, /*mode=*/1);
+            }
+            if (optb_->ekspring) {
+              auto& est = optb_->ekspring->state();
+              if (est.velocity.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), est.velocity.data(), mplan, /*mode=*/2);
+              }
+              if (est.anchor_params.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), est.anchor_params.data(), mplan, /*mode=*/1);
+              }
+              if (est.ekfac_diag_ema.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), est.ekfac_diag_ema.data(), mplan, /*mode=*/3);
+              }
+              optb_->ekspring->estimator().invalidate_eigenbases();
+              optb_->ekspring->flush_ring();
+            } else if (optb_->kspring) {
+              auto& kst = optb_->kspring->state();
+              if (kst.velocity.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), kst.velocity.data(), mplan, /*mode=*/2);
+              }
+              if (kst.anchor_params.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), kst.anchor_params.data(), mplan, /*mode=*/1);
+              }
+              optb_->kspring->estimator().invalidate_eigenbases();
+            } else if (optb_->kfac) {
+              auto& kvel = optb_->kfac->velocities();
+              if (kvel.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), kvel.data(), mplan, /*mode=*/2);
+              }
+              optb_->kfac->estimator().invalidate_eigenbases();
+            } else if (optb_->spring) {
+              auto& sst = optb_->spring->state();
+              if (sst.phi.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), sst.phi.data(), mplan, /*mode=*/2);
+              }
+              if (sst.anchor_params.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), sst.anchor_params.data(), mplan, /*mode=*/1);
+              }
+              if (sst.diag_fisher_ema.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), sst.diag_fisher_ema.data(), mplan, /*mode=*/4);
+              }
+            } else if (optb_->adam) {
+              auto& ast = optb_->adam->state();
+              if (ast.mu.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), ast.mu.data(), mplan, /*mode=*/2);
+              }
+              if (ast.nu.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), ast.nu.data(), mplan, /*mode=*/4);
+              }
+            } else if (optb_->lamb) {
+              auto& lst = optb_->lamb->state();
+              if (lst.mu.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), lst.mu.data(), mplan, /*mode=*/2);
+              }
+              if (lst.nu.size() == P_cur) {
+                net::NodusFormerWavefunction::apply_det_mitosis_f64(
+                    sys_, nf->config(), lay, nf->param_blocks(), lst.nu.data(), mplan, /*mode=*/4);
+              }
+            }
+            sampler_state_.has_prev_log_psi = false;
+          }
+        }
+      }
+    }
+  }
+
   // Smooth alpha-only effective-logdet homeostat (CPU parity with GpuTrainer):
   if (st.finite && optb_ && optb_->type != "none" &&
       cfg_.optim.det_homeostat_floor < 0.0 &&
@@ -2505,22 +2644,53 @@ TrainStepStats Trainer::step() {
           const double rate = cfg_.optim.det_homeostat_rate;
           const double max_step = cfg_.optim.det_homeostat_max_step;
           bool any_nudged = false;
-          double max_alpha = -std::numeric_limits<double>::infinity();
+          double sum_alpha = 0.0;
+          std::vector<double> nudges(K, 0.0);
           for (std::size_t k = 0; k < K; ++k) {
             const double u_k = (alpha[k] + med_ld[k]) - max_eff;
             if (u_k < floor) {
-              alpha[k] += std::min(max_step, rate * (floor - u_k));
+              nudges[k] = std::min(max_step, rate * (floor - u_k));
+              alpha[k] += nudges[k];
               any_nudged = true;
             }
-            if (alpha[k] > max_alpha) max_alpha = alpha[k];
+            sum_alpha += alpha[k];
           }
-          if (any_nudged && std::isfinite(max_alpha)) {
-            theta_.resize(wf_->num_params());
+          const double mean_alpha = sum_alpha / static_cast<double>(K);
+          if (any_nudged && std::isfinite(mean_alpha)) {
+            const std::size_t P_cur = wf_->num_params();
+            theta_.resize(P_cur);
             wf_->get_params(theta_.data());
             for (std::size_t k = 0; k < K; ++k) {
-              theta_[lay.off_det_log_weights + k] = alpha[k] - max_alpha;
+              theta_[lay.off_det_log_weights + k] = alpha[k] - mean_alpha;
             }
             wf_->set_params(theta_.data());
+
+            auto sync_host_anchor = [&](std::vector<double>& anc) {
+              if (anc.size() != P_cur) return;
+              double s_anc = 0.0;
+              for (std::size_t k = 0; k < K; ++k) {
+                anc[lay.off_det_log_weights + k] += nudges[k];
+                s_anc += anc[lay.off_det_log_weights + k];
+              }
+              const double m_anc = s_anc / static_cast<double>(K);
+              if (std::isfinite(m_anc)) {
+                for (std::size_t k = 0; k < K; ++k) {
+                  anc[lay.off_det_log_weights + k] -= m_anc;
+                }
+              }
+            };
+            if (optb_->ekspring) sync_host_anchor(optb_->ekspring->state().anchor_params);
+            else if (optb_->kspring) sync_host_anchor(optb_->kspring->state().anchor_params);
+            else if (optb_->spring) sync_host_anchor(optb_->spring->state().anchor_params);
+
+            if (ema_initialized_ && ema_params_.size() == P_cur) {
+              double s_ema = 0.0;
+              for (std::size_t k = 0; k < K; ++k) s_ema += ema_params_[lay.off_det_log_weights + k];
+              const double m_ema = s_ema / static_cast<double>(K);
+              if (std::isfinite(m_ema)) {
+                for (std::size_t k = 0; k < K; ++k) ema_params_[lay.off_det_log_weights + k] -= m_ema;
+              }
+            }
             sampler_state_.has_prev_log_psi = false;
           }
         }

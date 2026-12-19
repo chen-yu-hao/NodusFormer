@@ -4745,6 +4745,115 @@ int main() {
   test_pr50_audit_regressions_gpu(ctx);
   std::printf("[PASS] 12. PR #50 Audit Regressions (CK-EKFAC second_order/prog_adam, !oos_invalid det_weights_wd, f2 overflow guards)\n");
 
+  // 13. GpuKfacOptimizer determinant-gauge curvature rescaling (`c_b^{-2}` diagonal & `D_R^{-1} G D_R^{-1}`):
+  {
+    std::vector<ParamBlockMeta> blks(3);
+    // Block 0: Diagonal `[2, 3*2]` (`rows=2, K=3, M=2`, size=12)
+    blks[0].name = "env_pi";
+    blks[0].offset = 0;
+    blks[0].size = 12;
+    blks[0].kfac_type = ParamBlockType::Diagonal;
+    blks[0].shape = {2, 6};
+    // Block 1: RepeatedDenseKronecker `[4, 6]` (`K=3, M=2`)
+    blks[1].name = "orb_1e";
+    blks[1].offset = 12;
+    blks[1].size = 24;
+    blks[1].in_dim = 4;
+    blks[1].out_dim = 6;
+    blks[1].repeat_count = 2;
+    blks[1].kfac_type = ParamBlockType::RepeatedDenseKronecker;
+    blks[1].shape = {4, 6};
+    // Block 2: Per-det Kronecker `[3, 2]`
+    blks[2].name = "lv_0";
+    blks[2].offset = 36;
+    blks[2].size = 6;
+    blks[2].in_dim = 3;
+    blks[2].out_dim = 2;
+    blks[2].repeat_count = 2;
+    blks[2].kfac_type = ParamBlockType::RepeatedDenseKronecker;
+    blks[2].shape = {3, 2};
+
+    const std::size_t P = 42;
+    const std::size_t r = 8;
+    KfacConfig kcfg{};
+    GpuKfacOptimizer<double> curv(kcfg, blks, P);
+    curv.init(ctx, blks, P);
+    curv.set_centered_marginal_mode(ctx, true);
+
+    std::vector<double> h_O(r * P);
+    for (std::size_t i = 0; i < r * P; ++i) {
+      h_O[i] = 0.1 * std::sin(0.37 * static_cast<double>(i + 1));
+    }
+    DeviceBuffer<double> d_O;
+    d_O.upload(h_O.data(), h_O.size(), ctx.stream());
+    curv.update_ema_from_centered_scores(ctx, ConstDeviceMatrixView<double>(d_O.data(), r, P), 0.95);
+    curv.update_eigenbases(ctx);
+    if (!curv.eigenbases_ready()) {
+      std::fprintf(stderr, "FAIL: curv.eigenbases_ready() must be true after update_eigenbases\n");
+      return 1;
+    }
+
+    const auto diag0 = curv.download_block_ema_diag(ctx, 0);
+    const auto g0 = curv.download_block_ema_g(ctx, 1);
+    const auto a2_0 = curv.download_block_ema_a(ctx, 2);
+    const auto g2_0 = curv.download_block_ema_g(ctx, 2);
+
+    const double inv_c[3] = {2.0, 0.8, 1.25};
+    const double inv_c2[3] = {4.0, 0.64, 1.5625};
+    curv.rescale_diag_block_det_cols(ctx, 0, /*rows=*/2, /*K=*/3, /*cols_per_det=*/2, inv_c2);
+    const double rho = curv.rescale_kron_g_det_cols(ctx, 1, /*K=*/3, /*cols_per_det=*/2, inv_c);
+    curv.rescale_kron_block_scalars(ctx, 2, /*scale_a=*/1.44, /*scale_g=*/0.25);
+
+    if (curv.eigenbases_ready() || curv.inverses_ready()) {
+      std::fprintf(stderr, "FAIL: rescale_kron_g_det_cols must invalidate eigenbases & inverses\n");
+      return 1;
+    }
+
+    const auto diag1 = curv.download_block_ema_diag(ctx, 0);
+    const auto g1 = curv.download_block_ema_g(ctx, 1);
+    const auto a2_1 = curv.download_block_ema_a(ctx, 2);
+    const auto g2_1 = curv.download_block_ema_g(ctx, 2);
+
+    for (std::size_t row = 0; row < 2; ++row) {
+      for (std::size_t col = 0; col < 6; ++col) {
+        const double want = diag0[row * 6 + col] * inv_c2[col / 2];
+        if (std::abs(diag1[row * 6 + col] - want) > 1.0e-13) {
+          std::fprintf(stderr, "FAIL: rescale_diag_block_det_cols mismatch\n");
+          return 1;
+        }
+      }
+    }
+    double tr0 = 0.0, tr1 = 0.0;
+    for (std::size_t i = 0; i < 6; ++i) {
+      tr0 += g0[i * 6 + i];
+      tr1 += g1[i * 6 + i];
+      for (std::size_t j = 0; j < 6; ++j) {
+        const double want = g0[i * 6 + j] * inv_c[i / 2] * inv_c[j / 2];
+        if (std::abs(g1[i * 6 + j] - want) > 1.0e-13) {
+          std::fprintf(stderr, "FAIL: rescale_kron_g_det_cols congruent entry mismatch\n");
+          return 1;
+        }
+      }
+    }
+    if (std::abs(rho - (tr1 / tr0)) > 1.0e-12) {
+      std::fprintf(stderr, "FAIL: rescale_kron_g_det_cols trace ratio mismatch\n");
+      return 1;
+    }
+    for (std::size_t i = 0; i < a2_0.size(); ++i) {
+      if (std::abs(a2_1[i] - 1.44 * a2_0[i]) > 1.0e-13) {
+        std::fprintf(stderr, "FAIL: rescale_kron_block_scalars A mismatch\n");
+        return 1;
+      }
+    }
+    for (std::size_t i = 0; i < g2_0.size(); ++i) {
+      if (std::abs(g2_1[i] - 0.25 * g2_0[i]) > 1.0e-13) {
+        std::fprintf(stderr, "FAIL: rescale_kron_block_scalars G mismatch\n");
+        return 1;
+      }
+    }
+    std::printf("[PASS] 13. GpuKfacOptimizer determinant-gauge curvature transport (c_b^{-2} & D_R^{-1} G D_R^{-1})\n");
+  }
+
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");
   return 0;

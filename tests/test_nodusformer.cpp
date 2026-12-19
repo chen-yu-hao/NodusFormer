@@ -1966,6 +1966,172 @@ int main() {
   test_singular_determinants_and_nodal_stability();
   test_constructor_validation_guards();
 
+  // 11. Antithetic determinant mitosis: per-column orthogonality, sphere norm preservation,
+  //     symmetric mode=2 velocity copy, and mode=3 Kronecker eigenbasis non-corruption:
+  {
+    SystemSpec li;
+    li.atoms = {Atom{"Li", 3, {0.0, 0.0, 0.0}}, Atom{"H", 1, {0.0, 0.0, 3.0}}};
+    li.nspins = {2, 2};
+    for (bool lr_kron : {false, true}) {
+      for (bool norm_lr : {false, true}) {
+        NodusFormerConfig cfg;
+        cfg.num_layers = 2;
+        cfg.embed_dim = 12;
+        cfg.num_heads = 2;
+        cfg.heads_dim = 6;
+        cfg.qk_dim = 6;
+        cfg.mlp_hidden_dims = {12};
+        cfg.dense_steps = {1};
+        cfg.lowrank_rank = 4;
+        cfg.determinants = 4;
+        cfg.bias_orbitals = true;
+        cfg.use_det_weights = true;
+        cfg.lowrank_v_kfac_kronecker = lr_kron;
+        cfg.normalize_lowrank_heads = norm_lr;
+
+        NodusFormerWavefunction wf(li, cfg, 2026);
+        const std::size_t P = wf.num_params();
+        const auto& lay = wf.layout();
+        const auto& blks = wf.param_blocks();
+        const std::size_t K = cfg.determinants;
+        const std::size_t R = cfg.lowrank_rank;
+        const std::size_t ne = li.num_electrons();
+        const std::size_t d_a = lay.many_body_dim;
+        const std::size_t d_g = cfg.embed_dim;
+
+        std::vector<double> p0(P);
+        wf.get_params(p0.data());
+        // Inject 10,000x column scale disparity across columns of parent det 0 `orbital_lr/0`
+        // to verify per-column orthogonalization & RMS scaling:
+        const std::size_t olr0_off = lay.orbital_lr[0].off_w;
+        for (std::size_t r = 0; r < d_a; ++r) {
+          p0[olr0_off + r * (K * R) + 0 * R + 0] *= 100.0;
+          p0[olr0_off + r * (K * R) + 0 * R + 1] *= 0.01;
+        }
+        p0[lay.off_det_log_weights + 0] = 0.5;
+        p0[lay.off_det_log_weights + 1] = 0.1;
+        p0[lay.off_det_log_weights + 2] = -0.1;
+        p0[lay.off_det_log_weights + 3] = -50.0;
+        wf.set_params(p0.data());
+
+        const auto plan = NodusFormerWavefunction::plan_det_mitosis(
+            {0.60, 0.25, 0.1499, 0.0001}, 2.0e-3, 0.05, 2, 98765ULL);
+        if (!plan.applied || plan.parents.size() != 1 || plan.parents[0] != 0 ||
+            plan.children[0] != 3) {
+          std::cerr << "[FAIL] plan_det_mitosis parent/child pairing mismatch\n";
+          return 1;
+        }
+
+        // (a) Mode 0: verify per-column `<w_d - w_p, w_0> == 0`, equal col norms, and sphere norm
+        // preservation when `normalize_lowrank_heads == true`:
+        std::vector<double> p_split = p0;
+        NodusFormerWavefunction::apply_det_mitosis_f64(li, cfg, lay, blks, p_split.data(), plan, 0);
+        for (std::size_t ch = 0; ch < lay.orbital_lr.size(); ++ch) {
+          const std::size_t off = lay.orbital_lr[ch].off_w;
+          for (std::size_t m = 0; m < R; ++m) {
+            double n0_2 = 0.0, np_2 = 0.0, nd_2 = 0.0, dz_2 = 0.0, dot = 0.0;
+            for (std::size_t r = 0; r < d_a; ++r) {
+              const double w0 = p0[off + r * (K * R) + 0 * R + m];
+              const double wp = p_split[off + r * (K * R) + 0 * R + m];
+              const double wd = p_split[off + r * (K * R) + 3 * R + m];
+              const double dz = 0.5 * (wd - wp);
+              n0_2 += w0 * w0;
+              np_2 += wp * wp;
+              nd_2 += wd * wd;
+              dz_2 += dz * dz;
+              dot += dz * w0;
+            }
+            if (std::abs(dot) > 1.0e-12 * n0_2) {
+              std::cerr << "[FAIL] per-column orthogonality violated on col " << m << "\n";
+              return 1;
+            }
+            if (std::abs(np_2 - nd_2) > 1.0e-12 * np_2) {
+              std::cerr << "[FAIL] parent/child column norm symmetry violated\n";
+              return 1;
+            }
+            const double expected_rel =
+                norm_lr ? (0.05 / std::sqrt(1.0 + 0.05 * 0.05)) : 0.05;
+            const double actual_rel = std::sqrt(dz_2 / n0_2);
+            if (std::abs(actual_rel - expected_rel) > 1.0e-12) {
+              std::cerr << "[FAIL] per-column relative perturbation mismatch: " << actual_rel
+                        << " vs " << expected_rel << "\n";
+              return 1;
+            }
+            if (norm_lr && std::abs(np_2 - n0_2) > 1.0e-12 * n0_2) {
+              std::cerr << "[FAIL] sphere rotation failed to preserve column norm\n";
+              return 1;
+            }
+          }
+        }
+
+        // (b) Mode 2 (velocity): symmetric copy `v_d == v_p` on orbital/LR/env + zeroed `alpha[0,3]`:
+        std::vector<double> vel(P);
+        for (std::size_t i = 0; i < P; ++i) vel[i] = 0.01 * static_cast<double>(i + 1);
+        const std::vector<double> vel_orig = vel;
+        NodusFormerWavefunction::apply_det_mitosis_f64(li, cfg, lay, blks, vel.data(), plan, 2);
+        if (vel[lay.off_det_log_weights + 0] != 0.0 || vel[lay.off_det_log_weights + 3] != 0.0 ||
+            vel[lay.off_det_log_weights + 1] != vel_orig[lay.off_det_log_weights + 1]) {
+          std::cerr << "[FAIL] mode=2 alpha velocity handling mismatch\n";
+          return 1;
+        }
+        for (std::size_t r = 0; r < d_a; ++r) {
+          for (std::size_t m = 0; m < R; ++m) {
+            const double vp = vel[olr0_off + r * (K * R) + 0 * R + m];
+            const double vd = vel[olr0_off + r * (K * R) + 3 * R + m];
+            const double v0 = vel_orig[olr0_off + r * (K * R) + 0 * R + m];
+            if (vp != v0 || vd != v0) {
+              std::cerr << "[FAIL] mode=2 failed symmetric parent->child velocity copy\n";
+              return 1;
+            }
+          }
+        }
+
+        // (c) Mode 3 (`ekfac_diag_ema`): must NEVER touch Kronecker blocks (`orbital_1e` w & b,
+        // `orbital_lr`, and Kronecker `lowrank_v`), while copying `Diagonal` blocks (`env_1e.pi`,
+        // `det_log_weights`, and non-Kronecker `lowrank_v`):
+        std::vector<double> ek_diag(P);
+        for (std::size_t i = 0; i < P; ++i) ek_diag[i] = 1.0 + static_cast<double>(i);
+        const std::vector<double> ek_orig = ek_diag;
+        NodusFormerWavefunction::apply_det_mitosis_f64(li, cfg, lay, blks, ek_diag.data(), plan, 3);
+        for (const auto& o1 : lay.orbital_1e) {
+          for (std::size_t i = 0; i < d_g * K * ne; ++i) {
+            if (ek_diag[o1.off_w + i] != ek_orig[o1.off_w + i]) {
+              std::cerr << "[FAIL] mode=3 corrupted orbital_1e weight Kronecker eigenbasis\n";
+              return 1;
+            }
+          }
+          for (std::size_t i = 0; i < K * ne; ++i) {
+            if (ek_diag[o1.off_b + i] != ek_orig[o1.off_b + i]) {
+              std::cerr << "[FAIL] mode=3 corrupted orbital_1e bias Kronecker eigenbasis\n";
+              return 1;
+            }
+          }
+        }
+        for (const auto& olr : lay.orbital_lr) {
+          for (std::size_t i = 0; i < d_a * K * R; ++i) {
+            if (ek_diag[olr.off_w + i] != ek_orig[olr.off_w + i]) {
+              std::cerr << "[FAIL] mode=3 corrupted orbital_lr Kronecker eigenbasis\n";
+              return 1;
+            }
+          }
+        }
+        for (std::size_t j = 0; j < R * ne; ++j) {
+          const double got = ek_diag[lay.off_lowrank_v + 3 * (R * ne) + j];
+          const double want = lr_kron ? ek_orig[lay.off_lowrank_v + 3 * (R * ne) + j]
+                                      : ek_orig[lay.off_lowrank_v + 0 * (R * ne) + j];
+          if (got != want) {
+            std::cerr << "[FAIL] mode=3 lowrank_v Kronecker/Diagonal handling mismatch\n";
+            return 1;
+          }
+        }
+        if (ek_diag[lay.off_det_log_weights + 3] != ek_orig[lay.off_det_log_weights + 0]) {
+          std::cerr << "[FAIL] mode=3 failed to copy Diagonal det_log_weights curvature\n";
+          return 1;
+        }
+      }
+    }
+  }
+
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");
   return 0;
 }
