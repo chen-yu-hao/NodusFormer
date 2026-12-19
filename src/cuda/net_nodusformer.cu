@@ -15548,9 +15548,21 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::compute_det_ga
     lbar[k] = acc / static_cast<double>(n - 2 * trim);
   }
 
-  double mbar = 0.0;
-  for (std::size_t k = 0; k < K; ++k) mbar += lbar[k];
-  mbar /= static_cast<double>(K);
+  std::vector<double> lbar_sorted = lbar;
+  std::sort(lbar_sorted.begin(), lbar_sorted.end());
+  const double mbar = (K % 2 == 1)
+                          ? lbar_sorted[K / 2]
+                          : 0.5 * (lbar_sorted[K / 2 - 1] + lbar_sorted[K / 2]);
+  std::vector<double> alpha_sorted(K);
+  for (std::size_t k = 0; k < K; ++k) alpha_sorted[k] = static_cast<double>(h_alpha[k]);
+  std::sort(alpha_sorted.begin(), alpha_sorted.end());
+  const double alpha_med = (K % 2 == 1)
+                               ? alpha_sorted[K / 2]
+                               : 0.5 * (alpha_sorted[K / 2 - 1] + alpha_sorted[K / 2]);
+  double eff_max = -std::numeric_limits<double>::infinity();
+  for (std::size_t k = 0; k < K; ++k) {
+    eff_max = std::max(eff_max, lbar[k] + static_cast<double>(h_alpha[k]));
+  }
 
   auto is_linear_pi_env = [](const net::EnvelopeSpec& es) -> bool {
     const auto knd = es.cfg.kind;
@@ -15572,7 +15584,15 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::compute_det_ga
     return plan;
   }
 
-  const double max_delta = static_cast<double>(ne) * std::log(2.0);
+  // Downward shrinking (`delta > 0`, `s_k < 1`) is unconditionally safe and allows a single
+  // recenter call to collapse large positive scale outliers to the median (`s_k >= 0.25`).
+  // Upward amplification (`delta < 0`, `s_k > 1`) in pure gauge mode (`floor == 0`, `!hold_alpha_zero`)
+  // is capped smoothly at `|log_s| <= 0.08` and skipped entirely for collapsed/dead dets
+  // (`raw_diff < -4.0` or `alpha < alpha_med - 5.0`), leaving them for `det_mitosis`.
+  const double max_delta_shrink = static_cast<double>(ne) * std::log(4.0);
+  const bool pure_gauge = (!hold_alpha_zero && floor == 0.0);
+  const double max_delta_grow =
+      pure_gauge ? (0.08 * static_cast<double>(ne)) : (static_cast<double>(ne) * std::log(2.0));
   plan.s_k.resize(K);
   plan.sqrt_s_k.resize(K);
   plan.cbrt_s_k.resize(K);
@@ -15581,7 +15601,13 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::compute_det_ga
   plan.alpha_vel_scale.assign(K, 1.0);
 
   for (std::size_t k = 0; k < K; ++k) {
-    const double delta = std::clamp(lbar[k] - mbar, -max_delta, max_delta);
+    double raw_diff = lbar[k] - mbar;
+    if (pure_gauge && raw_diff < 0.0) {
+      if (raw_diff < -4.0 || static_cast<double>(h_alpha[k]) < alpha_med - 5.0) {
+        raw_diff = 0.0;
+      }
+    }
+    const double delta = std::clamp(raw_diff, -max_delta_grow, max_delta_shrink);
     plan.delta_k[k] = delta;
     const double log_s = -delta / static_cast<double>(ne);
     plan.s_k[k] = std::exp(log_s);
@@ -15597,14 +15623,27 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::compute_det_ga
     }
   } else {
     double amax = -std::numeric_limits<double>::infinity();
+    double amean_all = 0.0;
+    double amean_live = 0.0;
+    std::size_t n_live = 0;
     for (std::size_t k = 0; k < K; ++k) {
       const double ak = static_cast<double>(h_alpha[k]) + plan.delta_k[k];
       plan.alpha_new[k] = ak;
       if (ak > amax) amax = ak;
+      amean_all += ak;
+      if ((lbar[k] + static_cast<double>(h_alpha[k])) >= eff_max - 6.0) {
+        amean_live += ak;
+        ++n_live;
+      }
     }
-    plan.alpha_max_shift = amax;
+    amean_all /= static_cast<double>(K);
+    const double amean = (n_live > 0) ? (amean_live / static_cast<double>(n_live)) : amean_all;
+    // When `floor == 0.0` (pure gauge recentering), zero-mean center live `alpha` so dead dets
+    // cannot drag healthy weights upward; when `floor < 0.0`, anchor `max(alpha) = 0`.
+    const double shift = (floor < 0.0) ? amax : amean;
+    plan.alpha_max_shift = shift;
     for (std::size_t k = 0; k < K; ++k) {
-      plan.alpha_new[k] -= amax;
+      plan.alpha_new[k] -= shift;
     }
     if (floor < 0.0) {
       if (pull > 0.0) {
@@ -15838,6 +15877,105 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::recenter_det_g
     shift_raw_logdets_kernel
         <<<static_cast<unsigned int>((total_ld + 255) / 256), 256, 0, ctx.stream()>>>(
             B_ld, K_ld, d_delta, last_raw_logdets_.data());
+    ctx.synchronize();
+  }
+  tape_.batch = 0;
+  nf_se::evict_se_cache_for_params<T>(d_params_.data());
+  return plan;
+}
+
+template <typename T>
+void GpuNodusFormer<T>::apply_det_mitosis_to_buffer(CudaContext& ctx,
+                                                    T* d_target_params,
+                                                    const DetMitosisPlan& plan,
+                                                    int mode) const {
+  if (!plan.applied || d_target_params == nullptr || num_params_ == 0 ||
+      lay_.num_states != 1 || !lay_.has_det_weights) {
+    return;
+  }
+  std::vector<T> h_buf(num_params_);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_buf.data(), d_target_params, num_params_ * sizeof(T),
+                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+  if constexpr (std::is_same_v<T, double>) {
+    net::NodusFormerWavefunction::apply_det_mitosis_f64(
+        sys_, cfg_, lay_, blocks_, h_buf.data(), plan, mode);
+  } else {
+    net::NodusFormerWavefunction::apply_det_mitosis_f32(
+        sys_, cfg_, lay_, blocks_, h_buf.data(), plan, mode);
+  }
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_target_params, h_buf.data(), num_params_ * sizeof(T),
+                                      cudaMemcpyHostToDevice, ctx.stream()));
+  ctx.synchronize();
+}
+
+template <typename T>
+void GpuNodusFormer<T>::apply_det_mitosis_to_buffer_f64(CudaContext& ctx,
+                                                        double* d_target_params,
+                                                        const DetMitosisPlan& plan,
+                                                        int mode) const {
+  if (!plan.applied || d_target_params == nullptr || num_params_ == 0 ||
+      lay_.num_states != 1 || !lay_.has_det_weights) {
+    return;
+  }
+  std::vector<double> h_buf(num_params_);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_buf.data(), d_target_params, num_params_ * sizeof(double),
+                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+  net::NodusFormerWavefunction::apply_det_mitosis_f64(
+      sys_, cfg_, lay_, blocks_, h_buf.data(), plan, mode);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_target_params, h_buf.data(), num_params_ * sizeof(double),
+                                      cudaMemcpyHostToDevice, ctx.stream()));
+  ctx.synchronize();
+}
+
+template <typename T>
+typename GpuNodusFormer<T>::DetMitosisPlan GpuNodusFormer<T>::mitosis_dead_dets(
+    CudaContext& ctx,
+    double min_prob,
+    double noise_scale,
+    int max_per_event,
+    std::uint64_t rng_seed) {
+  DetMitosisPlan plan;
+  const std::size_t K = cfg_.determinants;
+  if (lay_.num_states != 1 || !lay_.has_det_weights || K < 2) return plan;
+  const auto diag = det_diagnostics(ctx);
+  if (diag.num_walkers == 0 || diag.det_mean_probs.size() != K) return plan;
+  plan = net::NodusFormerWavefunction::plan_det_mitosis(
+      diag.det_mean_probs, min_prob, noise_scale, max_per_event, rng_seed);
+  if (!plan.applied) return plan;
+
+  apply_det_mitosis_to_buffer(ctx, d_params_.data(), plan, /*mode=*/0);
+
+  // Sync cached `last_raw_logdets_` & `last_signs_k_` for newly split children (`k_d <- k_p`)
+  // so immediate post-mitosis `det_diagnostics()` reflects the split without stale dead values.
+  const std::size_t B_ld = last_raw_logdets_batch_;
+  if (B_ld > 0 && last_raw_logdets_.size() >= B_ld * K && last_signs_k_.size() >= B_ld * K) {
+    std::vector<double> h_ld(B_ld * K);
+    std::vector<double> h_sgn(B_ld * K);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_ld.data(), last_raw_logdets_.data(),
+                                        B_ld * K * sizeof(double), cudaMemcpyDeviceToHost,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_sgn.data(), last_signs_k_.data(),
+                                        B_ld * K * sizeof(double), cudaMemcpyDeviceToHost,
+                                        ctx.stream()));
+    ctx.synchronize();
+    for (std::size_t pi = 0; pi < plan.parents.size(); ++pi) {
+      const std::size_t kp = plan.parents[pi];
+      const std::size_t kd = plan.children[pi];
+      if (kp < K && kd < K && kp != kd) {
+        for (std::size_t b = 0; b < B_ld; ++b) {
+          h_ld[b * K + kd] = h_ld[b * K + kp];
+          h_sgn[b * K + kd] = h_sgn[b * K + kp];
+        }
+      }
+    }
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(last_raw_logdets_.data(), h_ld.data(),
+                                        B_ld * K * sizeof(double), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(last_signs_k_.data(), h_sgn.data(),
+                                        B_ld * K * sizeof(double), cudaMemcpyHostToDevice,
+                                        ctx.stream()));
     ctx.synchronize();
   }
   tape_.batch = 0;

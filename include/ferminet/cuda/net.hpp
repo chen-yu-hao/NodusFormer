@@ -534,6 +534,27 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                         bool hold_alpha_zero = false,
                                         double pull = 0.0);
 
+  using DetMitosisPlan = net::NodusFormerWavefunction::DetMitosisPlan;
+
+  /// Apply a `DetMitosisPlan` to any device parameter / EMA / velocity buffer (`mode`: 0=params, 1=EMA, 2=vel).
+  void apply_det_mitosis_to_buffer(CudaContext& ctx,
+                                   T* d_target_params,
+                                   const DetMitosisPlan& plan,
+                                   int mode = 0) const;
+
+  void apply_det_mitosis_to_buffer_f64(CudaContext& ctx,
+                                       double* d_target_params,
+                                       const DetMitosisPlan& plan,
+                                       int mode = 1) const;
+
+  /// Inspect `det_diagnostics(ctx)` and revive dead determinants (`p_k < min_prob`) by exact
+  /// O(eps^2) antithetic parent splitting on `d_params_`.
+  DetMitosisPlan mitosis_dead_dets(CudaContext& ctx,
+                                   double min_prob = 2.0e-3,
+                                   double noise_scale = 0.02,
+                                   int max_per_event = 2,
+                                   std::uint64_t rng_seed = 0);
+
   struct CheckpointStats {
     std::size_t reused_walkers = 0;
     std::size_t replayed_backbones = 0;

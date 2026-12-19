@@ -1121,6 +1121,7 @@ class GpuEkSpringOptimizer {
   void reset_velocity(CudaContext& ctx);
   T* d_velocity() noexcept { return d_velocity_.data(); }
   T* d_anchor_params() noexcept { return d_anchor_params_.empty() ? nullptr : d_anchor_params_.data(); }
+  double* d_ekfac_diag_ema() noexcept { return d_ekfac_diag_ema_.empty() ? nullptr : d_ekfac_diag_ema_.data(); }
 
   /// Frozen-parameter curvature EMA warmup (updates Kronecker stats & optionally refreshes eigenbases
   /// without touching parameters or advancing `step_`).

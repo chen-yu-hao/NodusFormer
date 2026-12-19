@@ -445,6 +445,11 @@ struct OptimConfig {
   double det_homeostat_rate = 0.05;              ///< Proportional pull rate `gamma > 0` for lagging `u_k < floor`
   double det_homeostat_max_step = 0.02;          ///< Max per-step `alpha_k` nudge `> 0`
   std::int64_t det_homeostat_stop_step = 0;      ///< Sunset step (`0` = never stop; `> 0` e.g. `45000` stops before EMA)
+  int det_mitosis_every = 0;                     ///< `> 0` revives dead determinants via O(eps^2) antithetic parent splitting every N steps (requires `use_det_weights`)
+  double det_mitosis_min_prob = 2.0e-3;          ///< Dead-determinant mean-probability threshold in `(0, 1)`
+  double det_mitosis_noise = 0.02;               ///< Antithetic relative RMS orthogonal perturbation on `orbital_lr` (or `orbital_1e` if `R==0`)
+  int det_mitosis_max_per_event = 2;             ///< Max dead determinants revived per mitosis event (`>= 1`)
+  std::int64_t det_mitosis_stop_step = 0;        ///< Sunset step (`0` = never stop; `> 0` e.g. `45000` stops before EMA)
 
   LrScheduleConfig lr{0.05, 1.0, 100000.0};
   AdamConfig adam{};
