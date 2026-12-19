@@ -1885,11 +1885,16 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
   const std::size_t na = sys_.n_alpha();
   const std::size_t nb = sys_.n_beta();
   const std::size_t kdet_scf = scf_target_->num_dets();
+  auto* gnf_pre = dynamic_cast<GpuNodusFormer<T>*>(wf_.get());
+  const ham::MultiStatePretrainPlan gs_plan = ham::build_multistate_pretrain_plan(
+      scf_target_->spec(), 1, wf_->determinants(), gnf_pre != nullptr && wf_->num_states() == 1);
+  const bool use_planned_multidet = (gs_plan.multi_det_per_state && gnf_pre != nullptr && wf_->num_states() == 1);
+  const std::size_t ta_slots = use_planned_multidet ? gs_plan.det_indices.size() : kdet_scf;
 
-  DeviceBuffer<T> d_ta(na > 0 ? B * kdet_scf * na * na : 0);
-  DeviceBuffer<T> d_tb(nb > 0 ? B * kdet_scf * nb * nb : 0);
-  DeviceBuffer<T> d_ta0((kdet_scf > 1 && na > 0) ? B * na * na : 0);
-  DeviceBuffer<T> d_tb0((kdet_scf > 1 && nb > 0) ? B * nb * nb : 0);
+  DeviceBuffer<T> d_ta(na > 0 ? B * ta_slots * na * na : 0);
+  DeviceBuffer<T> d_tb(nb > 0 ? B * ta_slots * nb * nb : 0);
+  DeviceBuffer<T> d_ta0((!use_planned_multidet && kdet_scf > 1 && na > 0) ? B * na * na : 0);
+  DeviceBuffer<T> d_tb0((!use_planned_multidet && kdet_scf > 1 && nb > 0) ? B * nb * nb : 0);
   DeviceBuffer<T> d_pgrad(P, true, ctx_.stream());
 
   const std::string pre_opt_name = lower(cfg_.pretrain.optimizer);
@@ -1953,34 +1958,42 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
   hist.pmoves.reserve(static_cast<std::size_t>(iters));
 
   for (int s = 0; s < iters; ++s) {
-    scf_target_->eval_target_matrices_batch(ctx_, B, d_R_.data(),
-                                            na > 0 ? d_ta.data() : nullptr,
-                                            nb > 0 ? d_tb.data() : nullptr);
     double loss = 0.0;
-    auto* gnf = dynamic_cast<GpuNodusFormer<T>*>(wf_.get());
-    if (kdet_scf > 1 && wf_->num_states() == 1 && gnf != nullptr) {
-      loss = gnf->eval_orbitals_mse_grad_multidet_batch(
-          ctx_, B, d_R_.data(), kdet_scf, na > 0 ? d_ta.data() : nullptr,
+    if (use_planned_multidet) {
+      scf_target_->eval_planned_target_matrices_batch(
+          ctx_, B, d_R_.data(), gs_plan, na > 0 ? d_ta.data() : nullptr,
+          nb > 0 ? d_tb.data() : nullptr);
+      loss = gnf_pre->eval_orbitals_mse_grad_multidet_batch(
+          ctx_, B, d_R_.data(), gs_plan.kdet_per_state, na > 0 ? d_ta.data() : nullptr,
           nb > 0 ? d_tb.data() : nullptr, d_pgrad.data());
     } else {
-      const T* ta_use = na > 0 ? d_ta.data() : nullptr;
-      const T* tb_use = nb > 0 ? d_tb.data() : nullptr;
-      if (kdet_scf > 1) {
-        if (na > 0) {
-          FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-              d_ta0.data(), na * na * sizeof(T), d_ta.data(), kdet_scf * na * na * sizeof(T),
-              na * na * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
-          ta_use = d_ta0.data();
+      scf_target_->eval_target_matrices_batch(ctx_, B, d_R_.data(),
+                                              na > 0 ? d_ta.data() : nullptr,
+                                              nb > 0 ? d_tb.data() : nullptr);
+      if (kdet_scf > 1 && wf_->num_states() == 1 && gnf_pre != nullptr) {
+        loss = gnf_pre->eval_orbitals_mse_grad_multidet_batch(
+            ctx_, B, d_R_.data(), kdet_scf, na > 0 ? d_ta.data() : nullptr,
+            nb > 0 ? d_tb.data() : nullptr, d_pgrad.data());
+      } else {
+        const T* ta_use = na > 0 ? d_ta.data() : nullptr;
+        const T* tb_use = nb > 0 ? d_tb.data() : nullptr;
+        if (kdet_scf > 1) {
+          if (na > 0) {
+            FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_ta0.data(), na * na * sizeof(T), d_ta.data(), kdet_scf * na * na * sizeof(T),
+                na * na * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
+            ta_use = d_ta0.data();
+          }
+          if (nb > 0) {
+            FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
+                d_tb0.data(), nb * nb * sizeof(T), d_tb.data(), kdet_scf * nb * nb * sizeof(T),
+                nb * nb * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
+            tb_use = d_tb0.data();
+          }
         }
-        if (nb > 0) {
-          FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
-              d_tb0.data(), nb * nb * sizeof(T), d_tb.data(), kdet_scf * nb * nb * sizeof(T),
-              nb * nb * sizeof(T), B, cudaMemcpyDeviceToDevice, ctx_.stream()));
-          tb_use = d_tb0.data();
-        }
+        loss = wf_->eval_orbitals_mse_grad_batch(ctx_, B, d_R_.data(), ta_use, tb_use,
+                                                 d_pgrad.data());
       }
-      loss = wf_->eval_orbitals_mse_grad_batch(ctx_, B, d_R_.data(), ta_use, tb_use,
-                                               d_pgrad.data());
     }
     if (use_pre_lamb) {
       pre_lamb.step(ctx_, wf_->d_params(), d_pgrad.data(), P, loss, 0.0);
@@ -2016,7 +2029,8 @@ vmc::PretrainHistory GpuTrainer<T>::pretrain(int iterations) {
   ctx_.synchronize();
 
   if (opts_.verbose) {
-    std::printf("[gpu_trainer] pretrain (GPU orbital MSE, %d iters) done in %.2f s\n", iters,
+    std::printf("[gpu_trainer] pretrain (GPU %s, %d iters) done in %.2f s\n",
+                use_planned_multidet ? "planned multidet orbital MSE" : "orbital MSE", iters,
                 ms_since(t0) / 1e3);
   }
   return hist;
@@ -4519,6 +4533,100 @@ train::TrainStepStats GpuTrainer<T>::step() {
         const auto plan = nf->recenter_det_gauge(ctx_, cfg_.optim.det_log_weight_floor, hold_zero,
                                                  cfg_.optim.det_log_weight_pull);
         if (plan.applied) {
+          double max_log_s = 0.0;
+          for (double sk : plan.s_k) {
+            if (sk > 0.0 && std::isfinite(sk)) {
+              max_log_s = std::max(max_log_s, std::abs(std::log(sk)));
+            }
+          }
+
+          auto transport_kfac_curv = [&](opt::GpuKfacOptimizer<T>& curv, double* d_ekfac_diag_ema) {
+            if (d_ekfac_diag_ema != nullptr) {
+              // Scale `Diagonal` & scalar-per-det slices (`env_1e.pi`, `env_lr.pi`, `lowrank_v`)
+              // of `d_ekfac_diag_ema` by `c_b^{-2}`, leaving joint-det Kronecker blocks untouched.
+              nf->apply_det_gauge_to_buffer_f64(ctx_, d_ekfac_diag_ema, plan, /*mode=*/-3);
+            }
+            if (!(max_log_s > 1.0e-12)) return;
+
+            const auto& nlay = nf->layout();
+            const auto& ncfg = nf->config();
+            const std::size_t K_det = ncfg.determinants;
+            const std::size_t ne = sys_.num_electrons();
+            const std::size_t rank = ncfg.lowrank_rank;
+            const std::size_t d_g = ncfg.embed_dim;
+            const std::size_t d_a = nlay.many_body_dim;
+            if (K_det == 0 || ne == 0 || plan.s_k.size() != K_det) return;
+
+            std::vector<double> inv_s(K_det, 1.0), inv_s2(K_det, 1.0);
+            std::vector<double> inv_sqrt_s(K_det, 1.0), inv_sqrt_s2(K_det, 1.0);
+            std::vector<double> inv_cbrt_s(K_det, 1.0), inv_cbrt_s2(K_det, 1.0);
+            for (std::size_t k = 0; k < K_det; ++k) {
+              const double sk =
+                  (plan.s_k[k] > 0.0 && std::isfinite(plan.s_k[k])) ? plan.s_k[k] : 1.0;
+              inv_s[k] = 1.0 / sk;
+              inv_s2[k] = inv_s[k] * inv_s[k];
+              inv_sqrt_s[k] = 1.0 / plan.sqrt_s_k[k];
+              inv_sqrt_s2[k] = inv_sqrt_s[k] * inv_sqrt_s[k];
+              inv_cbrt_s[k] = 1.0 / plan.cbrt_s_k[k];
+              inv_cbrt_s2[k] = inv_cbrt_s[k] * inv_cbrt_s[k];
+            }
+            const auto& inv_orb1e_c = plan.scale_env_1e ? inv_sqrt_s : inv_s;
+            const auto& inv_envlr_c2 = plan.scale_lr_heads ? inv_cbrt_s2 : inv_s2;
+            const auto& inv_lr_c = plan.scale_env_lr ? inv_cbrt_s : inv_sqrt_s;
+            const auto& inv_lr_c2 = plan.scale_env_lr ? inv_cbrt_s2 : inv_sqrt_s2;
+
+            for (std::size_t ch = 0; ch < nlay.active_spin_counts.size(); ++ch) {
+              if (plan.scale_env_1e && ch < nlay.env_1e_spec.channels.size()) {
+                curv.rescale_diag_block_det_cols(ctx_, nlay.env_1e_spec.channels[ch].blk_pi,
+                                                 nlay.env_1e_spec.natoms, K_det, ne,
+                                                 inv_sqrt_s2.data());
+              }
+              if (ch < nlay.orbital_1e.size()) {
+                const auto& o1 = nlay.orbital_1e[ch];
+                const double rho_o1 =
+                    curv.rescale_kron_g_det_cols(ctx_, o1.blk_idx, K_det, ne, inv_orb1e_c.data());
+                if (d_ekfac_diag_ema != nullptr && rho_o1 != 1.0) {
+                  opt::scale_f64_span_cuda(ctx_, d_ekfac_diag_ema + o1.off_w, d_g * K_det * ne,
+                                           rho_o1);
+                  if (o1.has_bias) {
+                    opt::scale_f64_span_cuda(ctx_, d_ekfac_diag_ema + o1.off_b, K_det * ne,
+                                             rho_o1);
+                  }
+                }
+              }
+              if (rank > 0) {
+                if (plan.scale_env_lr && ch < nlay.env_lr_spec.channels.size()) {
+                  curv.rescale_diag_block_det_cols(ctx_, nlay.env_lr_spec.channels[ch].blk_pi,
+                                                   nlay.env_lr_spec.natoms, K_det, rank,
+                                                   inv_envlr_c2.data());
+                }
+                if (plan.scale_lr_heads && ch < nlay.orbital_lr.size()) {
+                  const auto& olr = nlay.orbital_lr[ch];
+                  const double rho_olr =
+                      curv.rescale_kron_g_det_cols(ctx_, olr.blk_idx, K_det, rank, inv_lr_c.data());
+                  if (d_ekfac_diag_ema != nullptr && rho_olr != 1.0) {
+                    opt::scale_f64_span_cuda(ctx_, d_ekfac_diag_ema + olr.off_w,
+                                             d_a * K_det * rank, rho_olr);
+                  }
+                }
+              }
+            }
+            if (rank > 0 && plan.scale_lr_heads) {
+              if (!nlay.lowrank_v_kronecker) {
+                curv.rescale_diag_block_det_cols(ctx_, nlay.blk_lowrank_v, 1, K_det, rank * ne,
+                                                 inv_lr_c2.data());
+              } else if (nlay.blk_lowrank_v_kron.size() == K_det) {
+                for (std::size_t k = 0; k < K_det; ++k) {
+                  const double c_lr_k = plan.scale_env_lr ? plan.cbrt_s_k[k] : plan.sqrt_s_k[k];
+                  const double scale_p = (c_lr_k > 0.0) ? (plan.s_k[k] / c_lr_k) : 1.0;
+                  curv.rescale_kron_block_scalars(ctx_, nlay.blk_lowrank_v_kron[k],
+                                                  scale_p * scale_p, inv_s2[k]);
+                }
+              }
+            }
+            ctx_.synchronize();
+          };
+
           if (ekspring_) {
             if (ekspring_->d_velocity() != nullptr) {
               nf->apply_det_gauge_to_buffer(ctx_, ekspring_->d_velocity(), plan, /*mode=*/2);
@@ -4526,15 +4634,23 @@ train::TrainStepStats GpuTrainer<T>::step() {
             if (ekspring_->d_anchor_params() != nullptr) {
               nf->apply_det_gauge_to_buffer(ctx_, ekspring_->d_anchor_params(), plan, /*mode=*/1);
             }
+            transport_kfac_curv(ekspring_->curvature(), ekspring_->d_ekfac_diag_ema());
             if (opt_type_ == "adam_ekspring") {
               if (ekspring_->d_prog_adam_mu() != nullptr) {
                 nf->apply_det_gauge_to_buffer_f64(ctx_, ekspring_->d_prog_adam_mu(), plan, /*mode=*/2);
               }
               if (ekspring_->d_prog_adam_nu() != nullptr) {
-                // Second moment `nu` scales as `S^2` (and `alpha_vel_scale^2` on `det_log_weights`).
+                // Second moment `nu` of contravariant preconditioned steps scales as `c_b^2`.
                 nf->apply_det_gauge_to_buffer_f64(ctx_, ekspring_->d_prog_adam_nu(), plan, /*mode=*/2);
                 nf->apply_det_gauge_to_buffer_f64(ctx_, ekspring_->d_prog_adam_nu(), plan, /*mode=*/2);
               }
+            }
+            // Flush whitened RES ring & Round-2 history whenever a non-trivial gauge rescale ran
+            // (fixes the `max_log_s > 0.10` deadzone that missed `pure_gauge` upward moves `<= 0.08`).
+            if (max_log_s > 1.0e-6) {
+              ekspring_->curvature().invalidate_eigenbases();
+              ekspring_->flush_history();
+              ekspring_->flush_ring();
             }
           } else if (kspring_) {
             if (kspring_->d_velocity() != nullptr) {
@@ -4543,14 +4659,138 @@ train::TrainStepStats GpuTrainer<T>::step() {
             if (kspring_->d_anchor_params() != nullptr) {
               nf->apply_det_gauge_to_buffer(ctx_, kspring_->d_anchor_params(), plan, /*mode=*/1);
             }
-          } else if (kfac_ && kfac_->d_velocity() != nullptr) {
-            nf->apply_det_gauge_to_buffer(ctx_, kfac_->d_velocity(), plan, /*mode=*/2);
+            transport_kfac_curv(kspring_->curvature(), nullptr);
+            if (max_log_s > 1.0e-6) {
+              kspring_->curvature().invalidate_eigenbases();
+            }
+          } else if (kfac_) {
+            if (kfac_->d_velocity() != nullptr) {
+              nf->apply_det_gauge_to_buffer(ctx_, kfac_->d_velocity(), plan, /*mode=*/2);
+            }
+            transport_kfac_curv(*kfac_, nullptr);
+            if (max_log_s > 1.0e-6) {
+              kfac_->invalidate_eigenbases();
+            }
+          } else if (spring_) {
+            if (spring_->d_velocity() != nullptr) {
+              nf->apply_det_gauge_to_buffer(ctx_, spring_->d_velocity(), plan, /*mode=*/2);
+            }
+            if (spring_->d_anchor_params() != nullptr) {
+              nf->apply_det_gauge_to_buffer(ctx_, spring_->d_anchor_params(), plan, /*mode=*/1);
+            }
+            if (spring_->d_diag_fisher_ema() != nullptr) {
+              nf->apply_det_gauge_to_buffer_f64(ctx_, spring_->d_diag_fisher_ema(), plan, /*mode=*/-2);
+            }
+          } else if (adam_) {
+            if (adam_->d_mu() != nullptr) {
+              nf->apply_det_gauge_to_buffer_f64(ctx_, adam_->d_mu(), plan, /*mode=*/-1);
+            }
+            if (adam_->d_nu() != nullptr) {
+              nf->apply_det_gauge_to_buffer_f64(ctx_, adam_->d_nu(), plan, /*mode=*/-2);
+            }
+          } else if (lamb_) {
+            if (lamb_->d_mu() != nullptr) {
+              nf->apply_det_gauge_to_buffer_f64(ctx_, lamb_->d_mu(), plan, /*mode=*/-1);
+            }
+            if (lamb_->d_nu() != nullptr) {
+              nf->apply_det_gauge_to_buffer_f64(ctx_, lamb_->d_nu(), plan, /*mode=*/-2);
+            }
           }
           if (ema_initialized_ && d_ema_params_.size() == P) {
             nf->apply_det_gauge_to_buffer_f64(ctx_, d_ema_params_.data(), plan, /*mode=*/1);
             ema_host_dirty_ = true;
           }
           sampler_state_.invalidate_cache();
+        }
+      }
+    }
+  }
+
+  if (st.finite && !rolled_back && opt_type_ != "none" &&
+      cfg_.optim.det_mitosis_every > 0 &&
+      ((t_ + 1) % cfg_.optim.det_mitosis_every == 0) &&
+      (cfg_.optim.det_mitosis_stop_step == 0 || t_ < cfg_.optim.det_mitosis_stop_step) &&
+      !spinor_wf_ && cfg_.system.states < 2) {
+    if (auto* nf = dynamic_cast<GpuNodusFormer<T>*>(base_wf_.get())) {
+      if (nf->config().use_det_weights && nf->determinants() > 1) {
+        const std::uint64_t m_seed =
+            opts_.seed ^ (static_cast<std::uint64_t>(t_ + 1) * 0x9e3779b97f4a7c15ULL);
+        const auto mplan = nf->mitosis_dead_dets(
+            ctx_, cfg_.optim.det_mitosis_min_prob, cfg_.optim.det_mitosis_noise,
+            cfg_.optim.det_mitosis_max_per_event, m_seed);
+        if (mplan.applied) {
+          if (ekspring_) {
+            if (ekspring_->d_velocity() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, ekspring_->d_velocity(), mplan, /*mode=*/2);
+            }
+            if (ekspring_->d_anchor_params() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, ekspring_->d_anchor_params(), mplan, /*mode=*/1);
+            }
+            if (opt_type_ == "adam_ekspring") {
+              if (ekspring_->d_prog_adam_mu() != nullptr) {
+                nf->apply_det_mitosis_to_buffer_f64(ctx_, ekspring_->d_prog_adam_mu(), mplan, /*mode=*/2);
+              }
+              if (ekspring_->d_prog_adam_nu() != nullptr) {
+                nf->apply_det_mitosis_to_buffer_f64(ctx_, ekspring_->d_prog_adam_nu(), mplan, /*mode=*/4);
+              }
+            }
+            if (ekspring_->d_ekfac_diag_ema() != nullptr) {
+              nf->apply_det_mitosis_to_buffer_f64(ctx_, ekspring_->d_ekfac_diag_ema(), mplan, /*mode=*/3);
+            }
+            ekspring_->curvature().invalidate_eigenbases();
+            ekspring_->flush_history();
+            ekspring_->flush_ring();
+          } else if (kspring_) {
+            if (kspring_->d_velocity() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, kspring_->d_velocity(), mplan, /*mode=*/2);
+            }
+            if (kspring_->d_anchor_params() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, kspring_->d_anchor_params(), mplan, /*mode=*/1);
+            }
+            kspring_->curvature().invalidate_eigenbases();
+          } else if (kfac_) {
+            if (kfac_->d_velocity() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, kfac_->d_velocity(), mplan, /*mode=*/2);
+            }
+            kfac_->invalidate_eigenbases();
+          } else if (spring_) {
+            if (spring_->d_velocity() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, spring_->d_velocity(), mplan, /*mode=*/2);
+            }
+            if (spring_->d_anchor_params() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, spring_->d_anchor_params(), mplan, /*mode=*/1);
+            }
+            if (spring_->d_diag_fisher_ema() != nullptr) {
+              nf->apply_det_mitosis_to_buffer_f64(ctx_, spring_->d_diag_fisher_ema(), mplan, /*mode=*/4);
+            }
+          } else if (adam_) {
+            if (adam_->d_mu() != nullptr) {
+              nf->apply_det_mitosis_to_buffer_f64(ctx_, adam_->d_mu(), mplan, /*mode=*/2);
+            }
+            if (adam_->d_nu() != nullptr) {
+              nf->apply_det_mitosis_to_buffer_f64(ctx_, adam_->d_nu(), mplan, /*mode=*/4);
+            }
+          } else if (lamb_) {
+            if (lamb_->d_mu() != nullptr) {
+              nf->apply_det_mitosis_to_buffer_f64(ctx_, lamb_->d_mu(), mplan, /*mode=*/2);
+            }
+            if (lamb_->d_nu() != nullptr) {
+              nf->apply_det_mitosis_to_buffer_f64(ctx_, lamb_->d_nu(), mplan, /*mode=*/4);
+            }
+          }
+          if (ema_initialized_ && d_ema_params_.size() == P) {
+            nf->apply_det_mitosis_to_buffer_f64(ctx_, d_ema_params_.data(), mplan, /*mode=*/1);
+            ema_host_dirty_ = true;
+          }
+          sampler_state_.invalidate_cache();
+          if (opts_.verbose) {
+            std::printf("[det_mitosis step=%lld] revived %zu dead det(s):",
+                        static_cast<long long>(t_ + 1), mplan.children.size());
+            for (std::size_t i = 0; i < mplan.children.size(); ++i) {
+              std::printf(" %zu->%zu", mplan.parents[i], mplan.children[i]);
+            }
+            std::printf("\n");
+          }
         }
       }
     }
@@ -4593,24 +4833,73 @@ train::TrainStepStats GpuTrainer<T>::step() {
               const double rate = cfg_.optim.det_homeostat_rate;
               const double max_step = cfg_.optim.det_homeostat_max_step;
               bool any_nudged = false;
-              double max_alpha = -std::numeric_limits<double>::infinity();
+              double sum_alpha = 0.0;
+              std::vector<double> nudges(K, 0.0);
               for (std::size_t k = 0; k < K; ++k) {
                 const double u_k = (alpha[k] + diag.det_median_logdets[k]) - max_eff;
                 if (u_k < floor) {
-                  alpha[k] += std::min(max_step, rate * (floor - u_k));
+                  nudges[k] = std::min(max_step, rate * (floor - u_k));
+                  alpha[k] += nudges[k];
                   any_nudged = true;
                 }
-                if (alpha[k] > max_alpha) max_alpha = alpha[k];
+                sum_alpha += alpha[k];
               }
-              if (any_nudged && std::isfinite(max_alpha)) {
+              const double mean_alpha = sum_alpha / static_cast<double>(K);
+              if (any_nudged && std::isfinite(mean_alpha)) {
                 std::vector<T> h_alpha(K);
                 for (std::size_t k = 0; k < K; ++k) {
-                  h_alpha[k] = static_cast<T>(alpha[k] - max_alpha);
+                  h_alpha[k] = static_cast<T>(alpha[k] - mean_alpha);
                 }
                 FERMINET_CUDA_CHECK(cudaMemcpyAsync(
                     nf->d_params() + det_w_off, h_alpha.data(), K * sizeof(T),
                     cudaMemcpyHostToDevice, ctx_.stream()));
+
+                auto sync_anchor_homeostat = [&](T* d_anchor) {
+                  if (d_anchor == nullptr) return;
+                  std::vector<T> h_anc(K);
+                  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+                      h_anc.data(), d_anchor + det_w_off, K * sizeof(T),
+                      cudaMemcpyDeviceToHost, ctx_.stream()));
+                  ctx_.synchronize();
+                  double s_anc = 0.0;
+                  std::vector<double> anc_f64(K, 0.0);
+                  for (std::size_t k = 0; k < K; ++k) {
+                    anc_f64[k] = static_cast<double>(h_anc[k]) + nudges[k];
+                    s_anc += anc_f64[k];
+                  }
+                  const double m_anc = s_anc / static_cast<double>(K);
+                  if (std::isfinite(m_anc)) {
+                    for (std::size_t k = 0; k < K; ++k) {
+                      h_anc[k] = static_cast<T>(anc_f64[k] - m_anc);
+                    }
+                    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+                        d_anchor + det_w_off, h_anc.data(), K * sizeof(T),
+                        cudaMemcpyHostToDevice, ctx_.stream()));
+                  }
+                };
+                if (ekspring_) sync_anchor_homeostat(ekspring_->d_anchor_params());
+                else if (kspring_) sync_anchor_homeostat(kspring_->d_anchor_params());
+                else if (spring_) sync_anchor_homeostat(spring_->d_anchor_params());
+
+                if (ema_initialized_ && d_ema_params_.size() == P) {
+                  std::vector<double> h_ema_a(K);
+                  FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+                      h_ema_a.data(), d_ema_params_.data() + det_w_off, K * sizeof(double),
+                      cudaMemcpyDeviceToHost, ctx_.stream()));
+                  ctx_.synchronize();
+                  double s_ema = 0.0;
+                  for (std::size_t k = 0; k < K; ++k) s_ema += h_ema_a[k];
+                  const double m_ema = s_ema / static_cast<double>(K);
+                  if (std::isfinite(m_ema)) {
+                    for (std::size_t k = 0; k < K; ++k) h_ema_a[k] -= m_ema;
+                    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+                        d_ema_params_.data() + det_w_off, h_ema_a.data(), K * sizeof(double),
+                        cudaMemcpyHostToDevice, ctx_.stream()));
+                    ema_host_dirty_ = true;
+                  }
+                }
                 ctx_.synchronize();
+                nf->invalidate_eval_caches();
                 sampler_state_.invalidate_cache();
               }
             }

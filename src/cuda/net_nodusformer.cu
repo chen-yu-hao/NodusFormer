@@ -8396,8 +8396,11 @@ __global__ void update_det_log_weights_gauge_kernel(std::size_t K_det,
       if (pull_val <= 0.0 && floor_val < 0.0 && ak < floor_val) ak = floor_val;
       alpha_buf[k] = static_cast<T>(ak);
     }
-  } else if (vel_scale != nullptr && vel_scale[k] != 1.0) {
+  } else if ((mode == 2 || mode == -1) && vel_scale != nullptr && vel_scale[k] != 1.0) {
     alpha_buf[k] = static_cast<T>(static_cast<double>(alpha_buf[k]) * vel_scale[k]);
+  } else if (mode == -2 && vel_scale != nullptr && vel_scale[k] != 1.0) {
+    const double vs = vel_scale[k];
+    alpha_buf[k] = static_cast<T>(static_cast<double>(alpha_buf[k]) * vs * vs);
   }
 }
 
@@ -15548,9 +15551,21 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::compute_det_ga
     lbar[k] = acc / static_cast<double>(n - 2 * trim);
   }
 
-  double mbar = 0.0;
-  for (std::size_t k = 0; k < K; ++k) mbar += lbar[k];
-  mbar /= static_cast<double>(K);
+  std::vector<double> lbar_sorted = lbar;
+  std::sort(lbar_sorted.begin(), lbar_sorted.end());
+  const double mbar = (K % 2 == 1)
+                          ? lbar_sorted[K / 2]
+                          : 0.5 * (lbar_sorted[K / 2 - 1] + lbar_sorted[K / 2]);
+  std::vector<double> alpha_sorted(K);
+  for (std::size_t k = 0; k < K; ++k) alpha_sorted[k] = static_cast<double>(h_alpha[k]);
+  std::sort(alpha_sorted.begin(), alpha_sorted.end());
+  const double alpha_med = (K % 2 == 1)
+                               ? alpha_sorted[K / 2]
+                               : 0.5 * (alpha_sorted[K / 2 - 1] + alpha_sorted[K / 2]);
+  double eff_max = -std::numeric_limits<double>::infinity();
+  for (std::size_t k = 0; k < K; ++k) {
+    eff_max = std::max(eff_max, lbar[k] + static_cast<double>(h_alpha[k]));
+  }
 
   auto is_linear_pi_env = [](const net::EnvelopeSpec& es) -> bool {
     const auto knd = es.cfg.kind;
@@ -15572,16 +15587,34 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::compute_det_ga
     return plan;
   }
 
-  const double max_delta = static_cast<double>(ne) * std::log(2.0);
+  // Downward shrinking (`delta > 0`, `s_k < 1`) is unconditionally safe and allows a single
+  // recenter call to collapse large positive scale outliers to the median (`s_k >= 0.25`).
+  // Upward amplification (`delta < 0`, `s_k > 1`) in pure gauge mode (`floor == 0`, `!hold_alpha_zero`)
+  // is capped smoothly at `|log_s| <= 0.08` and skipped entirely for collapsed/dead dets
+  // (`raw_diff < -4.0` or `alpha < alpha_med - 5.0`), leaving them for `det_mitosis`.
+  const double max_delta_shrink = static_cast<double>(ne) * std::log(4.0);
+  const bool pure_gauge = (!hold_alpha_zero && floor == 0.0);
+  const double max_delta_grow =
+      pure_gauge ? (0.08 * static_cast<double>(ne)) : (static_cast<double>(ne) * std::log(2.0));
   plan.s_k.resize(K);
   plan.sqrt_s_k.resize(K);
   plan.cbrt_s_k.resize(K);
   plan.delta_k.resize(K);
   plan.alpha_new.resize(K);
   plan.alpha_vel_scale.assign(K, 1.0);
+  plan.live_mask.assign(K, 0u);
 
   for (std::size_t k = 0; k < K; ++k) {
-    const double delta = std::clamp(lbar[k] - mbar, -max_delta, max_delta);
+    if ((lbar[k] + static_cast<double>(h_alpha[k])) >= eff_max - 6.0) {
+      plan.live_mask[k] = 1u;
+    }
+    double raw_diff = lbar[k] - mbar;
+    if (pure_gauge && raw_diff < 0.0) {
+      if (raw_diff < -4.0 || static_cast<double>(h_alpha[k]) < alpha_med - 5.0) {
+        raw_diff = 0.0;
+      }
+    }
+    const double delta = std::clamp(raw_diff, -max_delta_grow, max_delta_shrink);
     plan.delta_k[k] = delta;
     const double log_s = -delta / static_cast<double>(ne);
     plan.s_k[k] = std::exp(log_s);
@@ -15597,14 +15630,27 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::compute_det_ga
     }
   } else {
     double amax = -std::numeric_limits<double>::infinity();
+    double amean_all = 0.0;
+    double amean_live = 0.0;
+    std::size_t n_live = 0;
     for (std::size_t k = 0; k < K; ++k) {
       const double ak = static_cast<double>(h_alpha[k]) + plan.delta_k[k];
       plan.alpha_new[k] = ak;
       if (ak > amax) amax = ak;
+      amean_all += ak;
+      if (plan.live_mask[k] != 0u) {
+        amean_live += ak;
+        ++n_live;
+      }
     }
-    plan.alpha_max_shift = amax;
+    amean_all /= static_cast<double>(K);
+    const double amean = (n_live > 0) ? (amean_live / static_cast<double>(n_live)) : amean_all;
+    // When `floor == 0.0` (pure gauge recentering), zero-mean center live `alpha` so dead dets
+    // cannot drag healthy weights upward; when `floor < 0.0`, anchor `max(alpha) = 0`.
+    const double shift = (floor < 0.0) ? amax : amean;
+    plan.alpha_max_shift = shift;
     for (std::size_t k = 0; k < K; ++k) {
-      plan.alpha_new[k] -= amax;
+      plan.alpha_new[k] -= shift;
     }
     if (floor < 0.0) {
       if (pull > 0.0) {
@@ -15651,6 +15697,20 @@ static void apply_det_gauge_impl(CudaContext& ctx,
   const std::size_t d_g = cfg.embed_dim;
   const std::size_t d_a = lay.many_body_dim;
 
+  std::vector<double> h_s_use = plan.s_k;
+  std::vector<double> h_sqrt_s_use = plan.sqrt_s_k;
+  std::vector<double> h_cbrt_s_use = plan.cbrt_s_k;
+  if (mode < 0) {
+    const double exp_p = (mode == -1) ? -1.0 : -2.0;
+    for (std::size_t k = 0; k < K; ++k) {
+      const double sk = (plan.s_k[k] > 0.0 && std::isfinite(plan.s_k[k])) ? plan.s_k[k] : 1.0;
+      h_s_use[k] = std::pow(sk, exp_p);
+      h_sqrt_s_use[k] = std::pow(plan.sqrt_s_k[k], exp_p);
+      h_cbrt_s_use[k] = std::pow(plan.cbrt_s_k[k], exp_p);
+    }
+  }
+  const bool skip_joint_kron = (mode == -3);
+
   DeviceArenaScope scope(ctx.arena());
   double* d_s = ctx.arena().alloc<double>(K);
   double* d_sqrt_s = ctx.arena().alloc<double>(K);
@@ -15659,11 +15719,11 @@ static void apply_det_gauge_impl(CudaContext& ctx,
   double* d_delta = ctx.arena().alloc<double>(K);
   double* d_vscale = ctx.arena().alloc<double>(K);
 
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_s, plan.s_k.data(), K * sizeof(double),
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_s, h_s_use.data(), K * sizeof(double),
                                       cudaMemcpyHostToDevice, ctx.stream()));
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_sqrt_s, plan.sqrt_s_k.data(), K * sizeof(double),
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_sqrt_s, h_sqrt_s_use.data(), K * sizeof(double),
                                       cudaMemcpyHostToDevice, ctx.stream()));
-  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_cbrt_s, plan.cbrt_s_k.data(), K * sizeof(double),
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_cbrt_s, h_cbrt_s_use.data(), K * sizeof(double),
                                       cudaMemcpyHostToDevice, ctx.stream()));
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_alpha, plan.alpha_new.data(), K * sizeof(double),
                                       cudaMemcpyHostToDevice, ctx.stream()));
@@ -15684,15 +15744,17 @@ static void apply_det_gauge_impl(CudaContext& ctx,
           <<<static_cast<unsigned int>((sz_pi1 + 255) / 256), 256, 0, ctx.stream()>>>(
               na, K, ne, d_sqrt_s, d_target_params + lay.env_1e_spec.channels[ch].off_pi);
     }
-    const auto& o1 = lay.orbital_1e[ch];
-    const std::size_t sz_w1 = d_g * K * ne;
-    scale_matrix_det_cols_kernel<BufT>
-        <<<static_cast<unsigned int>((sz_w1 + 255) / 256), 256, 0, ctx.stream()>>>(
-            d_g, K, ne, d_orb1e_sc, d_target_params + o1.off_w);
-    if (o1.has_bias) {
+    if (!skip_joint_kron) {
+      const auto& o1 = lay.orbital_1e[ch];
+      const std::size_t sz_w1 = d_g * K * ne;
       scale_matrix_det_cols_kernel<BufT>
-          <<<static_cast<unsigned int>((K * ne + 255) / 256), 256, 0, ctx.stream()>>>(
-              1, K, ne, d_orb1e_sc, d_target_params + o1.off_b);
+          <<<static_cast<unsigned int>((sz_w1 + 255) / 256), 256, 0, ctx.stream()>>>(
+              d_g, K, ne, d_orb1e_sc, d_target_params + o1.off_w);
+      if (o1.has_bias) {
+        scale_matrix_det_cols_kernel<BufT>
+            <<<static_cast<unsigned int>((K * ne + 255) / 256), 256, 0, ctx.stream()>>>(
+                1, K, ne, d_orb1e_sc, d_target_params + o1.off_b);
+      }
     }
     if (rank > 0) {
       if (plan.scale_env_lr) {
@@ -15702,7 +15764,7 @@ static void apply_det_gauge_impl(CudaContext& ctx,
             <<<static_cast<unsigned int>((sz_pir + 255) / 256), 256, 0, ctx.stream()>>>(
                 na, K, rank, d_env_lr_sc, d_target_params + lay.env_lr_spec.channels[ch].off_pi);
       }
-      if (plan.scale_lr_heads) {
+      if (plan.scale_lr_heads && !skip_joint_kron) {
         const auto& olr = lay.orbital_lr[ch];
         const std::size_t sz_wr = d_a * K * rank;
         scale_matrix_det_cols_kernel<BufT>
@@ -15726,6 +15788,9 @@ static void apply_det_gauge_impl(CudaContext& ctx,
                                           K * sizeof(BufT), cudaMemcpyDeviceToHost, ctx.stream()));
       ctx.synchronize();
       double amax = -std::numeric_limits<double>::infinity();
+      double amean_all = 0.0;
+      double amean_live = 0.0;
+      std::size_t n_live = 0;
       bool all_finite = true;
       for (std::size_t k = 0; k < K; ++k) {
         const double ak = static_cast<double>(h_alpha_ema[k]) + plan.delta_k[k];
@@ -15735,9 +15800,20 @@ static void apply_det_gauge_impl(CudaContext& ctx,
         }
         alpha_ema_new[k] = ak;
         if (ak > amax) amax = ak;
+        amean_all += ak;
+        if (k < plan.live_mask.size() && plan.live_mask[k] != 0u) {
+          amean_live += ak;
+          ++n_live;
+        }
       }
       if (all_finite && std::isfinite(amax)) {
-        for (std::size_t k = 0; k < K; ++k) alpha_ema_new[k] -= amax;
+        amean_all /= static_cast<double>(K);
+        const double amean =
+            (n_live > 0) ? (amean_live / static_cast<double>(n_live)) : amean_all;
+        // Match `mode == 0` gauge convention: zero-mean center live `alpha` when `floor == 0.0`
+        // (preserving exact `alpha - alpha_anchor` and EMA gauge parity); max-anchor when `floor < 0.0`.
+        const double shift = (plan.floor < 0.0) ? amax : amean;
+        for (std::size_t k = 0; k < K; ++k) alpha_ema_new[k] -= shift;
         if (plan.floor < 0.0) {
           if (plan.pull > 0.0) {
             double amax2 = -std::numeric_limits<double>::infinity();
@@ -15776,6 +15852,12 @@ static void apply_det_gauge_impl(CudaContext& ctx,
 }
 
 template <typename T>
+void GpuNodusFormer<T>::invalidate_eval_caches() noexcept {
+  tape_.batch = 0;
+  nf_se::evict_se_cache_for_params<T>(d_params_.data());
+}
+
+template <typename T>
 void GpuNodusFormer<T>::apply_det_gauge_to_buffer(CudaContext& ctx,
                                                   T* d_target_params,
                                                   const GaugeTransformPlan& plan,
@@ -15795,6 +15877,7 @@ void GpuNodusFormer<T>::apply_det_gauge_to_buffer(CudaContext& ctx,
   p.delta_k = plan.delta_k;
   p.alpha_new = plan.alpha_new;
   p.alpha_vel_scale = plan.alpha_vel_scale;
+  p.live_mask = plan.live_mask;
   apply_det_gauge_impl<T>(ctx, sys_, cfg_, lay_, d_target_params, p, mode);
 }
 
@@ -15818,6 +15901,7 @@ void GpuNodusFormer<T>::apply_det_gauge_to_buffer_f64(CudaContext& ctx,
   p.delta_k = plan.delta_k;
   p.alpha_new = plan.alpha_new;
   p.alpha_vel_scale = plan.alpha_vel_scale;
+  p.live_mask = plan.live_mask;
   apply_det_gauge_impl<double>(ctx, sys_, cfg_, lay_, d_target_params, p, mode);
 }
 
@@ -15840,8 +15924,77 @@ typename GpuNodusFormer<T>::GaugeTransformPlan GpuNodusFormer<T>::recenter_det_g
             B_ld, K_ld, d_delta, last_raw_logdets_.data());
     ctx.synchronize();
   }
-  tape_.batch = 0;
-  nf_se::evict_se_cache_for_params<T>(d_params_.data());
+  invalidate_eval_caches();
+  return plan;
+}
+
+template <typename T>
+void GpuNodusFormer<T>::apply_det_mitosis_to_buffer(CudaContext& ctx,
+                                                    T* d_target_params,
+                                                    const DetMitosisPlan& plan,
+                                                    int mode) const {
+  if (!plan.applied || d_target_params == nullptr || num_params_ == 0 ||
+      lay_.num_states != 1 || !lay_.has_det_weights) {
+    return;
+  }
+  std::vector<T> h_buf(num_params_);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_buf.data(), d_target_params, num_params_ * sizeof(T),
+                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+  if constexpr (std::is_same_v<T, double>) {
+    net::NodusFormerWavefunction::apply_det_mitosis_f64(
+        sys_, cfg_, lay_, blocks_, h_buf.data(), plan, mode);
+  } else {
+    net::NodusFormerWavefunction::apply_det_mitosis_f32(
+        sys_, cfg_, lay_, blocks_, h_buf.data(), plan, mode);
+  }
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_target_params, h_buf.data(), num_params_ * sizeof(T),
+                                      cudaMemcpyHostToDevice, ctx.stream()));
+  ctx.synchronize();
+}
+
+template <typename T>
+void GpuNodusFormer<T>::apply_det_mitosis_to_buffer_f64(CudaContext& ctx,
+                                                        double* d_target_params,
+                                                        const DetMitosisPlan& plan,
+                                                        int mode) const {
+  if (!plan.applied || d_target_params == nullptr || num_params_ == 0 ||
+      lay_.num_states != 1 || !lay_.has_det_weights) {
+    return;
+  }
+  std::vector<double> h_buf(num_params_);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_buf.data(), d_target_params, num_params_ * sizeof(double),
+                                      cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+  net::NodusFormerWavefunction::apply_det_mitosis_f64(
+      sys_, cfg_, lay_, blocks_, h_buf.data(), plan, mode);
+  FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_target_params, h_buf.data(), num_params_ * sizeof(double),
+                                      cudaMemcpyHostToDevice, ctx.stream()));
+  ctx.synchronize();
+}
+
+template <typename T>
+typename GpuNodusFormer<T>::DetMitosisPlan GpuNodusFormer<T>::mitosis_dead_dets(
+    CudaContext& ctx,
+    double min_prob,
+    double noise_scale,
+    int max_per_event,
+    std::uint64_t rng_seed) {
+  DetMitosisPlan plan;
+  const std::size_t K = cfg_.determinants;
+  if (lay_.num_states != 1 || !lay_.has_det_weights || K < 2) return plan;
+  const auto diag = det_diagnostics(ctx);
+  if (diag.num_walkers == 0 || diag.det_mean_probs.size() != K) return plan;
+  plan = net::NodusFormerWavefunction::plan_det_mitosis(
+      diag.det_mean_probs, min_prob, noise_scale, max_per_event, rng_seed);
+  if (!plan.applied) return plan;
+
+  apply_det_mitosis_to_buffer(ctx, d_params_.data(), plan, /*mode=*/0);
+
+  // Clear stale pre-mitosis determinant diagnostic cache rather than copying unperturbed
+  // parent logdets into perturbed parent/child slots.
+  last_raw_logdets_batch_ = 0;
+  invalidate_eval_caches();
   return plan;
 }
 

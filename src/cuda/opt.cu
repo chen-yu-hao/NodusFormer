@@ -12389,7 +12389,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_from_subsample(
     curv_.update_ema(ctx, kfac_inputs, cfg_.cov_ema_decay);
   }
   bool eig_refreshed = false;
-  if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
+  if ((!skip_eigen_refresh || eig_missing) && (eig_missing || cfg_.should_update_eig(t))) {
     curv_.update_eigenbases(ctx);
     curv_.extract_kfac_diag(ctx, d_kfac_diag_.data());
     eig_refreshed = true;
@@ -15692,7 +15692,7 @@ ferminet::opt::OptimizerStepStats GpuEkSpringOptimizer<T>::step_progressive_adam
              (eig_missing || cfg_.should_update_cov(t))) {
     curv_.update_ema(ctx, kfac_inputs, cfg_.cov_ema_decay);
   }
-  if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
+  if ((!skip_eigen_refresh || eig_missing) && (eig_missing || cfg_.should_update_eig(t))) {
     curv_.update_eigenbases(ctx);
     curv_.extract_kfac_diag(ctx, d_kfac_diag_.data());
     flush_history();
@@ -16477,6 +16477,193 @@ double compute_ps_clip_energy_weights_gpu(CudaContext& ctx,
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_weights_out, h_w.data(), B * sizeof(T),
                                       cudaMemcpyHostToDevice, ctx.stream()));
   return ps.ess_ratio;
+}
+
+namespace {
+
+__global__ void scale_f64_span_kernel(double* __restrict__ buf,
+                                      std::size_t count,
+                                      double scale) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    buf[idx] *= scale;
+  }
+}
+
+__global__ void diag_det_cols_scale_f64_kernel(std::size_t rows,
+                                               std::size_t K_det,
+                                               std::size_t cols_per_det,
+                                               const double* __restrict__ det_scales,
+                                               double* __restrict__ diag_buf) {
+  const std::size_t cols = K_det * cols_per_det;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= rows * cols) return;
+  const std::size_t col = idx % cols;
+  const std::size_t k = col / cols_per_det;
+  diag_buf[idx] *= det_scales[k];
+}
+
+__global__ void kron_g_trace_ratio_kernel(const double* __restrict__ g_mat,
+                                          std::size_t dg,
+                                          std::size_t cols_per_det,
+                                          const double* __restrict__ det_inv_c,
+                                          double* __restrict__ tr_out2) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= dg) return;
+  const double g_ii = g_mat[i * dg + i];
+  if (isfinite(g_ii) && g_ii > 0.0) {
+    const double d = det_inv_c[i / cols_per_det];
+    atomicAdd(&tr_out2[0], g_ii);
+    atomicAdd(&tr_out2[1], g_ii * d * d);
+  }
+}
+
+__global__ void kron_g_congruent_scale_kernel(double* __restrict__ g_mat,
+                                              std::size_t dg,
+                                              std::size_t cols_per_det,
+                                              const double* __restrict__ det_inv_c) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= dg * dg) return;
+  const std::size_t i = idx / dg;
+  const std::size_t j = idx % dg;
+  g_mat[idx] *= det_inv_c[i / cols_per_det] * det_inv_c[j / cols_per_det];
+}
+
+}  // namespace
+
+void scale_f64_span_cuda(CudaContext& ctx, double* d_buf, std::size_t count, double scale) {
+  if (d_buf == nullptr || count == 0 || scale == 1.0) return;
+  scale_f64_span_kernel<<<static_cast<unsigned int>((count + kBlockThreads - 1) / kBlockThreads),
+                          kBlockThreads, 0, ctx.stream()>>>(d_buf, count, scale);
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::rescale_diag_block_det_cols(CudaContext& ctx,
+                                                      std::size_t block_idx,
+                                                      std::size_t rows,
+                                                      std::size_t K,
+                                                      std::size_t cols_per_det,
+                                                      const double* h_det_inv_c2) {
+  if (!initialized_ || block_idx >= states_.size() || rows == 0 || K == 0 ||
+      cols_per_det == 0 || h_det_inv_c2 == nullptr) {
+    return;
+  }
+  BlockStateGpu& st = states_[block_idx];
+  const std::size_t total = rows * K * cols_per_det;
+  if (st.d_ema_diag.size() != total) return;
+  DeviceArenaScope scope(ctx.arena());
+  double* d_sc = ctx.arena().alloc<double>(K);
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(d_sc, h_det_inv_c2, K * sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
+  diag_det_cols_scale_f64_kernel
+      <<<static_cast<unsigned int>((total + kBlockThreads - 1) / kBlockThreads), kBlockThreads, 0,
+         ctx.stream()>>>(rows, K, cols_per_det, d_sc, st.d_ema_diag.data());
+  inverses_ready_ = false;
+}
+
+template <typename T>
+double GpuKfacOptimizer<T>::rescale_kron_g_det_cols(CudaContext& ctx,
+                                                    std::size_t block_idx,
+                                                    std::size_t K,
+                                                    std::size_t cols_per_det,
+                                                    const double* h_det_inv_c) {
+  if (!initialized_ || block_idx >= states_.size() || K == 0 || cols_per_det == 0 ||
+      h_det_inv_c == nullptr) {
+    return 1.0;
+  }
+  BlockStateGpu& st = states_[block_idx];
+  if (st.kron.empty()) return 1.0;
+  SubKroneckerGpu& sk = st.kron[0];
+  const std::size_t dg = K * cols_per_det;
+  if (sk.d_g != dg || sk.d_ema_g.size() < dg * dg) return 1.0;
+
+  DeviceArenaScope scope(ctx.arena());
+  double* d_inv_c = ctx.arena().alloc<double>(K);
+  double* d_tr = ctx.arena().alloc<double>(2);
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(d_inv_c, h_det_inv_c, K * sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
+  FERMINET_CUDA_CHECK(cudaMemsetAsync(d_tr, 0, 2 * sizeof(double), ctx.stream()));
+  kron_g_trace_ratio_kernel
+      <<<static_cast<unsigned int>((dg + kBlockThreads - 1) / kBlockThreads), kBlockThreads, 0,
+         ctx.stream()>>>(sk.d_ema_g.data(), dg, cols_per_det, d_inv_c, d_tr);
+  const std::size_t total = dg * dg;
+  kron_g_congruent_scale_kernel
+      <<<static_cast<unsigned int>((total + kBlockThreads - 1) / kBlockThreads), kBlockThreads, 0,
+         ctx.stream()>>>(sk.d_ema_g.data(), dg, cols_per_det, d_inv_c);
+  double h_tr[2] = {0.0, 0.0};
+  FERMINET_CUDA_CHECK(
+      cudaMemcpyAsync(h_tr, d_tr, 2 * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+  ctx.synchronize();
+  inverses_ready_ = false;
+  eigenbases_ready_ = false;
+  if (h_tr[0] > 1.0e-300) {
+    const double ratio = h_tr[1] / h_tr[0];
+    if (std::isfinite(ratio) && ratio > 0.0) return ratio;
+  }
+  return 1.0;
+}
+
+template <typename T>
+void GpuKfacOptimizer<T>::rescale_kron_block_scalars(CudaContext& ctx,
+                                                     std::size_t block_idx,
+                                                     double scale_a,
+                                                     double scale_g) {
+  if (!initialized_ || block_idx >= states_.size()) return;
+  BlockStateGpu& st = states_[block_idx];
+  if (st.kron.empty()) return;
+  SubKroneckerGpu& sk = st.kron[0];
+  if (sk.d_a > 0 && sk.d_ema_a.size() >= sk.d_a * sk.d_a && scale_a != 1.0) {
+    scale_f64_span_cuda(ctx, sk.d_ema_a.data(), sk.d_a * sk.d_a, scale_a);
+    inverses_ready_ = false;
+    eigenbases_ready_ = false;
+  }
+  if (sk.d_g > 0 && sk.d_ema_g.size() >= sk.d_g * sk.d_g && scale_g != 1.0) {
+    scale_f64_span_cuda(ctx, sk.d_ema_g.data(), sk.d_g * sk.d_g, scale_g);
+    inverses_ready_ = false;
+    eigenbases_ready_ = false;
+  }
+}
+
+template <typename T>
+std::vector<double> GpuKfacOptimizer<T>::download_block_ema_diag(CudaContext& ctx,
+                                                                 std::size_t block_idx) const {
+  if (!initialized_ || block_idx >= states_.size()) return {};
+  const auto& buf = states_[block_idx].d_ema_diag;
+  if (buf.empty()) return {};
+  std::vector<double> out(buf.size());
+  buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
+}
+
+template <typename T>
+std::vector<double> GpuKfacOptimizer<T>::download_block_ema_a(CudaContext& ctx,
+                                                              std::size_t block_idx,
+                                                              std::size_t sub_idx) const {
+  if (!initialized_ || block_idx >= states_.size() || sub_idx >= states_[block_idx].kron.size()) {
+    return {};
+  }
+  const auto& buf = states_[block_idx].kron[sub_idx].d_ema_a;
+  if (buf.empty()) return {};
+  std::vector<double> out(buf.size());
+  buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
+}
+
+template <typename T>
+std::vector<double> GpuKfacOptimizer<T>::download_block_ema_g(CudaContext& ctx,
+                                                              std::size_t block_idx,
+                                                              std::size_t sub_idx) const {
+  if (!initialized_ || block_idx >= states_.size() || sub_idx >= states_[block_idx].kron.size()) {
+    return {};
+  }
+  const auto& buf = states_[block_idx].kron[sub_idx].d_ema_g;
+  if (buf.empty()) return {};
+  std::vector<double> out(buf.size());
+  buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
 }
 
 // =============================================================================

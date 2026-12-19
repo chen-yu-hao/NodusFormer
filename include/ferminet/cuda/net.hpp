@@ -494,6 +494,8 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
 
   using DetDiagnostics = GpuDetDiagnostics;
 
+  const net::NodusFormerWavefunction::Layout& layout() const noexcept { return lay_; }
+
   struct GaugeTransformPlan {
     bool applied = false;
     bool scale_env_1e = false;
@@ -509,16 +511,24 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
     std::vector<double> delta_k;
     std::vector<double> alpha_new;
     std::vector<double> alpha_vel_scale;
+    std::vector<std::uint8_t> live_mask;
   };
 
   DetDiagnostics det_diagnostics(CudaContext& ctx) const;
+
+  void invalidate_eval_caches() noexcept;
 
   GaugeTransformPlan compute_det_gauge_plan(CudaContext& ctx,
                                             double floor = 0.0,
                                             bool hold_alpha_zero = false,
                                             double pull = 0.0) const;
 
-  /// `mode`: `0` = primary params (set `alpha_new`), `1` = EMA params (shift `alpha += delta - max`), `2` = velocity.
+  /// `mode`: `0`  = primary params (`* c_b`, set `alpha_new`),
+  ///         `1`  = EMA / anchor params (`* c_b`, `alpha += delta - shift` with `mode=0` live-mean/max parity),
+  ///         `2`  = contravariant velocity / step moment (`* c_b`, `alpha *= alpha_vel_scale`),
+  ///         `-1` = covariant gradient 1-form (`* c_b^{-1}`, `alpha *= alpha_vel_scale`),
+  ///         `-2` = covariant parameter-space 2nd moment / diagonal Fisher (`* c_b^{-2}`, `alpha *= alpha_vel_scale^2`),
+  ///         `-3` = EKFAC eigenbasis diagonal EMA (`* c_b^{-2}` on per-det `Diagonal` / scalar-per-det blocks only).
   void apply_det_gauge_to_buffer(CudaContext& ctx,
                                  T* d_target_params,
                                  const GaugeTransformPlan& plan,
@@ -533,6 +543,27 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
                                         double floor = 0.0,
                                         bool hold_alpha_zero = false,
                                         double pull = 0.0);
+
+  using DetMitosisPlan = net::NodusFormerWavefunction::DetMitosisPlan;
+
+  /// Apply a `DetMitosisPlan` to any device parameter / EMA / velocity buffer (`mode`: 0=params, 1=EMA, 2=vel).
+  void apply_det_mitosis_to_buffer(CudaContext& ctx,
+                                   T* d_target_params,
+                                   const DetMitosisPlan& plan,
+                                   int mode = 0) const;
+
+  void apply_det_mitosis_to_buffer_f64(CudaContext& ctx,
+                                       double* d_target_params,
+                                       const DetMitosisPlan& plan,
+                                       int mode = 1) const;
+
+  /// Inspect `det_diagnostics(ctx)` and revive dead determinants (`p_k < min_prob`) by exact
+  /// O(eps^2) antithetic parent splitting on `d_params_`.
+  DetMitosisPlan mitosis_dead_dets(CudaContext& ctx,
+                                   double min_prob = 2.0e-3,
+                                   double noise_scale = 0.02,
+                                   int max_per_event = 2,
+                                   std::uint64_t rng_seed = 0);
 
   struct CheckpointStats {
     std::size_t reused_walkers = 0;

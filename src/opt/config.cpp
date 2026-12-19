@@ -854,6 +854,27 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     throw std::invalid_argument(
         "optim.det_homeostat_floor < 0 requires network.nodusformer.use_det_weights=true");
   }
+  if (optim.det_mitosis_every < 0) {
+    throw std::invalid_argument("optim.det_mitosis_every must be >= 0");
+  }
+  if (!std::isfinite(optim.det_mitosis_min_prob) || optim.det_mitosis_min_prob <= 0.0 ||
+      optim.det_mitosis_min_prob >= 1.0) {
+    throw std::invalid_argument("optim.det_mitosis_min_prob must be finite and in (0.0, 1.0)");
+  }
+  if (!std::isfinite(optim.det_mitosis_noise) || optim.det_mitosis_noise < 0.0) {
+    throw std::invalid_argument("optim.det_mitosis_noise must be finite and >= 0.0");
+  }
+  if (optim.det_mitosis_max_per_event < 1) {
+    throw std::invalid_argument("optim.det_mitosis_max_per_event must be >= 1");
+  }
+  if (optim.det_mitosis_stop_step < 0) {
+    throw std::invalid_argument("optim.det_mitosis_stop_step must be >= 0");
+  }
+  if (optim.det_mitosis_every > 0 && is_nodusformer_cfg &&
+      !network.nodusformer.use_det_weights) {
+    throw std::invalid_argument(
+        "optim.det_mitosis_every > 0 requires network.nodusformer.use_det_weights=true");
+  }
   {
     const auto& ek = optim.ekspring;
     if (!std::isfinite(ek.damping.damping_max) || ek.damping.damping_max <= 0.0 ||
@@ -1032,6 +1053,21 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     }
     if (!std::isfinite(rc.ring_vram_budget_gib) || rc.ring_vram_budget_gib < 0.0) {
       throw std::invalid_argument("optim.res.ring_vram_budget_gib must be finite and >= 0");
+    }
+    if (!std::isfinite(rc.envelope_pi_damping_mult) || rc.envelope_pi_damping_mult <= 0.0) {
+      throw std::invalid_argument("optim.res.envelope_pi_damping_mult must be finite and > 0");
+    }
+    if (!std::isfinite(rc.envelope_sigma_damping_mult) || rc.envelope_sigma_damping_mult <= 0.0) {
+      throw std::invalid_argument("optim.res.envelope_sigma_damping_mult must be finite and > 0");
+    }
+    if (!std::isfinite(rc.det_weights_damping_mult) || rc.det_weights_damping_mult <= 0.0) {
+      throw std::invalid_argument("optim.res.det_weights_damping_mult must be finite and > 0");
+    }
+    if (!std::isfinite(rc.lowrank_v_damping_mult) || rc.lowrank_v_damping_mult <= 0.0) {
+      throw std::invalid_argument("optim.res.lowrank_v_damping_mult must be finite and > 0");
+    }
+    if (!std::isfinite(rc.det_weights_wd) || rc.det_weights_wd < 0.0) {
+      throw std::invalid_argument("optim.res.det_weights_wd must be finite and >= 0");
     }
     if (optim.optimizer == "res" && rc.ring_slots > 1 && optim.round2.history_len > 0) {
       throw std::invalid_argument(
@@ -2119,6 +2155,11 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.det_homeostat_rate") cfg.optim.det_homeostat_rate = as_dbl();
   else if (key == "optim.det_homeostat_max_step") cfg.optim.det_homeostat_max_step = as_dbl();
   else if (key == "optim.det_homeostat_stop_step") cfg.optim.det_homeostat_stop_step = as_i64();
+  else if (key == "optim.det_mitosis_every") cfg.optim.det_mitosis_every = as_int();
+  else if (key == "optim.det_mitosis_min_prob") cfg.optim.det_mitosis_min_prob = as_dbl();
+  else if (key == "optim.det_mitosis_noise") cfg.optim.det_mitosis_noise = as_dbl();
+  else if (key == "optim.det_mitosis_max_per_event") cfg.optim.det_mitosis_max_per_event = as_int();
+  else if (key == "optim.det_mitosis_stop_step") cfg.optim.det_mitosis_stop_step = as_i64();
   else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
   else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
   else if (key == "optim.lr.delay") cfg.optim.lr.delay = as_dbl();
@@ -2310,6 +2351,12 @@ void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::s
   else if (key == "optim.res.ring_geodesic_sigma_fs") cfg.optim.res.ring_geodesic_sigma_fs = as_dbl();
   else if (key == "optim.res.ring_reset_fs_norm") cfg.optim.res.ring_reset_fs_norm = as_dbl();
   else if (key == "optim.res.ring_vram_budget_gib") cfg.optim.res.ring_vram_budget_gib = as_dbl();
+  else if (key == "optim.res.diag_raw_ekfac") cfg.optim.res.diag_raw_ekfac = as_bool();
+  else if (key == "optim.res.envelope_pi_damping_mult") cfg.optim.res.envelope_pi_damping_mult = as_dbl();
+  else if (key == "optim.res.envelope_sigma_damping_mult") cfg.optim.res.envelope_sigma_damping_mult = as_dbl();
+  else if (key == "optim.res.det_weights_damping_mult") cfg.optim.res.det_weights_damping_mult = as_dbl();
+  else if (key == "optim.res.lowrank_v_damping_mult") cfg.optim.res.lowrank_v_damping_mult = as_dbl();
+  else if (key == "optim.res.det_weights_wd") cfg.optim.res.det_weights_wd = as_dbl();
   else if (key == "optim.adam_ekspring.b1") cfg.optim.adam_ekspring.b1 = as_dbl();
   else if (key == "optim.adam_ekspring.b2") cfg.optim.adam_ekspring.b2 = as_dbl();
   else if (key == "optim.adam_ekspring.eps_rel") cfg.optim.adam_ekspring.eps_rel = as_dbl();
@@ -2927,7 +2974,12 @@ std::string FermiNetConfig::to_json() const {
     << ", \"det_homeostat_floor\": " << optim.det_homeostat_floor
     << ", \"det_homeostat_rate\": " << optim.det_homeostat_rate
     << ", \"det_homeostat_max_step\": " << optim.det_homeostat_max_step
-    << ", \"det_homeostat_stop_step\": " << optim.det_homeostat_stop_step << ",\n";
+    << ", \"det_homeostat_stop_step\": " << optim.det_homeostat_stop_step
+    << ", \"det_mitosis_every\": " << optim.det_mitosis_every
+    << ", \"det_mitosis_min_prob\": " << optim.det_mitosis_min_prob
+    << ", \"det_mitosis_noise\": " << optim.det_mitosis_noise
+    << ", \"det_mitosis_max_per_event\": " << optim.det_mitosis_max_per_event
+    << ", \"det_mitosis_stop_step\": " << optim.det_mitosis_stop_step << ",\n";
   o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
     << ", \"delay\": " << optim.lr.delay << "},\n";
   o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg
@@ -3090,7 +3142,13 @@ std::string FermiNetConfig::to_json() const {
     << ", \"ring_vram_budget_gib\": " << optim.res.ring_vram_budget_gib
     << ", \"weight_decay\": " << optim.res.weight_decay
     << ", \"weight_decay_mode\": " << json_escape(wd_mode_str(optim.res.weight_decay_mode))
-    << ", \"mean_score_weight\": " << optim.res.mean_score_weight << "},\n";
+    << ", \"mean_score_weight\": " << optim.res.mean_score_weight
+    << ", \"diag_raw_ekfac\": " << (optim.res.diag_raw_ekfac ? "true" : "false")
+    << ", \"envelope_pi_damping_mult\": " << optim.res.envelope_pi_damping_mult
+    << ", \"envelope_sigma_damping_mult\": " << optim.res.envelope_sigma_damping_mult
+    << ", \"det_weights_damping_mult\": " << optim.res.det_weights_damping_mult
+    << ", \"lowrank_v_damping_mult\": " << optim.res.lowrank_v_damping_mult
+    << ", \"det_weights_wd\": " << optim.res.det_weights_wd << "},\n";
   o << "    \"adam_ekspring\": {\"b1\": " << optim.adam_ekspring.b1
     << ", \"b2\": " << optim.adam_ekspring.b2
     << ", \"eps_rel\": " << optim.adam_ekspring.eps_rel

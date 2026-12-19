@@ -215,6 +215,9 @@ class GpuTrainer {
   const opt::SecondOrderState* second_order_state() const noexcept {
     return second_order_ ? &second_order_->state() : nullptr;
   }
+  const opt::GpuEkSpringOptimizer<T>* ekspring_optimizer() const noexcept {
+    return ekspring_.get();
+  }
   const ferminet::opt::LifecycleController& lifecycle_controller() const noexcept {
     return lifecycle_ctrl_;
   }

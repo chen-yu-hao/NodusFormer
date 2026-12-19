@@ -1095,7 +1095,7 @@ OptimizerStepStats EkSpringOptimizer::step_from_subsample(
     estimator_.finalize_batch_and_update_ema(full_batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
   bool eig_refreshed = false;
-  if (!skip_eigen_refresh && (eig_missing || cfg_.should_update_eig(t))) {
+  if ((!skip_eigen_refresh || eig_missing) && (eig_missing || cfg_.should_update_eig(t))) {
     estimator_.update_eigenbases();
     estimator_.extract_kfac_diag(state_.kfac_diag.data());
     eig_refreshed = true;

@@ -1371,6 +1371,164 @@ void test_gpu_e2e_lifecycle(int gpu_id) {
     CHECK(tr.lifecycle_controller().total_steps() == 200 && tr.lifecycle_phase_name() != "POLISH",
           "chunked run(10) preserves explicit optim.iterations=200 horizon without premature POLISH");
   }
+
+  // 4f. End-to-end RES(H=4) + NodusFormer `recenter_det_gauge` (`<= 0.08` pure-gauge ring flush,
+  //     `mode=1` EMA/anchor centering parity, `c_b^{-2}` curvature transport) & `det_mitosis`:
+  {
+    std::printf("[lifecycle-4f] RES + NodusFormer gauge(<=0.08 ring flush, mode=1, c_b^-2) & mitosis...\n");
+    auto cfg = fopt::presets::make_atom("Li");
+    cfg.batch_size = 32;
+    cfg.pretrain.iterations = 0;
+    cfg.mcmc.burn_in = 2;
+    cfg.mcmc.steps = 2;
+    cfg.network.network_type = "nodusformer";
+    cfg.network.full_det = true;
+    cfg.network.determinants = 4;
+    auto& nf_cfg = cfg.network.nodusformer;
+    nf_cfg.num_layers = 2;
+    nf_cfg.embed_dim = 16;
+    nf_cfg.num_heads = 2;
+    nf_cfg.heads_dim = 8;
+    nf_cfg.qk_dim = 8;
+    nf_cfg.mlp_hidden_dims = {16};
+    nf_cfg.dense_steps = std::vector<int>{1};
+    nf_cfg.lowrank_rank = 4;
+    nf_cfg.use_det_weights = true;
+
+    fopt::presets::apply_res_preset(cfg, /*ring_slots=*/4, /*subsample_size=*/16, /*rnc_order=*/2,
+                                    /*ck_ekfac=*/true);
+    cfg.optim.res.damping.mode = fopt::DampingMode::Fixed;
+    cfg.optim.res.weight_decay = 1.0e-4;
+    cfg.optim.res.weight_decay_mode = fopt::WeightDecayMode::NullspaceAnchor;
+    cfg.optim.ema_decay = 0.9;
+    cfg.optim.ema_start_step = 0;
+    cfg.optim.det_gauge_recenter_every = 4;  // Fires at step t_+1 == 4 (`t_ == 3`)
+    cfg.optim.det_log_weight_floor = 0.0;
+    cfg.optim.det_mitosis_every = 0;
+    cfg.sync_subconfigs();
+    cfg.validate();
+
+    GpuTrainerOptions gopts;
+    gopts.device_id = gpu_id;
+    gopts.precision = CudaPrecision::kFp64;
+    gopts.seed = 20261219ULL;
+    gopts.verbose = false;
+    gopts.write_outputs = false;
+
+    GpuTrainer<double> tr(cfg, gopts);
+    tr.initialize();
+    tr.burn_in(2);
+
+    // Run 3 steps (`t_ = 0, 1, 2`) so RES populates `ring_count() >= 2`, `ema_params`, and curvature:
+    for (int s = 0; s < 3; ++s) {
+      const auto st = tr.step();
+      CHECK(st.finite, "pre-gauge RES step finite");
+    }
+    const auto* ek = tr.ekspring_optimizer();
+    CHECK(ek != nullptr && ek->ring_count() >= 1 && ek->curvature().eigenbases_ready(),
+          "RES ring populated (>=1 slot) and eigenbases ready before gauge step");
+
+    // Gently shrink det 0 by 0.97x (`delta_0 < 0` => pure-gauge upward move `0 < log_s <= 0.08`,
+    // strictly inside the old `<= 0.10` ring-flush deadzone!) before step 4 (`t_+1 == 4`):
+    auto params = tr.download_params();
+    const auto* gnf = dynamic_cast<const GpuNodusFormer<double>*>(&tr.gpu_wavefunction());
+    CHECK(gnf != nullptr, "gpu_wavefunction is GpuNodusFormer<double>");
+    if (gnf != nullptr) {
+      const auto& lay = gnf->layout();
+      const std::size_t K = 4;
+      const std::size_t ne = tr.system().num_electrons();
+      const std::size_t R = 4;
+      for (const auto& ec : lay.env_1e_spec.channels) {
+        for (std::size_t a = 0; a < lay.env_1e_spec.natoms; ++a) {
+          for (std::size_t m = 0; m < ne; ++m) {
+            params[ec.off_pi + a * (K * ne) + 0 * ne + m] *= std::sqrt(0.95);
+          }
+        }
+      }
+      for (const auto& o1 : lay.orbital_1e) {
+        for (std::size_t r = 0; r < 16; ++r) {
+          for (std::size_t m = 0; m < ne; ++m) {
+            params[o1.off_w + r * (K * ne) + 0 * ne + m] *= std::sqrt(0.95);
+          }
+        }
+      }
+      for (const auto& ec : lay.env_lr_spec.channels) {
+        for (std::size_t a = 0; a < lay.env_lr_spec.natoms; ++a) {
+          for (std::size_t m = 0; m < R; ++m) {
+            params[ec.off_pi + a * (K * R) + 0 * R + m] *= std::cbrt(0.95);
+          }
+        }
+      }
+      for (const auto& olr : lay.orbital_lr) {
+        for (std::size_t r = 0; r < lay.many_body_dim; ++r) {
+          for (std::size_t m = 0; m < R; ++m) {
+            params[olr.off_w + r * (K * R) + 0 * R + m] *= std::cbrt(0.95);
+          }
+        }
+      }
+      for (std::size_t j = 0; j < R * ne; ++j) {
+        params[lay.off_lowrank_v + 0 * (R * ne) + j] *= std::cbrt(0.95);
+      }
+      tr.upload_params(params.data(), params.size());
+    }
+
+    // Step 4 (`t_+1 == 4`) triggers `recenter_det_gauge` with `max_log_s <= 0.08`:
+    const auto st4 = tr.step();
+    CHECK(st4.finite, "gauge-recenter RES step 4 finite");
+    CHECK(ek->ring_count() == 0,
+          "RES ring flushed on pure-gauge move with 0 < max_log_s <= 0.08 (deadzone fixed)");
+    CHECK(!ek->curvature().eigenbases_ready(),
+          "Kronecker eigenbases invalidated on pure-gauge recenter for next-step refresh");
+
+    if (gnf != nullptr) {
+      const std::size_t off_a = gnf->layout().off_det_log_weights;
+      const auto p_after = tr.download_params();
+      const auto& ema_after = tr.ema_params();
+      const auto ek_st = ek->download_state(tr.context());
+      double mean_p_a = 0.0, mean_ema_a = 0.0, mean_anc_a = 0.0;
+      for (std::size_t k = 0; k < 4; ++k) {
+        mean_p_a += p_after[off_a + k];
+        mean_ema_a += ema_after[off_a + k];
+        mean_anc_a += ek_st.anchor_params[off_a + k];
+      }
+      CHECK(std::abs(mean_p_a / 4.0) < 1.0e-12 &&
+            std::abs(mean_ema_a / 4.0) < 1.0e-12 &&
+            std::abs(mean_anc_a / 4.0) < 1.0e-12,
+            "d_params, d_ema_params, and d_anchor_params all stay zero-mean centered in pure gauge");
+    }
+
+    // Now test RES + `det_mitosis_every = 2` reviving a dead determinant (`alpha_3 = -50`):
+    auto mcfg = cfg;
+    mcfg.optim.det_gauge_recenter_every = 0;
+    mcfg.optim.det_mitosis_every = 2;
+    mcfg.optim.det_mitosis_min_prob = 0.005;
+    mcfg.optim.det_mitosis_noise = 0.02;
+    mcfg.sync_subconfigs();
+    GpuTrainer<double> tr_m(mcfg, gopts);
+    tr_m.initialize();
+    tr_m.burn_in(2);
+    auto mp = tr_m.download_params();
+    const auto* gnf_m = dynamic_cast<const GpuNodusFormer<double>*>(&tr_m.gpu_wavefunction());
+    if (gnf_m != nullptr) {
+      const std::size_t off_a = gnf_m->layout().off_det_log_weights;
+      mp[off_a + 0] = 0.3;
+      mp[off_a + 1] = 0.1;
+      mp[off_a + 2] = -0.1;
+      mp[off_a + 3] = -50.0;
+      tr_m.upload_params(mp.data(), mp.size());
+    }
+    const auto mst1 = tr_m.step();  // step 1: populates ring & curvature
+    const auto mst2 = tr_m.step();  // step 2: triggers mitosis
+    CHECK(mst1.finite && mst2.finite, "RES + mitosis steps 1-2 finite");
+    CHECK(tr_m.ekspring_optimizer()->ring_count() == 0 &&
+          !tr_m.ekspring_optimizer()->curvature().eigenbases_ready(),
+          "Mitosis flushes RES ring and invalidates Kronecker eigenbases");
+    const auto mst3 = tr_m.step();  // step 3: refreshes eigenbases & repopulates diagnostics
+    CHECK(mst3.finite && tr_m.ekspring_optimizer()->curvature().eigenbases_ready(),
+          "Post-mitosis RES step refreshes eigenbases and stays finite");
+    const auto mdiag = tr_m.det_diagnostics();
+    CHECK(mdiag.active_dets == 4, "Post-mitosis RES step keeps all 4/4 determinants active");
+  }
 }
 
 }  // namespace

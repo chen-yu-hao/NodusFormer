@@ -4780,6 +4780,240 @@ int main(int argc, char** argv) {
   verify_multiref_attention_suite(ctx);
   verify_pr55_densev_fast_suite(ctx);
 
+  // Verify Antithetic Determinant Mitosis (exact psi preservation for eps=0, quadratic O(eps^2)
+  // cancellation for eps>0, dead-det revival, and CPU/GPU parity across unnormalized & RMS-normed heads):
+  {
+    SystemSpec mol;
+    mol.ndim = 3;
+    mol.nspins = {5, 5};
+    mol.atoms = {
+        Atom("O", 8, {0.0, 0.0, 0.0}),
+        Atom("H", 1, {0.0, 1.43, 1.11}),
+        Atom("H", 1, {0.0, -1.43, 1.11}),
+    };
+    const std::size_t B = 8;
+    const std::size_t D = 3 * mol.num_electrons();
+    const auto R_f64 = make_walkers(mol, B, 20261219ULL);
+
+    for (bool use_norm : {false, true}) {
+      NodusFormerConfig cfg;
+      cfg.num_layers = 2;
+      cfg.embed_dim = 16;
+      cfg.num_heads = 2;
+      cfg.heads_dim = 8;
+      cfg.qk_dim = 8;
+      cfg.mlp_hidden_dims = {16};
+      cfg.dense_steps = {1};
+      cfg.lowrank_rank = 8;
+      cfg.determinants = 6;
+      cfg.bias_orbitals = true;
+      cfg.use_det_weights = true;
+      cfg.use_attn_out_proj = true;
+      cfg.use_l0_residual = true;
+      cfg.use_mb_jastrow = true;
+      cfg.mb_jastrow_hidden_dim = 16;
+      cfg.envelope_sigma_min = 0.05;
+      cfg.normalize_envelope_pi = use_norm;
+      cfg.normalize_lowrank_heads = use_norm;
+
+      NodusFormerWavefunction wf_base(mol, cfg, 777);
+      std::vector<double> p0(wf_base.num_params());
+      wf_base.get_params(p0.data());
+      const std::size_t off_a = wf_base.layout().off_det_log_weights;
+      // Make dets 4 & 5 dead (`alpha = -60.0`) while dets 0..3 stay healthy:
+      p0[off_a + 0] = 0.4;
+      p0[off_a + 1] = 0.1;
+      p0[off_a + 2] = 0.0;
+      p0[off_a + 3] = -0.2;
+      p0[off_a + 4] = -60.0;
+      p0[off_a + 5] = -60.0;
+      wf_base.set_params(p0.data());
+
+      DeviceBuffer<double> d_R(B * D), d_s0(B), d_l0(B), d_g0(B * D), d_lap0(B);
+      DeviceBuffer<double> d_s1(B), d_l1(B), d_g1(B * D), d_lap1(B);
+      d_R.upload(R_f64.data(), B * D, ctx.stream());
+
+      auto eval_mitosis_diff = [&](double eps, bool check_revival, double& max_dg_out,
+                                   double& max_dlap_out) -> double {
+        GpuNodusFormer<double> wf_gpu(ctx, wf_base);
+        wf_gpu.eval_jet_batch(ctx, B, d_R.data(), d_s0.data(), d_l0.data(), d_g0.data(), d_lap0.data());
+        const auto d_before = wf_gpu.det_diagnostics(ctx);
+        if (check_revival) {
+          CHECK_COND(d_before.num_walkers == B && d_before.active_dets <= 4 && d_before.active_dets >= 1,
+                     "Mitosis pre-state must have valid walkers and >=2 dead dets");
+        }
+        const auto plan = wf_gpu.mitosis_dead_dets(ctx, 2.0e-3, eps, 2, 12345ULL);
+        CHECK_COND(plan.applied && plan.children.size() == 2,
+                   "Mitosis must revive both dead dets (4 & 5)");
+        const auto d_imm = wf_gpu.det_diagnostics(ctx);
+        CHECK_COND(d_imm.num_walkers == 0,
+                   "Mitosis must invalidate stale last_raw_logdets_ diagnostic cache");
+        wf_gpu.eval_jet_batch(ctx, B, d_R.data(), d_s1.data(), d_l1.data(), d_g1.data(), d_lap1.data());
+        const auto d_after = wf_gpu.det_diagnostics(ctx);
+        if (check_revival) {
+          CHECK_COND(d_after.active_dets == 6,
+                     "Mitosis must bring all 6/6 determinants back to active");
+          CHECK_COND(d_after.k_eff_global > d_before.k_eff_global + 0.5,
+                     "Mitosis must substantially increase K_eff_global");
+        }
+        const auto s0 = download_as_double(ctx, d_s0);
+        const auto l0 = download_as_double(ctx, d_l0);
+        const auto g0 = download_as_double(ctx, d_g0);
+        const auto lap0 = download_as_double(ctx, d_lap0);
+        const auto s1 = download_as_double(ctx, d_s1);
+        const auto l1 = download_as_double(ctx, d_l1);
+        const auto g1 = download_as_double(ctx, d_g1);
+        const auto lap1 = download_as_double(ctx, d_lap1);
+        // Zero-mean re-centering of alpha shifts log|psi| by a walker-independent constant C,
+        // leaving the physical state psi(R) / ||psi||, grad log|psi|, and lap log|psi| invariant:
+        double mean_dl = 0.0;
+        for (std::size_t b = 0; b < B; ++b) mean_dl += (l1[b] - l0[b]);
+        mean_dl /= static_cast<double>(B);
+        double max_dl_rel = 0.0;
+        double max_dg = 0.0;
+        double max_dlap = 0.0;
+        double lap_scale = 1.0;
+        for (std::size_t b = 0; b < B; ++b) {
+          CHECK_COND(s0[b] == s1[b], "Mitosis must preserve wavefunction sign");
+          max_dl_rel = std::max(max_dl_rel, std::abs((l1[b] - l0[b]) - mean_dl));
+          max_dlap = std::max(max_dlap, std::abs(lap1[b] - lap0[b]));
+          lap_scale = std::max(lap_scale, std::abs(lap0[b]));
+        }
+        double grad_scale = 1.0;
+        for (std::size_t i = 0; i < B * D; ++i) {
+          max_dg = std::max(max_dg, std::abs(g1[i] - g0[i]));
+          grad_scale = std::max(grad_scale, std::abs(g0[i]));
+        }
+        max_dg_out = max_dg / grad_scale;
+        max_dlap_out = max_dlap / lap_scale;
+        // Verify CPU parity on identical plan:
+        NodusFormerWavefunction wf_cpu = wf_base;
+        wf_cpu.apply_det_mitosis(plan);
+        std::vector<double> p_gpu(wf_base.num_params()), p_cpu(wf_base.num_params());
+        wf_gpu.download_params(ctx, p_gpu.data());
+        wf_cpu.get_params(p_cpu.data());
+        double p_diff = 0.0;
+        for (std::size_t idx = 0; idx < p_gpu.size(); ++idx) {
+          p_diff = std::max(p_diff, std::abs(p_gpu[idx] - p_cpu[idx]));
+        }
+        CHECK_COND(p_diff < 1.0e-14,
+                   "CPU vs GPU det_mitosis parameter parity");
+        return max_dl_rel;
+      };
+
+      double dg0 = 0.0, dg1 = 0.0, dg2 = 0.0;
+      double lap_err0 = 0.0, lap_e1 = 0.0, lap_e2 = 0.0;
+      const double err0 = eval_mitosis_diff(0.0, true, dg0, lap_err0);
+      const double err_e1 = eval_mitosis_diff(0.02, true, dg1, lap_e1);
+      const double err_e2 = eval_mitosis_diff(0.01, false, dg2, lap_e2);
+      const double ratio = err_e2 / std::max(err_e1, 1.0e-15);
+      const double g_ratio = dg2 / std::max(dg1, 1.0e-15);
+      const double lap_ratio = lap_e2 / std::max(lap_e1, 1.0e-15);
+      std::printf("[DET-MITOSIS norm=%d] log_rel(0)=%.2e log_rel(0.02)=%.2e ratio=%.3f | grad(0)=%.2e g_ratio=%.3f | lap(0)=%.2e lap_ratio=%.3f\n",
+                  use_norm ? 1 : 0, err0, err_e1, ratio, dg0, g_ratio, lap_err0, lap_ratio);
+      CHECK_COND(err0 < 1.0e-12 && dg0 < 1.0e-12 && lap_err0 < 1.0e-11,
+                 "Det mitosis eps=0 must be exact psi, grad & Laplacian identity");
+      CHECK_COND(err_e1 < 1.0e-2, "Det mitosis eps=0.02 must preserve relative log|psi| tightly");
+      CHECK_COND(ratio < 0.30 && g_ratio < 0.30 && lap_ratio < 0.30,
+                 "Antithetic mitosis error must scale quadratically O(eps^2) (~0.25x for eps/2)");
+    }
+
+    // Verify pure-gauge (`floor == 0.0`) `mode=1` live-mean EMA/anchor centering parity with
+    // `mode=0` and covariant/curvature buffer transport (`mode = -1, -2, -3`):
+    {
+      NodusFormerConfig gcfg;
+      gcfg.num_layers = 2;
+      gcfg.embed_dim = 16;
+      gcfg.num_heads = 2;
+      gcfg.heads_dim = 8;
+      gcfg.qk_dim = 8;
+      gcfg.mlp_hidden_dims = {16};
+      gcfg.dense_steps = {1};
+      gcfg.lowrank_rank = 6;
+      gcfg.determinants = 4;
+      gcfg.bias_orbitals = true;
+      gcfg.use_det_weights = true;
+
+      NodusFormerWavefunction wf_cpu(mol, gcfg, 31415);
+      const std::size_t P = wf_cpu.num_params();
+      const auto& lay = wf_cpu.layout();
+      const std::size_t K = gcfg.determinants;
+      const std::size_t ne = mol.num_electrons();
+      const std::size_t R = gcfg.lowrank_rank;
+      std::vector<double> p_init(P);
+      wf_cpu.get_params(p_init.data());
+      // Scale det 0 orbital_1e & orbital_lr up by 1.35x so delta_0 > 0, and mark det 3 dead:
+      for (const auto& o1 : lay.orbital_1e) {
+        for (std::size_t r = 0; r < gcfg.embed_dim; ++r) {
+          for (std::size_t m = 0; m < ne; ++m) {
+            p_init[o1.off_w + r * (K * ne) + 0 * ne + m] *= 1.35;
+          }
+        }
+        for (std::size_t m = 0; m < ne; ++m) p_init[o1.off_b + 0 * ne + m] *= 1.35;
+      }
+      for (const auto& olr : lay.orbital_lr) {
+        for (std::size_t r = 0; r < lay.many_body_dim; ++r) {
+          for (std::size_t m = 0; m < R; ++m) {
+            p_init[olr.off_w + r * (K * R) + 0 * R + m] *= 1.35;
+          }
+        }
+      }
+      // Live dets 0..2 zero-mean centered `{+0.4, -0.1, -0.3}`, dead det 3 at `-40.0`:
+      p_init[lay.off_det_log_weights + 0] = 0.4;
+      p_init[lay.off_det_log_weights + 1] = -0.1;
+      p_init[lay.off_det_log_weights + 2] = -0.3;
+      p_init[lay.off_det_log_weights + 3] = -40.0;
+      wf_cpu.set_params(p_init.data());
+
+      GpuNodusFormer<double> wf_gpu(ctx, wf_cpu);
+      DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+      d_R.upload(R_f64.data(), B * D, ctx.stream());
+      wf_gpu.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+
+      DeviceBuffer<double> d_ema(P), d_mu(P), d_nu(P), d_ek(P);
+      d_ema.upload(p_init.data(), P, ctx.stream());
+      std::vector<double> ones(P, 2.5);
+      d_mu.upload(ones.data(), P, ctx.stream());
+      d_nu.upload(ones.data(), P, ctx.stream());
+      d_ek.upload(ones.data(), P, ctx.stream());
+
+      const auto gplan = wf_gpu.recenter_det_gauge(ctx, /*floor=*/0.0, /*hold_alpha_zero=*/false, 0.0);
+      CHECK_COND(gplan.applied, "Pure-gauge recenter_det_gauge must apply");
+      wf_gpu.apply_det_gauge_to_buffer_f64(ctx, d_ema.data(), gplan, /*mode=*/1);
+      wf_gpu.apply_det_gauge_to_buffer_f64(ctx, d_mu.data(), gplan, /*mode=*/-1);
+      wf_gpu.apply_det_gauge_to_buffer_f64(ctx, d_nu.data(), gplan, /*mode=*/-2);
+      wf_gpu.apply_det_gauge_to_buffer_f64(ctx, d_ek.data(), gplan, /*mode=*/-3);
+
+      std::vector<double> p_post(P), ema_post(P), mu_post(P), nu_post(P), ek_post(P);
+      wf_gpu.download_params(ctx, p_post.data());
+      d_ema.download(ema_post.data(), P, ctx.stream());
+      d_mu.download(mu_post.data(), P, ctx.stream());
+      d_nu.download(nu_post.data(), P, ctx.stream());
+      d_ek.download(ek_post.data(), P, ctx.stream());
+      ctx.synchronize();
+
+      double max_ema_diff = 0.0;
+      for (std::size_t i = 0; i < P; ++i) {
+        max_ema_diff = std::max(max_ema_diff, std::abs(p_post[i] - ema_post[i]));
+      }
+      CHECK_COND(max_ema_diff < 1.0e-13,
+                 "mode=1 EMA/anchor buffer must match mode=0 live-mean alpha centering in pure gauge");
+
+      // Verify covariant `c_b^{-1}`, `c_b^{-2}`, and mode=-3 Kronecker non-touch:
+      const double c_o1_0 = gplan.scale_env_1e ? gplan.sqrt_s_k[0] : gplan.s_k[0];
+      const double c_lr_0 = gplan.scale_env_lr ? gplan.cbrt_s_k[0] : gplan.sqrt_s_k[0];
+      CHECK_COND(std::abs(mu_post[lay.orbital_1e[0].off_w] - 2.5 / c_o1_0) < 1.0e-12,
+                 "mode=-1 scales orbital_1e gradient moment by c_b^{-1}");
+      CHECK_COND(std::abs(nu_post[lay.orbital_1e[0].off_w] - 2.5 / (c_o1_0 * c_o1_0)) < 1.0e-12,
+                 "mode=-2 scales orbital_1e 2nd moment by c_b^{-2}");
+      CHECK_COND(std::abs(ek_post[lay.orbital_1e[0].off_w] - 2.5) == 0.0 &&
+                 std::abs(ek_post[lay.orbital_lr[0].off_w] - 2.5) == 0.0,
+                 "mode=-3 leaves joint Kronecker orbital_1e/orbital_lr slices untouched");
+      CHECK_COND(std::abs(ek_post[lay.off_lowrank_v] - 2.5 / (c_lr_0 * c_lr_0)) < 1.0e-12,
+                 "mode=-3 scales lowrank_v curvature by c_lr^{-2}");
+    }
+  }
+
   if (g_failures > 0) {
     std::cerr << "FAILED: " << g_failures << " check(s) failed!\n";
     return 1;
