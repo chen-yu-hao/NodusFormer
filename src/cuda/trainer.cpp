@@ -4536,6 +4536,15 @@ train::TrainStepStats GpuTrainer<T>::step() {
                 nf->apply_det_gauge_to_buffer_f64(ctx_, ekspring_->d_prog_adam_nu(), plan, /*mode=*/2);
               }
             }
+            double max_log_s = 0.0;
+            for (double sk : plan.s_k) {
+              if (sk > 0.0 && std::isfinite(sk)) {
+                max_log_s = std::max(max_log_s, std::abs(std::log(sk)));
+              }
+            }
+            if (max_log_s > 0.10) {
+              ekspring_->flush_ring();
+            }
           } else if (kspring_) {
             if (kspring_->d_velocity() != nullptr) {
               nf->apply_det_gauge_to_buffer(ctx_, kspring_->d_velocity(), plan, /*mode=*/2);
@@ -4551,6 +4560,66 @@ train::TrainStepStats GpuTrainer<T>::step() {
             ema_host_dirty_ = true;
           }
           sampler_state_.invalidate_cache();
+        }
+      }
+    }
+  }
+
+  if (st.finite && !rolled_back && opt_type_ != "none" &&
+      cfg_.optim.det_mitosis_every > 0 &&
+      ((t_ + 1) % cfg_.optim.det_mitosis_every == 0) &&
+      (cfg_.optim.det_mitosis_stop_step == 0 || t_ < cfg_.optim.det_mitosis_stop_step) &&
+      !spinor_wf_ && cfg_.system.states < 2) {
+    if (auto* nf = dynamic_cast<GpuNodusFormer<T>*>(base_wf_.get())) {
+      if (nf->config().use_det_weights && nf->determinants() > 1) {
+        const std::uint64_t m_seed =
+            opts_.seed ^ (static_cast<std::uint64_t>(t_ + 1) * 0x9e3779b97f4a7c15ULL);
+        const auto mplan = nf->mitosis_dead_dets(
+            ctx_, cfg_.optim.det_mitosis_min_prob, cfg_.optim.det_mitosis_noise,
+            cfg_.optim.det_mitosis_max_per_event, m_seed);
+        if (mplan.applied) {
+          if (ekspring_) {
+            if (ekspring_->d_velocity() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, ekspring_->d_velocity(), mplan, /*mode=*/2);
+            }
+            if (ekspring_->d_anchor_params() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, ekspring_->d_anchor_params(), mplan, /*mode=*/1);
+            }
+            if (opt_type_ == "adam_ekspring") {
+              if (ekspring_->d_prog_adam_mu() != nullptr) {
+                nf->apply_det_mitosis_to_buffer_f64(ctx_, ekspring_->d_prog_adam_mu(), mplan, /*mode=*/2);
+              }
+              if (ekspring_->d_prog_adam_nu() != nullptr) {
+                nf->apply_det_mitosis_to_buffer_f64(ctx_, ekspring_->d_prog_adam_nu(), mplan, /*mode=*/2);
+              }
+            }
+            if (ekspring_->d_ekfac_diag_ema() != nullptr) {
+              nf->apply_det_mitosis_to_buffer_f64(ctx_, ekspring_->d_ekfac_diag_ema(), mplan, /*mode=*/3);
+            }
+            ekspring_->flush_ring();
+          } else if (kspring_) {
+            if (kspring_->d_velocity() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, kspring_->d_velocity(), mplan, /*mode=*/2);
+            }
+            if (kspring_->d_anchor_params() != nullptr) {
+              nf->apply_det_mitosis_to_buffer(ctx_, kspring_->d_anchor_params(), mplan, /*mode=*/1);
+            }
+          } else if (kfac_ && kfac_->d_velocity() != nullptr) {
+            nf->apply_det_mitosis_to_buffer(ctx_, kfac_->d_velocity(), mplan, /*mode=*/2);
+          }
+          if (ema_initialized_ && d_ema_params_.size() == P) {
+            nf->apply_det_mitosis_to_buffer_f64(ctx_, d_ema_params_.data(), mplan, /*mode=*/1);
+            ema_host_dirty_ = true;
+          }
+          sampler_state_.invalidate_cache();
+          if (opts_.verbose) {
+            std::printf("[det_mitosis step=%lld] revived %zu dead det(s):",
+                        static_cast<long long>(t_ + 1), mplan.children.size());
+            for (std::size_t i = 0; i < mplan.children.size(); ++i) {
+              std::printf(" %zu->%zu", mplan.parents[i], mplan.children[i]);
+            }
+            std::printf("\n");
+          }
         }
       }
     }
@@ -4593,19 +4662,20 @@ train::TrainStepStats GpuTrainer<T>::step() {
               const double rate = cfg_.optim.det_homeostat_rate;
               const double max_step = cfg_.optim.det_homeostat_max_step;
               bool any_nudged = false;
-              double max_alpha = -std::numeric_limits<double>::infinity();
+              double sum_alpha = 0.0;
               for (std::size_t k = 0; k < K; ++k) {
                 const double u_k = (alpha[k] + diag.det_median_logdets[k]) - max_eff;
                 if (u_k < floor) {
                   alpha[k] += std::min(max_step, rate * (floor - u_k));
                   any_nudged = true;
                 }
-                if (alpha[k] > max_alpha) max_alpha = alpha[k];
+                sum_alpha += alpha[k];
               }
-              if (any_nudged && std::isfinite(max_alpha)) {
+              const double mean_alpha = sum_alpha / static_cast<double>(K);
+              if (any_nudged && std::isfinite(mean_alpha)) {
                 std::vector<T> h_alpha(K);
                 for (std::size_t k = 0; k < K; ++k) {
-                  h_alpha[k] = static_cast<T>(alpha[k] - max_alpha);
+                  h_alpha[k] = static_cast<T>(alpha[k] - mean_alpha);
                 }
                 FERMINET_CUDA_CHECK(cudaMemcpyAsync(
                     nf->d_params() + det_w_off, h_alpha.data(), K * sizeof(T),

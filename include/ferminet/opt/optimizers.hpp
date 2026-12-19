@@ -954,6 +954,12 @@ struct ResConfig {
   double centered_shrink_tau = 0.15;     ///< Shrinkage toward centered Kronecker spectrum in `CenteredShrink` mode
   bool use_pi_damping = true;
   double ekfac_ema_decay = 0.95;
+  bool diag_raw_ekfac = false;               ///< Skip uncentered TraceMatched/pi_damping on Diagonal blocks
+  double envelope_pi_damping_mult = 1.0;     ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks
+  double envelope_sigma_damping_mult = 1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks
+  double det_weights_damping_mult = 1.0;     ///< Additive damping multiplier on `det_log_weights` Diagonal blocks
+  double lowrank_v_damping_mult = 1.0;       ///< Additive damping multiplier on `lowrank_v` Diagonal blocks
+  double det_weights_wd = 0.0;               ///< Optional decoupled L2 decay rate on `det_log_weights`
 
   CosineAnnealConfig norm_anneal{2.0e-3, 5.0e-4, 10000};
   TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
@@ -1027,6 +1033,12 @@ struct ResConfig {
     ec.centered_shrink_tau = centered_shrink_tau;
     ec.use_pi_damping = use_pi_damping;
     ec.ekfac_ema_decay = ekfac_ema_decay;
+    ec.diag_raw_ekfac = diag_raw_ekfac;
+    ec.envelope_pi_damping_mult = envelope_pi_damping_mult;
+    ec.envelope_sigma_damping_mult = envelope_sigma_damping_mult;
+    ec.det_weights_damping_mult = det_weights_damping_mult;
+    ec.lowrank_v_damping_mult = lowrank_v_damping_mult;
+    ec.det_weights_wd = det_weights_wd;
     ec.norm_anneal = norm_anneal;
     ec.trust_region_mode = trust_region_mode;
     ec.use_oos_trust_region = use_oos_trust_region;

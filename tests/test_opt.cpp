@@ -2116,6 +2116,42 @@ void test_ekspring_det_weights_controls() {
   REQUIRE_NEAR(cfg_rt.optim.ekspring.det_weights_wd, 0.005, 1.0e-15,
                "det_weights_wd JSON round-trip");
 
+  // 1b. RES MR-v2 forwarding + det_mitosis config round-trip & validation:
+  {
+    FermiNetConfig rcfg = presets::make_ch4();
+    presets::apply_nodusformer_s2_preset(rcfg);
+    presets::apply_res_preset(rcfg, 16);
+    rcfg.apply_cli_override("network.nodusformer.use_det_weights=true");
+    rcfg.apply_cli_override("optim.res.det_weights_damping_mult=8.0");
+    rcfg.apply_cli_override("optim.res.lowrank_v_damping_mult=4.0");
+    rcfg.apply_cli_override("optim.res.det_weights_wd=0.002");
+    rcfg.apply_cli_override("optim.res.envelope_pi_damping_mult=2.5");
+    rcfg.apply_cli_override("optim.res.envelope_sigma_damping_mult=1.5");
+    rcfg.apply_cli_override("optim.det_mitosis_every=150");
+    rcfg.apply_cli_override("optim.det_mitosis_min_prob=0.003");
+    rcfg.apply_cli_override("optim.det_mitosis_noise=0.015");
+    rcfg.apply_cli_override("optim.det_mitosis_max_per_event=3");
+    rcfg.apply_cli_override("optim.det_mitosis_stop_step=40000");
+    rcfg.validate();
+    const auto rrt = FermiNetConfig::from_json(rcfg.to_json());
+    const auto ek_res = rrt.optim.resolved_ekspring_config();
+    REQUIRE_NEAR(ek_res.det_weights_damping_mult, 8.0, 1.0e-15, "RES det_weights_damping_mult forwarded");
+    REQUIRE_NEAR(ek_res.lowrank_v_damping_mult, 4.0, 1.0e-15, "RES lowrank_v_damping_mult forwarded");
+    REQUIRE_NEAR(ek_res.det_weights_wd, 0.002, 1.0e-15, "RES det_weights_wd forwarded");
+    REQUIRE_NEAR(ek_res.envelope_pi_damping_mult, 2.5, 1.0e-15, "RES envelope_pi_damping_mult forwarded");
+    REQUIRE_NEAR(ek_res.envelope_sigma_damping_mult, 1.5, 1.0e-15, "RES envelope_sigma_damping_mult forwarded");
+    REQUIRE_TRUE(rrt.optim.det_mitosis_every == 150, "det_mitosis_every JSON round-trip");
+    REQUIRE_NEAR(rrt.optim.det_mitosis_min_prob, 0.003, 1.0e-15, "det_mitosis_min_prob JSON round-trip");
+    REQUIRE_NEAR(rrt.optim.det_mitosis_noise, 0.015, 1.0e-15, "det_mitosis_noise JSON round-trip");
+    REQUIRE_TRUE(rrt.optim.det_mitosis_max_per_event == 3, "det_mitosis_max_per_event JSON round-trip");
+    REQUIRE_TRUE(rrt.optim.det_mitosis_stop_step == 40000, "det_mitosis_stop_step JSON round-trip");
+    bool threw = false;
+    FermiNetConfig bad_m = rcfg;
+    bad_m.network.nodusformer.use_det_weights = false;
+    try { bad_m.validate(); } catch (const std::invalid_argument&) { threw = true; }
+    REQUIRE_TRUE(threw, "det_mitosis_every > 0 without use_det_weights must throw");
+  }
+
   for (double bad_m : {0.0, -5.0, std::numeric_limits<double>::quiet_NaN()}) {
     FermiNetConfig bad = cfg;
     bad.optim.ekspring.det_weights_damping_mult = bad_m;

@@ -252,6 +252,46 @@ class NodusFormerWavefunction final : public Wavefunction {
 
   const Layout& layout() const noexcept { return lay_; }
 
+  struct DetMitosisPlan {
+    bool applied = false;
+    std::vector<std::size_t> parents;   ///< Healthy active parent determinant indices `k_p`
+    std::vector<std::size_t> children;  ///< Dead determinant indices `k_d` revived from `k_p`
+    double noise_scale = 0.02;
+    std::uint64_t rng_seed = 0;
+  };
+
+  /// Build a determinant mitosis plan pairing dead determinants (`p_k < min_prob`) with the
+  /// highest-weight healthy active parents (`p_j >= 2.5 * min_prob`).
+  static DetMitosisPlan plan_det_mitosis(const std::vector<double>& det_mean_probs,
+                                         double min_prob = 2.0e-3,
+                                         double noise_scale = 0.02,
+                                         int max_per_event = 2,
+                                         std::uint64_t rng_seed = 0);
+
+  /// Apply a `DetMitosisPlan` in-place to a host FP64 parameter / EMA / velocity buffer.
+  /// `mode`: `0` = primary params (copy + antithetic orthogonal noise + exact `alpha - ln(2)` split
+  ///               with zero-mean centering),
+  ///         `1` = EMA / anchor params (noiseless copy + exact `alpha - ln(2)` split),
+  ///         `2` = optimizer velocity / moment buffer (zero child blocks + zero parent/child `alpha`).
+  static void apply_det_mitosis_f64(const SystemSpec& sys,
+                                    const NodusFormerConfig& cfg,
+                                    const Layout& lay,
+                                    const std::vector<ParamBlockMeta>& blocks,
+                                    double* buf,
+                                    const DetMitosisPlan& plan,
+                                    int mode = 0);
+
+  static void apply_det_mitosis_f32(const SystemSpec& sys,
+                                    const NodusFormerConfig& cfg,
+                                    const Layout& lay,
+                                    const std::vector<ParamBlockMeta>& blocks,
+                                    float* buf,
+                                    const DetMitosisPlan& plan,
+                                    int mode = 0);
+
+  /// Convenience wrapper applying `plan` (`mode=0`) directly to this CPU wavefunction's parameters.
+  void apply_det_mitosis(const DetMitosisPlan& plan);
+
  private:
   struct ElectronState;
   struct StreamUpdate;
