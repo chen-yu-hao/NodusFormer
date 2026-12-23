@@ -1,5 +1,6 @@
 #include "ferminet/cuda/net.hpp"
 #include "src/cuda/net_common.cuh"
+#include "src/cuda/net_tape.cuh"
 
 #include <functional>
 
@@ -298,6 +299,7 @@ void lapnet_linear_jet(CudaContext& ctx, ConstDeviceJetView<T> x, ConstDeviceMat
       const auto blocks = ((rows + kTile - 1) / kTile) * cols;
       lapnet_linear_tiles<<<static_cast<unsigned int>(blocks), dim3(kTile, kTile), 0, ctx.stream()>>>(
           x, weights, bias, y, cols);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return;
     }
   }
@@ -322,6 +324,10 @@ GpuLapNet<T>::GpuLapNet(CudaContext& ctx, const net::LapNetWavefunction& cpu)
   detail::upload_fp64_array(ctx, cpu.atoms_.data(), atoms_.data(), atoms_.size());
   auto spin = cpu.system().canonical_spins();
   detail::upload_fp64_array(ctx, spin.data(), spins_.data(), spin.size());
+  if (!cpu_.features_.z_scale.empty()) {
+    d_z_scales_.upload(cpu_.features_.z_scale.data(), cpu_.features_.z_scale.size(), ctx.stream());
+    ctx.synchronize();
+  }
 }
 template <class T>
 void GpuLapNet<T>::upload_params(CudaContext& ctx, const double* p) {
@@ -349,7 +355,7 @@ struct GpuLapNet<T>::Evaluation {
   std::size_t batch;
   Mat jac;
   DeviceKfacStats<T>* stats;
-  std::vector<std::function<void()>> tape;
+  detail::BackwardTape tape;
   T *ae{}, *rae{}, *ee{}, *ree{};
   Jet ae_local{}, rae_local{};
 
@@ -391,7 +397,7 @@ struct GpuLapNet<T>::Evaluation {
       cuda_linear_jet<T>(ctx, x.x, w, bias, y.x);
     }
     if (record)
-      tape.emplace_back([=] {
+      tape.record([=] {
         detail::linear_vjp_chunked<T>(ctx, count, batch, n, val(x), w, y.adj, x.adj,
                                       aggregate ? Mat(aggregate + b.offset, b.in_dim, b.out_dim) : Mat{},
                                       aggregate && b.has_bias ? aggregate + b.bias_offset : nullptr, true,
@@ -405,7 +411,7 @@ struct GpuLapNet<T>::Evaluation {
     auto s = cpu.blocks_[id].offset, b = cpu.blocks_[id + 1].offset;
     cuda_layernorm_jet<T>(ctx, x.x, params + s, params + b, 1e-6, y.x);
     if (record)
-      tape.emplace_back([=] {
+      tape.record([=] {
         detail::layernorm_vjp_walkers<T>(ctx, count, n, val(x), y.adj, x.adj, params, b, s, 1e-6, aggregate,
                                          jac, true);
       });
@@ -416,7 +422,7 @@ struct GpuLapNet<T>::Evaluation {
     if (tanh) cuda_tanh_jet<T>(ctx, update.x, update.x);
     cuda_add_jet<T>(ctx, x.x, update.x, y.x);
     if (record)
-      tape.emplace_back([=] {
+      tape.record([=] {
         blas::axpy<T>(ctx, y.adj.size(), 1, y.adj.data(), x.adj.data());
         if (tanh)
           cuda_tanh_vjp_from_output<T>(ctx, update.x.data(), y.adj.data(), update.adj.data(), y.adj.size(),
@@ -432,31 +438,39 @@ struct GpuLapNet<T>::Evaluation {
     Node y = alloc(cpu.width_, v.x.coord_dim());
     auto s = ctx.arena().template alloc<Score<T>>(scores);
     project_scores<<<grid(scores), 128, 0, ctx.stream()>>>(qk.x, n, h, f, count, s);
+    FERMINET_CUDA_LAUNCH_CHECK();
     normalize_scores<<<grid(count * n * h), 128, 0, ctx.stream()>>>(s, n, count * n * h);
+FERMINET_CUDA_LAUNCH_CHECK();
     attend_value<<<grid(count * n * cpu.width_), 128, 0, ctx.stream()>>>(s, v.x, y.x, f, n, count);
+FERMINET_CUDA_LAUNCH_CHECK();
     if (v.x.coord_dim()) {
       if (!local_values && std::is_same_v<T, float> && f >= kGradTile && n >= kGradWarps) {
         const dim3 blocks(count * y.x.coord_dim(), (n + kGradTile - 1) / kGradTile,
                           h * ((f + kGradTile - 1) / kGradTile));
         attend_grad_tiled<<<blocks, dim3(kGradTile, kGradWarps), 0, ctx.stream()>>>(s, v.x, y.x, f, n);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attend_grad<<<grid(count * y.x.flat_dim() * y.x.coord_dim()), 128, 0, ctx.stream()>>>(
             s, v.x, y.x, f, n, count, local_values);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       attend_lap<<<grid(count * n * cpu.width_), 128, 0, ctx.stream()>>>(s, v.x, y.x, f, n, count);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     if (record)
-      tape.emplace_back([=] {
+      tape.record([=] {
         auto ds = ctx.arena().template alloc<T>(scores);
         score_vjp<<<grid(scores), 128, 0, ctx.stream()>>>(s, v.x.data(), y.x.data(), y.adj.data(), n, h, f,
                                                           count, ds);
+        FERMINET_CUDA_LAUNCH_CHECK();
         attention_vjp<<<grid(count * n * h * f), 128, 0, ctx.stream()>>>(
             s, ds, qk.x.data(), y.adj.data(), n, h * f, f, count, qk.adj.data(), v.adj.data());
+FERMINET_CUDA_LAUNCH_CHECK();
       });
     return y;
   }
   Node forward(const T* r, bool jet, const T* metric = nullptr) {
-    auto fp = detail::GpuFeatureParams::from_spec(cpu.features_);
+    auto fp = detail::GpuFeatureParams::from_spec(cpu.features_, gpu.d_z_scales_.data());
     int na = cpu.sys_.num_atoms(), fin = cpu.features_.d1_in;
     Node input = alloc(fin + 1, jet ? 3 : 0);
     if (jet) {
@@ -481,6 +495,7 @@ struct GpuLapNet<T>::Evaluation {
     if (jet) {
       dense = alloc(cpu.width_, 3 * n);
       expand_local<<<grid(dense.x.total_size()), 128, 0, ctx.stream()>>>(local.x, dense.x);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     for (const auto& l : cpu.layers_) {
       // During coordinate differentiation both residual streams update their
@@ -494,6 +509,7 @@ struct GpuLapNet<T>::Evaluation {
       if (project_local) {
         Node full = alloc(cpu.width_, 3 * n);
         expand_local<<<grid(full.x.total_size()), 128, 0, ctx.stream()>>>(v.x, full.x);
+        FERMINET_CUDA_LAUNCH_CHECK();
         v = full;
       }
       dense = residual(dense, linear(attention(qk, v, first), l.output), false);
@@ -504,13 +520,14 @@ struct GpuLapNet<T>::Evaluation {
     return dense;
   }
   void reverse() {
-    for (auto it = tape.rbegin(); it != tape.rend(); ++it) (*it)();
+    tape.backward();
     if (cpu.cfg_.abs_isotropic)
       for (auto& ch : cpu.envelope_.channels) {
         auto size = cpu.blocks_[ch.blk_sigma].size;
         Mat gradients = aggregate ? Mat(aggregate, 1, gpu.num_params()) : jac;
         sigma_vjp<<<grid(gradients.rows() * size), 128, 0, ctx.stream()>>>(gpu.d_params() + ch.off_sigma,
                                                                            gradients, ch.off_sigma, size);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
   }
 };
@@ -524,6 +541,7 @@ const T* GpuLapNet<T>::evaluation_params(CudaContext& ctx) const {
   for (const auto& ch : cpu_.envelope_.channels) {
     auto size = cpu_.blocks_[ch.blk_sigma].size;
     abs_sigma<<<grid(size), 128, 0, ctx.stream()>>>(d_params() + ch.off_sigma, p + ch.off_sigma, size);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   return p;
 }
@@ -589,8 +607,11 @@ void GpuLapNet<T>::eval_param_grad_batch_view(CudaContext& ctx, std::size_t b, c
         e.reverse();
         if (stats) detail::accumulate_kfac_diagonals_from_spring_O<T>(ctx, count, b, rows, *stats);
         if (dp)
+          {
           accumulate_params<T>
               <<<grid(num_params()), 128, 0, ctx.stream()>>>(rows, weights ? weights + i : nullptr, dp);
+          FERMINET_CUDA_LAUNCH_CHECK();
+        }
       });
 }
 

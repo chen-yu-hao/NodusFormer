@@ -217,6 +217,8 @@ class NpyStreamAppender {
   std::vector<std::size_t> item_shape_;
   std::size_t item_elems_ = 0;
   std::size_t count_ = 0;
+  std::size_t data_offset_ = 128;
+  std::uint8_t header_major_ = 1;
 };
 
 }  // namespace ferminet::opt

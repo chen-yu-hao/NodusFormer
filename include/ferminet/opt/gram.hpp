@@ -265,7 +265,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
                             GramWorkspace& ws,
                             const std::vector<ParamBlockMeta>* blocks = nullptr,
                             core::PCG64* rng = nullptr,
-                            core::Arena* scratch = nullptr);
+                            core::Arena* scratch = nullptr,
+                            AdaptiveVarState* adaptive_state = nullptr);
 
 /// Value-returning convenience wrapper around `solve_spring_gram_into`.
 GramWorkspace solve_spring_gram(const WalkerScoreProvider& provider,
@@ -281,6 +282,7 @@ GramWorkspace solve_spring_gram(const WalkerScoreProvider& provider,
                                 const GramConfig& gram_cfg,
                                 const std::vector<ParamBlockMeta>* blocks = nullptr,
                                 core::PCG64* rng = nullptr,
-                                core::Arena* scratch = nullptr);
+                                core::Arena* scratch = nullptr,
+                                AdaptiveVarState* adaptive_state = nullptr);
 
 }  // namespace ferminet::opt

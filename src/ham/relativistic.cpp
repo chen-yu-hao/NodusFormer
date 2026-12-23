@@ -453,6 +453,10 @@ ZoraEvaluator::ZoraEvaluator(const SystemSpec& sys, const ZoraOptions& opts)
   if (opts_.mapa_smooth_p < 1.0) {
     throw std::invalid_argument("ZoraEvaluator: mapa_smooth_p must be >= 1.0");
   }
+  if (opts_.marginalize_spins && opts_.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+    throw std::invalid_argument(
+        "ZoraEvaluator: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+  }
   yukawa_.resize(sys_.atoms.size());
   for (std::size_t a = 0; a < sys_.atoms.size(); ++a) {
     yukawa_[a] = lookup_atomic_yukawa_params(sys_.atoms[a].charge);
@@ -544,7 +548,7 @@ inline void eval_per_atom_zora_v_dv(const SystemSpec& sys,
 
 void ZoraEvaluator::eval_model_potential_and_grad(core::ConstMatrixView R_ne3,
                                                   double* v_ne_out,
-                                                  double* grad_v_3ne_out) const noexcept {
+                                                  double* grad_v_3ne_out) const {
   const std::size_t ne = sys_.num_electrons();
   const std::size_t na = sys_.atoms.size();
   const core::ConstMatrixView R3(R_ne3.data(), ne, 3);
@@ -573,7 +577,7 @@ void ZoraEvaluator::eval_model_potential_and_grad(core::ConstMatrixView R_ne3,
 
 void ZoraEvaluator::eval_k_and_grad(core::ConstMatrixView R_ne3,
                                     double* k_ne_out,
-                                    double* grad_k_3ne_out) const noexcept {
+                                    double* grad_k_3ne_out) const {
   const std::size_t ne = sys_.num_electrons();
   const double c2 = opts_.speed_of_light * opts_.speed_of_light;
   const double two_c2 = 2.0 * c2;
@@ -594,7 +598,7 @@ void ZoraEvaluator::eval_k_and_grad(core::ConstMatrixView R_ne3,
 
 void ZoraEvaluator::eval_metric_chol_and_u(core::ConstMatrixView R_ne3,
                                            double* metric_chol_LT_out,
-                                           double* u_vec_out) const noexcept {
+                                           double* u_vec_out) const {
   const std::size_t ne = sys_.num_electrons();
   std::vector<double> k_ne(ne), gk(3 * ne);
   eval_k_and_grad(R_ne3, k_ne.data(), gk.data());
@@ -616,7 +620,7 @@ void ZoraEvaluator::eval_metric_chol_and_u(core::ConstMatrixView R_ne3,
 }
 
 void ZoraEvaluator::eval_spin_orbit_field(core::ConstMatrixView R_ne3,
-                                          double* w_3ne_out) const noexcept {
+                                          double* w_3ne_out) const {
   if (w_3ne_out == nullptr) return;
   const std::size_t ne = sys_.num_electrons();
   const std::size_t na = sys_.atoms.size();
@@ -660,7 +664,7 @@ void ZoraEvaluator::eval_spin_orbit_field(core::ConstMatrixView R_ne3,
 
 double ZoraEvaluator::eval_scaled_zora_d_ibp(core::ConstMatrixView R_ne3,
                                              const double* grad_log_abs_3ne,
-                                             const double* grad_phase_3ne) const noexcept {
+                                             const double* grad_phase_3ne) const {
   if (grad_log_abs_3ne == nullptr) return 0.0;
   const std::size_t ne = sys_.num_electrons();
   const double c2 = opts_.speed_of_light * opts_.speed_of_light;
@@ -1022,11 +1026,15 @@ PsiVal NuclearSingularityWavefunction::ratio_single_electron(const SingleElectro
                                                              std::size_t elec_idx,
                                                              const double* new_pos,
                                                              core::Arena& arena) const {
-  const auto& sst = static_cast<const SingularitySingleElectronState&>(state);
-  PsiVal r = base_->ratio_single_electron(*sst.base_state, elec_idx, new_pos, arena);
+  const auto* sst = dynamic_cast<const SingularitySingleElectronState*>(&state);
+  if (sst == nullptr || !sst->base_state) {
+    throw std::invalid_argument(
+        "NuclearSingularityWavefunction::ratio_single_electron: invalid SingleElectronState");
+  }
+  PsiVal r = base_->ratio_single_electron(*sst->base_state, elec_idx, new_pos, arena);
   if (std::isfinite(r.log_abs)) {
     r.log_abs += spec_.eval_single_electron_delta(
-        elec_idx, new_pos, sst.positions.matrix_view().row_ptr(elec_idx));
+        elec_idx, new_pos, sst->positions.matrix_view().row_ptr(elec_idx));
   }
   return r;
 }
@@ -1035,12 +1043,16 @@ void NuclearSingularityWavefunction::accept_single_electron(SingleElectronState&
                                                             std::size_t elec_idx,
                                                             const double* new_pos,
                                                             core::Arena& arena) const {
-  auto& sst = static_cast<SingularitySingleElectronState&>(state);
-  base_->accept_single_electron(*sst.base_state, elec_idx, new_pos, arena);
-  std::memcpy(sst.positions.matrix_view().row_ptr(elec_idx), new_pos, 3 * sizeof(double));
-  sst.current_psi = sst.base_state->current_psi;
-  if (std::isfinite(sst.current_psi.log_abs)) {
-    sst.current_psi.log_abs += spec_.eval_log(sst.positions.matrix_view());
+  auto* sst = dynamic_cast<SingularitySingleElectronState*>(&state);
+  if (sst == nullptr || !sst->base_state) {
+    throw std::invalid_argument(
+        "NuclearSingularityWavefunction::accept_single_electron: invalid SingleElectronState");
+  }
+  base_->accept_single_electron(*sst->base_state, elec_idx, new_pos, arena);
+  std::memcpy(sst->positions.matrix_view().row_ptr(elec_idx), new_pos, 3 * sizeof(double));
+  sst->current_psi = sst->base_state->current_psi;
+  if (std::isfinite(sst->current_psi.log_abs)) {
+    sst->current_psi.log_abs += spec_.eval_log(sst->positions.matrix_view());
   }
 }
 
@@ -1726,12 +1738,18 @@ std::complex<double> eval_zora_so_walker_energy(const SpinorCapableWavefunction&
       return cdouble(v_coulomb, 0.0) + t_zora + e_so;
     };
 
+    if (zopts.marginalize_spins && !wf.is_continuous_spin() &&
+        zopts.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+      throw std::invalid_argument(
+          "eval_zora_so_walker_energy: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+    }
     if (zopts.marginalize_spins && !wf.is_continuous_spin() && ne >= 1 &&
-        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons) {
-      const std::size_t n_cfg = (std::size_t(1) << ne);
+        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons &&
+        ne <= static_cast<std::size_t>(kMaxMarginalSpinElectrons)) {
+      const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
       double* lp_all = arena.alloc<double>(n_cfg);
       cdouble* el_all = arena.alloc<cdouble>(n_cfg);
-      double s_buf[32]{};
+      double* s_buf = arena.alloc_zero<double>(ne);
       double max_lp = -std::numeric_limits<double>::infinity();
 
       PsiVal cur_psi{};
@@ -1936,12 +1954,18 @@ SpinOrbitObservableResult eval_zora_spin_orbit_observable(
       r_out.jz = r_out.lz + r_out.sz;
     };
 
+    if (zopts.marginalize_spins && !wf.is_continuous_spin() &&
+        zopts.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+      throw std::invalid_argument(
+          "eval_zora_spin_orbit_observable: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+    }
     if (zopts.marginalize_spins && !wf.is_continuous_spin() && ne >= 1 &&
-        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons) {
-      const std::size_t n_cfg = (std::size_t(1) << ne);
+        static_cast<int>(ne) <= zopts.marginal_spin_max_electrons &&
+        ne <= static_cast<std::size_t>(kMaxMarginalSpinElectrons)) {
+      const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
       double* lp_all = arena.alloc<double>(n_cfg);
       SpinOrbitObservableResult* obs_all = arena.alloc<SpinOrbitObservableResult>(n_cfg);
-      double s_buf[32]{};
+      double* s_buf = arena.alloc_zero<double>(ne);
       double max_lp = -std::numeric_limits<double>::infinity();
       for (std::size_t m = 0; m < n_cfg; ++m) {
         for (std::size_t i = 0; i < ne; ++i) {
@@ -2323,7 +2347,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
     const double sing_val = wf.eval_spinor_singularity(R_ne3, nullptr, gs, nullptr);
 
     if (marginalize_spins && ne <= 10) {
-      const std::size_t n_cfg = (std::size_t(1) << ne);
+      const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
       cdouble* psi_m = arena.alloc_zero<cdouble>(n_cfg);
       cdouble* grad_m = arena.alloc_zero<cdouble>(n_cfg * D);
 
@@ -2336,7 +2360,7 @@ BpSo2eResult eval_bp_so_2e_observable(const SpinorCapableWavefunction& wf,
       cdouble* ph_mk = arena.alloc<cdouble>(n_cfg * K);
       cdouble* g_mk = arena.alloc_zero<cdouble>(n_cfg * K * D);
       double max_la = -std::numeric_limits<double>::infinity();
-      double s_vec[16]{};
+      double* s_vec = arena.alloc_zero<double>(ne);
 
       for (std::size_t m = 0; m < n_cfg; ++m) {
         core::ArenaScope sub(arena);
@@ -2574,7 +2598,7 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
   }
   const std::size_t K = wf.effective_determinants();
   const std::size_t knn = K * ne * ne;
-  const std::size_t n_cfg = (std::size_t(1) << ne);
+  const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
 
   core::ArenaScope scope(arena);
   double* comp = arena.alloc<double>(4 * knn);
@@ -2587,7 +2611,7 @@ double eval_spinor_marginalized_s2(const SpinorCapableWavefunction& wf,
   double* la_m = arena.alloc<double>(n_cfg);
   cdouble* ph_m = arena.alloc<cdouble>(n_cfg);
   double max_la = -std::numeric_limits<double>::infinity();
-  double s_vec[16]{};
+  double* s_vec = arena.alloc_zero<double>(ne);
 
   for (std::size_t m = 0; m < n_cfg; ++m) {
     core::ArenaScope sub(arena);
@@ -2823,6 +2847,10 @@ SOECPEvaluator::SOECPEvaluator(const SystemSpec& eff_sys,
                                const std::vector<const SOECPAtomSpec*>& atom_specs,
                                const SOECPOptions& opts)
     : eff_sys_(eff_sys), opts_(opts) {
+  if (opts_.marginalize_spins && opts_.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+    throw std::invalid_argument(
+        "SOECPEvaluator: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+  }
   rule_ = get_so_ecp_quadrature_rule(opts_.quad_points);
   obs_rule_ = get_so_ecp_quadrature_rule(std::max(opts_.quad_points, 38));
 
@@ -2838,6 +2866,9 @@ SOECPEvaluator::SOECPEvaluator(const SystemSpec& eff_sys,
       }
     }
     if (!has_nl) continue;
+    if (l_max >= kMaxSoEcpL) {
+      throw std::invalid_argument("SOECPEvaluator: ECP angular momentum l_max >= kMaxSoEcpL (16)");
+    }
 
     SOECPAtomEntry ent;
     ent.atom_idx = ia;
@@ -2913,9 +2944,15 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
   core::MatrixView<double> r_trial = core::make_arena_matrix<double>(arena, ne, 3, false);
   std::memcpy(r_trial.data(), R_ne3.data(), ne * 3 * sizeof(double));
 
+  if (opts_.marginalize_spins && !wf.is_continuous_spin() &&
+      opts_.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+    throw std::invalid_argument(
+        "SOECPEvaluator::eval_nonlocal: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+  }
   const bool do_marg = opts_.marginalize_spins && !wf.is_continuous_spin() &&
                        wf.has_spin_free_components() && ne >= 1 &&
-                       static_cast<int>(ne) <= opts_.marginal_spin_max_electrons;
+                       static_cast<int>(ne) <= opts_.marginal_spin_max_electrons &&
+                       ne <= static_cast<std::size_t>(kMaxMarginalSpinElectrons);
 
   // Base evaluation at R:
   double* comp_base = wf.has_spin_free_components() ? arena.alloc<double>(4 * knn) : nullptr;
@@ -2955,10 +2992,10 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
   };
 
   if (do_marg) {
-    const std::size_t n_cfg = (std::size_t(1) << ne);
+    const std::size_t n_cfg = static_cast<std::size_t>(std::uint64_t{1} << ne);
     PsiVal* pv_base = arena.alloc<PsiVal>(n_cfg);
     double max_la = -std::numeric_limits<double>::infinity();
-    double s_vec[16]{};
+    double* s_vec = arena.alloc_zero<double>(ne);
     for (std::size_t m = 0; m < n_cfg; ++m) {
       for (std::size_t i = 0; i < ne; ++i) s_vec[i] = ((m >> (ne - 1 - i)) & 1U) ? -1.0 : 1.0;
       pv_base[m] = eval_spin_psi_from_comp(comp_base, R_ne3, s_vec);
@@ -2980,13 +3017,16 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
     cdouble total_num{0.0, 0.0};
     double* comp_q = arena.alloc<double>(4 * knn);
     cdouble* psiq_m = arena.alloc<cdouble>(n_cfg);
-    double p_leg[16]{}, dp_leg[16]{}, v_sc[16]{}, v_so[16]{};
+    double p_leg[kMaxSoEcpL]{}, dp_leg[kMaxSoEcpL]{}, v_sc[kMaxSoEcpL]{}, v_so[kMaxSoEcpL]{};
 
     for (std::size_t ie = 0; ie < ne; ++ie) {
       const std::size_t bit_i = (std::size_t(1) << (ne - 1 - ie));
       const double rx = R3(ie, 0), ry = R3(ie, 1), rz = R3(ie, 2);
       for (std::size_t ea = 0; ea < entries_.size(); ++ea) {
         const auto& ent = entries_[ea];
+        if (ent.l_max < 0 || ent.l_max >= kMaxSoEcpL) {
+          throw std::invalid_argument("SOECPEvaluator::eval_nonlocal: ent.l_max out of range");
+        }
         const auto& ac = eff_sys_.atoms[ent.atom_idx].coords;
         const double dx = rx - ac[0], dy = ry - ac[1], dz = rz - ac[2];
         const double r2 = dx * dx + dy * dy + dz * dz;
@@ -3067,13 +3107,16 @@ std::complex<double> SOECPEvaluator::eval_nonlocal(const SpinorCapableWavefuncti
   double* comp_q = wf.has_spin_free_components() ? arena.alloc<double>(4 * knn) : nullptr;
   double* s_flip = arena.alloc<double>(ne);
   std::memcpy(s_flip, spins, ne * sizeof(double));
-  double p_leg[16]{}, dp_leg[16]{}, v_sc[16]{}, v_so[16]{};
+  double p_leg[kMaxSoEcpL]{}, dp_leg[kMaxSoEcpL]{}, v_sc[kMaxSoEcpL]{}, v_so[kMaxSoEcpL]{};
 
   for (std::size_t ie = 0; ie < ne; ++ie) {
     const double si = spins[ie];
     const double rx = R3(ie, 0), ry = R3(ie, 1), rz = R3(ie, 2);
     for (std::size_t ea = 0; ea < entries_.size(); ++ea) {
       const auto& ent = entries_[ea];
+      if (ent.l_max < 0 || ent.l_max >= kMaxSoEcpL) {
+        throw std::invalid_argument("SOECPEvaluator::eval_nonlocal: ent.l_max out of range");
+      }
       const auto& ac = eff_sys_.atoms[ent.atom_idx].coords;
       const double dx = rx - ac[0], dy = ry - ac[1], dz = rz - ac[2];
       const double r2 = dx * dx + dy * dy + dz * dz;

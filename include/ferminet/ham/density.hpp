@@ -30,9 +30,16 @@ class DensityMatrixEvaluator {
 
   const ScfWavefunction& scf_anchor() const noexcept { return scf_wf_; }
   std::size_t num_spin_channels() const noexcept {
-    return scf_wf_.system().nspins[1] > 0 ? 2 : 1;
+    return (scf_wf_.system().nspins[0] > 0 && scf_wf_.system().nspins[1] > 0) ? 2 : 1;
   }
-  std::size_t num_mo_alpha() const noexcept { return scf_wf_.spec().mo_coeff_alpha.dim(1); }
+  std::size_t num_mo_alpha() const noexcept {
+    const auto& sp = scf_wf_.spec();
+    if ((scf_wf_.system().nspins[0] == 0 || sp.mo_coeff_alpha.empty()) &&
+        !sp.mo_coeff_beta.empty()) {
+      return sp.mo_coeff_beta.dim(1);
+    }
+    return sp.mo_coeff_alpha.empty() ? sp.mo_coeff_beta.dim(1) : sp.mo_coeff_alpha.dim(1);
+  }
 
   /// Evaluate normalized one-electron Hartree-Fock marginal density `p_HF(r') = mean_{occ} |phi_occ(r')|^2`.
   double eval_hf_prob(const double r_prime[3], core::Arena& arena) const;

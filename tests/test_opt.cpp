@@ -4024,6 +4024,460 @@ void test_cpu_vjp_oos_guard_drift_and_res_ckpt() {
   }
 }
 
+void test_audit_remediation_regressions() {
+  std::printf("[Audit Remediation 1B Regressions in test_opt]\n");
+
+  // 1. P0.3: apply_inverse throws std::logic_error when !inverses_ready();
+  //    KfacOptimizer / KSpringOptimizer / EkSpringOptimizer refresh on first post-restore step
+  //    even when step_ % invert_every != 0.
+  {
+    std::vector<ParamBlockMeta> blocks = {
+        {"layer0/w", 0, 4, 2, 2, 1, false, 0, true, ParamBlockType::DenseKronecker, {2, 2}},
+    };
+    KfacCurvatureEstimator est(blocks, 4);
+    double g[4] = {1.0, 2.0, 3.0, 4.0}, out[4] = {};
+    bool threw = false;
+    try {
+      est.apply_inverse(g, out);
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+    REQUIRE_TRUE(threw, "P0.3: apply_inverse must throw std::logic_error when !inverses_ready()");
+
+    // KfacOptimizer step_from_grad at step_ = 3 with invert_every = 5 while !inverses_ready():
+    KfacConfig kcfg;
+    kcfg.invert_every = 5;
+    kcfg.cov_update_every = 1;
+    KfacOptimizer kopt(kcfg, blocks, 4);
+    kopt.set_step_count(3);
+    kopt.estimator().begin_batch();
+    double act[2] = {1.0, -0.5}, dy[2] = {0.3, 0.7};
+    kopt.estimator().accumulate_dense(0, core::ConstMatrixView(act, 1, 2), false,
+                                      core::ConstMatrixView(dy, 1, 2));
+    double params[4] = {0.1, 0.2, 0.3, 0.4};
+    auto kst = kopt.step_from_grad(params, g, 1, -1.0, 0.1);
+    REQUIRE_TRUE(kopt.estimator().inverses_ready() && std::isfinite(kst.step_norm) && kst.step_norm > 0.0,
+                 "P0.3: KfacOptimizer refreshes inverses when !inverses_ready() at non-multiple step");
+
+    // KSpringOptimizer step_from_subsample at step = 3 with invert_every = 5:
+    KSpringConfig kscfg;
+    kscfg.invert_every = 5;
+    kscfg.cov_update_every = 1;
+    kscfg.subsample_size = 2;
+    KSpringOptimizer ksopt(kscfg, blocks, 4, params);
+    ksopt.state().step = 3;
+    core::Tensor<double> O_sub({2, 4}, false);
+    O_sub(0, 0) = 0.5; O_sub(0, 1) = -0.3; O_sub(0, 2) = 0.2; O_sub(0, 3) = 0.1;
+    O_sub(1, 0) = -0.2; O_sub(1, 1) = 0.6; O_sub(1, 2) = -0.4; O_sub(1, 3) = 0.3;
+    auto ksst = ksopt.step_from_subsample(params, g, O_sub.matrix_view(), {}, 4, false, -1.0, 0.1);
+    REQUIRE_TRUE(ksopt.estimator().inverses_ready() && std::isfinite(ksst.step_norm) && ksst.step_norm > 0.0,
+                 "P0.3: KSpringOptimizer refreshes inverses when !inverses_ready() at non-multiple step");
+
+    // EkSpringOptimizer step_from_subsample at step = 3 with eig_update_every = 5 & !eigenbases_ready():
+    EkSpringConfig ecfg;
+    ecfg.eig_update_every = 5;
+    ecfg.cov_update_every = 5;
+    ecfg.cov_warmup_steps = 0;
+    ecfg.subsample_size = 2;
+    ecfg.use_geodesic = false;
+    ecfg.use_oos_trust_region = false;
+    EkSpringOptimizer eopt(ecfg, blocks, 4, params);
+    eopt.state().step = 3;
+    eopt.state().ekfac_step = 3;
+    REQUIRE_TRUE(!eopt.estimator().eigenbases_ready(), "P0.3: fresh/restored EkSpring starts !eigenbases_ready()");
+    auto est_st = eopt.step_from_subsample(params, g, O_sub.matrix_view(), {}, 4, false, -1.0, 0.1);
+    REQUIRE_TRUE(eopt.estimator().eigenbases_ready() && std::isfinite(est_st.step_norm) && est_st.step_norm > 0.0,
+                 "P0.3: EkSpringOptimizer refreshes eigenbases when !eigenbases_ready() at non-multiple step");
+  }
+
+  // 2. P0.5c: weighted_median ignores NaN / +Inf / -Inf without UB:
+  {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double vals[6] = {nan, 10.0, inf, 2.0, -inf, 6.0};
+    const double probs[6] = {0.5, 0.1, 0.2, 0.6, 0.1, 0.3};
+    const double med = weighted_median(vals, probs, 6);
+    REQUIRE_NEAR(med, 2.0, 1.0e-12, "P0.5c: weighted_median ignores NaN/Inf and returns finite weighted median");
+
+    const double all_bad[2] = {nan, inf};
+    const double bad_p[2] = {0.5, 0.5};
+    REQUIRE_NEAR(weighted_median(all_bad, bad_p, 2), 0.0, 1.0e-12,
+                 "P0.5c: weighted_median returns 0.0 cleanly when no finite values exist");
+  }
+
+  // 3. P1.1a: load_checkpoint_npz validates param-sized optimizer keys by leaf name:
+  {
+    const std::string path = "/tmp/nf_test_p11a_ckpt.npz";
+    CheckpointPayload pay;
+    pay.step = 2;
+    pay.optimizer_type = "ekspring";
+    pay.params = {1.0, 2.0, 3.0, 4.0};
+    pay.positions = core::Tensor<double>({2, 3}, false);
+    core::Tensor<double> bad_vel({3}, false);  // mismatch: P=4, size=3
+    bad_vel[0] = bad_vel[1] = bad_vel[2] = 0.0;
+    pay.opt_tensors["ekspring.velocity"] = bad_vel;
+    save_checkpoint_npz(path, pay);
+
+    bool threw_dot = false;
+    try {
+      (void)load_checkpoint_npz(path, 2, "ekspring", 4);
+    } catch (const std::runtime_error&) {
+      threw_dot = true;
+    }
+    REQUIRE_TRUE(threw_dot, "P1.1a: load_checkpoint_npz rejects mismatched 'ekspring.velocity' size");
+
+    pay.opt_tensors.clear();
+    pay.opt_tensors["adam.mu"] = bad_vel;
+    save_checkpoint_npz(path, pay);
+    bool threw_adam = false;
+    try {
+      (void)load_checkpoint_npz(path, 2, "adam", 4);
+    } catch (const std::runtime_error&) {
+      threw_adam = true;
+    }
+    REQUIRE_TRUE(threw_adam, "P1.1a: load_checkpoint_npz rejects mismatched 'adam.mu' size");
+
+    // Non-param scalar key (size 1) must still load fine:
+    pay.opt_tensors.clear();
+    core::Tensor<double> good_vel({4}, false);
+    for (int i = 0; i < 4; ++i) good_vel[static_cast<std::size_t>(i)] = 0.1 * i;
+    core::Tensor<double> scalar_step({1}, false);
+    scalar_step[0] = 2.0;
+    pay.opt_tensors["ekspring.velocity"] = good_vel;
+    pay.opt_tensors["opt_step"] = scalar_step;
+    save_checkpoint_npz(path, pay);
+    auto ro = load_checkpoint_npz(path, 2, "ekspring", 4);
+    REQUIRE_TRUE(ro.restored && ro.payload.opt_tensors.at("ekspring.velocity").size() == 4,
+                 "P1.1a: load_checkpoint_npz succeeds when param-sized keys match");
+    std::remove(path.c_str());
+  }
+
+  // 4. P1.1b: NpyStreamAppender append resume (truncate=false):
+  {
+    const std::string npy_path = "/tmp/nf_test_p11b_append.npy";
+    std::remove(npy_path.c_str());
+    {
+      NpyStreamAppender app;
+      app.open(npy_path, {3}, /*truncate=*/true);
+      double r0[3] = {1.0, 2.0, 3.0};
+      double r1[3] = {4.0, 5.0, 6.0};
+      double r2[3] = {7.0, 8.0, 9.0};
+      app.append(r0);
+      app.append(r1);
+      app.append(r2);
+    }
+    {
+      NpyStreamAppender app;
+      app.open(npy_path, {3}, /*truncate=*/false);
+      REQUIRE_TRUE(app.count() == 3, "P1.1b: resumed NpyStreamAppender count == 3");
+      double r3[3] = {10.0, 11.0, 12.0};
+      double r4[3] = {13.0, 14.0, 15.0};
+      app.append(r3);
+      app.append(r4);
+      REQUIRE_TRUE(app.count() == 5, "P1.1b: appended NpyStreamAppender count == 5");
+    }
+    std::ifstream ifs(npy_path, std::ios::binary);
+    std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const core::Tensor<double> loaded = decode_npy_to_f64(raw.data(), raw.size());
+    REQUIRE_TRUE(loaded.rank() == 2 && loaded.dim(0) == 5 && loaded.dim(1) == 3,
+                 "P1.1b: loaded resumed .npy has exact shape (5, 3)");
+    for (std::size_t i = 0; i < 15; ++i) {
+      REQUIRE_NEAR(loaded.data()[i], static_cast<double>(i + 1), 1.0e-15,
+                   "P1.1b: resumed .npy element exact parity");
+    }
+    // Mismatched column shape must throw:
+    bool threw_shape = false;
+    try {
+      NpyStreamAppender bad;
+      bad.open(npy_path, {4}, /*truncate=*/false);
+    } catch (const std::runtime_error&) {
+      threw_shape = true;
+    }
+    REQUIRE_TRUE(threw_shape, "P1.1b: NpyStreamAppender rejects mismatched column shape on resume");
+    std::remove(npy_path.c_str());
+  }
+
+  // 5. P1.1c: SpringOptimizer Adaptive damping & KSpring/EkSpring WeightDecayMode::Nullspace:
+  {
+    std::vector<ParamBlockMeta> blocks = {
+        {"layer0/w", 0, 4, 2, 2, 1, false, 0, true, ParamBlockType::DenseKronecker, {2, 2}},
+    };
+    SpringConfig scfg;
+    scfg.damping = {1.0e-3, DampingMode::Adaptive, 1.0e-5, 1.0e1, 0.0, 10000.0, 1.0e-3, 0.5};
+    scfg.lr = {0.01, 0.0, 1000.0};
+    scfg.weight_decay = 0.0;
+    SpringOptimizer sopt(scfg, blocks);
+    double p_s[4] = {1.0, -1.0, 0.5, 0.2};
+    sopt.init(4, p_s);
+
+    core::Tensor<double> O({2, 4}, false);
+    O(0, 0) = 1.0; O(0, 1) = 0.0; O(0, 2) = 0.0; O(0, 3) = 0.0;
+    O(1, 0) = 0.0; O(1, 1) = 1.0; O(1, 2) = 0.0; O(1, 3) = 0.0;
+    MatrixScoreProvider prov(O.matrix_view(), {});
+    const double el_lo[2] = {-1.0, 1.0};    // var = 1.0
+    const double el_hi[2] = {-10.0, 10.0};  // var = 100.0 -> brake > 1!
+    const auto st0 = sopt.step(p_s, prov, el_lo);
+    REQUIRE_TRUE(sopt.state().adaptive_var.initialized, "P1.1c: Spring Adaptive initializes adaptive_var");
+    const auto st1 = sopt.step(p_s, prov, el_hi);
+    REQUIRE_TRUE(st1.damping > st0.damping * 1.5,
+                 "P1.1c: Spring DampingMode::Adaptive increases damping on variance spike");
+
+    // KSpringOptimizer WeightDecayMode::Nullspace: O_bar_r * delta_wd == 0!
+    KSpringConfig kscfg;
+    kscfg.lr = {1.0, 0.0, 1000.0};
+    kscfg.subsample_size = 2;
+    kscfg.momentum = 0.0;
+    kscfg.weight_decay_mode = WeightDecayMode::Nullspace;
+    double p_k0[4] = {1.0, 2.0, 3.0, 4.0};
+    double p_k1[4] = {1.0, 2.0, 3.0, 4.0};
+    double g0[4] = {0.0, 0.0, 0.0, 0.0};
+    kscfg.weight_decay = 0.0;
+    KSpringOptimizer ks_nowd(kscfg, blocks, 4, p_k0);
+    kscfg.weight_decay = 0.5;
+    KSpringOptimizer ks_wd(kscfg, blocks, 4, p_k1);
+    O(0, 0) = 1.0; O(0, 1) = 0.5; O(0, 2) = 0.0; O(0, 3) = 0.0;
+    O(1, 0) = 0.0; O(1, 1) = 1.0; O(1, 2) = 0.5; O(1, 3) = 0.0;
+    // Center O along rows so O_bar = O - mean(O) is known:
+    // Actually nullspace projection is orthogonal to O_bar_r (centered rows O_sub - mean_row(O_sub))!
+    ks_nowd.step_from_subsample(p_k0, g0, O.matrix_view(), {}, 4, false, -1.0, 0.1);
+    ks_wd.step_from_subsample(p_k1, g0, O.matrix_view(), {}, 4, false, -1.0, 0.1);
+    double dw_ks[4];
+    double dw_ks_norm = 0.0;
+    for (int j = 0; j < 4; ++j) {
+      dw_ks[j] = p_k1[j] - p_k0[j];
+      dw_ks_norm += dw_ks[j] * dw_ks[j];
+    }
+    REQUIRE_TRUE(dw_ks_norm > 1.0e-4, "P1.1c: KSpring Nullspace WD produces non-zero weight decay step");
+    // O_bar_r row = O[0] - mean(O), orthogonal to delta_wd:
+    double obar_dot_ks = 0.0;
+    for (int i = 0; i < 2; ++i) {
+      double dot = 0.0;
+      for (int j = 0; j < 4; ++j) {
+        const double mean_j = 0.5 * (O(0, j) + O(1, j));
+        dot += (O(i, j) - mean_j) * dw_ks[j];
+      }
+      obar_dot_ks += dot * dot;
+    }
+    REQUIRE_TRUE(std::sqrt(obar_dot_ks) < 1.0e-10,
+                 "P1.1c: KSpring Nullspace WD satisfies ||O_bar_r * delta_wd|| < 1e-10");
+
+    // KSpringOptimizer DampingMode::Adaptive updates damping across steps:
+    {
+      KSpringConfig kadp;
+      kadp.damping = {1.0e-3, DampingMode::Adaptive, 1.0e-5, 1.0e1, 0.0, 10000.0, 1.0e-3, 0.5};
+      kadp.lr = {0.01, 0.0, 1000.0};
+      kadp.subsample_size = 2;
+      double p_kadp[4] = {1.0, -1.0, 0.5, 0.2};
+      KSpringOptimizer ks_adp(kadp, blocks, 4, p_kadp);
+      const auto kst0 = ks_adp.step_from_subsample(p_kadp, g0, O.matrix_view(), {}, 2, false, -1.0, 1.0);
+      REQUIRE_TRUE(ks_adp.state().adaptive_var.initialized,
+                   "P1.1c: KSpring Adaptive initializes adaptive_var");
+      const auto kst1 = ks_adp.step_from_subsample(p_kadp, g0, O.matrix_view(), {}, 2, false, -1.0, 100.0);
+      REQUIRE_TRUE(kst1.damping > kst0.damping * 1.5,
+                   "P1.1c: KSpring DampingMode::Adaptive increases damping on variance spike");
+    }
+
+    // EkSpringOptimizer WeightDecayMode::Nullspace:
+    EkSpringConfig ecfg;
+    ecfg.lr = {1.0, 0.0, 1000.0};
+    ecfg.subsample_size = 2;
+    ecfg.momentum = {0.0, 0.0, 0};
+    ecfg.weight_decay_mode = WeightDecayMode::Nullspace;
+    ecfg.use_geodesic = false;
+    ecfg.use_oos_trust_region = false;
+    double p_e0[4] = {1.0, 2.0, 3.0, 4.0};
+    double p_e1[4] = {1.0, 2.0, 3.0, 4.0};
+    ecfg.weight_decay = 0.0;
+    EkSpringOptimizer ek_nowd(ecfg, blocks, 4, p_e0);
+    ecfg.weight_decay = 0.5;
+    EkSpringOptimizer ek_wd(ecfg, blocks, 4, p_e1);
+    ek_nowd.step_from_subsample(p_e0, g0, O.matrix_view(), {}, 4, false, -1.0, 0.1);
+    ek_wd.step_from_subsample(p_e1, g0, O.matrix_view(), {}, 4, false, -1.0, 0.1);
+    double dw_ek[4];
+    double dw_ek_norm = 0.0;
+    for (int j = 0; j < 4; ++j) {
+      dw_ek[j] = p_e1[j] - p_e0[j];
+      dw_ek_norm += dw_ek[j] * dw_ek[j];
+    }
+    REQUIRE_TRUE(dw_ek_norm > 1.0e-4, "P1.1c: EkSpring Nullspace WD produces non-zero weight decay step");
+    double obar_dot_ek = 0.0;
+    for (int i = 0; i < 2; ++i) {
+      double dot = 0.0;
+      for (int j = 0; j < 4; ++j) {
+        const double mean_j = 0.5 * (O(0, j) + O(1, j));
+        dot += (O(i, j) - mean_j) * dw_ek[j];
+      }
+      obar_dot_ek += dot * dot;
+    }
+    REQUIRE_TRUE(std::sqrt(obar_dot_ek) < 1.0e-10,
+                 "P1.1c: EkSpring Nullspace WD satisfies ||O_bar_r * delta_wd|| < 1e-10");
+  }
+
+  // 6. P1.1e: smc_weights support in KfacOptimizer, KSpringOptimizer, EkSpringOptimizer step_wavefunction:
+  {
+    FiveBlockSyntheticWavefunction wf_u(false, 3030ULL), wf_w(false, 3030ULL);
+    const std::size_t B = 4, P = wf_u.num_params();
+    core::Tensor<double> pos({B, 6}, false);
+    core::PCG64 rng(7070ULL);
+    rng.fill_normal(pos.data(), pos.size(), 0.0, 0.8);
+    // Concentrate all SMC weight on walker 0, while walker 1..3 have large opposing energies:
+    const double el_re[4] = {-1.0, 50.0, -50.0, 20.0};
+    const double w_skew[4] = {1000.0, 0.0, 0.0, 0.0};
+    const double w_unif[4] = {1.0, 1.0, 1.0, 1.0};
+
+    // With all weight on walker 0, clipped residual eps_bar_0 == (el_0 - el_0) == 0 -> ZERO parameter update!
+    {
+      KfacConfig kc;
+      KfacOptimizer ko(kc, wf_w.param_blocks(), P);
+      const auto st_w = ko.step_wavefunction(wf_w, pos.matrix_view(), el_re, nullptr, 5.0, false, true, 1, w_skew);
+      REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12,
+                   "P1.1e: KfacOptimizer::step_wavefunction honors smc_weights (zero residual when 1 walker carries all weight)");
+      KfacOptimizer ku(kc, wf_u.param_blocks(), P);
+      const auto st_u = ku.step_wavefunction(wf_u, pos.matrix_view(), el_re, nullptr, 5.0, false, true, 1, w_unif);
+      REQUIRE_TRUE(st_u.step_norm > 1.0e-6, "P1.1e: uniform weights produce non-zero Kfac update");
+    }
+    {
+      KSpringConfig ksc;
+      ksc.subsample_size = 4;
+      std::vector<double> p0(P);
+      wf_w.get_params(p0.data());
+      KSpringOptimizer kso(ksc, wf_w.param_blocks(), P, p0.data());
+      const auto st_w = kso.step_wavefunction(wf_w, pos.matrix_view(), el_re, nullptr, 1, w_skew);
+      REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12,
+                   "P1.1e: KSpringOptimizer::step_wavefunction honors smc_weights");
+    }
+    {
+      EkSpringConfig ec;
+      ec.subsample_size = 4;
+      ec.use_geodesic = false;
+      ec.use_oos_trust_region = false;
+      std::vector<double> p0(P);
+      wf_w.get_params(p0.data());
+      EkSpringOptimizer eso(ec, wf_w.param_blocks(), P, p0.data());
+      const auto st_w = eso.step_wavefunction(wf_w, pos.matrix_view(), el_re, nullptr, 42ULL, 1, w_skew);
+      REQUIRE_NEAR(st_w.step_norm, 0.0, 1.0e-12,
+                   "P1.1e: EkSpringOptimizer::step_wavefunction honors smc_weights");
+    }
+  }
+
+  // 7. P1.1f & Stage 3.2a/3.2b: FieldDesc round-trip, strict as_bool, metric_drift null, NaN to_json, damping_delay=0, make_optimizer, ResConfig inheritance:
+  {
+    auto cfg = presets::make_atom("He");
+    cfg.network.lapnet.rescale_inputs = false;
+    cfg.optim.adam.eps_root = 1.0e-6;
+    cfg.optim.lamb.global_grad_clip = 2.5;
+    cfg.optim.wqmc.huber_delta = 1.5;
+    cfg.optim.basis_anchor.guiding_weight = 0.4;
+    cfg.optim.maxmin_anchor.stiefel_lr = 0.08;
+    cfg.optim.ekspring.cov_ema_decay = 0.91;
+    cfg.optim.ekspring.damping.damping_delay = 0.0;
+    cfg.optim.res.damping.damping_delay = 0.0;
+    cfg.optim.res.step_scale = 0.7;
+    cfg.observables.density_basis = "cc-pvdz";
+    cfg.mcmc.metric_drift = true;
+    cfg.sync_subconfigs();
+    cfg.validate();  // damping_delay == 0.0 must be valid!
+
+    const std::string j = cfg.to_json();
+    auto rt = FermiNetConfig::from_json(j);
+    rt.validate();
+    REQUIRE_TRUE(!rt.network.lapnet.rescale_inputs, "P1.1f/3.2b: round-trip lapnet.rescale_inputs");
+    REQUIRE_NEAR(rt.optim.adam.eps_root, 1.0e-6, 1.0e-15, "P1.1f/3.2b: round-trip adam.eps_root");
+    REQUIRE_NEAR(rt.optim.lamb.global_grad_clip, 2.5, 1.0e-15, "P1.1f/3.2b: round-trip lamb.global_grad_clip");
+    REQUIRE_NEAR(rt.optim.wqmc.huber_delta, 1.5, 1.0e-15, "P1.1f/3.2b: round-trip wqmc.huber_delta");
+    REQUIRE_NEAR(rt.optim.basis_anchor.guiding_weight, 0.4, 1.0e-15, "P1.1f/3.2b: round-trip basis_anchor.guiding_weight");
+    REQUIRE_NEAR(rt.optim.maxmin_anchor.stiefel_lr, 0.08, 1.0e-15, "P1.1f/3.2b: round-trip maxmin_anchor.stiefel_lr");
+    REQUIRE_NEAR(rt.optim.ekspring.cov_ema_decay, 0.91, 1.0e-15, "P1.1f/3.2b: round-trip ekspring.cov_ema_decay");
+    REQUIRE_NEAR(rt.optim.res.step_scale, 0.7, 1.0e-15, "P1.1f/3.2b: round-trip res.step_scale");
+    REQUIRE_TRUE(rt.observables.density_basis == "cc-pvdz", "P1.1f/3.2b: round-trip observables.density_basis");
+
+    // P1.1f Gate 2 regression: parent/subconfig sync & alphabetical JSON walk must not clobber explicit overrides:
+    {
+      auto cfg_ov = presets::make_atom("He");
+      cfg_ov.network.rescale_inputs = true;
+      cfg_ov.network.lapnet.rescale_inputs = false;
+      cfg_ov.optim.lr.rate = 0.05;
+      cfg_ov.optim.lr.delay = 10000.0;
+      cfg_ov.optim.clip_median = false;
+      cfg_ov.optim.clip_local_energy = 5.0;
+      cfg_ov.optim.res.lr.rate = 0.0125;
+      cfg_ov.optim.res.lr.delay = 250.0;
+      cfg_ov.optim.res.clip_from_median = true;
+      cfg_ov.optim.res.clip_local_energy = 7.5;
+      cfg_ov.optim.spring.lr.delay = 777.0;
+      const std::string j_ov = cfg_ov.to_json();
+      const auto rt_ov = FermiNetConfig::from_json(j_ov);
+      REQUIRE_TRUE(rt_ov.network.rescale_inputs, "P1.1f: round-trip network.rescale_inputs=true");
+      REQUIRE_TRUE(!rt_ov.network.lapnet.rescale_inputs,
+                   "P1.1f: round-trip preserves network.lapnet.rescale_inputs=false despite network.rescale_inputs=true");
+      REQUIRE_NEAR(rt_ov.optim.lr.rate, 0.05, 1.0e-15, "P1.1f: round-trip optim.lr.rate");
+      REQUIRE_NEAR(rt_ov.optim.lr.delay, 10000.0, 1.0e-15, "P1.1f: round-trip optim.lr.delay");
+      REQUIRE_NEAR(rt_ov.optim.res.lr.rate, 0.0125, 1.0e-15,
+                   "P1.1f: round-trip preserves optim.res.lr.rate override");
+      REQUIRE_NEAR(rt_ov.optim.res.lr.delay, 250.0, 1.0e-15,
+                   "P1.1f: round-trip preserves optim.res.lr.delay override");
+      REQUIRE_TRUE(rt_ov.optim.res.clip_from_median,
+                   "P1.1f: round-trip preserves optim.res.clip_from_median override");
+      REQUIRE_NEAR(rt_ov.optim.res.clip_local_energy, 7.5, 1.0e-15,
+                   "P1.1f: round-trip preserves optim.res.clip_local_energy override");
+      REQUIRE_NEAR(rt_ov.optim.spring.lr.delay, 777.0, 1.0e-15,
+                   "P1.1f: round-trip preserves optim.spring.lr.delay override");
+      REQUIRE_TRUE(rt_ov.to_json() == j_ov,
+                   "P1.1f: full FermiNetConfig::from_json(cfg.to_json()).to_json() == cfg.to_json()");
+    }
+
+    // metric_drift null resets optional:
+    auto rt_null = FermiNetConfig::from_json("{\"mcmc\": {\"metric_drift\": true}}");
+    REQUIRE_TRUE(rt_null.mcmc.metric_drift.has_value() && *rt_null.mcmc.metric_drift,
+                 "P1.1f: metric_drift=true parsed");
+    auto rt_reset = FermiNetConfig::from_json("{\"mcmc\": {\"metric_drift\": true, \"unr_metric_drift\": null}}");
+    REQUIRE_TRUE(!rt_reset.mcmc.metric_drift.has_value(),
+                 "P1.1f: null mcmc.unr_metric_drift resets metric_drift to nullopt");
+
+    // Invalid bool throws:
+    bool threw_bool = false;
+    try {
+      (void)FermiNetConfig::from_json("{\"smc\": {\"enabled\": \"maybe\"}}");
+    } catch (const std::invalid_argument&) {
+      threw_bool = true;
+    }
+    REQUIRE_TRUE(threw_bool, "P1.1f: from_json rejects invalid boolean string 'maybe'");
+
+    // to_json rejects NaN/Inf:
+    auto bad_nan = cfg;
+    bad_nan.optim.kfac.damping = std::numeric_limits<double>::quiet_NaN();
+    bool threw_nan = false;
+    try {
+      (void)bad_nan.to_json();
+    } catch (const std::invalid_argument&) {
+      threw_nan = true;
+    }
+    REQUIRE_TRUE(threw_nan, "P1.1f: to_json rejects NaN");
+
+    // Stage 3.2a: ResConfig inherits EkSpringConfig & make_optimizer polymorphic factory:
+    ResConfig rc;
+    rc.lr_damping_coscale = 0.25;
+    rc.damping_noise_floor_scale = 0.5;
+    rc.center_diag = true;
+    EkSpringConfig ec_conv = rc.to_ekspring_config();
+    REQUIRE_NEAR(ec_conv.lr_damping_coscale, 0.25, 1.0e-15, "Stage 3.2a: ResConfig inherits lr_damping_coscale");
+    REQUIRE_NEAR(ec_conv.damping_noise_floor_scale, 0.5, 1.0e-15, "Stage 3.2a: ResConfig inherits damping_noise_floor_scale");
+    REQUIRE_TRUE(ec_conv.center_diag, "Stage 3.2a: ResConfig inherits center_diag");
+
+    std::vector<ParamBlockMeta> blocks = {
+        {"layer0/w", 0, 4, 2, 2, 1, false, 0, true, ParamBlockType::DenseKronecker, {2, 2}},
+    };
+    const double p0[4] = {0.1, 0.2, 0.3, 0.4};
+    cfg.optim.optimizer = "none";
+    REQUIRE_TRUE(make_optimizer(cfg.optim, blocks, 4, p0) == nullptr, "Stage 3.2a: make_optimizer('none') returns nullptr");
+    for (const char* name : {"adam", "lamb", "kfac", "spring", "kspring", "ekspring", "res", "proximal_ekspring"}) {
+      cfg.optim.optimizer = name;
+      auto opt = make_optimizer(cfg.optim, blocks, 4, p0);
+      REQUIRE_TRUE(opt != nullptr, (std::string("Stage 3.2a: make_optimizer creates ") + name).c_str());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4062,6 +4516,9 @@ int main() {
 
   test_cpu_vjp_oos_guard_drift_and_res_ckpt();
   std::printf("[PASS] 10. CPU Full-Batch VJP, Disjoint OOS Guard, Non-Finite OOS, Ring m_diag Drift & RES Ckpt\n");
+
+  test_audit_remediation_regressions();
+  std::printf("[PASS] 11. Audit Remediation 1B Regressions (P0.3, P0.5c, P1.1a/b/c/e/f, Stage 3.2a/b)\n");
 
   bench_optimizers();
   std::printf("=== ALL ferminet_opt TESTS PASSED (100%%) ===\n");

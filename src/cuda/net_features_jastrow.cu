@@ -1,3 +1,4 @@
+#include "src/cuda/cuda_math_primitives.cuh"
 #include "src/cuda/net_common.cuh"
 
 #include <algorithm>
@@ -221,10 +222,12 @@ inline void launch_accum_kfac_diag_from_O(cudaStream_t stream,
   if (param_size < 32) {
     accum_kfac_diag_from_O_small_kernel<T><<<static_cast<unsigned int>(param_size), 256, 0, stream>>>(
         O_c, param_offset, param_size, inv_b_total, diag_sq_acc, diag_sum_acc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const unsigned int n_tiles = static_cast<unsigned int>((param_size + 31) / 32);
     accum_kfac_diag_from_O_tiled_kernel<T><<<n_tiles, dim3(32, 8), 0, stream>>>(
         O_c, param_offset, param_size, inv_b_total, diag_sq_acc, diag_sum_acc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -653,13 +656,17 @@ __global__ void eval_h1_primal_kernel(std::size_t B_c,
       dst[3] = static_cast<T>(uz * s);
     }
     if (fp.zora_features) {
-      const double z = (I < 64) ? fp.z_scale[I] : 1.0;
-      const double zr = z * r;
-      const double g = z / (1.0 + zr);
-      dst[4] = static_cast<T>(log1p(zr));
-      dst[5] = static_cast<T>(ux * g);
-      dst[6] = static_cast<T>(uy * g);
-      dst[7] = static_cast<T>(uz * g);
+      const double z =
+          (I < static_cast<std::size_t>(fp.z_scale_len) && fp.d_z_scale != nullptr)
+              ? fp.d_z_scale[I]
+              : 1.0;
+      const double u_arr[3] = {ux, uy, uz};
+      double z_arr[4];
+      primitives::eval_zora_1e(z, r, u_arr, z_arr);
+      dst[4] = static_cast<T>(z_arr[0]);
+      dst[5] = static_cast<T>(z_arr[1]);
+      dst[6] = static_cast<T>(z_arr[2]);
+      dst[7] = static_cast<T>(z_arr[3]);
     }
   } else {
     const std::size_t stride_a = fp.include_r_ae ? 7 : 6;
@@ -857,29 +864,16 @@ __global__ void build_one_electron_feature_jet_kernel(std::size_t B_c,
       for (int c = 0; c < 4; ++c) feat[p][c] = f4[p][c];
     }
     if (fp.zora_features) {
-      const double z = (I < 64) ? fp.z_scale[I] : 1.0;
-      const double zr = z * r_val;
-      const double g = z / (1.0 + zr);
-      const double dg = -g * g;
-      const double d2g = 2.0 * g * g * g;
-      const double gr_norm2 = r_grad[0] * r_grad[0] + r_grad[1] * r_grad[1] + r_grad[2] * r_grad[2];
-      feat[0][4] = log1p(zr);
-      feat[1][4] = g * r_grad[0];
-      feat[2][4] = g * r_grad[1];
-      feat[3][4] = g * r_grad[2];
-      feat[4][4] = g * r_lap + dg * gr_norm2;
-      const double gg0 = dg * r_grad[0];
-      const double gg1 = dg * r_grad[1];
-      const double gg2 = dg * r_grad[2];
-      const double lap_g = dg * r_lap + d2g * gr_norm2;
+      const double z =
+          (I < static_cast<std::size_t>(fp.z_scale_len) && fp.d_z_scale != nullptr)
+              ? fp.d_z_scale[I]
+              : 1.0;
+      double z5[5][4];
+      primitives::eval_zora_1e_5p(z, u_val, u_grad, u_lap, r_val, r_grad, r_lap, z5);
 #pragma unroll
-      for (int a = 0; a < 3; ++a) {
-        feat[0][5 + a] = u_val[a] * g;
-        const double gu0 = u_grad[0][a], gu1 = u_grad[1][a], gu2 = u_grad[2][a];
-        feat[1][5 + a] = gu0 * g + u_val[a] * gg0;
-        feat[2][5 + a] = gu1 * g + u_val[a] * gg1;
-        feat[3][5 + a] = gu2 * g + u_val[a] * gg2;
-        feat[4][5 + a] = u_lap[a] * g + u_val[a] * lap_g + 2.0 * (gu0 * gg0 + gu1 * gg1 + gu2 * gg2);
+      for (int p = 0; p < 5; ++p) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) feat[p][4 + c] = z5[p][c];
       }
     }
   } else {
@@ -1692,6 +1686,7 @@ void add_constant_scalar_batch(CudaContext& ctx, T delta, T* d_vec, std::size_t 
   if (n == 0 || delta == T(0) || d_vec == nullptr) return;
   add_const_scalar_kernel<T>
       <<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(delta, d_vec, n);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1766,6 +1761,7 @@ void commit_per_walker_param_block(CudaContext& ctx,
     copy_submat_to_O_kernel<T>
         <<<static_cast<unsigned int>((B_c * param_size + 255) / 256), 256, 0, ctx.stream()>>>(
             d_per_w, B_c, param_size, spring_dO, param_offset);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (spring_dO.empty() && kfac_stats != nullptr && blk_idx < kfac_stats->num_blocks() &&
       (*kfac_stats)[blk_idx].has_diagonal() && B_total > 0) {
@@ -1799,12 +1795,14 @@ void cuda_build_raw_coords_batch(CudaContext& ctx,
     build_raw_ae_kernel<T>
         <<<static_cast<unsigned int>((tot_ae + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, nelec, natoms, d_R_b_x_3ne, d_atoms_na_x_3, d_ae_out, d_r_ae_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (d_ee_out != nullptr && d_r_ee_out != nullptr) {
     const std::size_t tot_ee = B_c * nelec * nelec;
     build_raw_ee_kernel<T>
         <<<static_cast<unsigned int>((tot_ee + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, nelec, d_R_b_x_3ne, d_ee_out, d_r_ee_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1824,12 +1822,14 @@ void cuda_eval_input_features_primal_batch(CudaContext& ctx,
     eval_h1_primal_kernel<T>
         <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, fp, d_ae, d_r_ae, d_h1_bt_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (d_h2_bpair_out != nullptr && fp.d2_in > 0) {
     const std::size_t tot = B_c * static_cast<std::size_t>(fp.nelec * fp.nelec);
     eval_h2_primal_kernel<T>
         <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, fp, d_ee, d_r_ee, d_h2_bpair_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1846,6 +1846,7 @@ void cuda_append_spins_primal_batch(CudaContext& ctx,
   append_spins_primal_kernel<T>
       <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, nelec, d1_in, d_ae_feat_bt, d_spins_ne, d_feat_bt_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1869,6 +1870,7 @@ void cuda_build_one_electron_feature_jet_batch(CudaContext& ctx,
       <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, fp, d_R_b_x_3ne, d_atoms_na_x_3, d_metric_chol_LT, h1_jet_out, ae_loc_5p_out,
           rae_loc_5p_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1881,6 +1883,7 @@ void cuda_append_spins_jet_batch(CudaContext& ctx,
   append_spins_jet_kernel<T>
       <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
           ae_feat_jet, d_spins_ne, feat_jet_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1896,6 +1899,7 @@ void cuda_build_two_electron_rel_feature_jet_batch(CudaContext& ctx,
   build_two_electron_rel_feature_jet_kernel<T>
       <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, fp, d_R_b_x_3ne, d_metric_chol_LT, ee_rel_5p_out, d_pair_maps_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1922,6 +1926,7 @@ void cuda_build_two_electron_full_feature_jet_batch(CudaContext& ctx,
   scatter_rel_5p_to_full_ee_jet_kernel<T>
       <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, ne, ee_rel_5p, d_maps, d_metric_chol_LT != nullptr, ee_full_jet_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1940,6 +1945,7 @@ void cuda_eval_jastrow_primal_batch(CudaContext& ctx,
   eval_jastrow_primal_kernel<T>
       <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
           B_c, jp, d_params, d_ee, d_r_ee, d_j_val_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1964,21 +1970,10 @@ void cuda_eval_jastrow_jet_accum_batch(CudaContext& ctx,
       std::min(max_pb, std::max(std::size_t{1}, std::max(target_pb, work_pb)));
 
   const std::size_t want_smem = (d_grad_r_inout != nullptr) ? (D * sizeof(T)) : 0;
-  const std::size_t max_optin_smem =
-      (ctx.props().shared_mem_per_block_optin > 64)
-          ? (ctx.props().shared_mem_per_block_optin - 64)
-          : (48 * 1024 - 64);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 64)
-          ? (ctx.props().shared_mem_per_block - 64)
-          : (48 * 1024 - 64);
-  const bool use_smem = (d_grad_r_inout != nullptr) && (want_smem <= max_optin_smem);
+  const bool use_smem =
+      (d_grad_r_inout != nullptr) &&
+      configure_kernel_smem(ctx, eval_jastrow_jet_accum_kernel<T>, want_smem, false);
   const std::size_t smem_bytes = use_smem ? want_smem : 0;
-  if (use_smem && smem_bytes > default_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        eval_jastrow_jet_accum_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(smem_bytes)));
-  }
 
   constexpr std::size_t kMaxGridY = 32768;
   for (std::size_t b0 = 0; b0 < B_c; b0 += kMaxGridY) {
@@ -1991,6 +1986,7 @@ void cuda_eval_jastrow_jet_accum_batch(CudaContext& ctx,
         (d_grad_r_inout != nullptr) ? (d_grad_r_inout + b0 * D) : nullptr,
         (d_lap_r_inout != nullptr) ? (d_lap_r_inout + b0) : nullptr,
         use_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -2013,6 +2009,7 @@ void cuda_eval_jastrow_vjp_batch(CudaContext& ctx,
   eval_jastrow_per_walker_vjp_kernel<T>
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, jp, d_params, d_ee, d_r_ee, d_dj_anti, d_dj_par, spring_dO);
+  FERMINET_CUDA_LAUNCH_CHECK();
   const std::size_t b_tot = (B_total > 0) ? B_total : B_c;
   if (jp.enabled == 2) {
     commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_iso, 1, d_upstream_dlog,

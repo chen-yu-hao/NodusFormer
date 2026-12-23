@@ -628,7 +628,8 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
                             GramWorkspace& ws,
                             const std::vector<ParamBlockMeta>* blocks,
                             core::PCG64* rng,
-                            core::Arena* scratch) {
+                            core::Arena* scratch,
+                            AdaptiveVarState* adaptive_state) {
   ws.provider = &provider;
   ws.is_complex = provider.is_complex();
   ws.num_walkers = provider.num_walkers();
@@ -717,7 +718,7 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
       ws.gram_trace = core::linalg::dot(P, ws.batch_diag.data(), ws.precond.d_inv.data());
     }
     ws.gram_trace_mean = compute_intensive_gram_trace_mean(ws.gram_trace, M, ws.is_complex);
-    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, nullptr);
+    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, adaptive_state);
 
     const bool need_o_prev = (phi_prev != nullptr && mu_t != 0.0);
     const bool use_gauge = (gram_cfg.mean_score_weight > 0.0);
@@ -1168,7 +1169,7 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout, P, blocks);
     ws.gram_trace = core::linalg::dot(P, ws.batch_diag.data(), ws.precond.d_inv.data());
     ws.gram_trace_mean = compute_intensive_gram_trace_mean(ws.gram_trace, M, ws.is_complex);
-    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, nullptr);
+    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, adaptive_state);
 
     std::vector<double> o_prev(M, 0.0);
     if (phi_prev != nullptr && mu_t != 0.0) {
@@ -1385,7 +1386,7 @@ void solve_spring_gram_into(const WalkerScoreProvider& provider,
         precond_cfg, step, ws.batch_diag.data(), diag_fisher_ema_inout, P, blocks);
     ws.gram_trace = core::linalg::dot(P, ws.batch_diag.data(), ws.precond.d_inv.data());
     ws.gram_trace_mean = compute_intensive_gram_trace_mean(ws.gram_trace, M, ws.is_complex);
-    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, nullptr);
+    ws.damping = compute_damping(damping_cfg, step, ws.gram_trace_mean, energy_variance, adaptive_state);
 
     // Sample `R = min(nystrom_rank, B)` landmark walkers without replacement (Fisher-Yates):
     const std::size_t R = std::min(std::max<std::size_t>(gram_cfg.nystrom_rank, 1), B);
@@ -1649,11 +1650,12 @@ GramWorkspace solve_spring_gram(const WalkerScoreProvider& provider,
                                 const GramConfig& gram_cfg,
                                 const std::vector<ParamBlockMeta>* blocks,
                                 core::PCG64* rng,
-                                core::Arena* scratch) {
+                                core::Arena* scratch,
+                                AdaptiveVarState* adaptive_state) {
   GramWorkspace ws;
   solve_spring_gram_into(provider, eps_bar, walker_weights, phi_prev, diag_fisher_ema_inout,
                          step, mu_t, precond_cfg, damping_cfg, energy_variance, gram_cfg,
-                         ws, blocks, rng, scratch);
+                         ws, blocks, rng, scratch, adaptive_state);
   return ws;
 }
 

@@ -1,6 +1,7 @@
 #include "ferminet/core/vjp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -219,7 +220,7 @@ void layernorm_vjp(ConstMatrixView X,
                    double* dgamma,
                    double* dbeta,
                    bool accumulate_params,
-                   bool accumulate_dx) noexcept {
+                   bool accumulate_dx) {
   const std::size_t T = X.rows();
   const std::size_t C = X.cols();
   assert(dY.rows() == T && dY.cols() == C);
@@ -234,8 +235,16 @@ void layernorm_vjp(ConstMatrixView X,
   }
 
   const double inv_c = 1.0 / static_cast<double>(C);
-  std::vector<double> xhat(C);
-  std::vector<double> dxhat(C);
+  constexpr std::size_t kSmallBuf = 256;
+  std::array<double, kSmallBuf * 2> stack_buf{};
+  std::vector<double> heap_buf;
+  double* buf = stack_buf.data();
+  if (C > kSmallBuf) {
+    heap_buf.resize(2 * C);
+    buf = heap_buf.data();
+  }
+  double* xhat = buf;
+  double* dxhat = buf + C;
 
   for (std::size_t t = 0; t < T; ++t) {
     const double* xr = X.row_ptr(t);
@@ -292,7 +301,7 @@ void rmsnorm_vjp(ConstMatrixView X,
                  MatrixView<double> dX,
                  double* dgamma,
                  bool accumulate_params,
-                 bool accumulate_dx) noexcept {
+                 bool accumulate_dx) {
   const std::size_t T = X.rows();
   const std::size_t C = X.cols();
   assert(dY.rows() == T && dY.cols() == C);
@@ -306,8 +315,16 @@ void rmsnorm_vjp(ConstMatrixView X,
   }
 
   const double inv_c = 1.0 / static_cast<double>(C);
-  std::vector<double> xhat(C);
-  std::vector<double> dxhat(C);
+  constexpr std::size_t kSmallBuf = 256;
+  std::array<double, kSmallBuf * 2> stack_buf{};
+  std::vector<double> heap_buf;
+  double* buf = stack_buf.data();
+  if (C > kSmallBuf) {
+    heap_buf.resize(2 * C);
+    buf = heap_buf.data();
+  }
+  double* xhat = buf;
+  double* dxhat = buf + C;
 
   for (std::size_t t = 0; t < T; ++t) {
     const double* xr = X.row_ptr(t);
@@ -350,14 +367,21 @@ void rmsnorm_vjp(ConstMatrixView X,
 void softmax_vjp(ConstMatrixView S,
                  ConstMatrixView dP,
                  MatrixView<double> dS,
-                 bool accumulate_ds) noexcept {
+                 bool accumulate_ds) {
   const std::size_t T = S.rows();
   const std::size_t K = S.cols();
   assert(dP.rows() == T && dP.cols() == K);
   assert(dS.rows() == T && dS.cols() == K);
   if (T == 0 || K == 0) return;
 
-  std::vector<double> p(K);
+  constexpr std::size_t kSmallBuf = 256;
+  std::array<double, kSmallBuf> stack_p{};
+  std::vector<double> heap_p;
+  double* p = stack_p.data();
+  if (K > kSmallBuf) {
+    heap_p.resize(K);
+    p = heap_p.data();
+  }
   for (std::size_t t = 0; t < T; ++t) {
     const double* sr = S.row_ptr(t);
     const double* dpr = dP.row_ptr(t);

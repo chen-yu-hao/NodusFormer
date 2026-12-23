@@ -748,6 +748,133 @@ void test_gpu_e2e_convergence_and_checkpoint() {
   }
 }
 
+void test_zora_so_large_ne_130_parity(cuda::CudaContext& ctx) {
+  std::printf("--- ZORA-SO ne=130 (D=390 > kMaxZoraD) Global Scratch Spill Parity ---\n");
+  SystemSpec sys;
+  for (int idx = 0; idx < 13; ++idx) {
+    const int ix = idx % 3;
+    const int iy = (idx / 3) % 3;
+    const int iz = idx / 9;
+    sys.atoms.push_back(Atom("Ne", 10, {4.5 * ix, 4.5 * iy, 4.5 * iz}));
+  }
+  sys.nspins = {65, 65};  // ne = 130 > kMaxZoraNe(128), D = 390 > kMaxZoraD(384)
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t D = 3 * ne;
+
+  ham::HamiltonianOptions ham_opts;
+  ham_opts.relativistic = ham::RelativisticHamiltonianKind::kZoraSo;
+  ham_opts.zora_options.potential = ham::ZoraPotentialKind::kAtomicMapa;
+  ham_opts.zora_options.spin_orbit = true;
+  ham_opts.zora_options.so_screening = ham::SoScreeningKind::kBoettger;
+  ham_opts.zora_options.marginalize_spins = false;
+  ham::LocalEnergyEvaluator cpu_le(sys, ham_opts);
+  cuda::GpuRelativisticEngine<double> gpu_rel(ctx, cpu_le);
+
+  PCG64 rng(20261223ULL);
+  std::vector<double> h_R(D);
+  for (std::size_t i = 0; i < ne; ++i) {
+    const auto& a = sys.atoms[i / 10];
+    h_R[3 * i + 0] = a.coords[0] + 0.45 * rng.normal() + 0.15;
+    h_R[3 * i + 1] = a.coords[1] + 0.45 * rng.normal() - 0.12;
+    h_R[3 * i + 2] = a.coords[2] + 0.45 * rng.normal() + 0.18;
+  }
+
+  Arena arena(16 * 1024 * 1024);
+  ConstMatrixView R_view(h_R.data(), ne, 3);
+  double vee = 0.0, vei = 0.0, vii = 0.0;
+  cpu_le.eval_local_potentials(R_view, arena, vee, vei, vii);
+  const double v_coul = vee + vei + vii;
+
+  cuda::DeviceBuffer<double> d_R(D), d_spins(ne), d_E_re(1), d_E_im(1);
+  d_R.upload(h_R.data(), D, ctx.stream());
+
+  // Case A: Discrete spin (`+-1`) + SimpleEE Jastrow + Nuclear Singularity + Thomson cusp
+  {
+    net::SpinorConfig cfg;
+    cfg.backbone = "psiformer";
+    cfg.determinants = 1;
+    cfg.num_layers = 1;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 8;
+    cfg.mlp_hidden_dims = {32};
+    cfg.spin_representation = "discrete";
+    cfg.spin_in_backbone = 0;
+    cfg.jastrow = net::JastrowKind::kSimpleEE;
+    cfg.nuclear_singularity = true;
+    cfg.thomson_cusp = true;
+    cfg.so_adapted_orbitals = true;
+    cfg.zora_features = false;
+
+    net::SpinorWavefunction cpu_wf(sys, cfg, 901ULL);
+    std::vector<double> h_spins(ne);
+    for (std::size_t i = 0; i < ne; ++i) {
+      h_spins[i] = ((i % 3) == 0) ? -1.0 : 1.0;
+    }
+    cpu_wf.set_current_spins(h_spins.data(), ne);
+
+    arena.reset();
+    const auto cpu_e = ham::eval_zora_so_walker_energy(cpu_wf, cpu_le.zora(), R_view, h_spins.data(), v_coul, arena);
+
+    cuda::GpuSpinorWavefunction<double> gpu_wf(ctx, cpu_wf);
+    d_spins.upload(h_spins.data(), ne, ctx.stream());
+    gpu_rel.eval_zora_so_energy_batch(ctx, gpu_wf, 1, d_R.data(), d_spins.data(), d_E_re.data(), d_E_im.data());
+
+    double gpu_re = 0.0, gpu_im = 0.0;
+    d_E_re.download(&gpu_re, 1, ctx.stream());
+    d_E_im.download(&gpu_im, 1, ctx.stream());
+    ctx.synchronize();
+
+    std::printf("  [ne=130 discrete]   CPU=(%.8f, %.8f) GPU=(%.8f, %.8f)\n",
+                cpu_e.real(), cpu_e.imag(), gpu_re, gpu_im);
+    CHECK_TRUE(std::isfinite(gpu_re) && std::isfinite(gpu_im));
+    CHECK_CLOSE(gpu_re, cpu_e.real(), 1e-8, "ne=130 discrete ZORA-SO E_re parity");
+    CHECK_CLOSE(gpu_im, cpu_e.imag(), 1e-8, "ne=130 discrete ZORA-SO E_im parity");
+  }
+
+  // Case B: Continuous spin (`[0, 2*pi)`) + SpatialEE Jastrow + Nuclear Singularity + Thomson cusp
+  {
+    net::SpinorConfig cfg;
+    cfg.backbone = "psiformer";
+    cfg.determinants = 1;
+    cfg.num_layers = 1;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 8;
+    cfg.mlp_hidden_dims = {32};
+    cfg.spin_representation = "continuous";
+    cfg.spin_in_backbone = 0;
+    cfg.jastrow = net::JastrowKind::kSpatialEE;
+    cfg.nuclear_singularity = true;
+    cfg.thomson_cusp = true;
+    cfg.so_adapted_orbitals = true;
+    cfg.zora_features = false;
+
+    net::SpinorWavefunction cpu_wf(sys, cfg, 902ULL);
+    std::vector<double> h_spins(ne);
+    for (std::size_t i = 0; i < ne; ++i) {
+      h_spins[i] = 0.25 + 0.04 * static_cast<double>(i);
+    }
+    cpu_wf.set_current_spins(h_spins.data(), ne);
+
+    arena.reset();
+    const auto cpu_e = ham::eval_zora_so_walker_energy(cpu_wf, cpu_le.zora(), R_view, h_spins.data(), v_coul, arena);
+
+    cuda::GpuSpinorWavefunction<double> gpu_wf(ctx, cpu_wf);
+    d_spins.upload(h_spins.data(), ne, ctx.stream());
+    gpu_rel.eval_zora_so_energy_batch(ctx, gpu_wf, 1, d_R.data(), d_spins.data(), d_E_re.data(), d_E_im.data());
+
+    double gpu_re = 0.0, gpu_im = 0.0;
+    d_E_re.download(&gpu_re, 1, ctx.stream());
+    d_E_im.download(&gpu_im, 1, ctx.stream());
+    ctx.synchronize();
+
+    std::printf("  [ne=130 continuous] CPU=(%.8f, %.8f) GPU=(%.8f, %.8f)\n",
+                cpu_e.real(), cpu_e.imag(), gpu_re, gpu_im);
+    CHECK_TRUE(std::isfinite(gpu_re) && std::isfinite(gpu_im));
+    CHECK_CLOSE(gpu_re, cpu_e.real(), 1e-8, "ne=130 continuous ZORA-SO E_re parity");
+    CHECK_CLOSE(gpu_im, cpu_e.imag(), 1e-8, "ne=130 continuous ZORA-SO E_im parity");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -764,6 +891,7 @@ int main() {
   test_gpu_spinor_wavefunction_parity(ctx);
   test_gpu_relativistic_engine_and_spring_parity(ctx);
   test_gpu_e2e_convergence_and_checkpoint();
+  test_zora_so_large_ne_130_parity(ctx);
 
   if (g_failures == 0) {
     std::printf("==========================================================================\n");

@@ -342,6 +342,8 @@ class SpinorWavefunction final : public SpinorCapableWavefunction {
 // CPU Spinor MCMC Samplers: `2 x 2` Woodbury Spin Moves & `2^N` Marginalization
 // =============================================================================
 
+inline constexpr int kMaxMarginalSpinElectrons = 20;
+
 struct SpinorMcmcConfig {
   int steps = 10;
   double move_width = 0.02;

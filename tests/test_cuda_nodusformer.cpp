@@ -1,5 +1,6 @@
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/net.hpp"
+#include "ferminet/cuda/runtime.hpp"
 #include "ferminet/net/nodusformer.hpp"
 
 #include <algorithm>
@@ -3811,6 +3812,10 @@ void verify_pr55_densev_fast_suite(CudaContext& ctx) {
 }
 
 int main(int argc, char** argv) {
+  if (ferminet::cuda::device_count() <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
   if (argc == 2 && std::string(argv[1]) == "--bench-o3-jet") {
     CudaContext ctx;
     ctx.set_matmul_precision(ferminet::cuda::MatmulPrecision::kDefaultFp32);
@@ -5012,6 +5017,166 @@ int main(int argc, char** argv) {
       CHECK_COND(std::abs(ek_post[lay.off_lowrank_v] - 2.5 / (c_lr_0 * c_lr_0)) < 1.0e-12,
                  "mode=-3 scales lowrank_v curvature by c_lr^{-2}");
     }
+  }
+
+  // 70-atom ZORA feature parity test (`I >= 64` must use exact `z_scale[I]`, not fallback 1.0)
+  {
+    std::cout << "\n--- 70-atom ZORA feature parity (GpuNodusFormer<double>) ---\n";
+    SystemSpec sys;
+    sys.ndim = 3;
+    for (int a = 0; a < 70; ++a) {
+      const double ang = 0.27 * static_cast<double>(a);
+      const double rad = 1.9 + 0.09 * static_cast<double>(a);
+      const double charge = (a >= 64) ? (7.0 + static_cast<double>(a - 64)) : 1.0;
+      sys.atoms.push_back(Atom(a >= 64 ? "N" : "H", static_cast<int>(charge),
+                               {rad * std::cos(ang), rad * std::sin(ang),
+                                0.2 * ((a & 1) ? 1.0 : -1.0)},
+                               charge));
+    }
+    sys.nspins = {2, 2};
+    NodusFormerConfig cfg;
+    cfg.determinants = 2;
+    cfg.num_layers = 2;
+    cfg.embed_dim = 16;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 8;
+    cfg.qk_dim = 4;
+    cfg.mlp_hidden_dims = {16};
+    cfg.dense_steps = {1};
+    cfg.lowrank_rank = 4;
+    cfg.feature_layer.zora_features = true;
+    cfg.jastrow = JastrowKind::kSimpleEE;
+
+    NodusFormerWavefunction cpu_wf(sys, cfg, 7099ULL);
+    GpuNodusFormer<double> gpu_wf(ctx, cpu_wf);
+
+    const std::size_t B = 4;
+    const std::size_t ne = sys.num_electrons();
+    const std::size_t D = 3 * ne;
+    const std::size_t P = cpu_wf.num_params();
+    core::PCG64 rng(7099ULL);
+    std::vector<double> R(B * D);
+    for (std::size_t b = 0; b < B; ++b) {
+      for (std::size_t i = 0; i < ne; ++i) {
+        const auto& at = sys.atoms[65 + (i % 4)];
+        double g[3];
+        rng.fill_normal(g, 3, 0.0, 0.35);
+        R[b * D + 3 * i + 0] = at.coords[0] + g[0];
+        R[b * D + 3 * i + 1] = at.coords[1] + g[1];
+        R[b * D + 3 * i + 2] = at.coords[2] + g[2];
+      }
+    }
+
+    DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+    DeviceBuffer<double> d_s_vg(B), d_l_vg(B), d_g_vg(B * D), d_pg(P);
+    std::vector<double> h_w(B, 1.0 / static_cast<double>(B));
+    DeviceBuffer<double> d_w(B);
+    d_R.upload(R.data(), B * D, ctx.stream());
+    d_w.upload(h_w.data(), B, ctx.stream());
+
+    gpu_wf.eval_val_grad_batch(ctx, B, d_R.data(), d_s_vg.data(), d_l_vg.data(), d_g_vg.data());
+    gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+    gpu_wf.eval_param_grad_batch(ctx, B, d_R.data(), d_w.data(), d_pg.data());
+
+    const auto gpu_l_vg = download_as_double(ctx, d_l_vg);
+    const auto gpu_g_vg = download_as_double(ctx, d_g_vg);
+    const auto gpu_l = download_as_double(ctx, d_l);
+    const auto gpu_g = download_as_double(ctx, d_g);
+    const auto gpu_lap = download_as_double(ctx, d_lap);
+    const auto gpu_pg = download_as_double(ctx, d_pg);
+
+    core::Arena arena(16 * 1024 * 1024);
+    std::vector<double> cpu_l(B), cpu_g(B * D), cpu_lap(B), cpu_pg(P, 0.0), tmp_pg(P, 0.0);
+    for (std::size_t b = 0; b < B; ++b) {
+      core::ConstMatrixView Rb(R.data() + b * D, ne, 3);
+      const auto jr = cpu_wf.eval_jet(Rb, cpu_g.data() + b * D, nullptr, arena);
+      cpu_l[b] = jr.psi.log_abs;
+      cpu_lap[b] = jr.lap_log_abs;
+      std::fill(tmp_pg.begin(), tmp_pg.end(), 0.0);
+      cpu_wf.eval_param_grad(Rb, tmp_pg.data(), nullptr, arena, nullptr);
+      core::linalg::axpy(P, h_w[b], tmp_pg.data(), cpu_pg.data());
+    }
+
+    const double e_l_vg = max_rel_or_abs_diff(gpu_l_vg.data(), cpu_l.data(), B);
+    const double e_g_vg = max_rel_or_abs_diff(gpu_g_vg.data(), cpu_g.data(), B * D);
+    const double e_l = max_rel_or_abs_diff(gpu_l.data(), cpu_l.data(), B);
+    const double e_g = max_rel_or_abs_diff(gpu_g.data(), cpu_g.data(), B * D);
+    const double e_lap = max_rel_or_abs_diff(gpu_lap.data(), cpu_lap.data(), B);
+    const double e_pg = max_rel_or_abs_diff(gpu_pg.data(), cpu_pg.data(), P);
+    std::printf("  [70-atom ZORA NF] vg_log=%.2e vg_g=%.2e jet_log=%.2e jet_g=%.2e jet_lap=%.2e pg=%.2e\n",
+                e_l_vg, e_g_vg, e_l, e_g, e_lap, e_pg);
+    CHECK_COND(e_l_vg < 1e-11 && e_g_vg < 1e-11 && e_l < 1e-11 && e_g < 1e-11 &&
+                   e_lap < 1e-10 && e_pg < 1e-11,
+               "70-atom ZORA GpuNodusFormer parity failed");
+  }
+
+  // Global-scratch attention fallback (1 warp > opt-in SMEM: qk_dim=80, heads_dim=80, ne=6, FP64)
+  // must use capture-safe DeviceArena memory so CudaGraphCapture + replay succeeds with CPU parity.
+  {
+    SystemSpec sys;
+    sys.ndim = 3;
+    sys.atoms = {Atom("C", 6, {0.0, 0.0, 0.0})};
+    sys.nspins = {3, 3};
+
+    NodusFormerConfig cfg;
+    cfg.num_layers = 2;
+    cfg.dense_steps = std::vector<std::size_t>{1};
+    cfg.attn_mode = "dense_q";
+    cfg.num_heads = 1;
+    cfg.heads_dim = 80;
+    cfg.qk_dim = 80;
+    cfg.embed_dim = 80;
+    cfg.mlp_hidden_dims = {80};
+    cfg.lowrank_rank = 4;
+    cfg.determinants = 1;
+    cfg.use_neural_pair_jastrow = false;
+
+    NodusFormerWavefunction cpu_wf(sys, cfg, 8080ULL);
+    GpuNodusFormer<double> gpu_wf(ctx, cpu_wf);
+
+    const std::size_t B = 2;
+    const std::size_t ne = sys.num_electrons();
+    const std::size_t D = 3 * ne;
+    core::PCG64 rng(8080ULL);
+    std::vector<double> R(B * D);
+    rng.fill_normal(R.data(), B * D, 0.0, 0.5);
+
+    DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B), d_g(B * D), d_lap(B);
+    d_R.upload(R.data(), B * D, ctx.stream());
+
+    // Warmup + internal capture + explicit outer CudaGraphCapture + replay.
+    gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+    gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+    CudaGraphHandle graph;
+    {
+      CudaGraphCapture cap(ctx.stream(), cudaStreamCaptureModeThreadLocal);
+      gpu_wf.eval_jet_batch(ctx, B, d_R.data(), d_s.data(), d_l.data(), d_g.data(), d_lap.data());
+      graph = cap.finish();
+    }
+    cudaGraphExec_t exec = graph.instantiate();
+    FERMINET_CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream()));
+    ctx.synchronize();
+    (void)cudaGraphExecDestroy(exec);
+
+    const auto gpu_l = download_as_double(ctx, d_l);
+    const auto gpu_g = download_as_double(ctx, d_g);
+    const auto gpu_lap = download_as_double(ctx, d_lap);
+
+    core::Arena arena(8 * 1024 * 1024);
+    std::vector<double> cpu_l(B), cpu_g(B * D), cpu_lap(B);
+    for (std::size_t b = 0; b < B; ++b) {
+      const auto jr = cpu_wf.eval_jet(core::ConstMatrixView(R.data() + b * D, ne, 3),
+                                      cpu_g.data() + b * D, nullptr, arena);
+      cpu_l[b] = jr.psi.log_abs;
+      cpu_lap[b] = jr.lap_log_abs;
+    }
+    const double el = max_rel_or_abs_diff(gpu_l.data(), cpu_l.data(), B);
+    const double eg = max_rel_or_abs_diff(gpu_g.data(), cpu_g.data(), B * D);
+    const double elap = max_rel_or_abs_diff(gpu_lap.data(), cpu_lap.data(), B);
+    std::printf("  [global_scr CudaGraphCapture qk80/ne6 F64] log=%.2e grad=%.2e lap=%.2e\n",
+                el, eg, elap);
+    CHECK_COND(el < 1e-11 && eg < 1e-10 && elap < 1e-9,
+               "global_scr CudaGraphCapture parity failed");
   }
 
   if (g_failures > 0) {

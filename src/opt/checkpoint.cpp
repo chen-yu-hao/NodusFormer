@@ -643,15 +643,31 @@ RestoreOutcome load_checkpoint_npz(const std::string& npz_path,
   if (!expected_sampler.empty() && out.payload.sampler_kernel != expected_sampler) {
     out.sampler_compatible = false;
   }
-  if (compat && expected_num_params > 0) {
+  auto is_param_sized_opt_key = [](const std::string& key) -> bool {
+    const std::size_t dot = key.rfind('.');
+    const std::string leaf = (dot == std::string::npos) ? key : key.substr(dot + 1);
+    if (leaf == "phi" || leaf == "mu" || leaf == "nu" || leaf == "velocity" ||
+        leaf == "diag_fisher_ema" || leaf == "ekfac_diag_ema" || leaf == "kfac_diag" ||
+        leaf == "diag_ema" || leaf == "spring_diag") {
+      return true;
+    }
+    auto ends_with = [&](const char* suf, std::size_t len) {
+      return leaf.size() > len && leaf.compare(leaf.size() - len, len, suf) == 0;
+    };
+    return ends_with("_phi", 4) || ends_with("_mu", 3) || ends_with("_nu", 3) ||
+           ends_with("_velocity", 9) || ends_with("_diag_fisher_ema", 16) ||
+           ends_with("_ekfac_diag_ema", 15) || ends_with("_kfac_diag", 10) ||
+           ends_with("_diag_ema", 9) || ends_with("_diag", 5);
+  };
+
+  const std::size_t ref_num_params =
+      (expected_num_params > 0) ? expected_num_params : out.payload.params.size();
+  if (ref_num_params > 0) {
     for (const auto& kv : out.payload.opt_tensors) {
-      // Vector parameter-sized buffers (`phi`, `mu`, `nu`, `velocity`, `diag_fisher_ema`, `ekfac_diag_ema`)
-      if ((kv.first == "phi" || kv.first == "mu" || kv.first == "nu" ||
-           kv.first == "velocity" || kv.first == "diag_fisher_ema" ||
-           kv.first == "ekfac_diag_ema") &&
-          kv.second.size() != expected_num_params) {
-        compat = false;
-        break;
+      if (is_param_sized_opt_key(kv.first) && kv.second.size() != ref_num_params) {
+        throw std::runtime_error(
+            "Checkpoint optimizer tensor '" + kv.first + "' size mismatch: expected " +
+            std::to_string(ref_num_params) + ", got " + std::to_string(kv.second.size()));
       }
     }
   }

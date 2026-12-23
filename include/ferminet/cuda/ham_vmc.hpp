@@ -7,15 +7,12 @@
 #include <string>
 #include <vector>
 
+#include "ferminet/core/rng.hpp"
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/kernels.hpp"
 #include "ferminet/cuda/runtime.hpp"
 
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_HAM_UNDEF_EXT 1
-#define __extension__
-#endif
 #include "ferminet/ham/ecp.hpp"
 #include "ferminet/ham/ewald.hpp"
 #include "ferminet/ham/fde.hpp"
@@ -31,12 +28,12 @@ struct HamiltonianOptions;
 class LocalEnergyEvaluator;
 }  // namespace ferminet::ham
 #endif
-#if defined(FERMINET_CUDA_HAM_UNDEF_EXT)
-#undef __extension__
-#undef FERMINET_CUDA_HAM_UNDEF_EXT
-#endif
 
 namespace ferminet::cuda {
+
+namespace detail {
+struct ExtractedHamTables;
+}  // namespace detail
 
 // =============================================================================
 // 1. Decoupled Device Wavefunction Batch Callbacks (`T = float` & `T = double`)
@@ -219,7 +216,7 @@ class GpuLocalEnergy {
   double vee_scale_ = 1.0;
   double vee_soft_eps_ = 0.0;
 
-  void init_from_extracted(void* extracted_ptr);
+  void init_from_extracted(detail::ExtractedHamTables* extracted_ptr);
 };
 
 /// Standalone batch CUDA evaluator for Frozen Density Embedding potential on `[B, 3 * N_A]` walkers.

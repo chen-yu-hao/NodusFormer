@@ -136,6 +136,45 @@ void mean_var(const std::vector<double>& v, double& mean, double& var) {
   var /= static_cast<double>(n);
 }
 
+void weighted_mean_var_and_probs(const std::vector<double>& v,
+                                 const double* weights,
+                                 double& mean,
+                                 double& var,
+                                 std::vector<double>& probs_out) {
+  const std::size_t n = v.size();
+  mean = 0.0;
+  var = 0.0;
+  probs_out.assign(n, 0.0);
+  if (n == 0) return;
+  if (weights == nullptr) {
+    const double inv_n = 1.0 / static_cast<double>(n);
+    std::fill(probs_out.begin(), probs_out.end(), inv_n);
+    mean_var(v, mean, var);
+    return;
+  }
+  double w_sum = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double w = (std::isfinite(weights[i]) && weights[i] > 0.0) ? weights[i] : 0.0;
+    probs_out[i] = w;
+    w_sum += w;
+  }
+  if (w_sum <= 0.0 || !std::isfinite(w_sum)) {
+    const double inv_n = 1.0 / static_cast<double>(n);
+    std::fill(probs_out.begin(), probs_out.end(), inv_n);
+    mean_var(v, mean, var);
+    return;
+  }
+  const double inv_w = 1.0 / w_sum;
+  for (std::size_t i = 0; i < n; ++i) {
+    probs_out[i] *= inv_w;
+    mean += probs_out[i] * v[i];
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    const double d = v[i] - mean;
+    var += probs_out[i] * d * d;
+  }
+}
+
 bool is_point_group_symmetry_subconfig(const opt::SymmetrySubConfig& sc) {
   if (!sc.enabled || sc.group.empty() || sc.irrep.empty()) return false;
   const std::string g = lower(sc.group);
@@ -175,12 +214,13 @@ std::optional<vmc::PointGroupSymmetryConfig> build_point_group_from_subconfig(
 
 struct Trainer::OptimizerBundle {
   std::string type = "none";
-  std::unique_ptr<opt::AdamOptimizer> adam;
-  std::unique_ptr<opt::LambOptimizer> lamb;
-  std::unique_ptr<opt::KfacOptimizer> kfac;
-  std::unique_ptr<opt::SpringOptimizer> spring;
-  std::unique_ptr<opt::KSpringOptimizer> kspring;
-  std::unique_ptr<opt::EkSpringOptimizer> ekspring;
+  std::unique_ptr<opt::Optimizer> opt;
+  opt::AdamOptimizer* adam = nullptr;
+  opt::LambOptimizer* lamb = nullptr;
+  opt::KfacOptimizer* kfac = nullptr;
+  opt::SpringOptimizer* spring = nullptr;
+  opt::KSpringOptimizer* kspring = nullptr;
+  opt::EkSpringOptimizer* ekspring = nullptr;
 
   bool gradient_based() const noexcept { return type == "adam" || type == "lamb"; }
 };
@@ -817,24 +857,33 @@ void Trainer::build_optimizer() {
   wf_->get_params(theta_.data());
   const auto& blocks = wf_->param_blocks();
 
-  if (oc.optimizer == "adam") {
-    optb_->adam = std::make_unique<opt::AdamOptimizer>(oc.adam);
-    optb_->adam->init(P);
-  } else if (oc.optimizer == "lamb") {
-    optb_->lamb = std::make_unique<opt::LambOptimizer>(oc.lamb, blocks);
-    optb_->lamb->init(P);
-  } else if (oc.optimizer == "kfac") {
-    optb_->kfac = std::make_unique<opt::KfacOptimizer>(oc.kfac, blocks, P);
-  } else if (oc.optimizer == "spring") {
-    optb_->spring = std::make_unique<opt::SpringOptimizer>(oc.spring, blocks);
-    optb_->spring->init(P, theta_.data());
-  } else if (oc.optimizer == "kspring") {
-    optb_->kspring = std::make_unique<opt::KSpringOptimizer>(oc.kspring, blocks, P, theta_.data());
-  } else if (oc.optimizer == "ekspring" || oc.optimizer == "res" || oc.optimizer == "proximal_ekspring") {
-    optb_->ekspring =
-        std::make_unique<opt::EkSpringOptimizer>(oc.resolved_ekspring_config(), blocks, P, theta_.data());
-  } else if (oc.optimizer != "none") {
-    throw std::invalid_argument("Unknown optim.optimizer: " + oc.optimizer);
+  optb_->opt = opt::make_optimizer(oc, blocks, P, theta_.data());
+  optb_->adam = dynamic_cast<opt::AdamOptimizer*>(optb_->opt.get());
+  optb_->lamb = dynamic_cast<opt::LambOptimizer*>(optb_->opt.get());
+  optb_->kfac = dynamic_cast<opt::KfacOptimizer*>(optb_->opt.get());
+  optb_->spring = dynamic_cast<opt::SpringOptimizer*>(optb_->opt.get());
+  optb_->kspring = dynamic_cast<opt::KSpringOptimizer*>(optb_->opt.get());
+  optb_->ekspring = dynamic_cast<opt::EkSpringOptimizer*>(optb_->opt.get());
+
+  if (spinor_wf_) {
+    if (optb_->kspring || optb_->ekspring) {
+      throw std::invalid_argument(
+          "2-component spinor wavefunctions do not support K-SPRING / EK-SPRING / RES optimizers; "
+          "use 'kfac', 'spring', 'adam', 'lamb', or 'none'");
+    }
+    if (optb_->spring) {
+      const bool cmplx = wf_->is_complex();
+      const bool fits_dense =
+          static_cast<double>(cfg_.batch_size) * static_cast<double>(P) * (cmplx ? 16.0 : 8.0) <=
+          static_cast<double>(oc.spring.gram.streaming_max_bytes);
+      const bool ok_fused = (cfg_.system.states == 0 && oc.spring.rnc.order <= 1 && fits_dense &&
+                             oc.spring.gram.mode != opt::GramMode::Streaming &&
+                             oc.spring.gram.mode != opt::GramMode::Nystrom);
+      if (!ok_fused) {
+        throw std::invalid_argument(
+            "2-component spinor SPRING requires single-state, rnc.order <= 1, and dense/sharded Gram mode");
+      }
+    }
   }
 
   const bool spring_family = optb_->spring || optb_->kspring || optb_->ekspring;
@@ -2018,10 +2067,10 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
   const core::ConstMatrixView W = walkers_.matrix_view();
   auto apply_grad = [&](double loss, double var) {
     wf_->get_params(theta_.data());
-    if (optb_->adam) st.opt = optb_->adam->step(theta_.data(), grad_.data(), P, loss, var);
-    if (optb_->lamb) st.opt = optb_->lamb->step(theta_.data(), grad_.data(), P, loss, var);
-    if (optb_->kfac) st.opt = optb_->kfac->step_from_grad(theta_.data(), grad_.data(), B, loss, var);
-    if (optb_->type != "none") wf_->set_params(theta_.data());
+    if (optb_->opt) {
+      st.opt = optb_->opt->apply_gradient(theta_.data(), grad_.data(), P, B, loss, var);
+      wf_->set_params(theta_.data());
+    }
   };
   opt::KfacCurvatureEstimator* kacc = optb_->kfac ? &optb_->kfac->estimator() : nullptr;
 
@@ -2085,8 +2134,9 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
 
     const auto t1 = Clock::now();
     double mean_re = 0.0, var_re = 0.0, mean_im = 0.0, var_im = 0.0;
-    mean_var(el_re_, mean_re, var_re);
-    mean_var(el_im_, mean_im, var_im);
+    std::vector<double> p_w, p_w_im;
+    weighted_mean_var_and_probs(el_re_, smc_weights, mean_re, var_re, p_w);
+    weighted_mean_var_and_probs(el_im_, smc_weights, mean_im, var_im, p_w_im);
     std::vector<double> diff_re(B, 0.0), diff_im(B, 0.0);
     double c_re = 0.0, c_im = 0.0;
     vmc::clip_local_values_complex(
@@ -2107,7 +2157,6 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
     }
 
     const std::size_t ne = sys_.num_electrons();
-    const double inv_b = 1.0 / static_cast<double>(B);
     core::parallel_for_walkers(
         B, opts_.seed ^ 0x9999ULL, step_idx,
         [&](std::size_t w, core::Arena& arena, core::PCG64&) {
@@ -2119,8 +2168,9 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
           spinor_wf_->eval_param_grad_with_spins(
               R, walker_spins_.matrix_view().row_ptr(w), d_re, d_im, arena,
               kacc ? tl_k[tid].get() : nullptr);
-          const double wr = 2.0 * diff_re[w] * inv_b;
-          const double wi = 2.0 * (diff_im[w] + c_im) * inv_b;
+          const double pw = p_w[w];
+          const double wr = 2.0 * diff_re[w] * pw;
+          const double wi = 2.0 * (diff_im[w] + c_im) * pw;
           double* g_dst = tl_g[tid].data();
           for (std::size_t p = 0; p < P; ++p) {
             g_dst[p] += wr * d_re[p] + wi * d_im[p];
@@ -2225,19 +2275,17 @@ TrainStepStats Trainer::update_parameters(std::uint64_t step_idx, const double* 
   const auto t1 = Clock::now();
   const double* ere = do_pen ? el_eff_re_.data() : el_re_.data();
   const double* eim = cmplx ? (do_pen ? el_eff_im_.data() : el_im_.data()) : nullptr;
-  if (optb_->kfac) {
-    st.opt = optb_->kfac->step_wavefunction(*opt_wf_, W, ere, eim, oc.clip_local_energy,
-                                            oc.clip_median, oc.center_at_clip, opts_.num_threads);
-  } else if (optb_->spring) {
+  if (optb_->opt && optb_->opt->uses_wavefunction()) {
     core::PCG64 rng = core::PCG64::for_walker(opts_.seed, step_idx, 0x5E1F);
-    st.opt = optb_->spring->step_wavefunction(*opt_wf_, W, ere, eim, smc_weights, &rng,
-                                              opts_.num_threads);
-  } else if (optb_->kspring) {
-    st.opt = optb_->kspring->step_wavefunction(*opt_wf_, W, ere, eim, opts_.num_threads);
-  } else if (optb_->ekspring) {
-    st.opt = optb_->ekspring->step_wavefunction(*opt_wf_, W, ere, eim,
-                                                opts_.seed + static_cast<std::uint64_t>(step_idx),
-                                                opts_.num_threads);
+    opt::OptimizerWavefunctionContext ctx;
+    ctx.clip_local_energy = oc.clip_local_energy;
+    ctx.clip_from_median = oc.clip_median;
+    ctx.center_at_clipped_energy = oc.center_at_clip;
+    ctx.smc_weights = smc_weights;
+    ctx.rng = &rng;
+    ctx.seed = opts_.seed + static_cast<std::uint64_t>(step_idx);
+    ctx.num_threads = opts_.num_threads;
+    st.opt = optb_->opt->step_wavefunction_with(*opt_wf_, W, ere, eim, ctx);
   }
   st.update_time_ms = ms_since(t1);
   return st;
@@ -2416,11 +2464,8 @@ TrainStepStats Trainer::step() {
     if (!st.finite) {
       wf_->set_params(last_good_params_.data());
       walkers_ = last_good_walkers_;
-      if (optb_) {
-        if (optb_->kfac) optb_->kfac->reset_velocity();
-        if (optb_->spring) optb_->spring->reset_velocity();
-        if (optb_->kspring) optb_->kspring->reset_velocity();
-        if (optb_->ekspring) optb_->ekspring->reset_velocity();
+      if (optb_ && optb_->opt) {
+        optb_->opt->reset_velocity();
       }
       if (opts_.verbose) {
         std::printf("[trainer] rollback at step %lld -> snapshot step %lld (velocity reset)\n",

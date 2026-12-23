@@ -7,13 +7,8 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 import warnings
 
 import numpy as np
-import pyscf.dft.gen_grid
-import pyscf.dft.numint
-import pyscf.gto
-import pyscf.scf
-import scipy.linalg
 
-import ferminet_cpp as fc
+from nodusformer._bindings import import_ferminet_cpp
 
 from .so_ecp import pyscf_mol_to_ao_basis, pyscf_mol_to_system_spec
 
@@ -142,6 +137,10 @@ def zora_core_hamiltonian(
     grid_level: Optional[int] = None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
   """Builds `(h1_1c, h_so_2c)` using `ferminet_cpp.ZoraEvaluator` on Becke grids."""
+  import pyscf.dft.gen_grid
+  import pyscf.dft.numint
+
+  fc = import_ferminet_cpp()
   if not getattr(mol, "_built", False):
     mol.build()
   if so_screening not in ("none", "boettger"):
@@ -252,6 +251,10 @@ def _solve_2c_ghf_from_core(
     center: Optional[Sequence[float]] = None,
 ) -> Tuple[np.ndarray, float]:
   """Solves 2c GHF `(h1_1c I_2 + h_so_2c)` and returns `(c_ghf, e_tot)`."""
+  import pyscf.dft.numint
+  import pyscf.scf
+  import scipy.linalg
+
   s1c = np.asarray(mol.intor("int1e_ovlp"), dtype=np.float64)
   nao = mol.nao
   nelec = mol.nelectron
@@ -412,6 +415,7 @@ def _build_spinor_ghf_spec(
     *,
     use_effective_charges: bool,
 ) -> fc.SpinorGhfSpec:
+  fc = import_ferminet_cpp()
   nao = mol.nao
   nelec = mol.nelectron
   sys_spec = pyscf_mol_to_system_spec(mol, use_effective_charges=use_effective_charges)
@@ -445,6 +449,11 @@ def run_zora_scf(
     `(target_obj, mo_coeff, e_tot)` where `target_obj` is ready for
     `trainer.set_scf(...)` (scalar ZORA) or `trainer.set_spinor_ghf(...)` (2c `zora_so`).
   """
+  import pyscf.dft.numint
+  import pyscf.scf
+  import scipy.linalg
+
+  fc = import_ferminet_cpp()
   if not getattr(mol, "_built", False):
     mol.build()
   if mol.cart:

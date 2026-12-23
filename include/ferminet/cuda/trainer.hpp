@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -127,6 +129,18 @@ void combine_kfac_stats_cuda(CudaContext& ctx,
                              double w_b,
                              const DeviceKfacStats<T>& b,
                              DeviceKfacStats<T>& out);
+
+/// Compute mean-1 normalized GPU SMC importance weights (`w_b = B * u_b / sum_k u_k`) from
+/// `2 * (log|Psi_curr| - log|Psi_prev|)` with optional median-centered upper log-weight clip.
+template <typename T>
+void compute_smc_weights_mean1_cuda(CudaContext& ctx,
+                                    std::size_t B,
+                                    const T* d_sign,
+                                    const T* d_log_abs,
+                                    const double* d_log_psi_prev,
+                                    double log_weight_clip,
+                                    T* d_weights_out,
+                                    double* d_weights_f64_out = nullptr);
 }  // namespace detail
 
 #if !defined(__CUDACC__)
@@ -254,7 +268,60 @@ class GpuTrainer {
                        bool reuse_cached_psi,
                        double* spin_pmove_out = nullptr,
                        double sampling_alpha = 2.0,
-                       const double* d_alpha_per_walker = nullptr);
+                       const double* d_alpha_per_walker = nullptr,
+                       vmc::SamplerDiagnostics* diag_out = nullptr);
+
+  struct StepPhaseContext {
+    std::chrono::steady_clock::time_point t_step0{};
+    std::uint64_t step_idx = 0;
+    std::size_t B = 0;
+    std::size_t P = 0;
+    std::size_t D = 0;
+    bool allow_landscape = false;
+    bool lifecycle_active = false;
+    ferminet::opt::LifecycleStepControl lc_ctrl{};
+    double alpha_t = 2.0;
+    double ess_target_t = 1.0;
+    bool in_anneal_window = false;
+    bool tempered_active_this_step = false;
+    int pt_L = 0;
+    bool pt_in_ctrl_window = false;
+    bool pt_active_this_step = false;
+    double pt_gamma_t = 1.0;
+    std::vector<double> h_pt_rung_alphas;
+    double pmove = 0.0;
+    double spin_pmove = 0.0;
+    double ess_ratio = 1.0;
+    bool smc_resampled = false;
+    double steps_taken = 0.0;
+    bool smc_weights_active = false;
+    double mcmc_ms = 0.0;
+    train::TrainStepStats st{};
+    bool grad_cached = false;
+    bool rolled_back = false;
+    const T* ema_sampling_log_abs = nullptr;
+  };
+
+  void step_prepare_landscape_and_pt_phase(StepPhaseContext& sctx);
+  void step_mcmc_and_pt_phase(StepPhaseContext& sctx);
+  void step_spinor_phase(StepPhaseContext& sctx);
+  bool step_excited_objectives_phase(StepPhaseContext& sctx);
+  void step_standard_energy_clip_and_opt_phase(StepPhaseContext& sctx);
+  void step_standard_optimizer_phase(
+      StepPhaseContext& sctx,
+      int inner_m,
+      bool single_state,
+      bool use_is_weights,
+      bool use_ek_ps_clip_e,
+      const T* d_opt_energy,
+      const T* d_w_active,
+      const double* d_w_f64_active,
+      const GpuLossStats& lstats,
+      double& ps_base_mean,
+      bool& ran_second_order_step,
+      double& max_step_fs,
+      double& min_rnc_ess);
+  void step_finalize_and_log_phase(StepPhaseContext& sctx);
   void run_burn_in_sweeps(int n, std::uint64_t seed_base, const char* label);
   void run_pending_restore_warmup();
   void reset_optimizer_velocity();
@@ -366,6 +433,8 @@ class GpuTrainer {
   DeviceBuffer<T> d_grad_weights_;    ///< `[B]` `(E_clip - center) / B`
   DeviceBuffer<T> d_spring_eps_bar_;  ///< `[B]` `(E_clip - center) / sqrt(B)`
   DeviceBuffer<T> d_uniform_w_b_;     ///< `[B]` uniform `1.0` walker weights
+  DeviceBuffer<T> d_smc_weights_;     ///< `[B]` SMC mean-1 importance weights in `T`
+  DeviceBuffer<double> d_smc_weights_f64_; ///< `[B]` SMC mean-1 importance weights in FP64
   DeviceBuffer<T> d_grad_;            ///< `[P]` parameter gradient
   DeviceBuffer<T> d_spring_O_;        ///< `[B * P]` reused score matrix when `<= spring_max_dense_bytes`
   DeviceBuffer<T> d_spring_O_im_;     ///< `[B * P]` reused imag score matrix (spinor SPRING)

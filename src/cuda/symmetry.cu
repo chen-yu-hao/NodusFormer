@@ -667,6 +667,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
         transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
             B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2],
             d_R_rot);
+        FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
       }
       inner_->eval_log_psi_batch(ctx, B_c, d_Rm, d_all_sign + m * B_c, d_all_log + m * B_c);
@@ -677,6 +678,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
         B_c, nt, d_coeffs_.data(), d_all_sign, d_all_log,
         (d_sign != nullptr) ? (d_sign + b0) : nullptr,
         (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -722,10 +724,12 @@ void GpuSymmetryProjectedWavefunction<T>::eval_jet_batch(CudaContext& ctx,
         transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
             B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2],
             d_R_rot);
+        FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
         if (d_L_c != nullptr) {
           transform_metric_chol_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
               B_c, ne, d_L_c, d_matrices_.data() + m * 9, d_L_rot);
+          FERMINET_CUDA_LAUNCH_CHECK();
           d_Lm = d_L_rot;
         }
       }
@@ -739,6 +743,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_jet_batch(CudaContext& ctx,
       if (!is_identity_[m] && d_L_c == nullptr && g_m != nullptr) {
         rotate_grad_back_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
             B_c, ne, d_matrices_.data() + m * 9, g_m);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
 
@@ -751,6 +756,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_jet_batch(CudaContext& ctx,
             (d_log_abs != nullptr) ? (d_log_abs + b0) : nullptr,
             (d_grad_r != nullptr) ? (d_grad_r + b0 * D) : nullptr,
             (d_lap_r != nullptr) ? (d_lap_r + b0) : nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -803,6 +809,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
     if (!is_identity_[m]) {
       transform_positions_3d_kernel<T><<<rot_blocks_all, 256, 0, ctx.stream()>>>(
           B, ne, d_R, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
+      FERMINET_CUDA_LAUNCH_CHECK();
       d_Rm = d_R_rot;
     }
     inner_->eval_log_psi_batch(ctx, B, d_Rm, d_all_sign + m * B, d_all_log + m * B);
@@ -811,6 +818,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
     const unsigned int comb_blocks = static_cast<unsigned int>((B + 255) / 256);
     combine_projected_log_psi_kernel<T><<<comb_blocks, 256, 0, ctx.stream()>>>(
         B, nt, d_coeffs_.data(), d_all_sign, d_all_log, d_sign_out, d_log_abs_out, d_alpha);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 2A. Fast weighted-gradient / KFAC path (zero `[B, P]` allocation!):
@@ -824,10 +832,12 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
       if (!is_identity_[m]) {
         transform_positions_3d_kernel<T><<<rot_blocks_all, 256, 0, ctx.stream()>>>(
             B, ne, d_R, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
+        FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
       }
       mul_walker_weights_kernel<T><<<w_blocks, 256, 0, ctx.stream()>>>(
           B, d_alpha + m * B, d_walker_weights, d_eff_w);
+      FERMINET_CUDA_LAUNCH_CHECK();
       T* g_dst = (d_grad_params_out == nullptr) ? nullptr : ((m == 0) ? d_grad_params_out : d_grad_tmp);
       inner_->eval_param_grad_batch_view(ctx, B, d_Rm, d_eff_w, g_dst, DeviceMatrixView<T>{},
                                          (m == 0) ? kfac_stats : nullptr, nullptr, nullptr);
@@ -851,6 +861,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
     if (!is_identity_[0]) {
       transform_positions_3d_kernel<T><<<rot_blocks_all, 256, 0, ctx.stream()>>>(
           B, ne, d_R, d_matrices_.data(), origin_[0], origin_[1], origin_[2], d_R_rot);
+      FERMINET_CUDA_LAUNCH_CHECK();
       d_R0 = d_R_rot;
     }
     inner_->eval_param_grad_batch_view(ctx, B, d_R0, nullptr, nullptr, DeviceMatrixView<T>{},
@@ -877,6 +888,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
         transform_positions_3d_kernel<T><<<rot_blocks_c, 256, 0, ctx.stream()>>>(
             B_c, ne, d_R_c, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2],
             d_R_rot);
+        FERMINET_CUDA_LAUNCH_CHECK();
         d_Rm = d_R_rot;
       }
       DeviceKfacStats<T>* pass_kfac = (chunk >= B && b0 == 0 && m == 0) ? kfac_stats : nullptr;
@@ -884,6 +896,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
                                          nullptr, nullptr);
       axpy_weighted_rows_kernel<T><<<axpy_blocks, 256, 0, ctx.stream()>>>(
           B_c, P, d_alpha + m * B + b0, d_O_tmp, P, O_sub.data(), O_sub.ld());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -893,6 +906,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
       T* d_ones = ctx.arena().alloc<T>(B);
       const unsigned int b_blk = static_cast<unsigned int>((B + 255) / 256);
       fill_constant_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(B, T(1), d_ones);
+      FERMINET_CUDA_LAUNCH_CHECK();
       w_ptr = d_ones;
     }
     blas::gemv<T>(ctx, blas::Transpose::kTrans, B, P, T(1), d_spring_O_out.data(),
@@ -959,6 +973,7 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
   double* d_acc = ctx.arena().alloc<double>(B);
   const unsigned int b_blocks = static_cast<unsigned int>((B + 255) / 256);
   fill_constant_kernel<double><<<b_blocks, 256, 0, ctx.stream()>>>(B, c0_total_, d_acc);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (nt > 0) {
     T* d_R_rot = ctx.arena().alloc<T>(B * D);
@@ -968,9 +983,11 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
     for (std::size_t m = 0; m < nt; ++m) {
       transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
           B, ne, d_R, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
+      FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
       accum_ratio_term_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
           B, unique_terms_[m].coeff, log_ratio_clip_, s0, l0, d_sg, d_lg, d_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -984,16 +1001,19 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
     const unsigned int rot_blocks = static_cast<unsigned int>((B * ne + 255) / 256);
     transform_random_so3_pair_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
         B, ne, seed, step_idx, d_R, origin_[0], origin_[1], origin_[2], d_R_plus, d_R_minus);
+    FERMINET_CUDA_LAUNCH_CHECK();
     wf.eval_log_psi_batch(ctx, B, d_R_plus, d_sp, d_lp);
     wf.eval_log_psi_batch(ctx, B, d_R_minus, d_sm, d_lm);
     accum_so3_pair_penalty_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
         B, so3_weight_, log_ratio_clip_, s0, l0, d_sp, d_lp, d_sm, d_lm, d_acc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   double* d_sum = ctx.arena().alloc<double>(1);
   FERMINET_CUDA_CHECK(cudaMemsetAsync(d_sum, 0, sizeof(double), ctx.stream()));
   finalize_and_sum_f64_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
       B, d_acc, (d_add_to_energy != nullptr) ? 1.0 : 0.0, d_penalty_out, d_add_to_energy, d_sum);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double h_sum = 0.0;
   FERMINET_CUDA_CHECK(
@@ -1070,15 +1090,18 @@ net::SymmetryStatsReport GpuSymmetryObservable<T>::eval_batch(CudaContext& ctx,
   for (std::size_t j = 0; j < nu; ++j) {
     transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
         B, ne, d_R, d_unique_mats_.data() + j * 9, origin[0], origin[1], origin[2], d_R_rot);
+    FERMINET_CUDA_LAUNCH_CHECK();
     wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
     store_ratio_row_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
         B, log_clip, s0, l0, d_sg, d_lg, d_ratios + j * B);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   double* d_sums = ctx.arena().alloc<double>(2 * n_ops);
   FERMINET_CUDA_CHECK(cudaMemsetAsync(d_sums, 0, 2 * n_ops * sizeof(double), ctx.stream()));
   reduce_symmetry_obs_kernel<<<b_blocks, 256, 0, ctx.stream()>>>(
       B, n_ops, d_ratios, d_op_offsets_.data(), d_op_mat_indices_.data(), d_sums);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   core::Tensor<double> mean_kk2({n_ops, 2}, true);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(mean_kk2.data(), d_sums, 2 * n_ops * sizeof(double),
@@ -1133,6 +1156,7 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
   double* d_acc = ctx.arena().alloc<double>(B);
   const unsigned int b_blocks = static_cast<unsigned int>((B + 255) / 256);
   fill_constant_kernel<double><<<b_blocks, 256, 0, ctx.stream()>>>(B, c0_, d_acc);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (total_pairs > 0) {
     const T* s0 = d_base_sign;
@@ -1157,9 +1181,11 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
       const unsigned int cp_blocks = static_cast<unsigned int>((swap_batch * D + 255) / 256);
       build_swapped_pairs_kernel<T><<<cp_blocks, 256, 0, ctx.stream()>>>(
           B, ne_, n_up_, n_dn_, p0, np, d_R, d_R_swap);
+      FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_log_psi_batch(ctx, swap_batch, d_R_swap, d_s_swap, d_l_swap);
       accum_s2_pairs_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
           B, np, log_ratio_clip_, s0, l0, d_s_swap, d_l_swap, d_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -1168,6 +1194,7 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
   finalize_and_sum_f64_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
       B, d_acc, (d_add_to_energy != nullptr) ? spin_energy_weight : 0.0, d_s2_out, d_add_to_energy,
       d_sum);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double h_sum = 0.0;
   FERMINET_CUDA_CHECK(

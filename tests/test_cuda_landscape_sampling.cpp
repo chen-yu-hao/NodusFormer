@@ -922,7 +922,7 @@ void test_baseline_zero_regression(int gpu_id) {
 int main() {
   try {
     if (cuda::device_count() <= 0) {
-      std::printf("[SKIP] No CUDA devices visible.\n");
+      std::puts("SKIP: no CUDA GPU");
       return 0;
     }
     const int gpu_id = pick_test_gpu();

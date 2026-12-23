@@ -1,5 +1,6 @@
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/net.hpp"
+#include "ferminet/cuda/spinor.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -1156,11 +1157,146 @@ void run_rtx4090_benchmarks(CudaContext& ctx) {
   }
 }
 
+void run_zora_70_atom_parity_test(CudaContext& ctx) {
+  std::printf("\n=== Suite 5: 70-Atom ZORA Feature Parity (atoms >= 64) ===\n");
+  SystemSpec sys;
+  sys.ndim = 3;
+  for (int a = 0; a < 70; ++a) {
+    const double ang = 0.23 * static_cast<double>(a);
+    const double rad = 1.8 + 0.08 * static_cast<double>(a);
+    const double charge = (a >= 64) ? (6.0 + static_cast<double>(a - 64)) : 1.0;
+    const std::string sym = (a >= 64) ? "C" : "H";
+    sys.atoms.push_back(Atom(sym, static_cast<int>(charge),
+                             {rad * std::cos(ang), rad * std::sin(ang), 0.15 * ((a & 1) ? 1.0 : -1.0)},
+                             charge));
+  }
+  sys.nspins = {2, 2};
+
+  const std::size_t B = 4;
+  const std::size_t ne = sys.num_electrons();
+  const std::size_t D = 3 * ne;
+  core::PCG64 rng(7070ULL);
+  std::vector<double> R(B * D);
+  for (std::size_t b = 0; b < B; ++b) {
+    for (std::size_t i = 0; i < ne; ++i) {
+      // Place electrons near atoms 65..68 so `I >= 64` ZORA features strongly dominate!
+      const auto& at = sys.atoms[65 + (i % 4)];
+      double g[3];
+      rng.fill_normal(g, 3, 0.0, 0.35);
+      R[b * D + 3 * i + 0] = at.coords[0] + g[0];
+      R[b * D + 3 * i + 1] = at.coords[1] + g[1];
+      R[b * D + 3 * i + 2] = at.coords[2] + g[2];
+    }
+  }
+  std::vector<std::size_t> all_idx(B);
+  for (std::size_t i = 0; i < B; ++i) all_idx[i] = i;
+
+  // 1. FermiNet 70-atom ZORA
+  {
+    net::FermiNetConfig fc;
+    fc.determinants = 2;
+    fc.hidden_dims = {{16, 4}};
+    fc.feature_layer.zora_features = true;
+    fc.jastrow = net::JastrowKind::kSimpleEE;
+    net::FermiNetWavefunction cpu_fn(sys, fc, 7101ULL);
+    GpuFermiNet<double> gpu_fn(ctx, cpu_fn);
+    const auto err = verify_gpu_vs_cpu_subset(ctx, cpu_fn, gpu_fn, R, B, all_idx);
+    std::printf("  70-atom ZORA FermiNet  FP64: sign=%zu log=%.2e grad=%.2e lap=%.2e pgrad=%.2e\n",
+                err.sign_mismatches, err.max_log_err, err.max_grad_err, err.max_lap_err,
+                err.max_pgrad_err);
+    CHECK_COND(err.sign_mismatches == 0 && err.max_log_err < 1e-11 && err.max_grad_err < 1e-11 &&
+                   err.max_lap_err < 1e-10 && err.max_pgrad_err < 1e-11,
+               "70-atom ZORA FermiNet parity failed");
+  }
+
+  // 2. Psiformer 70-atom ZORA
+  {
+    net::PsiformerConfig pc;
+    pc.determinants = 2;
+    pc.num_layers = 1;
+    pc.num_heads = 2;
+    pc.heads_dim = 8;
+    pc.mlp_hidden_dims = {16};
+    pc.feature_layer.zora_features = true;
+    pc.jastrow = net::JastrowKind::kSimpleEE;
+    net::PsiformerWavefunction cpu_pf(sys, pc, 7102ULL);
+    GpuPsiformer<double> gpu_pf(ctx, cpu_pf);
+    const auto err = verify_gpu_vs_cpu_subset(ctx, cpu_pf, gpu_pf, R, B, all_idx);
+    std::printf("  70-atom ZORA Psiformer FP64: sign=%zu log=%.2e grad=%.2e lap=%.2e pgrad=%.2e\n",
+                err.sign_mismatches, err.max_log_err, err.max_grad_err, err.max_lap_err,
+                err.max_pgrad_err);
+    CHECK_COND(err.sign_mismatches == 0 && err.max_log_err < 1e-11 && err.max_grad_err < 1e-11 &&
+                   err.max_lap_err < 1e-10 && err.max_pgrad_err < 1e-11,
+               "70-atom ZORA Psiformer parity failed");
+  }
+
+  // 3. LapNet 70-atom (ensures >64 atoms don't overflow fixed-size atom arrays)
+  {
+    net::LapNetConfig lc;
+    lc.determinants = 2;
+    lc.num_layers = 1;
+    lc.num_heads = 2;
+    lc.heads_dim = 8;
+    lc.jastrow = net::JastrowKind::kSimpleEE;
+    net::LapNetWavefunction cpu_ln(sys, lc, 7103ULL);
+    GpuLapNet<double> gpu_ln(ctx, cpu_ln);
+    const auto err = verify_gpu_vs_cpu_subset(ctx, cpu_ln, gpu_ln, R, B, all_idx);
+    std::printf("  70-atom LapNet         FP64: sign=%zu log=%.2e grad=%.2e lap=%.2e pgrad=%.2e\n",
+                err.sign_mismatches, err.max_log_err, err.max_grad_err, err.max_lap_err,
+                err.max_pgrad_err);
+    CHECK_COND(err.sign_mismatches == 0 && err.max_log_err < 1e-11 && err.max_grad_err < 1e-11 &&
+                   err.max_lap_err < 1e-10 && err.max_pgrad_err < 1e-11,
+               "70-atom LapNet parity failed");
+  }
+
+  // 4. Spinor 70-atom ZORA
+  {
+    net::SpinorConfig sc;
+    sc.determinants = 2;
+    sc.num_layers = 1;
+    sc.num_heads = 2;
+    sc.heads_dim = 8;
+    sc.mlp_hidden_dims = {16};
+    sc.zora_features = true;
+    sc.jastrow = net::JastrowKind::kSimpleEE;
+    sc.thomson_cusp = false;
+    net::SpinorWavefunction cpu_sp(sys, sc, 7104ULL);
+    GpuSpinorWavefunction<double> gpu_sp(ctx, cpu_sp);
+    DeviceBuffer<double> d_R(B * D), d_ph(B), d_la(B), d_gla(B * D), d_gph(B * D), d_lla(B),
+        d_lph(B);
+    d_R.upload(R.data(), B * D, ctx.stream());
+    gpu_sp.ensure_default_spins(ctx, B);
+    gpu_sp.eval_jet_with_spins_fp64_batch(ctx, B, d_R.data(), gpu_sp.d_spins(), d_ph.data(),
+                                          d_la.data(), d_gla.data(), d_gph.data(), d_lla.data(),
+                                          d_lph.data());
+    const auto g_la = download_as_double(ctx, d_la);
+    const auto g_lla = download_as_double(ctx, d_lla);
+    core::Arena arena(16 * 1024 * 1024);
+    const auto spins = sys.canonical_spins();
+    std::vector<double> c_la(B), c_lla(B), cg_la(D), cg_ph(D);
+    for (std::size_t b = 0; b < B; ++b) {
+      const auto jr = cpu_sp.eval_jet_with_spins(
+          core::ConstMatrixView(R.data() + b * D, ne, 3), spins.data(), cg_la.data(), cg_ph.data(),
+          arena);
+      c_la[b] = jr.psi.log_abs;
+      c_lla[b] = jr.lap_log_abs;
+    }
+    const double e_la = max_rel_or_abs_diff(g_la.data(), c_la.data(), B);
+    const double e_lla = max_rel_or_abs_diff(g_lla.data(), c_lla.data(), B);
+    std::printf("  70-atom ZORA Spinor    FP64: log=%.2e lap=%.2e\n", e_la, e_lla);
+    CHECK_COND(e_la < 1e-11 && e_lla < 1e-10, "70-atom ZORA Spinor parity failed");
+  }
+}
+
 }  // namespace
 
 int main() {
-  std::printf("Visible CUDA devices: %d\n", ferminet::cuda::device_count());
-  CHECK_COND(ferminet::cuda::device_count() >= 1, "No CUDA device visible!");
+  const int ndev = ferminet::cuda::device_count();
+  std::printf("Visible CUDA devices: %d\n", ndev);
+  if (ndev <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
 
   CudaContext ctx(0, 512ULL * 1024ULL * 1024ULL);
   const auto& info = ctx.props();
@@ -1173,6 +1309,7 @@ int main() {
   run_envelopes_pbc_metric_suite(ctx);
   run_spring_kfac_and_pretrain_suite(ctx);
   run_rtx4090_benchmarks(ctx);
+  run_zora_70_atom_parity_test(ctx);
 
   if (g_failures > 0) {
     std::cerr << "\n[SUMMARY] " << g_failures << " check(s) failed!\n";

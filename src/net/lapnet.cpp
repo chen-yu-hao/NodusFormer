@@ -5,6 +5,8 @@
 #include <cmath>
 #include <functional>
 
+#include "layer_primitives.hpp"
+
 namespace ferminet::net {
 using core::ConstMatrixView;
 using core::MatrixView;
@@ -191,7 +193,7 @@ struct LapNetWavefunction::Evaluation {
   std::size_t d, ne;
   double* dp;
   KfacBlockAccumulator* kfac;
-  std::vector<std::function<void()>> backward;
+  detail::BackwardTape backward;
 
   Node alloc(std::size_t channels, std::size_t coord_dim) {
     return {core::jet::make_arena_jet(arena, coord_dim, ne, channels, true),
@@ -202,7 +204,7 @@ struct LapNetWavefunction::Evaluation {
     Node y = alloc(b.out_dim, x.x.coord_dim());
     ConstMatrixView w(net.theta_.data() + b.offset, b.in_dim, b.out_dim);
     core::jet::linear_jet(x.x, w, b.has_bias ? net.theta_.data() + b.bias_offset : nullptr, y.x);
-    if (dp) backward.emplace_back([=, &b] {
+    if (dp) backward.push([=, &b] {
       core::vjp::linear_vjp(x.x.val_matrix(), w, y.adj, x.adj,
           {dp + b.offset, b.in_dim, b.out_dim}, b.has_bias ? dp + b.bias_offset : nullptr,
           true, true, kfac, id);
@@ -215,7 +217,7 @@ struct LapNetWavefunction::Evaluation {
     Node y = alloc(net.width_, x.x.coord_dim());
     const double* gamma = net.theta_.data() + s;
     core::jet::layernorm_jet(x.x, gamma, net.theta_.data()+b, 1e-6, y.x);
-    if (dp) backward.emplace_back([=] {
+    if (dp) backward.push([=] {
       core::vjp::layernorm_vjp(x.x.val_matrix(), gamma, 1e-6, y.adj, x.adj,
                                dp+s, dp+b, true, true);
       if (kfac) {
@@ -230,7 +232,7 @@ struct LapNetWavefunction::Evaluation {
     if (activate) core::jet::tanh_jet(update.x, update.x);
     core::jet::copy_jet(x.x, y.x);
     core::jet::axpy_jet(1., update.x, y.x);
-    if (dp) backward.emplace_back([=] {
+    if (dp) backward.push([=] {
       core::linalg::axpy(y.adj.size(), 1., y.adj.data(), x.adj.data());
       if (activate)
         core::vjp::tanh_vjp_from_output(update.x.val_ptr(), y.adj.data(), update.adj.data(),
@@ -248,7 +250,7 @@ struct LapNetWavefunction::Evaluation {
       std::copy_n(qk.x.data() + row*2*w+w, w, k.x.data() + row*w);
     }
     lapnet_attention(q.x, k.x, v.x, net.cfg_.num_heads, net.cfg_.heads_dim, out.x);
-    if (dp) backward.emplace_back([=] {
+    if (dp) backward.push([=] {
       core::vjp::scaled_dot_product_attention_vjp(q.x.val_matrix(), k.x.val_matrix(),
           v.x.val_matrix(), out.adj, net.cfg_.num_heads, net.cfg_.heads_dim,
           q.adj, k.adj, v.adj, &arena);
@@ -317,7 +319,7 @@ PsiVal LapNetWavefunction::eval_param_grad(ConstMatrixView r, double* dp, double
   auto h = eval.run(eval.primal_input(raw));
   auto val = eval_state_from_features_vjp(orbitals_, envelope_, jastrow_, 0, theta_.data(),
       nullptr, h.x.val_matrix(), raw, h.adj, {}, dp, nullptr, kfac, arena);
-  for (auto it = eval.backward.rbegin(); it != eval.backward.rend(); ++it) (*it)();
+  eval.backward.run_reverse();
   if (cfg_.abs_isotropic) {
     std::size_t j = 0;
     for (const auto& ch : envelope_.channels)

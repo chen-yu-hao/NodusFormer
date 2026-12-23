@@ -637,6 +637,157 @@ void test_res_checkpoint_equivalence() {
   run_res_ckpt_equiv(/*ring_slots=*/4, /*n1=*/4, /*n2=*/4, /*eig_every=*/8, /*seed=*/912);
 }
 
+void test_audit_remediation_e2e() {
+  std::printf("[e2e] test_audit_remediation_e2e (P0.3 post-restore & P1.1e spinor/SMC)...\n");
+
+  // 1. P0.3: Restore kfac, kspring, and ekspring at non-multiple invert_every / eig_update_every
+  //    with restore_warmup_steps = 0 and step cleanly!
+  for (const std::string opt_name : {"kfac", "kspring", "ekspring"}) {
+    const std::string dir = "/tmp/nf_e2e_p03_" + opt_name;
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    auto make_cfg = [&]() {
+      auto cfg = opt::presets::make_atom("He");
+      cfg.batch_size = 8;
+      cfg.optim.optimizer = opt_name;
+      cfg.optim.restore_warmup_steps = 0;  // critical: force cold-estimator post-restore step!
+      cfg.optim.init_warmup_steps = 0;
+      cfg.optim.kfac.invert_every = 5;
+      cfg.optim.kfac.cov_update_every = 1;
+      cfg.optim.kspring.invert_every = 5;
+      cfg.optim.kspring.cov_update_every = 1;
+      cfg.optim.kspring.subsample_size = 4;
+      cfg.optim.ekspring.eig_update_every = 5;
+      cfg.optim.ekspring.cov_update_every = 5;
+      cfg.optim.ekspring.cov_warmup_steps = 0;
+      cfg.optim.ekspring.subsample_size = 4;
+      cfg.optim.ekspring.use_geodesic = false;
+      cfg.optim.ekspring.use_oos_trust_region = false;
+      cfg.network.network_type = "ferminet";
+      cfg.network.determinants = 1;
+      cfg.network.ferminet.hidden_dims = {{8, 4}};
+      cfg.mcmc.burn_in = 1;
+      cfg.mcmc.steps = 1;
+      cfg.log.save_path = dir;
+      cfg.sync_subconfigs();
+      return cfg;
+    };
+
+    train::TrainerOptions opts;
+    opts.seed = 4242ULL;
+    opts.num_threads = 1;
+    opts.verbose = false;
+    opts.write_outputs = false;
+
+    std::string ckpt;
+    {
+      train::Trainer tr1(make_cfg(), opts);
+      tr1.initialize();
+      tr1.burn_in(1);
+      auto h1 = tr1.run(3);
+      CHECK(h1.size() == 3 && tr1.current_step() == 3, "P0.3: phase-1 ran 3 steps");
+      ckpt = tr1.save_checkpoint(dir);
+    }
+
+    auto cfg2 = make_cfg();
+    cfg2.log.restore_path = ckpt;
+    train::Trainer tr2(cfg2, opts);
+    tr2.initialize();
+    auto h2 = tr2.run(2);  // steps 3 and 4 (neither is a multiple of 5!)
+    CHECK(h2.size() == 2 && h2[0].finite && h2[1].finite,
+          "P0.3: %s post-restore at step=3 (invert_every=5) completed cleanly", opt_name.c_str());
+    CHECK(std::isfinite(h2[0].opt.step_norm) && h2[0].opt.step_norm > 0.0,
+          "P0.3: %s step 3 produced finite positive update", opt_name.c_str());
+
+    std::filesystem::remove_all(dir);
+  }
+
+  // 2. P1.1e: Spinor wavefunction rejects unsupported 2nd-order optimizers & runs supported ones;
+  //    Non-spinor SMC + kfac/ekspring runs cleanly:
+  {
+    auto make_spinor_cfg = [](const std::string& opt_name) {
+      auto cfg = opt::presets::make_atom("He");
+      cfg.batch_size = 8;
+      cfg.system.relativistic.hamiltonian = "zora_so";
+      cfg.network.spinor = true;
+      cfg.network.complex_output = true;
+      cfg.network.network_type = "psiformer";
+      cfg.network.determinants = 1;
+      cfg.network.psiformer.num_layers = 1;
+      cfg.network.psiformer.num_heads = 2;
+      cfg.network.psiformer.heads_dim = 4;
+      cfg.network.psiformer.mlp_hidden_dims = {8};
+      cfg.mcmc.burn_in = 1;
+      cfg.mcmc.steps = 1;
+      cfg.optim.optimizer = opt_name;
+      cfg.sync_subconfigs();
+      return cfg;
+    };
+
+    train::TrainerOptions opts;
+    opts.seed = 1717ULL;
+    opts.num_threads = 1;
+    opts.verbose = false;
+    opts.write_outputs = false;
+
+    for (const std::string bad_opt : {"kspring", "ekspring", "res"}) {
+      bool threw = false;
+      try {
+        train::Trainer tr(make_spinor_cfg(bad_opt), opts);
+        tr.initialize();
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw, "P1.1e: spinor + %s throws std::invalid_argument", bad_opt.c_str());
+    }
+
+    {
+      auto cfg_sp_rnc = make_spinor_cfg("spring");
+      cfg_sp_rnc.optim.spring.rnc.order = 2;
+      bool threw_sp = false;
+      try {
+        train::Trainer tr(cfg_sp_rnc, opts);
+        tr.initialize();
+      } catch (const std::invalid_argument&) {
+        threw_sp = true;
+      }
+      CHECK(threw_sp, "P1.1e: spinor + spring(rnc_order=2) throws std::invalid_argument");
+    }
+
+    for (const std::string ok_opt : {"adam", "kfac", "spring"}) {
+      train::Trainer tr(make_spinor_cfg(ok_opt), opts);
+      tr.initialize();
+      auto hist = tr.run(2);
+      CHECK(hist.size() == 2 && hist[0].finite && hist[1].finite,
+            "P1.1e: spinor + %s completes 2 finite steps", ok_opt.c_str());
+    }
+
+    // Non-spinor SMC + kfac & ekspring:
+    for (const std::string smc_opt : {"kfac", "ekspring"}) {
+      auto cfg = opt::presets::make_atom("He");
+      cfg.batch_size = 8;
+      cfg.optim.optimizer = smc_opt;
+      cfg.optim.ekspring.subsample_size = 4;
+      cfg.optim.ekspring.use_geodesic = false;
+      cfg.optim.ekspring.use_oos_trust_region = false;
+      cfg.network.network_type = "ferminet";
+      cfg.network.determinants = 1;
+      cfg.network.ferminet.hidden_dims = {{8, 4}};
+      cfg.mcmc.kernel = "rwmh";
+      cfg.mcmc.burn_in = 1;
+      cfg.mcmc.steps = 1;
+      cfg.smc.enabled = true;
+      cfg.sync_subconfigs();
+      train::Trainer tr(cfg, opts);
+      tr.initialize();
+      auto hist = tr.run(2);
+      CHECK(hist.size() == 2 && hist[0].finite && hist[1].finite,
+            "P1.1e: SMC + %s completes 2 finite steps", smc_opt.c_str());
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -648,7 +799,8 @@ int main(int argc, char** argv) {
       {"c_ccecp", test_c_ccecp},     {"ckpt", test_checkpoint_continuity},
       {"excited", test_excited_ensemble}, {"wqmc", test_wqmc},       {"anchors", test_anchors},
       {"psiformer", test_psiformer_modern_sampler}, {"pretrain", test_hf_pretrain},
-      {"nodusformer", test_nodusformer_e2e}, {"res_ckpt", test_res_checkpoint_equivalence}};
+      {"nodusformer", test_nodusformer_e2e}, {"res_ckpt", test_res_checkpoint_equivalence},
+      {"audit_1b", test_audit_remediation_e2e}};
   const auto t0 = Clock::now();
   for (const auto& [name, fn] : tests) {
     if (!only.empty() && only != name) continue;

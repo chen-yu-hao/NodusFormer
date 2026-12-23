@@ -299,8 +299,9 @@ namespace {
 
 constexpr std::size_t kFixedNpyTotalHeader = 128;
 
-std::vector<std::uint8_t> make_npy_v1_header(const std::vector<std::size_t>& shape,
-                                             std::size_t total_header_bytes = kFixedNpyTotalHeader) {
+std::vector<std::uint8_t> make_npy_header(const std::vector<std::size_t>& shape,
+                                          std::size_t total_header_bytes = kFixedNpyTotalHeader,
+                                          std::uint8_t major = 1) {
   std::ostringstream dict;
   dict << "{'descr': '<f8', 'fortran_order': False, 'shape': (";
   for (std::size_t i = 0; i < shape.size(); ++i) {
@@ -311,9 +312,19 @@ std::vector<std::uint8_t> make_npy_v1_header(const std::vector<std::size_t>& sha
   dict << "), }";
 
   std::string body = dict.str();
-  const std::size_t min_total = 10 + body.size() + 1;
+  std::uint8_t eff_major = (major == 2) ? 2 : 1;
+  std::size_t prefix_len = (eff_major == 2) ? 12 : 10;
+  std::size_t min_total = prefix_len + body.size() + 1;
+  if (eff_major == 1 && (min_total - prefix_len) > 65535) {
+    eff_major = 2;
+    prefix_len = 12;
+    min_total = prefix_len + body.size() + 1;
+  }
   std::size_t total = std::max(total_header_bytes, ((min_total + 63) / 64) * 64);
-  const std::size_t header_len = total - 10;
+  if (total_header_bytes > 0 && total_header_bytes >= min_total) {
+    total = total_header_bytes;
+  }
+  const std::size_t header_len = total - prefix_len;
 
   std::vector<std::uint8_t> hdr(total, static_cast<std::uint8_t>(' '));
   hdr[0] = 0x93;
@@ -322,60 +333,59 @@ std::vector<std::uint8_t> make_npy_v1_header(const std::vector<std::size_t>& sha
   hdr[3] = 'M';
   hdr[4] = 'P';
   hdr[5] = 'Y';
-  hdr[6] = 1;  // major v1
-  hdr[7] = 0;  // minor v0
-  hdr[8] = static_cast<std::uint8_t>(header_len & 0xFFU);
-  hdr[9] = static_cast<std::uint8_t>((header_len >> 8U) & 0xFFU);
-  std::memcpy(hdr.data() + 10, body.data(), body.size());
+  hdr[6] = eff_major;
+  hdr[7] = 0;
+  if (eff_major == 1) {
+    hdr[8] = static_cast<std::uint8_t>(header_len & 0xFFU);
+    hdr[9] = static_cast<std::uint8_t>((header_len >> 8U) & 0xFFU);
+  } else {
+    hdr[8] = static_cast<std::uint8_t>(header_len & 0xFFU);
+    hdr[9] = static_cast<std::uint8_t>((header_len >> 8U) & 0xFFU);
+    hdr[10] = static_cast<std::uint8_t>((header_len >> 16U) & 0xFFU);
+    hdr[11] = static_cast<std::uint8_t>((header_len >> 24U) & 0xFFU);
+  }
+  std::memcpy(hdr.data() + prefix_len, body.data(), body.size());
   hdr[total - 1] = '\n';
   return hdr;
 }
 
-}  // namespace
+struct NpyHeaderInfo {
+  std::uint8_t major = 1;
+  std::size_t data_offset = 0;
+  std::string descr = "<f8";
+  bool fortran_order = false;
+  std::vector<std::size_t> shape;
+};
 
-std::vector<std::uint8_t> encode_npy_f64(const double* data,
-                                         const std::vector<std::size_t>& shape) {
-  std::size_t count = 1;
-  for (std::size_t d : shape) count *= d;
-  if (shape.empty()) count = 1;  // 0D scalar `.npy`
-
-  std::vector<std::uint8_t> out = make_npy_v1_header(shape);
-  const std::size_t hdr_sz = out.size();
-  const std::size_t data_bytes = count * sizeof(double);
-  out.resize(hdr_sz + data_bytes);
-  if (data != nullptr && data_bytes > 0) {
-    std::memcpy(out.data() + hdr_sz, data, data_bytes);
-  }
-  return out;
-}
-
-core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t num_bytes) {
+NpyHeaderInfo parse_npy_header_prefix(const std::uint8_t* bytes, std::size_t num_bytes) {
   if (num_bytes < 10 || bytes[0] != 0x93 || std::memcmp(bytes + 1, "NUMPY", 5) != 0) {
     throw std::runtime_error("Invalid NumPy .npy magic header");
   }
-  const std::uint8_t major = bytes[6];
+  NpyHeaderInfo info;
+  info.major = bytes[6];
   std::size_t hdr_offset = 10;
   std::size_t hdr_len = 0;
-  if (major == 1) {
+  if (info.major == 1) {
     hdr_len = static_cast<std::size_t>(bytes[8]) |
               (static_cast<std::size_t>(bytes[9]) << 8U);
     hdr_offset = 10;
-  } else {
+  } else if (info.major == 2) {
     if (num_bytes < 12) throw std::runtime_error("Truncated .npy v2 header");
     hdr_len = static_cast<std::size_t>(bytes[8]) |
               (static_cast<std::size_t>(bytes[9]) << 8U) |
               (static_cast<std::size_t>(bytes[10]) << 16U) |
               (static_cast<std::size_t>(bytes[11]) << 24U);
     hdr_offset = 12;
+  } else {
+    throw std::runtime_error("Unsupported .npy format major version: " + std::to_string(info.major));
   }
   if (hdr_offset + hdr_len > num_bytes) {
     throw std::runtime_error("Truncated .npy header dictionary");
   }
+  info.data_offset = hdr_offset + hdr_len;
 
   const std::string hdr_str(reinterpret_cast<const char*>(bytes + hdr_offset), hdr_len);
 
-  // Parse `'descr'`:
-  std::string descr = "<f8";
   const std::size_t dpos = hdr_str.find("descr");
   if (dpos != std::string::npos) {
     const std::size_t col = hdr_str.find(':', dpos + 5);
@@ -384,19 +394,10 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
     const std::size_t q2 =
         (q1 != std::string::npos) ? hdr_str.find_first_of("'\"", q1 + 1) : std::string::npos;
     if (q1 != std::string::npos && q2 != std::string::npos) {
-      descr = hdr_str.substr(q1 + 1, q2 - q1 - 1);
+      info.descr = hdr_str.substr(q1 + 1, q2 - q1 - 1);
     }
   }
-  if (!descr.empty() && descr[0] == '>') {
-    throw std::runtime_error("Big-endian .npy dtype descr is not supported: " + descr);
-  }
-  const std::string dtype_body =
-      (!descr.empty() && (descr[0] == '<' || descr[0] == '|' || descr[0] == '='))
-          ? descr.substr(1)
-          : descr;
 
-  // Parse `'fortran_order'`:
-  bool fortran_order = false;
   const std::size_t fpos = hdr_str.find("fortran_order");
   if (fpos != std::string::npos) {
     const std::size_t col = hdr_str.find(':', fpos);
@@ -406,15 +407,13 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
         ++vpos;
       }
       if (hdr_str.compare(vpos, 4, "True") == 0) {
-        fortran_order = true;
+        info.fortran_order = true;
       } else if (hdr_str.compare(vpos, 5, "False") != 0) {
         throw std::runtime_error("Invalid fortran_order value in .npy header");
       }
     }
   }
 
-  // Parse `'shape': (...)`:
-  std::vector<std::size_t> shape;
   const std::size_t spos = hdr_str.find("shape");
   if (spos != std::string::npos) {
     const std::size_t lp = hdr_str.find('(', spos);
@@ -427,11 +426,44 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
         if (idx >= tup.size()) break;
         std::size_t e = idx;
         while (e < tup.size() && std::isdigit(static_cast<unsigned char>(tup[e]))) ++e;
-        shape.push_back(static_cast<std::size_t>(std::stoull(tup.substr(idx, e - idx))));
+        info.shape.push_back(static_cast<std::size_t>(std::stoull(tup.substr(idx, e - idx))));
         idx = e;
       }
     }
   }
+  return info;
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> encode_npy_f64(const double* data,
+                                         const std::vector<std::size_t>& shape) {
+  std::size_t count = 1;
+  for (std::size_t d : shape) count *= d;
+  if (shape.empty()) count = 1;  // 0D scalar `.npy`
+
+  std::vector<std::uint8_t> out = make_npy_header(shape);
+  const std::size_t hdr_sz = out.size();
+  const std::size_t data_bytes = count * sizeof(double);
+  out.resize(hdr_sz + data_bytes);
+  if (data != nullptr && data_bytes > 0) {
+    std::memcpy(out.data() + hdr_sz, data, data_bytes);
+  }
+  return out;
+}
+
+core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t num_bytes) {
+  NpyHeaderInfo info = parse_npy_header_prefix(bytes, num_bytes);
+  const std::string& descr = info.descr;
+  if (!descr.empty() && descr[0] == '>') {
+    throw std::runtime_error("Big-endian .npy dtype descr is not supported: " + descr);
+  }
+  const std::string dtype_body =
+      (!descr.empty() && (descr[0] == '<' || descr[0] == '|' || descr[0] == '='))
+          ? descr.substr(1)
+          : descr;
+  const bool fortran_order = info.fortran_order;
+  std::vector<std::size_t> shape = std::move(info.shape);
   if (shape.empty()) {
     shape.push_back(1);  // Scalar 0D array -> `[1]`
   }
@@ -441,8 +473,8 @@ core::Tensor<double> decode_npy_to_f64(const std::uint8_t* bytes, std::size_t nu
 
   core::Tensor<double> raw_out(shape, true);
   const std::size_t count = raw_out.size();
-  const std::uint8_t* payload = bytes + hdr_offset + hdr_len;
-  const std::size_t avail = num_bytes - (hdr_offset + hdr_len);
+  const std::uint8_t* payload = bytes + info.data_offset;
+  const std::size_t avail = num_bytes - info.data_offset;
 
   auto decode_elements = [&](auto type_tag, const char* err_msg) {
     using SrcT = decltype(type_tag);
@@ -515,13 +547,87 @@ void NpyStreamAppender::open(const std::string& path,
   item_elems_ = 1;
   for (std::size_t d : item_shape_) item_elems_ *= d;
   count_ = 0;
+  data_offset_ = kFixedNpyTotalHeader;
+  header_major_ = 1;
 
-  if (truncate) {
+  bool write_fresh_header = truncate;
+  if (!truncate) {
+    std::ifstream ifs(path_, std::ios::binary | std::ios::ate);
+    if (!ifs || ifs.tellg() <= 0) {
+      write_fresh_header = true;
+    } else {
+      const std::size_t file_size = static_cast<std::size_t>(ifs.tellg());
+      if (file_size < 10) {
+        throw std::runtime_error("NpyStreamAppender: truncated existing .npy file: " + path_);
+      }
+      ifs.seekg(0, std::ios::beg);
+      std::uint8_t prefix[12]{};
+      const std::size_t prefix_read = std::min<std::size_t>(file_size, 12);
+      ifs.read(reinterpret_cast<char*>(prefix), static_cast<std::streamsize>(prefix_read));
+      if (!ifs || prefix[0] != 0x93 || std::memcmp(prefix + 1, "NUMPY", 5) != 0) {
+        throw std::runtime_error("NpyStreamAppender: invalid .npy magic header in " + path_);
+      }
+      const std::uint8_t major = prefix[6];
+      std::size_t hdr_offset = 10;
+      std::size_t hdr_len = 0;
+      if (major == 1) {
+        hdr_len = static_cast<std::size_t>(prefix[8]) |
+                  (static_cast<std::size_t>(prefix[9]) << 8U);
+        hdr_offset = 10;
+      } else if (major == 2) {
+        if (prefix_read < 12) {
+          throw std::runtime_error("NpyStreamAppender: truncated .npy v2 header in " + path_);
+        }
+        hdr_len = static_cast<std::size_t>(prefix[8]) |
+                  (static_cast<std::size_t>(prefix[9]) << 8U) |
+                  (static_cast<std::size_t>(prefix[10]) << 16U) |
+                  (static_cast<std::size_t>(prefix[11]) << 24U);
+        hdr_offset = 12;
+      } else {
+        throw std::runtime_error("NpyStreamAppender: unsupported .npy version in " + path_);
+      }
+      const std::size_t total_hdr = hdr_offset + hdr_len;
+      if (total_hdr > file_size) {
+        throw std::runtime_error("NpyStreamAppender: truncated .npy header dictionary in " + path_);
+      }
+      std::vector<std::uint8_t> hdr_buf(total_hdr);
+      ifs.seekg(0, std::ios::beg);
+      ifs.read(reinterpret_cast<char*>(hdr_buf.data()), static_cast<std::streamsize>(total_hdr));
+      const NpyHeaderInfo info = parse_npy_header_prefix(hdr_buf.data(), total_hdr);
+
+      if (info.fortran_order) {
+        throw std::runtime_error("NpyStreamAppender: Fortran-order .npy not supported for append: " + path_);
+      }
+      if (info.descr != "<f8" && info.descr != "=f8") {
+        throw std::runtime_error("NpyStreamAppender: dtype mismatch in " + path_ +
+                                 " (expected '<f8', got '" + info.descr + "')");
+      }
+      if (info.shape.size() != 1 + item_shape_.size()) {
+        throw std::runtime_error("NpyStreamAppender: rank mismatch in " + path_);
+      }
+      for (std::size_t i = 0; i < item_shape_.size(); ++i) {
+        if (info.shape[1 + i] != item_shape_[i]) {
+          throw std::runtime_error("NpyStreamAppender: item shape mismatch in " + path_);
+        }
+      }
+      const std::size_t rows = info.shape[0];
+      const std::size_t expected_data_bytes = rows * item_elems_ * sizeof(double);
+      if (file_size < info.data_offset + expected_data_bytes) {
+        throw std::runtime_error("NpyStreamAppender: truncated .npy data payload in " + path_);
+      }
+      ifs.seekg(0, std::ios::end);
+      data_offset_ = info.data_offset;
+      header_major_ = info.major;
+      count_ = rows;
+    }
+  }
+
+  if (write_fresh_header) {
     std::ofstream ofs(path_, std::ios::binary | std::ios::trunc);
     if (!ofs) throw std::runtime_error("Cannot create streaming .npy file: " + path_);
     std::vector<std::size_t> full_shape{0};
     full_shape.insert(full_shape.end(), item_shape_.begin(), item_shape_.end());
-    const auto hdr = make_npy_v1_header(full_shape, kFixedNpyTotalHeader);
+    const auto hdr = make_npy_header(full_shape, data_offset_, header_major_);
     ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
   }
 }
@@ -529,9 +635,9 @@ void NpyStreamAppender::open(const std::string& path,
 void NpyStreamAppender::rewrite_header() {
   std::vector<std::size_t> full_shape{count_};
   full_shape.insert(full_shape.end(), item_shape_.begin(), item_shape_.end());
-  const auto hdr = make_npy_v1_header(full_shape, kFixedNpyTotalHeader);
-  if (hdr.size() != kFixedNpyTotalHeader) {
-    throw std::runtime_error("NpyStreamAppender header exceeded fixed 128-byte reservation");
+  const auto hdr = make_npy_header(full_shape, data_offset_, header_major_);
+  if (hdr.size() != data_offset_) {
+    throw std::runtime_error("NpyStreamAppender header exceeded fixed header reservation");
   }
   std::fstream fs(path_, std::ios::in | std::ios::out | std::ios::binary);
   if (!fs) throw std::runtime_error("Cannot rewrite header of .npy file: " + path_);

@@ -2132,6 +2132,56 @@ int main() {
     }
   }
 
+  // 12. Stage 3.2c layer_primitives.hpp regression check: RMSNorm + RBF + Jet/VJP FD parity
+  {
+    SystemSpec he;
+    he.atoms = {Atom{"He", 2, {0.0, 0.0, 0.0}}};
+    he.nspins = {1, 1};
+    NodusFormerConfig cfg;
+    cfg.num_layers = 2;
+    cfg.embed_dim = 8;
+    cfg.num_heads = 2;
+    cfg.heads_dim = 4;
+    cfg.qk_dim = 4;
+    cfg.mlp_hidden_dims = {8};
+    cfg.dense_steps = {1};
+    cfg.use_layer_norm = true;
+    cfg.lowrank_rank = 2;
+    cfg.determinants = 2;
+    cfg.pair_rbf_profile = "core_resolved";
+
+    NodusFormerWavefunction wf(he, cfg, 31415ULL);
+    core::Arena arena(8ULL << 20);
+    const double r_he[6] = {0.35, -0.22, 0.41, -0.28, 0.49, -0.19};
+    core::ConstMatrixView R(r_he, 2, 3);
+    std::vector<double> grad(6, 0.0), dp(wf.num_params(), 0.0);
+    const auto jr = wf.eval_jet(R, grad.data(), nullptr, arena);
+    const auto pv = wf.eval_param_grad(R, dp.data(), nullptr, arena);
+    if (!std::isfinite(jr.lap_log_abs) || std::abs(jr.psi.log_abs - pv.log_abs) > 1e-13) {
+      std::cerr << "[FAIL] Stage 3.2c NodusFormer layer_primitives parity mismatch\n";
+      return 1;
+    }
+    std::vector<double> params(wf.num_params());
+    wf.get_params(params.data());
+    const double h_p = 1e-6;
+    for (std::size_t idx : {wf.layout().norm_a0.off, wf.layout().norm_g[0].off,
+                            wf.layout().attn_l0.pair_w.off_w}) {
+      auto pp = params, pm = params;
+      pp[idx] += h_p;
+      pm[idx] -= h_p;
+      wf.set_params(pp.data());
+      const double lp = wf.eval_log_psi(R, arena).log_abs;
+      wf.set_params(pm.data());
+      const double lm = wf.eval_log_psi(R, arena).log_abs;
+      const double fd = (lp - lm) / (2.0 * h_p);
+      if (std::abs(dp[idx] - fd) > 1e-6) {
+        std::cerr << "[FAIL] Stage 3.2c NodusFormer VJP FD mismatch at param " << idx << "\n";
+        return 1;
+      }
+    }
+    std::printf("[PASS] Stage 3.2c layer_primitives parity (NodusFormer)\n");
+  }
+
   std::printf("ALL CPU NODUSFORMER PARITY & METRIC TESTS PASSED!\n");
   return 0;
 }

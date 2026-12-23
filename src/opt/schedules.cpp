@@ -193,24 +193,31 @@ double CosineAnnealConfig::eval(std::int64_t step) const noexcept {
 
 double weighted_median(const double* values, const double* probs, std::size_t n) {
   if (n == 0) return 0.0;
-  if (n == 1) return values[0];
 
-  std::vector<std::size_t> order(n);
-  std::iota(order.begin(), order.end(), 0);
+  std::vector<std::size_t> order;
+  order.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (std::isfinite(values[i]) && std::isfinite(probs[i]) && probs[i] >= 0.0) {
+      order.push_back(i);
+    }
+  }
+  if (order.empty()) return 0.0;
+  if (order.size() == 1) return values[order[0]];
+
   std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
     return values[a] < values[b];
   });
 
   double total_p = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    total_p += probs[order[i]];
+  for (std::size_t idx : order) {
+    total_p += probs[idx];
   }
   const double half = 0.5 * total_p;
   double cum = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    cum += probs[order[i]];
+  for (std::size_t idx : order) {
+    cum += probs[idx];
     if (cum >= half) {
-      return values[order[i]];
+      return values[idx];
     }
   }
   return values[order.back()];

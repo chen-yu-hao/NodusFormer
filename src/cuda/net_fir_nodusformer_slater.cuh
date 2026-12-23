@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net_fir_nodusformer_attn.cuh"
+#include "src/cuda/slater_lu.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -74,159 +75,13 @@ inline bool configure_fir_slater_smem(CudaContext& ctx,
                                       KernelFn kernel,
                                       std::size_t smem_bytes,
                                       bool set_max_carveout = true) {
-  ctx.bind_device();
-  const std::size_t def_smem = ctx.props().shared_mem_per_block;
-  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  if (smem_bytes > max_smem) return false;
-
-  const std::size_t dev_idx = static_cast<std::size_t>(std::max(ctx.device_id(), 0));
-  const bool need_carveout = set_max_carveout;
-
-  static std::mutex s_mu;
-  static std::vector<std::size_t> s_max_dyn_per_dev;
-  static std::vector<std::size_t> s_static_smem_per_dev;
-  static std::vector<bool> s_inited_per_dev;
-  static std::vector<bool> s_carveout_set;
-  {
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (dev_idx < s_inited_per_dev.size() && s_inited_per_dev[dev_idx]) {
-      const std::size_t st = s_static_smem_per_dev[dev_idx];
-      if (smem_bytes + st > max_smem) return false;
-      const std::size_t def_dyn = (def_smem > st) ? (def_smem - st) : 0;
-      const bool dyn_ok = (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn_per_dev[dev_idx]);
-      if (dyn_ok && (!need_carveout || s_carveout_set[dev_idx])) {
-        return true;
-      }
-    }
-  }
-
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(ctx.stream(), &cap) != cudaSuccess ||
-      cap != cudaStreamCaptureStatusNone) {
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (dev_idx < s_inited_per_dev.size() && s_inited_per_dev[dev_idx]) {
-      const std::size_t st = s_static_smem_per_dev[dev_idx];
-      if (smem_bytes + st > max_smem) return false;
-      const std::size_t def_dyn = (def_smem > st) ? (def_smem - st) : 0;
-      return (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn_per_dev[dev_idx]);
-    }
-    return smem_bytes + 512 <= def_smem;
-  }
-
-  std::lock_guard<std::mutex> lk(s_mu);
-  if (dev_idx >= s_inited_per_dev.size()) {
-    s_inited_per_dev.resize(dev_idx + 1, false);
-    s_static_smem_per_dev.resize(dev_idx + 1, 0);
-    s_max_dyn_per_dev.resize(dev_idx + 1, 0);
-    s_carveout_set.resize(dev_idx + 1, false);
-  }
-  if (!s_inited_per_dev[dev_idx]) {
-    cudaFuncAttributes attr{};
-    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
-    s_static_smem_per_dev[dev_idx] = attr.sharedSizeBytes;
-    s_inited_per_dev[dev_idx] = true;
-  }
-  const std::size_t st = s_static_smem_per_dev[dev_idx];
-  if (smem_bytes + st > max_smem) return false;
-  const std::size_t def_dyn = (def_smem > st) ? (def_smem - st) : 0;
-  if (need_carveout && !s_carveout_set[dev_idx]) {
-    (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    s_carveout_set[dev_idx] = true;
-  }
-  if (smem_bytes > def_dyn && smem_bytes > s_max_dyn_per_dev[dev_idx]) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             static_cast<int>(smem_bytes)));
-    s_max_dyn_per_dev[dev_idx] = smem_bytes;
-  }
-  return true;
+  (void)Tag;
+  return configure_kernel_smem(ctx, kernel, smem_bytes, set_max_carveout);
 }
 
-inline void cublas_getrf_batched(CudaContext& ctx,
-                                 int n,
-                                 float* const* d_a_ptrs,
-                                 int lda,
-                                 int* d_pivots,
-                                 int* d_infos,
-                                 int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasSgetrfBatched(ctx.cublas(), n, const_cast<float**>(d_a_ptrs), lda,
-                                            d_pivots, d_infos, batch_size));
-}
-
-inline void cublas_getrf_batched(CudaContext& ctx,
-                                 int n,
-                                 double* const* d_a_ptrs,
-                                 int lda,
-                                 int* d_pivots,
-                                 int* d_infos,
-                                 int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasDgetrfBatched(ctx.cublas(), n, const_cast<double**>(d_a_ptrs), lda,
-                                            d_pivots, d_infos, batch_size));
-}
-
-inline void cublas_getri_batched(CudaContext& ctx,
-                                 int n,
-                                 const float* const* d_a_ptrs,
-                                 int lda,
-                                 const int* d_pivots,
-                                 float* const* d_c_ptrs,
-                                 int ldc,
-                                 int* d_infos,
-                                 int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasSgetriBatched(ctx.cublas(), n, d_a_ptrs, lda, d_pivots,
-                                            const_cast<float**>(d_c_ptrs), ldc, d_infos,
-                                            batch_size));
-}
-
-inline void cublas_getri_batched(CudaContext& ctx,
-                                 int n,
-                                 const double* const* d_a_ptrs,
-                                 int lda,
-                                 const int* d_pivots,
-                                 double* const* d_c_ptrs,
-                                 int ldc,
-                                 int* d_infos,
-                                 int batch_size) {
-  FERMINET_CUBLAS_CHECK(cublasDgetriBatched(ctx.cublas(), n, d_a_ptrs, lda, d_pivots,
-                                            const_cast<double**>(d_c_ptrs), ldc, d_infos,
-                                            batch_size));
-}
-
-inline void cublas_gemm_batched_tt(CudaContext& ctx,
-                                   int m,
-                                   int n,
-                                   int k,
-                                   const float* const* d_a_ptrs,
-                                   int lda,
-                                   const float* const* d_b_ptrs,
-                                   int ldb,
-                                   float* const* d_c_ptrs,
-                                   int ldc,
-                                   int batch_size) {
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
-  FERMINET_CUBLAS_CHECK(cublasSgemmBatched(ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_T, m, n, k, &alpha,
-                                           d_a_ptrs, lda, d_b_ptrs, ldb, &beta,
-                                           const_cast<float**>(d_c_ptrs), ldc, batch_size));
-}
-
-inline void cublas_gemm_batched_tt(CudaContext& ctx,
-                                   int m,
-                                   int n,
-                                   int k,
-                                   const double* const* d_a_ptrs,
-                                   int lda,
-                                   const double* const* d_b_ptrs,
-                                   int ldb,
-                                   double* const* d_c_ptrs,
-                                   int ldc,
-                                   int batch_size) {
-  const double alpha = 1.0;
-  const double beta = 0.0;
-  FERMINET_CUBLAS_CHECK(cublasDgemmBatched(ctx.cublas(), CUBLAS_OP_T, CUBLAS_OP_T, m, n, k, &alpha,
-                                           d_a_ptrs, lda, d_b_ptrs, ldb, &beta,
-                                           const_cast<double**>(d_c_ptrs), ldc, batch_size));
-}
+using ferminet::cuda::slater_lu::cublas_gemm_batched_tt;
+using ferminet::cuda::slater_lu::cublas_getrf_batched;
+using ferminet::cuda::slater_lu::cublas_getri_batched;
 
 inline void cublas_gemm_batched_tn(CudaContext& ctx,
                                    int m,
@@ -2687,6 +2542,7 @@ inline void launch_fp64_rescue_after_fp32(CudaContext& ctx,
         <<<static_cast<unsigned int>(rescue_blocks), 256, 0, ctx.stream()>>>(
             ne, full_A, d_fp64_count, d_fp64_list, d_rescue_lu, d_rescue_work, d_rescue_piv,
             signs_k, logdets_k, out_mat_or_null);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -2786,6 +2642,7 @@ inline void run_panel_blocked_lu(CudaContext& ctx,
     panel_lu_and_u12_smem_kernel<T, kNB>
         <<<static_cast<unsigned int>(cur_m), 256, smem_panel, ctx.stream()>>>(
             cur_m, ne, k0, nb, d_lu, d_pivots, d_flips, d_sing, d_state);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     if (n_rem > 0) {
       cublas_gemm_strided_batched_nn(
@@ -2815,6 +2672,7 @@ inline void run_panel_blocked_lu_invert(CudaContext& ctx,
     trsm_diag_block_smem_kernel<T, kNB, true>
         <<<static_cast<unsigned int>(cur_m), 128, 0, ctx.stream()>>>(
             cur_m, ne, k0, nb, d_lu, d_state, d_inv);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     if (n_rem > 0) {
       cublas_gemm_strided_batched_nn(
@@ -2835,6 +2693,7 @@ inline void run_panel_blocked_lu_invert(CudaContext& ctx,
     trsm_diag_block_smem_kernel<T, kNB, false>
         <<<static_cast<unsigned int>(cur_m), 128, 0, ctx.stream()>>>(
             cur_m, ne, k0, nb, d_lu, d_state, d_inv);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     if (k0 > 0) {
       cublas_gemm_strided_batched_nn(
@@ -2890,11 +2749,13 @@ inline void launch_slogdet_only_large(CudaContext& ctx,
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, full_A + m0 * nn, d_lu, nullptr, nullptr, nullptr, d_pivots, d_flips,
               d_sing, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
+      FERMINET_CUDA_LAUNCH_CHECK();
       run_panel_blocked_lu<T>(ctx, cur_m, ne, d_lu, d_pivots, d_flips, d_sing, d_state);
       extract_blocked_slogdet_and_init_perm_rhs_kernel<T>
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, d_lu, d_pivots, d_flips, d_sing, d_log2_sum, d_state, d_fp64_count,
               d_fp64_list, signs_k + m0, logdets_k + m0, nullptr);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       T** d_lu_ptrs = arena.alloc<T*>(cur_m);
       int* d_infos = arena.alloc<int>(cur_m);
@@ -2903,12 +2764,14 @@ inline void launch_slogdet_only_large(CudaContext& ctx,
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, full_A + m0 * nn, d_lu, d_lu_ptrs, nullptr, nullptr, nullptr, nullptr,
               nullptr, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
+      FERMINET_CUDA_LAUNCH_CHECK();
       cublas_getrf_batched(ctx, static_cast<int>(ne), d_lu_ptrs, static_cast<int>(ne), d_pivots,
                            d_infos, static_cast<int>(cur_m));
       extract_slogdet_and_flag_kernel<T>
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, d_lu, d_pivots, d_infos, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
               signs_k + m0, logdets_k + m0, false);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     const std::size_t k_rescue = std::min<std::size_t>(cur_m, std::max<std::size_t>(4, cur_m / 4));
@@ -2919,6 +2782,7 @@ inline void launch_slogdet_only_large(CudaContext& ctx,
         <<<static_cast<unsigned int>(rescue_blocks), 256, 0, ctx.stream()>>>(
             ne, full_A + m0 * nn, d_fp64_count, d_fp64_list, d_rescue_lu, nullptr, d_rescue_piv,
             signs_k + m0, logdets_k + m0, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -2968,16 +2832,19 @@ inline void launch_slogdet_and_inv_large_impl(CudaContext& ctx,
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, full_A + m0 * nn, d_lu, nullptr, nullptr, nullptr, d_pivots, d_flips,
               d_sing, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
+      FERMINET_CUDA_LAUNCH_CHECK();
       run_panel_blocked_lu<T>(ctx, cur_m, ne, d_lu, d_pivots, d_flips, d_sing, d_state);
       extract_blocked_slogdet_and_init_perm_rhs_kernel<T>
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, d_lu, d_pivots, d_flips, d_sing, d_log2_sum, d_state, d_fp64_count,
               d_fp64_list, signs_k + m0, logdets_k + m0, d_inv_work);
+      FERMINET_CUDA_LAUNCH_CHECK();
       run_panel_blocked_lu_invert<T>(ctx, cur_m, ne, d_lu, d_state, d_inv_work);
       finalize_and_copy_inv_kernel<T, TransposeOut>
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, d_inv_work, out_mat + m0 * nn, nullptr, d_e_row, d_e_col, d_state,
               d_fp64_count, d_fp64_list);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       T** d_lu_ptrs = arena.alloc<T*>(cur_m);
       T** d_inv_ptrs = arena.alloc<T*>(cur_m);
@@ -2988,12 +2855,14 @@ inline void launch_slogdet_and_inv_large_impl(CudaContext& ctx,
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, full_A + m0 * nn, d_lu, d_lu_ptrs, d_inv_work, d_inv_ptrs, nullptr,
               nullptr, nullptr, d_e_row, d_e_col, d_log2_sum, d_state, d_fp64_count);
+      FERMINET_CUDA_LAUNCH_CHECK();
       cublas_getrf_batched(ctx, static_cast<int>(ne), d_lu_ptrs, static_cast<int>(ne), d_pivots,
                            d_infos, static_cast<int>(cur_m));
       extract_slogdet_and_flag_kernel<T>
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, d_lu, d_pivots, d_infos, d_log2_sum, d_state, d_fp64_count, d_fp64_list,
               signs_k + m0, logdets_k + m0, true);
+      FERMINET_CUDA_LAUNCH_CHECK();
       cublas_getri_batched(ctx, static_cast<int>(ne), const_cast<const T* const*>(d_lu_ptrs),
                            static_cast<int>(ne), d_pivots, d_inv_ptrs, static_cast<int>(ne),
                            d_inv_infos, static_cast<int>(cur_m));
@@ -3001,6 +2870,7 @@ inline void launch_slogdet_and_inv_large_impl(CudaContext& ctx,
           <<<static_cast<unsigned int>(cur_m), 256, 0, ctx.stream()>>>(
               cur_m, ne, d_inv_work, out_mat + m0 * nn, d_inv_infos, d_e_row, d_e_col, d_state,
               d_fp64_count, d_fp64_list);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     const std::size_t k_rescue = std::min<std::size_t>(cur_m, std::max<std::size_t>(4, cur_m / 4));
@@ -3013,6 +2883,7 @@ inline void launch_slogdet_and_inv_large_impl(CudaContext& ctx,
         <<<static_cast<unsigned int>(rescue_blocks), 256, 0, ctx.stream()>>>(
             ne, full_A + m0 * nn, d_fp64_count, d_fp64_list, d_rescue_lu, d_rescue_work,
             d_rescue_piv, signs_k + m0, logdets_k + m0, out_mat + m0 * nn);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3479,11 +3350,13 @@ inline void launch_fir_slogdet_invT_inplace(CudaContext& ctx,
           <<<static_cast<unsigned int>((M_mats + 15) / 16), 128, 0, ctx.stream()>>>(
               M_mats, n_int, full_A_inout, full_A_inout, signs_k, logdets_k, d_fp64_count,
               d_fp64_list);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (ne <= 16) {
       fir_subwarp_lu_inv_kernel<T, 16, 16, 128, true>
           <<<static_cast<unsigned int>((M_mats + 7) / 8), 128, 0, ctx.stream()>>>(
               M_mats, n_int, full_A_inout, full_A_inout, signs_k, logdets_k, d_fp64_count,
               d_fp64_list);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       constexpr int kBlk = std::is_same_v<T, float> ? 128 : 64;
       constexpr int kWarps = kBlk / 32;
@@ -3491,6 +3364,7 @@ inline void launch_fir_slogdet_invT_inplace(CudaContext& ctx,
           <<<static_cast<unsigned int>((M_mats + kWarps - 1) / kWarps), kBlk, 0, ctx.stream()>>>(
               M_mats, n_int, full_A_inout, full_A_inout, signs_k, logdets_k, d_fp64_count,
               d_fp64_list);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     large_detail::launch_fp64_rescue_after_fp32<T, true>(
         ctx, arena, M_mats, ne, full_A_inout, d_fp64_count, d_fp64_list, signs_k, logdets_k,
@@ -3513,6 +3387,7 @@ inline void launch_fir_slogdet_invT_inplace(CudaContext& ctx,
         <<<static_cast<unsigned int>(M_mats), 256, smem, ctx.stream()>>>(
             M_mats, static_cast<unsigned int>(ne), full_A_inout, full_A_inout, signs_k, logdets_k,
             d_fp64_count, d_fp64_list);
+    FERMINET_CUDA_LAUNCH_CHECK();
     large_detail::launch_fp64_rescue_after_fp32<T, true>(
         ctx, arena, M_mats, ne, full_A_inout, d_fp64_count, d_fp64_list, signs_k, logdets_k,
         full_A_inout);
@@ -3554,32 +3429,38 @@ inline void launch_fir_slogdet_and_inv(CudaContext& ctx,
         fir_subwarp_lu_only_kernel<T, 8, 8, 128>
             <<<static_cast<unsigned int>((M_mats + 15) / 16), 128, 0, ctx.stream()>>>(
                 M_mats, n_int, full_A, signs_k, logdets_k, d_fp64_count, d_fp64_list);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else if (ne <= 16) {
         fir_subwarp_lu_only_kernel<T, 16, 16, 128>
             <<<static_cast<unsigned int>((M_mats + 7) / 8), 128, 0, ctx.stream()>>>(
                 M_mats, n_int, full_A, signs_k, logdets_k, d_fp64_count, d_fp64_list);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         constexpr int kBlk = std::is_same_v<T, float> ? 128 : 64;
         constexpr int kWarps = kBlk / 32;
         fir_subwarp_lu_only_kernel<T, 32, 32, kBlk>
             <<<static_cast<unsigned int>((M_mats + kWarps - 1) / kWarps), kBlk, 0, ctx.stream()>>>(
                 M_mats, n_int, full_A, signs_k, logdets_k, d_fp64_count, d_fp64_list);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (ne <= 8) {
         fir_subwarp_lu_inv_kernel<T, 8, 8, 128, false>
             <<<static_cast<unsigned int>((M_mats + 15) / 16), 128, 0, ctx.stream()>>>(
                 M_mats, n_int, full_A, ainv_out, signs_k, logdets_k, d_fp64_count, d_fp64_list);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else if (ne <= 16) {
         fir_subwarp_lu_inv_kernel<T, 16, 16, 128, false>
             <<<static_cast<unsigned int>((M_mats + 7) / 8), 128, 0, ctx.stream()>>>(
                 M_mats, n_int, full_A, ainv_out, signs_k, logdets_k, d_fp64_count, d_fp64_list);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         constexpr int kBlk = std::is_same_v<T, float> ? 128 : 64;
         constexpr int kWarps = kBlk / 32;
         fir_subwarp_lu_inv_kernel<T, 32, 32, kBlk, false>
             <<<static_cast<unsigned int>((M_mats + kWarps - 1) / kWarps), kBlk, 0, ctx.stream()>>>(
                 M_mats, n_int, full_A, ainv_out, signs_k, logdets_k, d_fp64_count, d_fp64_list);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
     large_detail::launch_fp64_rescue_after_fp32<T, false>(
@@ -3602,6 +3483,7 @@ inline void launch_fir_slogdet_and_inv(CudaContext& ctx,
           <<<static_cast<unsigned int>(M_mats), 256, smem, ctx.stream()>>>(
               M_mats, static_cast<unsigned int>(ne), full_A, signs_k, logdets_k, d_fp64_count,
               d_fp64_list);
+      FERMINET_CUDA_LAUNCH_CHECK();
       large_detail::launch_fp64_rescue_after_fp32<T, false>(
           ctx, arena, M_mats, ne, full_A, d_fp64_count, d_fp64_list, signs_k, logdets_k, nullptr);
       return;
@@ -3623,6 +3505,7 @@ inline void launch_fir_slogdet_and_inv(CudaContext& ctx,
           <<<static_cast<unsigned int>(M_mats), 256, smem, ctx.stream()>>>(
               M_mats, static_cast<unsigned int>(ne), full_A, ainv_out, signs_k, logdets_k,
               d_fp64_count, d_fp64_list);
+      FERMINET_CUDA_LAUNCH_CHECK();
       large_detail::launch_fp64_rescue_after_fp32<T, false>(
           ctx, arena, M_mats, ne, full_A, d_fp64_count, d_fp64_list, signs_k, logdets_k, ainv_out);
       return;
@@ -3938,6 +3821,7 @@ inline void launch_fir_scale_invT_inplace(CudaContext& ctx,
       <<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
           M_mats, static_cast<unsigned int>(K_det), static_cast<unsigned int>(ne), det_weights,
           walker_weights, invT_inout);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 /// Compute `dP [B_c, k_count, ne, rank] = dA [B_c, k_count, ne, ne] @ V^T` (`V`: `[k_count, R, ne]`).
@@ -4333,6 +4217,7 @@ inline void launch_fir_lowrank_dP_from_invT(CudaContext& ctx,
                 M_mats, static_cast<unsigned int>(K_det), static_cast<unsigned int>(ne),
                 static_cast<unsigned int>(rank), invT, det_weights, walker_weights, v_slice,
                 dP_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
         return;
       }
     }
@@ -4346,6 +4231,7 @@ inline void launch_fir_lowrank_dP_from_invT(CudaContext& ctx,
           <<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
               M_mats, static_cast<unsigned int>(K_det), static_cast<unsigned int>(ne), invT,
               det_weights, walker_weights, v_slice, dP_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return;
     }
   }
@@ -4355,12 +4241,14 @@ inline void launch_fir_lowrank_dP_from_invT(CudaContext& ctx,
         <<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
             M_mats, static_cast<unsigned int>(K_det), static_cast<unsigned int>(ne),
             static_cast<unsigned int>(rank), invT, det_weights, walker_weights, v_slice, dP_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   const std::size_t total = M_mats * ne * rank;
   fir_lowrank_dP_weighted_fallback_kernel<T>
       <<<static_cast<unsigned int>((total + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, K_det, ne, rank, invT, det_weights, walker_weights, v_slice, dP_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 /// Gather orbital cotangent from `[B_c, k_count, ne, col_dim]` (active slice `k_start..k_start+k_count`)
@@ -4634,6 +4522,7 @@ inline void launch_fir_gather_dorb_from_invT(CudaContext& ctx,
             static_cast<unsigned int>(row_off), static_cast<unsigned int>(k_tot),
             static_cast<unsigned int>(k_start), static_cast<unsigned int>(k_count),
             static_cast<unsigned int>(col_dim), dM_slice, det_weights, walker_weights, dY_ch_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     fir_gather_dorb_vec_kernel<T, 256>
         <<<static_cast<unsigned int>(rows), 256, 0, ctx.stream()>>>(
@@ -4641,6 +4530,7 @@ inline void launch_fir_gather_dorb_from_invT(CudaContext& ctx,
             static_cast<unsigned int>(row_off), static_cast<unsigned int>(k_tot),
             static_cast<unsigned int>(k_start), static_cast<unsigned int>(k_count),
             static_cast<unsigned int>(col_dim), dM_slice, det_weights, walker_weights, dY_ch_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -5493,6 +5383,7 @@ inline void launch_fir_lowrank_slogdet_jet_sparse(CudaContext& ctx,
                         static_cast<unsigned int>(M_wtile));
       assemble_lowrank_a_tiled_fir_kernel<T><<<grid_a, 256, 0, ctx.stream()>>>(
           w0, W_tile, K_det, k_start, k_tot, ne, rank, a1e_val, plr_sparse.val, v_slice, d_invT);
+      FERMINET_CUDA_LAUNCH_CHECK();
       launch_fir_slogdet_invT_inplace<T>(ctx, arena, M_wtile, ne, d_invT, signs_k + bk0,
                                          logdets_k + bk0);
     }
@@ -5509,6 +5400,7 @@ inline void launch_fir_lowrank_slogdet_jet_sparse(CudaContext& ctx,
         <<<static_cast<unsigned int>(M_wtile), 256, 0, ctx.stream()>>>(
             w0, W_tile, K_det, k_start, k_tot, ne, rank, signs_k, d_invT, d_bt, a1e_lap,
             plr_sparse.lap, dlog, llog);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // 4. `H_wtile[m_loc] = a1e_grad[bk] @ invT[m_loc]^T` (`[D, ne]` row-major) via ONE batched GEMM!
     T* d_h_wtile = arena.alloc<T>(M_wtile * D * ne);
@@ -5528,37 +5420,41 @@ inline void launch_fir_lowrank_slogdet_jet_sparse(CudaContext& ctx,
       fir_sparse_lowrank_traces_r16_kernel<T><<<grid_r16, 256, smem_r16, ctx.stream()>>>(
           B_c, w0, W_tile, K_det, k_start, k_tot, ne, g.ee_row_ptr, g.ee_col_idx, g.ee_rev_edge,
           signs_k, d_h_wtile, d_bt, plr_sparse.jac, dlog, d_q_partials);
+      FERMINET_CUDA_LAUNCH_CHECK();
       subtract_q_partials_fir_kernel
           <<<static_cast<unsigned int>((M_wtile + 3) / 4), 128, 0, ctx.stream()>>>(
               bk0, M_wtile, num_ec_blks, signs_k, d_q_partials, llog);
+FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       const std::size_t total_warps = M_wtile * D;
       double* d_q_ec = arena.alloc<double>(total_warps);
       const std::size_t per_warp_bytes = rank * rank * sizeof(double);
-      const std::size_t smem_lim = ctx.props().shared_mem_per_block;
+      auto kern = fir_sparse_lowrank_traces_generic_kernel<T>;
 
-      if (4 * per_warp_bytes <= smem_lim) {
+      if (configure_kernel_smem(ctx, kern, 4 * per_warp_bytes)) {
         const unsigned int grid = static_cast<unsigned int>((total_warps + 3) / 4);
-        fir_sparse_lowrank_traces_generic_kernel<T>
-            <<<grid, 128, 4 * per_warp_bytes, ctx.stream()>>>(
-                B_c, w0, W_tile, K_det, k_start, k_tot, ne, rank, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_rev_edge, signs_k, d_h_wtile, d_bt, plr_sparse.jac, nullptr, dlog, d_q_ec);
-      } else if (per_warp_bytes <= smem_lim) {
-        fir_sparse_lowrank_traces_generic_kernel<T>
-            <<<static_cast<unsigned int>(total_warps), 32, per_warp_bytes, ctx.stream()>>>(
-                B_c, w0, W_tile, K_det, k_start, k_tot, ne, rank, g.ee_row_ptr, g.ee_col_idx,
-                g.ee_rev_edge, signs_k, d_h_wtile, d_bt, plr_sparse.jac, nullptr, dlog, d_q_ec);
+        kern<<<grid, 128, 4 * per_warp_bytes, ctx.stream()>>>(
+            B_c, w0, W_tile, K_det, k_start, k_tot, ne, rank, g.ee_row_ptr, g.ee_col_idx,
+            g.ee_rev_edge, signs_k, d_h_wtile, d_bt, plr_sparse.jac, nullptr, dlog, d_q_ec);
+        FERMINET_CUDA_LAUNCH_CHECK();
+      } else if (configure_kernel_smem(ctx, kern, per_warp_bytes)) {
+        kern<<<static_cast<unsigned int>(total_warps), 32, per_warp_bytes, ctx.stream()>>>(
+            B_c, w0, W_tile, K_det, k_start, k_tot, ne, rank, g.ee_row_ptr, g.ee_col_idx,
+            g.ee_rev_edge, signs_k, d_h_wtile, d_bt, plr_sparse.jac, nullptr, dlog, d_q_ec);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         DeviceArenaScope c_scope(arena);
         double* gmem_C = arena.alloc<double>(total_warps * rank * rank);
         const unsigned int grid = static_cast<unsigned int>((total_warps + 3) / 4);
-        fir_sparse_lowrank_traces_generic_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
+        kern<<<grid, 128, 0, ctx.stream()>>>(
             B_c, w0, W_tile, K_det, k_start, k_tot, ne, rank, g.ee_row_ptr, g.ee_col_idx,
             g.ee_rev_edge, signs_k, d_h_wtile, d_bt, plr_sparse.jac, gmem_C, dlog, d_q_ec);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       subtract_q_partials_fir_kernel
           <<<static_cast<unsigned int>((M_wtile + 3) / 4), 128, 0, ctx.stream()>>>(
               bk0, M_wtile, D, signs_k, d_q_ec, llog);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 

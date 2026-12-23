@@ -25,11 +25,11 @@
 
 ```text
 NodusFormer/
-├── CMakeLists.txt              # Root CMake (CPU AVX-512/MKL/OpenBLAS + optional CUDA sm_89)
+├── CMakeLists.txt              # Root CMake (CPU AVX-512/MKL/OpenBLAS + optional CUDA via CUDAToolkit)
 ├── cmake/                      # Modular CPU & CUDA target definitions + pybind11 bindings
 ├── include/ferminet/           # Public C++17 & CUDA headers (core, net, ham, vmc, opt, train, cuda)
 ├── src/                        # CPU & CUDA (.cu) implementations, ferminet_cli, pybind11 module
-├── tests/                      # 10 CPU + 10 CUDA CTest suites + Python/PySCF/JAX suites & golden harnesses
+├── tests/                      # 14 CPU/Python + 21–22 CUDA CTest suites + Python/PySCF/JAX suites & golden harnesses
 │   ├── golden/                 # generate_goldens.py, generate_nodusformer_goldens.py, h2h_{,gpu_}bench.py, data/
 │   └── python/                 # PySCF FDE, Relativistic SCF/SO-ECP, and cross-module integration pytest suites
 ├── python/
@@ -53,12 +53,12 @@ NodusFormer/
 ### 1. CUDA GPU + CPU Build (Recommended on NVIDIA GPUs)
 
 ```bash
-# Configure & build with CUDA enabled (default sm_89 = RTX 4090; set 80 for A100, 90 for H100)
+# Configure & build with CUDA enabled (override -DCMAKE_CUDA_ARCHITECTURES=80/89/90 for A100/RTX 4090/H100)
 cmake -S . -B build_cuda -DCMAKE_BUILD_TYPE=Release \
-  -DFERMINET_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
+  -DFERMINET_ENABLE_CUDA=ON
 cmake --build build_cuda -j$(nproc)
 
-# Run all 20 CTest suites (10 host + 10 CUDA suites)
+# Run all CTest suites (14 CPU/Python + 21–22 CUDA suites = 35–36 total)
 ctest --test-dir build_cuda --output-on-failure
 ```
 
@@ -67,6 +67,7 @@ ctest --test-dir build_cuda --output-on-failure
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
+# Run all 14 CPU/Python CTest suites
 ctest --test-dir build --output-on-failure
 ```
 

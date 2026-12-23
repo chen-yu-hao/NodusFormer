@@ -322,8 +322,8 @@ void test_gpu_trainer_st_vmc_e2e() {
 int main() {
   try {
     if (cuda::device_count() <= 0) {
-      std::fprintf(stderr, "No CUDA GPU visible! Ensure CUDA_VISIBLE_DEVICES is set.\n");
-      return 1;
+      std::puts("SKIP: no CUDA GPU");
+      return 0;
     }
 
     CudaContext ctx(0, 256ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);

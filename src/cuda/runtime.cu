@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace ferminet::cuda {
 
@@ -48,6 +51,52 @@ void check_cusolver_call(cusolverStatus_t st, const char* expr, const char* file
     throw std::runtime_error(std::string("cuSOLVER error at ") + file + ":" + std::to_string(line) +
                              " in `" + expr + "`: code " + std::to_string(static_cast<int>(st)));
   }
+}
+
+namespace {
+std::mutex& stream_registry_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::vector<cudaStream_t>& registered_streams() {
+  static std::vector<cudaStream_t> streams;
+  return streams;
+}
+
+void register_cuda_stream(cudaStream_t s) noexcept {
+  if (s == nullptr) return;
+  try {
+    std::lock_guard<std::mutex> lk(stream_registry_mutex());
+    registered_streams().push_back(s);
+  } catch (...) {
+  }
+}
+
+void unregister_cuda_stream(cudaStream_t s) noexcept {
+  if (s == nullptr) return;
+  try {
+    std::lock_guard<std::mutex> lk(stream_registry_mutex());
+    auto& vec = registered_streams();
+    auto it = std::find(vec.begin(), vec.end(), s);
+    if (it != vec.end()) vec.erase(it);
+  } catch (...) {
+  }
+}
+}  // namespace
+
+bool any_registered_stream_capturing() noexcept {
+  try {
+    std::lock_guard<std::mutex> lk(stream_registry_mutex());
+    for (cudaStream_t s : registered_streams()) {
+      cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+        return true;
+      }
+    }
+  } catch (...) {
+  }
+  return false;
 }
 
 }  // namespace detail
@@ -122,6 +171,7 @@ CudaContext::CudaContext(int device_id,
 
   try {
     FERMINET_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    detail::register_cuda_stream(stream_);
     FERMINET_CUBLAS_CHECK(cublasCreate(&cublas_));
     FERMINET_CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
     precision_ = static_cast<MatmulPrecision>(-1);
@@ -148,6 +198,7 @@ CudaContext::CudaContext(int device_id,
       cublas_ = nullptr;
     }
     if (stream_ != nullptr) {
+      detail::unregister_cuda_stream(stream_);
       (void)cudaStreamDestroy(stream_);
       stream_ = nullptr;
     }
@@ -163,27 +214,115 @@ CudaContext::~CudaContext() {
     (void)cublasDestroy(cublas_);
   }
   if (stream_ != nullptr) {
+    detail::unregister_cuda_stream(stream_);
     (void)cudaStreamDestroy(stream_);
   }
+}
+
+namespace {
+cublasMath_t to_cublas_math_mode(MatmulPrecision mode) noexcept {
+  switch (mode) {
+    case MatmulPrecision::kPedanticFp32: return CUBLAS_PEDANTIC_MATH;
+    case MatmulPrecision::kDefaultFp32: return CUBLAS_DEFAULT_MATH;
+    case MatmulPrecision::kTensorTf32: return CUBLAS_TF32_TENSOR_OP_MATH;
+  }
+  return CUBLAS_PEDANTIC_MATH;
+}
+}  // namespace
+
+bool CudaContext::set_matmul_precision_nothrow(MatmulPrecision mode) noexcept {
+  if (precision_ == mode) return true;
+  if (cublas_ == nullptr) return false;
+  int cur_dev = -1;
+  if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != device_id_) {
+    if (cudaSetDevice(device_id_) != cudaSuccess) return false;
+  }
+  const cublasMath_t math_mode = to_cublas_math_mode(mode);
+  if (cublasSetMathMode(cublas_, math_mode) != CUBLAS_STATUS_SUCCESS) {
+    return false;
+  }
+  precision_ = mode;
+  return true;
 }
 
 void CudaContext::set_matmul_precision(MatmulPrecision mode) {
   if (precision_ == mode) return;
   bind_device();
-  precision_ = mode;
-  cublasMath_t math_mode = CUBLAS_PEDANTIC_MATH;
-  switch (mode) {
-    case MatmulPrecision::kPedanticFp32:
-      math_mode = CUBLAS_PEDANTIC_MATH;
-      break;
-    case MatmulPrecision::kDefaultFp32:
-      math_mode = CUBLAS_DEFAULT_MATH;
-      break;
-    case MatmulPrecision::kTensorTf32:
-      math_mode = CUBLAS_TF32_TENSOR_OP_MATH;
-      break;
-  }
+  const cublasMath_t math_mode = to_cublas_math_mode(mode);
   FERMINET_CUBLAS_CHECK(cublasSetMathMode(cublas_, math_mode));
+  precision_ = mode;
+}
+
+bool configure_kernel_smem_raw(const CudaContext& ctx,
+                               const void* kernel_fn,
+                               std::size_t smem_bytes,
+                               bool max_carveout) {
+  if (kernel_fn == nullptr) return false;
+  ctx.bind_device();
+  const std::size_t def_smem = ctx.props().shared_mem_per_block;
+  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
+  if (smem_bytes > max_smem) return false;
+
+  struct CacheEntry {
+    bool inited = false;
+    std::size_t static_smem = 0;
+    std::size_t max_dyn_smem = 0;
+    bool carveout_set = false;
+  };
+  using CacheKey = std::pair<int, const void*>;
+  static std::mutex s_mu;
+  static std::map<CacheKey, CacheEntry> s_cache;
+  const CacheKey key{ctx.device_id(), kernel_fn};
+
+  {
+    std::lock_guard<std::mutex> lk(s_mu);
+    auto it = s_cache.find(key);
+    if (it != s_cache.end() && it->second.inited) {
+      const CacheEntry& e = it->second;
+      if (smem_bytes + e.static_smem > max_smem) return false;
+      const std::size_t def_dyn = (def_smem > e.static_smem) ? (def_smem - e.static_smem) : 0;
+      const bool dyn_ok = (smem_bytes <= def_dyn || smem_bytes <= e.max_dyn_smem);
+      if (dyn_ok && (!max_carveout || e.carveout_set)) {
+        return true;
+      }
+    }
+  }
+
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(ctx.stream(), &cap_st) != cudaSuccess ||
+      cap_st != cudaStreamCaptureStatusNone) {
+    std::lock_guard<std::mutex> lk(s_mu);
+    auto it = s_cache.find(key);
+    if (it != s_cache.end() && it->second.inited) {
+      const CacheEntry& e = it->second;
+      if (smem_bytes + e.static_smem > max_smem) return false;
+      const std::size_t def_dyn = (def_smem > e.static_smem) ? (def_smem - e.static_smem) : 0;
+      return (smem_bytes <= def_dyn || smem_bytes <= e.max_dyn_smem);
+    }
+    return smem_bytes + 256 <= def_smem;
+  }
+
+  std::lock_guard<std::mutex> lk(s_mu);
+  CacheEntry& e = s_cache[key];
+  if (!e.inited) {
+    cudaFuncAttributes attr{};
+    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel_fn));
+    e.static_smem = attr.sharedSizeBytes;
+    e.inited = true;
+  }
+  if (smem_bytes + e.static_smem > max_smem) return false;
+  const std::size_t def_dyn = (def_smem > e.static_smem) ? (def_smem - e.static_smem) : 0;
+  if (max_carveout && !e.carveout_set) {
+    (void)cudaFuncSetAttribute(kernel_fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    e.carveout_set = true;
+  }
+  if (smem_bytes > def_dyn && smem_bytes > e.max_dyn_smem) {
+    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+    e.max_dyn_smem = smem_bytes;
+  }
+  return true;
 }
 
 const float* CudaContext::ones_f32(std::size_t count) {
@@ -194,6 +333,7 @@ const float* CudaContext::ones_f32(std::size_t count) {
     fill_constant_kernel<float>
         <<<static_cast<unsigned int>((new_cap + 255) / 256), 256, 0, stream_>>>(ones_f32_.data(),
                                                                                 new_cap, 1.0f);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   return ones_f32_.data();
 }
@@ -206,6 +346,7 @@ const double* CudaContext::ones_f64(std::size_t count) {
     fill_constant_kernel<double>
         <<<static_cast<unsigned int>((new_cap + 255) / 256), 256, 0, stream_>>>(ones_f64_.data(),
                                                                                 new_cap, 1.0);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   return ones_f64_.data();
 }

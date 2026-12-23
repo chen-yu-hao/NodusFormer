@@ -210,6 +210,35 @@ void test_gpu_two_stage_pretraining(cuda::CudaContext& ctx) {
   std::printf("  Stage-1a MSE = %.4e | Stage-1b Cauchy-Schwarz fidelity = %.5f\n", mse, fid);
   CHECK(std::isfinite(mse) && std::isfinite(fid) && fid > 0.85,
         "Two-stage GPU pretraining fidelity too low: %.5f", fid);
+
+  // Verify exact `z == 0.0` tie branch (`z <= 0.0`) in `pretrain_ref_wf_pass3_kernel`
+  {
+    const std::size_t D = sys.coord_dim();
+    cuda::GpuAnchorCache<float> tie_cache;
+    tie_cache.n_cache = 2;
+    tie_cache.coord_dim = D;
+    tie_cache.d_positions.resize(2 * D);
+    tie_cache.d_signs.resize(2);
+    tie_cache.d_log_abs_phi.resize(2);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(tie_cache.d_positions.data(), cache.d_positions.data(),
+                                        2 * D * sizeof(float), cudaMemcpyDeviceToDevice,
+                                        ctx.stream()));
+    cuda::DeviceBuffer<float> d_s_tmp(2), d_la_tmp(2);
+    gpsi.eval_log_psi_batch(ctx, 2, tie_cache.d_positions.data(), d_s_tmp.data(), d_la_tmp.data());
+    std::vector<float> h_s_tmp(2), h_la_tmp(2);
+    d_s_tmp.download(h_s_tmp.data(), 2, ctx.stream());
+    d_la_tmp.download(h_la_tmp.data(), 2, ctx.stream());
+    ctx.synchronize();
+    h_la_tmp[1] += 2.0f;  // walker 0 has max diff (`z == 0.0`), walker 1 has `z == -2.0`
+    tie_cache.d_signs.upload(h_s_tmp.data(), 2, ctx.stream());
+    tie_cache.d_log_abs_phi.upload(h_la_tmp.data(), 2, ctx.stream());
+    ctx.synchronize();
+    const double tie_fid = cuda::pretrain_to_reference_wf_cuda<float>(
+        ctx, gpsi, tie_cache, 405ULL, 10, 2, 2.0e-3, 10.0);
+    std::printf("  Stage-1b z==0.0 tie check fidelity = %.5f\n", tie_fid);
+    CHECK(std::isfinite(tie_fid) && tie_fid > 0.65,
+          "Stage-1b exact z==0.0 tie fidelity failed to improve: %.5f", tie_fid);
+  }
 }
 
 // -----------------------------------------------------------------------------

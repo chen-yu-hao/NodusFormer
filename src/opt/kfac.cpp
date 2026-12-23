@@ -557,7 +557,9 @@ void KfacCurvatureEstimator::update_inverses(double identity_weight, core::Arena
 }
 
 void KfacCurvatureEstimator::apply_inverse(const double* grad_in, double* precond_out) const {
-  assert(inverses_ready_);
+  if (!inverses_ready_) {
+    throw std::logic_error("KfacCurvatureEstimator::apply_inverse called before inverses_ready_");
+  }
   if (num_params_ == 0) return;
   core::linalg::ScopedBlasSingleThread blas_guard;
 
@@ -617,6 +619,9 @@ void KfacCurvatureEstimator::apply_inverse(const double* grad_in, double* precon
 
 void KfacCurvatureEstimator::apply_inverse_batch(core::ConstMatrixView O_in,
                                                  core::MatrixView<double> Z_out) const {
+  if (!inverses_ready_) {
+    throw std::logic_error("KfacCurvatureEstimator::apply_inverse_batch called before inverses_ready_");
+  }
   const std::size_t M = O_in.rows();
 #ifdef FERMINET_HAS_OPENMP
 #pragma omp parallel for schedule(static) if (M > 4)
@@ -1268,7 +1273,7 @@ OptimizerStepStats KfacOptimizer::step_from_grad(double* params_inout,
   if (batch_walkers > 0 && (step_ % std::max(cfg_.cov_update_every, 1) == 0)) {
     estimator_.finalize_batch_and_update_ema(batch_walkers, cfg_.cov_ema_decay, cfg_.center_diag);
   }
-  if (step_ == 0 || (step_ % std::max(cfg_.invert_every, 1) == 0)) {
+  if (!estimator_.inverses_ready() || step_ == 0 || (step_ % std::max(cfg_.invert_every, 1) == 0)) {
     estimator_.update_inverses(id_weight);
   }
 
@@ -1320,7 +1325,8 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
                                                     double clip_local_energy,
                                                     bool clip_from_median,
                                                     bool center_at_clipped_energy,
-                                                    int num_threads) {
+                                                    int num_threads,
+                                                    const double* smc_weights) {
   const std::size_t B = positions.rows();
   const std::size_t P = wf.num_params();
   const std::size_t ne = wf.system().num_electrons();
@@ -1332,7 +1338,7 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
   // and `evaluate_loss` multiplies complex gradients by `2 / B` with uncentered `Im(E_L_clip)`!
   LocalEnergyClipResult clip = clip_and_center_local_energies(
       local_energy_re, local_energy_im, B, cmplx,
-      clip_local_energy, clip_from_median, center_at_clipped_energy, nullptr);
+      clip_local_energy, clip_from_median, center_at_clipped_energy, smc_weights);
 
   const bool update_cov = (step_ % std::max(cfg_.cov_update_every, 1) == 0);
   if (update_cov) {
@@ -1341,17 +1347,16 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
 
   // Precompute scalar energy weights `w_re[w]` & `w_im[w]` (`O(B)`) so each walker's gradient
   // is accumulated directly in L2 cache without allocating a `[B, P]` (`258 MB`!) matrix!
-  const double inv_b = 1.0 / static_cast<double>(std::max<std::size_t>(B, 1));
   const double ref_re = center_at_clipped_energy ? clip.clipped_mean_re : clip.mean_re;
   std::vector<double> w_re(B, 0.0);
   for (std::size_t i = 0; i < B; ++i) {
-    w_re[i] = (cmplx ? 2.0 : 1.0) * inv_b * (clip.clipped_re[i] - ref_re);
+    w_re[i] = (cmplx ? 2.0 : 1.0) * clip.weights[i] * (clip.clipped_re[i] - ref_re);
   }
   std::vector<double> w_im;
   if (cmplx) {
     w_im.resize(B, 0.0);
     for (std::size_t i = 0; i < B; ++i) {
-      w_im[i] = 2.0 * inv_b * clip.clipped_im[i];
+      w_im[i] = 2.0 * clip.weights[i] * clip.clipped_im[i];
     }
   }
 

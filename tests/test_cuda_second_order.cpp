@@ -950,6 +950,10 @@ void test_end_to_end_gpu_trainer(int gpu_id) {
 
 int main() {
   try {
+    if (ferminet::cuda::device_count() <= 0) {
+      std::puts("SKIP: no CUDA GPU");
+      return 0;
+    }
     const int gpu_id = pick_gpu_id();
     test_config_roundtrip_and_validation();
 

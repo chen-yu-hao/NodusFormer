@@ -439,6 +439,7 @@ void GpuSpinorGhfTarget<T>::eval_target_and_slogdet_batch(
     cast_rh_kernel<T, double>
         <<<static_cast<unsigned int>((npts * 3 + 255) / 256), 256, 0, ctx.stream()>>>(
             d_R_b_x_3ne, tmp_r, npts * 3);
+    FERMINET_CUDA_LAUNCH_CHECK();
     d_R_f64 = tmp_r;
   }
 
@@ -469,11 +470,13 @@ void GpuSpinorGhfTarget<T>::eval_target_and_slogdet_batch(
   project_ghf_mos_to_spins_kernel
       <<<static_cast<unsigned int>((B * ne * ne + 255) / 256), 256, 0, ctx.stream()>>>(
           B, ne, continuous_spin, has_im_, d_ur, d_ui, d_dr, d_di, d_spins_b_x_ne, dst_re, dst_im);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (d_phase_b_out != nullptr || d_log_abs_b_out != nullptr) {
     Cplx64* d_aug = (ne > 16) ? ctx.arena().alloc<Cplx64>(B * ne * ne) : nullptr;
     batch_slogdet_only_fp64_kernel<<<static_cast<unsigned int>(B), 256, 0, ctx.stream()>>>(
         B, ne, dst_re, dst_im, d_aug, d_phase_b_out, d_log_abs_b_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1335,27 +1338,34 @@ GpuSpinorSamplerStats GpuSpinorSampler<T>::step_spinor(CudaContext& ctx,
         <<<static_cast<unsigned int>(B * n_cfg), 256, smem_keff, ctx.stream()>>>(
             B, n_cfg, Keff, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par,
             jm.off_ee_iso, wf.d_params(), d_R_inout, d_comp_cur, d_snuc_cur, d_lp_all_cur);
+    FERMINET_CUDA_LAUNCH_CHECK();
     reduce_lse_marg_lp_kernel<<<b_blk, 256, 0, ctx.stream()>>>(B, n_cfg, d_lp_all_cur, d_lp_cur);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     for (int s = 0; s < cfg_.steps; ++s) {
       const std::uint64_t tag = step_idx * 1024ULL + static_cast<std::uint64_t>(s);
       propose_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
           B, ne, na, scale_nuc, move_width_, base_seed, tag, d_atoms_f64_.data(), d_R_inout,
           d_R_prop, d_lq_diff);
+      FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_spinor_components_batch(ctx, B, d_R_prop, nullptr, d_comp_prop);
       wf.eval_spinor_singularity_batch(ctx, B, d_R_prop, nullptr, d_snuc_prop, nullptr, nullptr);
       eval_marginalized_lp_from_comp_kernel<T>
           <<<static_cast<unsigned int>(B * n_cfg), 256, smem_keff, ctx.stream()>>>(
               B, n_cfg, Keff, ne, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par,
               jm.off_ee_iso, wf.d_params(), d_R_prop, d_comp_prop, d_snuc_prop, d_lp_all_prop);
+      FERMINET_CUDA_LAUNCH_CHECK();
       reduce_lse_marg_lp_kernel<<<b_blk, 256, 0, ctx.stream()>>>(B, n_cfg, d_lp_all_prop, d_lp_prop);
+      FERMINET_CUDA_LAUNCH_CHECK();
       accept_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
           B, D, 0, n_cfg, base_seed, tag, d_lq_diff, d_R_prop, d_lp_prop, nullptr, nullptr,
           d_lp_all_prop, d_R_inout, d_lp_cur, nullptr, nullptr, d_lp_all_cur, d_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     sample_categorical_spins_kernel<<<b_blk, 256, 0, ctx.stream()>>>(
         B, n_cfg, ne, base_seed, step_idx, d_lp_all_cur, d_spins_inout);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (has_spec) {
     double* d_comp_cur = ctx.arena().alloc<double>(B * 4 * keff_plane);
     double* d_comp_prop = ctx.arena().alloc<double>(B * 4 * keff_plane);
@@ -1373,27 +1383,32 @@ GpuSpinorSamplerStats GpuSpinorSampler<T>::step_spinor(CudaContext& ctx,
         B, Keff, ne, continuous, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par,
         jm.off_ee_iso, wf.d_params(), d_R_inout, d_comp_cur, d_snuc_cur, d_spins_inout, d_lp_work,
         d_lp_cur);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     for (int s = 0; s < cfg_.steps; ++s) {
       const std::uint64_t tag = step_idx * 1024ULL + static_cast<std::uint64_t>(s);
       propose_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
           B, ne, na, scale_nuc, move_width_, base_seed, tag, d_atoms_f64_.data(), d_R_inout,
           d_R_prop, d_lq_diff);
+      FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_spinor_components_batch(ctx, B, d_R_prop, nullptr, d_comp_prop);
       wf.eval_spinor_singularity_batch(ctx, B, d_R_prop, nullptr, d_snuc_prop, nullptr, nullptr);
       eval_lp_from_comp_kernel<T><<<static_cast<unsigned int>(B), 256, 0, ctx.stream()>>>(
           B, Keff, ne, continuous, jas_kind, jm.spatial_cusp, jm.off_ee_anti, jm.off_ee_par,
           jm.off_ee_iso, wf.d_params(), d_R_prop, d_comp_prop, d_snuc_prop, d_spins_inout,
           d_lp_work, d_lp_prop);
+      FERMINET_CUDA_LAUNCH_CHECK();
       accept_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
           B, D, 4 * keff_plane, 0, base_seed, tag, d_lq_diff, d_R_prop, d_lp_prop, d_comp_prop,
           d_snuc_prop, nullptr, d_R_inout, d_lp_cur, d_comp_cur, d_snuc_cur, nullptr, d_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       if (n_flips > 0) {
         spin_woodbury_mcmc_kernel<T><<<static_cast<unsigned int>(B), 256, 0, ctx.stream()>>>(
             B, Keff, ne, n_flips, continuous, jas_kind, jm.spatial_cusp, jm.off_ee_anti,
             jm.off_ee_par, jm.off_ee_iso, base_seed, tag, wf.d_params(), d_R_inout, d_comp_cur,
             d_snuc_cur, d_inv_work, d_spins_inout, d_lp_cur, d_acc + 1);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
@@ -1401,25 +1416,31 @@ GpuSpinorSamplerStats GpuSpinorSampler<T>::step_spinor(CudaContext& ctx,
     double* d_sp_prop = (n_flips > 0) ? ctx.arena().alloc<double>(B * ne) : nullptr;
     wf.eval_log_psi_with_spins_fp64_batch(ctx, B, d_R_inout, d_spins_inout, nullptr, d_la);
     scale_double_vec_kernel<<<b_blk, 256, 0, ctx.stream()>>>(2.0, d_la, d_lp_cur, B);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     for (int s = 0; s < cfg_.steps; ++s) {
       const std::uint64_t tag = step_idx * 1024ULL + static_cast<std::uint64_t>(s);
       propose_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
           B, ne, na, scale_nuc, move_width_, base_seed, tag, d_atoms_f64_.data(), d_R_inout,
           d_R_prop, d_lq_diff);
+      FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_log_psi_with_spins_fp64_batch(ctx, B, d_R_prop, d_spins_inout, nullptr, d_la);
       scale_double_vec_kernel<<<b_blk, 256, 0, ctx.stream()>>>(2.0, d_la, d_lp_prop, B);
+      FERMINET_CUDA_LAUNCH_CHECK();
       accept_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
           B, D, 0, 0, base_seed, tag, d_lq_diff, d_R_prop, d_lp_prop, nullptr, nullptr, nullptr,
           d_R_inout, d_lp_cur, nullptr, nullptr, nullptr, d_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       for (int fl = 0; fl < n_flips; ++fl) {
         const std::uint64_t ftag = tag * 32ULL + static_cast<std::uint64_t>(fl);
         propose_generic_spin_move_kernel<<<b_blk, 256, 0, ctx.stream()>>>(
             B, ne, continuous, base_seed, ftag, d_spins_inout, d_sp_prop);
+        FERMINET_CUDA_LAUNCH_CHECK();
         wf.eval_log_psi_with_spins_fp64_batch(ctx, B, d_R_inout, d_sp_prop, nullptr, d_la);
         accept_generic_spin_move_kernel<<<b_blk, 256, 0, ctx.stream()>>>(
             B, ne, base_seed, ftag, d_sp_prop, d_la, d_spins_inout, d_lp_cur, d_acc + 1);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   }
@@ -1488,27 +1509,33 @@ GpuSpinorSamplerStats GpuSpinorSampler<T>::step_ghf_reference(
   ghf_target.eval_target_and_slogdet_batch(
       ctx, B, d_R_inout, d_spins_inout, continuous_spin, nullptr, nullptr, nullptr, d_la);
   scale_double_vec_kernel<<<b_blk, 256, 0, ctx.stream()>>>(2.0, d_la, d_lp_cur, B);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   for (int s = 0; s < cfg_.steps; ++s) {
     const std::uint64_t tag = step_idx * 1024ULL + static_cast<std::uint64_t>(s);
     propose_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
         B, ne, na, scale_nuc, move_width_, base_seed, tag, d_atoms_f64_.data(), d_R_inout,
         d_R_prop, d_lq_diff);
+    FERMINET_CUDA_LAUNCH_CHECK();
     ghf_target.eval_target_and_slogdet_batch(
         ctx, B, d_R_prop, d_spins_inout, continuous_spin, nullptr, nullptr, nullptr, d_la);
     scale_double_vec_kernel<<<b_blk, 256, 0, ctx.stream()>>>(2.0, d_la, d_lp_prop, B);
+    FERMINET_CUDA_LAUNCH_CHECK();
     accept_spatial_rwmh_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
         B, D, 0, 0, base_seed, tag, d_lq_diff, d_R_prop, d_lp_prop, nullptr, nullptr, nullptr,
         d_R_inout, d_lp_cur, nullptr, nullptr, nullptr, d_acc);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     for (int fl = 0; fl < n_flips; ++fl) {
       const std::uint64_t ftag = tag * 32ULL + static_cast<std::uint64_t>(fl);
       propose_generic_spin_move_kernel<<<b_blk, 256, 0, ctx.stream()>>>(
           B, ne, continuous_spin, base_seed, ftag, d_spins_inout, d_sp_prop);
+      FERMINET_CUDA_LAUNCH_CHECK();
       ghf_target.eval_target_and_slogdet_batch(
           ctx, B, d_R_inout, d_sp_prop, continuous_spin, nullptr, nullptr, nullptr, d_la);
       accept_generic_spin_move_kernel<<<b_blk, 256, 0, ctx.stream()>>>(
           B, ne, base_seed, ftag, d_sp_prop, d_la, d_spins_inout, d_lp_cur, d_acc + 1);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -1580,7 +1607,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
     const double* sing_val_b,
     const double* gs_y_b,
     const double* laps_y_b,
-    Cplx64* global_scratch,  // per block: `[2*knn + 2*nn + 2*nn + 3*K + K*ne + 3*D]`
+    Cplx64* global_scratch,  // per block: `[2*knn + 4*nn + 3*K + K*ne + 3*D + ne + D]`
     double* E_re_out,        // `[B_c * n_cfg]`
     double* E_im_out,        // `[B_c * n_cfg]`
     double* lp_out,          // `[B_c * n_cfg]` (optional)
@@ -1630,7 +1657,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
     return c_make(tr, ti);
   };
 
-  const std::size_t scratch_stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D;
+  const std::size_t scratch_stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D + ne + D;
   Cplx64* scr = global_scratch + bm * scratch_stride;
   Cplx64* A_all = scr;
   Cplx64* inv_A = A_all + knn;
@@ -1644,6 +1671,12 @@ __global__ void zora_so_discrete_from_comp_kernel(
   Cplx64* g_det_y = r_ki + K * ne;
   Cplx64* g_tot_x = g_det_y + D;
   Cplx64* p_diag = g_tot_x + D;
+
+  double* spins_buf = (ne <= kMaxZoraNe) ? s_spins : reinterpret_cast<double*>(p_diag + D);
+  double* dj_buf = (ne <= kMaxZoraNe) ? s_dj : (spins_buf + ne);
+  double* ds_dy_buf =
+      (D <= kMaxZoraD) ? s_ds_dy : (reinterpret_cast<double*>(p_diag + D) + 2 * ne);
+  double* ds_dx_buf = (D <= kMaxZoraD) ? s_ds_dx : (ds_dy_buf + D);
 
   Cplx64* W_loc = (ne <= 16) ? sm_w : W_glob;
   Cplx64* B_mat = (ne <= 16) ? sm_bmat : B_glob;
@@ -1665,16 +1698,16 @@ __global__ void zora_so_discrete_from_comp_kernel(
       const double sv =
           (n_cfg == 1) ? spins_in[b * ne + i]
                        : ((((cfg_m >> (ne - 1 - i)) & 1U) != 0U) ? -1.0 : 1.0);
-      if (i < kMaxZoraNe) s_spins[i] = sv;
+      spins_buf[i] = sv;
       if (spins_in != nullptr && fabs(sv - spins_in[b * ne + i]) > 0.5) match = false;
     }
     s_is_cur = (n_cfg == 1 || match) ? 1 : 0;
 
     // Evaluate Jastrow value, `gj_y = sqrt(K_i) * grad_i J`, `lapj_y = sum_i K_i * lap_i J`, & `dj[f]`:
     double jv = 0.0, lapj_y = 0.0;
-    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) s_ds_dx[c] = 0.0;
-    for (std::size_t i = 0; i < ne && i < kMaxZoraNe; ++i) s_dj[i] = 0.0;
-    if (jas_kind != 0 && ne > 1 && ne <= kMaxZoraNe) {
+    for (std::size_t c = 0; c < D; ++c) ds_dx_buf[c] = 0.0;
+    for (std::size_t i = 0; i < ne; ++i) dj_buf[i] = 0.0;
+    if (jas_kind != 0 && ne > 1) {
       const bool is_sp = (jas_kind == 2);
       const double a_iso = is_sp ? fabs(static_cast<double>(params[off_iso])) : 0.0;
       const double ap = is_sp ? a_iso : fabs(static_cast<double>(params[off_par]));
@@ -1687,23 +1720,23 @@ __global__ void zora_so_discrete_from_comp_kernel(
           const double dy = static_cast<double>(R_b[3 * i + 1]) - static_cast<double>(R_b[3 * j + 1]);
           const double dz = static_cast<double>(R_b[3 * i + 2]) - static_cast<double>(R_b[3 * j + 2]);
           const double r = sqrt(dx * dx + dy * dy + dz * dz);
-          const double sp_ij = is_sp ? 1.0 : (s_spins[i] * s_spins[j]);
+          const double sp_ij = is_sp ? 1.0 : (spins_buf[i] * spins_buf[j]);
           const double wp = is_sp ? 1.0 : (0.5 * (1.0 + sp_ij));
           const double wa = is_sp ? 0.0 : (0.5 * (1.0 - sp_ij));
           const double ip = 1.0 / (ap + r), ia = 1.0 / (aa + r);
           jv += -wp * cp * ip - wa * ca * ia;
           if (!is_sp) {
             const double u_diff = (-cp * ip) - (-ca * ia);
-            s_dj[i] += (-sp_ij) * u_diff;
-            s_dj[j] += (-sp_ij) * u_diff;
+            dj_buf[i] += (-sp_ij) * u_diff;
+            dj_buf[j] += (-sp_ij) * u_diff;
           }
           if (r > 1.0e-30) {
             const double u1 = wp * cp * ip * ip + wa * ca * ia * ia;
             const double u2 = -2.0 * (wp * cp * ip * ip * ip + wa * ca * ia * ia * ia);
             const double inv_r = 1.0 / r;
             const double gx = u1 * dx * inv_r, gy = u1 * dy * inv_r, gz = u1 * dz * inv_r;
-            s_ds_dx[3 * i + 0] += gx; s_ds_dx[3 * i + 1] += gy; s_ds_dx[3 * i + 2] += gz;
-            s_ds_dx[3 * j + 0] -= gx; s_ds_dx[3 * j + 1] -= gy; s_ds_dx[3 * j + 2] -= gz;
+            ds_dx_buf[3 * i + 0] += gx; ds_dx_buf[3 * i + 1] += gy; ds_dx_buf[3 * i + 2] += gz;
+            ds_dx_buf[3 * j + 0] -= gx; ds_dx_buf[3 * j + 1] -= gy; ds_dx_buf[3 * j + 2] -= gz;
             // Isotropic `M_ij = (K_i + K_j) * I_3`:
             const double kij = k_ne[i] + k_ne[j];
             lapj_y += kij * (u2 + 2.0 * u1 * inv_r);
@@ -1714,11 +1747,11 @@ __global__ void zora_so_discrete_from_comp_kernel(
     s_j_val = jv;
     s_laps_tot_y = lapj_y + laps_y_b[b];
     double dsq = 0.0;
-    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) {
+    for (std::size_t c = 0; c < D; ++c) {
       const double sqk = sqrt(fmax(k_ne[c / 3], 1.0e-300));
-      const double dy_c = s_ds_dx[c] * sqk + gs_y[c];
-      s_ds_dy[c] = dy_c;
-      s_ds_dx[c] = dy_c / sqk;
+      const double dy_c = ds_dx_buf[c] * sqk + gs_y[c];
+      ds_dy_buf[c] = dy_c;
+      ds_dx_buf[c] = dy_c / sqk;
       dsq += dy_c * dy_c;
     }
     s_ds_dy_sq = dsq;
@@ -1726,7 +1759,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
   __syncthreads();
 
   auto get_sp = [&](std::size_t i) -> double {
-    return (i < kMaxZoraNe) ? s_spins[i] : spins_in[b * ne + i];
+    return spins_buf[i];
   };
 
   // Assemble `A_all [K, ne, ne]` and invert all `K` determinants:
@@ -1947,7 +1980,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
     Cplx64 g_dot_ds = c_make(0.0, 0.0);
     Cplx64 gk_dot_gx = c_make(0.0, 0.0);
     for (std::size_t c = 0; c < D; ++c) {
-      const double ds_y = (c < kMaxZoraD) ? s_ds_dy[c] : 0.0;
+      const double ds_y = ds_dy_buf[c];
       g_dot_ds = c_add(g_dot_ds, c_scale(ds_y, g_det_y[c]));
       const double inv_sqk = rsqrt(fmax(k_ne[c / 3], 1.0e-300));
       const Cplx64 gx_c = c_scale(inv_sqk, c_add(g_det_y[c], c_make(ds_y, 0.0)));
@@ -1979,7 +2012,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
         for (std::size_t k = 0; k < K; ++k) {
           rho_f = c_add(rho_f, c_mul(alpha[k], r_ki[k * ne + f]));
         }
-        const double exp_dj = (f < kMaxZoraNe) ? exp(s_dj[f]) : 1.0;
+        const double exp_dj = exp(dj_buf[f]);
 
         double gdj_f_self[3]{0.0, 0.0, 0.0};
         if (has_flip_jas) {
@@ -1998,9 +2031,9 @@ __global__ void zora_so_discrete_from_comp_kernel(
               gdj_f_self[1] += gsc * dy;
               gdj_f_self[2] += gsc * dz;
               if (compute_full_pflip && p_flip_out != nullptr) {
-                const double ds_jx = (3 * j + 0 < kMaxZoraD) ? s_ds_dx[3 * j + 0] : 0.0;
-                const double ds_jy = (3 * j + 1 < kMaxZoraD) ? s_ds_dx[3 * j + 1] : 0.0;
-                const double ds_jz = (3 * j + 2 < kMaxZoraD) ? s_ds_dx[3 * j + 2] : 0.0;
+                const double ds_jx = ds_dx_buf[3 * j + 0];
+                const double ds_jy = ds_dx_buf[3 * j + 1];
+                const double ds_jz = ds_dx_buf[3 * j + 2];
                 p_flip_out[(b * ne + f) * D + 3 * j + 0] = c_scale(
                     exp_dj, c_add(p_flip_out[(b * ne + f) * D + 3 * j + 0],
                                   c_scale(ds_jx - gsc * dx, rho_f)));
@@ -2013,7 +2046,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
               }
             } else if (compute_full_pflip && p_flip_out != nullptr) {
               for (int d = 0; d < 3; ++d) {
-                const double ds_jd = (3 * j + d < kMaxZoraD) ? s_ds_dx[3 * j + d] : 0.0;
+                const double ds_jd = ds_dx_buf[3 * j + d];
                 p_flip_out[(b * ne + f) * D + 3 * j + d] = c_scale(
                     exp_dj, c_add(p_flip_out[(b * ne + f) * D + 3 * j + d], c_scale(ds_jd, rho_f)));
               }
@@ -2023,7 +2056,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
           for (std::size_t j = 0; j < ne; ++j) {
             if (j == f) continue;
             for (int d = 0; d < 3; ++d) {
-              const double ds_jd = (3 * j + d < kMaxZoraD) ? s_ds_dx[3 * j + d] : 0.0;
+              const double ds_jd = ds_dx_buf[3 * j + d];
               p_flip_out[(b * ne + f) * D + 3 * j + d] = c_scale(
                   exp_dj, c_add(p_flip_out[(b * ne + f) * D + 3 * j + d], c_scale(ds_jd, rho_f)));
             }
@@ -2032,7 +2065,7 @@ __global__ void zora_so_discrete_from_comp_kernel(
 
         for (int d = 0; d < 3; ++d) {
           const std::size_t c = 3 * f + d;
-          const double dsd = ((c < kMaxZoraD) ? s_ds_dx[c] : 0.0) + gdj_f_self[d];
+          const double dsd = ds_dx_buf[c] + gdj_f_self[d];
           p_diag[c] = c_scale(exp_dj, c_add(p_diag[c], c_scale(dsd, rho_f)));
           if (compute_full_pflip && p_flip_out != nullptr) {
             p_flip_out[(b * ne + f) * D + c] = p_diag[c];
@@ -2086,7 +2119,7 @@ __global__ void zora_so_continuous_from_comp_kernel(
     const double* lap_y_b,
     const double* gs_y_b,
     const double* laps_y_b,
-    Cplx64* global_scratch,  // per walker: `[3*knn + 4*nn + 3*K + K*ne + ne + 3*D]`
+    Cplx64* global_scratch,  // per walker: `[3*knn + 4*nn + 3*K + K*ne + ne + 4*D]`
     double* E_re_out,
     double* E_im_out,
     double* g_re_b_out,
@@ -2123,7 +2156,7 @@ __global__ void zora_so_continuous_from_comp_kernel(
     return c_make(tr, ti);
   };
 
-  const std::size_t stride = 3 * knn + 4 * nn + 3 * K + K * ne + ne + 3 * D;
+  const std::size_t stride = 3 * knn + 4 * nn + 3 * K + K * ne + ne + 4 * D;
   Cplx64* scr = global_scratch + b * stride;
   Cplx64* A_all = scr;
   Cplx64* dA_ds = A_all + knn;
@@ -2138,6 +2171,9 @@ __global__ void zora_so_continuous_from_comp_kernel(
   Cplx64* g_det_y = psi_s + ne;
   Cplx64* g_tot_x = g_det_y + D;
   Cplx64* mixed_3n = g_tot_x + D;
+
+  double* ds_dy_buf = (D <= kMaxZoraD) ? s_ds_dy : reinterpret_cast<double*>(mixed_3n + D);
+  double* ds_dx_buf = (D <= kMaxZoraD) ? s_ds_dx : (ds_dy_buf + D);
 
   Cplx64* W_loc = (ne <= 16) ? sm_w : W_glob;
   Cplx64* B_mat = (ne <= 16) ? sm_bmat : B_glob;
@@ -2156,8 +2192,8 @@ __global__ void zora_so_continuous_from_comp_kernel(
 
   if (threadIdx.x == 0) {
     double lapj_y = 0.0;
-    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) s_ds_dx[c] = 0.0;
-    if (jas_kind == 2 && ne > 1 && ne <= kMaxZoraNe) {
+    for (std::size_t c = 0; c < D; ++c) ds_dx_buf[c] = 0.0;
+    if (jas_kind == 2 && ne > 1) {
       const double a = fabs(static_cast<double>(params[off_iso]));
       const double ca = spatial_cusp * a * a;
       for (std::size_t i = 0; i < ne; ++i) {
@@ -2171,8 +2207,8 @@ __global__ void zora_so_continuous_from_comp_kernel(
             const double u1 = ca * ip * ip, u2 = -2.0 * ca * ip * ip * ip;
             const double inv_r = 1.0 / r;
             const double gx = u1 * dx * inv_r, gy = u1 * dy * inv_r, gz = u1 * dz * inv_r;
-            s_ds_dx[3 * i + 0] += gx; s_ds_dx[3 * i + 1] += gy; s_ds_dx[3 * i + 2] += gz;
-            s_ds_dx[3 * j + 0] -= gx; s_ds_dx[3 * j + 1] -= gy; s_ds_dx[3 * j + 2] -= gz;
+            ds_dx_buf[3 * i + 0] += gx; ds_dx_buf[3 * i + 1] += gy; ds_dx_buf[3 * i + 2] += gz;
+            ds_dx_buf[3 * j + 0] -= gx; ds_dx_buf[3 * j + 1] -= gy; ds_dx_buf[3 * j + 2] -= gz;
             lapj_y += (k_ne[i] + k_ne[j]) * (u2 + 2.0 * u1 * inv_r);
           }
         }
@@ -2180,11 +2216,11 @@ __global__ void zora_so_continuous_from_comp_kernel(
     }
     s_laps_tot_y = lapj_y + laps_y_b[b];
     double dsq = 0.0;
-    for (std::size_t c = 0; c < D && c < kMaxZoraD; ++c) {
+    for (std::size_t c = 0; c < D; ++c) {
       const double sqk = sqrt(fmax(k_ne[c / 3], 1.0e-300));
-      const double dy_c = s_ds_dx[c] * sqk + gs_y[c];
-      s_ds_dy[c] = dy_c;
-      s_ds_dx[c] = dy_c / sqk;
+      const double dy_c = ds_dx_buf[c] * sqk + gs_y[c];
+      ds_dy_buf[c] = dy_c;
+      ds_dx_buf[c] = dy_c / sqk;
       dsq += dy_c * dy_c;
     }
     s_ds_dy_sq = dsq;
@@ -2386,7 +2422,7 @@ __global__ void zora_so_continuous_from_comp_kernel(
   if (threadIdx.x == 0) {
     Cplx64 g_dot_ds = c_make(0.0, 0.0), gk_dot_gx = c_make(0.0, 0.0);
     for (std::size_t c = 0; c < D; ++c) {
-      const double ds_y = (c < kMaxZoraD) ? s_ds_dy[c] : 0.0;
+      const double ds_y = ds_dy_buf[c];
       g_dot_ds = c_add(g_dot_ds, c_scale(ds_y, g_det_y[c]));
       const double inv_sqk = rsqrt(fmax(k_ne[c / 3], 1.0e-300));
       const Cplx64 gx_c = c_scale(inv_sqk, c_add(g_det_y[c], c_make(ds_y, 0.0)));
@@ -4009,6 +4045,7 @@ void GpuRelativisticEngine<T>::eval_zora_so_energy_impl(
       unscale_jac_by_sqrt_k_kernel
           <<<static_cast<unsigned int>((B_c * D * 4 * knn + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, D, 4 * knn, d_k_ne + b0 * ne, d_jac_y, d_comp_dx);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       double* d_sing_v = ctx.arena().alloc<double>(B_c);
       double* d_gs_y = ctx.arena().alloc<double>(B_c * D);
@@ -4020,7 +4057,7 @@ void GpuRelativisticEngine<T>::eval_zora_so_energy_impl(
       double* gi_c = (d_grad_im_f64_out != nullptr) ? (d_grad_im_f64_out + b0 * D) : nullptr;
 
       if (wf.is_continuous_spin()) {
-        const std::size_t stride = 3 * knn + 4 * nn + 3 * K + K * ne + ne + 3 * D;
+        const std::size_t stride = 3 * knn + 4 * nn + 3 * K + K * ne + ne + 4 * D;
         Cplx64* d_scr = ctx.arena().alloc<Cplx64>(B_c * stride);
         zora_so_continuous_from_comp_kernel<T>
             <<<static_cast<unsigned int>(B_c), 256, 0, ctx.stream()>>>(
@@ -4029,8 +4066,9 @@ void GpuRelativisticEngine<T>::eval_zora_so_energy_impl(
                 d_k_ne + b0 * ne, d_gk_3n + b0 * D, d_w_3n + b0 * D, d_comp, d_jac_y, d_comp_dx,
                 d_lap_y, d_gs_y, d_laps_y, d_scr, d_E_re_f64_out + b0, d_E_im_f64_out + b0,
                 gr_c, gi_c, nullptr);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else if (!do_marg) {
-        const std::size_t stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D;
+        const std::size_t stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D + ne + D;
         Cplx64* d_scr = ctx.arena().alloc<Cplx64>(B_c * stride);
         zora_so_discrete_from_comp_kernel<T>
             <<<static_cast<unsigned int>(B_c), 256, 0, ctx.stream()>>>(
@@ -4040,8 +4078,9 @@ void GpuRelativisticEngine<T>::eval_zora_so_energy_impl(
                 d_w_3n + b0 * D, d_comp, d_jac_y, d_comp_dx, d_lap_y, d_sing_v, d_gs_y, d_laps_y,
                 d_scr, d_E_re_f64_out + b0, d_E_im_f64_out + b0, nullptr, gr_c, gi_c, nullptr,
                 nullptr);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
-        const std::size_t stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D;
+        const std::size_t stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D + ne + D;
         Cplx64* d_scr = ctx.arena().alloc<Cplx64>(B_c * n_cfg * stride);
         double* d_er_bm = ctx.arena().alloc<double>(B_c * n_cfg);
         double* d_ei_bm = ctx.arena().alloc<double>(B_c * n_cfg);
@@ -4053,15 +4092,18 @@ void GpuRelativisticEngine<T>::eval_zora_so_energy_impl(
                 d_spins_b_x_ne + b0 * ne, d_v_loc + b0, d_k_ne + b0 * ne, d_gk_3n + b0 * D,
                 d_w_3n + b0 * D, d_comp, d_jac_y, d_comp_dx, d_lap_y, d_sing_v, d_gs_y, d_laps_y,
                 d_scr, d_er_bm, d_ei_bm, d_lp_bm, gr_c, gi_c, nullptr, nullptr);
+        FERMINET_CUDA_LAUNCH_CHECK();
 
         double* d_vc_f64 = ctx.arena().alloc<double>(B_c);
         cast_rh_kernel<T, double>
             <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
                 d_v_loc + b0, d_vc_f64, B_c);
+        FERMINET_CUDA_LAUNCH_CHECK();
         reduce_marginalized_energy_f64_kernel
             <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, n_cfg, d_vc_f64, d_lp_bm, d_er_bm, d_ei_bm, d_E_re_f64_out + b0,
                 d_E_im_f64_out + b0);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
     return;
@@ -4089,6 +4131,7 @@ void GpuRelativisticEngine<T>::eval_zora_so_energy_impl(
   generic_zora_kinetic_from_chol_kernel<T><<<b_blk, 256, 0, ctx.stream()>>>(
       B, ne, spin_orbit_flag, d_v_loc, d_chol, d_u_vec, d_w_3n, d_spins_b_x_ne, d_la0,
       d_gt_re, d_gt_im, d_lap_re, d_lap_im, d_ge_r, d_ge_i, d_E_re_f64_out, d_E_im_f64_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (spin_orbit_flag) {
     double* d_sp_f = ctx.arena().alloc<double>(B * ne);
@@ -4099,11 +4142,13 @@ void GpuRelativisticEngine<T>::eval_zora_so_energy_impl(
     for (std::size_t i = 0; i < ne; ++i) {
       flip_one_electron_spin_kernel<<<b_blk, 256, 0, ctx.stream()>>>(
           B, ne, i, d_spins_b_x_ne, d_sp_f);
+      FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_jet_with_spins_fp64_batch(
           ctx, B, d_R_b_x_3ne, d_sp_f, d_phf, d_laf, d_gfr, d_gfi, nullptr, nullptr, nullptr);
       accum_generic_flip_so_kernel<<<b_blk, 256, 0, ctx.stream()>>>(
           B, ne, i, d_spins_b_x_ne, d_w_3n, d_ph0, d_la0, d_phf, d_laf, d_gfr, d_gfi,
           d_E_re_f64_out, d_E_im_f64_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }
@@ -4149,6 +4194,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
       <<<static_cast<unsigned int>((max_pairs + 255) / 256), 256, 0, ctx.stream()>>>(
           B, ne, n_ent, sorep_only, do_rot, so_ecp_opts_.cutoff_tol, seed, step, d_R_b_x_3ne,
           d_so_entries_.data(), d_so_prims_.data(), d_fixed_so3_rot_b_ne_na_9, d_pairs, d_n_active);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   unsigned int n_active = 0;
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(&n_active, d_n_active, sizeof(unsigned int),
@@ -4183,6 +4229,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
             B, n_cfg, Keff, ne, /*big_endian_bits=*/true, jas_kind, jm.spatial_cusp,
             jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, wf.d_params(), d_R_b_x_3ne, d_comp0,
             d_snuc0, d_ph0_bm, d_la0_bm);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_max_la_b = ctx.arena().alloc<double>(B);
     double* d_denom_b = ctx.arena().alloc<double>(B);
@@ -4190,6 +4237,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
     normalize_base_2n_psi_kernel
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
             B, n_cfg, d_ph0_bm, d_la0_bm, d_max_la_b, d_denom_b, d_psi0_bm);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     for (std::size_t p0 = 0; p0 < n_active; p0 += max_pairs_per_chunk) {
       const std::size_t np_c = std::min(max_pairs_per_chunk, static_cast<std::size_t>(n_active) - p0);
@@ -4205,6 +4253,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
           <<<static_cast<unsigned int>((B_q + 255) / 256), 256, 0, ctx.stream()>>>(
               p0, np_c, nq, ne, d_pairs, d_so_entries_.data(), d_qpts, d_qwts, d_R_b_x_3ne,
               nullptr, d_Rq, nullptr, d_ksc, d_kso, d_wq);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       double* d_compq = ctx.arena().alloc<double>(B_q * 4 * keff_plane);
       double* d_snucq = ctx.arena().alloc<double>(B_q);
@@ -4218,11 +4267,13 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
               B_q, n_cfg, Keff, ne, /*big_endian_bits=*/true, jas_kind, jm.spatial_cusp,
               jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, wf.d_params(), d_Rq, d_compq, d_snucq,
               d_phq_bm, d_laq_bm);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       reduce_so_ecp_marg_quad_kernel
           <<<static_cast<unsigned int>((B_q + 255) / 256), 256, 0, ctx.stream()>>>(
               p0, np_c, nq, n_cfg, ne, d_pairs, d_max_la_b, d_denom_b, d_psi0_bm, d_phq_bm,
               d_laq_bm, d_ksc, d_kso, d_wq, d_vnl_re_f64_out, d_vnl_im_f64_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -4247,6 +4298,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
         <<<static_cast<unsigned int>((B_q + 255) / 256), 256, 0, ctx.stream()>>>(
             p0, np_c, nq, ne, d_pairs, d_so_entries_.data(), d_qpts, d_qwts, d_R_b_x_3ne,
             d_spins_b_x_ne, d_Rq, d_sp_q, d_ksc, d_kso, d_wq);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     if (has_spec && Keff <= 128 && ne <= 32) {
       double* d_compq = ctx.arena().alloc<double>(B_q * 4 * keff_plane);
@@ -4261,6 +4313,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
               jm.off_ee_anti, jm.off_ee_par, jm.off_ee_iso, wf.d_params(), d_pairs, d_Rq,
               d_spins_b_x_ne, d_compq, d_snucq, d_ph0, d_la0, d_ksc, d_kso, d_wq, d_wk,
               d_vnl_re_f64_out, d_vnl_im_f64_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       if (d_sp_q == nullptr) {
         d_sp_q = ctx.arena().alloc<double>(B_q * ne);
@@ -4268,11 +4321,13 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
             <<<static_cast<unsigned int>((B_q + 255) / 256), 256, 0, ctx.stream()>>>(
                 p0, np_c, nq, ne, d_pairs, d_so_entries_.data(), d_qpts, d_qwts, d_R_b_x_3ne,
                 d_spins_b_x_ne, d_Rq, d_sp_q, d_ksc, d_kso, d_wq);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       double* d_sp_flip = ctx.arena().alloc<double>(B_q * ne);
       flip_ie_per_pair_quad_kernel
           <<<static_cast<unsigned int>((B_q + 255) / 256), 256, 0, ctx.stream()>>>(
               p0, np_c, nq, ne, wf.is_continuous_spin(), d_pairs, d_sp_q, d_sp_flip);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       double* d_phs = ctx.arena().alloc<double>(B_q);
       double* d_las = ctx.arena().alloc<double>(B_q);
@@ -4285,6 +4340,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_nonlocal_batch(
           <<<static_cast<unsigned int>((B_q + 255) / 256), 256, 0, ctx.stream()>>>(
               p0, np_c, nq, ne, d_pairs, d_spins_b_x_ne, d_ph0, d_la0, d_phs, d_las, d_phf, d_laf,
               d_ksc, d_kso, d_wq, d_vnl_re_f64_out, d_vnl_im_f64_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }
@@ -4326,6 +4382,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_energy_batch(
     double* d_vc_f64 = ctx.arena().alloc<double>(B);
     cast_rh_kernel<T, double>
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(d_v_loc, d_vc_f64, B);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_er_bm = ctx.arena().alloc<double>(B * n_cfg);
     double* d_ei_bm = ctx.arena().alloc<double>(B * n_cfg);
@@ -4360,6 +4417,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_energy_batch(
       assemble_so_ecp_total_energy_kernel<T>
           <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
               B, D, d_v_loc, d_la, d_gr, d_gi, d_lr, d_li, d_zero, d_zero, d_em_r, d_em_i);
+      FERMINET_CUDA_LAUNCH_CHECK();
       FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
           d_er_bm + m, n_cfg * sizeof(double), d_em_r, sizeof(double), sizeof(double), B,
           cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -4368,6 +4426,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_energy_batch(
           cudaMemcpyDeviceToDevice, ctx.stream()));
       scale_double_vec_kernel
           <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(2.0, d_la, d_la, B);
+      FERMINET_CUDA_LAUNCH_CHECK();
       FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
           d_lp_bm + m, n_cfg * sizeof(double), d_la, sizeof(double), sizeof(double), B,
           cudaMemcpyDeviceToDevice, ctx.stream()));
@@ -4375,6 +4434,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_energy_batch(
     reduce_marginalized_energy_f64_kernel
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
             B, n_cfg, d_vc_f64, d_lp_bm, d_er_bm, d_ei_bm, d_E_re_f64_out, d_E_im_f64_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     blas::axpy<double>(ctx, B, 1.0, d_vnl_re, d_E_re_f64_out);
     blas::axpy<double>(ctx, B, 1.0, d_vnl_im, d_E_im_f64_out);
     return;
@@ -4395,6 +4455,7 @@ void GpuRelativisticEngine<T>::eval_so_ecp_energy_batch(
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, D, d_v_loc, d_la, d_gr, d_gi, d_lr, d_li, d_vnl_re, d_vnl_im, d_E_re_f64_out,
           d_E_im_f64_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4414,6 +4475,7 @@ void GpuRelativisticEngine<T>::eval_scaled_zora_d_ibp_complex_batch(
   scaled_zora_d_ibp_fp64_kernel
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, ne, c2, d_k_ne, d_grad_re_f64, d_grad_im_f64, d_d_ibp_f64_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 namespace {
@@ -4491,6 +4553,7 @@ void GpuRelativisticEngine<T>::eval_scaled_zora_d_op_spinor_batch(
   build_d_op_chol_and_u_kernel
       <<<static_cast<unsigned int>((B * ne + 255) / 256), 256, 0, ctx.stream()>>>(
           B, ne, zora_opts_.speed_of_light, d_k, d_gk, d_chol_f64, d_u);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   const T* d_chol_t = nullptr;
   if constexpr (std::is_same_v<T, double>) {
@@ -4500,6 +4563,7 @@ void GpuRelativisticEngine<T>::eval_scaled_zora_d_op_spinor_batch(
     cast_rh_kernel<double, T>
         <<<static_cast<unsigned int>((B * ne * 9 + 255) / 256), 256, 0, ctx.stream()>>>(
             d_chol_f64, tmp, B * ne * 9);
+    FERMINET_CUDA_LAUNCH_CHECK();
     d_chol_t = tmp;
   }
 
@@ -4514,6 +4578,7 @@ void GpuRelativisticEngine<T>::eval_scaled_zora_d_op_spinor_batch(
   finalize_d_op_spinor_kernel
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, D, d_la, d_gr, d_gi, d_lr, d_li, d_u, d_d_op_f64_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4555,11 +4620,13 @@ void GpuRelativisticEngine<T>::eval_spin_orbit_observable_batch(
       eval_continuous_sz_from_comp_kernel
           <<<static_cast<unsigned int>(B), 256, 0, ctx.stream()>>>(
               B, K, ne, d_spins_b_x_ne, d_comp, d_scr, d_sz_cont);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     assemble_lz_sz_jz_obs_kernel<T>
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
             B, ne, wf.is_continuous_spin(), center[0], center[1], d_R_b_x_3ne, d_spins_b_x_ne,
             d_sz_cont, d_eso_re, d_gr, d_gi, d_obs_b_x_4_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
 
@@ -4589,10 +4656,12 @@ void GpuRelativisticEngine<T>::eval_spin_orbit_observable_batch(
     eval_continuous_sz_from_comp_kernel
         <<<static_cast<unsigned int>(B), 256, 0, ctx.stream()>>>(
             B, K, ne, d_spins_b_x_ne, d_comp, d_scr, d_sz_cont);
+    FERMINET_CUDA_LAUNCH_CHECK();
     assemble_lz_sz_jz_obs_kernel<T>
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
             B, ne, true, center[0], center[1], d_R_b_x_3ne, d_spins_b_x_ne, d_sz_cont, d_er_so,
             d_gr, d_gi, d_obs_b_x_4_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
 
@@ -4623,10 +4692,12 @@ void GpuRelativisticEngine<T>::eval_spin_orbit_observable_batch(
           <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
               B, ne, false, center[0], center[1], d_R_b_x_3ne, d_sp_m, nullptr, d_er_so, d_gr,
               d_gi, d_obs4_mb + m * B * 4);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     reduce_marginalized_spin_orbit_obs_mb_kernel
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
             B, n_cfg, d_er_so, d_la_mb, d_obs4_mb, d_obs_b_x_4_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
 
@@ -4634,6 +4705,7 @@ void GpuRelativisticEngine<T>::eval_spin_orbit_observable_batch(
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, ne, false, center[0], center[1], d_R_b_x_3ne, d_spins_b_x_ne, nullptr, d_er_so, d_gr,
           d_gi, d_obs_b_x_4_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4696,7 +4768,7 @@ void GpuRelativisticEngine<T>::eval_bp_so_2e_observable_batch(
       double* d_zero_3n = ctx.arena().alloc<double>(B_c * D);
       FERMINET_CUDA_CHECK(cudaMemsetAsync(d_zero_3n, 0, B_c * D * sizeof(double), ctx.stream()));
 
-      const std::size_t stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D;
+      const std::size_t stride = 2 * knn + 4 * nn + 3 * K + K * ne + 3 * D + ne + D;
       Cplx64* d_scr = ctx.arena().alloc<Cplx64>(B_c * stride);
       Cplx64* d_gtot = ctx.arena().alloc<Cplx64>(B_c * D);
       Cplx64* d_pflip = ctx.arena().alloc<Cplx64>(B_c * ne * D);
@@ -4709,11 +4781,13 @@ void GpuRelativisticEngine<T>::eval_bp_so_2e_observable_batch(
                 d_R_b_x_3ne + b0 * D, d_spins_b_x_ne + b0 * ne, nullptr, d_ones_k, d_zero_3n,
                 d_zero_3n, d_comp, d_jac, d_jac, d_lap, d_sv, d_gs, d_ls, d_scr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, d_gtot, d_pflip);
+        FERMINET_CUDA_LAUNCH_CHECK();
 
         contract_bp_so_2e_single_spin_kernel<T>
             <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, ne, switch_width, zora_opts_.speed_of_light, d_R_b_x_3ne + b0 * D,
                 d_spins_b_x_ne + b0 * ne, d_gtot, d_pflip, d_obs_b_x_3_out + b0 * 3);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         double* d_sp_all = ctx.arena().alloc<double>(n_cfg * B_c * ne);
         std::vector<double> h_sp_all(n_cfg * B_c * ne);
@@ -4740,14 +4814,17 @@ void GpuRelativisticEngine<T>::eval_bp_so_2e_observable_batch(
                   d_R_b_x_3ne + b0 * D, d_sp_m, nullptr, d_ones_k, d_zero_3n, d_zero_3n, d_comp,
                   d_jac, d_jac, d_lap, d_sv, d_gs, d_ls, d_scr, nullptr, nullptr,
                   d_lp_mb + m * B_c, nullptr, nullptr, d_gtot, d_pflip);
+          FERMINET_CUDA_LAUNCH_CHECK();
           contract_bp_so_2e_single_spin_kernel<T>
               <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
                   B_c, ne, switch_width, zora_opts_.speed_of_light, d_R_b_x_3ne + b0 * D, d_sp_m,
                   d_gtot, d_pflip, d_obs3_mb + m * B_c * 3);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
         reduce_marginalized_bp_so_2e_mb_kernel
             <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, n_cfg, d_lp_mb, d_obs3_mb, d_obs_b_x_3_out + b0 * 3);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
     return;
@@ -4769,6 +4846,7 @@ void GpuRelativisticEngine<T>::eval_bp_so_2e_observable_batch(
     Cplx64* d_pflip = ctx.arena().alloc<Cplx64>(B * ne * D);
     pack_generic_gtot_kernel<<<static_cast<unsigned int>((B * D + 255) / 256), 256, 0, ctx.stream()>>>(
         B * D, d_gr0, d_gi0, d_gtot);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_sp_f = ctx.arena().alloc<double>(B * ne);
     double* d_phf = ctx.arena().alloc<double>(B);
@@ -4778,16 +4856,19 @@ void GpuRelativisticEngine<T>::eval_bp_so_2e_observable_batch(
     for (std::size_t f = 0; f < ne; ++f) {
       flip_one_electron_spin_kernel<<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, ne, f, d_sp_cur, d_sp_f);
+      FERMINET_CUDA_LAUNCH_CHECK();
       wf.eval_jet_with_spins_fp64_batch(
           ctx, B, d_R_b_x_3ne, d_sp_f, d_phf, d_laf, d_gfr, d_gfi, nullptr, nullptr, nullptr);
       pack_generic_pflip_col_kernel
           <<<static_cast<unsigned int>((B * D + 255) / 256), 256, 0, ctx.stream()>>>(
               B, ne, f, d_ph0, d_la0, d_phf, d_laf, d_gfr, d_gfi, d_pflip);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     contract_bp_so_2e_single_spin_kernel<T>
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
             B, ne, switch_width, zora_opts_.speed_of_light, d_R_b_x_3ne, d_sp_cur, d_gtot, d_pflip,
             d_obs3_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
 
   if (!do_marg) {
@@ -4814,10 +4895,12 @@ void GpuRelativisticEngine<T>::eval_bp_so_2e_observable_batch(
       eval_generic_single(d_sp_all + m * B * ne, d_lp_m, d_obs3_mb + m * B * 3);
       scale_double_vec_kernel
           <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(2.0, d_lp_m, d_lp_m, B);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     reduce_marginalized_bp_so_2e_mb_kernel
         <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
             B, n_cfg, d_lp_mb, d_obs3_mb, d_obs_b_x_3_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -4859,6 +4942,7 @@ void GpuRelativisticEngine<T>::eval_marginalized_s2_batch(
           B, n_cfg, Keff, ne, /*big_endian_bits=*/true, jas_kind, jm.spatial_cusp, jm.off_ee_anti,
           jm.off_ee_par, jm.off_ee_iso, wf.d_params(), d_R_b_x_3ne, d_comp, nullptr, d_ph_bm,
           d_la_bm);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double* d_max_la = ctx.arena().alloc<double>(B);
   double* d_denom = ctx.arena().alloc<double>(B);
@@ -4866,10 +4950,12 @@ void GpuRelativisticEngine<T>::eval_marginalized_s2_batch(
   normalize_base_2n_psi_kernel
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, n_cfg, d_ph_bm, d_la_bm, d_max_la, d_denom, d_psi0);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   reduce_marginalized_s2_kernel
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, n_cfg, ne, d_denom, d_psi0, d_s2_b_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4922,6 +5008,7 @@ void GpuRelativisticEngine<T>::eval_breit_pauli_scalar_batch(
         cast_rh_kernel<T, double>
             <<<static_cast<unsigned int>((n_w * D + 255) / 256), 256, 0, ctx.stream()>>>(
                 d_gt, gr_out, n_w * D);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   };
@@ -4941,10 +5028,12 @@ void GpuRelativisticEngine<T>::eval_breit_pauli_scalar_batch(
     build_4pt_fd_coords_kernel<T>
         <<<static_cast<unsigned int>((4 * B * D + 255) / 256), 256, 0, ctx.stream()>>>(
             B, D, col, h_fd, d_R_b_x_3ne, d_R_4b);
+    FERMINET_CUDA_LAUNCH_CHECK();
     eval_grad_f64(4 * B, d_R_4b, d_g4_r, d_g4_i);
     store_4pt_hessian_col_kernel
         <<<static_cast<unsigned int>((B * D + 255) / 256), 256, 0, ctx.stream()>>>(
             B, D, col, 1.0 / (12.0 * h_fd), d_g4_r, d_g4_i, d_Hr, d_Hi);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   const double width = (contact_width > 0.0) ? contact_width : 0.5;
@@ -4953,6 +5042,7 @@ void GpuRelativisticEngine<T>::eval_breit_pauli_scalar_batch(
       <<<static_cast<unsigned int>((B + 255) / 256), 256, 0, ctx.stream()>>>(
           B, ne, nalpha, nbeta, na, is_cplx, width, c2, d_R_b_x_3ne, d_atoms_f64_.data(),
           d_charges_f64_.data(), d_gr0, d_gi0, d_Hr, d_Hi, d_obs_b_x_6_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template class GpuRelativisticEngine<float>;

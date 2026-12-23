@@ -630,6 +630,10 @@ void test_interactions_D_E_candidates_and_full_combo(CudaContext& ctx, int gpu_i
 }  // namespace
 
 int main() {
+  if (ferminet::cuda::device_count() <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
   const int gpu_id = pick_gpu_id();
   CudaContext ctx(gpu_id, /*arena_bytes=*/64ULL << 20);
   std::printf("Running cross-track optimizer integration tests on GPU %d...\n", gpu_id);

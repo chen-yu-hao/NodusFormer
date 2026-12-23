@@ -1710,6 +1710,7 @@ inline void accum_sym_gram_jf(CudaContext& ctx,
       copy_2d_align_jf_kernel<float>
           <<<static_cast<unsigned int>((C * C + 255) / 256), 256, 0, ctx.stream()>>>(
               tmp, ld_al, Dst.data(), Dst.ld(), C, C, true);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return;
     }
   }
@@ -1754,21 +1755,10 @@ inline void launch_nj_damped_tanh_sum_upair_fast(CudaContext& ctx,
   }
 
   const std::size_t want_smem = D * sizeof(T);
-  const std::size_t max_optin =
-      (ctx.props().shared_mem_per_block_optin > 64)
-          ? (ctx.props().shared_mem_per_block_optin - 64)
-          : (48 * 1024 - 64);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 64)
-          ? (ctx.props().shared_mem_per_block - 64)
-          : (48 * 1024 - 64);
-  const bool use_r_smem = (want_smem <= max_optin);
+  const bool use_r_smem =
+      configure_kernel_smem(ctx, detail_jas::nj_damped_tanh_sum_upair_fast_kernel<T>, want_smem,
+                            want_smem + 256u > ctx.props().shared_mem_per_block);
   const std::size_t smem_bytes = use_r_smem ? want_smem : 0;
-  if (use_r_smem && smem_bytes > default_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        detail_jas::nj_damped_tanh_sum_upair_fast_kernel<T>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-  }
 
   constexpr std::size_t kMaxGridY = 32768;
   for (std::size_t b0 = 0; b0 < B_c; b0 += kMaxGridY) {
@@ -1782,6 +1772,7 @@ inline void launch_nj_damped_tanh_sum_upair_fast(CudaContext& ctx,
         add_simple_ee, n_alpha, p_ee_par, p_ee_anti,
         (walker_weights != nullptr) ? (walker_weights + b0) : nullptr,
         use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1843,11 +1834,13 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                 <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, nullptr, u_5p, us_5p, w1,
                     b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, false, false>
                 <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, nullptr, u_5p, us_5p, w1,
                     b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
         } else {
           if (core_rbf) {
@@ -1855,11 +1848,13 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                 <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, d_metric_c, u_5p, us_5p,
                     w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             detail_jas::nj_fused_hw16_u16_h48_jet_accum_kernel<T, true, false>
                 <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, scale, damping, d_R_c, d_spins, d_metric_c, u_5p, us_5p,
                     w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
         }
       }
@@ -1890,11 +1885,13 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                 <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, nullptr, u_5p,
                     us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             detail_jas::nj_fused_full_jet_accum_kernel<T, false, false>
                 <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, nullptr, u_5p,
                     us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
         } else {
           if (core_rbf) {
@@ -1902,11 +1899,13 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
                 <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, d_metric_c, u_5p,
                     us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             detail_jas::nj_fused_full_jet_accum_kernel<T, true, false>
                 <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
                     b0, b_sub, ne, n_upairs, d_u, d_h, scale, damping, d_R_c, d_spins, d_metric_c, u_5p,
                     us_5p, w1, b1, w2, d_log_abs_c, d_grad_c, d_lap_c, single_full_walker_cta);
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
         }
       }
@@ -1934,38 +1933,41 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
   detail_jas::copy_2d_align_jf_kernel<T>
       <<<static_cast<unsigned int>((pair_in * d_h + 255) / 256), 256, 0, ctx.stream()>>>(
           w1, d_h, w1_al, d_h_ld, pair_in, d_h, false);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
-  const std::size_t max_optin =
-      (ctx.props().shared_mem_per_block_optin > 256)
-          ? (ctx.props().shared_mem_per_block_optin - 256)
-          : (48 * 1024 - 256);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 256)
-          ? (ctx.props().shared_mem_per_block - 256)
-          : (48 * 1024 - 256);
   const bool need_grad = (d_grad_c != nullptr);
   const std::size_t grad_bytes = need_grad ? (D * sizeof(T)) : 0;
   const std::size_t r_bytes = D * sizeof(T);
-  const bool use_smem = need_grad && (grad_bytes <= max_optin);
-  const bool use_r_smem = ((use_smem ? grad_bytes : 0) + r_bytes) <= max_optin;
-  const std::size_t smem_bytes = (use_smem ? grad_bytes : 0) + (use_r_smem ? r_bytes : 0);
   const bool exact_dh48 = (d_h == 48 && d_h_ld == 48);
   const bool has_metric = (d_metric_c != nullptr);
-
-  if (smem_bytes > default_smem) {
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess &&
-        cap == cudaStreamCaptureStatusNone) {
-      auto set_smem = [&](auto fn) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-      };
-      if (exact_dh48 && !has_metric) set_smem(detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true, false>);
-      else if (exact_dh48 && has_metric) set_smem(detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true, true>);
-      else if (!exact_dh48 && !has_metric) set_smem(detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, false>);
-      else set_smem(detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, true>);
+  auto cfg_jet_smem = [&](std::size_t bytes) -> bool {
+    const bool max_carve = (bytes + 256u > ctx.props().shared_mem_per_block);
+    if (exact_dh48 && !has_metric) {
+      return configure_kernel_smem(
+          ctx, detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true, false>, bytes,
+          max_carve);
     }
+    if (exact_dh48 && has_metric) {
+      return configure_kernel_smem(
+          ctx, detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true, true>, bytes,
+          max_carve);
+    }
+    if (!exact_dh48 && !has_metric) {
+      return configure_kernel_smem(
+          ctx, detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, false>, bytes,
+          max_carve);
+    }
+    return configure_kernel_smem(
+        ctx, detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, true>, bytes,
+        max_carve);
+  };
+  bool use_smem = need_grad && cfg_jet_smem(grad_bytes);
+  bool use_r_smem = cfg_jet_smem((use_smem ? grad_bytes : 0) + r_bytes);
+  if (!use_r_smem && use_smem) {
+    use_smem = false;
+    use_r_smem = cfg_jet_smem(r_bytes);
   }
+  const std::size_t smem_bytes = (use_smem ? grad_bytes : 0) + (use_r_smem ? r_bytes : 0);
 
   for (std::size_t b0 = 0; b0 < B_c; b0 += b_step) {
     const std::size_t b_cur = std::min<std::size_t>(b_step, B_c - b0);
@@ -1979,17 +1981,21 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
         if (core_rbf) {
           detail_jas::build_nj_pctx_8p_tile_kernel<T, false, true><<<build_blocks, 128, 0, ctx.stream()>>>(
               b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, nullptr, u_5p, pctx_tile);
+          FERMINET_CUDA_LAUNCH_CHECK();
         } else {
           detail_jas::build_nj_pctx_8p_tile_kernel<T, false, false><<<build_blocks, 128, 0, ctx.stream()>>>(
               b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, nullptr, u_5p, pctx_tile);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
       } else {
         if (core_rbf) {
           detail_jas::build_nj_pctx_8p_tile_kernel<T, true, true><<<build_blocks, 128, 0, ctx.stream()>>>(
               b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, d_metric_c, u_5p, pctx_tile);
+          FERMINET_CUDA_LAUNCH_CHECK();
         } else {
           detail_jas::build_nj_pctx_8p_tile_kernel<T, true, false><<<build_blocks, 128, 0, ctx.stream()>>>(
               b0, b_cur, up0, u_cur, ne, d_u, d_R_c, d_spins, d_metric_c, u_5p, pctx_tile);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
       }
 
@@ -2010,21 +2016,25 @@ inline void launch_nj_tiled_jet_accum_fast(CudaContext& ctx,
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, nullptr, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else if (exact_dh48 && has_metric) {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, true, true>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, d_metric_c, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else if (!exact_dh48 && !has_metric) {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, nullptr, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         detail_jas::nj_tanh_w2_damped_jet_accum_tile_kernel<T, false, true>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 b0, b_cur, up0, u_cur, ne, d_h, d_h_ld, scale, damping, d_R_c, d_metric_c, h_tile,
                 b1, w2, d_log_abs_c, d_grad_c, d_lap_c, use_smem, use_r_smem, single_full_walker_cta);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   }
@@ -2075,10 +2085,12 @@ inline void launch_build_upair_rbf_primal_fast(CudaContext& ctx,
     detail_jas::build_upair_rbf_primal_fast_kernel<T, true>
         <<<static_cast<unsigned int>((total_threads + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, n_upairs, d_R, d_spins, pair_f_u_out, pair_d1_u_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     detail_jas::build_upair_rbf_primal_fast_kernel<T, false>
         <<<static_cast<unsigned int>((total_threads + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, n_upairs, d_R, d_spins, pair_f_u_out, pair_d1_u_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -2156,6 +2168,7 @@ inline void launch_pair_w_upair_vjp_kfac_fast(CudaContext& ctx,
     detail_jas::pack_dbias_sym_upair_fast_kernel<T>
         <<<static_cast<unsigned int>((B_c * n_upairs * H + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, n_upairs, H, dB_ordered.data(), dB_sym_u.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
     dB_sym_u_view = dB_sym_u;
   }
 
@@ -2220,6 +2233,7 @@ inline void launch_nj_upair_vjp_kfac_fast(CudaContext& ctx,
     detail_jas::add_nj_w2_diag_kfac_A_kernel<T>
         <<<static_cast<unsigned int>((d_h * d_h + 255) / 256), 256, 0, ctx.stream()>>>(
             P + off_b1, d_h, diag_scale, kp2.A_view());
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   if (n_upairs == 0) {
@@ -2232,6 +2246,7 @@ inline void launch_nj_upair_vjp_kfac_fast(CudaContext& ctx,
       detail_jas::add_nj_w1_border_and_diag_kfac_A_kernel<T>
           <<<static_cast<unsigned int>((pair_in + 256) / 256), 256, 0, ctx.stream()>>>(
               zero_col, pair_in, kp1.A_view(), kfac_scale_chunk);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -2262,6 +2277,7 @@ inline void launch_nj_upair_vjp_kfac_fast(CudaContext& ctx,
     detail_jas::add_nj_w1_border_and_diag_kfac_A_kernel<T>
         <<<static_cast<unsigned int>((pair_in + 256) / 256), 256, 0, ctx.stream()>>>(
             d_col_mean, pair_in, kp1.A_view(), kfac_scale_chunk);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     detail_jas::accum_sym_gram_jf<T>(ctx, arena, dh_u, inv_bp_ord, kp1.G_view());
   }
@@ -2280,6 +2296,7 @@ inline void launch_nj_upair_vjp_kfac_fast(CudaContext& ctx,
   detail_jas::nj_dpctx_upair_to_du_fast_kernel<T>
       <<<static_cast<unsigned int>((du.size() + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, ne, n_upairs, d_u, nj_u.data(), dpctx_u.data(), du.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
   detail::linear_vjp_chunked<T>(
       ctx, B_c, B_total, ne, g_cur, ConstDeviceMatrixView<T>(P + off_wu, d_g, d_u), du,
       dg_cur_inout,
@@ -2342,6 +2359,7 @@ inline void launch_nj_upair_forward_for_vjp_fast(CudaContext& ctx,
       <<<static_cast<unsigned int>((B_c * n_upairs * pair_in + 255) / 256), 256, 0,
          ctx.stream()>>>(B_c, ne, n_upairs, d_u, pair_f_u.data(), nj_u_out.data(),
                          nj_pctx_u_out.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   nj_h_u_out = make_device_arena_matrix<T>(arena, B_c * n_upairs, d_h);
   blas::gemm<T>(ctx, nj_pctx_u_out, ConstDeviceMatrixView<T>(P + off_w1, pair_in, d_h),
@@ -2349,6 +2367,7 @@ inline void launch_nj_upair_forward_for_vjp_fast(CudaContext& ctx,
   detail_jas::tanh_bias_jf_kernel<T>
       <<<static_cast<unsigned int>((nj_h_u_out.size() + 255) / 256), 256, 0, ctx.stream()>>>(
           nj_h_u_out.data(), P + off_b1, nj_h_u_out.data(), B_c * n_upairs, d_h);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   nj_dz_u_out = arena.alloc<T>(B_c * n_upairs);
   {
@@ -2403,21 +2422,10 @@ inline void launch_simple_jastrow_upair_primal_and_vjp_fast(CudaContext& ctx,
   }
 
   const std::size_t want_smem = D * sizeof(T);
-  const std::size_t max_optin =
-      (ctx.props().shared_mem_per_block_optin > 128)
-          ? (ctx.props().shared_mem_per_block_optin - 128)
-          : (48 * 1024 - 128);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 128)
-          ? (ctx.props().shared_mem_per_block - 128)
-          : (48 * 1024 - 128);
-  const bool use_r_smem = (want_smem <= max_optin);
+  const bool use_r_smem =
+      configure_kernel_smem(ctx, detail_jas::eval_simple_jastrow_upair_primal_vjp_kernel<T>,
+                            want_smem, want_smem + 256u > ctx.props().shared_mem_per_block);
   const std::size_t smem_bytes = use_r_smem ? want_smem : 0;
-  if (use_r_smem && smem_bytes > default_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        detail_jas::eval_simple_jastrow_upair_primal_vjp_kernel<T>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-  }
 
   constexpr std::size_t kMaxGridY = 32768;
   for (std::size_t b0 = 0; b0 < B_c; b0 += kMaxGridY) {
@@ -2430,6 +2438,7 @@ inline void launch_simple_jastrow_upair_primal_and_vjp_fast(CudaContext& ctx,
             (d_dj_anti != nullptr) ? (d_dj_anti + b0) : nullptr,
             (d_dj_par != nullptr) ? (d_dj_par + b0) : nullptr,
             use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   if (!do_vjp) return;
@@ -2440,6 +2449,7 @@ inline void launch_simple_jastrow_upair_primal_and_vjp_fast(CudaContext& ctx,
         <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, is_spatial, jp.off_ee_iso, jp.off_ee_anti, jp.off_ee_par, d_dj_anti, d_dj_par,
             spring_dO);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   const std::size_t b_tot = (B_total > 0) ? B_total : B_c;

@@ -26,6 +26,12 @@ inline constexpr double kSpeedOfLight = 137.035999084;
 /// Default smoothness exponent `p = 8` for `C^inf` `L_p` Minimum of Atomic Potentials (`zora_scaled.py`).
 inline constexpr double kDefaultMapaSmoothP = 8.0;
 
+/// Maximum electron count allowed for exact `2^N` spin marginalization (`2^20 = 1,048,576`).
+inline constexpr int kMaxMarginalSpinElectrons = 20;
+
+/// Exclusive upper bound on SO-ECP angular momentum channel `l` (`0 <= l < kMaxSoEcpL`).
+inline constexpr int kMaxSoEcpL = 16;
+
 enum class RelativisticHamiltonianKind {
   kNone = 0,
   kZora = 1,
@@ -107,29 +113,29 @@ class ZoraEvaluator {
   /// Evaluate per-electron `V_model(r_i)` (`[N_e]`, optional) and `nabla_i V_model(r_i)` (`[3 * N_e]`, optional).
   void eval_model_potential_and_grad(core::ConstMatrixView R_ne3,
                                      double* v_ne_out,
-                                     double* grad_v_3ne_out) const noexcept;
+                                     double* grad_v_3ne_out) const;
 
   /// Evaluate `K(r_i) = c^2 / (2 c^2 - V_model(r_i))` (`[N_e]`) and `nabla_i K(r_i)` (`[3 * N_e]`).
   /// Note: `kappa(r_i) = 2 * K(r_i)` and `nabla_i kappa(r_i) = 2 * nabla_i K(r_i)`.
   void eval_k_and_grad(core::ConstMatrixView R_ne3,
                        double* k_ne_out,
-                       double* grad_k_3ne_out) const noexcept;
+                       double* grad_k_3ne_out) const;
 
   /// Populate isotropic diagonal Cholesky `L_i = sqrt(max(K_i, 1e-300)) * I_3` (`[N_e, 9]`) and
   /// `u_i = -nabla_i K_i / sqrt(max(K_i, 1e-300))` (`[N_e, 3]`) for 1-pass `eval_jet` ZORA kinetic energy!
   void eval_metric_chol_and_u(core::ConstMatrixView R_ne3,
                               double* metric_chol_LT_out,
-                              double* u_vec_out) const noexcept;
+                              double* u_vec_out) const;
 
   /// Evaluate ZORA spin-orbit vector field `w_i` (`[N_e, 3]`), honoring `so_screening` (`none` or `boettger`).
   void eval_spin_orbit_field(core::ConstMatrixView R_ne3,
-                             double* w_3ne_out) const noexcept;
+                             double* w_3ne_out) const;
 
   /// Evaluate Scaled ZORA `zora_d_ibp = sum_i [c^2 / (2 c^2 - V_model(r_i))^2] * |nabla_i ln Psi|^2 >= 0`
   /// at zero extra wavefunction evaluations from Euclidean `grad_log_abs` and optional `grad_phase`.
   double eval_scaled_zora_d_ibp(core::ConstMatrixView R_ne3,
                                 const double* grad_log_abs_3ne,
-                                const double* grad_phase_3ne = nullptr) const noexcept;
+                                const double* grad_phase_3ne = nullptr) const;
 
   /// Evaluate Hermitian operator form `zora_d = Re[(\hat{D} Psi) / Psi]` in 1 `eval_jet` pass.
   double eval_scaled_zora_d_op(const Wavefunction& wf,

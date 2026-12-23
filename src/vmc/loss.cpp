@@ -40,15 +40,25 @@ std::vector<double> normalize_walker_weights(const double* smc_weights, std::siz
 
 double weighted_median(const double* vals, const double* norm_weights, std::size_t n) {
   if (n == 0) return 0.0;
-  std::vector<std::size_t> order(n);
-  std::iota(order.begin(), order.end(), 0);
+  std::vector<std::size_t> order;
+  order.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (std::isfinite(vals[i]) && std::isfinite(norm_weights[i]) && norm_weights[i] >= 0.0) {
+      order.push_back(i);
+    }
+  }
+  if (order.empty()) return 0.0;
+  if (order.size() == 1) return vals[order[0]];
   std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
     return vals[a] < vals[b];
   });
+  double total_w = 0.0;
+  for (std::size_t idx : order) total_w += norm_weights[idx];
+  const double half = 0.5 * total_w;
   double cdf = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    cdf += norm_weights[order[i]];
-    if (cdf >= 0.5) return vals[order[i]];
+  for (std::size_t idx : order) {
+    cdf += norm_weights[idx];
+    if (cdf >= half) return vals[idx];
   }
   return vals[order.back()];
 }
@@ -60,6 +70,8 @@ double weighted_median(const double* vals, const double* norm_weights, std::size
 // =============================================================================
 
 double exact_quantile(std::vector<double> vals, double q) {
+  vals.erase(std::remove_if(vals.begin(), vals.end(), [](double v) { return !std::isfinite(v); }),
+             vals.end());
   if (vals.empty()) return 0.0;
   if (vals.size() == 1) return vals[0];
   q = std::clamp(q, 0.0, 1.0);
@@ -104,23 +116,36 @@ double clip_local_values(const double* local_values,
     }
   }
 
+  if (!std::isfinite(clip_center)) clip_center = 0.0;
+
   double tv = 0.0;
   std::vector<double> abs_dev;
-  if (use_p95_cap) abs_dev.resize(n);
+  if (use_p95_cap) abs_dev.reserve(n);
 
   if (normalized_weights != nullptr) {
+    double w_fin = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
-      const double d = std::abs(local_values[i] - clip_center);
-      tv += normalized_weights[i] * d;
-      if (use_p95_cap) abs_dev[i] = d;
+      if (std::isfinite(local_values[i])) {
+        const double d = std::abs(local_values[i] - clip_center);
+        const double w =
+            std::isfinite(normalized_weights[i]) ? std::max(normalized_weights[i], 0.0) : 0.0;
+        tv += w * d;
+        w_fin += w;
+        if (use_p95_cap) abs_dev.push_back(d);
+      }
     }
+    if (w_fin > 0.0) tv /= w_fin;
   } else {
+    std::size_t n_fin = 0;
     for (std::size_t i = 0; i < n; ++i) {
-      const double d = std::abs(local_values[i] - clip_center);
-      tv += d;
-      if (use_p95_cap) abs_dev[i] = d;
+      if (std::isfinite(local_values[i])) {
+        const double d = std::abs(local_values[i] - clip_center);
+        tv += d;
+        ++n_fin;
+        if (use_p95_cap) abs_dev.push_back(d);
+      }
     }
-    tv /= static_cast<double>(n);
+    if (n_fin > 0) tv /= static_cast<double>(n_fin);
   }
 
   double width = tv;
@@ -139,15 +164,19 @@ double clip_local_values(const double* local_values,
     c_buf = local_clipped.data();
   }
 
+  auto clamp_safe = [&](double v) {
+    return std::isnan(v) ? clip_center : std::clamp(v, lo, hi);
+  };
+
   double clipped_mean = 0.0;
   if (normalized_weights != nullptr) {
     for (std::size_t i = 0; i < n; ++i) {
-      c_buf[i] = std::clamp(local_values[i], lo, hi);
+      c_buf[i] = clamp_safe(local_values[i]);
       clipped_mean += normalized_weights[i] * c_buf[i];
     }
   } else {
     for (std::size_t i = 0; i < n; ++i) {
-      c_buf[i] = std::clamp(local_values[i], lo, hi);
+      c_buf[i] = clamp_safe(local_values[i]);
       clipped_mean += c_buf[i];
     }
     clipped_mean /= static_cast<double>(n);

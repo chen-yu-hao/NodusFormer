@@ -38,6 +38,7 @@ void cast_array_ex(CudaContext& ctx, std::size_t n, const SrcT* d_src, DstT* d_d
   } else {
     const unsigned int blocks = static_cast<unsigned int>((n + kThreads - 1) / kThreads);
     cast_array_ex_kernel<SrcT, DstT><<<blocks, kThreads, 0, ctx.stream()>>>(n, d_src, d_dst);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -510,6 +511,7 @@ void GpuRefWavefunction<T>::eval_ao_raw_cart_batch(CudaContext& ctx,
       num_points, impl_->n_cshell, d_pts_x_3, impl_->d_atom_coords.data(),
       impl_->d_cshell_atom.data(), impl_->d_csr_row_ptr.data(), impl_->d_csr_exps.data(),
       impl_->d_csr_coeffs.data(), d_rad);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   const std::size_t n_cart_tot = num_points * static_cast<std::size_t>(impl_->n_ao_cart);
   const unsigned int c_blocks = static_cast<unsigned int>((n_cart_tot + kThreads - 1) / kThreads);
@@ -517,6 +519,7 @@ void GpuRefWavefunction<T>::eval_ao_raw_cart_batch(CudaContext& ctx,
       num_points, impl_->n_cshell, impl_->n_ao_cart, d_pts_x_3, impl_->d_atom_coords.data(),
       d_rad, impl_->d_ao_cshell.data(), impl_->d_ao_atom.data(), impl_->d_ao_ix.data(),
       impl_->d_ao_iy.data(), impl_->d_ao_iz.data(), d_ao_cart_f64_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -542,6 +545,7 @@ void GpuRefWavefunction<T>::eval_dominant_det_orbitals_batch(CudaContext& ctx,
     const unsigned int s_blocks = static_cast<unsigned int>((n_pts * 3ULL + kThreads - 1) / kThreads);
     slice_spin_coords_ex_kernel<T><<<s_blocks, kThreads, 0, ctx.stream()>>>(
         batch_size, ne, e_offset, n_spin, d_R_b_x_d, d_pts);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     eval_ao_raw_cart_batch(ctx, n_pts, d_pts, d_ao_cart);
 
@@ -605,6 +609,7 @@ void GpuRefWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
       const unsigned int s_blocks = static_cast<unsigned int>((n_pts * 3ULL + kThreads - 1) / kThreads);
       slice_spin_coords_ex_kernel<T><<<s_blocks, kThreads, 0, ctx.stream()>>>(
           bc, ne, e_offset, n_spin, d_R_b_x_d + b0 * D, d_pts);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       eval_ao_raw_cart_batch(ctx, n_pts, d_pts, d_ao_cart);
 
@@ -623,6 +628,7 @@ void GpuRefWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
       const unsigned int g_blocks = static_cast<unsigned int>((total_gather + kThreads - 1) / kThreads);
       gather_uniq_mo_into_jet_f64_kernel<<<g_blocks, kThreads, 0, ctx.stream()>>>(
           bc, n_spin, n_used, n_uniq, d_mo, d_uniq_occ, jet);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       d_s_out = ctx.arena().alloc<double>(n_mats);
       d_la_out = ctx.arena().alloc<double>(n_mats);
@@ -634,6 +640,7 @@ void GpuRefWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
         const unsigned int m_blocks = static_cast<unsigned int>((n_mats + kThreads - 1) / kThreads);
         slogdet_large_matrix_f64_kernel<<<m_blocks, kThreads, 0, ctx.stream()>>>(
             n_mats, n_spin, jet, d_work, d_s_out, d_la_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     };
 
@@ -654,6 +661,7 @@ void GpuRefWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
         impl_->d_ci_signs.data(), impl_->d_log_abs_ci.data(), ref_.log_norm_const,
         (d_sign_out != nullptr) ? (d_sign_out + b0) : nullptr,
         (d_log_abs_out != nullptr) ? (d_log_abs_out + b0) : nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1012,7 +1020,7 @@ __global__ void pretrain_ref_wf_pass3_kernel(std::size_t B,
 
       double g_fid = 0.0;
       const double z = d_diff[m] - (*d_shift_ptr);
-      if (z > -80.0 && z < 0.0) {
+      if (z > -80.0 && z <= 0.0) {
         const double dloss_du =
             -(u_mean / (static_cast<double>(B) * denom_cs * denom_cs)) *
             (denom_cs - u_mean * d_u[m]);
@@ -1042,6 +1050,7 @@ void clamp_jastrow_params_cuda(CudaContext& ctx, GpuWavefunction<T>& wf, double 
       const unsigned int blocks = static_cast<unsigned int>((blk.size + kThreads - 1) / kThreads);
       clamp_min_range_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
           wf.d_params(), blk.offset, blk.size, mv);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }
@@ -1102,6 +1111,7 @@ double pretrain_orbitals_from_ref_cuda(CudaContext& ctx,
     gather_cache_minibatch_kernel<T><<<g_blocks, kThreads, 0, ctx.stream()>>>(
         bsz, D, d_idx.data(), target_cache.d_positions.data(), nullptr, nullptr,
         d_R_b.data(), nullptr, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     T* ta_dom = (na > 0) ? ((ns == 1) ? d_ta.data() : d_ta1.data()) : nullptr;
     T* tb_dom = (nb > 0) ? ((ns == 1) ? d_tb.data() : d_tb1.data()) : nullptr;
@@ -1134,6 +1144,7 @@ double pretrain_orbitals_from_ref_cuda(CudaContext& ctx,
     const unsigned int p_blocks = static_cast<unsigned int>((P + kThreads - 1) / kThreads);
     check_array_finite_and_norm_kernel<T><<<p_blocks, kThreads, 0, ctx.stream()>>>(
         P, d_grad.data(), d_bad, d_nsq);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     int h_bad = 0;
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_bad, d_bad, sizeof(int), cudaMemcpyDeviceToHost, ctx.stream()));
@@ -1237,6 +1248,7 @@ double pretrain_to_reference_wf_cuda(CudaContext& ctx,
     gather_cache_minibatch_kernel<T><<<g_blocks, kThreads, 0, ctx.stream()>>>(
         bsz, D, d_idx.data(), target_cache.d_positions.data(), target_cache.d_signs.data(),
         target_cache.d_log_abs_phi.data(), d_R_b.data(), d_s_ref.data(), d_la_ref.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     wf.eval_log_psi_batch(ctx, bsz, d_R_b.data(), d_s_psi.data(), d_la_psi.data());
 
@@ -1255,13 +1267,16 @@ double pretrain_to_reference_wf_cuda(CudaContext& ctx,
     pretrain_ref_wf_pass1_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
         bsz, d_s_psi.data(), d_la_psi.data(), d_s_ref.data(), d_la_ref.data(),
         d_diff, d_fin, d_sc + 0, d_n_fin);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     pretrain_ref_wf_pass2_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
         bsz, d_s_psi.data(), d_s_ref.data(), d_diff, d_fin, d_sc + 0, d_u, d_sc + 1, d_sc + 2);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     pretrain_ref_wf_pass3_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
         bsz, log_c, d_s_psi.data(), d_s_ref.data(), d_diff, d_fin, d_n_fin,
         d_sc + 0, d_u, d_sc + 1, d_sc + 2, d_w_b.data(), d_sc + 3, d_sc + 4);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     wf.eval_param_grad_batch(ctx, bsz, d_R_b.data(), d_w_b.data(), d_grad.data());
 
@@ -1269,6 +1284,7 @@ double pretrain_to_reference_wf_cuda(CudaContext& ctx,
     const unsigned int p_blocks = static_cast<unsigned int>((P + kThreads - 1) / kThreads);
     check_array_finite_and_norm_kernel<T><<<p_blocks, kThreads, 0, ctx.stream()>>>(
         P, d_grad.data(), d_bad, d_sc + 5);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     double h_sc[6] = {0.0};
     int h_bad = 0;
@@ -1511,12 +1527,14 @@ double eval_s2_local_batch_cuda(CudaContext& ctx,
       build_s2_swap_batch_kernel<T>
           <<<static_cast<unsigned int>((tot + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
               B, ne, n_up, p0, pc, d_R_b_x_d, d_R_swap);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       log_psi_fn(ctx, pc * B, d_R_swap, d_num_s, d_num_la);
 
       accum_s2_pair_ratios_kernel<T>
           <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
               B, pc, log_ratio_clip, den_s, den_la, d_num_s, d_num_la, d_s2_f64);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -1524,6 +1542,7 @@ double eval_s2_local_batch_cuda(CudaContext& ctx,
   reduce_s2_and_write_kernel<T>
       <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
           B, d_s2_f64, d_s2_local_out, d_sum);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double h_sum = 0.0;
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_sum, d_sum, sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
@@ -1548,6 +1567,7 @@ vmc::RydbergExtentStats eval_rydberg_extent_stats_cuda(CudaContext& ctx,
       <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
           B, static_cast<int>(sys.num_electrons()), orig[0], orig[1], orig[2],
           d_R_b_x_d, d_sr2, d_rmx);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   std::vector<double> h_sr2(B), h_rmx(B);
   FERMINET_CUDA_CHECK(
@@ -1775,6 +1795,7 @@ std::pair<double, double> clipped_signed_logmeanexp_cuda(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((n + kThreads - 1) / kThreads);
   find_max_valid_log_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
       n, d_signs, d_log_abs, d_lmax, d_any);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   int h_any = 0;
   double h_lmax = init_lmax;
@@ -1787,6 +1808,7 @@ std::pair<double, double> clipped_signed_logmeanexp_cuda(CudaContext& ctx,
   double* d_u = ctx.arena().alloc<double>(n);
   build_shifted_signed_exp_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
       n, d_signs, d_log_abs, d_lmax, d_u);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   GpuLossClipConfig ccfg;
   ccfg.clip_local_energy = clip_scale;
@@ -1915,6 +1937,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
     add_scaled_inplace_t_kernel<T>
         <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
             B, cfg_.spin_energy, d_s2_loc, d_el);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   const bool need_grad_or_kfac = (d_grad_params_out != nullptr || kfac_stats != nullptr);
@@ -1966,6 +1989,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
         <<<static_cast<unsigned int>((m_sub * D + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(m_sub, D, d_idx, anc.cache.d_positions.data(), anc.cache.d_signs.data(),
                            anc.cache.d_log_abs_phi.data(), d_R_anc, d_s_anc_phi, d_la_anc_phi);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     T* d_s_anc_psi = ctx.arena().alloc<T>(m_sub);
     T* d_la_anc_psi = ctx.arena().alloc<T>(m_sub);
@@ -1976,6 +2000,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
     ratio_signs_logs_kernel<T>
         <<<static_cast<unsigned int>((m_sub + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
             m_sub, d_s_anc_psi, d_la_anc_psi, d_s_anc_phi, d_la_anc_phi, d_s_r2, d_la_r2);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     const auto [s_aj, la_aj] = clipped_signed_logmeanexp_cuda<double>(
         ctx, d_s_r2, d_la_r2, m_sub, cfg_.clip_overlap, cfg_.clip_from_median);
@@ -1988,6 +2013,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
     compute_local_fidelity_kernel<T>
         <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
             B, s_aj, la_aj, d_s_phi_main, d_la_phi_main, d_s_psi, d_la_psi, d_pj);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_pj_w = (d_live_w != nullptr) ? ctx.arena().alloc<double>(B) : nullptr;
     const GpuLossStats pj_st = ov_clipper.clip_and_weight(ctx, B, d_pj, d_pj_w);
@@ -1998,6 +2024,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
       axpy_mixed_to_t_kernel<T>
           <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
               B, anc.penalty_lambda, d_pj_w, d_live_w);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
   aux.penalty_loss = pen_loss;
@@ -2020,6 +2047,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
         <<<static_cast<unsigned int>((tot_e + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
             B, ne, n_symm, d_R_b_x_d, d_symm_mats_9g_.data(), d_symm_origs_3g_.data(),
             /*shared_origin=*/false, d_R_rot);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     wf.eval_log_psi_batch(ctx, n_symm * B, d_R_rot, d_s_rot, d_la_rot);
 
@@ -2034,6 +2062,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
           <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
               B, g, target_c, scfg.clip_log_ratio, scfg.clip_symm_abs_max,
               d_s_psi, d_la_psi, d_s_rot, d_la_rot, d_o_raw, d_fin);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(o_eff_host[g].data(), d_o_raw, B * sizeof(double),
                                           cudaMemcpyDeviceToHost, ctx.stream()));
@@ -2127,6 +2156,7 @@ GpuBasisAnchoredAuxData GpuBasisAnchoredEvaluator<T>::evaluate(
             <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0,
                ctx.stream()>>>(B, g, scfg.ops[g].target, aux.symm_mean[g], aux.symm_target_msd[g],
                                wm_eff[g], wv_eff[g], d_o_raw, d_live_w, d_rot_w);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
     aux.symm_loss = symm_loss;
@@ -2282,6 +2312,7 @@ vmc::MaxMinAuxData GpuMaxMinEvaluator<T>::evaluate(CudaContext& ctx,
         <<<static_cast<unsigned int>((m_sub * D + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(m_sub, D, d_idx, ref.cache.d_positions.data(), ref.cache.d_signs.data(),
                            ref.cache.d_log_abs_phi.data(), d_R_anc, d_s_anc_phi, d_la_anc_phi);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     T* d_s_anc_psi = ctx.arena().alloc<T>(m_sub);
     T* d_la_anc_psi = ctx.arena().alloc<T>(m_sub);
@@ -2292,6 +2323,7 @@ vmc::MaxMinAuxData GpuMaxMinEvaluator<T>::evaluate(CudaContext& ctx,
     ratio_signs_logs_kernel<T>
         <<<static_cast<unsigned int>((m_sub + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
             m_sub, d_s_anc_psi, d_la_anc_psi, d_s_anc_phi, d_la_anc_phi, d_s_r2, d_la_r2);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     const auto [sa_p, laa_p] = clipped_signed_logmeanexp_cuda<double>(
         ctx, d_s_r2, d_la_r2, m_sub, cfg_.clip_overlap, cfg_.clip_from_median);
@@ -2819,12 +2851,14 @@ void GpuTotalAnsatzWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_concat, d_R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
     inner_->eval_states_log_psi_batch(ctx, B, d_R_j, d_s_ji + j * S * B, d_la_ji + j * S * B);
   }
 
   total_ansatz_primal_and_cofactors_kernel<T>
       <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
           B, static_cast<int>(S), d_s_ji, d_la_ji, nullptr, d_sign, d_log_abs, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2853,10 +2887,12 @@ void GpuTotalAnsatzWavefunction<T>::eval_jet_batch(CudaContext& ctx,
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_concat, d_R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
     if (d_metric_chol_LT != nullptr) {
       slice_replica_coords_kernel<T>
           <<<static_cast<unsigned int>((B * ne1 * 9ULL + kThreads - 1) / kThreads), kThreads, 0,
              ctx.stream()>>>(B, S, ne1 * 9ULL, j, d_metric_chol_LT, d_chol_j);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     inner_->eval_states_jet_batch(ctx, B, d_R_j, d_s_ji + j * S * B, d_la_ji + j * S * B,
                                   d_g_ji + j * S * B * D1, d_lap_ji + j * S * B, d_chol_j);
@@ -2866,6 +2902,7 @@ void GpuTotalAnsatzWavefunction<T>::eval_jet_batch(CudaContext& ctx,
       <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
           B, static_cast<int>(S), static_cast<int>(D1), d_s_ji, d_la_ji, d_g_ji, d_lap_ji,
           d_sign, d_log_abs, d_grad_r, d_lap_r);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2897,6 +2934,7 @@ void GpuTotalAnsatzWavefunction<T>::eval_param_grad_batch_view(
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_concat, R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
     inner_->eval_states_log_psi_batch(ctx, B, R_j, d_s_ji + j * S * B, d_la_ji + j * S * B);
   }
 
@@ -2904,12 +2942,15 @@ void GpuTotalAnsatzWavefunction<T>::eval_param_grad_batch_view(
   if (fast_states_vjp) {
     total_ansatz_primal_and_cofactors_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
         B, static_cast<int>(S), d_s_ji, d_la_ji, nullptr, d_sign_out, d_log_abs_out, d_unit_w);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     total_ansatz_primal_and_cofactors_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
         B, static_cast<int>(S), d_s_ji, d_la_ji, d_walker_weights, d_sign_out, d_log_abs_out, d_w_ji);
+    FERMINET_CUDA_LAUNCH_CHECK();
     if (d_unit_w != nullptr) {
       total_ansatz_primal_and_cofactors_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
           B, static_cast<int>(S), d_s_ji, d_la_ji, nullptr, nullptr, nullptr, d_unit_w);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -2999,6 +3040,7 @@ void GpuStateTraceWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_concat, d_R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
     typename GpuWavefunction<T>::ScopedActiveState guard(*inner_, j);
     inner_->eval_log_psi_batch(ctx, B, d_R_j, d_s_jj + j * B, d_la_jj + j * B);
   }
@@ -3007,6 +3049,7 @@ void GpuStateTraceWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
       <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
           B, static_cast<int>(S), static_cast<int>(D1), d_s_jj, d_la_jj, nullptr, nullptr,
           d_sign, d_log_abs, nullptr, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -3035,10 +3078,12 @@ void GpuStateTraceWavefunction<T>::eval_jet_batch(CudaContext& ctx,
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_concat, d_R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
     if (d_metric_chol_LT != nullptr) {
       slice_replica_coords_kernel<T>
           <<<static_cast<unsigned int>((B * ne1 * 9ULL + kThreads - 1) / kThreads), kThreads, 0,
              ctx.stream()>>>(B, S, ne1 * 9ULL, j, d_metric_chol_LT, d_chol_j);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     typename GpuWavefunction<T>::ScopedActiveState guard(*inner_, j);
     inner_->eval_jet_batch(ctx, B, d_R_j, d_s_jj + j * B, d_la_jj + j * B,
@@ -3049,6 +3094,7 @@ void GpuStateTraceWavefunction<T>::eval_jet_batch(CudaContext& ctx,
       <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
           B, static_cast<int>(S), static_cast<int>(D1), d_s_jj, d_la_jj, d_g_jj, d_lap_jj,
           d_sign, d_log_abs, d_grad_r, d_lap_r);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -3089,6 +3135,7 @@ void GpuStateTraceWavefunction<T>::eval_param_grad_batch_view(
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_concat, d_R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
     typename GpuWavefunction<T>::ScopedActiveState guard(*inner_, j);
     inner_->eval_param_grad_batch_view(
         ctx, B, d_R_j, d_walker_weights, d_tmp_g, o_tmp, (j == 0) ? kfac_stats : nullptr,
@@ -3107,6 +3154,7 @@ void GpuStateTraceWavefunction<T>::eval_param_grad_batch_view(
         <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
             B, static_cast<int>(S), static_cast<int>(D1), d_s_jj, d_la_jj, nullptr, nullptr,
             d_sign_out, d_log_abs_out, nullptr, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3122,6 +3170,7 @@ void slice_replica_coords_cuda(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads);
   slice_replica_coords_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
       B, S, D1, replica_idx, d_R_concat, d_R_j_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -3156,6 +3205,7 @@ GpuMultiStateEnergyStats eval_multistate_local_energy_cuda(CudaContext& ctx,
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_b_x_sd, d_R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     bool states_jet_ready = false;
     const T* cached_chol = nullptr;
@@ -3207,6 +3257,7 @@ GpuMultiStateEnergyStats eval_multistate_local_energy_cuda(CudaContext& ctx,
       <<<static_cast<unsigned int>((B + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
           B, static_cast<int>(S), d_s_ji, d_la_ji, d_el_ji,
           d_trace_E_L_out, d_E_mat_b_x_s_x_s_out, d_diag_sum);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   std::vector<double> h_diag(S, 0.0);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_diag.data(), d_diag_sum, S * sizeof(double),
@@ -3266,6 +3317,7 @@ GpuEnergyOverlapAuxData GpuEnergyOverlapEvaluator<T>::evaluate(
     slice_replica_coords_kernel<T>
         <<<static_cast<unsigned int>((B * D1 + kThreads - 1) / kThreads), kThreads, 0,
            ctx.stream()>>>(B, S, D1, j, d_R_b_x_sd, R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // Diagonal local energy `(H psi_j)(R^{(j)}) / psi_j(R^{(j)})`
     {
@@ -3615,6 +3667,7 @@ GpuPostConvergenceReport evaluate_post_convergence_diagnostics_cuda(
         <<<static_cast<unsigned int>((tot_e + kThreads - 1) / kThreads), kThreads, 0, ctx.stream()>>>(
             n_energy_samples, static_cast<int>(ne), G, d_psi_samples.data(),
             d_m.data(), d_o.data(), /*shared_origin=*/false, d_R_rot.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
     wf.eval_log_psi_batch(ctx, G * n_energy_samples, d_R_rot.data(), d_s_rot.data(), d_la_rot.data());
 
     std::vector<T> h_sr(G * n_energy_samples), h_lar(G * n_energy_samples);
@@ -3729,6 +3782,7 @@ GpuPostConvergenceReport evaluate_post_convergence_diagnostics_cuda(
           guiding_log_psi_kernel<T>
               <<<static_cast<unsigned int>((bc + kThreads - 1) / kThreads), kThreads, 0, c.stream()>>>(
                   bc, log_w, s_ps, l_ps, s_ph, l_ph, ds_out, dla_out);
+          FERMINET_CUDA_LAUNCH_CHECK();
         };
 
     // Mixed `50% psi + 50% Phi_j` initial walkers in VRAM

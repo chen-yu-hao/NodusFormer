@@ -541,36 +541,19 @@ __global__ void extract_gram_diag_f64_kernel(const T* G_t, std::size_t M, double
   }
 }
 
-__global__ void ps_clip_scale_gram_f64_kernel(double* G_f64,
-                                              const double* q,
-                                              std::size_t M) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= M * M) return;
-  const std::size_t r = idx / M;
-  const std::size_t c = idx % M;
-  G_f64[idx] *= q[r] * q[c];
-}
+void launch_ps_clip_scale_gram_f64(CudaContext& ctx,
+                                   double* G_f64,
+                                   const double* q,
+                                   std::size_t M);
 
-__global__ void ps_clip_recenter_gram_f64_kernel(double* G_f64,
-                                                 double* G_chol_f64,
-                                                 const double* u,
-                                                 const double* gqu,
-                                                 const double* utgqu_ptr,
-                                                 std::size_t M,
-                                                 double lambda_diag) {
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= M * M) return;
-  const std::size_t r = idx / M;
-  const std::size_t c = idx % M;
-  const double ur = u[r];
-  const double uc = u[c];
-  const double utgqu = *utgqu_ptr;
-  const double val = G_f64[idx] - ur * gqu[c] - gqu[r] * uc + utgqu * ur * uc;
-  G_f64[idx] = val;
-  if (G_chol_f64 != nullptr) {
-    G_chol_f64[idx] = (r == c) ? (val + lambda_diag) : val;
-  }
-}
+void launch_ps_clip_recenter_gram_f64(CudaContext& ctx,
+                                      double* G_f64,
+                                      double* G_chol_f64,
+                                      const double* u,
+                                      const double* gqu,
+                                      const double* utgqu_ptr,
+                                      std::size_t M,
+                                      double lambda_diag);
 
 /// Apply `(I - u u^T) Q` to a vector `x_in[0..M)` -> `x_out[0..M)` (supports in-place).
 template <typename T>
@@ -773,59 +756,26 @@ __global__ void add_f64_to_t_vec_kernel(const T* a, const double* b_f64, std::si
 }
 
 /// Block-diagonal scaling `G_c <- diag(Q, Q) * G_c * diag(Q, Q)` for complex SPRING (`M = 2*B`).
-__global__ void ps_clip_scale_gram_complex_f64_kernel(double* G_f64,
-                                                      const double* q,
-                                                      std::size_t B) {
-  const std::size_t M = 2 * B;
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= M * M) return;
-  const std::size_t r = idx / M;
-  const std::size_t c = idx % M;
-  const std::size_t rb = (r < B) ? r : (r - B);
-  const std::size_t cb = (c < B) ? c : (c - B);
-  G_f64[idx] *= q[rb] * q[cb];
-}
+void launch_ps_clip_scale_gram_complex_f64(CudaContext& ctx,
+                                           double* G_f64,
+                                           const double* q,
+                                           std::size_t B);
 
 /// Build row-major `[2*B, 2]` orthonormal block projector `U = [[u, 0], [0, u]]`.
-__global__ void ps_clip_build_u_complex_f64_kernel(const double* u,
-                                                   std::size_t B,
-                                                   double* U_m2) {
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t M = 2 * B;
-  if (i >= M) return;
-  if (i < B) {
-    U_m2[2 * i + 0] = u[i];
-    U_m2[2 * i + 1] = 0.0;
-  } else {
-    U_m2[2 * i + 0] = 0.0;
-    U_m2[2 * i + 1] = u[i - B];
-  }
-}
+void launch_ps_clip_build_u_complex_f64(CudaContext& ctx,
+                                        const double* u,
+                                        std::size_t B,
+                                        double* U_m2);
 
 /// Exact complex Gram re-centering `G <- (I - U U^T) G (I - U U^T)` for `U = [[u, 0], [0, u]]` (`M = 2*B`).
-__global__ void ps_clip_recenter_gram_complex_f64_kernel(double* G_f64,
-                                                         double* G_chol_f64,
-                                                         const double* u,
-                                                         const double* GU_m2,
-                                                         const double* UtGU_22,
-                                                         std::size_t B,
-                                                         double lambda_diag) {
-  const std::size_t M = 2 * B;
-  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= M * M) return;
-  const std::size_t r = idx / M;
-  const std::size_t c = idx % M;
-  const std::size_t a = (r < B) ? 0 : 1;
-  const std::size_t b = (c < B) ? 0 : 1;
-  const double ur = u[r - a * B];
-  const double uc = u[c - b * B];
-  const double val = G_f64[idx] - ur * GU_m2[2 * c + a] - GU_m2[2 * r + b] * uc +
-                     ur * uc * UtGU_22[2 * a + b];
-  G_f64[idx] = val;
-  if (G_chol_f64 != nullptr) {
-    G_chol_f64[idx] = (r == c) ? (val + lambda_diag) : val;
-  }
-}
+void launch_ps_clip_recenter_gram_complex_f64(CudaContext& ctx,
+                                              double* G_f64,
+                                              double* G_chol_f64,
+                                              const double* u,
+                                              const double* GU_m2,
+                                              const double* UtGU_22,
+                                              std::size_t B,
+                                              double lambda_diag);
 
 /// Recompute clean Huber-IRLS diagonal Fisher EMA in complex SPRING (`O_tilde_mp = [O_re; O_im]`).
 template <typename T>
@@ -865,25 +815,62 @@ __global__ void ps_clip_recompute_spring_complex_ema_kernel(ConstDeviceMatrixVie
 }
 
 /// Pack `[w_shift; 0]` and `[0; w_shift]` for complex PS-Clip gauge shift (`M = 2*B`).
-__global__ void ps_clip_pack_wshift_complex_f64_kernel(const double* w_shift,
-                                                       std::size_t B,
-                                                       double* w_re_2b,
-                                                       double* w_im_2b) {
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t M = 2 * B;
-  if (i >= M) return;
-  if (i < B) {
-    w_re_2b[i] = w_shift[i];
-    w_im_2b[i] = 0.0;
-  } else {
-    w_re_2b[i] = 0.0;
-    w_im_2b[i] = w_shift[i - B];
-  }
-}
+void launch_ps_clip_pack_wshift_complex_f64(CudaContext& ctx,
+                                            const double* w_shift,
+                                            std::size_t B,
+                                            double* w_re_2b,
+                                            double* w_im_2b);
 
 // -----------------------------------------------------------------------------
 // CUDA Kernels: MS-SR Multi-Shift LOO / GCV Spectral Filtering
 // -----------------------------------------------------------------------------
+
+struct MsSrSolveResult {
+  double lambda_bar = 0.0;
+  std::vector<double> shifts;
+  std::vector<double> weights;
+};
+
+/// Execute FP64 Multi-Shift LOO/GCV spectral filtering in eigenspace `G = V diag(sigma) V^T`.
+/// Writes `c_star` into `d_c_star_out[b * out_stride]` (`out_stride = 1` or `2`).
+MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
+                                         const double* d_V_f64,
+                                         const double* d_sigma_f64,
+                                         const std::vector<double>& h_sigma_clamped,
+                                         const double* d_rhs_f64,
+                                         std::size_t M,
+                                         double lambda_fallback,
+                                         const ferminet::opt::RobustOptConfig& rcfg,
+                                         double* d_c_star_out,
+                                         std::size_t out_stride);
+
+void launch_copy_add_diag_f64(CudaContext& ctx,
+                              const double* G_f64,
+                              double* G_chol_f64,
+                              std::size_t M,
+                              double lambda_diag);
+
+void launch_extract_strided_f64(CudaContext& ctx,
+                                const double* src,
+                                std::size_t M,
+                                std::size_t stride,
+                                std::size_t col,
+                                double* dst);
+
+void launch_scatter_strided_f64(CudaContext& ctx,
+                                const double* src,
+                                std::size_t M,
+                                std::size_t stride,
+                                std::size_t col,
+                                double* dst);
+
+void launch_sub_vec_f64(CudaContext& ctx,
+                        const double* a,
+                        const double* b,
+                        std::size_t n,
+                        double* out);
+
+#ifdef FERMINET_OPT_DEFINE_ROBUST_KERNELS
 
 __global__ void ms_sr_build_scaled_vtr_and_filt_kernel(const double* sigma,
                                                        const double* vt_r,
@@ -963,15 +950,7 @@ __global__ void ms_sr_gcv_col_norms_kernel(const double* C_mk,
   if (threadIdx.x == 0) resid_sq_k_out[m] = tot;
 }
 
-struct MsSrSolveResult {
-  double lambda_bar = 0.0;
-  std::vector<double> shifts;
-  std::vector<double> weights;
-};
-
-/// Execute FP64 Multi-Shift LOO/GCV spectral filtering in eigenspace `G = V diag(sigma) V^T`.
-/// Writes `c_star` into `d_c_star_out[b * out_stride]` (`out_stride = 1` or `2`).
-inline MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
+inline MsSrSolveResult run_ms_sr_eigenspace_f64_impl(CudaContext& ctx,
                                                 const double* d_V_f64,
                                                 const double* d_sigma_f64,
                                                 const std::vector<double>& h_sigma_clamped,
@@ -990,6 +969,7 @@ inline MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_shifts, res.shifts.data(),
                                       static_cast<std::size_t>(K) * sizeof(double),
                                       cudaMemcpyHostToDevice, ctx.stream()));
+  ctx.synchronize();
 
   // 1. `vt_r = V^T * rhs`:
   double* d_vt_r = ctx.arena().alloc<double>(M);
@@ -1002,6 +982,7 @@ inline MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
   double* d_filt = rcfg.ms_sr_use_gcv ? nullptr : ctx.arena().alloc<double>(mk);
   ms_sr_build_scaled_vtr_and_filt_kernel<<<mk_blk, kBlockThreads, 0, ctx.stream()>>>(
       d_sigma_f64, d_vt_r, d_shifts, M, K, d_scaled_vtr, d_filt);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // 3. `C_mk = V * scaled_vtr` (`[M, K]`, all K shifts in ONE GEMM):
   double* d_C_mk = ctx.arena().alloc<double>(mk);
@@ -1014,6 +995,7 @@ inline MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
     double* d_V_sq = ctx.arena().alloc<double>(M * M);
     const unsigned int mm_blk = static_cast<unsigned int>((M * M + kBlockThreads - 1) / kBlockThreads);
     square_matrix_f64_kernel<<<mm_blk, kBlockThreads, 0, ctx.stream()>>>(d_V_f64, d_V_sq, M * M);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     double* d_H_mk = ctx.arena().alloc<double>(mk);
     blas::gemm<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, M,
@@ -1023,6 +1005,7 @@ inline MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
     double* d_E_loo = ctx.arena().alloc<double>(mk);
     ms_sr_build_loo_residuals_kernel<<<mk_blk, kBlockThreads, 0, ctx.stream()>>>(
         d_C_mk, d_H_mk, d_shifts, M, K, d_E_loo);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // `Q_kk = E_loo^T * E_loo` (`[K, K]`):
     double* d_Q_kk = ctx.arena().alloc<double>(static_cast<std::size_t>(K * K));
@@ -1042,6 +1025,7 @@ inline MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
     double* d_res_sq = ctx.arena().alloc<double>(static_cast<std::size_t>(K));
     ms_sr_gcv_col_norms_kernel<<<static_cast<unsigned int>(K), kBlockThreads, 0, ctx.stream()>>>(
         d_C_mk, d_shifts, M, K, d_res_sq);
+    FERMINET_CUDA_LAUNCH_CHECK();
     std::vector<double> h_res_sq(static_cast<std::size_t>(K), 0.0);
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_res_sq.data(), d_res_sq,
                                         static_cast<std::size_t>(K) * sizeof(double),
@@ -1069,11 +1053,29 @@ inline MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_w, res.weights.data(),
                                       static_cast<std::size_t>(K) * sizeof(double),
                                       cudaMemcpyHostToDevice, ctx.stream()));
+  ctx.synchronize();
   const unsigned int m_blk = static_cast<unsigned int>((M + kBlockThreads - 1) / kBlockThreads);
   ms_sr_combine_c_kernel<<<m_blk, kBlockThreads, 0, ctx.stream()>>>(
       d_C_mk, d_w, M, K, d_c_star_out, out_stride);
+  FERMINET_CUDA_LAUNCH_CHECK();
   return res;
 }
+
+MsSrSolveResult run_ms_sr_eigenspace_f64(CudaContext& ctx,
+                                         const double* d_V_f64,
+                                         const double* d_sigma_f64,
+                                         const std::vector<double>& h_sigma_clamped,
+                                         const double* d_rhs_f64,
+                                         std::size_t M,
+                                         double lambda_fallback,
+                                         const ferminet::opt::RobustOptConfig& rcfg,
+                                         double* d_c_star_out,
+                                         std::size_t out_stride) {
+  return run_ms_sr_eigenspace_f64_impl(ctx, d_V_f64, d_sigma_f64, h_sigma_clamped, d_rhs_f64, M,
+                                       lambda_fallback, rcfg, d_c_star_out, out_stride);
+}
+
+#endif  // FERMINET_OPT_DEFINE_ROBUST_KERNELS
 
 // -----------------------------------------------------------------------------
 // CUDA Kernels: FS-SGLD Merged Lift & Noise Injection (Zero Momentum Leakage)
@@ -1134,26 +1136,15 @@ __global__ void col_dots_1to3_kernel(ConstDeviceMatrixView<T> A,
 
 /// Exact `O(B)` Fubini-Study squared norm of SPRING Langevin noise:
 /// `||O_bar * xi_t||_2^2 = ||(z - lambda * c_noise) - lambda * alpha_noise * u_re||_2^2`.
-__global__ void spring_noise_obar_norm_f64_kernel(const double* z_f64,
-                                                  const double* c_noise_f64,
-                                                  const double* sol_gauge_2col,
-                                                  std::size_t B,
-                                                  double lambda_eff,
-                                                  bool use_gauge,
-                                                  double neg_lam_alpha_noise,
-                                                  double* norm_sq_out) {
-  __shared__ double smem[8];
-  double loc = 0.0;
-  for (std::size_t i = threadIdx.x; i < B; i += blockDim.x) {
-    double v = z_f64[i] - lambda_eff * c_noise_f64[i];
-    if (use_gauge && sol_gauge_2col != nullptr) {
-      v = fma(neg_lam_alpha_noise, sol_gauge_2col[2 * i + 1], v);
-    }
-    loc = fma(v, v, loc);
-  }
-  const double tot = block_sum_f64(loc, smem);
-  if (threadIdx.x == 0) *norm_sq_out = tot;
-}
+void launch_spring_noise_obar_norm_f64(CudaContext& ctx,
+                                       const double* z_f64,
+                                       const double* c_noise_f64,
+                                       const double* sol_gauge_2col,
+                                       std::size_t B,
+                                       double lambda_eff,
+                                       bool use_gauge,
+                                       double neg_lam_alpha_noise,
+                                       double* norm_sq_out);
 
 /// Assemble `xi_t = D^{-1/2} * ot_noise` in SPRING.
 template <typename T>
@@ -1292,6 +1283,8 @@ __global__ void ekspring_mat_row_dot_1vec_kernel(ConstDeviceMatrixView<T> A_r,
   if (threadIdx.x == 0) out_r_f64[m] = tot;
 }
 
+#ifdef FERMINET_OPT_DEFINE_ROBUST_KERNELS
+
 /// Helper copying `G_f64` to `G_chol_f64` while adding `lambda_diag` on the diagonal.
 __global__ void copy_add_diag_f64_kernel(const double* G_f64,
                                          double* G_chol_f64,
@@ -1329,6 +1322,266 @@ __global__ void sub_vec_f64_kernel(const double* a, const double* b, std::size_t
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) out[i] = a[i] - b[i];
 }
+
+void launch_copy_add_diag_f64(CudaContext& ctx,
+                              const double* G_f64,
+                              double* G_chol_f64,
+                              std::size_t M,
+                              double lambda_diag) {
+  if (M == 0) return;
+  const unsigned int blk = static_cast<unsigned int>((M * M + kBlockThreads - 1) / kBlockThreads);
+  copy_add_diag_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
+      G_f64, G_chol_f64, M, lambda_diag);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_extract_strided_f64(CudaContext& ctx,
+                                const double* src,
+                                std::size_t M,
+                                std::size_t stride,
+                                std::size_t col,
+                                double* dst) {
+  if (M == 0) return;
+  const unsigned int blk = static_cast<unsigned int>((M + kBlockThreads - 1) / kBlockThreads);
+  extract_strided_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(src, M, stride, col, dst);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_scatter_strided_f64(CudaContext& ctx,
+                                const double* src,
+                                std::size_t M,
+                                std::size_t stride,
+                                std::size_t col,
+                                double* dst) {
+  if (M == 0) return;
+  const unsigned int blk = static_cast<unsigned int>((M + kBlockThreads - 1) / kBlockThreads);
+  scatter_strided_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(src, M, stride, col, dst);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_sub_vec_f64(CudaContext& ctx,
+                        const double* a,
+                        const double* b,
+                        std::size_t n,
+                        double* out) {
+  if (n == 0) return;
+  const unsigned int blk = static_cast<unsigned int>((n + kBlockThreads - 1) / kBlockThreads);
+  sub_vec_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(a, b, n, out);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+__global__ void ps_clip_scale_gram_f64_kernel(double* G_f64,
+                                              const double* q,
+                                              std::size_t M) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= M * M) return;
+  const std::size_t r = idx / M;
+  const std::size_t c = idx % M;
+  G_f64[idx] *= q[r] * q[c];
+}
+
+__global__ void ps_clip_recenter_gram_f64_kernel(double* G_f64,
+                                                 double* G_chol_f64,
+                                                 const double* u,
+                                                 const double* gqu,
+                                                 const double* utgqu_ptr,
+                                                 std::size_t M,
+                                                 double lambda_diag) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= M * M) return;
+  const std::size_t r = idx / M;
+  const std::size_t c = idx % M;
+  const double ur = u[r];
+  const double uc = u[c];
+  const double utgqu = *utgqu_ptr;
+  const double val = G_f64[idx] - ur * gqu[c] - gqu[r] * uc + utgqu * ur * uc;
+  G_f64[idx] = val;
+  if (G_chol_f64 != nullptr) {
+    G_chol_f64[idx] = (r == c) ? (val + lambda_diag) : val;
+  }
+}
+
+__global__ void ps_clip_scale_gram_complex_f64_kernel(double* G_f64,
+                                                      const double* q,
+                                                      std::size_t B) {
+  const std::size_t M = 2 * B;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= M * M) return;
+  const std::size_t r = idx / M;
+  const std::size_t c = idx % M;
+  const std::size_t rb = (r < B) ? r : (r - B);
+  const std::size_t cb = (c < B) ? c : (c - B);
+  G_f64[idx] *= q[rb] * q[cb];
+}
+
+__global__ void ps_clip_build_u_complex_f64_kernel(const double* u,
+                                                   std::size_t B,
+                                                   double* U_m2) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t M = 2 * B;
+  if (i >= M) return;
+  if (i < B) {
+    U_m2[2 * i + 0] = u[i];
+    U_m2[2 * i + 1] = 0.0;
+  } else {
+    U_m2[2 * i + 0] = 0.0;
+    U_m2[2 * i + 1] = u[i - B];
+  }
+}
+
+__global__ void ps_clip_recenter_gram_complex_f64_kernel(double* G_f64,
+                                                         double* G_chol_f64,
+                                                         const double* u,
+                                                         const double* GU_m2,
+                                                         const double* UtGU_22,
+                                                         std::size_t B,
+                                                         double lambda_diag) {
+  const std::size_t M = 2 * B;
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= M * M) return;
+  const std::size_t r = idx / M;
+  const std::size_t c = idx % M;
+  const std::size_t a = (r < B) ? 0 : 1;
+  const std::size_t b = (c < B) ? 0 : 1;
+  const double ur = u[r - a * B];
+  const double uc = u[c - b * B];
+  const double val = G_f64[idx] - ur * GU_m2[2 * c + a] - GU_m2[2 * r + b] * uc +
+                     ur * uc * UtGU_22[2 * a + b];
+  G_f64[idx] = val;
+  if (G_chol_f64 != nullptr) {
+    G_chol_f64[idx] = (r == c) ? (val + lambda_diag) : val;
+  }
+}
+
+__global__ void ps_clip_pack_wshift_complex_f64_kernel(const double* w_shift,
+                                                       std::size_t B,
+                                                       double* w_re_2b,
+                                                       double* w_im_2b) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t M = 2 * B;
+  if (i >= M) return;
+  if (i < B) {
+    w_re_2b[i] = w_shift[i];
+    w_im_2b[i] = 0.0;
+  } else {
+    w_re_2b[i] = 0.0;
+    w_im_2b[i] = w_shift[i - B];
+  }
+}
+
+__global__ void spring_noise_obar_norm_f64_kernel(const double* z_f64,
+                                                  const double* c_noise_f64,
+                                                  const double* sol_gauge_2col,
+                                                  std::size_t B,
+                                                  double lambda_eff,
+                                                  bool use_gauge,
+                                                  double neg_lam_alpha_noise,
+                                                  double* norm_sq_out) {
+  __shared__ double smem[8];
+  double loc = 0.0;
+  for (std::size_t i = threadIdx.x; i < B; i += blockDim.x) {
+    double v = z_f64[i] - lambda_eff * c_noise_f64[i];
+    if (use_gauge && sol_gauge_2col != nullptr) {
+      v = fma(neg_lam_alpha_noise, sol_gauge_2col[2 * i + 1], v);
+    }
+    loc = fma(v, v, loc);
+  }
+  const double tot = block_sum_f64(loc, smem);
+  if (threadIdx.x == 0) *norm_sq_out = tot;
+}
+
+void launch_ps_clip_scale_gram_f64(CudaContext& ctx,
+                                   double* G_f64,
+                                   const double* q,
+                                   std::size_t M) {
+  if (M == 0) return;
+  const unsigned int blk = static_cast<unsigned int>((M * M + kBlockThreads - 1) / kBlockThreads);
+  ps_clip_scale_gram_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(G_f64, q, M);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_ps_clip_recenter_gram_f64(CudaContext& ctx,
+                                      double* G_f64,
+                                      double* G_chol_f64,
+                                      const double* u,
+                                      const double* gqu,
+                                      const double* utgqu_ptr,
+                                      std::size_t M,
+                                      double lambda_diag) {
+  if (M == 0) return;
+  const unsigned int blk = static_cast<unsigned int>((M * M + kBlockThreads - 1) / kBlockThreads);
+  ps_clip_recenter_gram_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
+      G_f64, G_chol_f64, u, gqu, utgqu_ptr, M, lambda_diag);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_ps_clip_scale_gram_complex_f64(CudaContext& ctx,
+                                           double* G_f64,
+                                           const double* q,
+                                           std::size_t B) {
+  if (B == 0) return;
+  const std::size_t M = 2 * B;
+  const unsigned int blk = static_cast<unsigned int>((M * M + kBlockThreads - 1) / kBlockThreads);
+  ps_clip_scale_gram_complex_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(G_f64, q, B);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_ps_clip_build_u_complex_f64(CudaContext& ctx,
+                                        const double* u,
+                                        std::size_t B,
+                                        double* U_m2) {
+  if (B == 0) return;
+  const std::size_t M = 2 * B;
+  const unsigned int blk = static_cast<unsigned int>((M + kBlockThreads - 1) / kBlockThreads);
+  ps_clip_build_u_complex_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(u, B, U_m2);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_ps_clip_recenter_gram_complex_f64(CudaContext& ctx,
+                                              double* G_f64,
+                                              double* G_chol_f64,
+                                              const double* u,
+                                              const double* GU_m2,
+                                              const double* UtGU_22,
+                                              std::size_t B,
+                                              double lambda_diag) {
+  if (B == 0) return;
+  const std::size_t M = 2 * B;
+  const unsigned int blk = static_cast<unsigned int>((M * M + kBlockThreads - 1) / kBlockThreads);
+  ps_clip_recenter_gram_complex_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
+      G_f64, G_chol_f64, u, GU_m2, UtGU_22, B, lambda_diag);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_ps_clip_pack_wshift_complex_f64(CudaContext& ctx,
+                                            const double* w_shift,
+                                            std::size_t B,
+                                            double* w_re_2b,
+                                            double* w_im_2b) {
+  if (B == 0) return;
+  const std::size_t M = 2 * B;
+  const unsigned int blk = static_cast<unsigned int>((M + kBlockThreads - 1) / kBlockThreads);
+  ps_clip_pack_wshift_complex_f64_kernel<<<blk, kBlockThreads, 0, ctx.stream()>>>(
+      w_shift, B, w_re_2b, w_im_2b);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+void launch_spring_noise_obar_norm_f64(CudaContext& ctx,
+                                       const double* z_f64,
+                                       const double* c_noise_f64,
+                                       const double* sol_gauge_2col,
+                                       std::size_t B,
+                                       double lambda_eff,
+                                       bool use_gauge,
+                                       double neg_lam_alpha_noise,
+                                       double* norm_sq_out) {
+  spring_noise_obar_norm_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+      z_f64, c_noise_f64, sol_gauge_2col, B, lambda_eff, use_gauge, neg_lam_alpha_noise,
+      norm_sq_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
+}
+
+#endif  // FERMINET_OPT_DEFINE_ROBUST_KERNELS
 
 /// Compute 3 FP64 dot products on length-`n` vectors (`<a, b>`, `||a||^2`, `||b||^2`) in 1 block!
 template <typename TA, typename TB>

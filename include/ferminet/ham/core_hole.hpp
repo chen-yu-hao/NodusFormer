@@ -74,10 +74,10 @@ struct CoreOrbitalSpec {
   void validate(bool check_norm = false) const;
 
   /// Evaluate `\chi(r)` at a single 3D point `r[0..2]` (Bohr).
-  double eval_point(const double r[3]) const noexcept;
+  double eval_point(const double r[3]) const;
 
   /// Evaluate `\chi(r_n)` across `N_pts = pts_n_x_3.rows()` points (`cols == 3`).
-  void eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const noexcept;
+  void eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const;
 
   /// Smallest Gaussian exponent among shells with significant weight (`> rel_threshold * max|c|`).
   double min_exponent(double rel_threshold = 1e-3) const noexcept;

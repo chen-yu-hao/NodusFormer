@@ -8,7 +8,9 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -755,6 +757,157 @@ void test_zora_so_bp_so_2e_so_ecp_and_trainer() {
   }
 }
 
+void test_p05b_and_noexcept_guards() {
+  std::printf("=== 5. Testing P0.5b Relativistic Bounds/Casts & P1.2c noexcept Contracts ===\n");
+  Arena arena(16ULL << 20);
+
+  // P1.2c: ZoraEvaluator 5 allocating methods must not be noexcept
+  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_model_potential_and_grad(
+                    ConstMatrixView{}, nullptr, nullptr)),
+                "ZoraEvaluator::eval_model_potential_and_grad must not be noexcept");
+  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_k_and_grad(
+                    ConstMatrixView{}, nullptr, nullptr)),
+                "ZoraEvaluator::eval_k_and_grad must not be noexcept");
+  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_metric_chol_and_u(
+                    ConstMatrixView{}, nullptr, nullptr)),
+                "ZoraEvaluator::eval_metric_chol_and_u must not be noexcept");
+  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_spin_orbit_field(
+                    ConstMatrixView{}, nullptr)),
+                "ZoraEvaluator::eval_spin_orbit_field must not be noexcept");
+  static_assert(!noexcept(std::declval<const ham::ZoraEvaluator&>().eval_scaled_zora_d_ibp(
+                    ConstMatrixView{}, nullptr, nullptr)),
+                "ZoraEvaluator::eval_scaled_zora_d_ibp must not be noexcept");
+
+  // P0.5b (1): SOECPEvaluator l_max >= kMaxSoEcpL (16) must throw std::invalid_argument,
+  // while l_max = 15 succeeds cleanly.
+  {
+    SystemSpec sys;
+    sys.atoms = {Atom("H", 1.0, {0.0, 0.0, 0.0})};
+    sys.nspins = {1, 0};
+
+    ham::SOECPAtomSpec bad_ecp;
+    bad_ecp.symbol = "H";
+    bad_ecp.l_max = ham::kMaxSoEcpL;
+    bad_ecp.terms.push_back(ham::SOECPPrimitive{ham::kMaxSoEcpL, false, 2, 1.0, 0.5});
+
+    bool threw_lmax = false;
+    try {
+      ham::SOECPEvaluator ev(sys, {&bad_ecp});
+    } catch (const std::invalid_argument&) {
+      threw_lmax = true;
+    }
+    CHECK_TRUE(threw_lmax);
+
+    ham::SOECPAtomSpec ok_ecp;
+    ok_ecp.symbol = "H";
+    ok_ecp.l_max = ham::kMaxSoEcpL - 1;
+    ok_ecp.terms.push_back(ham::SOECPPrimitive{ham::kMaxSoEcpL - 1, false, 2, 1.0, 0.5});
+    ham::SOECPEvaluator ev_ok(sys, {&ok_ecp});
+    CHECK_TRUE(ev_ok.active());
+  }
+
+  // P0.5b (2): NuclearSingularityWavefunction rejects wrong SingleElectronState subclass
+  {
+    SystemSpec he_sys;
+    he_sys.atoms = {Atom("He", 2.0, {0.0, 0.0, 0.0})};
+    he_sys.nspins = {1, 1};
+    net::FermiNetConfig fcfg;
+    fcfg.hidden_dims = {{8, 4}};
+    fcfg.determinants = 1;
+    auto base_wf = std::make_shared<net::FermiNetWavefunction>(he_sys, fcfg, 11ULL);
+    auto sing_spec = ham::NuclearSingularitySpec::build(he_sys);
+    ham::NuclearSingularityWavefunction sing_wf(base_wf, sing_spec);
+
+    class ForeignSingleElectronState final : public SingleElectronState {};
+    ForeignSingleElectronState bad_state;
+    const double pos[3] = {0.1, 0.2, 0.3};
+    bool threw_ratio = false;
+    try {
+      (void)sing_wf.ratio_single_electron(bad_state, 0, pos, arena);
+    } catch (const std::invalid_argument&) {
+      threw_ratio = true;
+    }
+    bool threw_accept = false;
+    try {
+      sing_wf.accept_single_electron(bad_state, 0, pos, arena);
+    } catch (const std::invalid_argument&) {
+      threw_accept = true;
+    }
+    CHECK_TRUE(threw_ratio && threw_accept);
+  }
+
+  // P0.5b (3): marginal_spin_max_electrons > 20 throws in ZoraEvaluator and SOECPEvaluator
+  {
+    SystemSpec sys;
+    sys.atoms = {Atom("He", 2.0, {0.0, 0.0, 0.0})};
+    sys.nspins = {1, 1};
+    ham::ZoraOptions zopts;
+    zopts.marginalize_spins = true;
+    zopts.marginal_spin_max_electrons = ham::kMaxMarginalSpinElectrons + 1;
+    bool threw_zora = false;
+    try {
+      ham::ZoraEvaluator ze(sys, zopts);
+    } catch (const std::invalid_argument&) {
+      threw_zora = true;
+    }
+    ham::SOECPOptions sopts;
+    sopts.marginalize_spins = true;
+    sopts.marginal_spin_max_electrons = ham::kMaxMarginalSpinElectrons + 1;
+    bool threw_soecp = false;
+    try {
+      ham::SOECPEvaluator se(sys, {}, sopts);
+    } catch (const std::invalid_argument&) {
+      threw_soecp = true;
+    }
+    CHECK_TRUE(threw_zora && threw_soecp);
+  }
+
+  // P0.5b (4): ne > 32 (ne == 34) ZORA-SO & SO-ECP run cleanly without stack OOB under ASan/UBSan
+  {
+    SystemSpec big_sys;
+    big_sys.atoms = {Atom("Ar", 18.0, {-2.0, 0.0, 0.0}), Atom("S", 16.0, {2.0, 0.0, 0.0})};
+    big_sys.nspins = {17, 17};
+    const std::size_t ne = big_sys.num_electrons();
+
+    net::SpinorConfig scfg;
+    scfg.backbone = "psiformer";
+    scfg.determinants = 1;
+    scfg.num_layers = 1;
+    scfg.num_heads = 1;
+    scfg.heads_dim = 4;
+    scfg.mlp_hidden_dims = {8};
+    scfg.jastrow = net::JastrowKind::kSimpleEE;
+    net::SpinorWavefunction wf(big_sys, scfg, 77ULL);
+
+    Tensor<double> R({ne, 3});
+    PCG64 rng(99ULL);
+    rng.fill_normal(R.data(), R.size(), 0.0, 1.0);
+
+    ham::ZoraOptions zopts;
+    zopts.potential = ham::ZoraPotentialKind::kNuclear;
+    zopts.spin_orbit = true;
+    zopts.marginalize_spins = false;
+    ham::ZoraEvaluator zora(big_sys, zopts);
+    const auto ez = ham::eval_zora_so_walker_energy(wf, zora, R.matrix_view(), nullptr, 0.0, arena);
+    CHECK_TRUE(std::isfinite(ez.real()) && std::isfinite(ez.imag()));
+
+    ham::SOECPAtomSpec ecp;
+    ecp.symbol = "Ar";
+    ecp.l_max = 1;
+    ecp.terms = {ham::SOECPPrimitive{0, false, 2, 1.0, 0.2},
+                 ham::SOECPPrimitive{1, true, 2, 1.0, 0.1}};
+    ham::SOECPOptions sopts;
+    sopts.quad_points = 6;
+    sopts.random_rotation = false;
+    sopts.marginalize_spins = false;
+    ham::SOECPEvaluator soecp(big_sys, {&ecp, nullptr}, sopts);
+    const auto ev_nl = soecp.eval_nonlocal(wf, R.matrix_view(), nullptr, rng, arena);
+    CHECK_TRUE(std::isfinite(ev_nl.real()) && std::isfinite(ev_nl.imag()));
+  }
+
+  std::printf("  [PASS] Relativistic P0.5b bounds/casts & P1.2c contracts\n");
+}
+
 }  // namespace
 
 int main() {
@@ -766,6 +919,7 @@ int main() {
   test_scalar_zora_singularity_and_jastrow();
   test_spinor_jet_vjp_and_symmetries();
   test_zora_so_bp_so_2e_so_ecp_and_trainer();
+  test_p05b_and_noexcept_guards();
 
   if (g_failures == 0) {
     std::printf("==========================================================================\n");

@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "ferminet/core/rng.hpp"
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/ham_vmc.hpp"
@@ -19,16 +20,8 @@
 #include "ferminet/cuda/symmetry.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
 
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_EXCITED_UNDEF_EXT 1
-#define __extension__
-#endif
 #include "ferminet/net/symmetry.hpp"
 #include "ferminet/vmc/anchors.hpp"
-#ifdef FERMINET_CUDA_EXCITED_UNDEF_EXT
-#undef __extension__
-#undef FERMINET_CUDA_EXCITED_UNDEF_EXT
-#endif
 
 namespace ferminet::cuda {
 

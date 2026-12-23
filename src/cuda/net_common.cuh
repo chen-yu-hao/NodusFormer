@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "ferminet/core/rng.hpp"
 #include "ferminet/cuda/blas.hpp"
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/kernels.hpp"
@@ -12,15 +13,7 @@
 #include "ferminet/net/envelopes.hpp"
 #include "ferminet/net/features.hpp"
 #include "ferminet/net/jastrow.hpp"
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_SCOPED_EMPTY_EXTENSION_COMMON 1
-#define __extension__
-#endif
 #include "ferminet/net/orbital_det.hpp"
-#ifdef FERMINET_CUDA_SCOPED_EMPTY_EXTENSION_COMMON
-#undef __extension__
-#undef FERMINET_CUDA_SCOPED_EMPTY_EXTENSION_COMMON
-#endif
 
 namespace ferminet::cuda::detail {
 
@@ -36,9 +29,11 @@ struct GpuFeatureParams {
   int d2_in = 0;
   double inv_lattice[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
   double metric[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
-  double z_scale[64]{};
+  const double* d_z_scale = nullptr;
+  int z_scale_len = 0;
 
-  static GpuFeatureParams from_spec(const net::FeatureLayerSpec& s) noexcept {
+  static GpuFeatureParams from_spec(const net::FeatureLayerSpec& s,
+                                    const double* d_z_scale_ptr = nullptr) noexcept {
     GpuFeatureParams p;
     p.kind = (s.cfg.kind == net::FeatureLayerKind::kPbc) ? 1 : 0;
     p.rescale_inputs = s.cfg.rescale_inputs ? 1 : 0;
@@ -52,10 +47,8 @@ struct GpuFeatureParams {
       p.inv_lattice[i] = s.inv_lattice[static_cast<std::size_t>(i)];
       p.metric[i] = s.metric[static_cast<std::size_t>(i)];
     }
-    for (int i = 0; i < 64; ++i) {
-      p.z_scale[i] =
-          (static_cast<std::size_t>(i) < s.z_scale.size()) ? s.z_scale[static_cast<std::size_t>(i)] : 1.0;
-    }
+    p.d_z_scale = d_z_scale_ptr;
+    p.z_scale_len = (d_z_scale_ptr != nullptr) ? static_cast<int>(s.z_scale.size()) : 0;
     return p;
   }
 };

@@ -1,14 +1,6 @@
 #include "ferminet/cuda/core_hole.hpp"
 
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_CH_CU_UNDEF_EXT 1
-#define __extension__
-#endif
 #include "../ham/tables_internal.hpp"
-#if defined(FERMINET_CUDA_CH_CU_UNDEF_EXT)
-#undef __extension__
-#undef FERMINET_CUDA_CH_CU_UNDEF_EXT
-#endif
 
 #include <cuda_runtime.h>
 
@@ -1042,6 +1034,7 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
       impl_->n_shells, impl_->d_shells.data(), impl_->d_exps.data(),
       impl_->d_norm_coeffs.data(), impl_->d_c2s_pool.data(), impl_->d_chi_coeffs.data(),
       base_seed, step, d_R_b_x_d, d_eval_eidx, d_eval_eweight, d_max_excl);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // 2. Chunk walkers so `bc * pts_per_w <= max_quad_batch_` — ZERO host sync between chunks!
   const bool use_se = static_cast<bool>(se_fn);
@@ -1071,6 +1064,7 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
         impl_->d_norm_coeffs.data(), impl_->d_c2s_pool.data(), impl_->d_chi_coeffs.data(),
         d_R_b_x_d, d_eval_eidx, d_fixed_so3_rotations_f64, base_seed, step,
         d_R_disp, d_move_pos_3, d_move_group, d_point_wchi);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // Batched wavefunction forward evaluation across all displaced walkers in this chunk:
     if (use_se) {
@@ -1082,6 +1076,7 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
       core_hole_build_se_groups_kernel<<<g_blocks, kThreads, 0, ctx.stream()>>>(
           b0, bc, impl_->n_eval_e, impl_->n_pts, d_eval_eidx,
           d_group_walker, d_group_elec, d_group_q_offsets);
+      FERMINET_CUDA_LAUNCH_CHECK();
       se_fn(ctx, bc, d_R_b_x_d + b0 * D, num_groups, chunk_evals,
             d_group_walker, d_group_elec, d_group_q_offsets, d_move_group,
             d_move_pos_3, d_num_sign, d_num_log_abs);
@@ -1096,6 +1091,7 @@ void GpuCoreHoleProjector<T>::eval_batch(CudaContext& ctx,
         den_s_ptr, den_la_ptr, d_num_sign, d_num_log_abs,
         d_eval_eweight, d_point_wchi,
         d_n_local_f64_out, d_n_local_t_out, d_add_to_energy);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1116,6 +1112,7 @@ ham::CoreHoleBatchSummary GpuCoreHoleProjector<T>::summarize_batch_device(
   double* d_out5 = ctx.arena().alloc<double>(5);
   core_hole_reduce_summary_kernel<T><<<1, 256, 0, ctx.stream()>>>(
       batch_size, d_e_h, d_n_chi_f64, d_max_excl_f64, d_out5);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double* h_out5 = ctx.staging_ptr<double>(5);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(

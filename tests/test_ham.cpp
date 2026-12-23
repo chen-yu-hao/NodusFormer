@@ -11,8 +11,10 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "ferminet/core/arena.hpp"
@@ -21,6 +23,7 @@
 #include "ferminet/core/parallel.hpp"
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
+#include "ferminet/ham/core_hole.hpp"
 #include "ferminet/ham/density.hpp"
 #include "ferminet/ham/ecp.hpp"
 #include "ferminet/ham/elements.hpp"
@@ -1985,10 +1988,253 @@ void test_multistate_observables_and_rdm() {
     }
     Tensor<double> rho_sp2;
     dm_sp2.eval_one_rdm_batch(sp2_wf, walkers_sp2.matrix_view(), diag_st, rho_sp2);
-    // Note: in `density.py` line 297, for `nspins[1] == 0`, `len(idx) == 1`, factor is `nspins[0] * 2 = 4`,
-    // and occupied sum_{a=0}^{1} phi_a(r_0)^2 / p_HF(r_0) == nspins[0] = 2 -> occ_tr = 4 * 2 = 8.0!
+    // For `nspins = {2, 0}` (`n_beta == 0`), `chan_mult = 1.0`, so `weight = n_alpha / p_HF(r_0)`:
+    // sum_{a=0}^{1} phi_a(r_0)^2 / p_HF(r_0) == n_alpha = 2 -> occ_tr = 2 * 2 = 4.0 (NOT 8.0!).
     double occ_tr = rho_sp2(0, 0, 0) + rho_sp2(0, 1, 1);
-    CHECK_CLOSE(occ_tr, 8.0, 1e-13, "1-RDM exact r'=r_1 trace identity");
+    CHECK_CLOSE(occ_tr, 4.0, 1e-13, "1-RDM exact r'=r_1 trace identity (spin-polarized)");
+
+    // P0.6b regression: nspins = {1, 0} -> rho(0, 0, 0) == 1.0 identically, and nspins = {3, 0} -> trace 3.0 (not 6.0)
+    {
+      SystemSpec sp1_sys;
+      sp1_sys.nspins = {1, 0};
+      sp1_sys.atoms = {make_atom("H", 0.0, 0.0, 0.0)};
+      ScfSpec sp1_scf;
+      sp1_scf.system = sp1_sys;
+      sp1_scf.basis = AOBasis::sto3g(sp1_sys);  // 1 AO
+      sp1_scf.restricted = false;
+      sp1_scf.mo_coeff_alpha.resize({1, 1});
+      sp1_scf.mo_coeff_alpha(0, 0) = 1.0;
+      ScfWavefunction sp1_wf(sp1_scf);
+      DensityMatrixEvaluator dm_sp1(sp1_scf);
+
+      Tensor<double> w1({8, 3});
+      rng.fill_normal(w1.data(), w1.size(), 0.0, 0.6);
+      DensityState st1 = dm_sp1.init_state(w1.matrix_view(), 1234ULL, 10, 5, 10);
+      Tensor<double> rho_sp1;
+      dm_sp1.eval_one_rdm_batch(sp1_wf, w1.matrix_view(), st1, rho_sp1);
+      CHECK_TRUE(rho_sp1.dim(0) == 1 && rho_sp1.dim(1) == 1 && rho_sp1.dim(2) == 1);
+      CHECK_CLOSE(rho_sp1(0, 0, 0), 1.0, 1e-13, "P0.6b nspins={1,0} 1-RDM trace == 1.0");
+
+      // nspins = {3, 0}: 3 well-separated H atoms with orthonormal 1s MOs (exact trace = 3.0, not 6.0)
+      SystemSpec sp3_sys;
+      sp3_sys.nspins = {3, 0};
+      sp3_sys.atoms = {
+          make_atom("H", -10.0, 0.0, 0.0),
+          make_atom("H", 0.0, 0.0, 0.0),
+          make_atom("H", 10.0, 0.0, 0.0),
+      };
+      ScfSpec sp3_scf;
+      sp3_scf.system = sp3_sys;
+      sp3_scf.basis = AOBasis::sto3g(sp3_sys);  // 3 AOs
+      sp3_scf.restricted = false;
+      sp3_scf.mo_coeff_alpha.resize({3, 3}, true);
+      for (std::size_t i = 0; i < 3; ++i) sp3_scf.mo_coeff_alpha(i, i) = 1.0;
+      ScfWavefunction sp3_wf(sp3_scf);
+      DensityMatrixEvaluator dm_sp3(sp3_scf);
+
+      Tensor<double> w3({16, 9});
+      for (std::size_t w = 0; w < 16; ++w) {
+        for (std::size_t e = 0; e < 3; ++e) {
+          w3(w, 3 * e + 0) = sp3_sys.atoms[e].coords[0] + 0.25 * rng.normal();
+          w3(w, 3 * e + 1) = 0.25 * rng.normal();
+          w3(w, 3 * e + 2) = 0.25 * rng.normal();
+        }
+      }
+      DensityState diag3;
+      diag3.positions.resize({16, 3});
+      diag3.probabilities.resize(16);
+      for (std::size_t w = 0; w < 16; ++w) {
+        std::memcpy(diag3.positions.matrix_view().row_ptr(w), w3.matrix_view().row_ptr(w),
+                    3 * sizeof(double));
+        diag3.probabilities[w] =
+            dm_sp3.eval_hf_prob(diag3.positions.matrix_view().row_ptr(w), arena);
+      }
+      Tensor<double> rho_sp3;
+      dm_sp3.eval_one_rdm_batch(sp3_wf, w3.matrix_view(), diag3, rho_sp3);
+      const double tr3 = rho_sp3(0, 0, 0) + rho_sp3(0, 1, 1) + rho_sp3(0, 2, 2);
+      CHECK_CLOSE(tr3, 9.0, 1e-12, "P0.6b nspins={3,0} exact r'=r_0 trace == 9.0 (not 18.0)");
+
+      // P0.6b beta-only regression: nspins = {0, 2} for both restricted=true and restricted=false (mo_coeff_beta only)
+      for (bool is_restricted : {true, false}) {
+        SystemSpec b2_sys;
+        b2_sys.nspins = {0, 2};
+        b2_sys.atoms = {
+            make_atom("H", -20.0, 0.0, 0.0),
+            make_atom("H", 20.0, 0.0, 0.0),
+        };
+        ScfSpec b2_scf;
+        b2_scf.system = b2_sys;
+        b2_scf.basis = AOBasis::sto3g(b2_sys);  // 2 AOs
+        b2_scf.restricted = is_restricted;
+        if (is_restricted) {
+          b2_scf.mo_coeff_alpha.resize({2, 2}, true);
+          b2_scf.mo_coeff_alpha(0, 0) = 1.0;
+          b2_scf.mo_coeff_alpha(1, 1) = 1.0;
+        } else {
+          // Empty alpha MOs ([2, 0]), beta MOs only ([2, 2])
+          b2_scf.mo_coeff_alpha.resize({2, 0}, true);
+          b2_scf.mo_coeff_beta.resize({2, 2}, true);
+          b2_scf.mo_coeff_beta(0, 0) = 1.0;
+          b2_scf.mo_coeff_beta(1, 1) = 1.0;
+        }
+        ScfWavefunction b2_wf(b2_scf);
+        DensityMatrixEvaluator dm_b2(b2_scf);
+        CHECK_TRUE(dm_b2.num_spin_channels() == 1);
+        CHECK_TRUE(dm_b2.num_mo_alpha() == 2);
+
+        // Exact trace == 2.0 check using 2 walkers at (-20,0,0),(20,0,0) with r' at atom 0 and atom 1
+        Tensor<double> wb2({2, 6}, true);
+        wb2(0, 0) = -20.1; wb2(0, 1) = 0.05; wb2(0, 2) = -0.04;
+        wb2(0, 3) =  20.1; wb2(0, 4) = -0.05; wb2(0, 5) = 0.04;
+        wb2(1, 0) = -20.1; wb2(1, 1) = 0.05; wb2(1, 2) = -0.04;
+        wb2(1, 3) =  20.1; wb2(1, 4) = -0.05; wb2(1, 5) = 0.04;
+
+        DensityState st_b2;
+        st_b2.positions.resize({2, 3}, true);
+        st_b2.probabilities.resize(2);
+        st_b2.positions(0, 0) = -20.1; st_b2.positions(0, 1) = 0.05; st_b2.positions(0, 2) = -0.04;
+        st_b2.positions(1, 0) =  20.1; st_b2.positions(1, 1) = -0.05; st_b2.positions(1, 2) = 0.04;
+        for (std::size_t w = 0; w < 2; ++w) {
+          const double p = dm_b2.eval_hf_prob(st_b2.positions.matrix_view().row_ptr(w), arena);
+          CHECK_TRUE(p > 1e-6 && std::isfinite(p));
+          st_b2.probabilities[w] = p;
+        }
+        Tensor<double> rho_b2;
+        dm_b2.eval_one_rdm_batch(b2_wf, wb2.matrix_view(), st_b2, rho_b2);
+        CHECK_TRUE(rho_b2.dim(0) == 1 && rho_b2.dim(1) == 2 && rho_b2.dim(2) == 2);
+        const double tr_b2 = rho_b2(0, 0, 0) + rho_b2(0, 1, 1);
+        CHECK_CLOSE(tr_b2, 2.0, 1e-12,
+                    is_restricted ? "P0.6b nspins={0,2} restricted trace == 2.0"
+                                  : "P0.6b nspins={0,2} beta-only trace == 2.0");
+
+        // Also verify RWMH init_state + eval_one_rdm_batch runs without 1e-300 clamp blowup
+        Tensor<double> wb2_mc({16, 6}, true);
+        for (std::size_t w = 0; w < 16; ++w) {
+          wb2_mc(w, 0) = -20.0 + 0.3 * rng.normal();
+          wb2_mc(w, 1) = 0.3 * rng.normal();
+          wb2_mc(w, 2) = 0.3 * rng.normal();
+          wb2_mc(w, 3) = 20.0 + 0.3 * rng.normal();
+          wb2_mc(w, 4) = 0.3 * rng.normal();
+          wb2_mc(w, 5) = 0.3 * rng.normal();
+        }
+        DensityState st_mc = dm_b2.init_state(wb2_mc.matrix_view(), 555ULL, 10, 5, 10);
+        for (double p : st_mc.probabilities) {
+          CHECK_TRUE(p > 1e-20 && std::isfinite(p));
+        }
+        Tensor<double> rho_mc;
+        dm_b2.eval_one_rdm_batch(b2_wf, wb2_mc.matrix_view(), st_mc, rho_mc);
+        for (std::size_t k = 0; k < rho_mc.size(); ++k) {
+          CHECK_TRUE(std::isfinite(rho_mc.data()[k]) && std::abs(rho_mc.data()[k]) < 1e3);
+        }
+      }
+
+      // Challenger 3: GenECP noexcept removal checks
+      static_assert(!noexcept(is_builtin_gen_ecp_element(std::declval<const std::string&>())),
+                    "is_builtin_gen_ecp_element must not be noexcept");
+      static_assert(!noexcept(is_builtin_gen_ecp_preset(std::declval<const std::string&>())),
+                    "is_builtin_gen_ecp_preset must not be noexcept");
+    }
+
+    // P0.6a regression: complex Wavefunction (is_complex() == true) eval_s2_matrix & eval_dipole_matrix
+    {
+      class ComplexTwoStateMock final : public Wavefunction {
+       public:
+        ComplexTwoStateMock() {
+          sys_.nspins = {1, 1};
+          sys_.atoms = {make_atom("He", 0.0, 0.0, 0.0)};
+        }
+        const SystemSpec& system() const noexcept override { return sys_; }
+        std::size_t num_states() const noexcept override { return 2; }
+        bool is_complex() const noexcept override { return true; }
+        std::size_t num_params() const noexcept override { return 0; }
+        const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks_; }
+        void get_params(double*) const override {}
+        void set_params(const double*) override {}
+
+        std::complex<double> eval_state_c(std::size_t st, ConstMatrixView R) const {
+          const double r0x = R(0, 0), r0y = R(0, 1), r0z = R(0, 2);
+          const double r1x = R(1, 0), r1y = R(1, 1), r1z = R(1, 2);
+          const double env = std::exp(-0.15 * (r0x * r0x + r0y * r0y + r0z * r0z +
+                                               r1x * r1x + r1y * r1y + r1z * r1z));
+          if (st == 0) {
+            return std::complex<double>(1.2 + 0.4 * r0x - 0.2 * r1z, 0.7 * r0y + 0.5 * r1x) * env;
+          }
+          return std::complex<double>(0.9 - 0.3 * r0z + 0.5 * r1y, -0.6 * r0x + 0.8 * r1y) * env;
+        }
+
+        PsiVal eval_log_psi(ConstMatrixView R, Arena&) const override {
+          const auto v = eval_state_c(0, R);
+          return PsiVal{std::arg(v), std::log(std::abs(v)), true};
+        }
+        void eval_states_log_psi(ConstMatrixView R, PsiVal* states_out, Arena&) const override {
+          for (std::size_t s = 0; s < 2; ++s) {
+            const auto v = eval_state_c(s, R);
+            states_out[s] = PsiVal{std::arg(v), std::log(std::abs(v)), true};
+          }
+        }
+        JetEvalResult eval_jet(ConstMatrixView, double*, double*, Arena&, const double*) const override {
+          return {};
+        }
+        PsiVal eval_param_grad(ConstMatrixView, double*, double*, Arena&, KfacBlockAccumulator*) const override {
+          return {};
+        }
+
+       private:
+        SystemSpec sys_;
+        std::vector<ParamBlockMeta> blocks_;
+      };
+
+      ComplexTwoStateMock cwf;
+      const double R_c[2][6] = {
+          {0.31, -0.45, 0.22, -0.18, 0.63, -0.29},
+          {-0.52, 0.27, -0.41, 0.44, -0.19, 0.55},
+      };
+      Tensor<double> s2_re, s2_im, dip_re, dip_im;
+      eval_s2_matrix(cwf, ConstMatrixView(&R_c[0][0], 2, 6), arena, s2_re, &s2_im);
+      eval_dipole_matrix(cwf, ConstMatrixView(&R_c[0][0], 2, 6), arena, dip_re, &dip_im);
+
+      // Direct 2x2 complex reference: M = Psi^{-1} * OPsi
+      using cd = std::complex<double>;
+      cd P[2][2], OP_s2[2][2], OP_dip[3][2][2];
+      for (int j = 0; j < 2; ++j) {
+        const ConstMatrixView Rj(&R_c[j][0], 2, 3);
+        const double Rj_swap[6] = {R_c[j][3], R_c[j][4], R_c[j][5],
+                                   R_c[j][0], R_c[j][1], R_c[j][2]};
+        const ConstMatrixView Rjs(Rj_swap, 2, 3);
+        const double esum[3] = {R_c[j][0] + R_c[j][3],
+                                R_c[j][1] + R_c[j][4],
+                                R_c[j][2] + R_c[j][5]};
+        for (int i = 0; i < 2; ++i) {
+          P[j][i] = cwf.eval_state_c(static_cast<std::size_t>(i), Rj);
+          OP_s2[j][i] = 1.0 * P[j][i] - cwf.eval_state_c(static_cast<std::size_t>(i), Rjs);
+          for (int d = 0; d < 3; ++d) OP_dip[d][j][i] = esum[d] * P[j][i];
+        }
+      }
+      const cd detP = P[0][0] * P[1][1] - P[0][1] * P[1][0];
+      const cd Pinv[2][2] = {{P[1][1] / detP, -P[0][1] / detP},
+                             {-P[1][0] / detP, P[0][0] / detP}};
+      for (int r = 0; r < 2; ++r) {
+        for (int c = 0; c < 2; ++c) {
+          const cd s2_ref = Pinv[r][0] * OP_s2[0][c] + Pinv[r][1] * OP_s2[1][c];
+          CHECK_CLOSE(s2_re(r, c), s2_ref.real(), 1e-12, "P0.6a complex eval_s2_matrix real");
+          CHECK_CLOSE(s2_im(r, c), s2_ref.imag(), 1e-12, "P0.6a complex eval_s2_matrix imag");
+          for (int d = 0; d < 3; ++d) {
+            const cd d_ref = Pinv[r][0] * OP_dip[d][0][c] + Pinv[r][1] * OP_dip[d][1][c];
+            CHECK_CLOSE(dip_re(r, c, d), d_ref.real(), 1e-12, "P0.6a complex eval_dipole_matrix real");
+            CHECK_CLOSE(dip_im(r, c, d), d_ref.imag(), 1e-12, "P0.6a complex eval_dipole_matrix imag");
+          }
+        }
+      }
+      // Verify non-zero imaginary part was actually exercised
+      CHECK_TRUE(std::abs(s2_im(0, 1)) > 1e-3 && std::abs(dip_im(0, 1, 0)) > 1e-3);
+    }
+
+    // P1.2c noexcept check on CoreOrbitalSpec::{eval_point, eval_batch}
+    static_assert(!noexcept(std::declval<const CoreOrbitalSpec&>().eval_point(nullptr)),
+                  "CoreOrbitalSpec::eval_point must not be noexcept");
+    static_assert(!noexcept(std::declval<const CoreOrbitalSpec&>().eval_batch(
+                      ConstMatrixView{}, nullptr)),
+                  "CoreOrbitalSpec::eval_batch must not be noexcept");
 
     // Full RWMH burn-in (100 steps) + update on 4e Be
     DensityState st = dm_eval.init_state(walkers.matrix_view(), 777ULL, 50, 5, 10);

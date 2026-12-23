@@ -1864,6 +1864,142 @@ void run_gpu_ham_benchmarks(CudaContext& ctx, const char* tag) {
   }
 }
 
+void test_ham_bridge_extraction_parity(CudaContext& ctx) {
+  std::printf("=== 5. Testing ham_bridge -> GpuLocalEnergy<T> Extraction Parity (ECP + ZORA + FDE) ===\n");
+  // (a) Mixed ECP (`pp_per_element`: O="ccecp", H="") + non-smooth FDE grid
+  SystemSpec sys_ecp;
+  sys_ecp.atoms = {
+      Atom("O", 8, {0.0, 0.0, 0.0}),
+      Atom("H", 1, {0.0, 1.43, 1.11}),
+      Atom("H", 1, {0.0, -1.43, 1.11}),
+  };
+  sys_ecp.nspins = {2, 2};
+
+  FDEPotentialSpec fde_spec;
+  fde_spec.grid_shape = {4, 4, 4};
+  fde_spec.box_origin = {-2.0, -2.0, -2.0};
+  fde_spec.spacings = {1.3, 1.3, 1.3};
+  fde_spec.v_emb_3d.resize(64);
+  for (int ix = 0; ix < 4; ++ix) {
+    for (int iy = 0; iy < 4; ++iy) {
+      for (int iz = 0; iz < 4; ++iz) {
+        fde_spec.v_emb_3d[(ix * 4 + iy) * 4 + iz] = 0.05 * ix - 0.03 * iy + 0.02 * iz - 0.1;
+      }
+    }
+  }
+  fde_spec.r_atoms_B = {5.0, 0.0, 0.0};
+  fde_spec.q_eff_B = {0.4};
+  fde_spec.const_energy = 0.375;
+
+  HamiltonianOptions opts_ecp;
+  opts_ecp.pp_per_element = {{"O", "ccecp"}, {"H", ""}};
+  opts_ecp.pp_options.quad_rule = "icosahedron-12";
+  opts_ecp.fde = fde_spec;
+
+  LocalEnergyEvaluator cpu_ecp(sys_ecp, opts_ecp);
+  GpuLocalEnergy<double> gpu_ecp_f64(cpu_ecp);
+  GpuLocalEnergy<float> gpu_ecp_f32(cpu_ecp);
+  CHECK_TRUE(gpu_ecp_f64.has_nonlocal_ecp());
+  CHECK_TRUE(gpu_ecp_f64.has_fde());
+  CHECK_TRUE(gpu_ecp_f32.has_nonlocal_ecp());
+  CHECK_TRUE(gpu_ecp_f32.has_fde());
+
+  const std::size_t B = 4;
+  const std::size_t ne1 = cpu_ecp.effective_system().num_electrons();
+  const std::size_t D1 = 3 * ne1;
+  PCG64 rng(777ULL);
+  std::vector<double> h_R1(B * D1);
+  for (double& v : h_R1) v = 0.65 * rng.normal();
+  std::vector<float> h_R1_f32(B * D1);
+  for (std::size_t i = 0; i < B * D1; ++i) {
+    h_R1_f32[i] = static_cast<float>(h_R1[i]);
+    h_R1[i] = static_cast<double>(h_R1_f32[i]);
+  }
+
+  DeviceBuffer<double> d_R1_f64(B * D1), d_vloc1_f64(B), d_fde1_f64(B);
+  DeviceBuffer<float> d_R1_f32(B * D1), d_vloc1_f32(B), d_fde1_f32(B);
+  d_R1_f64.upload(h_R1.data(), B * D1, ctx.stream());
+  d_R1_f32.upload(h_R1_f32.data(), B * D1, ctx.stream());
+
+  gpu_ecp_f64.eval_local_potentials_batch(ctx, B, d_R1_f64.data(), d_vloc1_f64.data());
+  gpu_ecp_f64.eval_fde_batch(ctx, B, d_R1_f64.data(), d_fde1_f64.data(), true);
+  gpu_ecp_f32.eval_local_potentials_batch(ctx, B, d_R1_f32.data(), d_vloc1_f32.data());
+  gpu_ecp_f32.eval_fde_batch(ctx, B, d_R1_f32.data(), d_fde1_f32.data(), true);
+
+  std::vector<double> out_vloc1_f64(B), out_fde1_f64(B);
+  std::vector<float> out_vloc1_f32(B), out_fde1_f32(B);
+  d_vloc1_f64.download(out_vloc1_f64.data(), B, ctx.stream());
+  d_fde1_f64.download(out_fde1_f64.data(), B, ctx.stream());
+  d_vloc1_f32.download(out_vloc1_f32.data(), B, ctx.stream());
+  d_fde1_f32.download(out_fde1_f32.data(), B, ctx.stream());
+  ctx.synchronize();
+
+  Arena arena(1024 * 1024);
+  for (std::size_t b = 0; b < B; ++b) {
+    arena.reset();
+    ConstMatrixView Rb(h_R1.data() + b * D1, ne1, 3);
+    double vee = 0.0, vei = 0.0, vii = 0.0;
+    cpu_ecp.eval_local_potentials(Rb, arena, vee, vei, vii);
+    const double cpu_vloc = vee + vei + vii;
+    const double cpu_fde = cpu_ecp.fde().eval_total(Rb);
+    CHECK_CLOSE(out_vloc1_f64[b], cpu_vloc, 1e-11, "ham_bridge ECP local potential FP64");
+    CHECK_CLOSE(out_vloc1_f32[b], cpu_vloc, 1e-4, "ham_bridge ECP local potential FP32");
+    CHECK_CLOSE(out_fde1_f64[b], cpu_fde, 1e-12, "ham_bridge FDE potential FP64");
+    CHECK_CLOSE(out_fde1_f32[b], cpu_fde, 1e-5, "ham_bridge FDE potential FP32");
+  }
+
+  // (b) All-electron ZORA + Boettger SO field + FDE
+  SystemSpec sys_zora;
+  sys_zora.atoms = {
+      Atom("Ne", 10, {0.0, 0.0, 0.0}),
+      Atom("He", 2, {1.6, -0.4, 0.3}),
+  };
+  sys_zora.nspins = {6, 6};
+
+  HamiltonianOptions opts_zora;
+  opts_zora.relativistic = RelativisticHamiltonianKind::kZora;
+  opts_zora.zora_options.potential = ZoraPotentialKind::kAtomicMapa;
+  opts_zora.zora_options.spin_orbit = true;
+  opts_zora.zora_options.so_screening = SoScreeningKind::kBoettger;
+  opts_zora.fde = fde_spec;
+
+  LocalEnergyEvaluator cpu_zora(sys_zora, opts_zora);
+  GpuLocalEnergy<double> gpu_zora_f64(cpu_zora);
+  CHECK_TRUE(gpu_zora_f64.has_zora());
+  CHECK_TRUE(gpu_zora_f64.has_fde());
+
+  const std::size_t ne2 = cpu_zora.effective_system().num_electrons();
+  const std::size_t D2 = 3 * ne2;
+  std::vector<double> h_R2(B * D2);
+  for (double& v : h_R2) v = 0.55 * rng.normal();
+
+  DeviceBuffer<double> d_R2(B * D2), d_k(B * ne2), d_gk(B * D2), d_w(B * D2);
+  d_R2.upload(h_R2.data(), B * D2, ctx.stream());
+  gpu_zora_f64.eval_zora_fields_batch(ctx, B, d_R2.data(), d_k.data(), d_gk.data(), d_w.data());
+
+  std::vector<double> out_k(B * ne2), out_gk(B * D2), out_w(B * D2);
+  d_k.download(out_k.data(), B * ne2, ctx.stream());
+  d_gk.download(out_gk.data(), B * D2, ctx.stream());
+  d_w.download(out_w.data(), B * D2, ctx.stream());
+  ctx.synchronize();
+
+  std::vector<double> ck(ne2), cgk(D2), cw(D2);
+  for (std::size_t b = 0; b < B; ++b) {
+    ConstMatrixView Rb(h_R2.data() + b * D2, ne2, 3);
+    cpu_zora.zora().eval_k_and_grad(Rb, ck.data(), cgk.data());
+    cpu_zora.zora().eval_spin_orbit_field(Rb, cw.data());
+    for (std::size_t i = 0; i < ne2; ++i) {
+      CHECK_CLOSE(out_k[b * ne2 + i], ck[i], 1e-12, "ham_bridge ZORA K parity");
+    }
+    for (std::size_t c = 0; c < D2; ++c) {
+      CHECK_CLOSE(out_gk[b * D2 + c], cgk[c], 1e-11, "ham_bridge ZORA grad_K parity");
+      CHECK_CLOSE(out_w[b * D2 + c], cw[c], 1e-11, "ham_bridge ZORA w_so parity");
+    }
+  }
+  std::printf("  [OK] ham_bridge -> GpuLocalEnergy<double/float> ECP+ZORA+FDE parity completed\n");
+  std::fflush(stdout);
+}
+
 }  // namespace
 
 int main() {
@@ -1871,7 +2007,10 @@ int main() {
   std::printf(" ferminet_cpp :: Phase 4B CUDA GPU Hamiltonian / ECP / Ewald / Sampler Suite\n");
   const int n_dev = device_count();
   std::printf(" visible CUDA devices = %d\n", n_dev);
-  CHECK_TRUE(n_dev >= 1);
+  if (n_dev <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
 
   CudaContext ctx(0, 256ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);
   std::printf(" GPU 0: %s (sm_%d%d, %d SMs, %.1f GiB VRAM)\n",
@@ -1898,6 +2037,8 @@ int main() {
 
   run_gpu_ham_benchmarks<float>(ctx, "FP32");
   run_gpu_ham_benchmarks<double>(ctx, "FP64");
+
+  test_ham_bridge_extraction_parity(ctx);
 
   if (g_failures == 0) {
     std::printf("==========================================================================\n");

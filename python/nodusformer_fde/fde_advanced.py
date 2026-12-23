@@ -42,15 +42,6 @@ import tempfile
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
-import pyscf.lib
-from pyscf import df
-from pyscf import dft
-from pyscf import gto
-from pyscf import lo
-from pyscf import scf
-from pyscf.dft import numint
-import scipy.linalg
-import scipy.optimize
 
 from nodusformer_fde import fde_pyscf
 from nodusformer_fde import fde_smooth
@@ -115,6 +106,16 @@ def solve_hybrid_wuyang_fde(
   if the HOMO-LUMO gap pinches), then projects ``Delta v_WY(r)`` onto the 3D FDE
   grid and computes the exact subtractive ``const_energy``.
   """
+  import pyscf.lib
+  from pyscf import df
+  from pyscf import dft
+  from pyscf import gto
+  from pyscf import lo
+  from pyscf import scf
+  from pyscf.dft import numint
+  import scipy.linalg
+  import scipy.optimize
+
   if not pyscf.lib.param.TMPDIR:
     pyscf.lib.param.TMPDIR = tempfile.gettempdir()
   if not getattr(mol, "_built", False):
@@ -641,6 +642,12 @@ def build_spin_polarized_fde_from_pyscf(
     ``return_metadata=False``, or appends ``SpinPolarizedFDEBundle`` as 4th item
     when ``return_metadata=True``.
   """
+  import pyscf.lib
+  from pyscf import dft
+  from pyscf import gto
+  from pyscf import lo
+  from pyscf.dft import numint
+
   if not pyscf.lib.param.TMPDIR:
     pyscf.lib.param.TMPDIR = tempfile.gettempdir()
   if not getattr(mol, "_built", False):
@@ -1072,6 +1079,8 @@ def solve_mutual_thole_relay(
     intra_bond_cutoff_bohr: float = 2.6,
 ) -> np.ndarray:
   """Solves ``(3 N_pol, 3 N_pol)`` mutual Thole relay matrix ``(alpha^-1 + T_BB)^-1``."""
+  import scipy.linalg
+
   r_B = np.asarray(pol_coords, dtype=np.float64)
   alphas = np.asarray(pol_alpha, dtype=np.float64).reshape(-1)
   n_pol = r_B.shape[0]
@@ -1223,6 +1232,9 @@ def compute_mean_active_field_pyscf(
     grid_level: int = 3,
 ) -> np.ndarray:
   """Evaluates ``<E_A(R_b)>`` of shape ``(N_pol, 3)`` from a PySCF 1-RDM ``dm_A``."""
+  from pyscf import dft
+  from pyscf.dft import numint
+
   r_B = np.asarray(pol_coords, dtype=np.float64)
   n_pol = r_B.shape[0]
   if n_pol == 0:
@@ -1277,6 +1289,9 @@ def build_polarizable_fde_spec(
   ``<v_ind(R)> == -0.5 Delta E_A^T M_pol Delta E_A``, and Unsöld/Casimir-Polder
   frequency factor ``eta_AB = Omega_B / (Omega_A + Omega_B)``.
   """
+  from pyscf import gto
+  from pyscf import scf
+
   if not getattr(mol_A, "_built", False):
     mol_A.build()
 
@@ -1439,6 +1454,11 @@ def fit_vmc_walkers_to_monomer_dm(
   in orthonormal MO space with exact electron number conservation
   ``Tr(D_A S_A) == N_A`` and natural occupation bounds ``[0, 2]``.
   """
+  from pyscf import df
+  from pyscf import gto
+  from pyscf import scf
+  import scipy.linalg
+
   if not getattr(mol_A, "_built", False):
     mol_A.build()
 
@@ -1758,6 +1778,11 @@ def build_pseudobond_capped_fde_system(
     ``PseudobondCappedFDESystem`` ready for both PySCF (RKS/RHF/CCSD) and
     NodusFormer real-space spherical ECP + FDE VMC!
   """
+  import pyscf.lib
+  from pyscf import dft
+  from pyscf import gto
+  from pyscf import scf
+
   if not pyscf.lib.param.TMPDIR:
     pyscf.lib.param.TMPDIR = tempfile.gettempdir()
   if not getattr(super_mol, "_built", False):

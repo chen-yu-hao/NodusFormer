@@ -1167,6 +1167,10 @@ void test_r2_audit_fixes(int gpu_id) {
 }  // namespace
 
 int main() {
+  if (ferminet::cuda::device_count() <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
   const int gpu_id = pick_gpu_id();
   std::printf("=== Running Round-2 CUDA Optimizer Breakthrough Tests (GPU %d) ===\n", gpu_id);
   test_round2_config_and_validation();

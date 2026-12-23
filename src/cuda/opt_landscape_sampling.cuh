@@ -269,6 +269,7 @@ inline void run_bitonic_sort_f64(CudaContext& ctx, double* d_buf, std::size_t N_
   const unsigned int tile_blocks = static_cast<unsigned int>(N_pow2 / len);
   bitonic_sort_f64_block_init_kernel<<<tile_blocks, tile_threads, 0, ctx.stream()>>>(
       d_buf, static_cast<unsigned int>(len));
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (N_pow2 <= kLandscapeBitonicTile) return;
 
@@ -278,8 +279,10 @@ inline void run_bitonic_sort_f64(CudaContext& ctx, double* d_buf, std::size_t N_
   for (std::size_t k = kLandscapeBitonicTile << 1; k <= N_pow2; k <<= 1) {
     for (std::size_t j = k >> 1; j >= kLandscapeBitonicTile; j >>= 1) {
       bitonic_sort_f64_step_kernel<<<step_blocks, kStepThreads, 0, ctx.stream()>>>(d_buf, N_pow2, j, k);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     bitonic_merge_f64_block_kernel<<<tile_blocks, tile_threads, 0, ctx.stream()>>>(d_buf, k);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1012,18 +1015,22 @@ ImportanceWeightStats compute_tempered_born_weights_cuda(CudaContext& ctx,
 
   landscape_kernels::prep_tempered_logw_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
       B, n_pow2, d_log_abs, delta_alpha, d_raw, d_sort, d_nfin);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (logw_clip > 0.0) {
     landscape_kernels::run_bitonic_sort_f64(ctx, d_sort, n_pow2);
     landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(d_sort, d_nfin, d_med);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   landscape_kernels::clip_and_combine_logw_kernel<<<b_blocks, kThreads, 0, ctx.stream()>>>(
       B, d_raw, (logw_clip > 0.0) ? d_med : nullptr, logw_clip, /*symmetric_clip=*/false,
       nullptr, nullptr, 0.0, d_logw);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   landscape_kernels::softmax_and_stats_kernel<T><<<1, kThreads, 0, ctx.stream()>>>(
       B, d_logw, d_E_L, nullptr, d_weights_out, d_weights_f64_out, d_stats);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double* h_stage = ctx.staging_ptr<double>(11);
   auto* h_nfin = reinterpret_cast<unsigned int*>(h_stage + 10);
@@ -1092,24 +1099,29 @@ ImportanceWeightStats compute_off_policy_weights_cuda(CudaContext& ctx,
   landscape_kernels::prep_off_policy_logr_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
       B, n_pow2, d_log_abs_cur, d_log_abs_ref0, delta_alpha, has_tempering,
       d_move_raw, d_move_sort, d_temp_raw, d_temp_sort, d_nfins + 0, d_nfins + 1);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   landscape_kernels::run_bitonic_sort_f64(ctx, d_move_sort, n_pow2);
   landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
       d_move_sort, d_nfins + 0, d_meds + 0);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (has_tempering && tempered_logw_clip > 0.0) {
     landscape_kernels::run_bitonic_sort_f64(ctx, d_temp_sort, n_pow2);
     landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
         d_temp_sort, d_nfins + 1, d_meds + 1);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   landscape_kernels::clip_and_combine_logw_kernel<<<b_blocks, kThreads, 0, ctx.stream()>>>(
       B, d_move_raw, d_meds + 0, logr_clip, /*symmetric_clip=*/true,
       d_temp_raw, (has_tempering && tempered_logw_clip > 0.0) ? (d_meds + 1) : nullptr,
       tempered_logw_clip, d_logw);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   landscape_kernels::softmax_and_stats_kernel<T><<<1, kThreads, 0, ctx.stream()>>>(
       B, d_logw, d_E_L_cur, d_base_weights_f64, d_weights_out, d_weights_f64_out, d_stats);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double* h_stage = ctx.staging_ptr<double>(11);
   auto* h_nfin = reinterpret_cast<unsigned int*>(h_stage + 10);
@@ -1153,9 +1165,11 @@ void systematic_resample_indices_cuda(CudaContext& ctx,
   DeviceArenaScope scope(ctx.arena());
   double* d_cdf = ctx.arena().alloc<double>(B);
   landscape_kernels::build_cdf_f64_kernel<<<1, 256, 0, ctx.stream()>>>(B, d_weights_f64, d_cdf);
+  FERMINET_CUDA_LAUNCH_CHECK();
   const unsigned int r_blocks = static_cast<unsigned int>((r + 255) / 256);
   landscape_kernels::systematic_resample_search_kernel<<<r_blocks, 256, 0, ctx.stream()>>>(
       B, r, d_cdf, u_safe, d_indices_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1196,6 +1210,7 @@ PtSwapStats pt_replica_exchange_cuda(CudaContext& ctx,
   landscape_kernels::pt_replica_exchange_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
       M, D, num_pairs, p_eff, shift_k % M, alphas, rng_seed, step_tag, d_R_b_x_d, d_sign_b,
       d_log_abs_b, d_grad_r_b_x_d, d_log_psi_prev, d_momentum_b_x_d, d_acc);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   unsigned long long h_acc = 0ULL;
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(&h_acc, d_acc, sizeof(unsigned long long),
@@ -1262,36 +1277,44 @@ ImportanceWeightStats compute_pt_stratified_weights_cuda(
       landscape_kernels::prep_tempered_logw_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
           M, m_pow2, d_log_abs_cur + base, has_temp ? delta_alpha : 0.0, d_move_raw,
           do_clip ? d_move_sort : nullptr, d_nfins + 0);
+      FERMINET_CUDA_LAUNCH_CHECK();
       if (do_clip) {
         landscape_kernels::run_bitonic_sort_f64(ctx, d_move_sort, m_pow2);
         landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
             d_move_sort, d_nfins + 0, d_meds + 0);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       landscape_kernels::clip_and_combine_logw_kernel<<<m_blocks, kThreads, 0, ctx.stream()>>>(
           M, d_move_raw, do_clip ? (d_meds + 0) : nullptr, do_clip ? pt_logw_clip : 0.0,
           /*symmetric_clip=*/false, nullptr, nullptr, 0.0, d_logw + base);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       const bool do_temp_clip = has_temp && (pt_logw_clip > 0.0);
       landscape_kernels::prep_off_policy_logr_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
           M, m_pow2, d_log_abs_cur + base, d_log_abs_ref0 + base, delta_alpha, has_temp, d_move_raw,
           d_move_sort, d_temp_raw, do_temp_clip ? d_temp_sort : nullptr, d_nfins + 0, d_nfins + 1);
+      FERMINET_CUDA_LAUNCH_CHECK();
       landscape_kernels::run_bitonic_sort_f64(ctx, d_move_sort, m_pow2);
       landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
           d_move_sort, d_nfins + 0, d_meds + 0);
+      FERMINET_CUDA_LAUNCH_CHECK();
       if (do_temp_clip) {
         landscape_kernels::run_bitonic_sort_f64(ctx, d_temp_sort, m_pow2);
         landscape_kernels::extract_finite_median_kernel<<<1, 1, 0, ctx.stream()>>>(
             d_temp_sort, d_nfins + 1, d_meds + 1);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       landscape_kernels::clip_and_combine_logw_kernel<<<m_blocks, kThreads, 0, ctx.stream()>>>(
           M, d_move_raw, d_meds + 0, off_policy_logr_clip, /*symmetric_clip=*/true,
           has_temp ? d_temp_raw : nullptr, do_temp_clip ? (d_meds + 1) : nullptr, pt_logw_clip,
           d_logw + base);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
   landscape_kernels::pt_stratified_combine_and_stats_kernel<T><<<1, kThreads, 0, ctx.stream()>>>(
       B, M, L, d_logw, d_E_L_cur, d_base_weights_f64, d_weights_out, d_weights_f64_out, d_stats);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double* h_stage = ctx.staging_ptr<double>(9);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(
@@ -1362,6 +1385,7 @@ void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
     const unsigned int cb = static_cast<unsigned int>((r_cold + 255) / 256);
     landscape_kernels::pt_cold_unique_indices_kernel<<<cb, 256, 0, ctx.stream()>>>(
         M, 0, r_cold, half_bits, half_mask, perm_key, d_sub_indices_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 2. Importance-resampled hot-rung indices `[M, B)`:
@@ -1372,12 +1396,14 @@ void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
     d_cdf_hot = ctx.arena().alloc<double>(n_hot);
     landscape_kernels::build_cdf_f64_kernel<<<1, 256, 0, ctx.stream()>>>(
         n_hot, d_weights_f64 + M, d_cdf_hot);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (r_hot > 0 && n_hot > 0) {
     const double u_safe = std::clamp(u0, 1.0e-9, 1.0 - 1.0e-9);
     const unsigned int hb = static_cast<unsigned int>((r_hot + 255) / 256);
     landscape_kernels::systematic_resample_offset_search_kernel<<<hb, 256, 0, ctx.stream()>>>(
         n_hot, M, r_hot, d_cdf_hot, u_safe, d_sub_indices_out + r_cold);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 3. Optional disjoint OOS indices (remaining unique cold walkers + hot systematic shifted by 0.5):
@@ -1389,12 +1415,14 @@ void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
       const unsigned int ocb = static_cast<unsigned int>((r_oos_cold + 255) / 256);
       landscape_kernels::pt_cold_unique_indices_kernel<<<ocb, 256, 0, ctx.stream()>>>(
           M, r_cold, r_oos_cold, half_bits, half_mask, perm_key, d_oos_indices_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     if (r_oos_hot > 0 && n_hot > 0) {
       const double u_oos = std::clamp(std::fmod(u0 + 0.5, 1.0), 1.0e-9, 1.0 - 1.0e-9);
       const unsigned int ohb = static_cast<unsigned int>((r_oos_hot + 255) / 256);
       landscape_kernels::systematic_resample_offset_search_kernel<<<ohb, 256, 0, ctx.stream()>>>(
           n_hot, M, r_oos_hot, d_cdf_hot, u_oos, d_oos_indices_out + r_oos_cold);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }

@@ -18,15 +18,13 @@ namespace ferminet::cuda::opt {
 /// Batched forward `log|Psi|` evaluation on fixed walkers (`B` walkers) at `num_pts` candidate
 /// parameter vectors `d_params_list[0..num_pts-1]` -> `d_log_abs_list[0..num_pts-1]`.
 template <typename T>
-using SecondOrderLogPsiMultiFn = std::function<void(
-    CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_log_abs_list)>;
+using SecondOrderLogPsiMultiFn = GpuLogPsiMultiParamsFn<T>;
 
 /// Batched local-energy evaluation on fixed walkers (`B` walkers) at `num_pts` candidate parameter
 /// vectors `d_params_list[0..num_pts-1]` -> `d_E_L_list[0..num_pts-1]` (using the step's exact
 /// common RNG seed so nonlocal ECP / penalty evaluations stay 100% correlated).
 template <typename T>
-using SecondOrderEnergyMultiFn = std::function<void(
-    CudaContext& ctx, std::size_t num_pts, const T* const* d_params_list, T* const* d_E_L_list)>;
+using SecondOrderEnergyMultiFn = GpuLogPsiMultiParamsFn<T>;
 
 /// Optional exact centered weighted tangent projection `Y [B, k] = O_bar * V^T` from an already
 /// materialized score matrix (`d_V_k_x_p` is `[k, P]` row-major; `d_Y_b_x_k` is `[B, k]` row-major).

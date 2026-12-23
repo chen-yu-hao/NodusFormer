@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -744,13 +746,172 @@ void test_gpu_trainer_res_geodesic_oos_guard_without_oos_tr() {
               h_in.back().energy, h_oos.back().energy, max_guard_diff);
 }
 
+void test_gpu_smc_sampler_and_trainer_e2e() {
+  std::printf("\n=== 12. P0.6c GPU SMC Sampler Resampling & GpuTrainer E2E Validation ===\n");
+
+  // 1. Fail-fast checks on incompatible GpuTrainer combinations with smc.enabled = true:
+  {
+    auto c_leg = make_test_cfg("he", 32, "adam");
+    c_leg.mcmc.kernel = "legacy";
+    c_leg.smc.enabled = true;
+    cuda::GpuTrainer<double> tr_leg(c_leg, make_gpu_opts(cuda::CudaPrecision::kFp64, 11));
+    bool threw_leg = false;
+    try {
+      tr_leg.initialize();
+    } catch (const std::invalid_argument&) {
+      threw_leg = true;
+    }
+    CHECK(threw_leg, "GpuTrainer::initialize rejects smc.enabled with mcmc.kernel=legacy");
+
+    auto c_pt = make_test_cfg("he", 32, "adam");
+    c_pt.smc.enabled = true;
+    c_pt.optim.round2.pt_rungs = 2;
+    c_pt.optim.round2.pt_anneal_frac = 0.5;
+    c_pt.sync_subconfigs();
+    cuda::GpuTrainer<double> tr_pt(c_pt, make_gpu_opts(cuda::CudaPrecision::kFp64, 12));
+    bool threw_pt = false;
+    try {
+      tr_pt.initialize();
+    } catch (const std::invalid_argument&) {
+      threw_pt = true;
+    }
+    CHECK(threw_pt, "GpuTrainer::initialize rejects smc.enabled with pt_rungs >= 2");
+
+    auto c_sp = make_test_cfg("he", 32, "adam");
+    c_sp.system.relativistic.hamiltonian = "zora_so";
+    c_sp.system.relativistic.spin_orbit = true;
+    c_sp.smc.enabled = true;
+    c_sp.sync_subconfigs();
+    cuda::GpuTrainer<double> tr_sp(c_sp, make_gpu_opts(cuda::CudaPrecision::kFp64, 13));
+    bool threw_sp = false;
+    try {
+      tr_sp.initialize();
+    } catch (const std::invalid_argument&) {
+      threw_sp = true;
+    }
+    CHECK(threw_sp, "GpuTrainer::initialize rejects smc.enabled with spinor wavefunction");
+  }
+
+  // 2. Direct GpuSampler<double> SMC resampling verification (low ESS triggers systematic resampling):
+  {
+    cuda::CudaContext ctx(0, 32ULL << 20);
+    SystemSpec sys;
+    sys.ndim = 3;
+    sys.nspins = {1, 0};
+    sys.atoms = {Atom{"H", 1, {0.0, 0.0, 0.0}}};
+
+    cuda::GpuSamplerOptions sopts;
+    sopts.sampler.kernel = vmc::SamplerKernel::kRwmh;
+    sopts.sampler.steps = 0;  // isolate pure SMC weight + resampling step on step 1
+    sopts.sampler.smc_enabled = true;
+    sopts.sampler.smc_ess_threshold = 0.5;
+    sopts.sampler.smc_adaptive_steps = false;
+    sopts.sampler.smc_log_weight_clip = 10.0;
+
+    constexpr std::size_t B = 64;
+    cuda::GpuSampler<double> sampler(sys, sopts);
+    cuda::GpuSamplerState<double> state;
+    state.init(B, 3, 0.25, 0.0, 0.5);
+
+    std::vector<double> h_R(B * 3);
+    for (std::size_t w = 0; w < B; ++w) {
+      h_R[w * 3 + 0] = -1.5 + 3.0 * static_cast<double>(w) / static_cast<double>(B - 1);
+      h_R[w * 3 + 1] = 0.1 * static_cast<double>(w % 5);
+      h_R[w * 3 + 2] = 0.0;
+    }
+    cuda::DeviceBuffer<double> d_R(B * 3);
+    d_R.upload(h_R.data(), B * 3, ctx.stream());
+
+    double alpha_scale = 0.5;  // log_psi(R) = -alpha_scale * ||R||^2
+    cuda::GpuLogPsiBatchFn<double> lp_fn =
+        [&alpha_scale](cuda::CudaContext& c, std::size_t nw, const double* d_pos, double* d_s,
+                       double* d_la) {
+          std::vector<double> pos(nw * 3);
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(pos.data(), d_pos, nw * 3 * sizeof(double),
+                                              cudaMemcpyDeviceToHost, c.stream()));
+          c.synchronize();
+          std::vector<double> signs(nw, 1.0), logs(nw, 0.0);
+          for (std::size_t i = 0; i < nw; ++i) {
+            const double r2 = pos[3 * i] * pos[3 * i] + pos[3 * i + 1] * pos[3 * i + 1] +
+                              pos[3 * i + 2] * pos[3 * i + 2];
+            logs[i] = -alpha_scale * r2;
+          }
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_s, signs.data(), nw * sizeof(double),
+                                              cudaMemcpyHostToDevice, c.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_la, logs.data(), nw * sizeof(double),
+                                              cudaMemcpyHostToDevice, c.stream()));
+          c.synchronize();
+        };
+
+    const auto d0 = sampler.step(ctx, B, d_R.data(), state, lp_fn, {}, 42ULL, 0ULL, false, false);
+    CHECK(state.has_prev_log_psi && std::abs(d0.ess_ratio - 1.0) < 1e-12,
+          "SMC step 0 initializes has_prev_log_psi with ess_ratio=1.0 (got %.4f)", d0.ess_ratio);
+
+    // Large wavefunction shift forces low ESS (< 0.5) and systematic resampling:
+    // Parameters changed (`alpha_scale = 5.0`), so do not reuse cached `log|psi|` from step 0.
+    alpha_scale = 5.0;
+    const auto d1 = sampler.step(ctx, B, d_R.data(), state, lp_fn, {}, 42ULL, 1ULL, false, false);
+    CHECK(d1.ess_ratio < 0.5, "Large log_psi change drops SMC ESS below 0.5 (got %.4f)", d1.ess_ratio);
+    CHECK(d1.smc_resampled > 0.5, "Low ESS triggers systematic SMC resampling on GPU");
+
+    std::vector<double> h_R_after(B * 3);
+    d_R.download(h_R_after.data(), B * 3, ctx.stream());
+    ctx.synchronize();
+    bool all_fin = true;
+    for (double v : h_R_after) all_fin = all_fin && std::isfinite(v);
+    CHECK(all_fin, "Resampled GPU SMC walkers remain finite");
+  }
+
+  // 3. End-to-end GpuTrainer<double> SMC run + train_stats.csv schema verification:
+  {
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / "ferminet_test_gpu_smc_e2e";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    auto cfg = make_test_cfg("he", 128, "spring");
+    cfg.optim.lr = {0.03, 1.0, 100.0};
+    cfg.optim.spring.damping.damping = 1e-3;
+    cfg.optim.spring.norm_constraint = 0.02;
+    cfg.smc.enabled = true;
+    cfg.smc.ess_threshold = 0.5;
+    cfg.smc.adaptive_steps = true;
+    cfg.smc.min_steps = 2;
+    cfg.smc.max_steps = 6;
+    cfg.smc.log_weight_clip = 2.0;
+    cfg.log.save_path = tmp_dir.string();
+    cfg.log.stats_frequency = 1;
+    cfg.sync_subconfigs();
+    cfg.optim.spring.lr = cfg.optim.lr;
+
+    auto opts = make_gpu_opts(cuda::CudaPrecision::kFp64, 17);
+    opts.verbose = false;
+    opts.write_outputs = true;
+
+    cuda::CudaTrainerRunner tr(cfg, opts);
+    tr.burn_in(20);
+    const auto hist = tr.run(10);
+    CHECK(hist.size() == 10, "GpuTrainer SMC completed 10 steps");
+    bool all_fin = true;
+    for (const auto& s : hist) all_fin = all_fin && s.finite && std::isfinite(s.energy);
+    CHECK(all_fin, "All 10 GpuTrainer SMC steps are finite (final E=%.5f)", hist.back().energy);
+
+    std::ifstream ifs(tmp_dir / "train_stats.csv");
+    std::string hdr;
+    std::getline(ifs, hdr);
+    CHECK(hdr.find("smc_ess") != std::string::npos,
+          "train_stats.csv header includes smc_ess when smc.enabled=true (hdr=%s)", hdr.c_str());
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
     if (cuda::device_count() <= 0) {
-      std::fprintf(stderr, "No CUDA GPU visible! Ensure CUDA_VISIBLE_DEVICES is set.\n");
-      return 1;
+      std::puts("SKIP: no CUDA GPU");
+      return 0;
     }
 
     test_multiref_benchmark_restore();
@@ -766,6 +927,7 @@ int main(int argc, char** argv) {
     test_nodusformer_ekspring_semh_and_ema();
     test_fir_nodusformer_ekspring_and_rollback_ema();
     test_gpu_trainer_res_geodesic_oos_guard_without_oos_tr();
+    test_gpu_smc_sampler_and_trainer_e2e();
 
     if (g_fail == 0) {
       std::printf("\n[PASS] All test_cuda_train_e2e suites passed (0 failures)!\n");

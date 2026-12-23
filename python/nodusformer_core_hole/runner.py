@@ -18,18 +18,8 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from nodusformer._bindings import import_ferminet_cpp
 from nodusformer_core_hole.delta_scf import NodusCoreHoleBundle
-
-
-def _import_ferminet_cpp() -> Any:
-  try:
-    import ferminet_cpp  # type: ignore[import-not-found]
-  except ImportError as exc:
-    raise ImportError(
-        "Could not import NodusFormer C++/CUDA extension 'ferminet_cpp'. "
-        "Ensure <build_dir>/python is on PYTHONPATH."
-    ) from exc
-  return ferminet_cpp
 
 
 def build_core_hole_config(
@@ -64,7 +54,7 @@ def build_core_hole_config(
   (``HT 4x6``: ``estimator='quadrature'``, ``num_radial=4``, ``num_angular=6``,
   ``sample_electrons=1``, ``ht_eps=0.01``).
   """
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   cfg = fcpp.FermiNetConfig()
   cfg.set_system(bundle.system)
   cfg.batch_size = int(batch_size)
@@ -129,7 +119,7 @@ def run_core_hole_vmc(
     num_steps: Optional[int] = None,
 ) -> tuple[Any, dict[str, Any]]:
   """Creates, initializes, pretrains, burns in, and runs a core-hole VMC trainer."""
-  fcpp = _import_ferminet_cpp()
+  fcpp = import_ferminet_cpp()
   if use_cuda and fcpp.has_cuda_support():
     trainer = fcpp.GpuTrainer(
         cfg,

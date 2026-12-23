@@ -42,16 +42,6 @@ import tempfile
 from typing import Any, Optional, Sequence
 
 import numpy as np
-import pyscf.lib
-from pyscf import df
-from pyscf import dft
-from pyscf import gto
-from pyscf import lo
-from pyscf import scf
-from pyscf.dft import numint
-from pyscf.dft.numint import _vv10nlc
-from pyscf.scf import jk
-import scipy.linalg
 
 logger = logging.getLogger(__name__)
 
@@ -559,6 +549,8 @@ def build_submol_for_atoms(
     keep_atoms: Sequence[int],
 ) -> tuple[gto.Mole, np.ndarray]:
   """Builds a shell-sliced sub-Mole retaining only shells centered on ``keep_atoms``."""
+  from pyscf import gto
+
   if not getattr(mol, "_built", False):
     mol.build()
   keep_set = set(int(i) for i in keep_atoms)
@@ -627,6 +619,10 @@ def _fit_df_auxiliary_density(
     auxbasis: Optional[str | dict[str, Any]] = None,
 ) -> tuple[gto.Mole, np.ndarray]:
   """Fits a symmetric 1-RDM onto an RI-J auxiliary basis under Coulomb metric."""
+  import pyscf.lib
+  from pyscf import df
+  import scipy.linalg
+
   if auxbasis is None:
     auxbasis_use = df.addons.make_auxbasis(mol, mp2fit=False)
   else:
@@ -671,6 +667,8 @@ def _eval_df_hartree_two_zone(
     chunk_size: int = 16384,
 ) -> np.ndarray:
   """Evaluates RI-J Hartree potential with exact near-zone + Chebyshev far-zone."""
+  from pyscf import gto
+
   n_grids = coords.shape[0]
   if near_es_cutoff_bohr is None or near_es_cutoff_bohr <= 0.0 or auxmol.natm == 0:
     v_h = np.zeros(n_grids, dtype=np.float64)
@@ -819,6 +817,8 @@ def _run_cpu_rks(
     rks_level_shift: float = 0.0,
 ) -> dft.rks.RKS:
   """Runs CPU restricted Kohn-Sham DFT with automatic damped/level-shift retry."""
+  from pyscf import dft
+
   mf = dft.RKS(mol, xc=xc_code)
   if use_df:
     mf = mf.density_fit()
@@ -895,6 +895,8 @@ def run_gpu4pyscf_rks(
     gpu_python: Optional[str] = None,
 ) -> dft.rks.RKS:
   """Runs density-fitted RKS via ``gpu4pyscf`` subprocess with CPU fallback."""
+  from pyscf import dft
+
   if not getattr(mol, "_built", False):
     mol.build()
   if not gpu_python:
@@ -1013,6 +1015,12 @@ def build_fde_grid_from_pyscf(
     ]
 ):
   """Runs supermolecule KS-DFT + Pipek-Mezey localization and builds 3D FDE grid."""
+  import pyscf.lib
+  from pyscf import dft
+  from pyscf import gto
+  from pyscf import lo
+  from pyscf.dft import numint
+
   if not pyscf.lib.param.TMPDIR:
     pyscf.lib.param.TMPDIR = tempfile.gettempdir()
   if not getattr(mol, "_built", False):
@@ -1561,6 +1569,8 @@ def _make_ghost_B_submol(
     n_elec_A: int,
 ) -> gto.Mole:
   """Clones ``mol`` with ``X-`` ghost atoms on B so ``energy_nuc == E_nn^AA``."""
+  from pyscf import gto
+
   set_A = set(int(i) for i in atom_idx_A)
   atom_specs = []
   basis_dict: dict[str, Any] = {}
@@ -1619,6 +1629,12 @@ def compute_linearized_fde_const_energy(
        offset ``const_energy_with_env = E_KS^sup[dm_tot] - E_KS^A[dm_A_emb]
        - Tr(dm_A_emb V_emb)``.
   """
+  import pyscf.lib
+  from pyscf import dft
+  from pyscf import gto
+  from pyscf import scf
+  from pyscf.dft import numint
+
   if not pyscf.lib.param.TMPDIR:
     pyscf.lib.param.TMPDIR = tempfile.gettempdir()
   if not getattr(mol, "_built", False):
@@ -1878,6 +1894,11 @@ def _estimate_pm_orth_ke_double_count(
   by ``(E_KS^B[dm_B] + E_es^AB + E_nad - int rho_A v_nad) - (E_KS^sup[dm_tot] -
   E_KS^A[dm_A_emb] - Tr(dm_A_emb V_emb)) = Delta T_orth^B + E_nad^ke_err``.
   """
+  from pyscf import dft
+  from pyscf import gto
+  from pyscf import scf
+  from pyscf.dft import numint
+
   coords_A = np.stack([np.asarray(mol.atom_coord(ia), dtype=np.float64) for ia in idx_A], axis=0)
   coords_B = np.stack([np.asarray(mol.atom_coord(ib), dtype=np.float64) for ib in idx_B], axis=0)
   min_dist_B = np.min(np.linalg.norm(coords_B[:, None, :] - coords_A[None, :, :], axis=-1), axis=-1)
@@ -2016,6 +2037,9 @@ def _compute_monomer_fat_const_energy(
     use_nad: bool = True,
 ) -> dict[str, float]:
   """Computes exact non-double-counted constant energy for Monomer Freeze-and-Thaw."""
+  from pyscf import dft
+  from pyscf.dft import numint
+
   ni = numint.NumInt()
   grids = dft.gen_grid.Grids(super_mol)
   grids.level = int(grid_level)
@@ -2116,6 +2140,10 @@ def _eval_vv10_nad_grid_and_becke(
     chunk_size: int = 16384,
 ) -> tuple[np.ndarray, float, float, np.ndarray]:
   """Evaluates VV10 non-additive potential on the 3D box AND Becke energy/AO matrix."""
+  from pyscf import dft
+  from pyscf.dft import numint
+  from pyscf.dft.numint import _vv10nlc
+
   ni = numint.NumInt()
   vv_grids = dft.gen_grid.Grids(super_mol)
   vv_grids.level = int(vv10_grid_level)
@@ -2259,6 +2287,12 @@ def run_monomer_fat_pyscf(
   the exact non-local VV10 dispersion potential ``v_disp^{nad,VV10}(r)`` into
   ``v_emb_3d`` at zero runtime VMC cost.
   """
+  import pyscf.lib
+  from pyscf import dft
+  from pyscf import gto
+  from pyscf.dft import numint
+  from pyscf.scf import jk
+
   if not pyscf.lib.param.TMPDIR:
     pyscf.lib.param.TMPDIR = tempfile.gettempdir()
   if not getattr(mol_A, "_built", False):
@@ -2653,6 +2687,10 @@ def build_monomer_fde_hcore(
     chunk_size: int = 16384,
 ) -> tuple[np.ndarray, np.ndarray]:
   """Builds monomer A effective core Hamiltonian ``h_core^A + V_emb^{AA}``."""
+  import pyscf.lib
+  from pyscf import dft
+  from pyscf.dft import numint
+
   if not pyscf.lib.param.TMPDIR:
     pyscf.lib.param.TMPDIR = tempfile.gettempdir()
   if not getattr(mol_A, "_built", False):

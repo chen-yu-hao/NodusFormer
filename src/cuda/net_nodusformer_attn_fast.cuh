@@ -2,6 +2,7 @@
 
 #include "ferminet/net/pair_rbf.hpp"
 #include "src/cuda/net_common.cuh"
+#include "src/cuda/ozaki_fp64.cuh"
 
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -93,63 +94,81 @@ inline bool disable_fast_dense_v() noexcept {
   return kDisabled;
 }
 
-template <int KernelTag, typename T, typename KernelFn>
-inline void configure_attn_kernel_smem(int device_id,
-                                       KernelFn kernel,
-                                       std::size_t smem_bytes,
-                                       std::size_t default_smem,
-                                       cudaStream_t stream) {
+template <typename KernelFn>
+inline std::size_t static_smem_bytes(int device_id, KernelFn kernel) {
   int cur_dev = -1;
   if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != device_id) {
     FERMINET_CUDA_CHECK(cudaSetDevice(device_id));
   }
+  cudaFuncAttributes attr{};
+  FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+  return static_cast<std::size_t>(attr.sharedSizeBytes);
+}
 
-  static std::mutex s_mu;
-  static std::vector<std::size_t> s_max_dyn_per_dev;
-  static std::vector<std::size_t> s_static_smem_per_dev;
-  static std::vector<bool> s_carveout_set;
-  const std::size_t dev_idx = static_cast<std::size_t>(std::max(device_id, 0));
-  {
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (dev_idx < s_carveout_set.size() && s_carveout_set[dev_idx]) {
-      const std::size_t def_dyn =
-          (default_smem > s_static_smem_per_dev[dev_idx])
-              ? (default_smem - s_static_smem_per_dev[dev_idx])
-              : 0;
-      if (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn_per_dev[dev_idx]) {
-        return;
-      }
+template <typename KernelFn>
+inline std::size_t max_legal_dyn_smem(int device_id,
+                                      KernelFn kernel,
+                                      std::size_t max_total_smem) {
+  const std::size_t st = static_smem_bytes(device_id, kernel);
+  return (max_total_smem > st) ? (max_total_smem - st) : 0;
+}
+
+template <int KernelTag, typename T, typename KernelFn>
+inline bool configure_attn_kernel_smem(const CudaContext& ctx,
+                                       KernelFn kernel,
+                                       std::size_t smem_bytes) {
+  return configure_kernel_smem(ctx, kernel, smem_bytes, true);
+}
+
+template <int KernelTag, typename T, typename KernelFn, typename LaunchFn>
+inline void launch_general_attn_with_fallback(CudaContext& ctx,
+                                              std::size_t B_c,
+                                              std::size_t ne,
+                                              std::size_t H,
+                                              std::size_t warp_stride,
+                                              std::size_t max_b_sub,
+                                              KernelFn kernel,
+                                              LaunchFn&& launch_fn) {
+  int chosen_warps = 0;
+  std::size_t chosen_smem = 0;
+  for (int w = kAttnWarpsPerCta; w >= 1; w >>= 1) {
+    const std::size_t smem_bytes = static_cast<std::size_t>(w) * warp_stride * sizeof(T);
+    if (configure_attn_kernel_smem<KernelTag, T>(ctx, kernel, smem_bytes)) {
+      chosen_warps = w;
+      chosen_smem = smem_bytes;
+      break;
     }
   }
-
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess ||
-      cap != cudaStreamCaptureStatusNone) {
+  if (chosen_warps > 0) {
+    const unsigned int i_blocks =
+        static_cast<unsigned int>((ne + static_cast<std::size_t>(chosen_warps) - 1) /
+                                  static_cast<std::size_t>(chosen_warps));
+    const unsigned int threads = static_cast<unsigned int>(chosen_warps * 32);
+    for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+      const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+      const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
+      launch_fn(grid, threads, chosen_smem, b0, b_sub, static_cast<T*>(nullptr));
+      FERMINET_CUDA_LAUNCH_CHECK();
+    }
     return;
   }
 
-  std::lock_guard<std::mutex> lk(s_mu);
-  if (dev_idx >= s_carveout_set.size()) {
-    s_carveout_set.resize(dev_idx + 1, false);
-    s_static_smem_per_dev.resize(dev_idx + 1, 0);
-    s_max_dyn_per_dev.resize(dev_idx + 1, 0);
-  }
-  if (!s_carveout_set[dev_idx]) {
-    cudaFuncAttributes attr{};
-    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
-    s_static_smem_per_dev[dev_idx] = attr.sharedSizeBytes;
-    (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    s_carveout_set[dev_idx] = true;
-  }
-  const std::size_t def_dyn =
-      (default_smem > s_static_smem_per_dev[dev_idx])
-          ? (default_smem - s_static_smem_per_dev[dev_idx])
-          : 0;
-  if (smem_bytes > def_dyn && smem_bytes > s_max_dyn_per_dev[dev_idx]) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    s_max_dyn_per_dev[dev_idx] = smem_bytes;
+  // Global-scratch fallback when even 1 warp/CTA exceeds max legal dynamic shared memory.
+  const std::size_t per_b_elems = H * ne * warp_stride;
+  const std::size_t per_b_bytes = per_b_elems * sizeof(T);
+  const std::size_t max_b_gscr = std::min(
+      max_b_sub,
+      std::max<std::size_t>(1, (64ULL << 20) / std::max<std::size_t>(1, per_b_bytes)));
+  const std::size_t b_step = std::min(B_c, max_b_gscr);
+  DeviceArenaScope g_scope(ctx.arena());
+  T* g_scr = ctx.arena().alloc<T>(b_step * per_b_elems);
+  const unsigned int i_blocks =
+      static_cast<unsigned int>((ne + kAttnWarpsPerCta - 1) / kAttnWarpsPerCta);
+  for (std::size_t b0 = 0; b0 < B_c; b0 += b_step) {
+    const std::size_t b_sub = std::min<std::size_t>(b_step, B_c - b0);
+    const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
+    launch_fn(grid, kAttnThreads, 0, b0, b_sub, g_scr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1017,14 +1036,16 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
     std::size_t bias_col0,
     DeviceJetView<T> out,
     std::size_t warp_stride,
-    T* __restrict__ saved_probs = nullptr) {
+    T* __restrict__ saved_probs = nullptr,
+    T* __restrict__ global_scr = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
   if (bh_sub >= B_sub * H) return;
   const std::size_t b = b_offset + (bh_sub / H);
   const std::size_t h = bh_sub % H;
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kAttnWarpsPerCta +
+  const std::size_t warps_per_cta = static_cast<std::size_t>(blockDim.x) >> 5;
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * warps_per_cta +
                         static_cast<std::size_t>(wid);
   if (i >= ne) return;
 
@@ -1036,7 +1057,9 @@ __global__ void sparse_qk_bias_attention_jet_fast_general_kernel(
   const std::size_t nn = ne * ne;
 
   extern __shared__ unsigned char smem_raw[];
-  T* scr = reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride;
+  T* scr = (global_scr != nullptr)
+               ? (global_scr + (bh_sub * ne + i) * warp_stride)
+               : (reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride);
   T* s_arr = scr;
   T* qdk_cur = s_arr + ne;
   T* inn_arr = qdk_cur + ne;
@@ -1797,14 +1820,16 @@ __global__ void factored_dense_q_bias_attention_jet_fast_general_kernel(
     std::size_t bias_col0,
     DeviceJetView<T> out,
     std::size_t warp_stride,
-    T* __restrict__ saved_probs = nullptr) {
+    T* __restrict__ saved_probs = nullptr,
+    T* __restrict__ global_scr = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
   if (bh_sub >= B_sub * H) return;
   const std::size_t b = b_offset + (bh_sub / H);
   const std::size_t h = bh_sub % H;
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kAttnWarpsPerCta +
+  const std::size_t warps_per_cta = static_cast<std::size_t>(blockDim.x) >> 5;
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * warps_per_cta +
                         static_cast<std::size_t>(wid);
   if (i >= ne) return;
 
@@ -1816,7 +1841,9 @@ __global__ void factored_dense_q_bias_attention_jet_fast_general_kernel(
   const std::size_t nn = ne * ne;
 
   extern __shared__ unsigned char smem_raw[];
-  T* scr = reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride;
+  T* scr = (global_scr != nullptr)
+               ? (global_scr + (bh_sub * ne + i) * warp_stride)
+               : (reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride);
   T* s_arr = scr;
   T* bj_cur = s_arr + ne;
   T* ir_arr = bj_cur + ne;
@@ -3230,6 +3257,7 @@ inline void launch_symmetrize_bias_8p_head_major(CudaContext& ctx,
     const dim3 grid(static_cast<unsigned int>(n_ut_tiles), static_cast<unsigned int>(bh_sub));
     detail_attn::symmetrize_bias_8p_head_major_kernel<T>
         <<<grid, block, 0, ctx.stream()>>>(bh0, bh_sub, ne, n_tiles, h_tot, b_8p_u_all, b_hm_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3262,20 +3290,24 @@ inline void launch_build_fused_bias_8p_head_major(CudaContext& ctx,
         detail_attn::build_fused_bias_8p_head_major_kernel<T, false, true>
             <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
                                                nullptr, pair_w_cat, b_hm_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         detail_attn::build_fused_bias_8p_head_major_kernel<T, false, false>
             <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
                                                nullptr, pair_w_cat, b_hm_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (core_rbf) {
         detail_attn::build_fused_bias_8p_head_major_kernel<T, true, true>
             <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
                                                d_metric_c, pair_w_cat, b_hm_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         detail_attn::build_fused_bias_8p_head_major_kernel<T, true, false>
             <<<grid, block, 0, ctx.stream()>>>(b0, b_sub, ne, n_tiles, h_tot, d_R_c, d_spins,
                                                d_metric_c, pair_w_cat, b_hm_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   }
@@ -3301,11 +3333,6 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
                                 detail_attn::kAttnWarpsPerCta);
   const std::size_t max_b_sub = std::max<std::size_t>(1, 32768 / H);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 0) ? ctx.props().shared_mem_per_block : (48 * 1024);
-  const std::size_t max_smem =
-      std::max(default_smem, ctx.props().shared_mem_per_block_optin);
-  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
 
   if (qk_dim <= detail_attn::kMaxFastQk && v_dim <= detail_attn::kMaxFastV) {
     const std::size_t warp_stride = 2 * ne + 6 * detail_attn::kMaxFastQk;
@@ -3314,10 +3341,9 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
     const std::size_t smem_bytes =
         (detail_attn::kAttnWarpsPerCta * warp_stride + tile_elems) * sizeof(T);
     const bool exact_8_16 = (qk_dim == 8 && v_dim == 16);
-    if (exact_8_16) {
-      detail_attn::configure_attn_kernel_smem<0, T>(
-          ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, true>,
-          smem_bytes, default_smem, ctx.stream());
+    if (exact_8_16 &&
+        detail_attn::configure_attn_kernel_smem<0, T>(
+            ctx, detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, true>, smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -3325,11 +3351,13 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
                 warp_stride, saved_probs);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
-    } else {
-      detail_attn::configure_attn_kernel_smem<1, T>(
-          ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, false>,
-          smem_bytes, default_smem, ctx.stream());
+      return;
+    } else if (!exact_8_16 &&
+               detail_attn::configure_attn_kernel_smem<1, T>(
+                   ctx, detail_attn::sparse_qk_bias_attention_jet_fast_coop_kernel<T, false>,
+                   smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -3337,9 +3365,10 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
                 warp_stride, saved_probs);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
+      return;
     }
-    return;
   }
 
   if (qk_dim <= detail_attn::kMaxFastQk) {
@@ -3352,14 +3381,14 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
         (detail_attn::kAttnWarpsPerCta * warp_stride +
          2 * detail_attn::kCoopJTile * (detail_attn::kMaxFastQk + 32)) *
         sizeof(T);
-    if (v_dim > 32 && qk_dim == 8 && smem_v64 <= max_dyn_smem) {
+    if (v_dim > 32 && qk_dim == 8) {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 63) / 64);
-      if (v_dim % 64 == 0) {
-        detail_attn::configure_attn_kernel_smem<100, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, true,
-                                                                            false>,
-            smem_v64, default_smem, ctx.stream());
+      if (v_dim % 64 == 0 &&
+          detail_attn::configure_attn_kernel_smem<100, T>(
+              ctx,
+              detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, true,
+                                                                              false>,
+              smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3367,13 +3396,15 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   out, nullptr, warp_stride, saved_probs, nullptr);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<101, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, false,
-                                                                            false>,
-            smem_v64, default_smem, ctx.stream());
+        return;
+      } else if (v_dim % 64 != 0 &&
+                 detail_attn::configure_attn_kernel_smem<101, T>(
+                     ctx,
+                     detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true,
+                                                                                     false, false>,
+                     smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3381,18 +3412,19 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   out, nullptr, warp_stride, saved_probs, nullptr);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
-    if (smem_v32 <= max_dyn_smem) {
+    {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
-      if (qk_dim == 8 && v_dim % 32 == 0) {
-        detail_attn::configure_attn_kernel_smem<102, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
-                                                                            false>,
-            smem_v32, default_smem, ctx.stream());
+      if (qk_dim == 8 && v_dim % 32 == 0 &&
+          detail_attn::configure_attn_kernel_smem<102, T>(
+              ctx,
+              detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
+                                                                              false>,
+              smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3400,13 +3432,15 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   out, nullptr, warp_stride, saved_probs, nullptr);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<103, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false, false,
-                                                                            false>,
-            smem_v32, default_smem, ctx.stream());
+        return;
+      } else if (!(qk_dim == 8 && v_dim % 32 == 0) &&
+                 detail_attn::configure_attn_kernel_smem<103, T>(
+                     ctx,
+                     detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false,
+                                                                                     false, false>,
+                     smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3414,26 +3448,25 @@ inline void launch_sparse_qk_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   out, nullptr, warp_stride, saved_probs, nullptr);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
   }
 
   {
     const std::size_t warp_stride = 3 * ne + v_dim;
-    const std::size_t smem_bytes = detail_attn::kAttnWarpsPerCta * warp_stride * sizeof(T);
-    detail_attn::configure_attn_kernel_smem<2, T>(
-        ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>,
-        smem_bytes, default_smem, ctx.stream());
-    for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-      const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-      const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
-      detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>
-          <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
-              b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-              warp_stride, saved_probs);
-    }
+    detail_attn::launch_general_attn_with_fallback<2, T>(
+        ctx, B_c, ne, H, warp_stride, max_b_sub,
+        detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>,
+        [&](dim3 grid, unsigned int threads, std::size_t smem_bytes, std::size_t b0,
+            std::size_t b_sub, T* g_scr) {
+          detail_attn::sparse_qk_bias_attention_jet_fast_general_kernel<T>
+              <<<grid, threads, smem_bytes, ctx.stream()>>>(
+                  b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                  out, warp_stride, saved_probs, g_scr);
+        });
   }
 }
 
@@ -3457,11 +3490,6 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
                                 detail_attn::kAttnWarpsPerCta);
   const std::size_t max_b_sub = std::max<std::size_t>(1, 32768 / H);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 0) ? ctx.props().shared_mem_per_block : (48 * 1024);
-  const std::size_t max_smem =
-      std::max(default_smem, ctx.props().shared_mem_per_block_optin);
-  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
 
   if (qk_dim <= detail_attn::kMaxFastQk && v_dim <= detail_attn::kMaxFastV) {
     const std::size_t warp_stride =
@@ -3472,10 +3500,10 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
     const std::size_t smem_bytes =
         (detail_attn::kAttnWarpsPerCta * warp_stride + tile_elems) * sizeof(T);
     const bool exact_8_16 = (qk_dim == 8 && v_dim == 16);
-    if (exact_8_16) {
-      detail_attn::configure_attn_kernel_smem<3, T>(
-          ctx.device_id(), detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, true>,
-          smem_bytes, default_smem, ctx.stream());
+    if (exact_8_16 &&
+        detail_attn::configure_attn_kernel_smem<3, T>(
+            ctx, detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, true>,
+            smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -3483,11 +3511,14 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                 out, warp_stride, saved_probs);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
-    } else {
-      detail_attn::configure_attn_kernel_smem<4, T>(
-          ctx.device_id(), detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, false>,
-          smem_bytes, default_smem, ctx.stream());
+      return;
+    } else if (!exact_8_16 &&
+               detail_attn::configure_attn_kernel_smem<4, T>(
+                   ctx,
+                   detail_attn::factored_dense_q_bias_attention_jet_fast_coop_kernel<T, false>,
+                   smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -3495,9 +3526,10 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                 out, warp_stride, saved_probs);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
+      return;
     }
-    return;
   }
 
   if (qk_dim <= detail_attn::kMaxFastQk) {
@@ -3512,14 +3544,14 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
         (detail_attn::kAttnWarpsPerCta * warp_stride +
          2 * detail_attn::kCoopJTile * (detail_attn::kMaxFastQk + 32)) *
         sizeof(T);
-    if (v_dim > 32 && qk_dim == 8 && smem_v64 <= max_dyn_smem) {
+    if (v_dim > 32 && qk_dim == 8) {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 63) / 64);
-      if (v_dim % 64 == 0) {
-        detail_attn::configure_attn_kernel_smem<104, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, true,
-                                                                                   false>,
-            smem_v64, default_smem, ctx.stream());
+      if (v_dim % 64 == 0 &&
+          detail_attn::configure_attn_kernel_smem<104, T>(
+              ctx,
+              detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 2, true,
+                                                                                     true, false>,
+              smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3528,13 +3560,15 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_full, nullptr, k_5p, v_5p, b_hm_all, h_tot,
                   bias_col0, out, nullptr, warp_stride, saved_probs);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<105, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 2, true,
-                                                                                   false, false>,
-            smem_v64, default_smem, ctx.stream());
+        return;
+      } else if (v_dim % 64 != 0 &&
+                 detail_attn::configure_attn_kernel_smem<105, T>(
+                     ctx,
+                     detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<
+                         T, 2, true, false, false>,
+                     smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3543,18 +3577,19 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_full, nullptr, k_5p, v_5p, b_hm_all, h_tot,
                   bias_col0, out, nullptr, warp_stride, saved_probs);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
-    if (smem_v32 <= max_dyn_smem) {
+    {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
-      if (qk_dim == 8 && v_dim % 32 == 0) {
-        detail_attn::configure_attn_kernel_smem<106, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
-                                                                                   false>,
-            smem_v32, default_smem, ctx.stream());
+      if (qk_dim == 8 && v_dim % 32 == 0 &&
+          detail_attn::configure_attn_kernel_smem<106, T>(
+              ctx,
+              detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true,
+                                                                                     true, false>,
+              smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3563,13 +3598,15 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_full, nullptr, k_5p, v_5p, b_hm_all, h_tot,
                   bias_col0, out, nullptr, warp_stride, saved_probs);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<107, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, false,
-                                                                                   false, false>,
-            smem_v32, default_smem, ctx.stream());
+        return;
+      } else if (!(qk_dim == 8 && v_dim % 32 == 0) &&
+                 detail_attn::configure_attn_kernel_smem<107, T>(
+                     ctx,
+                     detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<
+                         T, 1, false, false, false>,
+                     smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -3578,27 +3615,26 @@ inline void launch_factored_dense_q_bias_attention_jet_fast(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_full, nullptr, k_5p, v_5p, b_hm_all, h_tot,
                   bias_col0, out, nullptr, warp_stride, saved_probs);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
   }
 
   {
     const std::size_t warp_stride =
         3 * ne + v_dim + 3 * qk_dim + qk_dim * v_dim + qk_dim * qk_dim;
-    const std::size_t smem_bytes = detail_attn::kAttnWarpsPerCta * warp_stride * sizeof(T);
-    detail_attn::configure_attn_kernel_smem<5, T>(
-        ctx.device_id(), detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>,
-        smem_bytes, default_smem, ctx.stream());
-    for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-      const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-      const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
-      detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>
-          <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
-              b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0, out,
-              warp_stride, saved_probs);
-    }
+    detail_attn::launch_general_attn_with_fallback<5, T>(
+        ctx, B_c, ne, H, warp_stride, max_b_sub,
+        detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>,
+        [&](dim3 grid, unsigned int threads, std::size_t smem_bytes, std::size_t b0,
+            std::size_t b_sub, T* g_scr) {
+          detail_attn::factored_dense_q_bias_attention_jet_fast_general_kernel<T>
+              <<<grid, threads, smem_bytes, ctx.stream()>>>(
+                  b0, b_sub, ne, H, qk_dim, v_dim, q_full, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                  out, warp_stride, saved_probs, g_scr);
+        });
   }
 }
 
@@ -4223,14 +4259,16 @@ __global__ void sparse_qk_bias_attention_jet_tm_general_kernel(std::size_t b0,
                                                                T* __restrict__ a_tm,
                                                                std::size_t warp_stride,
                                                                T* __restrict__ saved_probs = nullptr,
-                                                               T* __restrict__ saved_out0 = nullptr) {
+                                                               T* __restrict__ saved_out0 = nullptr,
+                                                               T* __restrict__ global_scr = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
   if (bh_sub >= B_sub * H) return;
   const std::size_t b = b0 + (bh_sub / H);
   const std::size_t h = bh_sub % H;
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kAttnWarpsPerCta +
+  const std::size_t warps_per_cta = static_cast<std::size_t>(blockDim.x) >> 5;
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * warps_per_cta +
                         static_cast<std::size_t>(wid);
   if (i >= ne) return;
 
@@ -4243,7 +4281,9 @@ __global__ void sparse_qk_bias_attention_jet_tm_general_kernel(std::size_t b0,
   const std::size_t n_pl = 3 * ne + 2;
 
   extern __shared__ unsigned char smem_raw[];
-  T* scr = reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride;
+  T* scr = (global_scr != nullptr)
+               ? (global_scr + (bh_sub * ne + i) * warp_stride)
+               : (reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride);
   T* s_arr = scr;
   T* qdk_cur = s_arr + ne;
   T* inn_arr = qdk_cur + ne;
@@ -5639,14 +5679,16 @@ __global__ void factored_dense_q_bias_attention_jet_tm_general_kernel(std::size_
                                                                       std::size_t bias_col0,
                                                                       T* __restrict__ a_tm,
                                                                       std::size_t warp_stride,
-                                                                      T* __restrict__ saved_probs = nullptr) {
+                                                                      T* __restrict__ saved_probs = nullptr,
+                                                                      T* __restrict__ global_scr = nullptr) {
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const std::size_t bh_sub = static_cast<std::size_t>(blockIdx.y);
   if (bh_sub >= B_sub * H) return;
   const std::size_t b = b0 + (bh_sub / H);
   const std::size_t h = bh_sub % H;
-  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kAttnWarpsPerCta +
+  const std::size_t warps_per_cta = static_cast<std::size_t>(blockDim.x) >> 5;
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * warps_per_cta +
                         static_cast<std::size_t>(wid);
   if (i >= ne) return;
 
@@ -5659,7 +5701,9 @@ __global__ void factored_dense_q_bias_attention_jet_tm_general_kernel(std::size_
   const std::size_t n_pl = 3 * ne + 2;
 
   extern __shared__ unsigned char smem_raw[];
-  T* scr = reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride;
+  T* scr = (global_scr != nullptr)
+               ? (global_scr + (bh_sub * ne + i) * warp_stride)
+               : (reinterpret_cast<T*>(smem_raw) + static_cast<std::size_t>(wid) * warp_stride);
   T* s_arr = scr;
   T* bj_cur = s_arr + ne;
   T* ir_arr = bj_cur + ne;
@@ -7689,7 +7733,7 @@ __global__ void sparse_dense_add_jet_tm_kernel(std::size_t B_c,
 }
 
 // Head-Major (`[B_c, ne, H, n_pl, qk_dim]`) sparse-to-dense 5-plane addition:
-__global__ void sparse_dense_add_jet_hm_fp32_kernel(std::size_t B_c,
+__global__ inline void sparse_dense_add_jet_hm_fp32_kernel(std::size_t B_c,
                                                     std::size_t ne,
                                                     std::size_t H,
                                                     std::size_t qk_dim,
@@ -8390,18 +8434,9 @@ void fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel(
 }  // namespace detail_attn
 
 inline void preconfigure_fp32_waa_hm_kernels(const CudaContext& ctx) {
-  const std::size_t def_smem = ctx.props().shared_mem_per_block;
-  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  auto cfg_carveout = [](auto fn) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
-  };
+  auto cfg_carveout = [&](auto fn) { (void)configure_kernel_smem(ctx, fn, 0, true); };
   auto cfg_dyn = [&](auto fn, std::size_t bytes) {
-    if (bytes > def_smem && bytes <= max_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
-    }
-    cfg_carveout(fn);
+    (void)configure_kernel_smem(ctx, fn, bytes, true);
   };
   cfg_carveout(detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<float, true, true, 32>);
   cfg_carveout(detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<float, true, true>);
@@ -8444,11 +8479,6 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
                                 detail_attn::kAttnWarpsPerCta);
   const std::size_t max_b_sub = std::max<std::size_t>(1, 32768 / H);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 0) ? ctx.props().shared_mem_per_block : (48 * 1024);
-  const std::size_t max_smem =
-      std::max(default_smem, ctx.props().shared_mem_per_block_optin);
-  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
 
   if (qk_dim <= detail_attn::kMaxFastQk && v_dim <= detail_attn::kMaxFastV) {
     const std::size_t warp_stride = 2 * ne + 6 * detail_attn::kMaxFastQk;
@@ -8459,25 +8489,26 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
     const bool exact_8_16 = (qk_dim == 8 && v_dim == 16);
     if (exact_8_16 && head_major) {
       if constexpr (std::is_same_v<T, float>) {
-        detail_attn::configure_attn_kernel_smem<18, float>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<float, true, true>, smem_bytes,
-            default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
-          detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<float, true, true>
-              <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                  a_tm, warp_stride, saved_probs, saved_out0);
+        if (detail_attn::configure_attn_kernel_smem<18, float>(
+                ctx, detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<float, true, true>,
+                smem_bytes)) {
+          for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+            const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+            const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
+            detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<float, true, true>
+                <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
+                    b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                    a_tm, warp_stride, saved_probs, saved_out0);
+            FERMINET_CUDA_LAUNCH_CHECK();
+          }
+          return;
         }
-        return;
       }
     }
-    if (exact_8_16) {
-      detail_attn::configure_attn_kernel_smem<10, T>(
-          ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<T, true, false>,
-          smem_bytes, default_smem, ctx.stream());
+    if (exact_8_16 &&
+        detail_attn::configure_attn_kernel_smem<10, T>(
+            ctx, detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<T, true, false>,
+            smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -8485,11 +8516,13 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                 a_tm, warp_stride, saved_probs, saved_out0);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
-    } else {
-      detail_attn::configure_attn_kernel_smem<11, T>(
-          ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<T, false, false>,
-          smem_bytes, default_smem, ctx.stream());
+      return;
+    } else if (!exact_8_16 &&
+               detail_attn::configure_attn_kernel_smem<11, T>(
+                   ctx, detail_attn::sparse_qk_bias_attention_jet_tm_coop_kernel<T, false, false>,
+                   smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -8497,9 +8530,10 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                 a_tm, warp_stride, saved_probs, saved_out0);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
+      return;
     }
-    return;
   }
 
   if (!head_major && qk_dim <= detail_attn::kMaxFastQk) {
@@ -8512,13 +8546,14 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
         (detail_attn::kAttnWarpsPerCta * warp_stride +
          2 * detail_attn::kCoopJTile * (detail_attn::kMaxFastQk + 32)) *
         sizeof(T);
-    if (v_dim > 32 && qk_dim == 8 && smem_v64 <= max_dyn_smem) {
+    if (v_dim > 32 && qk_dim == 8) {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 63) / 64);
-      if (v_dim % 64 == 0) {
-        detail_attn::configure_attn_kernel_smem<110, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, true, true>,
-            smem_v64, default_smem, ctx.stream());
+      if (v_dim % 64 == 0 &&
+          detail_attn::configure_attn_kernel_smem<110, T>(
+              ctx,
+              detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, true,
+                                                                              true>,
+              smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8526,13 +8561,15 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<111, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, false,
-                                                                            true>,
-            smem_v64, default_smem, ctx.stream());
+        return;
+      } else if (v_dim % 64 != 0 &&
+                 detail_attn::configure_attn_kernel_smem<111, T>(
+                     ctx,
+                     detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 2, true,
+                                                                                     false, true>,
+                     smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8540,17 +8577,19 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v64, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
-    if (smem_v32 <= max_dyn_smem) {
+    {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
-      if (qk_dim == 8 && v_dim % 32 == 0) {
-        detail_attn::configure_attn_kernel_smem<112, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true, true>,
-            smem_v32, default_smem, ctx.stream());
+      if (qk_dim == 8 && v_dim % 32 == 0 &&
+          detail_attn::configure_attn_kernel_smem<112, T>(
+              ctx,
+              detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
+                                                                              true>,
+              smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8558,13 +8597,15 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<113, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false, false,
-                                                                            true>,
-            smem_v32, default_smem, ctx.stream());
+        return;
+      } else if (!(qk_dim == 8 && v_dim % 32 == 0) &&
+                 detail_attn::configure_attn_kernel_smem<113, T>(
+                     ctx,
+                     detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false,
+                                                                                     false, true>,
+                     smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8572,9 +8613,10 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
               <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
                   b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                   DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
   }
 
@@ -8586,53 +8628,54 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
         (detail_attn::kAttnWarpsPerCta * warp_stride +
          2 * detail_attn::kCoopJTile * (kMaxQk16 + 32)) *
         sizeof(T);
-    if (smem_v32 <= max_dyn_smem) {
-      const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
-      if (qk_dim == 16 && v_dim % 32 == 0) {
+    const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
+    if (qk_dim == 16 && v_dim % 32 == 0 &&
         detail_attn::configure_attn_kernel_smem<140, T>(
-            ctx.device_id(),
+            ctx,
             detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true, true,
                                                                             16>,
-            smem_v32, default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
-          detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true, true,
-                                                                          16>
-              <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                  DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
-        }
-      } else if (qk_dim == 16) {
-        detail_attn::configure_attn_kernel_smem<141, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, false, true,
-                                                                            16>,
-            smem_v32, default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
-          detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, false, true,
-                                                                          16>
-              <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                  DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
-        }
-      } else {
-        detail_attn::configure_attn_kernel_smem<142, T>(
-            ctx.device_id(),
-            detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false, false,
-                                                                            true, 16>,
-            smem_v32, default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
-          detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false, false, true,
-                                                                          16>
-              <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                  DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
-        }
+            smem_v32)) {
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
+        detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true, true, 16>
+            <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
+        FERMINET_CUDA_LAUNCH_CHECK();
+      }
+      return;
+    } else if (qk_dim == 16 && v_dim % 32 != 0 &&
+               detail_attn::configure_attn_kernel_smem<141, T>(
+                   ctx,
+                   detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true,
+                                                                                   false, true, 16>,
+                   smem_v32)) {
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
+        detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, false, true, 16>
+            <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
+        FERMINET_CUDA_LAUNCH_CHECK();
+      }
+      return;
+    } else if (qk_dim != 16 &&
+               detail_attn::configure_attn_kernel_smem<142, T>(
+                   ctx,
+                   detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false,
+                                                                                   false, true, 16>,
+                   smem_v32)) {
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
+        detail_attn::sparse_qk_bias_attention_jet_fast_coop_wide_kernel<T, 1, false, false, true,
+                                                                        16>
+            <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                DeviceJetView<T>{}, a_tm, warp_stride, saved_probs, saved_out0);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       return;
     }
@@ -8651,11 +8694,11 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
           (detail_attn::kAttnWarpsPerCta * warp_stride +
            2 * detail_attn::kCoopJTile * (kQkS + kVS)) *
           sizeof(T);
-      if (smem_bytes > max_dyn_smem) return false;
-      detail_attn::configure_attn_kernel_smem<kCid, T>(
-          ctx.device_id(),
-          detail_attn::sparse_qk_bias_attention_jet_tm_spec_kernel<T, kQk, kVd>, smem_bytes,
-          default_smem, ctx.stream());
+      if (!detail_attn::configure_attn_kernel_smem<kCid, T>(
+              ctx, detail_attn::sparse_qk_bias_attention_jet_tm_spec_kernel<T, kQk, kVd>,
+              smem_bytes)) {
+        return false;
+      }
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -8663,6 +8706,7 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, a_tm, warp_stride,
                 saved_probs, saved_out0);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       return true;
     };
@@ -8685,18 +8729,16 @@ inline void launch_sparse_qk_bias_attention_jet_tm(CudaContext& ctx,
 
   {
     const std::size_t warp_stride = 3 * ne + v_dim;
-    const std::size_t smem_bytes = detail_attn::kAttnWarpsPerCta * warp_stride * sizeof(T);
-    detail_attn::configure_attn_kernel_smem<13, T>(
-        ctx.device_id(), detail_attn::sparse_qk_bias_attention_jet_tm_general_kernel<T>,
-        smem_bytes, default_smem, ctx.stream());
-    for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-      const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-      const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
-      detail_attn::sparse_qk_bias_attention_jet_tm_general_kernel<T>
-          <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
-              b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, a_tm,
-              warp_stride, saved_probs, saved_out0);
-    }
+    detail_attn::launch_general_attn_with_fallback<13, T>(
+        ctx, B_c, ne, H, warp_stride, max_b_sub,
+        detail_attn::sparse_qk_bias_attention_jet_tm_general_kernel<T>,
+        [&](dim3 grid, unsigned int threads, std::size_t smem_bytes, std::size_t b0,
+            std::size_t b_sub, T* g_scr) {
+          detail_attn::sparse_qk_bias_attention_jet_tm_general_kernel<T>
+              <<<grid, threads, smem_bytes, ctx.stream()>>>(
+                  b0, b_sub, ne, H, qk_dim, v_dim, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                  a_tm, warp_stride, saved_probs, saved_out0, g_scr);
+        });
   }
 }
 
@@ -8722,11 +8764,6 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
       static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
                                 detail_attn::kAttnWarpsPerCta);
   const std::size_t max_b_sub = std::max<std::size_t>(1, 32768 / H);
-  const std::size_t default_smem =
-      (ctx.props().shared_mem_per_block > 0) ? ctx.props().shared_mem_per_block : (48 * 1024);
-  const std::size_t max_smem =
-      std::max(default_smem, ctx.props().shared_mem_per_block_optin);
-  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
 
   // Narrow and generic kernels add a residual; only the wide kernel can
   // write a projected attention Jet directly without first clearing all D+2 planes.
@@ -8758,28 +8795,30 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
             4 * kHmJTile * (detail_attn::kMaxFastQk + detail_attn::kMaxFastV);
         const std::size_t sm32 =
             (detail_attn::kAttnWarpsPerCta * ws32 + te32) * sizeof(float);
-        detail_attn::configure_attn_kernel_smem<19, float>(
-            ctx.device_id(),
+        if (detail_attn::configure_attn_kernel_smem<19, float>(
+                ctx,
+                detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<float, true, true,
+                                                                                kHmJTile>,
+                sm32)) {
+          for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+            const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+            const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
             detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<float, true, true,
-                                                                            kHmJTile>,
-            sm32, default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
-          detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<float, true, true,
-                                                                          kHmJTile>
-              <<<grid, detail_attn::kAttnThreads, sm32, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
-                  a_tm, ws32, saved_probs);
+                                                                            kHmJTile>
+                <<<grid, detail_attn::kAttnThreads, sm32, ctx.stream()>>>(
+                    b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                    a_tm, ws32, saved_probs);
+            FERMINET_CUDA_LAUNCH_CHECK();
+          }
+          return;
         }
-        return;
       }
     }
-    if (exact_8_16) {
-      detail_attn::configure_attn_kernel_smem<14, T>(
-          ctx.device_id(),
-          detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<T, true, false>,
-          smem_bytes, default_smem, ctx.stream());
+    if (exact_8_16 &&
+        detail_attn::configure_attn_kernel_smem<14, T>(
+            ctx,
+            detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<T, true, false>,
+            smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -8787,12 +8826,14 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                 a_tm, warp_stride, saved_probs);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
-    } else {
-      detail_attn::configure_attn_kernel_smem<15, T>(
-          ctx.device_id(),
-          detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<T, false, false>,
-          smem_bytes, default_smem, ctx.stream());
+      return;
+    } else if (!exact_8_16 &&
+               detail_attn::configure_attn_kernel_smem<15, T>(
+                   ctx,
+                   detail_attn::factored_dense_q_bias_attention_jet_tm_coop_kernel<T, false, false>,
+                   smem_bytes)) {
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -8800,9 +8841,10 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
                 b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
                 a_tm, warp_stride, saved_probs);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
+      return;
     }
-    return;
   }
 
   if (!head_major && qk_dim <= detail_attn::kMaxFastQk) {
@@ -8817,14 +8859,14 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
         (detail_attn::kAttnWarpsPerCta * warp_stride +
          2 * detail_attn::kCoopJTile * (detail_attn::kMaxFastQk + 32)) *
         sizeof(T);
-    if (v_dim > 32 && qk_dim == 8 && smem_v64 <= max_dyn_smem) {
+    if (v_dim > 32 && qk_dim == 8) {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 63) / 64);
-      if (v_dim % 64 == 0) {
-        detail_attn::configure_attn_kernel_smem<114, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 2, true, true,
-                                                                                   true>,
-            smem_v64, default_smem, ctx.stream());
+      if (v_dim % 64 == 0 &&
+          detail_attn::configure_attn_kernel_smem<114, T>(
+              ctx,
+              detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 2, true,
+                                                                                     true, true>,
+              smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8834,13 +8876,15 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
                   b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
                   overwrite);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<115, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 2, true,
-                                                                                   false, true>,
-            smem_v64, default_smem, ctx.stream());
+        return;
+      } else if (v_dim % 64 != 0 &&
+                 detail_attn::configure_attn_kernel_smem<115, T>(
+                     ctx,
+                     detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<
+                         T, 2, true, false, true>,
+                     smem_v64)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8850,18 +8894,19 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
                   b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
                   overwrite);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
-    if (smem_v32 <= max_dyn_smem) {
+    {
       const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
-      if (qk_dim == 8 && v_dim % 32 == 0) {
-        detail_attn::configure_attn_kernel_smem<116, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
-                                                                                   true>,
-            smem_v32, default_smem, ctx.stream());
+      if (qk_dim == 8 && v_dim % 32 == 0 &&
+          detail_attn::configure_attn_kernel_smem<116, T>(
+              ctx,
+              detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true,
+                                                                                     true, true>,
+              smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8871,13 +8916,15 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
                   b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
                   overwrite);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
-      } else {
-        detail_attn::configure_attn_kernel_smem<117, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, false,
-                                                                                   false, true>,
-            smem_v32, default_smem, ctx.stream());
+        return;
+      } else if (!(qk_dim == 8 && v_dim % 32 == 0) &&
+                 detail_attn::configure_attn_kernel_smem<117, T>(
+                     ctx,
+                     detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<
+                         T, 1, false, false, true>,
+                     smem_v32)) {
         for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
           const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
           const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
@@ -8887,9 +8934,10 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
                   b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
                   b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
                   overwrite);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
+        return;
       }
-      return;
     }
   }
 
@@ -8901,56 +8949,59 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
         (detail_attn::kAttnWarpsPerCta * warp_stride +
          2 * detail_attn::kCoopJTile * (kMaxQk16 + 32)) *
         sizeof(T);
-    if (smem_v32 <= max_dyn_smem) {
-      const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
-      if (qk_dim == 16 && v_dim % 32 == 0) {
+    const unsigned int n_slabs = static_cast<unsigned int>((v_dim + 31) / 32);
+    if (qk_dim == 16 && v_dim % 32 == 0 &&
         detail_attn::configure_attn_kernel_smem<143, T>(
-            ctx.device_id(),
+            ctx,
             detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
                                                                                    true, 16>,
-            smem_v32, default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
-          detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
-                                                                                 true, 16>
-              <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
-                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
-                  overwrite);
-        }
-      } else if (qk_dim == 16) {
-        detail_attn::configure_attn_kernel_smem<144, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true,
-                                                                                   false, true, 16>,
-            smem_v32, default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
-          detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, false,
-                                                                                 true, 16>
-              <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
-                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
-                  overwrite);
-        }
-      } else {
-        detail_attn::configure_attn_kernel_smem<145, T>(
-            ctx.device_id(),
-            detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, false,
-                                                                                   false, true, 16>,
-            smem_v32, default_smem, ctx.stream());
-        for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-          const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-          const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
-          detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, false, false,
-                                                                                 true, 16>
-              <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
-                  b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
-                  b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
-                  overwrite);
-        }
+            smem_v32)) {
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
+        detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, true,
+                                                                               true, 16>
+            <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
+                b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
+                overwrite);
+        FERMINET_CUDA_LAUNCH_CHECK();
+      }
+      return;
+    } else if (qk_dim == 16 && v_dim % 32 != 0 &&
+               detail_attn::configure_attn_kernel_smem<144, T>(
+                   ctx,
+                   detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<
+                       T, 1, true, false, true, 16>,
+                   smem_v32)) {
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
+        detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, true, false,
+                                                                               true, 16>
+            <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
+                b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
+                overwrite);
+        FERMINET_CUDA_LAUNCH_CHECK();
+      }
+      return;
+    } else if (qk_dim != 16 &&
+               detail_attn::configure_attn_kernel_smem<145, T>(
+                   ctx,
+                   detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<
+                       T, 1, false, false, true, 16>,
+                   smem_v32)) {
+      for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
+        const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
+        const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H), n_slabs);
+        detail_attn::factored_dense_q_bias_attention_jet_fast_coop_wide_kernel<T, 1, false, false,
+                                                                               true, 16>
+            <<<grid, detail_attn::kAttnThreads, smem_v32, ctx.stream()>>>(
+                b0, b_sub, ne, H, qk_dim, v_dim, ConstDeviceJetView<T>{}, q_tm, k_5p, v_5p,
+                b_hm_all, h_tot, bias_col0, DeviceJetView<T>{}, a_tm, warp_stride, saved_probs,
+                overwrite);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       return;
     }
@@ -8960,18 +9011,16 @@ inline void launch_factored_dense_q_bias_attention_jet_tm(CudaContext& ctx,
     clear_for_projection();
     const std::size_t warp_stride =
         3 * ne + v_dim + 3 * qk_dim + qk_dim * v_dim + qk_dim * qk_dim;
-    const std::size_t smem_bytes = detail_attn::kAttnWarpsPerCta * warp_stride * sizeof(T);
-    detail_attn::configure_attn_kernel_smem<17, T>(
-        ctx.device_id(), detail_attn::factored_dense_q_bias_attention_jet_tm_general_kernel<T>,
-        smem_bytes, default_smem, ctx.stream());
-    for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
-      const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
-      const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
-      detail_attn::factored_dense_q_bias_attention_jet_tm_general_kernel<T>
-          <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
-              b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0, a_tm,
-              warp_stride, saved_probs);
-    }
+    detail_attn::launch_general_attn_with_fallback<17, T>(
+        ctx, B_c, ne, H, warp_stride, max_b_sub,
+        detail_attn::factored_dense_q_bias_attention_jet_tm_general_kernel<T>,
+        [&](dim3 grid, unsigned int threads, std::size_t smem_bytes, std::size_t b0,
+            std::size_t b_sub, T* g_scr) {
+          detail_attn::factored_dense_q_bias_attention_jet_tm_general_kernel<T>
+              <<<grid, threads, smem_bytes, ctx.stream()>>>(
+                  b0, b_sub, ne, H, qk_dim, v_dim, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0,
+                  a_tm, warp_stride, saved_probs, g_scr);
+        });
   }
 }
 
@@ -8987,6 +9036,7 @@ inline void launch_sparse_dense_add_jet_hm_fp32(CudaContext& ctx,
   detail_attn::sparse_dense_add_jet_hm_fp32_kernel
       <<<static_cast<unsigned int>((B_c * ne * H * qk_dim + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, ne, H, qk_dim, s_5p, d_hm, saved_q);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 inline void launch_rmsnorm_qproj_jet_hm_c64_fp32(CudaContext& ctx,
@@ -9005,10 +9055,12 @@ inline void launch_rmsnorm_qproj_jet_hm_c64_fp32(CudaContext& ctx,
     detail_attn::rmsnorm_qproj_jet_hm_c64_fp32_kernel<true>
         <<<static_cast<unsigned int>(toks), 128, 0, ctx.stream()>>>(
             B_c, ne, D, norm_scale_opt, qwa_sc, a_hm, q_hm, saved_attended, saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     detail_attn::rmsnorm_qproj_jet_hm_c64_fp32_kernel<false>
         <<<static_cast<unsigned int>(toks), 128, 0, ctx.stream()>>>(
             B_c, ne, D, nullptr, qwa_sc, a_hm, q_hm, saved_attended, saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -9040,11 +9092,13 @@ inline void launch_fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32(
           <<<blks, 128, detail_attn::kFusedWaaHmSmemNoQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, nullptr, hg_5p, bias_opt, norm_scale_opt, a_hm, nullptr,
               a_spin_ec_out, ns0, saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel<false, true, false>
           <<<blks, 128, detail_attn::kFusedWaaHmSmemNoQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, nullptr, hg_5p, bias_opt, nullptr, a_hm, nullptr, a_spin_ec_out,
               ns0, saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   } else {
     if (use_norm) {
@@ -9052,11 +9106,13 @@ inline void launch_fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32(
           <<<blks, 128, detail_attn::kFusedWaaHmSmemWithQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, qwa_next_opt, hg_5p, bias_opt, norm_scale_opt, a_hm, q_hm_out,
               nullptr, ns0, saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_hm_c64_fp32_kernel<false, false, true>
           <<<blks, 128, detail_attn::kFusedWaaHmSmemWithQ, ctx.stream()>>>(
               B_c, ne, D, w_aa, qwa_next_opt, hg_5p, bias_opt, nullptr, a_hm, q_hm_out, nullptr,
               ns0, saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }
@@ -9083,30 +9139,37 @@ inline void launch_rmsnorm_jet_tm(CudaContext& ctx,
   if (!extra_out && C == 64 && (reinterpret_cast<std::uintptr_t>(a_tm) % (2 * sizeof(T)) == 0)) {
     detail_attn::rmsnorm_jet_tm_c64_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(
         B_c, ne, D, scale, a_tm, saved_pre, saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 32) {
     detail_attn::rmsnorm_jet_tm_kernel<T, 1><<<blocks, 128, 0, ctx.stream()>>>(
         B_c, ne, D, C, scale, a_tm, saved_pre, saved_post, s_val_out, alpha_out, y_val_out,
         y_lap_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 64) {
     detail_attn::rmsnorm_jet_tm_kernel<T, 2><<<blocks, 128, 0, ctx.stream()>>>(
         B_c, ne, D, C, scale, a_tm, saved_pre, saved_post, s_val_out, alpha_out, y_val_out,
         y_lap_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 128) {
     detail_attn::rmsnorm_jet_tm_kernel<T, 4><<<blocks, 128, 0, ctx.stream()>>>(
         B_c, ne, D, C, scale, a_tm, saved_pre, saved_post, s_val_out, alpha_out, y_val_out,
         y_lap_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 256) {
     detail_attn::rmsnorm_jet_tm_kernel<T, 8><<<blocks, 128, 0, ctx.stream()>>>(
         B_c, ne, D, C, scale, a_tm, saved_pre, saved_post, s_val_out, alpha_out, y_val_out,
         y_lap_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 512) {
     detail_attn::rmsnorm_jet_tm_kernel<T, 16><<<blocks, 128, 0, ctx.stream()>>>(
         B_c, ne, D, C, scale, a_tm, saved_pre, saved_post, s_val_out, alpha_out, y_val_out,
         y_lap_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     detail_attn::rmsnorm_jet_tm_kernel<T, 0><<<blocks, 128, 0, ctx.stream()>>>(
         B_c, ne, D, C, scale, a_tm, saved_pre, saved_post, s_val_out, alpha_out, y_val_out,
         y_lap_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -9160,11 +9223,13 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
                                                    norm_scale_opt, a_tm, a_spin_ec_out, ns0,
                                                    saved_attended, saved_tanh, saved_pre,
                                                    saved_post);
+          FERMINET_CUDA_LAUNCH_CHECK();
         } else {
           detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel<false, true>
               <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt, nullptr, a_tm,
                                                    a_spin_ec_out, ns0, saved_attended, saved_tanh,
                                                    saved_pre, saved_post);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
         return true;
       }
@@ -9173,11 +9238,13 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
             <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt, norm_scale_opt,
                                                  a_tm, nullptr, 0, saved_attended, saved_tanh,
                                                  saved_pre, saved_post);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         detail_attn::fused_dense_waa_tanh_res_rmsnorm_jet_tm_c64_fp32_kernel<false, false>
             <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, w_aa, hg_5p, bias_opt, nullptr, a_tm,
                                                  nullptr, 0, saved_attended, saved_tanh, saved_pre,
                                                  saved_post);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       return false;
     }
@@ -9220,11 +9287,13 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
             <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, norm_scale_opt,
                                                a_tm, a_spin_ec_out, ns0, saved_attended, saved_tanh,
                                                saved_pre, saved_post);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel<T, false, true>
             <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
                                                a_spin_ec_out, ns0, saved_attended, saved_tanh,
                                                saved_pre, saved_post);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       return true;
     }
@@ -9233,11 +9302,13 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, norm_scale_opt,
                                              a_tm, nullptr, 0, saved_attended, saved_tanh,
                                              saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c64_kernel<T, false, false>
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
                                              nullptr, 0, saved_attended, saved_tanh, saved_pre,
                                              saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return false;
   } else if (C <= 32) {
@@ -9246,10 +9317,12 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt,
                                              a_tm, saved_attended, saved_tanh, saved_pre,
                                              saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 1, false>
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
                                              saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   } else if (C <= 64) {
     if (use_norm) {
@@ -9257,10 +9330,12 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt,
                                              a_tm, saved_attended, saved_tanh, saved_pre,
                                              saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 2, false>
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
                                              saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   } else if (C <= 128) {
     const bool al16 = (reinterpret_cast<std::uintptr_t>(a_tm) % 16u == 0u) &&
@@ -9279,12 +9354,14 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
                                                      norm_scale_opt, a_tm, a_spin_ec_out, ns0,
                                                      saved_attended, saved_tanh, saved_pre,
                                                      saved_post);
+              FERMINET_CUDA_LAUNCH_CHECK();
             } else {
               detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_cvec_fp32_kernel<kCFix, false,
                                                                                      true>
                   <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr,
                                                      a_tm, a_spin_ec_out, ns0, saved_attended,
                                                      saved_tanh, saved_pre, saved_post);
+              FERMINET_CUDA_LAUNCH_CHECK();
             }
             return true;
           }
@@ -9294,12 +9371,14 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
                 <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm,
                                                    norm_scale_opt, a_tm, nullptr, 0, saved_attended,
                                                    saved_tanh, saved_pre, saved_post);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_cvec_fp32_kernel<kCFix, false,
                                                                                    false>
                 <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr,
                                                    a_tm, nullptr, 0, saved_attended, saved_tanh,
                                                    saved_pre, saved_post);
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
           return false;
         } else {
@@ -9312,12 +9391,14 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
                                                       norm_scale_opt, a_tm, a_spin_ec_out, ns0,
                                                       saved_attended, saved_tanh, saved_pre,
                                                       saved_post);
+              FERMINET_CUDA_LAUNCH_CHECK();
             } else {
               detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_cvec_fp64_kernel<kCFix, false,
                                                                                      true>
                   <<<tok_blks, 64, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr,
                                                       a_tm, a_spin_ec_out, ns0, saved_attended,
                                                       saved_tanh, saved_pre, saved_post);
+              FERMINET_CUDA_LAUNCH_CHECK();
             }
             return true;
           }
@@ -9328,12 +9409,14 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
                                                     norm_scale_opt, a_tm, nullptr, 0,
                                                     saved_attended, saved_tanh, saved_pre,
                                                     saved_post);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_cvec_fp64_kernel<kCFix, false,
                                                                                    false>
                 <<<tok_blks, 64, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr,
                                                     a_tm, nullptr, 0, saved_attended, saved_tanh,
                                                     saved_pre, saved_post);
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
           return false;
         }
@@ -9346,10 +9429,12 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, norm_scale_opt,
                                              a_tm, saved_attended, saved_tanh, saved_pre,
                                              saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_kernel<T, 4, false>
           <<<blocks, 128, 0, ctx.stream()>>>(B_c, ne, D, C, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
                                              saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   } else if (C == 256 && (reinterpret_cast<std::uintptr_t>(a_tm) % (2 * sizeof(T)) == 0) &&
              (reinterpret_cast<std::uintptr_t>(ha_tm) % (2 * sizeof(T)) == 0)) {
@@ -9361,11 +9446,13 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
             <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, norm_scale_opt,
                                                  a_tm, a_spin_ec_out, ns0, saved_attended,
                                                  saved_tanh, saved_pre, saved_post);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c256_kernel<T, false, true>
             <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
                                                  a_spin_ec_out, ns0, saved_attended, saved_tanh,
                                                  saved_pre, saved_post);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       return true;
     }
@@ -9374,11 +9461,13 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
           <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, norm_scale_opt,
                                                a_tm, nullptr, 0, saved_attended, saved_tanh,
                                                saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_attn::fused_sparse_add_tanh_res_rmsnorm_jet_tm_c256_kernel<T, false, false>
           <<<tok_blks, 128, 0, ctx.stream()>>>(B_c, ne, D, hg_5p, bias_opt, ha_tm, nullptr, a_tm,
                                                nullptr, 0, saved_attended, saved_tanh, saved_pre,
                                                saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return false;
   } else {
@@ -9386,6 +9475,7 @@ inline bool launch_fused_dense_waa_tanh_res_rmsnorm_jet_tm(
         <<<static_cast<unsigned int>((B_c * ne * C + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, D, C, hg_5p, bias_opt, ha_tm, a_tm, saved_attended, saved_tanh, saved_pre,
             use_norm ? nullptr : saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
     if (use_norm) {
       launch_rmsnorm_jet_tm<T>(ctx, B_c, ne, D, C, norm_scale_opt, a_tm, nullptr, saved_post);
     }
@@ -9405,6 +9495,7 @@ inline void launch_sparse_dense_add_jet_tm(CudaContext& ctx,
   detail_attn::sparse_dense_add_jet_tm_kernel<T>
       <<<static_cast<unsigned int>((B_c * ne * C + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, ne, C, s_5p, d_tm, saved_q);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // =============================================================================
@@ -11411,14 +11502,9 @@ inline void launch_sparse_qk_compact_l0_c256(CudaContext& ctx,
 
   const std::size_t ws = 2 * ne + 6 * (Qk == 64 ? 65 : 8);
   const std::size_t smem_bytes = compact_l0_smem_bytes<T, Qk>(ne);
-  if (smem_bytes > ctx.props().shared_mem_per_block) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-    if (cap_st == cudaStreamCaptureStatusNone) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::sparse_qk_compact_l0_c256_kernel<T, Qk>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    }
+  if (!configure_kernel_smem(ctx, detail_attn::sparse_qk_compact_l0_c256_kernel<T, Qk>,
+                             smem_bytes)) {
+    throw std::runtime_error("sparse_qk_compact_l0_c256_kernel exceeds max shared memory");
   }
 
   const unsigned int i_blks = static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -11432,6 +11518,7 @@ inline void launch_sparse_qk_compact_l0_c256(CudaContext& ctx,
         <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
             b0, b_sub, ne, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, st.s0, st.gamma0, st.o0,
             st.lo0, st.d0, ws, saved_probs, use_norm ? saved_att : saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   DeviceArenaScope tmp_scope(ctx.arena());
@@ -11448,6 +11535,7 @@ inline void launch_sparse_qk_compact_l0_c256(CudaContext& ctx,
             B_c, ne, v_5p, st.o0, st.lo0, st.d0, norm0_scale_opt, st.s0_val, beta0_base, st.y0_val,
             nullptr, saved_post, st.o0_hm, st.v0_hm, st.dv0_hm, st.d0_hm, oo, vv, vdv, dvdv,
             diag_dots);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     T* ov = ctx.arena().alloc<T>(4 * B_c * ne * ne);
     T* odv = ctx.arena().alloc<T>(4 * B_c * ne * D);
@@ -11464,12 +11552,14 @@ inline void launch_sparse_qk_compact_l0_c256(CudaContext& ctx,
         <<<static_cast<unsigned int>(B_c * ne), 128, 0, ctx.stream()>>>(
             B_c, ne, st.s0, st.gamma0, st.o0, st.lo0, st.d0, st.v0_hm, st.dv0_hm, norm0_scale_opt,
             st.s0_val, beta0_base, oo, vv, vdv, dvdv, diag_dots, ov, odv, st.alpha0, st.y0_lap);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     detail_attn::l0_compact_norms_and_pack_kernel<T, false>
         <<<static_cast<unsigned int>(B_c * ne), 128, 0, ctx.stream()>>>(
             B_c, ne, v_5p, st.o0, st.lo0, st.d0, nullptr, st.s0_val, beta0_base, st.y0_val,
             st.y0_lap, nullptr, st.o0_hm, st.v0_hm, st.dv0_hm, st.d0_hm, nullptr, nullptr, nullptr,
             nullptr, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -11493,6 +11583,7 @@ inline void launch_assemble_q1_compact_c256(CudaContext& ctx,
   detail_attn::scale_rows_matrix_kernel<T>
       <<<static_cast<unsigned int>((256 * 32 + 255) / 256), 256, 0, ctx.stream()>>>(
           256, 32, qwa_sc0, norm0_scale_opt, w_q0_sc);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   T* V0Q = ctx.arena().alloc<T>(4 * bn * 32);
   T* DV0Q = ctx.arena().alloc<T>(4 * bd * 32);
@@ -11528,6 +11619,7 @@ inline void launch_assemble_q1_compact_c256(CudaContext& ctx,
       <<<static_cast<unsigned int>((rows + 3) / 4), 128, 0, ctx.stream()>>>(
           B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, V0Q, DV0Q, O0Q, D0Q, q1_val, q1_lap,
           q_5p, q_tm_out, saved_q);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -11549,6 +11641,7 @@ inline void launch_assemble_a0_and_v0_compact_c256(CudaContext& ctx,
   detail_attn::scale_rows_matrix_kernel<T>
       <<<static_cast<unsigned int>((256 * 256 + 255) / 256), 256, 0, ctx.stream()>>>(
           256, 256, vwa0, norm0_scale_opt, w_v0_sc);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   T* V0V = ctx.arena().alloc<T>(4 * bn * 256);
   T* DV0V = ctx.arena().alloc<T>(4 * bd * 256);
@@ -11583,6 +11676,7 @@ inline void launch_assemble_a0_and_v0_compact_c256(CudaContext& ctx,
           B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, norm0_scale_opt, l0.v0_hm, l0.dv0_hm,
           l0.o0_hm, l0.d0_hm, l0.y0_val, l0.y0_lap, V0V, DV0V, O0V, D0V, v0_val, v0_lap, a_tm_out,
           v_a_tm_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // The value/Laplacian GEMMs are small relative to the derivative projection.
@@ -11644,14 +11738,8 @@ inline void launch_sparse_qk_compact_l0_wo_c256(CudaContext& ctx,
   const std::size_t tile_elems = 2 * detail_attn::kCoopJTile * detail_attn::kMaxFastQk +
                                  2 * detail_attn::kCoopJTile * 64;
   const std::size_t smem_bytes = (detail_attn::kAttnWarpsPerCta * ws + tile_elems) * sizeof(T);
-  if (smem_bytes > ctx.props().shared_mem_per_block) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-    if (cap_st == cudaStreamCaptureStatusNone) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::sparse_qk_compact_l0_c256_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    }
+  if (!configure_kernel_smem(ctx, detail_attn::sparse_qk_compact_l0_c256_kernel<T>, smem_bytes)) {
+    throw std::runtime_error("sparse_qk_compact_l0_c256_kernel exceeds max shared memory");
   }
   const unsigned int i_blks = static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
                                                         detail_attn::kAttnWarpsPerCta);
@@ -11663,6 +11751,7 @@ inline void launch_sparse_qk_compact_l0_wo_c256(CudaContext& ctx,
         <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
             b0, b_sub, ne, q_5p, k_5p, v_5p, b_hm_all, h_tot, bias_col0, st.s0, st.gamma0, st.o0,
             st.lo0, st.d0, ws, saved_probs, saved_attn_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   DeviceArenaScope tmp_scope(ctx.arena());
@@ -11672,6 +11761,7 @@ inline void launch_sparse_qk_compact_l0_wo_c256(CudaContext& ctx,
           B_c, ne, v_5p, st.o0, st.lo0, st.d0, nullptr, st.s0_val, beta0_base, st.y0_val, st.y0_lap,
           nullptr, st.o0_hm, st.v0_hm, st.dv0_hm, st.d0_hm, nullptr, nullptr, nullptr, nullptr,
           nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   T* V0W = ctx.arena().alloc<T>(4 * bn * 256);
   T* DV0W = ctx.arena().alloc<T>(4 * bd * 256);
@@ -11700,6 +11790,7 @@ inline void launch_sparse_qk_compact_l0_wo_c256(CudaContext& ctx,
       <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
           B_c, ne, st.s0, st.gamma0, nullptr, nullptr, V0W, DV0W, O0W, D0W, st.y0_val, st.y0_lap,
           a_tm_out, use_norm ? nullptr : saved_post);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (use_norm) {
     launch_rmsnorm_jet_tm<T>(ctx, B_c, ne, D, 256, norm0_scale_opt, a_tm_out, saved_att, saved_post,
@@ -11739,6 +11830,7 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
   detail_attn::scale_rows_matrix_kernel<T>
       <<<static_cast<unsigned int>((256 * 256 + 255) / 256), 256, 0, ctx.stream()>>>(
           256, 256, vwa0, norm0_scale_opt, w_v0_sc);
+  FERMINET_CUDA_LAUNCH_CHECK();
   T* M0 = ctx.arena().alloc<T>(256 * 256);
   blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 256, 256, 256, T(1),
                 w_o0, 256, w_v0_sc, 256, T(0), M0, 256);
@@ -11781,6 +11873,7 @@ inline void launch_assemble_v0_from_l0_wo_compact_c256(CudaContext& ctx,
       <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
           B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, V0M, DV0M, O0M, D0M, v0_val, v0_lap,
           v_a_tm_out, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -11808,14 +11901,9 @@ inline void launch_factored_dense_q_compact_c256(CudaContext& ctx,
   const std::size_t tile_elems = 2 * detail_attn::kCoopJTile * detail_attn::kMaxFastQk +
                                  2 * detail_attn::kCoopJTile * 64;
   const std::size_t smem_bytes = (detail_attn::kAttnWarpsPerCta * ws + tile_elems) * sizeof(T);
-  if (smem_bytes > ctx.props().shared_mem_per_block) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-    if (cap_st == cudaStreamCaptureStatusNone) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::factored_dense_q_compact_c256_kernel<T>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-    }
+  if (!configure_kernel_smem(ctx, detail_attn::factored_dense_q_compact_c256_kernel<T>,
+                             smem_bytes)) {
+    throw std::runtime_error("factored_dense_q_compact_c256_kernel exceeds max shared memory");
   }
 
   const unsigned int i_blks = static_cast<unsigned int>((ne + detail_attn::kAttnWarpsPerCta - 1) /
@@ -11828,6 +11916,7 @@ inline void launch_factored_dense_q_compact_c256(CudaContext& ctx,
         <<<grid, detail_attn::kAttnThreads, smem_bytes, ctx.stream()>>>(
             b0, b_sub, B_c, ne, q_tm, k_5p, v_5p, b_hm_all, h_tot, bias_col0, st.s_d, st.gamma_d,
             st.o_d, st.lo_d, st.d_d, st.M_hm, ws, saved_probs);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -11865,6 +11954,7 @@ inline bool launch_fused_d0_factored_waa_tanh_rmsnorm_c256(
   detail_attn::scale_rows_matrix_kernel<T>
       <<<static_cast<unsigned int>((256 * 256 + 255) / 256), 256, 0, ctx.stream()>>>(
           256, 256, w_aa0_al, norm0_scale_opt, w_aa0_sc);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   T* o1_hm = ctx.arena().alloc<T>(4 * bn * 64);
   T* v1_hm = ctx.arena().alloc<T>(4 * bn * 64);
@@ -11876,6 +11966,7 @@ inline bool launch_fused_d0_factored_waa_tanh_rmsnorm_c256(
       <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
           B_c, ne, v1_5p, d0_st.o_d, d0_st.d_d, l0.y0_lap, d0_st.lo_d, o1_hm, v1_hm, dv1_hm, d1_hm,
           a1_lap);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // Exact O(B_c * ne) basis pre-multiplies by `W_aa[0]`!
   T* V0W = ctx.arena().alloc<T>(4 * bn * 256);
@@ -11911,56 +12002,50 @@ inline bool launch_fused_d0_factored_waa_tanh_rmsnorm_c256(
   const bool write_spin = (a_spin_ec_out != nullptr) &&
                           (reinterpret_cast<std::uintptr_t>(a_spin_ec_out) % (2 * sizeof(T)) == 0);
   const std::size_t m1w_smem = 32 * 256 * sizeof(T);
-  auto cfg_smem = [&](auto kern) {
-    if (m1w_smem > ctx.props().shared_mem_per_block) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-      if (cap_st == cudaStreamCaptureStatusNone) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(m1w_smem)));
-      }
-    }
-  };
   if (write_spin) {
     if (use_norm) {
-      cfg_smem(detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, true, true>);
-      detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, true, true>
-          <<<grid, 128, m1w_smem, ctx.stream()>>>(
+      auto kern = detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, true, true>;
+      if (!configure_kernel_smem(ctx, kern, m1w_smem)) return false;
+      kern<<<grid, 128, m1w_smem, ctx.stream()>>>(
               B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, norm0_scale_opt, l0.y0_val, l0.o0,
               l0.d0, l0.v0_hm, l0.dv0_hm, d0_st.s_d, d0_st.gamma_d, d0_st.o_d, d0_st.d_d, v1_hm,
               dv1_hm, d0_st.M_hm, q1_tm, V0W, DV0W, O0W, D0W, V1W, DV1W, O1W, D1W, M1W, a1_lap,
               ha1_lap, hg_5p, bias_opt, norm1_scale_opt, a_tm_out, a_spin_ec_out, ns0,
               saved_attended, saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
-      cfg_smem(detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, false, true>);
-      detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, false, true>
-          <<<grid, 128, m1w_smem, ctx.stream()>>>(
+      auto kern = detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, false, true>;
+      if (!configure_kernel_smem(ctx, kern, m1w_smem)) return false;
+      kern<<<grid, 128, m1w_smem, ctx.stream()>>>(
               B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, norm0_scale_opt, l0.y0_val, l0.o0,
               l0.d0, l0.v0_hm, l0.dv0_hm, d0_st.s_d, d0_st.gamma_d, d0_st.o_d, d0_st.d_d, v1_hm,
               dv1_hm, d0_st.M_hm, q1_tm, V0W, DV0W, O0W, D0W, V1W, DV1W, O1W, D1W, M1W, a1_lap,
               ha1_lap, hg_5p, bias_opt, nullptr, a_tm_out, a_spin_ec_out, ns0, saved_attended,
               saved_tanh, saved_pre, saved_post);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return true;
   }
   if (use_norm) {
-    cfg_smem(detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, true, false>);
-    detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, true, false>
-        <<<grid, 128, m1w_smem, ctx.stream()>>>(
-            B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, norm0_scale_opt, l0.y0_val, l0.o0,
-            l0.d0, l0.v0_hm, l0.dv0_hm, d0_st.s_d, d0_st.gamma_d, d0_st.o_d, d0_st.d_d, v1_hm,
-            dv1_hm, d0_st.M_hm, q1_tm, V0W, DV0W, O0W, D0W, V1W, DV1W, O1W, D1W, M1W, a1_lap,
-            ha1_lap, hg_5p, bias_opt, norm1_scale_opt, a_tm_out, nullptr, 0, saved_attended,
-            saved_tanh, saved_pre, saved_post);
+    auto kern = detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, true, false>;
+    if (!configure_kernel_smem(ctx, kern, m1w_smem)) return false;
+    kern<<<grid, 128, m1w_smem, ctx.stream()>>>(
+        B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, norm0_scale_opt, l0.y0_val, l0.o0,
+        l0.d0, l0.v0_hm, l0.dv0_hm, d0_st.s_d, d0_st.gamma_d, d0_st.o_d, d0_st.d_d, v1_hm,
+        dv1_hm, d0_st.M_hm, q1_tm, V0W, DV0W, O0W, D0W, V1W, DV1W, O1W, D1W, M1W, a1_lap,
+        ha1_lap, hg_5p, bias_opt, norm1_scale_opt, a_tm_out, nullptr, 0, saved_attended,
+        saved_tanh, saved_pre, saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
-    cfg_smem(detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, false, false>);
-    detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, false, false>
-        <<<grid, 128, m1w_smem, ctx.stream()>>>(
-            B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, norm0_scale_opt, l0.y0_val, l0.o0,
-            l0.d0, l0.v0_hm, l0.dv0_hm, d0_st.s_d, d0_st.gamma_d, d0_st.o_d, d0_st.d_d, v1_hm,
-            dv1_hm, d0_st.M_hm, q1_tm, V0W, DV0W, O0W, D0W, V1W, DV1W, O1W, D1W, M1W, a1_lap,
-            ha1_lap, hg_5p, bias_opt, nullptr, a_tm_out, nullptr, 0, saved_attended, saved_tanh,
-            saved_pre, saved_post);
+    auto kern = detail_attn::fused_d0_factored_waa_tanh_rmsnorm_c256_kernel<T, false, false>;
+    if (!configure_kernel_smem(ctx, kern, m1w_smem)) return false;
+    kern<<<grid, 128, m1w_smem, ctx.stream()>>>(
+        B_c, ne, l0.s0, l0.gamma0, l0.s0_val, l0.alpha0, norm0_scale_opt, l0.y0_val, l0.o0,
+        l0.d0, l0.v0_hm, l0.dv0_hm, d0_st.s_d, d0_st.gamma_d, d0_st.o_d, d0_st.d_d, v1_hm,
+        dv1_hm, d0_st.M_hm, q1_tm, V0W, DV0W, O0W, D0W, V1W, DV1W, O1W, D1W, M1W, a1_lap,
+        ha1_lap, hg_5p, bias_opt, nullptr, a_tm_out, nullptr, 0, saved_attended, saved_tanh,
+        saved_pre, saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   return false;
 }
@@ -11972,27 +12057,45 @@ inline bool launch_fused_d0_factored_waa_tanh_rmsnorm_c256(
 // =============================================================================
 namespace detail_tc {
 
-constexpr int kOzNumMod = 16;
-constexpr int kOzScaleBits = 57;
-constexpr int kOzZeroExp = -32768;
-constexpr int kOzNanExp = -32767;
+using ferminet::cuda::ozaki::kOzCrtQ;
+using ferminet::cuda::ozaki::kOzInvQ64;
+using ferminet::cuda::ozaki::kOzMHi;
+using ferminet::cuda::ozaki::kOzMLo;
+using ferminet::cuda::ozaki::kOzMod;
+using ferminet::cuda::ozaki::kOzMu;
+using ferminet::cuda::ozaki::kOzNanExp;
+using ferminet::cuda::ozaki::kOzNumMod;
+using ferminet::cuda::ozaki::kOzPow30;
+using ferminet::cuda::ozaki::kOzScaleBits;
+using ferminet::cuda::ozaki::kOzZeroExp;
+using ferminet::cuda::ozaki::oz_fast_mod_u32;
+using ferminet::cuda::ozaki::oz_i64_to_centered_mod;
+using ferminet::cuda::ozaki::oz_max_exp_f64_checked;
+using ferminet::cuda::ozaki::oz_u64_to_f64;
 
-__device__ constexpr int32_t kOzMod[kOzNumMod] = {
-    256, 251, 243, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179};
-__device__ constexpr uint32_t kOzMu[kOzNumMod] = {
-    16777216u, 17111423u, 17674762u, 17821441u, 17970574u, 18433336u, 18755315u, 18920560u,
-    19259943u, 20355295u, 21582750u, 21801864u, 22253716u, 22486739u, 23729101u, 23994230u};
-__device__ constexpr int32_t kOzPow30[kOzNumMod] = {
-    0, 219, 154, 64, 147, 2, 212, 44, 169, 171, 111, 22, 27, 180, 49, 121};
-__device__ constexpr int32_t kOzCrtQ[kOzNumMod] = {
-    63, 237, 236, 79, 81, 168, 50, 18, 59, 74, 31, 27, 172, 154, 90, 9};
-__device__ constexpr uint64_t kOzInvQ64[kOzNumMod] = {
-    72057594037927936ULL,  73493004277727297ULL,  75912527052302682ULL,  76542506529915152ULL,
-    77183029597111095ULL,  79170575423646144ULL,  80553467570784068ULL,  81263189752024456ULL,
-    82720825442643729ULL,  87425327363552377ULL,  92697206400550511ULL,  93638294790403815ULL,
-    95578984837873324ULL,  96579811904238490ULL,  101915713114417412ULL, 103054436165975149ULL};
-__device__ constexpr double kOzMHi = 2.39983325690919504e+37;
-__device__ constexpr double kOzMLo = -1.77381388364562275e+21;
+__device__ static constexpr std::uint64_t kOzInvQ96Hi[kOzNumMod] = {
+    72057594037927936ULL,  73493004277727297ULL,  75912527052302681ULL,  76542506529915151ULL,
+    77183029597111094ULL,  79170575423646144ULL,  80553467570784068ULL,  81263189752024456ULL,
+    82720825442643729ULL,  87425327363552377ULL,  92697206400550510ULL,  93638294790403815ULL,
+    95578984837873324ULL,  96579811904238490ULL,  101915713114417412ULL, 103054436165975148ULL};
+__device__ static constexpr std::uint32_t kOzInvQ96Lo[kOzNumMod] = {
+    0u,          1180688221u, 2350743417u, 4009824239u, 2695586169u, 1179733506u,
+    825233891u,  1967738321u, 943737209u,  1404515372u, 2719426529u, 1329913731u,
+    1869312191u, 584655234u,  1044080448u, 2975284607u};
+
+__device__ __forceinline__ double oz_u96_to_f64(
+    std::uint64_t u_hi, std::uint32_t u_lo, int ea, int eb, int scale_bits = kOzScaleBits) noexcept {
+  if (ea == kOzNanExp || eb == kOzNanExp) return NAN;
+  if (ea == kOzZeroExp || eb == kOzZeroExp) return 0.0;
+  const std::int64_t f = static_cast<std::int64_t>(u_hi);
+  const std::int64_t f_hi_i = f & ~0xFFFFFLL;
+  const std::uint64_t f_lo_20 = static_cast<std::uint64_t>(f & 0xFFFFFLL);
+  const double fhi = static_cast<double>(f_hi_i);
+  const double flo = ldexp(
+      static_cast<double>((f_lo_20 << 32) | static_cast<std::uint64_t>(u_lo)), -32);
+  const double sv = fma(fhi, kOzMHi, fma(flo, kOzMHi, fhi * kOzMLo));
+  return ldexp(sv, ea + eb - 2 * scale_bits - 64);
+}
 
 __device__ __forceinline__ void exact_pow2_scale_f32_checked(
     float mx, bool any_bad, float& scale, float& inv_scale) {
@@ -12018,54 +12121,6 @@ __device__ __forceinline__ void split_f32_to_2xf16(float x, float inv_scale, __h
   const float u = x * inv_scale;
   hi = __float2half(u);
   lo = __float2half((u - __half2float(hi)) * 2048.0f);
-}
-
-__device__ __forceinline__ int32_t oz_fast_mod_u32(uint32_t x, int32_t m, uint32_t mu) {
-  const uint32_t q = __umulhi(x, mu);
-  int32_t r = static_cast<int32_t>(x - q * static_cast<uint32_t>(m));
-  if (r >= m) r -= m;
-  return r;
-}
-
-__device__ __forceinline__ int8_t oz_i64_to_centered_mod(int64_t val, int s) {
-  if (s == 0) return static_cast<int8_t>(val & 0xFF);
-  const int32_t m = kOzMod[s];
-  const uint32_t mu = kOzMu[s];
-  const int32_t p30 = kOzPow30[s];
-  const bool neg = (val < 0);
-  const uint64_t uv = neg ? static_cast<uint64_t>(-val) : static_cast<uint64_t>(val);
-  const uint32_t lo = static_cast<uint32_t>(uv & ((1ULL << 30) - 1ULL));
-  const uint32_t hi = static_cast<uint32_t>(uv >> 30);
-  const int32_t r_lo = oz_fast_mod_u32(lo, m, mu);
-  const int32_t r_hi = oz_fast_mod_u32(hi, m, mu);
-  int32_t r = oz_fast_mod_u32(static_cast<uint32_t>(r_hi) * static_cast<uint32_t>(p30) +
-                                  static_cast<uint32_t>(r_lo),
-                              m, mu);
-  if (neg && r != 0) r = m - r;
-  if (r >= (m >> 1)) r -= m;
-  return static_cast<int8_t>(r);
-}
-
-__device__ __forceinline__ int oz_max_exp_f64_checked(double mx, bool any_bad) {
-  if (any_bad || !isfinite(mx)) return kOzNanExp;
-  if (!(mx > 0.0)) return kOzZeroExp;
-  const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(mx));
-  int e = static_cast<int>((bits >> 52) & 0x7FFu) - 1022;
-  if (e < -940) e = -940;
-  if (e > 940) e = 940;
-  return e;
-}
-
-__device__ __forceinline__ double oz_u64_to_f64(
-    uint64_t u, int ea, int eb, int scale_bits = kOzScaleBits) {
-  if (ea == kOzNanExp || eb == kOzNanExp) return NAN;
-  if (ea == kOzZeroExp || eb == kOzZeroExp) return 0.0;
-  const int64_t f = static_cast<int64_t>(u);
-  const int64_t f_hi_i = (f >> 20) << 20;
-  const double fhi = static_cast<double>(f_hi_i);
-  const double flo = static_cast<double>(f - f_hi_i);
-  const double sv = fma(fhi, kOzMHi, fma(flo, kOzMHi, fhi * kOzMLo));
-  return ldexp(sv, ea + eb - 2 * scale_bits - 64);
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -12147,7 +12202,7 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const vo
 
 // --- Weight & Activation Quantizers (NaN/Inf-safe) ---
 
-__global__ __launch_bounds__(128) void split_weights_3xfp16_kernel(
+__global__ __launch_bounds__(128) inline void split_weights_3xfp16_kernel(
     int K,
     int K_pad,
     int N,
@@ -12186,7 +12241,7 @@ __global__ __launch_bounds__(128) void split_weights_3xfp16_kernel(
   }
 }
 
-__global__ __launch_bounds__(256) void split_activations_3xfp16_kernel(
+__global__ __launch_bounds__(256) inline void split_activations_3xfp16_kernel(
     std::size_t M,
     int K,
     int K_pad,
@@ -12225,7 +12280,7 @@ __global__ __launch_bounds__(256) void split_activations_3xfp16_kernel(
   }
 }
 
-__global__ __launch_bounds__(256) void split_activations_3xfp16_c256_kernel(
+__global__ __launch_bounds__(256) inline void split_activations_3xfp16_c256_kernel(
     std::size_t M,
     const float* __restrict__ A,
     __half* __restrict__ A_hi,
@@ -12265,7 +12320,7 @@ __global__ __launch_bounds__(256) void split_activations_3xfp16_c256_kernel(
   *reinterpret_cast<int4*>(A_lo + row * 256 + lane * 8) = *reinterpret_cast<const int4*>(ll);
 }
 
-__global__ __launch_bounds__(128) void preencode_b_t_ozaki_kernel(
+__global__ __launch_bounds__(128) inline void preencode_b_t_ozaki_kernel(
     int K,
     int K_pad,
     int N,
@@ -12303,7 +12358,7 @@ __global__ __launch_bounds__(128) void preencode_b_t_ozaki_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) void encode_a_ozaki_kernel(
+__global__ __launch_bounds__(128) inline void encode_a_ozaki_kernel(
     std::size_t M,
     int K,
     int K_pad,
@@ -12342,7 +12397,7 @@ __global__ __launch_bounds__(128) void encode_a_ozaki_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) void encode_a_ozaki_c256_kernel(
+__global__ __launch_bounds__(128) inline void encode_a_ozaki_c256_kernel(
     std::size_t M,
     const double* __restrict__ A,
     int8_t* __restrict__ A_mod,
@@ -12587,7 +12642,7 @@ __global__ __launch_bounds__(256, 2) void gemm_3xfp16_sm80_64x128_kernel(
 #endif
 }
 
-__global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_kernel(
+__global__ __launch_bounds__(512, 1) inline void gemm_ozaki_sm80_64x128_kernel(
     std::size_t M,
     int N,
     int K_pad,
@@ -12613,10 +12668,14 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_kernel(
   __shared__ alignas(16) int8_t s_B8[128][64];
 
   uint64_t u_q64[4][4];
+  uint32_t u_q32_lo[4][4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
 #pragma unroll
-    for (int t = 0; t < 4; ++t) u_q64[j][t] = 0ULL;
+    for (int t = 0; t < 4; ++t) {
+      u_q64[j][t] = 0ULL;
+      u_q32_lo[j][t] = 0u;
+    }
   }
 
   const int ar = tid >> 2;
@@ -12694,7 +12753,8 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_kernel(
     const int32_t m_val = kOzMod[s];
     const uint32_t mu = kOzMu[s];
     const int32_t qs = kOzCrtQ[s];
-    const uint64_t iq64 = kOzInvQ64[s];
+    const uint64_t iq_hi = kOzInvQ96Hi[s];
+    const uint32_t iq_lo = kOzInvQ96Lo[s];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
 #pragma unroll
@@ -12709,7 +12769,10 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_kernel(
           const int32_t rem = oz_fast_mod_u32(uv, m_val, mu);
           w = oz_fast_mod_u32(static_cast<uint32_t>(qs) * static_cast<uint32_t>(rem), m_val, mu);
         }
-        u_q64[j][t] += static_cast<uint64_t>(w) * iq64;
+        const uint64_t wu = static_cast<uint64_t>(w);
+        const uint64_t sum_lo = static_cast<uint64_t>(u_q32_lo[j][t]) + wu * iq_lo;
+        u_q32_lo[j][t] = static_cast<uint32_t>(sum_lo);
+        u_q64[j][t] += wu * iq_hi + (sum_lo >> 32);
       }
     }
     __syncthreads();
@@ -12730,12 +12793,18 @@ __global__ __launch_bounds__(512, 1) void gemm_ozaki_sm80_64x128_kernel(
       const bool c1_ok = (c0 + 1 < N);
       const int eb1 = c1_ok ? __ldg(expB + c0 + 1) : kOzZeroExp;
       if (r0 < M) {
-        C[r0 * c_stride + c0] = oz_u64_to_f64(u_q64[j][0], ea0, eb0, scale_bits);
-        if (c1_ok) C[r0 * c_stride + c0 + 1] = oz_u64_to_f64(u_q64[j][1], ea0, eb1, scale_bits);
+        C[r0 * c_stride + c0] = oz_u96_to_f64(u_q64[j][0], u_q32_lo[j][0], ea0, eb0, scale_bits);
+        if (c1_ok) {
+          C[r0 * c_stride + c0 + 1] =
+              oz_u96_to_f64(u_q64[j][1], u_q32_lo[j][1], ea0, eb1, scale_bits);
+        }
       }
       if (r1 < M) {
-        C[r1 * c_stride + c0] = oz_u64_to_f64(u_q64[j][2], ea1, eb0, scale_bits);
-        if (c1_ok) C[r1 * c_stride + c0 + 1] = oz_u64_to_f64(u_q64[j][3], ea1, eb1, scale_bits);
+        C[r1 * c_stride + c0] = oz_u96_to_f64(u_q64[j][2], u_q32_lo[j][2], ea1, eb0, scale_bits);
+        if (c1_ok) {
+          C[r1 * c_stride + c0 + 1] =
+              oz_u96_to_f64(u_q64[j][3], u_q32_lo[j][3], ea1, eb1, scale_bits);
+        }
       }
     }
   }
@@ -14108,7 +14177,7 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_3xfp16_v2_kerne
 
 // Fused `W_o` 3x-FP16 TC GEMM (`64x256`, 3-stage `cp.async`) + residual `a_tm += O @ W_o` +
 // direct `3x-FP16` re-encode `(A_hi, A_lo, scA)` for `W_aa` in ONE DRAM pass (safe in-place when `A == O`)!
-__global__ __launch_bounds__(512, 1) void gemm_3xfp16_sm80_64x256_add_encode_c256_kernel(
+__global__ __launch_bounds__(512, 1) inline void gemm_3xfp16_sm80_64x256_add_encode_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     std::size_t ns0,
@@ -14399,10 +14468,14 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_ozaki_c256_kern
   __shared__ SharedOz smem;
 
   uint64_t u_q64[4][4];
+  uint32_t u_q32_lo[4][4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
 #pragma unroll
-    for (int t = 0; t < 4; ++t) u_q64[j][t] = 0ULL;
+    for (int t = 0; t < 4; ++t) {
+      u_q64[j][t] = 0ULL;
+      u_q32_lo[j][t] = 0u;
+    }
   }
 
   const int ar = tid >> 2;  // 0..31 for tid < 128
@@ -14477,7 +14550,8 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_ozaki_c256_kern
     const int32_t m_val = kOzMod[s];
     const uint32_t mu = kOzMu[s];
     const int32_t qs = kOzCrtQ[s];
-    const uint64_t iq64 = kOzInvQ64[s];
+    const uint64_t iq_hi = kOzInvQ96Hi[s];
+    const uint32_t iq_lo = kOzInvQ96Lo[s];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
 #pragma unroll
@@ -14491,7 +14565,10 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_ozaki_c256_kern
           const int32_t rem = oz_fast_mod_u32(uv, m_val, mu);
           w = oz_fast_mod_u32(static_cast<uint32_t>(qs) * static_cast<uint32_t>(rem), m_val, mu);
         }
-        u_q64[j][t] += static_cast<uint64_t>(w) * iq64;
+        const uint64_t wu = static_cast<uint64_t>(w);
+        const uint64_t sum_lo = static_cast<uint64_t>(u_q32_lo[j][t]) + wu * iq_lo;
+        u_q32_lo[j][t] = static_cast<uint32_t>(sum_lo);
+        u_q64[j][t] += wu * iq_hi + (sum_lo >> 32);
       }
     }
     __syncthreads();
@@ -14555,8 +14632,8 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_ozaki_c256_kern
     const int eb1 = __ldg(expB + c0 + 1);
     double gn2_x = 0.0, gn2_y = 0.0;
     if (r0_ok) {
-      double h0x = oz_u64_to_f64(u_q64[j][0], ea0, eb0);
-      double h0y = oz_u64_to_f64(u_q64[j][1], ea0, eb1);
+      double h0x = oz_u96_to_f64(u_q64[j][0], u_q32_lo[j][0], ea0, eb0);
+      double h0y = oz_u96_to_f64(u_q64[j][1], u_q32_lo[j][1], ea0, eb1);
       if (r0_self) {
         const double2 hg =
             *reinterpret_cast<const double2*>(hg_5p.grad_ptr(b0, c0_self) + i0 * 256 + c0);
@@ -14583,8 +14660,8 @@ __global__ __launch_bounds__(512, 1) void fused_waa_tanh_rmsnorm_ozaki_c256_kern
       }
     }
     if (r1_ok) {
-      double h1x = oz_u64_to_f64(u_q64[j][2], ea1, eb0);
-      double h1y = oz_u64_to_f64(u_q64[j][3], ea1, eb1);
+      double h1x = oz_u96_to_f64(u_q64[j][2], u_q32_lo[j][2], ea1, eb0);
+      double h1y = oz_u96_to_f64(u_q64[j][3], u_q32_lo[j][3], ea1, eb1);
       if (r1_self) {
         const double2 hg =
             *reinterpret_cast<const double2*>(hg_5p.grad_ptr(b1, c1_self) + i1 * 256 + c0);
@@ -14829,7 +14906,7 @@ __global__ __launch_bounds__(128) void finalize_lap_c256_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) void pack_y_val_lap_spin_kernel(
+__global__ __launch_bounds__(128) inline void pack_y_val_lap_spin_kernel(
     std::size_t B_c,
     std::size_t ne,
     std::size_t ns,
@@ -14849,7 +14926,7 @@ __global__ __launch_bounds__(128) void pack_y_val_lap_spin_kernel(
   *reinterpret_cast<float2*>(y_ch_out + row * 256 + tid * 2) = v;
 }
 
-__global__ __launch_bounds__(128) void scatter_p_val_lap_spin_kernel(
+__global__ __launch_bounds__(128) inline void scatter_p_val_lap_spin_kernel(
     std::size_t B_c,
     std::size_t D,
     std::size_t ns,
@@ -14873,7 +14950,7 @@ __global__ __launch_bounds__(128) void scatter_p_val_lap_spin_kernel(
   }
 }
 
-__global__ __launch_bounds__(128) void scatter_q_val_lap_kernel(
+__global__ __launch_bounds__(128) inline void scatter_q_val_lap_kernel(
     std::size_t bn,
     std::size_t D,
     const float* __restrict__ q_vl,  // [2 * bn, 32]
@@ -15148,26 +15225,31 @@ inline bool linear_tc(CudaContext& ctx,
     if (K == 256 && ldA == 256 && (reinterpret_cast<std::uintptr_t>(A) % 16u == 0u)) {
       detail_tc::split_activations_3xfp16_c256_kernel<<<static_cast<unsigned int>((M + 7) / 8), 256,
                                                         0, ctx.stream()>>>(M, A, A_hi, A_lo, scA);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_tc::split_activations_3xfp16_kernel<<<static_cast<unsigned int>((M + 7) / 8), 256, 0,
                                                    ctx.stream()>>>(
           M, static_cast<int>(K), static_cast<int>(K_pad), A, static_cast<int>(ldA), A_hi, A_lo,
           scA);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((N + 3) / 4), 128, 0,
                                              ctx.stream()>>>(
         static_cast<int>(K), static_cast<int>(K_pad), static_cast<int>(N), W, static_cast<int>(ldW),
         B_hi, B_lo, scB);
+    FERMINET_CUDA_LAUNCH_CHECK();
     const dim3 grid(static_cast<unsigned int>((M + 63) / 64),
                     static_cast<unsigned int>((N + 127) / 128));
     if (beta == 1.0f) {
       detail_tc::gemm_3xfp16_sm80_64x128_kernel<true><<<grid, 256, 0, ctx.stream()>>>(
           M, static_cast<int>(N), static_cast<int>(K_pad), A_hi, A_lo, scA, B_hi, B_lo, scB, C,
           static_cast<int>(ldC));
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_tc::gemm_3xfp16_sm80_64x128_kernel<false><<<grid, 256, 0, ctx.stream()>>>(
           M, static_cast<int>(N), static_cast<int>(K_pad), A_hi, A_lo, scA, B_hi, B_lo, scB, C,
           static_cast<int>(ldC));
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return true;
   } else {
@@ -15175,8 +15257,9 @@ inline bool linear_tc(CudaContext& ctx,
     if (!is_non_dmma_sm80_plus<T>(ctx)) return false;
     // Exact 16-mod Ozaki-II INT8 TC on non-DMMA sm_86/sm_89:
     // `scale_bits = 57` is CRT-exact for `K <= 512`; `56` extends exactness up to `K <= 2048`.
-    // Narrow, ill-conditioned projections amplify Ozaki row quantization in Jet/VJP.
-    if (M < 128 || N < 16 || K < 128 || K > 2048) return false;
+    // Narrow, ill-conditioned projections (`N < 32`, < 1 warp column in `64x128`) amplify
+    // Ozaki row quantization in Jet/VJP.
+    if (M < 128 || N < 32 || K < 128 || K > 2048) return false;
     const std::size_t K_pad = (K + 63u) & ~std::size_t(63u);
     const int scale_bits =
         (K <= 512) ? detail_tc::kOzScaleBits : (detail_tc::kOzScaleBits - 1);
@@ -15191,22 +15274,26 @@ inline bool linear_tc(CudaContext& ctx,
         (reinterpret_cast<std::uintptr_t>(A) % 16u == 0u)) {
       detail_tc::encode_a_ozaki_c256_kernel<<<static_cast<unsigned int>((M + 3) / 4), 128, 0,
                                               ctx.stream()>>>(M, A, A_mod, expA);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_tc::encode_a_ozaki_kernel<<<static_cast<unsigned int>((M + 3) / 4), 128, 0,
                                          ctx.stream()>>>(M, static_cast<int>(K),
                                                          static_cast<int>(K_pad), A,
                                                          static_cast<int>(ldA), A_mod, expA,
                                                          scale_bits);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     detail_tc::preencode_b_t_ozaki_kernel<<<static_cast<unsigned int>((N + 3) / 4), 128, 0,
                                             ctx.stream()>>>(
         static_cast<int>(K), static_cast<int>(K_pad), static_cast<int>(N), W, static_cast<int>(ldW),
         B_mod, expB, scale_bits);
+    FERMINET_CUDA_LAUNCH_CHECK();
     const dim3 grid(static_cast<unsigned int>((M + 63) / 64),
                     static_cast<unsigned int>((N + 127) / 128));
     detail_tc::gemm_ozaki_sm80_64x128_kernel<<<grid, 512, 0, ctx.stream()>>>(
         M, static_cast<int>(N), static_cast<int>(K_pad), scale_bits, A_mod, expA, B_mod, expB, C,
         static_cast<int>(ldC));
+    FERMINET_CUDA_LAUNCH_CHECK();
     return true;
   }
 }
@@ -15242,6 +15329,7 @@ inline void launch_reconstruct_dense_attn_inplace_c256(CudaContext& ctx,
   detail_tc::waa_val_lap_prep_c256_kernel<T, false><<<static_cast<unsigned int>(bn), 128, 0,
                                                       ctx.stream()>>>(
       B_c, ne, a_tm, nullptr, nullptr, dn_st.o_d, dn_st.lo_d, a_vl, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
   // Copy `pl = 0` and `pl = D + 1` back into `a_tm` using `a_vl` (tiny 2*bn rows)
   // Note: `scatter_val_lap_tm_c256` below or simple 2D copy — inline kernel via `finalize`?
   // Even simpler: copy `a_vl[0..bn-1]` -> `pl=0` and `a_vl[bn..2*bn-1]` -> `pl=D+1` via `cudaMemcpy2DAsync`!
@@ -15257,6 +15345,7 @@ inline void launch_reconstruct_dense_attn_inplace_c256(CudaContext& ctx,
           B_c, ne, ns0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
           nullptr, dn_st.s_d, dn_st.gamma_d, dn_st.o_d, dn_st.d_d, dn_st.M_hm, v_d_5p, q_tm, a_tm,
           nullptr, nullptr, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -15310,10 +15399,12 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
                                                        ctx.stream()>>>(
         B_c, ne, a_tm, l0_opt->y0_val, l0_opt->y0_lap, dn_st.o_d, dn_st.lo_d, a_val_lap,
         saved_attended);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     detail_tc::waa_val_lap_prep_c256_kernel<T, false><<<static_cast<unsigned int>(bn), 128, 0,
                                                         ctx.stream()>>>(
         B_c, ne, a_tm, nullptr, nullptr, dn_st.o_d, dn_st.lo_d, a_val_lap, saved_attended);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (!linear_tc_c256<T>(ctx, 2 * bn, 256, a_val_lap, w_aa, 256, ha_val_lap)) {
     blas::gemm<T>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, 2 * bn, 256, 256, T(1),
@@ -15337,6 +15428,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
             B_c, ne, a_val_lap, ha_val_lap, hg_5p, bias_opt, norm_scale_opt, tok_dt, tok_d2t,
             tok_yu, tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out, y_val_lap, ns0,
             saved_tanh, saved_pre, saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
   if (use_norm) {
     if (write_spin) launch_val_norm(std::true_type{}, std::true_type{});
@@ -15361,6 +15453,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
 
     detail_tc::split_weights_3xfp16_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
         256, 256, 256, w_aa, 256, B_hi, B_lo, scB);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     __half *W0_hi = nullptr, *W0_lo = nullptr, *W1_hi = nullptr, *W1_lo = nullptr;
     float *scW0 = nullptr, *scW1 = nullptr;
@@ -15375,6 +15468,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
       detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((n_olr + 3) / 4), 128, 0,
                                                ctx.stream()>>>(
           256, 256, ep_cols, w_olr0_opt, ep_cols, W0_hi, W0_lo, scW0);
+      FERMINET_CUDA_LAUNCH_CHECK();
       if (ns_eff1 > 0 && w_olr1_opt != nullptr) {
         W1_hi = ctx.arena().alloc<__half>(n_olr * 256);
         W1_lo = ctx.arena().alloc<__half>(n_olr * 256);
@@ -15382,6 +15476,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
         detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((n_olr + 3) / 4), 128, 0,
                                                  ctx.stream()>>>(
             256, 256, ep_cols, w_olr1_opt, ep_cols, W1_hi, W1_lo, scW1);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (fuse_wqa) {
       ep_cols = 32;
@@ -15391,6 +15486,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
       scW0 = ctx.arena().alloc<float>(32);
       detail_tc::split_weights_3xfp16_kernel<<<32 / 4, 128, 0, ctx.stream()>>>(
           256, 256, 32, w_qa_next_opt, 32, W0_hi, W0_lo, scW0);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     if (from_l0) {
@@ -15399,46 +15495,50 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
               B_c, ne, ns_eff0, l0_opt->s0, l0_opt->gamma0, l0_opt->s0_val, l0_opt->alpha0,
               norm0_scale_opt, l0_opt->o0, l0_opt->d0, l0_opt->v0_hm, l0_opt->dv0_hm, dn_st.s_d,
               dn_st.gamma_d, dn_st.o_d, dn_st.d_d, dn_st.M_hm, v_d_5p, q_tm, a_tm, A_hi, A_lo, scA);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_tc::reconstruct_grad_and_encode_c256_kernel<float, false>
           <<<recon_grid, 128, 0, ctx.stream()>>>(
               B_c, ne, ns_eff0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
               nullptr, nullptr, dn_st.s_d, dn_st.gamma_d, dn_st.o_d, dn_st.d_d, dn_st.M_hm, v_d_5p,
               q_tm, a_tm, A_hi, A_lo, scA);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     const std::size_t tiles0 = (B_c * ns_eff0 * D + 63) / 64;
     const std::size_t tiles1 = (B_c * ns_eff1 * D + 63) / 64;
     const unsigned int n_blks = static_cast<unsigned int>(tiles0 + tiles1);
-    auto launch_v2 = [&](auto tag_norm, auto tag_mode) {
+    auto launch_v2 = [&](auto tag_norm, auto tag_mode) -> bool {
       auto kern = detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<
           decltype(tag_norm)::value, decltype(tag_mode)::value>;
-      if (detail_tc::kFusedWaa3xFp16V2SmemBytes > ctx.props().shared_mem_per_block) {
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-        if (cap_st == cudaStreamCaptureStatusNone) {
-          FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-              kern, cudaFuncAttributeMaxDynamicSharedMemorySize,
-              static_cast<int>(detail_tc::kFusedWaa3xFp16V2SmemBytes)));
-        }
-      }
+      if (!configure_kernel_smem(ctx, kern, detail_tc::kFusedWaa3xFp16V2SmemBytes)) return false;
       kern<<<n_blks, 512, detail_tc::kFusedWaa3xFp16V2SmemBytes, ctx.stream()>>>(
           B_c, ne, ns_eff0, tiles0, A_hi, A_lo, scA, B_hi, B_lo, scB, hg_5p, norm_scale_opt,
           tok_dt, tok_yu, tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out, W0_hi,
           W0_lo, scW0, W1_hi, W1_lo, scW1, ep_cols, ep_out, nullptr, nullptr, nullptr, false);
+      FERMINET_CUDA_LAUNCH_CHECK();
+      return true;
     };
     if (fuse_olr) {
-      if (use_norm) launch_v2(std::true_type{}, std::integral_constant<int, 3>{});
-      else launch_v2(std::false_type{}, std::integral_constant<int, 3>{});
+      if (!(use_norm ? launch_v2(std::true_type{}, std::integral_constant<int, 3>{})
+                     : launch_v2(std::false_type{}, std::integral_constant<int, 3>{}))) {
+        return false;
+      }
     } else if (fuse_wqa) {
-      if (use_norm) launch_v2(std::true_type{}, std::integral_constant<int, 1>{});
-      else launch_v2(std::false_type{}, std::integral_constant<int, 1>{});
+      if (!(use_norm ? launch_v2(std::true_type{}, std::integral_constant<int, 1>{})
+                     : launch_v2(std::false_type{}, std::integral_constant<int, 1>{}))) {
+        return false;
+      }
     } else if (write_spin) {
-      if (use_norm) launch_v2(std::true_type{}, std::integral_constant<int, 2>{});
-      else launch_v2(std::false_type{}, std::integral_constant<int, 2>{});
+      if (!(use_norm ? launch_v2(std::true_type{}, std::integral_constant<int, 2>{})
+                     : launch_v2(std::false_type{}, std::integral_constant<int, 2>{}))) {
+        return false;
+      }
     } else {
-      if (use_norm) launch_v2(std::true_type{}, std::integral_constant<int, 0>{});
-      else launch_v2(std::false_type{}, std::integral_constant<int, 0>{});
+      if (!(use_norm ? launch_v2(std::true_type{}, std::integral_constant<int, 0>{})
+                     : launch_v2(std::false_type{}, std::integral_constant<int, 0>{}))) {
+        return false;
+      }
     }
   } else {
     int8_t* A_mod = ctx.arena().alloc<int8_t>(
@@ -15449,6 +15549,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
     int* expB = ctx.arena().alloc<int>(256);
     detail_tc::preencode_b_t_ozaki_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
         256, 256, 256, w_aa, 256, B_mod, expB, detail_tc::kOzScaleBits);
+    FERMINET_CUDA_LAUNCH_CHECK();
     if (from_l0) {
       detail_tc::reconstruct_grad_and_encode_c256_kernel<double, true>
           <<<recon_grid, 128, 0, ctx.stream()>>>(
@@ -15456,12 +15557,14 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
               norm0_scale_opt, l0_opt->o0, l0_opt->d0, l0_opt->v0_hm, l0_opt->dv0_hm, dn_st.s_d,
               dn_st.gamma_d, dn_st.o_d, dn_st.d_d, dn_st.M_hm, v_d_5p, q_tm, a_tm, A_mod, nullptr,
               expA);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       detail_tc::reconstruct_grad_and_encode_c256_kernel<double, false>
           <<<recon_grid, 128, 0, ctx.stream()>>>(
               B_c, ne, ns_eff0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
               nullptr, nullptr, dn_st.s_d, dn_st.gamma_d, dn_st.o_d, dn_st.d_d, dn_st.M_hm, v_d_5p,
               q_tm, a_tm, A_mod, nullptr, expA);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     const std::size_t tiles0 = (B_c * ns_eff0 * D + 31) / 32;
@@ -15473,6 +15576,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
           <<<n_blks, 512, 0, ctx.stream()>>>(
               B_c, ne, ns_eff0, tiles0, A_mod, expA, B_mod, expB, hg_5p, norm_scale_opt, tok_dt,
               tok_yu, tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     };
     if (write_spin) {
       if (use_norm) launch_oz(std::true_type{}, std::true_type{});
@@ -15489,6 +15593,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
         <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
             B_c, ne, a_val_lap, ha_val_lap, hg_5p, norm_scale_opt, tok_dt, tok_d2t, tok_yu,
             tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out, y_val_lap, ns0);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
   if (use_norm) {
     if (write_spin) launch_lap(std::true_type{}, std::true_type{});
@@ -15509,12 +15614,14 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
         detail_tc::pack_y_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128, 0,
                                                 ctx.stream()>>>(B_c, ne, ns_c, s0_c, y_val_lap,
                                                                 y_ch);
+        FERMINET_CUDA_LAUNCH_CHECK();
         blas::gemm<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
                           B_c * 2 * ns_c, n_olr, 256, 1.0f, y_ch, 256, w_c, n_olr, 0.0f, p_ch_vl,
                           n_olr);
         detail_tc::scatter_p_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128,
                                                    0, ctx.stream()>>>(
             B_c, D, ns_c, n_olr, p_ch_vl, b_c, p_raw_tm_out + s0_c * B_c * n_pl * n_olr);
+        FERMINET_CUDA_LAUNCH_CHECK();
       };
       proj_vl(0, ns_eff0, w_olr0_opt, b_olr0_opt);
       if (ns_eff1 > 0 && w_olr1_opt != nullptr) proj_vl(ns_eff0, ns_eff1, w_olr1_opt, b_olr1_opt);
@@ -15532,6 +15639,7 @@ inline bool launch_fused_compact_waa_tanh_rmsnorm_tc_c256(
                         1.0f, y_val_lap, 256, w_qa_next_opt, 32, 0.0f, q_vl, 32);
       detail_tc::scatter_q_val_lap_kernel<<<static_cast<unsigned int>((2 * bn * 32 + 127) / 128),
                                             128, 0, ctx.stream()>>>(bn, D, q_vl, q_tm_next_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
   return true;
@@ -15572,8 +15680,10 @@ inline void launch_attn_bwd_wide_c64(CudaContext& ctx,
   const std::size_t smem_p1 = 4 * ne * sizeof(T);
   detail_tc::attn_bwd_wide_c64_p1_kernel<T><<<grid, 128, smem_p1, ctx.stream()>>>(
       B_c, ne, H, qk_dim, K, V, probs, dO, inv_sqrt_qk, dQ, dB_hm, dB_ord);
+  FERMINET_CUDA_LAUNCH_CHECK();
   detail_tc::attn_bwd_wide_c64_p2_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
       B_c, ne, n_upairs, H, qk_dim, Q, probs, dO, dB_hm, inv_sqrt_qk, dK, dV, dB_sym_u);
+FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // =============================================================================
@@ -16992,26 +17102,26 @@ inline void launch_dense_v_scores(CudaContext& ctx,
                                   T* saved_probs) {
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
   if (!detail_attn::disable_fast_dense_v() && ne > 0 && ne <= 64 && qk_dim > 0 && qk_dim <= 16) {
     const std::size_t max_qk = (qk_dim <= 8) ? 8 : 16;
     const std::size_t coop_smem = (5 * ne * max_qk + 4 * (8 * ne + 5 * max_qk)) * sizeof(T);
-    if (coop_smem <= max_dyn_smem) {
-      auto run_coop = [&](auto tag_qk, auto tag_cid) {
-        constexpr int kMaxQk = decltype(tag_qk)::value;
-        constexpr int kCid = decltype(tag_cid)::value;
-        auto kern = dense_v_sparse_scores_coop_kernel<T, kMaxQk>;
-        detail_attn::configure_attn_kernel_smem<kCid, T>(ctx.device_id(), kern, coop_smem, def_smem,
-                                                         ctx.stream());
-        kern<<<static_cast<unsigned int>(B_c * H), 128, coop_smem, ctx.stream()>>>(
-            B_c, ne, H, qk_dim, q_5p, k_5p, b_hm_all, h_tot, bias_col0, s_buf, dqk_c_s_buf,
-            s_qdk_buf, ls_buf, saved_probs);
-      };
-      if (qk_dim <= 8) {
-        run_coop(std::integral_constant<int, 8>{}, std::integral_constant<int, 146>{});
-      } else {
-        run_coop(std::integral_constant<int, 16>{}, std::integral_constant<int, 147>{});
+    auto try_run_coop = [&](auto tag_qk, auto tag_cid) -> bool {
+      constexpr int kMaxQk = decltype(tag_qk)::value;
+      constexpr int kCid = decltype(tag_cid)::value;
+      auto kern = dense_v_sparse_scores_coop_kernel<T, kMaxQk>;
+      if (!detail_attn::configure_attn_kernel_smem<kCid, T>(ctx, kern, coop_smem)) {
+        return false;
       }
+      kern<<<static_cast<unsigned int>(B_c * H), 128, coop_smem, ctx.stream()>>>(
+          B_c, ne, H, qk_dim, q_5p, k_5p, b_hm_all, h_tot, bias_col0, s_buf, dqk_c_s_buf,
+          s_qdk_buf, ls_buf, saved_probs);
+      FERMINET_CUDA_LAUNCH_CHECK();
+      return true;
+    };
+    if ((qk_dim <= 8 &&
+         try_run_coop(std::integral_constant<int, 8>{}, std::integral_constant<int, 146>{})) ||
+        (qk_dim > 8 &&
+         try_run_coop(std::integral_constant<int, 16>{}, std::integral_constant<int, 147>{}))) {
       return;
     }
   }
@@ -17023,11 +17133,11 @@ inline void launch_dense_v_scores(CudaContext& ctx,
       constexpr int kQk = decltype(qk_tag)::value;
       constexpr int kCid = decltype(cid_tag)::value;
       const std::size_t smem = dense_v_scores_spec_smem_bytes<T, kQk>(ne);
-      if (smem + 1024 > max_smem) return false;
+      if (!detail_attn::configure_attn_kernel_smem<kCid, T>(
+              ctx, dense_v_sparse_scores_jet_spec_kernel<T, kQk>, smem)) {
+        return false;
+      }
       const std::size_t ws = 8 * ne + 5 * static_cast<std::size_t>(kQk + 1);
-      detail_attn::configure_attn_kernel_smem<kCid, T>(
-          ctx.device_id(), dense_v_sparse_scores_jet_spec_kernel<T, kQk>, smem, def_smem,
-          ctx.stream());
       for (std::size_t b0 = 0; b0 < B_c; b0 += max_b_sub) {
         const std::size_t b_sub = std::min<std::size_t>(max_b_sub, B_c - b0);
         const dim3 grid(i_blocks, static_cast<unsigned int>(b_sub * H));
@@ -17035,6 +17145,7 @@ inline void launch_dense_v_scores(CudaContext& ctx,
             <<<grid, detail_attn::kAttnThreads, smem, ctx.stream()>>>(
                 b0, b_sub, ne, H, q_5p, k_5p, b_hm_all, h_tot, bias_col0, s_buf, dqk_c_s_buf,
                 s_qdk_buf, ls_buf, saved_probs, ws);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       return true;
     };
@@ -17051,21 +17162,15 @@ inline void launch_dense_v_scores(CudaContext& ctx,
       return;
     }
   }
+  const std::size_t jet_max_dyn = detail_attn::max_legal_dyn_smem(
+      ctx.device_id(), dense_v_sparse_scores_jet_kernel<T>, max_smem);
   int warps = 4;
   std::size_t smem = static_cast<std::size_t>(warps) * 8 * ne * sizeof(T);
-  if (smem > max_smem) {
+  if (smem > jet_max_dyn) {
     warps = 1;
     smem = 8 * ne * sizeof(T);
   }
-  if (smem > def_smem) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-    if (cap_st == cudaStreamCaptureStatusNone) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          dense_v_sparse_scores_jet_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(smem)));
-    }
-  }
+  configure_kernel_smem(ctx, dense_v_sparse_scores_jet_kernel<T>, smem, smem + 256 > def_smem);
   const std::size_t total_rows = B_c * H * ne;
   const unsigned int grid_x =
       static_cast<unsigned int>((total_rows + static_cast<std::size_t>(warps) - 1) /
@@ -17074,13 +17179,14 @@ inline void launch_dense_v_scores(CudaContext& ctx,
                                         ctx.stream()>>>(
       B_c, ne, H, qk_dim, warps, q_5p, k_5p, b_hm_all, h_tot, bias_col0, s_buf, dqk_c_s_buf,
       s_qdk_buf, ls_buf, saved_probs);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // =============================================================================
 // Zero-Transpose Fused FP32 `c256` Dense-V Engine (`ne <= 32, H * hd == 256`):
 // Eliminates `V_hm`, `S_V_hm`, `dense_v_sparse_add_to_hm`, and cuBLAS `S @ V_hm`!
 // =============================================================================
-__global__ __launch_bounds__(256) void dense_v_tm_val_lap_add_c256_kernel(
+__global__ __launch_bounds__(256) inline void dense_v_tm_val_lap_add_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     const float* __restrict__ v_a_tm,
@@ -17105,7 +17211,7 @@ __global__ __launch_bounds__(256) void dense_v_tm_val_lap_add_c256_kernel(
   if (saved_v_val != nullptr) saved_v_val[tok * 256 + c] = vv;
 }
 
-__global__ __launch_bounds__(256) void dense_v_tm_val_base_c256_kernel(
+__global__ __launch_bounds__(256) inline void dense_v_tm_val_base_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     std::size_t H,
@@ -17485,7 +17591,7 @@ __global__ __launch_bounds__(256) void dense_v_fused_sv_grad_encode_c256_kernel(
   }
 }
 
-__global__ __launch_bounds__(256) void dense_v_tm_val_lap_finish_c256_kernel(
+__global__ __launch_bounds__(256) inline void dense_v_tm_val_lap_finish_c256_kernel(
     std::size_t B_c,
     std::size_t ne,
     const float* __restrict__ add_vl,  // [2 * bn, 256]: [val; lap]
@@ -17741,117 +17847,82 @@ template <typename T>
 inline void preconfigure_dense_v_scores_smem(const CudaContext& ctx, std::size_t ne) {
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  std::size_t smem = 4 * 8 * ne * sizeof(T);
-  if (smem > max_smem) smem = 8 * ne * sizeof(T);
-  if (smem > def_smem && smem <= max_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        detail_dense_v::dense_v_sparse_scores_jet_kernel<T>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+  auto try_preconf = [&](auto fn, std::size_t smem) {
+    if (smem > 0) (void)configure_kernel_smem(ctx, fn, smem);
+  };
+  {
+    auto fn = detail_dense_v::dense_v_sparse_scores_jet_kernel<T>;
+    const std::size_t max_jet = detail_attn::max_legal_dyn_smem(ctx.device_id(), fn, max_smem);
+    std::size_t smem = 4 * 8 * ne * sizeof(T);
+    if (smem > max_jet) smem = 8 * ne * sizeof(T);
+    try_preconf(fn, smem);
   }
-  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
   if (ne > 0 && ne <= 64) {
     const std::size_t sc8 = (5 * ne * 8 + 4 * (8 * ne + 5 * 8)) * sizeof(T);
     const std::size_t sc16 = (5 * ne * 16 + 4 * (8 * ne + 5 * 16)) * sizeof(T);
-    if (sc8 <= max_dyn_smem) {
-      detail_attn::configure_attn_kernel_smem<146, T>(
-          ctx.device_id(), detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 8>, sc8, def_smem,
-          ctx.stream());
+    (void)detail_attn::configure_attn_kernel_smem<146, T>(
+        ctx, detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 8>, sc8);
+    (void)detail_attn::configure_attn_kernel_smem<147, T>(
+        ctx, detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 16>, sc16);
+    // Clamp to each kernel's legal dynamic SMEM (`max_smem - attr.sharedSizeBytes`) so GPUs where
+    // `hd == 32` exceeds opt-in SMEM still preconfigure the max legal cap before graph capture.
+    const std::size_t want_vl = 4 * ne * 32 * sizeof(T);
+    const std::size_t vl_cap0 = std::min<std::size_t>(
+        want_vl, detail_attn::max_legal_dyn_smem(
+                     ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, false>, max_smem));
+    if (vl_cap0 > 0) {
+      (void)detail_attn::configure_attn_kernel_smem<148, T>(
+          ctx, detail_dense_v::dense_v_val_lap_coop_kernel<T, false>, vl_cap0);
     }
-    if (sc16 <= max_dyn_smem) {
-      detail_attn::configure_attn_kernel_smem<147, T>(
-          ctx.device_id(), detail_dense_v::dense_v_sparse_scores_coop_kernel<T, 16>, sc16, def_smem,
-          ctx.stream());
-    }
-    // Clamp to `max_dyn_smem` so GPUs where `hd == 32` exceeds opt-in SMEM still preconfigure
-    // the maximum legal dynamic SMEM for smaller `hd < 32` before CUDA graph capture.
-    const std::size_t vl_cap = std::min<std::size_t>(4 * ne * 32 * sizeof(T), max_dyn_smem);
-    if (vl_cap > 0) {
-      detail_attn::configure_attn_kernel_smem<148, T>(
-          ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, false>, vl_cap, def_smem,
-          ctx.stream());
-      detail_attn::configure_attn_kernel_smem<149, T>(
-          ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, true>, vl_cap, def_smem,
-          ctx.stream());
+    const std::size_t vl_cap1 = std::min<std::size_t>(
+        want_vl, detail_attn::max_legal_dyn_smem(
+                     ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, true>, max_smem));
+    if (vl_cap1 > 0) {
+      (void)detail_attn::configure_attn_kernel_smem<149, T>(
+          ctx, detail_dense_v::dense_v_val_lap_coop_kernel<T, true>, vl_cap1);
     }
   }
   if constexpr (std::is_same_v<T, float>) {
-    if (detail_tc::kFusedWaa3xFp16V2SmemBytes > def_smem &&
-        detail_tc::kFusedWaa3xFp16V2SmemBytes <= max_smem) {
-      const int sz = static_cast<int>(detail_tc::kFusedWaa3xFp16V2SmemBytes);
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 4, false>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 4, false>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::gemm_3xfp16_sm80_64x256_add_encode_c256_kernel,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz));
-    }
-    if (detail_tc::kFusedWaaWo3xFp16V2SmemBytes > def_smem &&
-        detail_tc::kFusedWaaWo3xFp16V2SmemBytes + 1024 <= max_smem) {
-      const int sz_wo = static_cast<int>(detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 0, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 0, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 1, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 1, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 2, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 2, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 3, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 3, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 4, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 4, true>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, sz_wo));
-    }
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 4, false>,
+                detail_tc::kFusedWaa3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 4, false>,
+                detail_tc::kFusedWaa3xFp16V2SmemBytes);
+    try_preconf(detail_tc::gemm_3xfp16_sm80_64x256_add_encode_c256_kernel,
+                detail_tc::kFusedWaa3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 0, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 0, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 1, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 1, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 2, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 2, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 3, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 3, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 4, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
+    try_preconf(detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<false, 4, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes);
   }
   const std::size_t l0_smem = compact_c256_attn_smem_bytes<T>(ne);
   const std::size_t wide_smem = compact_l0_smem_bytes<T, 64>(ne);
-  if (wide_smem > def_smem && wide_smem <= max_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        detail_attn::sparse_qk_compact_l0_c256_kernel<T, 64>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(wide_smem)));
-  }
-  if (l0_smem > def_smem && l0_smem <= max_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        detail_attn::sparse_qk_compact_l0_c256_kernel<T>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(l0_smem)));
-  }
+  try_preconf(detail_attn::sparse_qk_compact_l0_c256_kernel<T, 64>, wide_smem);
+  try_preconf(detail_attn::sparse_qk_compact_l0_c256_kernel<T>, l0_smem);
   auto preconf_spec = [&](auto qk_tag) {
     constexpr int kQk = decltype(qk_tag)::value;
     const std::size_t s_sc = detail_dense_v::dense_v_scores_spec_smem_bytes<T, kQk>(ne);
-    if (s_sc > def_smem && s_sc + 1024 <= max_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_dense_v::dense_v_sparse_scores_jet_spec_kernel<T, kQk>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s_sc)));
-    }
+    try_preconf(detail_dense_v::dense_v_sparse_scores_jet_spec_kernel<T, kQk>, s_sc);
     constexpr std::size_t kS = static_cast<std::size_t>(kQk + 1);
     const std::size_t s_l0 = (detail_attn::kAttnWarpsPerCta * (2 * ne + 5 * kS) +
                               4 * detail_attn::kCoopJTile * kS) *
                              sizeof(T);
-    if (s_l0 > def_smem && s_l0 + 1024 <= max_smem) {
-      FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-          detail_attn::sparse_qk_bias_attention_jet_tm_spec_kernel<T, kQk, kQk>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(s_l0)));
-    }
+    try_preconf(detail_attn::sparse_qk_bias_attention_jet_tm_spec_kernel<T, kQk, kQk>, s_l0);
   };
   preconf_spec(std::integral_constant<int, 32>{});
   preconf_spec(std::integral_constant<int, 48>{});
@@ -17900,15 +17971,26 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
   const std::size_t d_a = H * hd;
   const std::size_t def_smem = ctx.props().shared_mem_per_block;
   const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  const std::size_t max_dyn_smem = (max_smem > 1024) ? (max_smem - 1024) : 0;
   const std::size_t tile_smem = 16 * d_a * sizeof(T);
   const std::size_t vl_smem = 4 * ne * hd * sizeof(T);
+  const std::size_t max_vl_dyn = detail_attn::max_legal_dyn_smem(
+      ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, AccumOut>, max_smem);
+  const std::size_t max_tile_dyn = detail_attn::max_legal_dyn_smem(
+      ctx.device_id(), detail_dense_v::dense_v_sparse_add_to_hm_tiled_kernel<T>, max_smem);
+  const std::size_t def_tile_dyn = (def_smem > (max_smem - max_tile_dyn))
+                                       ? (def_smem - (max_smem - max_tile_dyn))
+                                       : 0;
+  const std::size_t max_gf_dyn = detail_attn::max_legal_dyn_smem(
+      ctx.device_id(), detail_dense_v::dense_v_grad_finalize_tiled_kernel<T, AccumOut>, max_smem);
+  const std::size_t def_gf_dyn = (def_smem > (max_smem - max_gf_dyn))
+                                     ? (def_smem - (max_smem - max_gf_dyn))
+                                     : 0;
   const bool tiled_eligible =
       TokenMajor && !detail_attn::disable_fast_dense_v() && (v_a_and_sv_scratch != out_buf) &&
       ((hd * sizeof(T)) % 16u == 0u) && ((d_a * sizeof(T)) % 16u == 0u) &&
       (reinterpret_cast<std::uintptr_t>(v_a_and_sv_scratch) % 16u == 0u) &&
       (reinterpret_cast<std::uintptr_t>(out_buf) % 16u == 0u) && (hd <= 32) && (ne <= 64) &&
-      (tile_smem <= def_smem) && (vl_smem <= max_dyn_smem);
+      (tile_smem <= def_tile_dyn) && (tile_smem <= def_gf_dyn) && (vl_smem <= max_vl_dyn);
   // Fast zero-transpose fused FP32 engine for `d_a in {64, 96, 128, 256}` & small `ne`:
   // For `ne > 32` with `hd <= 32` (e.g. 42e benzene), tiled coalesced cuBLAS `S @ v_hm` beats
   // SIMT `ne x ne` loops + `atomicAdd` contention by >2x on H200.
@@ -17930,16 +18012,19 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
         detail_dense_v::dense_v_tm_val_lap_add_spec_kernel<kDa>
             <<<static_cast<unsigned int>(bn), kDa, 0, ctx.stream()>>>(
                 B_c, ne, v_a_and_sv_scratch, v_5p, v_val, v_lap, saved_v_val);
+        FERMINET_CUDA_LAUNCH_CHECK();
         detail_dense_v::dense_v_tm_val_base_spec_kernel<kDa>
             <<<static_cast<unsigned int>(bn), kDa, smem_vb, ctx.stream()>>>(
                 B_c, ne, H, hd, s_buf, dqk_c_s_buf, ls_buf, v_val, v_lap, o_val, o_lap_acc,
                 do_q_diag, saved_attn_out);
+FERMINET_CUDA_LAUNCH_CHECK();
         auto run_sv = [&](auto max_ne_tag) {
           constexpr int kMaxNe = decltype(max_ne_tag)::value;
           detail_dense_v::dense_v_tm_fused_sv_grad_spec_kernel<kDa, kMaxNe, AccumOut>
               <<<sv_grid, kDa, smem_sv, ctx.stream()>>>(
                   B_c, ne, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, v_a_and_sv_scratch, v_5p, v_val,
                   o_val, do_q_diag, o_lap_acc, out_buf);
+          FERMINET_CUDA_LAUNCH_CHECK();
         };
         if (ne <= 16) run_sv(std::integral_constant<int, 16>{});
         else if (ne <= 24) run_sv(std::integral_constant<int, 24>{});
@@ -17948,6 +18033,7 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
         detail_dense_v::dense_v_tm_val_lap_finish_spec_kernel<kDa, AccumOut>
             <<<static_cast<unsigned int>(bn), kDa, 0, ctx.stream()>>>(
                 B_c, ne, o_val, o_lap_acc, out_buf, saved_attended);
+        FERMINET_CUDA_LAUNCH_CHECK();
       };
       if (d_a == 64) launch_zero_trans(std::integral_constant<int, 64>{});
       else if (d_a == 96) launch_zero_trans(std::integral_constant<int, 96>{});
@@ -17975,6 +18061,7 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
       detail_dense_v::dense_v_sparse_add_to_hm_tiled_kernel<T>
           <<<grid, 256, tile_smem, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, v_a_and_sv_scratch,
                                                    v_5p, v_hm, v_val_hm, v_gdiag_hm, saved_v_val);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     T* sv_hm = v_a_and_sv_scratch;  // Safe reuse: `v_hm` now holds complete `V(g + a)`!
@@ -17984,13 +18071,13 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
         T(0), sv_hm, n_pl * hd, static_cast<long long>(ne * n_pl * hd), bh_tot);
 
     constexpr int kVlCid = AccumOut ? 149 : 148;
-    detail_attn::configure_attn_kernel_smem<kVlCid, T>(
-        ctx.device_id(), detail_dense_v::dense_v_val_lap_coop_kernel<T, AccumOut>, vl_smem,
-        def_smem, ctx.stream());
+    (void)detail_attn::configure_attn_kernel_smem<kVlCid, T>(
+        ctx, detail_dense_v::dense_v_val_lap_coop_kernel<T, AccumOut>, vl_smem);
     detail_dense_v::dense_v_val_lap_coop_kernel<T, AccumOut>
         <<<static_cast<unsigned int>(bh_tot), 128, vl_smem, ctx.stream()>>>(
             bh_tot, ne, H, hd, v_hm, sv_hm, v_val_hm, v_gdiag_hm, dqk_c_s_buf, s_qdk_buf, ls_buf,
             o_val_hm, do_q_diag, out_buf, saved_attn_out, saved_attended);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     const unsigned int ec_tiles = static_cast<unsigned int>((D + 15) / 16);
     for (std::size_t tok0 = 0; tok0 < bn; tok0 += kMaxGridY) {
@@ -17999,6 +18086,7 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
       detail_dense_v::dense_v_grad_finalize_tiled_kernel<T, AccumOut>
           <<<grid, 256, tile_smem, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, sv_hm, v_val_hm,
                                                    o_val_hm, s_qdk_buf, do_q_diag, out_buf);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -18013,6 +18101,7 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
       detail_dense_v::dense_v_sparse_add_to_hm_kernel<T, TokenMajor, kHd>
           <<<grid, da_threads, 0, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, v_a_and_sv_scratch, v_5p,
                                                   v_hm, saved_v_val);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   };
   if (hd == 32) run_add_to_hm(std::integral_constant<std::size_t, 32>{});
@@ -18040,6 +18129,7 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
           <<<grid, vl_threads, smem_use, ctx.stream()>>>(
               bh0, bh_sub, ne, H, hd, v_hm, sv_hm, dqk_c_s_buf, s_qdk_buf, ls_buf, do_q_diag,
               out_buf, bn, nullptr, saved_attn_out, saved_attended);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   };
   if (use_vl_smem && hd == 32) run_val_lap(std::integral_constant<std::size_t, 32>{});
@@ -18055,6 +18145,7 @@ inline void launch_dense_v_bias_attention_jet_general(CudaContext& ctx,
       detail_dense_v::dense_v_grad_finalize_kernel<T, TokenMajor, AccumOut, kHd>
           <<<grid, da_threads, 0, ctx.stream()>>>(tok0, tok_sub, ne, H, hd, v_hm, sv_hm, s_qdk_buf,
                                                   do_q_diag, out_buf);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   };
   if (hd == 32) run_grad_fin(std::integral_constant<std::size_t, 32>{});
@@ -18130,6 +18221,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
     detail_dense_v::add_tm_val_lap_c256_kernel<T>
         <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(B_c, ne, add_tm_opt, a_tm, avl,
                                                                   saved_attended);
+    FERMINET_CUDA_LAUNCH_CHECK();
     a_val_lap = avl;
   }
   T* ha_val_lap = ctx.arena().alloc<T>(2 * bn * 256);
@@ -18155,6 +18247,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
             B_c, ne, a_val_lap, ha_val_lap, hg_5p, bias_opt, norm_scale_opt, tok_dt, tok_d2t,
             tok_yu, tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out, y_val_lap, ns0,
             saved_tanh, saved_pre, saved_post);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
   if (use_norm) {
     if (write_spin) launch_val_norm(std::true_type{}, std::true_type{});
@@ -18175,9 +18268,11 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
             <<<grid, 128, 0, ctx.stream()>>>(tok0, tok_sub, B_c, ne, ns_eff0, H, hd, v_hm_dv_opt,
                                              sv_hm_dv_opt, s_qdk_dv_opt, do_q_diag_dv_opt, a_tm,
                                              enc_hi, enc_lo, enc_sc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         detail_dense_v::add_tm_grad_and_encode_c256_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
             tok0, tok_sub, B_c, ne, ns_eff0, add_tm_opt, a_tm, enc_hi, enc_lo, enc_sc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   };
@@ -18202,6 +18297,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
     float* scB = ctx.arena().alloc<float>(256);
     detail_tc::split_weights_3xfp16_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
         256, 256, 256, w_aa, 256, B_hi, B_lo, scB);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     __half *W0_hi = nullptr, *W0_lo = nullptr, *W1_hi = nullptr, *W1_lo = nullptr;
     float *scW0 = nullptr, *scW1 = nullptr;
@@ -18216,6 +18312,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
       detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((n_olr + 3) / 4), 128, 0,
                                                ctx.stream()>>>(
           256, 256, ep_cols, w_olr0_opt, ep_cols, W0_hi, W0_lo, scW0);
+      FERMINET_CUDA_LAUNCH_CHECK();
       if (ns_eff1 > 0 && w_olr1_opt != nullptr) {
         W1_hi = ctx.arena().alloc<__half>(n_olr * 256);
         W1_lo = ctx.arena().alloc<__half>(n_olr * 256);
@@ -18223,6 +18320,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
         detail_tc::split_weights_3xfp16_kernel<<<static_cast<unsigned int>((n_olr + 3) / 4), 128, 0,
                                                  ctx.stream()>>>(
             256, 256, ep_cols, w_olr1_opt, ep_cols, W1_hi, W1_lo, scW1);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (fuse_wqa) {
       ep_cols = 32;
@@ -18232,6 +18330,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
       scW0 = ctx.arena().alloc<float>(32);
       detail_tc::split_weights_3xfp16_kernel<<<32 / 4, 128, 0, ctx.stream()>>>(
           256, 256, 32, w_qa_next_opt, 32, W0_hi, W0_lo, scW0);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (fuse_vwa) {
       ep_cols = 256;
       ep_out = v_a_tm_next_out;
@@ -18240,6 +18339,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
       scW0 = ctx.arena().alloc<float>(256);
       detail_tc::split_weights_3xfp16_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
           256, 256, 256, w_vwa_next_opt, 256, W0_hi, W0_lo, scW0);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     if (A_hi_own != nullptr) encode_grad_rows(A_hi_own, A_lo_own, scA_own);
@@ -18248,45 +18348,39 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
     const std::size_t tiles1 = (B_c * ns_eff1 * D + 63) / 64;
     const unsigned int n_blks = static_cast<unsigned int>(tiles0 + tiles1);
     const bool fuse_wo_in_waa = (pre_Wo_hi_opt != nullptr);
-    auto launch_v2 = [&](auto tag_norm, auto tag_mode, auto tag_wo) {
+    auto launch_v2 = [&](auto tag_norm, auto tag_mode, auto tag_wo) -> bool {
       constexpr bool kHasWo = decltype(tag_wo)::value;
       auto kern = detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<
           decltype(tag_norm)::value, decltype(tag_mode)::value, kHasWo>;
       const std::size_t smem_req = kHasWo ? detail_tc::kFusedWaaWo3xFp16V2SmemBytes
                                           : detail_tc::kFusedWaa3xFp16V2SmemBytes;
-      if (smem_req > ctx.props().shared_mem_per_block) {
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-        if (cap_st == cudaStreamCaptureStatusNone) {
-          FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-              kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_req)));
-        }
-      }
+      if (!configure_kernel_smem(ctx, kern, smem_req)) return false;
       kern<<<n_blks, 512, smem_req, ctx.stream()>>>(
           B_c, ne, ns_eff0, tiles0, A_hi, A_lo, scA, B_hi, B_lo, scB, hg_5p, norm_scale_opt,
           tok_dt, tok_yu, tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out, W0_hi,
           W0_lo, scW0, W1_hi, W1_lo, scW1, ep_cols, ep_out, pre_Wo_hi_opt, pre_Wo_lo_opt,
           pre_scWo_opt, (!kHasWo) && (pre_A_hi_opt != nullptr));
+      FERMINET_CUDA_LAUNCH_CHECK();
+      return true;
     };
-    auto dispatch_v2 = [&](auto tag_mode) {
+    auto dispatch_v2 = [&](auto tag_mode) -> bool {
       if (fuse_wo_in_waa) {
-        if (use_norm) launch_v2(std::true_type{}, tag_mode, std::true_type{});
-        else launch_v2(std::false_type{}, tag_mode, std::true_type{});
-      } else {
-        if (use_norm) launch_v2(std::true_type{}, tag_mode, std::false_type{});
-        else launch_v2(std::false_type{}, tag_mode, std::false_type{});
+        return use_norm ? launch_v2(std::true_type{}, tag_mode, std::true_type{})
+                        : launch_v2(std::false_type{}, tag_mode, std::true_type{});
       }
+      return use_norm ? launch_v2(std::true_type{}, tag_mode, std::false_type{})
+                      : launch_v2(std::false_type{}, tag_mode, std::false_type{});
     };
     if (fuse_olr) {
-      dispatch_v2(std::integral_constant<int, 3>{});
+      if (!dispatch_v2(std::integral_constant<int, 3>{})) return false;
     } else if (fuse_wqa) {
-      dispatch_v2(std::integral_constant<int, 1>{});
+      if (!dispatch_v2(std::integral_constant<int, 1>{})) return false;
     } else if (fuse_vwa) {
-      dispatch_v2(std::integral_constant<int, 4>{});
+      if (!dispatch_v2(std::integral_constant<int, 4>{})) return false;
     } else if (write_spin) {
-      dispatch_v2(std::integral_constant<int, 2>{});
+      if (!dispatch_v2(std::integral_constant<int, 2>{})) return false;
     } else {
-      dispatch_v2(std::integral_constant<int, 0>{});
+      if (!dispatch_v2(std::integral_constant<int, 0>{})) return false;
     }
   } else {
     int8_t* A_mod = ctx.arena().alloc<int8_t>(
@@ -18297,6 +18391,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
     int* expB = ctx.arena().alloc<int>(256);
     detail_tc::preencode_b_t_ozaki_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
         256, 256, 256, w_aa, 256, B_mod, expB);
+    FERMINET_CUDA_LAUNCH_CHECK();
     encode_grad_rows(A_mod, nullptr, expA);
 
     const std::size_t tiles0 = (B_c * ns_eff0 * D + 31) / 32;
@@ -18308,6 +18403,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
           <<<n_blks, 512, 0, ctx.stream()>>>(
               B_c, ne, ns_eff0, tiles0, A_mod, expA, B_mod, expB, hg_5p, norm_scale_opt, tok_dt,
               tok_yu, tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     };
     if (write_spin) {
       if (use_norm) launch_oz(std::true_type{}, std::true_type{});
@@ -18324,6 +18420,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
         <<<static_cast<unsigned int>(bn), 128, 0, ctx.stream()>>>(
             B_c, ne, a_val_lap, ha_val_lap, hg_5p, norm_scale_opt, tok_dt, tok_d2t, tok_yu,
             tok_s_val, tok_gn2, tok_ly, tok_sum_quad, a_tm, a_spin_ec_out, y_val_lap, ns0);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
   if (use_norm) {
     if (write_spin) launch_lap(std::true_type{}, std::true_type{});
@@ -18344,10 +18441,12 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
         detail_tc::pack_y_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128, 0,
                                                 ctx.stream()>>>(B_c, ne, ns_c, s0_c, y_val_lap,
                                                                 y_ch);
+        FERMINET_CUDA_LAUNCH_CHECK();
         project_jet_planes(ctx, B_c, 2 * ns_c, y_ch, w_c, p_ch_vl, 256, n_olr);
         detail_tc::scatter_p_val_lap_spin_kernel<<<static_cast<unsigned int>(B_c * 2 * ns_c), 128,
                                                    0, ctx.stream()>>>(
             B_c, D, ns_c, n_olr, p_ch_vl, b_c, p_raw_tm_out + s0_c * B_c * n_pl * n_olr);
+        FERMINET_CUDA_LAUNCH_CHECK();
       };
       proj_vl(0, ns_eff0, w_olr0_opt, b_olr0_opt);
       if (ns_eff1 > 0 && w_olr1_opt != nullptr) proj_vl(ns_eff0, ns_eff1, w_olr1_opt, b_olr1_opt);
@@ -18363,6 +18462,7 @@ inline bool launch_fused_tm_waa_tanh_rmsnorm_tc_c256(
       project_jet_planes(ctx, B_c, 2 * ne, y_val_lap, w_qa_next_opt, q_vl, 256, 32);
       detail_tc::scatter_q_val_lap_kernel<<<static_cast<unsigned int>((2 * bn * 32 + 127) / 128),
                                             128, 0, ctx.stream()>>>(bn, D, q_vl, q_tm_next_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (fuse_vwa) {
       const std::size_t n_pl = D + 2;
       FERMINET_CUDA_CHECK(cudaMemcpy2DAsync(
@@ -18454,6 +18554,7 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
                                                            ctx.stream()>>>(
           B_c, ne, factors.value ? factors.value : v_a_and_sv_scratch, v_5p, v_val, v_lap,
           saved_v_val, factors.lap);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       float* o_vl = ctx.arena().alloc<float>(2 * bn * 256);
       float* o_val = o_vl;
@@ -18463,6 +18564,7 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
                                                         ctx.stream()>>>(
           B_c, ne, H, hd, s_buf, dqk_c_s_buf, ls_buf, v_val, v_lap, o_val, o_lap_acc, do_q_diag,
           saved_attn_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       const std::size_t ns_eff0 = (ns0 + ns1 == ne) ? ns0 : ne;
       const std::size_t ns_eff1 = ne - ns_eff0;
@@ -18473,42 +18575,55 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
 
       const std::size_t sv_smem = (H * nn + 2 * H * ne + 32) * sizeof(float);
       const dim3 sv_grid(static_cast<unsigned int>(B_c), static_cast<unsigned int>(D));
-      auto launch_sv_f2 = [&](auto tag_max_ne, auto tag_out_proj) {
-        detail_dense_v::dense_v_fused_sv_grad_encode_c256_f2_kernel<
-            decltype(tag_max_ne)::value, decltype(tag_out_proj)::value>
-            <<<sv_grid, 128, sv_smem, ctx.stream()>>>(
-                B_c, ne, ns_eff0, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, v_a_and_sv_scratch, v_5p,
-                v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc);
+      auto launch_sv_f2 = [&](auto tag_max_ne, auto tag_out_proj) -> bool {
+        auto kern = detail_dense_v::dense_v_fused_sv_grad_encode_c256_f2_kernel<
+            decltype(tag_max_ne)::value, decltype(tag_out_proj)::value>;
+        if (!configure_kernel_smem(ctx, kern, sv_smem)) return false;
+        kern<<<sv_grid, 128, sv_smem, ctx.stream()>>>(
+            B_c, ne, ns_eff0, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, v_a_and_sv_scratch, v_5p,
+            v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc,
+            ProjectedV<float>{});
+        FERMINET_CUDA_LAUNCH_CHECK();
+        return true;
       };
-      auto launch_sv_s1 = [&](auto tag_max_ne, auto tag_out_proj) {
-        detail_dense_v::dense_v_fused_sv_grad_encode_c256_kernel<
-            decltype(tag_max_ne)::value, decltype(tag_out_proj)::value>
-            <<<sv_grid, 256, sv_smem, ctx.stream()>>>(
-                B_c, ne, ns_eff0, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, v_a_and_sv_scratch, v_5p,
-                v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc);
+      auto launch_sv_s1 = [&](auto tag_max_ne, auto tag_out_proj) -> bool {
+        auto kern = detail_dense_v::dense_v_fused_sv_grad_encode_c256_kernel<
+            decltype(tag_max_ne)::value, decltype(tag_out_proj)::value>;
+        if (!configure_kernel_smem(ctx, kern, sv_smem)) return false;
+        kern<<<sv_grid, 256, sv_smem, ctx.stream()>>>(
+            B_c, ne, ns_eff0, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, v_a_and_sv_scratch, v_5p,
+            v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc);
+        FERMINET_CUDA_LAUNCH_CHECK();
+        return true;
       };
       const bool has_wo = (w_o_opt != nullptr);
+      bool sv_ok = false;
       if (factors.value) {
-        detail_dense_v::dense_v_fused_sv_grad_encode_c256_f2_kernel<24, true, true>
-            <<<sv_grid, 128, sv_smem, ctx.stream()>>>(
-                B_c, ne, ns_eff0, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, nullptr, v_5p,
-                v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc, factors);
+        auto kern = detail_dense_v::dense_v_fused_sv_grad_encode_c256_f2_kernel<24, true, true>;
+        if (configure_kernel_smem(ctx, kern, sv_smem)) {
+          kern<<<sv_grid, 128, sv_smem, ctx.stream()>>>(
+              B_c, ne, ns_eff0, H, hd, s_buf, dqk_c_s_buf, s_qdk_buf, nullptr, v_5p,
+              v_val, o_val, do_q_diag, o_lap_acc, a_tm, enc1_hi, enc1_lo, enc1_sc, factors);
+          FERMINET_CUDA_LAUNCH_CHECK();
+          sv_ok = true;
+        }
       } else if (ne <= 16 && (hd & 1) == 0) {
-        if (has_wo) launch_sv_f2(std::integral_constant<int, 16>{}, std::true_type{});
-        else launch_sv_f2(std::integral_constant<int, 16>{}, std::false_type{});
+        sv_ok = has_wo ? launch_sv_f2(std::integral_constant<int, 16>{}, std::true_type{})
+                       : launch_sv_f2(std::integral_constant<int, 16>{}, std::false_type{});
       } else if (ne <= 24 && (hd & 1) == 0) {
-        if (has_wo) launch_sv_f2(std::integral_constant<int, 24>{}, std::true_type{});
-        else launch_sv_f2(std::integral_constant<int, 24>{}, std::false_type{});
+        sv_ok = has_wo ? launch_sv_f2(std::integral_constant<int, 24>{}, std::true_type{})
+                       : launch_sv_f2(std::integral_constant<int, 24>{}, std::false_type{});
       } else if (ne <= 16) {
-        if (has_wo) launch_sv_s1(std::integral_constant<int, 16>{}, std::true_type{});
-        else launch_sv_s1(std::integral_constant<int, 16>{}, std::false_type{});
+        sv_ok = has_wo ? launch_sv_s1(std::integral_constant<int, 16>{}, std::true_type{})
+                       : launch_sv_s1(std::integral_constant<int, 16>{}, std::false_type{});
       } else if (ne <= 24) {
-        if (has_wo) launch_sv_s1(std::integral_constant<int, 24>{}, std::true_type{});
-        else launch_sv_s1(std::integral_constant<int, 24>{}, std::false_type{});
+        sv_ok = has_wo ? launch_sv_s1(std::integral_constant<int, 24>{}, std::true_type{})
+                       : launch_sv_s1(std::integral_constant<int, 24>{}, std::false_type{});
       } else {
-        if (has_wo) launch_sv_s1(std::integral_constant<int, 32>{}, std::true_type{});
-        else launch_sv_s1(std::integral_constant<int, 32>{}, std::false_type{});
+        sv_ok = has_wo ? launch_sv_s1(std::integral_constant<int, 32>{}, std::true_type{})
+                       : launch_sv_s1(std::integral_constant<int, 32>{}, std::false_type{});
       }
+      if (!sv_ok) return false;
 
       const __half* waa_A_hi = enc1_hi;
       const __half* waa_A_lo = enc1_lo;
@@ -18523,15 +18638,17 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
         detail_dense_v::dense_v_tm_val_lap_finish_c256_kernel<<<static_cast<unsigned int>(bn), 256,
                                                                 0, ctx.stream()>>>(
             B_c, ne, o_proj_vl, a_tm, a_val_lap, saved_attended);
+        FERMINET_CUDA_LAUNCH_CHECK();
 
         __half* Wo_hi = ctx.arena().alloc<__half>(256 * 256);
         __half* Wo_lo = ctx.arena().alloc<__half>(256 * 256);
         float* scWo = ctx.arena().alloc<float>(256);
         detail_tc::split_weights_3xfp16_kernel<<<256 / 4, 128, 0, ctx.stream()>>>(
             256, 256, 256, w_o_opt, 256, Wo_hi, Wo_lo, scWo);
-        const std::size_t max_optin =
-            std::max(ctx.props().shared_mem_per_block, ctx.props().shared_mem_per_block_optin);
-        if (detail_tc::kFusedWaaWo3xFp16V2SmemBytes + 1024 <= max_optin) {
+        FERMINET_CUDA_LAUNCH_CHECK();
+        if (configure_kernel_smem(
+                ctx, detail_tc::fused_waa_tanh_rmsnorm_3xfp16_v2_kernel<true, 4, true>,
+                detail_tc::kFusedWaaWo3xFp16V2SmemBytes)) {
           waa_Wo_hi = Wo_hi;
           waa_Wo_lo = Wo_lo;
           waa_scWo = scWo;
@@ -18539,26 +18656,23 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
           // Fallback on GPUs with < 99 KB opt-in SMEM: in-place `O @ W_o + a_tm -> enc1`!
           const std::size_t tiles0 = (B_c * ns_eff0 * D + 63) / 64;
           const std::size_t tiles1 = (B_c * ns_eff1 * D + 63) / 64;
-          if (detail_tc::kFusedWaa3xFp16V2SmemBytes > ctx.props().shared_mem_per_block) {
-            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-            FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
-            if (cap_st == cudaStreamCaptureStatusNone) {
-              FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-                  detail_tc::gemm_3xfp16_sm80_64x256_add_encode_c256_kernel,
-                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                  static_cast<int>(detail_tc::kFusedWaa3xFp16V2SmemBytes)));
-            }
+          if (!configure_kernel_smem(
+                  ctx, detail_tc::gemm_3xfp16_sm80_64x256_add_encode_c256_kernel,
+                  detail_tc::kFusedWaa3xFp16V2SmemBytes)) {
+            return false;
           }
           detail_tc::gemm_3xfp16_sm80_64x256_add_encode_c256_kernel<<<
               static_cast<unsigned int>(tiles0 + tiles1), 512,
               detail_tc::kFusedWaa3xFp16V2SmemBytes, ctx.stream()>>>(
               B_c, ne, ns_eff0, tiles0, enc1_hi, enc1_lo, enc1_sc, Wo_hi, Wo_lo, scWo, a_tm,
               enc1_hi, enc1_lo, enc1_sc);
+          FERMINET_CUDA_LAUNCH_CHECK();
         }
       } else {
         detail_dense_v::dense_v_tm_val_lap_finish_c256_kernel<<<static_cast<unsigned int>(bn), 256,
                                                                 0, ctx.stream()>>>(
             B_c, ne, o_vl, a_tm, a_val_lap, saved_attended);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
 
       return launch_fused_tm_waa_tanh_rmsnorm_tc_c256<float>(
@@ -18588,6 +18702,7 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
     const dim3 grid(static_cast<unsigned int>(n_pl), static_cast<unsigned int>(tok_sub));
     detail_dense_v::dense_v_sparse_add_to_hm_kernel<T, true><<<grid, 128, 0, ctx.stream()>>>(
         tok0, tok_sub, ne, H, hd, v_a_and_sv_scratch, v_5p, v_hm, saved_v_val);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   T* sv_hm = v_a_and_sv_scratch;
@@ -18604,6 +18719,7 @@ inline bool launch_fused_dense_v_waa_tanh_rmsnorm_tc_c256(
     detail_dense_v::dense_v_val_lap_kernel<T, true, true><<<grid, 64, 0, ctx.stream()>>>(
         bh0, bh_sub, ne, H, hd, v_hm, sv_hm, dqk_c_s_buf, s_qdk_buf, ls_buf, do_q_diag, a_tm, bn,
         a_val_lap, nullptr, saved_attended);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   return launch_fused_tm_waa_tanh_rmsnorm_tc_c256<T>(

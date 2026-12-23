@@ -834,6 +834,10 @@ GpuFermiNet<T>::GpuFermiNet(CudaContext& ctx, const net::FermiNetWavefunction& c
     detail::upload_fp64_array<T>(ctx, env_spec_.kpoints.data(), d_kpoints_.data(),
                                  env_spec_.kpoints.size());
   }
+  if (!feat_spec_.z_scale.empty()) {
+    d_z_scales_.upload(feat_spec_.z_scale.data(), feat_spec_.z_scale.size(), ctx.stream());
+    ctx.synchronize();
+  }
 }
 
 template <typename T>
@@ -883,8 +887,8 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
   DeviceMatrixView<T> h2_full =
       make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, feat_spec_.d2_in);
   detail::cuda_eval_input_features_primal_batch<T>(
-      ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_), d_ae, d_r_ae, d_ee, d_r_ee,
-      h1.data(), h2_full.data());
+      ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_, d_z_scales_.data()), d_ae, d_r_ae,
+      d_ee, d_r_ee, h1.data(), h2_full.data());
 
   DeviceMatrixView<T> h2_par{}, h2_anti{};
   if (cfg_.separate_spin_channels) {
@@ -893,6 +897,7 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
     const std::size_t tot = B_c * npairs * feat_spec_.d2_in;
     split_spin_pairs_kernel<T><<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
         B_c, na_spin, nb_spin, feat_spec_.d2_in, h2_full.data(), h2_par.data(), h2_anti.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   DeviceMatrixView<T> nuc_emb{}, h_ei{};
@@ -904,6 +909,7 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
     add_row_bias_fn_kernel<T>
         <<<static_cast<unsigned int>((nuc_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             nuc_emb.data(), na_atoms, cfg_.nuclear_embedding_dim, P + nuclear_layer_.off_b);
+    FERMINET_CUDA_LAUNCH_CHECK();
     const std::size_t dei0 = feat_spec_.d1_in / na_atoms;
     h_ei = DeviceMatrixView<T>(h1.data(), B_c * ne * na_atoms, dei0);
   }
@@ -934,16 +940,19 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
         combine_spin_pairs_kernel<T>
             <<<static_cast<unsigned int>((e2.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, na_spin, nb_spin, demb, e2p.data(), e2a.data(), e2.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       schnet_ee_mul_primal_kernel<T>
           <<<static_cast<unsigned int>((e2.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, demb, e1.data(), e2.data(), e2.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h2_emb_ptr = e2.data();
     } else if (cfg_.separate_spin_channels) {
       DeviceMatrixView<T> comb = make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, sl.d2_in);
       combine_spin_pairs_kernel<T>
           <<<static_cast<unsigned int>((comb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, na_spin, nb_spin, sl.d2_in, h2_par.data(), h2_anti.data(), comb.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h2_emb_ptr = comb.data();
     } else {
       h2_emb_ptr = h2_full.data();
@@ -963,6 +972,7 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
       schnet_enuc_primal_kernel<T>
           <<<static_cast<unsigned int>((aux.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, na_atoms, demb, ei_p.data(), ion_p.data(), aux.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       aux_ptr = aux.data();
     }
 
@@ -970,6 +980,7 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
         <<<static_cast<unsigned int>((f_sym_out.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, sl.d2_emb, sl.daux, h1.data(),
             h2_emb_ptr, aux_ptr, f_sym_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
 
   auto apply_tanh_res = [&](ConstDeviceMatrixView<T> prev,
@@ -980,6 +991,7 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
         <<<static_cast<unsigned int>((nxt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             nxt.data(), P + lr.off_b, prev.data(), prev.cols() == lr.out_dim, nullptr, nxt.data(),
             prev.rows(), lr.out_dim);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return nxt;
   };
 
@@ -995,6 +1007,7 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
         <<<static_cast<unsigned int>((h1_next.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             h1_next.data(), P + sl.single.off_b, h1.data(), sl.d1_in == sl.d1_out, nullptr,
             h1_next.data(), B_c * ne, sl.d1_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h1 = h1_next;
 
     if (sl.has_double) {
@@ -1014,6 +1027,7 @@ void GpuFermiNet<T>::eval_log_psi_chunk(CudaContext& ctx,
       add_row_bias_fn_kernel<T>
           <<<static_cast<unsigned int>((hei_nxt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               hei_nxt.data(), B_c * ne * na_atoms, sl.dei_out, P + sl.electron_ion.off_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
       h_ei = hei_nxt;
     }
   }
@@ -1080,7 +1094,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
   const std::size_t nc_1 = (nch > 1) ? orb_spec_.active_spin_counts[1] : 0;
   const T* P = d_params_.data();
 
-  const auto fp = detail::GpuFeatureParams::from_spec(feat_spec_);
+  const auto fp = detail::GpuFeatureParams::from_spec(feat_spec_, d_z_scales_.data());
   DeviceJetView<T> h1_jet =
       make_device_arena_jet<T>(ctx.arena(), B_c, D, ne, feat_spec_.d1_in);
   DeviceJetView<T> ae_loc_5p =
@@ -1119,6 +1133,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * npairs * stride + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, na_spin, nb_spin, stride, h2_jet.data(), h2_par_jet.data(),
                              h2_anti_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       h2_par_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, n_par, feat_spec_.d2_in);
       h2_anti_jet = make_device_arena_jet<T>(ctx.arena(), B_c, D, n_anti, feat_spec_.d2_in);
@@ -1126,6 +1141,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((h2_jet.total_size() + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c * planes, na_spin, nb_spin, feat_spec_.d2_in, h2_jet.data(),
                              h2_par_jet.data(), h2_anti_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -1139,6 +1155,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
     add_row_bias_fn_kernel<T>
         <<<static_cast<unsigned int>((nuc_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             nuc_emb.data(), na_atoms, cfg_.nuclear_embedding_dim, P + nuclear_layer_.off_b);
+    FERMINET_CUDA_LAUNCH_CHECK();
     hei_jet = h1_jet.reshape_tokens(ne * na_atoms, feat_spec_.d1_in / na_atoms);
   }
 
@@ -1162,6 +1179,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
       schnet_enuc_jet_kernel<T>
           <<<static_cast<unsigned int>((aux_jet.total_size() + 255) / 256), 256, 0,
              ctx.stream()>>>(na_atoms, ei_p, ion_p.data(), aux_jet);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     const std::size_t active_cols = (1 + nch) * sl.d1_in + sl.daux;
@@ -1171,6 +1189,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot_h1 + 255) / 256), 256, 0, ctx.stream()>>>(
               nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, sl.d2_emb, sl.daux, h1_jet, aux_jet,
               f_sym_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     if (use_rel_5p) {
@@ -1182,6 +1201,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
             <<<static_cast<unsigned int>((B_c * npairs * stride + 255) / 256), 256, 0,
                ctx.stream()>>>(B_c, na_spin, nb_spin, stride, h2_par_jet.data(),
                                h2_anti_jet.data(), h2_comb_5p.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       for (std::size_t s = 0; s < nch; ++s) {
         const std::size_t r0 = orb_spec_.active_spin_offsets[s];
@@ -1192,6 +1212,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
             <<<static_cast<unsigned int>((tot_g2 + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, ne, r0, r0 + nc, col_off, sl.d2_in, h2_comb_5p, d_pair_maps,
                 d_metric_c != nullptr, f_sym_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       const std::size_t demb = sl.schnet_ee.emb_dim;
@@ -1216,11 +1237,13 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
         combine_spin_pairs_kernel<T>
             <<<static_cast<unsigned int>((e2.total_size() + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c * planes, na_spin, nb_spin, demb, e2p.data(), e2a.data(), e2.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       DeviceJetView<T> e1_tile = make_device_arena_jet<T>(ctx.arena(), B_c, D, npairs, demb);
       tile_e1_jet_to_pairs_kernel<T>
           <<<static_cast<unsigned int>((e1_tile.total_size() + 255) / 256), 256, 0, ctx.stream()>>>(
               e1, e1_tile);
+      FERMINET_CUDA_LAUNCH_CHECK();
       cuda_mul_jet<T>(ctx, e1_tile, e2, e2);
       for (std::size_t s = 0; s < nch; ++s) {
         const std::size_t r0 = orb_spec_.active_spin_offsets[s];
@@ -1230,6 +1253,7 @@ void GpuFermiNet<T>::eval_jet_chunk(CudaContext& ctx,
         reduce_full_h2_to_fsym_jet_kernel<T>
             <<<static_cast<unsigned int>((tot_g2 + 255) / 256), 256, 0, ctx.stream()>>>(
                 r0, r0 + nc, col_off, e2, f_sym_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   };
@@ -1361,6 +1385,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
     } else {
       zero_matrix_view_kernel<T>
           <<<static_cast<unsigned int>((O_c.size() + 255) / 256), 256, 0, ctx.stream()>>>(O_c);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -1397,8 +1422,8 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
   DeviceMatrixView<T> h2_full =
       make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, feat_spec_.d2_in);
   detail::cuda_eval_input_features_primal_batch<T>(
-      ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_), d_ae, d_r_ae, d_ee, d_r_ee,
-      h1.data(), h2_full.data());
+      ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_, d_z_scales_.data()), d_ae, d_r_ae,
+      d_ee, d_r_ee, h1.data(), h2_full.data());
 
   DeviceMatrixView<T> h2_par{}, h2_anti{};
   if (cfg_.separate_spin_channels) {
@@ -1407,6 +1432,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
     split_spin_pairs_kernel<T>
         <<<static_cast<unsigned int>((h2_full.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, na_spin, nb_spin, feat_spec_.d2_in, h2_full.data(), h2_par.data(), h2_anti.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   DeviceMatrixView<T> nuc_emb{}, h_ei{};
@@ -1418,6 +1444,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
     add_row_bias_fn_kernel<T>
         <<<static_cast<unsigned int>((nuc_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             nuc_emb.data(), na_atoms, cfg_.nuclear_embedding_dim, P + nuclear_layer_.off_b);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h_ei = DeviceMatrixView<T>(h1.data(), B_c * ne * na_atoms, feat_spec_.d1_in / na_atoms);
   }
 
@@ -1454,17 +1481,20 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
             <<<static_cast<unsigned int>((lc.e2_schnet.size() + 255) / 256), 256, 0,
                ctx.stream()>>>(B_c, na_spin, nb_spin, demb, e2p.data(), e2a.data(),
                                lc.e2_schnet.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       DeviceMatrixView<T> h2_emb = make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, demb);
       schnet_ee_mul_primal_kernel<T>
           <<<static_cast<unsigned int>((h2_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, demb, lc.e1_schnet.data(), lc.e2_schnet.data(), h2_emb.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h2_emb_ptr = h2_emb.data();
     } else if (cfg_.separate_spin_channels) {
       DeviceMatrixView<T> comb = make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, sl.d2_in);
       combine_spin_pairs_kernel<T>
           <<<static_cast<unsigned int>((comb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, na_spin, nb_spin, sl.d2_in, h2_par.data(), h2_anti.data(), comb.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h2_emb_ptr = comb.data();
     } else {
       h2_emb_ptr = h2_full.data();
@@ -1484,6 +1514,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
       schnet_enuc_primal_kernel<T>
           <<<static_cast<unsigned int>((aux.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, na_atoms, demb, lc.ei_p_schnet.data(), lc.ion_p_schnet.data(), aux.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       aux_ptr = aux.data();
     }
 
@@ -1491,6 +1522,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
         <<<static_cast<unsigned int>((f_sym_out.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, sl.d2_emb, sl.daux, h1.data(),
             h2_emb_ptr, aux_ptr, f_sym_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
 
   for (std::size_t l = 0; l < num_layers; ++l) {
@@ -1507,6 +1539,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
         <<<static_cast<unsigned int>((h1_next.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             h1_next.data(), P + sl.single.off_b, h1.data(), sl.d1_in == sl.d1_out,
             lc.h1_tanh.data(), h1_next.data(), B_c * ne, sl.d1_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h1 = h1_next;
 
     if (sl.has_double) {
@@ -1520,6 +1553,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
             <<<static_cast<unsigned int>((nxt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                 nxt.data(), P + lr.off_b, prev.data(), prev.cols() == lr.out_dim, tanh_cache.data(),
                 nxt.data(), prev.rows(), lr.out_dim);
+        FERMINET_CUDA_LAUNCH_CHECK();
         return nxt;
       };
       if (!cfg_.separate_spin_channels) {
@@ -1539,6 +1573,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
       add_row_bias_fn_kernel<T>
           <<<static_cast<unsigned int>((hei_nxt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               hei_nxt.data(), B_c * ne * na_atoms, sl.dei_out, P + sl.electron_ion.off_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
       h_ei = hei_nxt;
     }
   }
@@ -1626,12 +1661,14 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
     sym_features_vjp_dh1_kernel<T>
         <<<static_cast<unsigned int>((dh1_acc.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, d_sym, df.data(), dh1_acc.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     DeviceMatrixView<T> dh2_emb = make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, sl.d2_emb);
     sym_features_vjp_dh2_kernel<T>
         <<<static_cast<unsigned int>((dh2_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, sl.d2_emb, d_sym, df.data(),
             dh2_emb.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     if (sl.schnet_nuc.enabled) {
       const std::size_t demb = sl.schnet_nuc.emb_dim;
@@ -1640,6 +1677,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((dh_aux.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, (1 + nch) * sl.d1_in + nch * sl.d2_emb, demb, d_sym, df.data(),
               dh_aux.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       DeviceMatrixView<T> dei_p =
           make_device_arena_matrix<T>(ctx.arena(), B_c * ne * na_atoms, demb);
@@ -1648,6 +1686,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((dion_p_b.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, na_atoms, demb, lc.ei_p_schnet.data(), lc.ion_p_schnet.data(), dh_aux.data(),
               dei_p.data(), dion_p_b.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       run_linear_bwd(sl.schnet_nuc.ei_proj, ne * na_atoms, lc.h_ei_in, dei_p, dhei_acc, true);
 
@@ -1656,6 +1695,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
       tile_rows_across_walkers_kernel<T>
           <<<static_cast<unsigned int>((nuc_tiled.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, na_atoms * sl.schnet_nuc.nuc_dim, nuc_emb.data(), nuc_tiled.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       run_linear_bwd(sl.schnet_nuc.ion_proj, na_atoms, nuc_tiled, dion_p_b, dnuc_b, true);
     }
 
@@ -1667,9 +1707,11 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((de2.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, demb, lc.e1_schnet.data(), lc.e2_schnet.data(), dh2_emb.data(), de1.data(),
               de2.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       schnet_ee_reduce_de1_kernel<T>
           <<<static_cast<unsigned int>((de1.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, demb, lc.e2_schnet.data(), dh2_emb.data(), de1.data());
+FERMINET_CUDA_LAUNCH_CHECK();
       run_linear_bwd(sl.schnet_ee.single_proj, ne, lc.h1_in, de1, dh1_acc, true);
 
       if (!cfg_.separate_spin_channels) {
@@ -1680,6 +1722,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
         split_spin_pairs_kernel<T>
             <<<static_cast<unsigned int>((de2.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, na_spin, nb_spin, demb, de2.data(), de2p.data(), de2a.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
         run_linear_bwd(sl.schnet_ee.double_proj[0], n_par, lc.h2_par_in, de2p, dh2p_acc, true);
         run_linear_bwd(sl.schnet_ee.double_proj[1], n_anti, lc.h2_anti_in, de2a, dh2a_acc, true);
       }
@@ -1691,6 +1734,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
       split_spin_pairs_kernel<T>
           <<<static_cast<unsigned int>((dh2_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, na_spin, nb_spin, sl.d2_in, dh2_emb.data(), dp_tmp.data(), da_tmp.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       blas::axpy<T>(ctx, dp_tmp.size(), T(1), dp_tmp.data(), dh2p_acc.data());
       blas::axpy<T>(ctx, da_tmp.size(), T(1), da_tmp.data(), dh2a_acc.data());
     }
@@ -1731,6 +1775,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
           scale_vec_kernel<T>
               <<<static_cast<unsigned int>((dt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                   static_cast<T>(kInvSqrt2), dh2_full.data(), dt.data(), dt.size());
+          FERMINET_CUDA_LAUNCH_CHECK();
           FERMINET_CUDA_CHECK(cudaMemcpyAsync(dh2_prev.data(), dt.data(), dt.size() * sizeof(T),
                                               cudaMemcpyDeviceToDevice, ctx.stream()));
         } else {
@@ -1762,6 +1807,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
             scale_vec_kernel<T>
                 <<<static_cast<unsigned int>((dt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                     static_cast<T>(kInvSqrt2), dout.data(), dt.data(), dt.size());
+            FERMINET_CUDA_LAUNCH_CHECK();
             FERMINET_CUDA_CHECK(cudaMemcpyAsync(dprev.data(), dt.data(), dt.size() * sizeof(T),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
           } else {
@@ -1789,6 +1835,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
       scale_vec_kernel<T>
           <<<static_cast<unsigned int>((dt1.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               static_cast<T>(kInvSqrt2), dh1.data(), dt1.data(), dt1.size());
+      FERMINET_CUDA_LAUNCH_CHECK();
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(dh1_prev.data(), dt1.data(), dt1.size() * sizeof(T),
                                           cudaMemcpyDeviceToDevice, ctx.stream()));
     } else {
@@ -1815,6 +1862,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
     tile_rows_across_walkers_kernel<T>
         <<<static_cast<unsigned int>((B_c * na_atoms + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, na_atoms, d_charges_.data(), chg_tiled.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
     run_linear_bwd(nuclear_layer_, na_atoms, chg_tiled, dnuc_b, {}, false);
   }
 
@@ -1830,6 +1878,7 @@ void GpuFermiNet<T>::eval_param_grad_chunk(CudaContext& ctx,
         col_sum_matrix_view_kernel<T>
             <<<static_cast<unsigned int>((num_params_ + 255) / 256), 256, 0, ctx.stream()>>>(
                 O_c, d_grad_params_acc, !first_chunk);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   }
@@ -1929,8 +1978,8 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
   DeviceMatrixView<T> h2_full =
       make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, feat_spec_.d2_in);
   detail::cuda_eval_input_features_primal_batch<T>(
-      ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_), d_ae, d_r_ae, d_ee, d_r_ee,
-      h1.data(), h2_full.data());
+      ctx, B_c, detail::GpuFeatureParams::from_spec(feat_spec_, d_z_scales_.data()), d_ae, d_r_ae,
+      d_ee, d_r_ee, h1.data(), h2_full.data());
 
   DeviceMatrixView<T> h2_par{}, h2_anti{};
   if (cfg_.separate_spin_channels) {
@@ -1939,6 +1988,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
     split_spin_pairs_kernel<T>
         <<<static_cast<unsigned int>((h2_full.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, na_spin, nb_spin, feat_spec_.d2_in, h2_full.data(), h2_par.data(), h2_anti.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   DeviceMatrixView<T> nuc_emb{}, h_ei{};
@@ -1950,6 +2000,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
     add_row_bias_fn_kernel<T>
         <<<static_cast<unsigned int>((nuc_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             nuc_emb.data(), na_atoms, cfg_.nuclear_embedding_dim, P + nuclear_layer_.off_b);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h_ei = DeviceMatrixView<T>(h1.data(), B_c * ne * na_atoms, feat_spec_.d1_in / na_atoms);
   }
 
@@ -1986,17 +2037,20 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
             <<<static_cast<unsigned int>((lc.e2_schnet.size() + 255) / 256), 256, 0,
                ctx.stream()>>>(B_c, na_spin, nb_spin, demb, e2p.data(), e2a.data(),
                                lc.e2_schnet.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       DeviceMatrixView<T> h2_emb = make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, demb);
       schnet_ee_mul_primal_kernel<T>
           <<<static_cast<unsigned int>((h2_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, demb, lc.e1_schnet.data(), lc.e2_schnet.data(), h2_emb.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h2_emb_ptr = h2_emb.data();
     } else if (cfg_.separate_spin_channels) {
       DeviceMatrixView<T> comb = make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, sl.d2_in);
       combine_spin_pairs_kernel<T>
           <<<static_cast<unsigned int>((comb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, na_spin, nb_spin, sl.d2_in, h2_par.data(), h2_anti.data(), comb.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h2_emb_ptr = comb.data();
     } else {
       h2_emb_ptr = h2_full.data();
@@ -2016,6 +2070,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
       schnet_enuc_primal_kernel<T>
           <<<static_cast<unsigned int>((aux.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, na_atoms, demb, lc.ei_p_schnet.data(), lc.ion_p_schnet.data(), aux.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       aux_ptr = aux.data();
     }
 
@@ -2023,6 +2078,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
         <<<static_cast<unsigned int>((f_sym_out.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, sl.d2_emb, sl.daux, h1.data(),
             h2_emb_ptr, aux_ptr, f_sym_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
 
   for (std::size_t l = 0; l < num_layers; ++l) {
@@ -2039,6 +2095,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
         <<<static_cast<unsigned int>((h1_next.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             h1_next.data(), P + sl.single.off_b, h1.data(), sl.d1_in == sl.d1_out,
             lc.h1_tanh.data(), h1_next.data(), B_c * ne, sl.d1_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h1 = h1_next;
 
     if (sl.has_double) {
@@ -2052,6 +2109,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
             <<<static_cast<unsigned int>((nxt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                 nxt.data(), P + lr.off_b, prev.data(), prev.cols() == lr.out_dim, tanh_cache.data(),
                 nxt.data(), prev.rows(), lr.out_dim);
+        FERMINET_CUDA_LAUNCH_CHECK();
         return nxt;
       };
       if (!cfg_.separate_spin_channels) {
@@ -2071,6 +2129,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
       add_row_bias_fn_kernel<T>
           <<<static_cast<unsigned int>((hei_nxt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               hei_nxt.data(), B_c * ne * na_atoms, sl.dei_out, P + sl.electron_ion.off_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
       h_ei = hei_nxt;
     }
   }
@@ -2153,12 +2212,14 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
     sym_features_vjp_dh1_kernel<T>
         <<<static_cast<unsigned int>((dh1_acc.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, d_sym, df.data(), dh1_acc.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     DeviceMatrixView<T> dh2_emb = make_device_arena_matrix<T>(ctx.arena(), B_c * npairs, sl.d2_emb);
     sym_features_vjp_dh2_kernel<T>
         <<<static_cast<unsigned int>((dh2_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, nch, r0_0, nc_0, r0_1, nc_1, sl.d1_in, sl.d2_emb, d_sym, df.data(),
             dh2_emb.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     if (sl.schnet_nuc.enabled) {
       const std::size_t demb = sl.schnet_nuc.emb_dim;
@@ -2167,6 +2228,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((dh_aux.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, (1 + nch) * sl.d1_in + nch * sl.d2_emb, demb, d_sym, df.data(),
               dh_aux.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       DeviceMatrixView<T> dei_p =
           make_device_arena_matrix<T>(ctx.arena(), B_c * ne * na_atoms, demb);
       DeviceMatrixView<T> dion_p_b = make_device_arena_matrix<T>(ctx.arena(), B_c * na_atoms, demb);
@@ -2174,12 +2236,14 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((dion_p_b.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, na_atoms, demb, lc.ei_p_schnet.data(), lc.ion_p_schnet.data(), dh_aux.data(),
               dei_p.data(), dion_p_b.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       run_linear_bwd(sl.schnet_nuc.ei_proj, ne * na_atoms, lc.h_ei_in, dei_p, dhei_acc, true);
       DeviceMatrixView<T> nuc_tiled =
           make_device_arena_matrix<T>(ctx.arena(), B_c * na_atoms, sl.schnet_nuc.nuc_dim);
       tile_rows_across_walkers_kernel<T>
           <<<static_cast<unsigned int>((nuc_tiled.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, na_atoms * sl.schnet_nuc.nuc_dim, nuc_emb.data(), nuc_tiled.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       run_linear_bwd(sl.schnet_nuc.ion_proj, na_atoms, nuc_tiled, dion_p_b, dnuc_b, true);
     }
 
@@ -2191,9 +2255,11 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
           <<<static_cast<unsigned int>((de2.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, demb, lc.e1_schnet.data(), lc.e2_schnet.data(), dh2_emb.data(), de1.data(),
               de2.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       schnet_ee_reduce_de1_kernel<T>
           <<<static_cast<unsigned int>((de1.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, demb, lc.e2_schnet.data(), dh2_emb.data(), de1.data());
+FERMINET_CUDA_LAUNCH_CHECK();
       run_linear_bwd(sl.schnet_ee.single_proj, ne, lc.h1_in, de1, dh1_acc, true);
       if (!cfg_.separate_spin_channels) {
         run_linear_bwd(sl.schnet_ee.double_proj[0], npairs, lc.h2_full_in, de2, dh2_acc, true);
@@ -2203,6 +2269,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
         split_spin_pairs_kernel<T>
             <<<static_cast<unsigned int>((de2.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, na_spin, nb_spin, demb, de2.data(), de2p.data(), de2a.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
         run_linear_bwd(sl.schnet_ee.double_proj[0], n_par, lc.h2_par_in, de2p, dh2p_acc, true);
         run_linear_bwd(sl.schnet_ee.double_proj[1], n_anti, lc.h2_anti_in, de2a, dh2a_acc, true);
       }
@@ -2214,6 +2281,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
       split_spin_pairs_kernel<T>
           <<<static_cast<unsigned int>((dh2_emb.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, na_spin, nb_spin, sl.d2_in, dh2_emb.data(), dp_tmp.data(), da_tmp.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       blas::axpy<T>(ctx, dp_tmp.size(), T(1), dp_tmp.data(), dh2p_acc.data());
       blas::axpy<T>(ctx, da_tmp.size(), T(1), da_tmp.data(), dh2a_acc.data());
     }
@@ -2254,6 +2322,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
           scale_vec_kernel<T>
               <<<static_cast<unsigned int>((dt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                   static_cast<T>(kInvSqrt2), dh2_full.data(), dt.data(), dt.size());
+          FERMINET_CUDA_LAUNCH_CHECK();
           FERMINET_CUDA_CHECK(cudaMemcpyAsync(dh2_prev.data(), dt.data(), dt.size() * sizeof(T),
                                               cudaMemcpyDeviceToDevice, ctx.stream()));
         } else {
@@ -2285,6 +2354,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
             scale_vec_kernel<T>
                 <<<static_cast<unsigned int>((dt.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                     static_cast<T>(kInvSqrt2), dout.data(), dt.data(), dt.size());
+            FERMINET_CUDA_LAUNCH_CHECK();
             FERMINET_CUDA_CHECK(cudaMemcpyAsync(dprev.data(), dt.data(), dt.size() * sizeof(T),
                                                 cudaMemcpyDeviceToDevice, ctx.stream()));
           } else {
@@ -2311,6 +2381,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
       scale_vec_kernel<T>
           <<<static_cast<unsigned int>((dt1.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               static_cast<T>(kInvSqrt2), dh1.data(), dt1.data(), dt1.size());
+      FERMINET_CUDA_LAUNCH_CHECK();
       FERMINET_CUDA_CHECK(cudaMemcpyAsync(dh1_prev.data(), dt1.data(), dt1.size() * sizeof(T),
                                           cudaMemcpyDeviceToDevice, ctx.stream()));
     } else {
@@ -2337,6 +2408,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_chunk(CudaContext& ctx,
     tile_rows_across_walkers_kernel<T>
         <<<static_cast<unsigned int>((B_c * na_atoms + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, na_atoms, d_charges_.data(), chg_tiled.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
     run_linear_bwd(nuclear_layer_, na_atoms, chg_tiled, dnuc_b, {}, false);
   }
 

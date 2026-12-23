@@ -1,6 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/runtime.hpp"
@@ -35,11 +38,33 @@ bool tape_inputs_match(CudaContext& ctx, const DeviceBuffer<T>& positions, const
   flag.zero(ctx.stream());
   compare_tape_kernel<<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(
       positions.data(), R, positions.size(), params.data(), current, params.size(), flag.data());
-  FERMINET_CUDA_CHECK(cudaGetLastError());
+  FERMINET_CUDA_LAUNCH_CHECK();
   int mismatch = 0;
   flag.download(&mismatch, 1, ctx.stream());
   ctx.synchronize();
   return mismatch == 0;
 }
+
+class BackwardTape {
+ public:
+  void reserve(std::size_t n) { ops_.reserve(n); }
+  bool empty() const noexcept { return ops_.empty(); }
+  std::size_t size() const noexcept { return ops_.size(); }
+  void clear() noexcept { ops_.clear(); }
+
+  template <typename Fn>
+  void record(Fn&& fn) {
+    ops_.emplace_back(std::forward<Fn>(fn));
+  }
+
+  void backward() const {
+    for (auto it = ops_.rbegin(); it != ops_.rend(); ++it) {
+      (*it)();
+    }
+  }
+
+ private:
+  std::vector<std::function<void()>> ops_;
+};
 
 }  // namespace ferminet::cuda::detail

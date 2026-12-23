@@ -12,6 +12,7 @@
 #include "ferminet/core/linalg.hpp"
 #include "ferminet/core/parallel.hpp"
 #include "ferminet/core/vjp.hpp"
+#include "layer_primitives.hpp"
 
 namespace ferminet::net {
 
@@ -168,16 +169,7 @@ void apply_norm_primal_inplace(SpinorNormKind kind,
       }
     }
   } else {
-    for (std::size_t t = 0; t < T; ++t) {
-      double* row = X.row_ptr(t);
-      double ms = 0.0;
-      for (std::size_t c = 0; c < C; ++c) ms += row[c] * row[c];
-      ms *= inv_c;
-      const double inv_rms = 1.0 / std::sqrt(ms + kNormEps);
-      for (std::size_t c = 0; c < C; ++c) {
-        row[c] = scale[c] * row[c] * inv_rms;
-      }
-    }
+    detail::apply_rmsnorm_primal(X, scale, X, kNormEps);
   }
 }
 
@@ -185,7 +177,7 @@ void apply_norm_jet(SpinorNormKind kind,
                     core::jet::ConstJetView in,
                     const double* scale,
                     const double* offset,
-                    core::jet::JetView<double> out) noexcept {
+                    core::jet::JetView<double> out) {
   if (kind == SpinorNormKind::kLayerNorm) {
     core::jet::layernorm_jet(in, scale, offset, kNormEps, out);
   } else if (kind == SpinorNormKind::kRmsNorm) {
@@ -248,27 +240,6 @@ void eval_self_attention_primal_local(core::ConstMatrixView X,
   core::linalg::gemm(attn_cat, W_out, out);
 }
 
-/// Smooth `s(r) = log(1 + r) / r` + 1st & 2nd derivatives.
-inline void rescale_scale_derivs_local(double r, double& s, double& ds, double& d2s) noexcept {
-  if (r < 1e-4) {
-    const double r2 = r * r;
-    const double r3 = r2 * r;
-    const double r4 = r2 * r2;
-    const double r5 = r4 * r;
-    const double r6 = r3 * r3;
-    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 + (1.0 / 7.0) * r6;
-    ds = -0.5 + (2.0 / 3.0) * r - 0.75 * r2 + 0.8 * r3 - (5.0 / 6.0) * r4 + (6.0 / 7.0) * r5;
-    d2s = (2.0 / 3.0) - 1.5 * r + 2.4 * r2 - (10.0 / 3.0) * r3 + (30.0 / 7.0) * r4;
-  } else {
-    const double lp = std::log1p(r);
-    const double inv_r = 1.0 / r;
-    const double inv_1pr = 1.0 / (1.0 + r);
-    s = lp * inv_r;
-    ds = (inv_1pr - s) * inv_r;
-    d2s = (2.0 * lp * inv_r - (2.0 + 3.0 * r) * inv_1pr * inv_1pr) * inv_r * inv_r;
-  }
-}
-
 /// Evaluate 1-electron OBC feature 5-plane local Jet from arbitrary `(u_5p, r_5p)` pair
 /// (supports both exact `r` and hyperboloid-smoothed `r_smooth`!).
 void eval_1e_atom_feat_5plane(core::jet::ConstJetView u_jet,
@@ -309,7 +280,7 @@ void eval_1e_atom_feat_5plane(core::jet::ConstJetView u_jet,
     const double inv_1pr = 1.0 / (1.0 + r);
     const double inv_1pr2 = inv_1pr * inv_1pr;
     double s = 0.0, ds = 0.0, d2s = 0.0;
-    rescale_scale_derivs_local(r, s, ds, d2s);
+    detail::rescale_scale_and_derivs(r, s, ds, d2s);
 
     feat_out.val_ptr()[0] = std::log1p(r);
     feat_out.grad_ptr(0)[0] = inv_1pr * gr0;
@@ -4406,13 +4377,19 @@ SpinorMcmcStats run_spinor_mcmc_batch(const SpinorCapableWavefunction& wf,
   if (B == 0 || cfg.steps <= 0) return SpinorMcmcStats{};
   assert(walkers_b_x_d.cols() == D && spins_b_x_ne.rows() == B && spins_b_x_ne.cols() == ne);
 
+  if (cfg.marginalize_spins && cfg.marginal_spin_max_electrons > kMaxMarginalSpinElectrons) {
+    throw std::invalid_argument(
+        "run_spinor_mcmc_batch: marginal_spin_max_electrons exceeds kMaxMarginalSpinElectrons (20)");
+  }
+
   const core::Tensor<double> atoms_t = sys.atom_coords_tensor();
   const bool scale_nuc = cfg.scale_by_nuclear_distance && (sys.num_atoms() > 0);
   const bool continuous = wf.is_continuous_spin();
   const bool has_spec = wf.has_spin_free_components();
   const std::size_t Keff = wf.effective_determinants();
   const bool do_marg = cfg.marginalize_spins && has_spec && !continuous && (ne >= 1) &&
-                       (static_cast<int>(ne) <= cfg.marginal_spin_max_electrons);
+                       (static_cast<int>(ne) <= cfg.marginal_spin_max_electrons) &&
+                       (ne <= static_cast<std::size_t>(kMaxMarginalSpinElectrons));
   const int n_flips = cfg.spin_sampling ? ((cfg.spin_flips > 0) ? cfg.spin_flips : 1) : 0;
 
   std::vector<std::size_t> spatial_accepts(B, 0);
@@ -4429,13 +4406,14 @@ SpinorMcmcStats run_spinor_mcmc_batch(const SpinorCapableWavefunction& wf,
     double* hm2 = scale_nuc ? arena.alloc<double>(ne) : nullptr;
 
     if (do_marg) {
-      const std::size_t n_cfg = (std::size_t{1} << ne);
+      const std::uint64_t n_cfg_u64 = (std::uint64_t{1} << ne);
+      const std::size_t n_cfg = static_cast<std::size_t>(n_cfg_u64);
       const std::size_t keff_plane = Keff * ne * ne;
       double* comp_cur = arena.alloc<double>(4 * keff_plane);
       double* comp_prop = arena.alloc<double>(4 * keff_plane);
       double* lp_all_cur = arena.alloc<double>(n_cfg);
       double* lp_all_prop = arena.alloc<double>(n_cfg);
-      double s_vec[32];
+      double* s_vec = arena.alloc<double>(ne);
       cdbl* mats = arena.alloc<cdbl>(keff_plane);
 
       auto eval_marg = [&](core::ConstMatrixView R_in,
@@ -4446,7 +4424,7 @@ SpinorMcmcStats run_spinor_mcmc_batch(const SpinorCapableWavefunction& wf,
         double max_lp = -std::numeric_limits<double>::infinity();
         for (std::size_t m = 0; m < n_cfg; ++m) {
           for (std::size_t i = 0; i < ne; ++i) {
-            s_vec[i] = (((m >> i) & 1U) != 0U) ? -1.0 : +1.0;
+            s_vec[i] = (((m >> i) & std::size_t{1}) != 0) ? -1.0 : +1.0;
           }
           assemble_slater_matrices(comp_buf, Keff, ne, s_vec, false, mats);
           const PsiVal pv = logdet_sum_complex(mats, Keff, ne, arena);
@@ -4518,7 +4496,7 @@ SpinorMcmcStats run_spinor_mcmc_batch(const SpinorCapableWavefunction& wf,
         chosen = static_cast<std::size_t>(rng.next_u64() % n_cfg);
       }
       for (std::size_t i = 0; i < ne; ++i) {
-        sp_cur[i] = (((chosen >> i) & 1U) != 0U) ? -1.0 : +1.0;
+        sp_cur[i] = (((chosen >> i) & std::size_t{1}) != 0) ? -1.0 : +1.0;
       }
       spin_accepts[b] += 1;
       return;

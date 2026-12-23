@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -25,14 +26,50 @@ inline constexpr std::size_t kCudaAlign = 256;
 namespace detail {
 inline void check_cuda_call(cudaError_t err, const char* expr, const char* file, int line) {
   if (err != cudaSuccess) {
+    (void)cudaGetLastError();
     throw std::runtime_error(std::string("CUDA error at ") + file + ":" + std::to_string(line) +
                              " in `" + expr + "`: " + cudaGetErrorString(err));
   }
+}
+
+bool any_registered_stream_capturing() noexcept;
+
+inline void maybe_sync_launch_check(const char* file, int line) {
+#if defined(FERMINET_CUDA_LAUNCH_CHECK_SYNC)
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(nullptr, &cap_st) == cudaSuccess &&
+      cap_st != cudaStreamCaptureStatusNone) {
+    return;
+  }
+  if (cudaStreamIsCapturing(cudaStreamPerThread, &cap_st) == cudaSuccess &&
+      cap_st != cudaStreamCaptureStatusNone) {
+    return;
+  }
+  if (any_registered_stream_capturing()) {
+    return;
+  }
+  const cudaError_t sync_err = cudaDeviceSynchronize();
+  if (sync_err == cudaErrorStreamCaptureUnsupported) {
+    (void)cudaGetLastError();
+    return;
+  }
+  check_cuda_call(sync_err, "cudaDeviceSynchronize (launch check)", file, line);
+#else
+  (void)file;
+  (void)line;
+#endif
 }
 }  // namespace detail
 
 #define FERMINET_CUDA_CHECK(expr) \
   ::ferminet::cuda::detail::check_cuda_call((expr), #expr, __FILE__, __LINE__)
+
+#define FERMINET_CUDA_LAUNCH_CHECK()                                                \
+  do {                                                                              \
+    ::ferminet::cuda::detail::check_cuda_call(cudaPeekAtLastError(),                \
+                                              "kernel launch", __FILE__, __LINE__); \
+    ::ferminet::cuda::detail::maybe_sync_launch_check(__FILE__, __LINE__);          \
+  } while (0)
 
 constexpr FERMINET_HD std::size_t align_up_cuda(std::size_t n,
                                                 std::size_t align = kCudaAlign) noexcept {
@@ -233,12 +270,20 @@ class DeviceBuffer {
   }
 
   void resize(std::size_t count, bool zero_init = false, cudaStream_t stream = nullptr) {
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+      throw std::overflow_error("DeviceBuffer::resize: byte size overflow");
+    }
     if (count > capacity_) {
       if (ptr_ != nullptr) {
-        FERMINET_CUDA_CHECK(cudaFree(ptr_));
+        const cudaError_t free_err = cudaFree(ptr_);
         ptr_ = nullptr;
+        capacity_ = 0;
+        size_ = 0;
+        FERMINET_CUDA_CHECK(free_err);
       }
-      FERMINET_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ptr_), count * sizeof(T)));
+      T* new_ptr = nullptr;
+      FERMINET_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&new_ptr), count * sizeof(T)));
+      ptr_ = new_ptr;
       capacity_ = count;
     }
     size_ = count;
@@ -352,13 +397,21 @@ class PinnedHostBuffer {
   }
 
   void resize(std::size_t count) {
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+      throw std::overflow_error("PinnedHostBuffer::resize: byte size overflow");
+    }
     if (count > capacity_) {
       if (ptr_ != nullptr) {
-        FERMINET_CUDA_CHECK(cudaFreeHost(ptr_));
+        const cudaError_t free_err = cudaFreeHost(ptr_);
         ptr_ = nullptr;
+        capacity_ = 0;
+        size_ = 0;
+        FERMINET_CUDA_CHECK(free_err);
       }
+      T* new_ptr = nullptr;
       FERMINET_CUDA_CHECK(
-          cudaHostAlloc(reinterpret_cast<void**>(&ptr_), count * sizeof(T), cudaHostAllocDefault));
+          cudaHostAlloc(reinterpret_cast<void**>(&new_ptr), count * sizeof(T), cudaHostAllocDefault));
+      ptr_ = new_ptr;
       capacity_ = count;
     }
     size_ = count;
@@ -367,6 +420,7 @@ class PinnedHostBuffer {
   T* data() noexcept { return ptr_; }
   const T* data() const noexcept { return ptr_; }
   std::size_t size() const noexcept { return size_; }
+  std::size_t capacity() const noexcept { return capacity_; }
   T& operator[](std::size_t i) noexcept { return ptr_[i]; }
   const T& operator[](std::size_t i) const noexcept { return ptr_[i]; }
 
@@ -475,6 +529,9 @@ class DeviceArena {
 
   template <typename T>
   T* alloc(std::size_t count, std::size_t align = kCudaAlign) {
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+      throw std::overflow_error("DeviceArena::alloc: byte size overflow");
+    }
     return static_cast<T*>(allocate_bytes(count * sizeof(T), std::max(align, alignof(T))));
   }
 

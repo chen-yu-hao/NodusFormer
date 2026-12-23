@@ -1,4 +1,5 @@
 #include "ferminet/cuda/ham_vmc.hpp"
+#include "ham_extracted_internal.hpp"
 #include "ferminet/ham/elements.hpp"
 #include "ferminet/ham/gen_ecp.hpp"
 #include "ferminet/ham/hamiltonian.hpp"
@@ -18,183 +19,6 @@
 #include <vector>
 
 namespace ferminet::cuda::detail {
-
-constexpr int kBridgeMaxEcpChannels = 8;
-
-struct BridgeExpGroup {
-  double alpha;
-  double c0;
-  double c1;
-  double c2;
-  double c3;
-  int higher_offset;
-  int higher_count;
-};
-
-struct BridgeHigherPower {
-  int n_power;
-  double coeff;
-};
-
-struct BridgeLocalECPAtom {
-  int atom_idx;
-  double z_eff;
-  double z_res;
-  double delta_lin;
-  double r_cut;
-  int group_offset;
-  int group_count;
-};
-
-struct BridgePHAtom {
-  int atom_idx;
-  int species_id;
-  double z_val;
-  double r_cut_loc;
-  double r_cut_l2;
-};
-
-struct BridgeGenSharedExp {
-  double alpha;
-  int a_offset;
-  int a_count;
-  int g_offset;
-  int g_count;
-};
-
-struct BridgeGenMassAtom {
-  int atom_idx;
-  double r_cut_mass;
-  int group_offset;
-  int group_count;
-};
-
-struct BridgeGenErfTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct BridgeGenErfAtom {
-  int atom_idx;
-  double z_eff;
-  double erf_alpha;
-  double r_cut;
-  int term_offset;
-  int term_count;
-};
-
-struct BridgeEwaldAtomHook {
-  int hook_kind;
-  int local_entry_idx;
-  int common_offset;
-  int common_count;
-  int ew_only_offset;
-  int ew_only_count;
-  int loc_only_offset;
-  int loc_only_count;
-};
-
-struct BridgeNlGaussianTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct BridgeNlAtom {
-  int atom_idx;
-  int l_max;
-  int n_channels;
-  double r_cut;
-  int core_rule_idx;
-  int ch_term_offset[kBridgeMaxEcpChannels];
-  int ch_term_count[kBridgeMaxEcpChannels];
-};
-
-struct BridgeQuadRule {
-  int n_points;
-  int degree;
-  int pts_offset;
-  int weights_offset;
-};
-
-struct ExtractedHamTables {
-  std::shared_ptr<void> cpu_eval_erased;
-  SystemSpec eff_sys{};
-  ham::PPOptions nl_pp_opts{};
-  bool has_metric_mass = false;
-  bool has_nonlocal_ecp = false;
-  bool pbc_enabled = false;
-  double v_ii_obc = 0.0;
-
-  std::vector<double> atom_coords;
-  std::vector<double> atom_charges;
-  std::vector<int> atom_replaces_coulomb;
-  std::vector<int> atom_to_local_ecp;
-
-  std::vector<BridgeLocalECPAtom> loc_ecp_atoms;
-  std::vector<BridgeExpGroup> loc_ecp_groups;
-  std::vector<BridgeHigherPower> loc_ecp_higher;
-
-  int n_ph_atoms = 0;
-  int ph_pad_cols = 0;
-  int ph_n_grid = 1;
-  double ph_inv_dr = 1000.0;
-  int n_ph_shifts = 0;
-  std::vector<BridgePHAtom> ph_atoms;
-  std::vector<double> ph_v_loc_padded;
-  std::vector<double> ph_v_l2_padded;
-  std::vector<double> ph_shifts;
-
-  int n_gen_mass_atoms = 0;
-  int n_gen_shifts = 0;
-  std::vector<BridgeGenMassAtom> gen_mass_atoms;
-  std::vector<BridgeGenSharedExp> gen_groups;
-  std::vector<double> gen_poly_coeffs;
-  std::vector<double> gen_shifts;
-
-  int n_gen_erf_atoms = 0;
-  std::vector<BridgeGenErfAtom> gen_erf_atoms;
-  std::vector<BridgeGenErfTerm> gen_erf_terms;
-
-  double ew_gamma = 0.0;
-  double ew_v_ii = 0.0;
-  double ew_v_ei_const = 0.0;
-  double ew_v_ee_const = 0.0;
-  int n_ew_shifts = 0;
-  int num_g = 0;
-  std::array<double, 9> A_lll{};
-  std::array<double, 9> inv_A_lll{};
-  std::vector<double> ew_shifts;
-  std::vector<double> g_vecs;
-  std::vector<double> g_weights;
-  std::vector<double> s_ion_re;
-  std::vector<double> s_ion_im;
-  std::vector<BridgeEwaldAtomHook> ewald_atom_hooks;
-  std::vector<double> ewald_hook_shifts;
-
-  int n_nl_atoms = 0;
-  int n_nl_img = 1;
-  int outer_rule_idx = 0;
-  int max_rule_nq = 1;
-  std::vector<BridgeNlAtom> nl_atoms;
-  std::vector<BridgeNlGaussianTerm> nl_terms;
-  std::vector<BridgeQuadRule> quad_rules;
-  std::vector<double> quad_pts;
-  std::vector<double> quad_weights;
-  std::vector<double> nl_shifts;
-
-  bool fde_enabled = false;
-  ham::FDEPotentialSpec fde_spec{};
-
-  bool zora_active = false;
-  int zora_potential_kind = 0;
-  int zora_so_screening = 0;
-  double zora_c = 137.035999084;
-  double zora_mapa_p = 8.0;
-  std::vector<double> zora_yukawa_amps;
-  std::vector<double> zora_yukawa_alphas;
-};
 
 namespace {
 
@@ -276,7 +100,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     for (std::size_t k = 0; k < le_entries.size(); ++k) {
       const auto& ae = le_entries[k];
       out.atom_to_local_ecp[ae.atom_idx] = static_cast<int>(k);
-      BridgeLocalECPAtom da{};
+      DevLocalECPAtom da{};
       da.atom_idx = static_cast<int>(ae.atom_idx);
       da.z_eff = ae.z_eff;
       da.z_res = ae.z_res;
@@ -285,7 +109,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       da.group_offset = static_cast<int>(out.loc_ecp_groups.size());
       da.group_count = static_cast<int>(ae.exp_groups.size());
       for (const auto& g : ae.exp_groups) {
-        BridgeExpGroup dg{};
+        DevExpGroup dg{};
         dg.alpha = g.alpha;
         dg.c0 = g.c0;
         dg.c1 = g.c1;
@@ -294,7 +118,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
         dg.higher_offset = static_cast<int>(out.loc_ecp_higher.size());
         dg.higher_count = static_cast<int>(g.higher_n.size());
         for (const auto& [np, cn] : g.higher_n) {
-          out.loc_ecp_higher.push_back(BridgeHigherPower{np, cn});
+          out.loc_ecp_higher.push_back(DevHigherPower{np, cn});
         }
         out.loc_ecp_groups.push_back(dg);
       }
@@ -329,7 +153,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       } else {
         sp_id = it->second;
       }
-      out.ph_atoms.push_back(BridgePHAtom{
+      out.ph_atoms.push_back(DevPHAtom{
           static_cast<int>(ia), sp_id, eff.atoms[ia].charge, d.r_cut_loc, d.r_cut_l2});
     }
 
@@ -473,13 +297,13 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
         }
       }
 
-      BridgeGenMassAtom dma{};
+      DevGenMassAtom dma{};
       dma.atom_idx = ia;
       dma.r_cut_mass = r_cut_m;
       dma.group_offset = static_cast<int>(out.gen_groups.size());
       dma.group_count = static_cast<int>(grps.size());
       for (const auto& g : grps) {
-        BridgeGenSharedExp dse{};
+        DevGenSharedExp dse{};
         dse.alpha = g.alpha;
         dse.a_offset = static_cast<int>(out.gen_poly_coeffs.size());
         dse.a_count = static_cast<int>(g.a_c.size());
@@ -520,7 +344,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       out.atom_replaces_coulomb[ae.atom_idx] = 1;
       h_atom_to_generf[ae.atom_idx] = static_cast<int>(k);
       gen_erf_rcut_max = std::max(gen_erf_rcut_max, ae.r_cut);
-      BridgeGenErfAtom dge{};
+      DevGenErfAtom dge{};
       dge.atom_idx = static_cast<int>(ae.atom_idx);
       dge.z_eff = ae.z_eff;
       dge.erf_alpha = ae.erf_alpha;
@@ -528,7 +352,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       dge.term_offset = static_cast<int>(out.gen_erf_terms.size());
       dge.term_count = static_cast<int>(ae.local_ecp.size());
       for (const auto& t : ae.local_ecp) {
-        out.gen_erf_terms.push_back(BridgeGenErfTerm{t.n, t.alpha, t.coeff});
+        out.gen_erf_terms.push_back(DevGenErfTerm{t.n, t.alpha, t.coeff});
       }
       out.gen_erf_atoms.push_back(dge);
     }
@@ -604,7 +428,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     }
 
     out.ewald_atom_hooks.assign(
-        static_cast<std::size_t>(na), BridgeEwaldAtomHook{0, -1, 0, 0, 0, 0, 0, 0});
+        static_cast<std::size_t>(na), DevEwaldAtomHook{0, -1, 0, 0, 0, 0, 0, 0});
 
     auto register_hook_type = [&](int kind, double hk_rcut_max, const std::vector<int>& map_ia) {
       bool any = false;
@@ -652,7 +476,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
 
       for (int ia = 0; ia < na; ++ia) {
         if (map_ia[ia] >= 0) {
-          out.ewald_atom_hooks[ia] = BridgeEwaldAtomHook{
+          out.ewald_atom_hooks[ia] = DevEwaldAtomHook{
               kind, map_ia[ia], common_off, common_cnt, ew_only_off, ew_only_cnt, loc_only_off, loc_only_cnt};
         }
       }
@@ -688,10 +512,10 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
 
     double max_rc = 0.0;
     for (const auto& ace : nl_at) {
-      if (ace.n_channels > kBridgeMaxEcpChannels) {
+      if (ace.n_channels > kMaxEcpChannels) {
         throw std::invalid_argument("GpuLocalEnergy: nonlocal ECP l_max exceeds kMaxEcpChannels");
       }
-      BridgeNlAtom dna{};
+      DevNlAtom dna{};
       dna.atom_idx = static_cast<int>(ace.atom_idx);
       dna.l_max = ace.l_max;
       dna.n_channels = ace.n_channels;
@@ -699,14 +523,14 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
       max_rc = std::max(max_rc, ace.r_cut);
       const std::string rname = is_auto ? ham::select_core_quad_rule_name(ace.l_max) : pp_opts.quad_rule;
       dna.core_rule_idx = get_or_add_rule(rname);
-      for (int l = 0; l < kBridgeMaxEcpChannels; ++l) {
+      for (int l = 0; l < kMaxEcpChannels; ++l) {
         dna.ch_term_offset[l] = static_cast<int>(out.nl_terms.size());
         dna.ch_term_count[l] = 0;
         if (l < ace.n_channels) {
           const auto& terms = ace.channel_terms[static_cast<std::size_t>(l)];
           dna.ch_term_count[l] = static_cast<int>(terms.size());
           for (const auto& t : terms) {
-            out.nl_terms.push_back(BridgeNlGaussianTerm{t.n, t.alpha, t.coeff});
+            out.nl_terms.push_back(DevNlGaussianTerm{t.n, t.alpha, t.coeff});
           }
         }
       }
@@ -720,7 +544,7 @@ ExtractedHamTables* build_extracted_tables(std::shared_ptr<ham::LocalEnergyEvalu
     for (const auto& rl : host_rules) {
       const int nq = static_cast<int>(rl.num_points());
       out.max_rule_nq = std::max(out.max_rule_nq, nq);
-      BridgeQuadRule dr{};
+      DevQuadRule dr{};
       dr.n_points = nq;
       dr.degree = rl.degree;
       dr.pts_offset = static_cast<int>(out.quad_pts.size());

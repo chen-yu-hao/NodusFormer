@@ -1454,6 +1454,50 @@ void test_kfac_exact_verification() {
               wf.param_blocks().size());
 }
 
+void test_layer_primitives_parity() {
+  SystemSpec he;
+  he.atoms = {Atom{"He", 2, {0.0, 0.0, 0.0}}};
+  he.nspins = {1, 1};
+  FirNodusFormerConfig cfg;
+  cfg.determinants = 2;
+  cfg.num_layers = 2;
+  cfg.embed_dim = 8;
+  cfg.num_heads = 2;
+  cfg.heads_dim = 4;
+  cfg.qk_dim = 4;
+  cfg.mlp_hidden_dims = {8};
+  cfg.lowrank_rank = 2;
+  cfg.feature_layer.rescale_inputs = true;
+  cfg.use_layer_norm = true;
+
+  FirNodusFormerWavefunction wf(he, cfg, 27182ULL);
+  core::Arena arena(8ULL << 20);
+  const double r_he[6] = {0.31, -0.27, 0.44, -0.19, 0.52, -0.15};
+  core::ConstMatrixView R(r_he, 2, 3);
+  std::vector<double> grad(6, 0.0), dp(wf.num_params(), 0.0);
+  const auto jr = wf.eval_jet(R, grad.data(), nullptr, arena);
+  const auto pv = wf.eval_param_grad(R, dp.data(), nullptr, arena);
+  check(std::isfinite(jr.lap_log_abs) && std::abs(jr.psi.log_abs - pv.log_abs) < 1e-13,
+        "Stage 3.2c FIR-NodusFormer primal/jet log_abs mismatch");
+
+  std::vector<double> params(wf.num_params());
+  wf.get_params(params.data());
+  const double h_p = 1e-6;
+  for (std::size_t idx : {wf.layout().norm_a0.off, wf.layout().norm_g[0].off,
+                          wf.layout().attn_l0.pair_w.off_w}) {
+    auto pp = params, pm = params;
+    pp[idx] += h_p;
+    pm[idx] -= h_p;
+    wf.set_params(pp.data());
+    const double lp = wf.eval_log_psi(R, arena).log_abs;
+    wf.set_params(pm.data());
+    const double lm = wf.eval_log_psi(R, arena).log_abs;
+    const double fd = (lp - lm) / (2.0 * h_p);
+    check(std::abs(dp[idx] - fd) < 1e-6, "Stage 3.2c FIR-NodusFormer VJP FD mismatch");
+  }
+  std::printf("[PASS] Stage 3.2c layer_primitives parity (FIR-NodusFormer)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1464,6 +1508,7 @@ int main() {
   test_zero_neighbor_and_dense_equivalence();
   test_woodbury_single_electron();
   test_kfac_exact_verification();
+  test_layer_primitives_parity();
 
   std::printf("ALL CPU FIR-NODUSFORMER TESTS PASSED!\n");
   return 0;

@@ -113,6 +113,7 @@ inline void launch_fir_simple_ee_primal_and_vjp(CudaContext& ctx,
   fir_simple_ee_primal_vjp_kernel<T>
       <<<static_cast<unsigned int>((B_c * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
           B_c, jp, d_params, d_R_c, d_j_val_out, d_dj_anti, d_dj_par);
+  FERMINET_CUDA_LAUNCH_CHECK();
   if (!do_vjp) return;
   const std::size_t b_tot = (B_total > 0) ? B_total : B_c;
   detail::commit_per_walker_param_block<T>(ctx, B_c, b_tot, d_dj_anti, jp.off_ee_anti, 1,
@@ -1235,6 +1236,7 @@ inline void launch_fir_nj_fixed_cap(CudaContext& ctx,
         <<<static_cast<unsigned int>((M_cap * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             g.B_c, g.ne, g.jas_upair_cap, d_u, g.jas_edge_cnt, g.jas_upair_ab, pair_f_jas_u,
             nj_u.data(), pctx_u.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
     blas::gemm<T>(ctx, pctx_u, ConstDeviceMatrixView<T>(P + lay.nj.w1.off_w, pair_in, d_h), h_u);
   }
 
@@ -1269,12 +1271,14 @@ inline void launch_fir_nj_fixed_cap(CudaContext& ctx,
               g.B_c, g.ne, g.jas_upair_cap, d_h, c_J, s_J, alpha_J, d_R, g.jas_edge_cnt,
               g.jas_upair_ab, P + lay.nj.b1.off, P + lay.nj.w2.off_w, h_u.data(), j_neural_out,
               nullptr, use_r_smem);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       nj_fused_act_w2_sum_bwd_fixed_cap_kernel<T, false, false>
           <<<grid, 256, smem_bytes, ctx.stream()>>>(
               g.B_c, g.ne, g.jas_upair_cap, d_h, c_J, s_J, alpha_J, d_R, g.jas_edge_cnt,
               g.jas_upair_ab, P + lay.nj.b1.off, P + lay.nj.w2.off_w, h_u.data(), j_neural_out,
               nullptr, use_r_smem);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -1286,12 +1290,14 @@ inline void launch_fir_nj_fixed_cap(CudaContext& ctx,
             g.B_c, g.ne, g.jas_upair_cap, d_h, c_J, s_J, alpha_J, d_R, g.jas_edge_cnt,
             g.jas_upair_ab, P + lay.nj.b1.off, P + lay.nj.w2.off_w, h_u.data(), j_neural_out,
             d_u_damp, use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     nj_fused_act_w2_sum_bwd_fixed_cap_kernel<T, false, true>
         <<<grid, 256, smem_bytes, ctx.stream()>>>(
             g.B_c, g.ne, g.jas_upair_cap, d_h, c_J, s_J, alpha_J, d_R, g.jas_edge_cnt,
             g.jas_upair_ab, P + lay.nj.b1.off, P + lay.nj.w2.off_w, h_u.data(), j_neural_out,
             d_u_damp, use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   DeviceMatrixView<T> dpctx_u = make_device_arena_matrix<T>(arena, M_cap, pair_in);
@@ -1309,11 +1315,13 @@ inline void launch_fir_nj_fixed_cap(CudaContext& ctx,
             g.B_c, g.ne, g.ee_nbr_cap, g.jas_upair_cap, d_u, g.ee_nbr_cnt, g.ee_nbr_idx,
             g.ee_nbr_to_upair, d_R, d_spins, nullptr, pair_d1_jas_u, d_u_damp, nj_u.data(),
             dpctx_u.data(), du.data(), grad_r_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         nj_gather_val_grad_fixed_cap_hw16_kernel<T, true><<<blks, 128, 0, ctx.stream()>>>(
             g.B_c, g.ne, g.ee_nbr_cap, g.jas_upair_cap, d_u, g.ee_nbr_cnt, g.ee_nbr_idx,
             g.ee_nbr_to_upair, d_R, d_spins, d_metric, pair_d1_jas_u, d_u_damp, nj_u.data(),
             dpctx_u.data(), du.data(), grad_r_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       const unsigned int blks = static_cast<unsigned int>((g.B_c * g.ne * 32 + 127) / 128);
@@ -1322,11 +1330,13 @@ inline void launch_fir_nj_fixed_cap(CudaContext& ctx,
             g.B_c, g.ne, g.ee_nbr_cap, g.jas_upair_cap, d_u, g.ee_nbr_cnt, g.ee_nbr_idx,
             g.ee_nbr_to_upair, d_R, d_spins, nullptr, pair_d1_jas_u, d_u_damp, nj_u.data(),
             dpctx_u.data(), du.data(), grad_r_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         nj_gather_val_grad_fixed_cap_warp_kernel<T, true><<<blks, 128, 0, ctx.stream()>>>(
             g.B_c, g.ne, g.ee_nbr_cap, g.jas_upair_cap, d_u, g.ee_nbr_cnt, g.ee_nbr_idx,
             g.ee_nbr_to_upair, d_R, d_spins, d_metric, pair_d1_jas_u, d_u_damp, nj_u.data(),
             dpctx_u.data(), du.data(), grad_r_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
@@ -1339,12 +1349,14 @@ inline void launch_fir_nj_fixed_cap(CudaContext& ctx,
                 g.B_c, g.ne, g.jas_upair_cap, d_u, g.jas_edge_cnt, g.jas_upair_ab, d_R, d_spins,
                 nullptr, pair_d1_jas_u, d_u_damp, nj_u.data(), dpctx_u.data(), du.data(),
                 grad_r_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         nj_scatter_val_grad_sep_jas_smem_kernel<T, true>
             <<<static_cast<unsigned int>(g.B_c), 256, sep_smem, ctx.stream()>>>(
                 g.B_c, g.ne, g.jas_upair_cap, d_u, g.jas_edge_cnt, g.jas_upair_ab, d_R, d_spins,
                 d_metric, pair_d1_jas_u, d_u_damp, nj_u.data(), dpctx_u.data(), du.data(),
                 grad_r_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       FERMINET_CUDA_CHECK(cudaMemsetAsync(du.data(), 0, du.size() * sizeof(T), ctx.stream()));
@@ -1353,6 +1365,7 @@ inline void launch_fir_nj_fixed_cap(CudaContext& ctx,
               g.B_c, g.ne, g.jas_upair_cap, d_u, g.jas_edge_cnt, g.jas_upair_ab, d_R, d_spins,
               d_metric, pair_d1_jas_u, d_u_damp, nj_u.data(), dpctx_u.data(), du.data(),
               grad_r_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -1407,6 +1420,7 @@ inline void launch_fir_nj_csr(CudaContext& ctx,
         <<<static_cast<unsigned int>((E_u * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             E_u, g.ne, d_u, g.jas_upair_w, g.jas_upair_ab, pair_f_jas_u, nj_u.data(),
             pctx_u.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
     blas::gemm<T>(ctx, pctx_u, ConstDeviceMatrixView<T>(P + lay.nj.w1.off_w, pair_in, d_h), h_u);
   }
 
@@ -1440,11 +1454,13 @@ inline void launch_fir_nj_csr(CudaContext& ctx,
           g.B_c, g.ne, d_h, c_J, s_J, alpha_J, d_R, g.jas_u_row_ptr, g.jas_upair_ab,
           P + lay.nj.b1.off, P + lay.nj.w2.off_w, nullptr, h_u.data(), j_neural_out, nullptr,
           use_r_smem);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       nj_fused_act_w2_sum_csr_kernel<T, false, 0><<<grid, 256, smem_bytes, ctx.stream()>>>(
           g.B_c, g.ne, d_h, c_J, s_J, alpha_J, d_R, g.jas_u_row_ptr, g.jas_upair_ab,
           P + lay.nj.b1.off, P + lay.nj.w2.off_w, nullptr, h_u.data(), j_neural_out, nullptr,
           use_r_smem);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -1454,11 +1470,13 @@ inline void launch_fir_nj_csr(CudaContext& ctx,
         g.B_c, g.ne, d_h, c_J, s_J, alpha_J, d_R, g.jas_u_row_ptr, g.jas_upair_ab,
         P + lay.nj.b1.off, P + lay.nj.w2.off_w, nullptr, h_u.data(), j_neural_out, d_u_damp,
         use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     nj_fused_act_w2_sum_csr_kernel<T, false, 1><<<grid, 256, smem_bytes, ctx.stream()>>>(
         g.B_c, g.ne, d_h, c_J, s_J, alpha_J, d_R, g.jas_u_row_ptr, g.jas_upair_ab,
         P + lay.nj.b1.off, P + lay.nj.w2.off_w, nullptr, h_u.data(), j_neural_out, d_u_damp,
         use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   T* dpctx_buf = arena.alloc<T>(E_alloc * pair_in);
@@ -1473,25 +1491,30 @@ inline void launch_fir_nj_csr(CudaContext& ctx,
       nj_gather_val_grad_csr_hw16_kernel<T, false><<<blks, 128, 0, ctx.stream()>>>(
           g.B_c, g.ne, d_u, g.jas_row_ptr, g.jas_col_idx, g.jas_edge_to_upair, d_R, d_spins,
           nullptr, pair_d1_jas_u, d_u_damp, nj_u.data(), dpctx_u.data(), du.data(), grad_r_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       nj_gather_val_grad_csr_hw16_kernel<T, true><<<blks, 128, 0, ctx.stream()>>>(
           g.B_c, g.ne, d_u, g.jas_row_ptr, g.jas_col_idx, g.jas_edge_to_upair, d_R, d_spins,
           d_metric, pair_d1_jas_u, d_u_damp, nj_u.data(), dpctx_u.data(), du.data(), grad_r_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   } else {
     T* d_u_sc = arena.alloc<T>(E_alloc);
     nj_u_scalar_csr_kernel<T><<<static_cast<unsigned int>((E_u + 255) / 256), 256, 0, ctx.stream()>>>(
         E_u, pair_in, g.jas_upair_ab, d_spins, dpctx_u.data(), pair_d1_jas_u, d_u_damp, d_u_sc);
+    FERMINET_CUDA_LAUNCH_CHECK();
     if (grad_r_acc != nullptr) {
       fir_attn::accum_pair_coord_grad_csr_kernel<T>
           <<<static_cast<unsigned int>((g.B_c * g.ne + 255) / 256), 256, 0, ctx.stream()>>>(
               g.B_c, g.ne, g.jas_row_ptr, g.jas_col_idx, g.jas_edge_to_upair, d_R, d_metric,
               d_u_sc, grad_r_acc);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     nj_gather_dpctx_to_du_csr_kernel<T>
         <<<static_cast<unsigned int>((du.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             g.B_c, g.ne, d_u, g.jas_row_ptr, g.jas_col_idx, g.jas_edge_to_upair, nj_u.data(),
             dpctx_u.data(), du.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   blas::gemm<T>(ctx, du, ConstDeviceMatrixView<T>(P + lay.nj.w_u.off_w, d_g, d_u), dg_cur_inout,
@@ -2494,12 +2517,14 @@ inline void launch_fir_nj_jet_accum_csr(CudaContext& ctx,
               B_c, ne, c_J, s_J, alpha_J, d_R, d_spins, nullptr, g.jas_u_row_ptr, g.jas_upair_ab,
               u_5p, us_5p, w1, b1, w2, d_log_abs_inout, d_grad_inout, d_lap_inout,
               single_full_walker_cta);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       nj_fused_hw16_u16_h48_jet_accum_csr_kernel<T, true>
           <<<grid, 128, hw16_smem_bytes, ctx.stream()>>>(
               B_c, ne, c_J, s_J, alpha_J, d_R, d_spins, d_metric, g.jas_u_row_ptr, g.jas_upair_ab,
               u_5p, us_5p, w1, b1, w2, d_log_abs_inout, d_grad_inout, d_lap_inout,
               single_full_walker_cta);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -2526,12 +2551,14 @@ inline void launch_fir_nj_jet_accum_csr(CudaContext& ctx,
               B_c, ne, d_u, d_h, c_J, s_J, alpha_J, d_R, d_spins, nullptr, g.jas_u_row_ptr,
               g.jas_upair_ab, u_5p, us_5p, w1, b1, w2, d_log_abs_inout, d_grad_inout, d_lap_inout,
               single_full_walker_cta);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       nj_fused_full_jet_accum_csr_kernel<T, true>
           <<<grid, 128, fused_smem_bytes, ctx.stream()>>>(
               B_c, ne, d_u, d_h, c_J, s_J, alpha_J, d_R, d_spins, d_metric, g.jas_u_row_ptr,
               g.jas_upair_ab, u_5p, us_5p, w1, b1, w2, d_log_abs_inout, d_grad_inout, d_lap_inout,
               single_full_walker_cta);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -2547,6 +2574,7 @@ inline void launch_fir_nj_jet_accum_csr(CudaContext& ctx,
         <<<static_cast<unsigned int>((u_cur * pair_in + 255) / 256), 256, 0, ctx.stream()>>>(
             u_base, u_cur, ne, d_u, g.jas_upair_w, g.jas_upair_ab, d_R, d_spins, d_metric, u_5p,
             pctx_8p);
+    FERMINET_CUDA_LAUNCH_CHECK();
     blas::gemm<T>(ctx, ConstDeviceMatrixView<T>(pctx_8p, 8 * u_cur, pair_in),
                   ConstDeviceMatrixView<T>(w1, pair_in, d_h),
                   DeviceMatrixView<T>(pre_h_8p, 8 * u_cur, d_h));
@@ -2554,6 +2582,7 @@ inline void launch_fir_nj_jet_accum_csr(CudaContext& ctx,
         <<<static_cast<unsigned int>((u_cur * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             u_base, u_cur, ne, d_h, c_J, s_J, alpha_J, d_R, d_metric, g.jas_upair_w, g.jas_upair_ab,
             pre_h_8p, b1, w2, d_log_abs_inout, d_grad_inout, d_lap_inout);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -2771,6 +2800,7 @@ inline FirNjVjpCache<T> launch_fir_nj_csr_forward_for_vjp(
       <<<static_cast<unsigned int>((E_u * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
           E_u, g.ne, d_u, g.jas_upair_w, g.jas_upair_ab, pair_f_jas_u, cache.nj_u.data(),
           cache.pctx_u.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   T* h_buf = arena.alloc<T>(E_alloc * d_h);
   cache.h_u = DeviceMatrixView<T>(h_buf, E_u, d_h);
@@ -2805,11 +2835,13 @@ inline FirNjVjpCache<T> launch_fir_nj_csr_forward_for_vjp(
         g.B_c, g.ne, d_h, c_J, s_J, alpha_J, d_R, g.jas_u_row_ptr, g.jas_upair_ab,
         P + lay.nj.b1.off, P + lay.nj.w2.off_w, slater_weights, cache.h_u.data(), j_neural_out,
         cache.dz_u, use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     nj_fused_act_w2_sum_csr_kernel<T, false, 2><<<grid, 256, smem_bytes, ctx.stream()>>>(
         g.B_c, g.ne, d_h, c_J, s_J, alpha_J, d_R, g.jas_u_row_ptr, g.jas_upair_ab,
         P + lay.nj.b1.off, P + lay.nj.w2.off_w, slater_weights, cache.h_u.data(), j_neural_out,
         cache.dz_u, use_r_smem);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   return cache;
 }
@@ -2861,6 +2893,7 @@ inline void launch_fir_nj_csr_vjp_kfac(CudaContext& ctx,
           <<<static_cast<unsigned int>(g.B_c), 256, 0, ctx.stream()>>>(
               g.B_c, g.ne, d_h, lay.nj.w2.off_w, g.jas_u_row_ptr, cache.h_u.data(), cache.dz_u,
               nullptr, spring_buf);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     if (eff_grad_acc != nullptr) {
       ConstDeviceMatrixView<T> dz_eff = dz_mat;
@@ -2870,6 +2903,7 @@ inline void launch_fir_nj_csr_vjp_kfac(CudaContext& ctx,
         scale_rows_by_walker_weight_kernel<T>
             <<<static_cast<unsigned int>((E_u + 255) / 256), 256, 0, ctx.stream()>>>(
                 E_u, 1, g.jas_upair_w, linear_walker_weights, cache.dz_u, dz_w);
+        FERMINET_CUDA_LAUNCH_CHECK();
         dz_eff = ConstDeviceMatrixView<T>(dz_w, E_u, 1);
       }
       DeviceMatrixView<T> dW2(eff_grad_acc + lay.nj.w2.off_w, d_h, 1);
@@ -2883,6 +2917,7 @@ inline void launch_fir_nj_csr_vjp_kfac(CudaContext& ctx,
     nj_dz_to_dh_kernel<T>
         <<<static_cast<unsigned int>((E_u * d_h + 255) / 256), 256, 0, ctx.stream()>>>(
             E_u, d_h, cache.dz_u, P + lay.nj.w2.off_w, cache.h_u.data(), dh_u.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // 3. `neural_jastrow/b1` (`ScaleShiftDiagonal`, coalesced block-parallel per-walker sum)
     T* db1_b = arena.alloc<T>(g.B_c * d_h);
@@ -2890,6 +2925,7 @@ inline void launch_fir_nj_csr_vjp_kfac(CudaContext& ctx,
         <<<static_cast<unsigned int>(g.B_c), 256, 0, ctx.stream()>>>(
             g.B_c, g.ne, d_h, 0, g.jas_u_row_ptr, dh_u.data(), nullptr, db1_b,
             DeviceMatrixView<T>{});
+    FERMINET_CUDA_LAUNCH_CHECK();
     detail::commit_per_walker_param_block<T>(ctx, g.B_c, B_total, db1_b, lay.nj.b1.off, d_h,
                                              linear_walker_weights, eff_grad_acc, spring_buf,
                                              kfac_stats, lay.nj.b1.blk_idx);
@@ -2910,6 +2946,7 @@ inline void launch_fir_nj_csr_vjp_kfac(CudaContext& ctx,
       nj_segmented_mat_spring_O_tiled_kernel<T><<<grid_o, 256, 0, ctx.stream()>>>(
           g.B_c, g.ne, pair_in, d_h, lay.nj.w1.off_w, g.jas_u_row_ptr, cache.pctx_u.data(),
           dh_u.data(), spring_buf);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     if (eff_grad_acc != nullptr) {
       ConstDeviceMatrixView<T> dh_eff = dh_u;
@@ -2919,6 +2956,7 @@ inline void launch_fir_nj_csr_vjp_kfac(CudaContext& ctx,
         scale_rows_by_walker_weight_kernel<T>
             <<<static_cast<unsigned int>((E_u * d_h + 255) / 256), 256, 0, ctx.stream()>>>(
                 E_u, d_h, g.jas_upair_w, linear_walker_weights, dh_u.data(), dh_w);
+        FERMINET_CUDA_LAUNCH_CHECK();
         dh_eff = ConstDeviceMatrixView<T>(dh_w, E_u, d_h);
       }
       DeviceMatrixView<T> dW1(eff_grad_acc + lay.nj.w1.off_w, pair_in, d_h);
@@ -2935,6 +2973,7 @@ inline void launch_fir_nj_csr_vjp_kfac(CudaContext& ctx,
         <<<static_cast<unsigned int>((du.size() + 255) / 256), 256, 0, ctx.stream()>>>(
             g.B_c, g.ne, d_u, g.jas_row_ptr, g.jas_col_idx, g.jas_edge_to_upair, cache.nj_u.data(),
             dpctx_u.data(), du.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 6. ALWAYS run `linear_vjp_chunked` for `neural_jastrow/w_u` (exact KFAC `A` even when `E_u == 0`!)
@@ -3205,6 +3244,7 @@ inline void launch_fir_reg_jastrow_primal_or_val_grad(
       <<<static_cast<unsigned int>(((d_g + d_a) * N_reg + 255) / 256), 256, 0, ctx.stream()>>>(
           d_g, d_a, N_reg, d_reg, neg_inv_sqrt_dreg, P + lay.reg.w_gq.off_w, P + lay.reg.w_aq.off_w,
           P + lay.reg.off_k_reg, U_gq.data(), U_aq.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   T* beta_spin = arena.alloc<T>(B_c * R2 * ne);
   DeviceMatrixView<T> V_flat = make_device_arena_matrix<T>(arena, B_c, D_pool);
@@ -3219,6 +3259,7 @@ inline void launch_fir_reg_jastrow_primal_or_val_grad(
     reg_folded_softmax_kernel<T>
         <<<static_cast<unsigned int>((B_c * R2 * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             B_c, ne, N_reg, d_spins, s_mat.data(), beta_spin);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // 4. Pool `g_cur` & `a_cur` first, then project by `W_gv` & `W_av` per register `r`!
     T* g_pool = arena.alloc<T>(B_c * R2 * d_g);
@@ -3254,6 +3295,7 @@ inline void launch_fir_reg_jastrow_primal_or_val_grad(
   reg_bias_silu_kernel<T>
       <<<static_cast<unsigned int>((B_c * d_mlp + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, d_mlp, P + lay.reg.mlp_w1.off_b, h_pre.data(), h_act.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   DeviceMatrixView<T> y_reg = make_device_arena_matrix<T>(arena, B_c, 1);
   blas::gemm<T>(ctx, h_act, ConstDeviceMatrixView<T>(P + lay.reg.mlp_w2.off_w, d_mlp, 1), y_reg);
@@ -3264,6 +3306,7 @@ inline void launch_fir_reg_jastrow_primal_or_val_grad(
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, P + lay.reg.reg_scale.off, y_reg.data(), nullptr, j_reg_out,
           do_val_grad ? dy_reg.data() : nullptr, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (!do_val_grad) return;
 
@@ -3309,6 +3352,7 @@ inline void launch_fir_reg_jastrow_primal_or_val_grad(
       <<<static_cast<unsigned int>((B_c * R2 * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
           B_c, ne, N_reg, d_reg, d_spins, V_flat.data(), dV_flat.data(), beta_spin, dot_dvv_spin,
           ds.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   blas::gemm_strided_batched<T>(
       ctx, blas::Transpose::kTrans, blas::Transpose::kNoTrans, ne, d_g, R2, T(1), beta_spin, ne,
@@ -4229,6 +4273,7 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
           <<<static_cast<unsigned int>(((d_g + d_a) * N_reg + 255) / 256), 256, 0, ctx.stream()>>>(
               d_g, d_a, N_reg, d_reg, neg_inv_sqrt_dreg, P + lay.reg.w_gq.off_w,
               P + lay.reg.w_aq.off_w, P + lay.reg.off_k_reg, U_gq.data(), U_aq.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       auto s_sp = make_contiguous_sparse_jet<T>(arena, B_c, ne, g.E_dir_total, g.E_dir_alloc, N_reg);
       {
@@ -4243,16 +4288,19 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
       reg_jet_max_shift_folded_kernel<T>
           <<<static_cast<unsigned int>((B_c * 2 * N_reg * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
               B_c, ne, N_reg, d_spins, s_sp.val, m_reg, n_sig);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       reg_jet_per_elec_weights_folded_kernel<T>
           <<<static_cast<unsigned int>((bn * N_reg + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, N_reg, g.ee_row_ptr, d_spins, s_sp.val, s_sp.lap, s_sp.jac, m_reg, w_tilde,
               lap_w, dw_tilde);
+FERMINET_CUDA_LAUNCH_CHECK();
     }  // `s_sp`, `U_gq`, `U_aq`, `m_reg` ALL freed here!
 
     reg_jet_invZ_Zlap_kernel<T>
         <<<static_cast<unsigned int>((B_c * 2 * N_reg * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             B_c, ne, N_reg, d_spins, n_sig, w_tilde, lap_w, inv_Z, Z_lap);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // Step 2: Zero-`v_sp` 1e projections (`bn` rows ONLY — eliminates 100% of `a_sparse.jac @ W_av` GEMMs!)
     DeviceJetView<T> v_g_5p = make_device_arena_jet<T>(arena, B_c, 3, ne, D_reg);
@@ -4275,12 +4323,14 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
     reg_add_vg_to_vl_kernel<T>
         <<<static_cast<unsigned int>((bn * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, D_reg, v_g_5p, v_val, v_lap);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     // Step 2a: Complete `V_jet.val` + 1e part of `N_lap` (ZERO neighbor loop!)
     reg_jet_val_and_nlap_1e_kernel<T>
         <<<static_cast<unsigned int>((B_c * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, N_reg, d_reg, d_spins, n_sig, inv_Z, w_tilde, lap_w, dw_tilde, v_val, v_lap,
             v_g_5p, N_lap, V_jet);
+FERMINET_CUDA_LAUNCH_CHECK();
 
     // Step 2b+2c: Dispatch between deferred-`W_av` (FP64 `ne <= 40` win: -21/-50/-105 ms at w01/w02/w04!)
     // and Zero-`add_5p` tiled `v_jac_tile = a_sparse.jac @ W_av_tile` (`C_tile <= 64`) for all FP32 & FP64 `ne > 40`
@@ -4318,21 +4368,25 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
             reg_jet_alap_cross_csr_kernel<T, 16><<<grid_lap, 256, smem_red, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, group_sz, g.ee_row_ptr, d_spins, dw_tilde,
                 a_sparse.jac, A_lap_cross);
+            FERMINET_CUDA_LAUNCH_CHECK();
             r0 += 16;
           } else if (rem >= 8) {
             reg_jet_alap_cross_csr_kernel<T, 8><<<grid_lap, 256, smem_red, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, group_sz, g.ee_row_ptr, d_spins, dw_tilde,
                 a_sparse.jac, A_lap_cross);
+            FERMINET_CUDA_LAUNCH_CHECK();
             r0 += 8;
           } else if (rem >= 4) {
             reg_jet_alap_cross_csr_kernel<T, 4><<<grid_lap, 256, smem_red, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, group_sz, g.ee_row_ptr, d_spins, dw_tilde,
                 a_sparse.jac, A_lap_cross);
+            FERMINET_CUDA_LAUNCH_CHECK();
             r0 += 4;
           } else {
             reg_jet_alap_cross_csr_kernel<T, 1><<<grid_lap, 256, smem_red, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, group_sz, g.ee_row_ptr, d_spins, dw_tilde,
                 a_sparse.jac, A_lap_cross);
+            FERMINET_CUDA_LAUNCH_CHECK();
             r0 += 1;
           }
         }
@@ -4370,18 +4424,22 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
             reg_jet_rev_csr_dA_jac_kernel<T, 16><<<da_grid, 256, 0, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, g.ee_row_ptr, g.ee_col_idx, g.ee_rev_edge, d_spins,
                 n_sig, inv_Z, w_tilde, a_sparse.jac, dA_jac);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else if (rt == 8) {
             reg_jet_rev_csr_dA_jac_kernel<T, 8><<<da_grid, 256, 0, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, g.ee_row_ptr, g.ee_col_idx, g.ee_rev_edge, d_spins,
                 n_sig, inv_Z, w_tilde, a_sparse.jac, dA_jac);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else if (rt == 4) {
             reg_jet_rev_csr_dA_jac_kernel<T, 4><<<da_grid, 256, 0, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, g.ee_row_ptr, g.ee_col_idx, g.ee_rev_edge, d_spins,
                 n_sig, inv_Z, w_tilde, a_sparse.jac, dA_jac);
+            FERMINET_CUDA_LAUNCH_CHECK();
           } else {
             reg_jet_rev_csr_dA_jac_kernel<T, 1><<<da_grid, 256, 0, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_a_u, r0_u, g.ee_row_ptr, g.ee_col_idx, g.ee_rev_edge, d_spins,
                 n_sig, inv_Z, w_tilde, a_sparse.jac, dA_jac);
+            FERMINET_CUDA_LAUNCH_CHECK();
           }
 
           T* dN_a = arena.alloc<T>(rows_M * C_tile);
@@ -4396,6 +4454,7 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
                   B_c, ne_u, N_reg_u, d_reg_u, r0_u, static_cast<std::uint32_t>(C_tile),
                   g.ee_row_ptr, g.ee_col_idx, g.ee_rev_edge, d_spins, n_sig, inv_Z, w_tilde,
                   dw_tilde, v_val, v_g_5p, dN_a, gZ_buf, V_jet);
+          FERMINET_CUDA_LAUNCH_CHECK();
           r0 += rt;
         }
       }
@@ -4441,18 +4500,21 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
         reg_jet_nlap_vjac_tile_kernel<T><<<grid_nlap, 256, smem_red, ctx.stream()>>>(
             B_c, ne_u, N_reg_u, d_reg_u, r0_u, C_tile_u, group_sz, g.ee_row_ptr, d_spins, dw_tilde,
             v_jac_tile, N_lap);
+        FERMINET_CUDA_LAUNCH_CHECK();
 
         reg_jet_rev_csr_grad_vjac_tile_kernel<T>
             <<<static_cast<unsigned int>((bn * C_tile + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, ne_u, N_reg_u, d_reg_u, r0_u, C_tile_u, g.ee_row_ptr, g.ee_col_idx,
                 g.ee_rev_edge, d_spins, n_sig, inv_Z, w_tilde, dw_tilde, v_val, v_g_5p, v_jac_tile,
                 gZ_buf, V_jet);
+FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
 
     reg_jet_finalize_lap_kernel<T>
         <<<static_cast<unsigned int>((B_c * D_pool + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, N_reg, d_reg, n_sig, inv_Z, Z_lap, N_lap, gZ_buf, V_jet);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }  // `pool_scope` ALL freed BEFORE Step-3 MLP!
 
   // Step 3: Global single-token 2-layer SiLU MLP + `reg_scale` Jet
@@ -4469,6 +4531,7 @@ inline void launch_fir_reg_jastrow_jet_accum(CudaContext& ctx,
   accum_scaled_scalar_jet_kernel<T>
       <<<static_cast<unsigned int>(B_c), 128, 0, ctx.stream()>>>(
           B_c, D, P + lay.reg.reg_scale.off, y_jet, d_log_abs_inout, d_grad_inout, d_lap_inout);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // -----------------------------------------------------------------------------
@@ -4705,6 +4768,7 @@ inline FirRegVjpCache<T> launch_fir_reg_forward_for_vjp(
       <<<static_cast<unsigned int>(((d_g + d_a) * N_reg + 255) / 256), 256, 0, ctx.stream()>>>(
           d_g, d_a, N_reg, d_reg, neg_inv_sqrt_dreg, P + lay.reg.w_gq.off_w, P + lay.reg.w_aq.off_w,
           P + lay.reg.off_k_reg, cache.U_gq.data(), cache.U_aq.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   cache.beta_spin = arena.alloc<T>(B_c * R2 * ne);
   {
@@ -4715,6 +4779,7 @@ inline FirRegVjpCache<T> launch_fir_reg_forward_for_vjp(
     reg_folded_softmax_kernel<T>
         <<<static_cast<unsigned int>((B_c * R2 * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             B_c, ne, N_reg, d_spins, s_mat.data(), cache.beta_spin);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   cache.g_pool = arena.alloc<T>(B_c * R2 * d_g);
@@ -4749,6 +4814,7 @@ inline FirRegVjpCache<T> launch_fir_reg_forward_for_vjp(
   reg_bias_silu_kernel<T>
       <<<static_cast<unsigned int>((B_c * d_mlp + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, d_mlp, P + lay.reg.mlp_w1.off_b, cache.h_pre.data(), cache.h_act.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   cache.y_reg = make_device_arena_matrix<T>(arena, B_c, 1);
   blas::gemm<T>(ctx, cache.h_act, ConstDeviceMatrixView<T>(P + lay.reg.mlp_w2.off_w, d_mlp, 1),
@@ -4757,6 +4823,7 @@ inline FirRegVjpCache<T> launch_fir_reg_forward_for_vjp(
   reg_scale_primal_and_upstream_kernel<T>
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, P + lay.reg.reg_scale.off, cache.y_reg.data(), nullptr, j_reg_out, nullptr, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
   return cache;
 }
 
@@ -4800,6 +4867,7 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
       <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, P + lay.reg.reg_scale.off, cache.y_reg.data(), slater_weights, nullptr,
           dy_reg.data(), dreg_scale_b);
+  FERMINET_CUDA_LAUNCH_CHECK();
   detail::commit_per_walker_param_block<T>(ctx, B_c, B_total, dreg_scale_b, lay.reg.reg_scale.off,
                                            1, linear_walker_weights, eff_grad_acc, spring_buf,
                                            kfac_stats, lay.reg.reg_scale.blk_idx);
@@ -4859,6 +4927,7 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
         <<<static_cast<unsigned int>((B_c * R2 * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             B_c, ne, N_reg, d_reg, d_spins, cache.V_flat.data(), dV_flat.data(), cache.beta_spin,
             dot_dvv_spin, ds.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 5a. Exact input gradients `dg_cur_inout` & `da_cur_inout`
@@ -4909,15 +4978,19 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
     reg_write_spring_O_q_kernel<T>
         <<<static_cast<unsigned int>((B_c * d_g * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, d_g, N_reg, d_reg, lay.reg.w_gq.off_w, G_g_T, k_reg_ptr, spring_buf);
+    FERMINET_CUDA_LAUNCH_CHECK();
     reg_write_spring_O_q_kernel<T>
         <<<static_cast<unsigned int>((B_c * d_a * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, d_a, N_reg, d_reg, lay.reg.w_aq.off_w, G_a_T, k_reg_ptr, spring_buf);
+FERMINET_CUDA_LAUNCH_CHECK();
     reg_write_spring_O_v_kernel<T>
         <<<static_cast<unsigned int>((B_c * d_g * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, d_g, N_reg, d_reg, lay.reg.w_gv.off_w, cache.g_pool, dV_flat.data(), spring_buf);
+FERMINET_CUDA_LAUNCH_CHECK();
     reg_write_spring_O_v_kernel<T>
         <<<static_cast<unsigned int>((B_c * d_a * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, d_a, N_reg, d_reg, lay.reg.w_av.off_w, cache.a_pool, dV_flat.data(), spring_buf);
+FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 6b. Exact weighted `eff_grad_acc` for `w_gq`, `w_aq`, `w_gv`, `w_av`
@@ -4932,6 +5005,7 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
     reg_accum_dW_q_kernel<T>
         <<<static_cast<unsigned int>((d_g * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             d_g, N_reg, d_reg, H_g, k_reg_ptr, eff_grad_acc + lay.reg.w_gq.off_w);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     T* H_a = arena.alloc<T>(N_reg * d_a);
     blas::gemv<T>(ctx, blas::Transpose::kTrans, B_c, N_reg * d_a, T(1), G_a_T, N_reg * d_a, w_ptr,
@@ -4939,6 +5013,7 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
     reg_accum_dW_q_kernel<T>
         <<<static_cast<unsigned int>((d_a * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
             d_a, N_reg, d_reg, H_a, k_reg_ptr, eff_grad_acc + lay.reg.w_aq.off_w);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     const T* dV_w_ptr = dV_flat.data();
     if (linear_walker_weights != nullptr) {
@@ -4946,6 +5021,7 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
       reg_scale_dV_by_walker_kernel<T>
           <<<static_cast<unsigned int>((B_c * D_pool + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, D_pool, linear_walker_weights, dV_flat.data(), dV_w);
+      FERMINET_CUDA_LAUNCH_CHECK();
       dV_w_ptr = dV_w;
     }
     blas::gemm_strided_batched<T>(
@@ -5025,6 +5101,7 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
       reg_kfac_Gq_kernel<T>
           <<<static_cast<unsigned int>((D_reg * D_reg + 255) / 256), 256, 0, ctx.stream()>>>(
               N_reg, d_reg, Q_gram.data(), P + lay.reg.off_k_reg, G_gq, G_aq);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     // Shared output Gram `G_v = (2 / (B_total * ne)) * dv^T @ dv` via `B_gram = beta @ beta^T`!
@@ -5044,6 +5121,7 @@ inline void launch_fir_reg_vjp_kfac(CudaContext& ctx,
       const std::size_t smem_gv = (d_reg <= 32) ? ((32 + 64 * d_reg) * sizeof(T)) : 0;
       reg_kfac_Gv_kernel<T><<<grid_gv, 256, smem_gv, ctx.stream()>>>(
           2 * B_c, N_reg, d_reg, two_inv_bt, B_gram, dV_flat.data(), G_gv, G_av);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 }

@@ -190,7 +190,9 @@ bool compute_vec_norm_and_finite_gpu(CudaContext& ctx,
   int* d_bad = ctx.arena().alloc_zero<int>(1, ctx.stream());
   so_norm_sq_and_finite_partials_kernel<T>
       <<<nb, kSoThreads, 0, ctx.stream()>>>(d_vec, n, d_part, d_bad);
+  FERMINET_CUDA_LAUNCH_CHECK();
   so_finalize_sum_f64_kernel<<<1, kSoThreads, 0, ctx.stream()>>>(d_part, nb, d_sum);
+  FERMINET_CUDA_LAUNCH_CHECK();
   double h_sum = 0.0;
   int h_bad = 0;
   FERMINET_CUDA_CHECK(
@@ -712,7 +714,7 @@ SlmSubspaceSolveOut solve_slm_eigenproblem_host(std::size_t k_eff,
         const std::size_t j_cur = j;
         if (std::isfinite(wi[j_cur]) && wi[j_cur] != 0.0 && j_cur + 1 < m) ++j;
         if (!std::isfinite(wr[j_cur]) || !std::isfinite(wi[j_cur])) continue;
-        const double im_tol = 1.0e-10 * std::max(1.0, std::abs(wr[j_cur]));
+        const double im_tol = 1.0e-8 * std::max(1.0, std::abs(wr[j_cur]));
         if (std::abs(wi[j_cur]) > im_tol) continue;
 
         double nrm_sq = 0.0;
@@ -885,6 +887,7 @@ CorrelatedBatchSummary evaluate_correlated_candidates_gpu(
     d_cand_lp[m] = ctx.arena().alloc<T>(B);
     so_add_scaled_vec_kernel<T><<<p_blk, kSoThreads, 0, ctx.stream()>>>(
         d_params, d_deltas[m], 1.0, P, d_cand_params[m]);
+    FERMINET_CUDA_LAUNCH_CHECK();
     stage1_idx.push_back(m);
     lp_p_ptrs.push_back(d_cand_params[m]);
     lp_out_ptrs.push_back(d_cand_lp[m]);
@@ -1171,6 +1174,7 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
     if (!compute_vec_norm_and_finite_gpu<T>(ctx, d_v, P, nrm) || nrm <= 1.0e-30) continue;
     so_scale_copy_kernel<T><<<p_blk, kSoThreads, 0, ctx.stream()>>>(
         d_v, 1.0 / nrm, P, d_V + k_in * P);
+    FERMINET_CUDA_LAUNCH_CHECK();
     ++k_in;
   }
   dec.k_in = k_in;
@@ -1218,8 +1222,10 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
       T* p_minus = d_p_fd + (2 * a + 1) * P;
       so_add_scaled_vec_kernel<T><<<p_blk, kSoThreads, 0, ctx.stream()>>>(
           d_params, d_V + a * P, +eps_psi, P, p_plus);
+      FERMINET_CUDA_LAUNCH_CHECK();
       so_add_scaled_vec_kernel<T><<<p_blk, kSoThreads, 0, ctx.stream()>>>(
           d_params, d_V + a * P, -eps_psi, P, p_minus);
+      FERMINET_CUDA_LAUNCH_CHECK();
       p_ptrs[2 * a + 0] = p_plus;
       p_ptrs[2 * a + 1] = p_minus;
       lp_ptrs[2 * a + 0] = d_lp_fd + (2 * a + 0) * B;
@@ -1277,6 +1283,7 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
     const dim3 tgrid(p_blk, static_cast<unsigned int>(k_eff));
     so_transform_basis_kernel<T><<<tgrid, kSoThreads, 0, ctx.stream()>>>(
         d_V, d_T_orth, k_in, k_eff, P, d_V_hat);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 4. Directional local-energy derivatives `dE_L_a(x_i) = (E_L(theta + eps * v_hat_a) - E_L(theta)) / eps`:
@@ -1296,6 +1303,7 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
       T* pa = d_p_ed + a * P;
       so_add_scaled_vec_kernel<T><<<p_blk, kSoThreads, 0, ctx.stream()>>>(
           d_params, d_V_hat + a * P, eps_E, P, pa);
+      FERMINET_CUDA_LAUNCH_CHECK();
       p_ptrs[a] = pa;
       e_ptrs[a] = d_E_ed + a * B;
     }
@@ -1347,6 +1355,7 @@ SlmStepDecision GpuSecondOrderController<T>::run_slm_step(
                                         ctx.stream()));
     so_combine_basis_kernel<T><<<p_blk, kSoThreads, 0, ctx.stream()>>>(
         d_V_hat, d_alpha_buf, k_eff, P, d_cands + static_cast<std::size_t>(s) * P);
+    FERMINET_CUDA_LAUNCH_CHECK();
     double cand_norm = 0.0;
     if (compute_vec_norm_and_finite_gpu<T>(ctx, d_cand_ptrs[s], P, cand_norm) &&
         cand_norm > 1.0e-30) {

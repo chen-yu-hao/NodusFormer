@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <type_traits>
 #include <vector>
@@ -51,7 +52,7 @@ struct VgStageProfiler {
   cudaStream_t stream = nullptr;
   struct Mark {
     const char* name;
-    cudaEvent_t ev;
+    CudaEventHandle ev;
   };
   std::vector<Mark> marks;
 
@@ -68,32 +69,29 @@ struct VgStageProfiler {
     }
   }
 
-  ~VgStageProfiler() {
-    if (!active) return;
-    if (marks.size() >= 2) {
-      cudaEventSynchronize(marks.back().ev);
-      float total_ms = 0.0f;
-      cudaEventElapsedTime(&total_ms, marks.front().ev, marks.back().ev);
-      std::printf("[VG-PROF] total = %.3f ms\n", total_ms);
-      for (std::size_t i = 1; i < marks.size(); ++i) {
-        float dt = 0.0f;
-        cudaEventElapsedTime(&dt, marks[i - 1].ev, marks[i].ev);
-        const double pct = (total_ms > 0.0f) ? (100.0 * dt / total_ms) : 0.0;
-        std::printf("  %-34s %8.3f ms (%5.1f%%)\n", marks[i].name, dt, pct);
+  ~VgStageProfiler() noexcept {
+    if (!active || std::uncaught_exceptions() != 0) return;
+    try {
+      if (marks.size() >= 2) {
+        marks.back().ev.synchronize();
+        const float total_ms = marks.back().ev.elapsed_ms(marks.front().ev);
+        std::printf("[VG-PROF] total = %.3f ms\n", total_ms);
+        for (std::size_t i = 1; i < marks.size(); ++i) {
+          const float dt = marks[i].ev.elapsed_ms(marks[i - 1].ev);
+          const double pct = (total_ms > 0.0f) ? (100.0 * dt / total_ms) : 0.0;
+          std::printf("  %-34s %8.3f ms (%5.1f%%)\n", marks[i].name, dt, pct);
+        }
+        std::fflush(stdout);
       }
-      std::fflush(stdout);
-    }
-    for (auto& m : marks) {
-      cudaEventDestroy(m.ev);
+    } catch (...) {
     }
   }
 
   void mark(const char* name) {
     if (!active) return;
-    cudaEvent_t ev = nullptr;
-    cudaEventCreate(&ev);
-    cudaEventRecord(ev, stream);
-    marks.push_back({name, ev});
+    CudaEventHandle ev(0);
+    ev.record(stream);
+    marks.push_back(Mark{name, std::move(ev)});
   }
 };
 
@@ -271,74 +269,10 @@ __device__ __forceinline__ void vg_rescale_s_ds(T r, T& s, T& ds) {
 
 template <int Tag, typename T, typename KernelFn>
 inline bool configure_vg_smem(CudaContext& ctx, KernelFn kernel, std::size_t smem_bytes) {
-  ctx.bind_device();
-  const std::size_t def_smem = ctx.props().shared_mem_per_block;
-  const std::size_t max_smem = std::max(def_smem, ctx.props().shared_mem_per_block_optin);
-  if (smem_bytes > max_smem) return false;
-
-  const std::size_t dev_idx = static_cast<std::size_t>(std::max(ctx.device_id(), 0));
-  const bool need_max_shared = (smem_bytes >= 16384 || smem_bytes + 256 > def_smem);
-
-  static std::mutex s_mu;
-  static std::vector<std::size_t> s_max_dyn_per_dev;
-  static std::vector<std::size_t> s_static_smem_per_dev;
-  static std::vector<bool> s_inited_per_dev;
-  static std::vector<bool> s_carveout_set;
-  {
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (dev_idx < s_inited_per_dev.size() && s_inited_per_dev[dev_idx]) {
-      const std::size_t static_smem = s_static_smem_per_dev[dev_idx];
-      if (smem_bytes + static_smem > max_smem) return false;
-      const std::size_t def_dyn = (def_smem > static_smem) ? (def_smem - static_smem) : 0;
-      const bool dyn_ok = (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn_per_dev[dev_idx]);
-      if (dyn_ok && (!need_max_shared || s_carveout_set[dev_idx])) {
-        return true;
-      }
-    }
-  }
-
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(ctx.stream(), &cap) != cudaSuccess ||
-      cap != cudaStreamCaptureStatusNone) {
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (dev_idx < s_inited_per_dev.size() && s_inited_per_dev[dev_idx]) {
-      const std::size_t static_smem = s_static_smem_per_dev[dev_idx];
-      if (smem_bytes + static_smem > max_smem) return false;
-      const std::size_t def_dyn = (def_smem > static_smem) ? (def_smem - static_smem) : 0;
-      return (smem_bytes <= def_dyn || smem_bytes <= s_max_dyn_per_dev[dev_idx]);
-    }
-    return smem_bytes + 256 <= def_smem;
-  }
-
-  std::lock_guard<std::mutex> lk(s_mu);
-  if (dev_idx >= s_inited_per_dev.size()) {
-    s_inited_per_dev.resize(dev_idx + 1, false);
-    s_static_smem_per_dev.resize(dev_idx + 1, 0);
-    s_max_dyn_per_dev.resize(dev_idx + 1, 0);
-    s_carveout_set.resize(dev_idx + 1, false);
-  }
-  if (!s_inited_per_dev[dev_idx]) {
-    cudaFuncAttributes attr{};
-    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
-    s_static_smem_per_dev[dev_idx] = attr.sharedSizeBytes;
-    s_inited_per_dev[dev_idx] = true;
-  }
-  const std::size_t static_smem = s_static_smem_per_dev[dev_idx];
-  if (smem_bytes + static_smem > max_smem) return false;
-  const std::size_t def_dyn = (def_smem > static_smem) ? (def_smem - static_smem) : 0;
-  if (need_max_shared && !s_carveout_set[dev_idx]) {
-    // Always unlock Hopper's full 228 KB SMEM/SM carveout when dynamic SMEM >= 16 KB
-    // (critical even when `smem_bytes <= 48 KB` so 5-12 CTAs/SM run concurrently!).
-    (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    s_carveout_set[dev_idx] = true;
-  }
-  if (smem_bytes > def_dyn && smem_bytes > s_max_dyn_per_dev[dev_idx]) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             static_cast<int>(smem_bytes)));
-    s_max_dyn_per_dev[dev_idx] = smem_bytes;
-  }
-  return true;
+  (void)Tag;
+  const bool need_max_shared =
+      (smem_bytes >= 16384u) || (smem_bytes + 256u > ctx.props().shared_mem_per_block);
+  return configure_kernel_smem(ctx, kernel, smem_bytes, need_max_shared);
 }
 
 // =============================================================================
@@ -399,7 +333,10 @@ __global__ void build_1e_feat_valgrad_obc_kernel(std::size_t B_c,
     dst[3] = u2 * s;
   }
   if (fp.zora_features) {
-    const T z_s = (I < 64u) ? static_cast<T>(fp.z_scale[I]) : T(1);
+    const T z_s =
+        (I < static_cast<unsigned int>(fp.z_scale_len) && fp.d_z_scale != nullptr)
+            ? static_cast<T>(fp.d_z_scale[I])
+            : T(1);
     const T g_z = z_s / (T(1) + z_s * r);
     dst[4] = vg_log1p(z_s * r);
     dst[5] = u0 * g_z;
@@ -589,15 +526,19 @@ inline void launch_fused_tanh_res_g0_rmsnorm(CudaContext& ctx,
   if (C == 256) {
     fused_tanh_res_g0_rmsnorm_spec_warp_kernel<T, 256><<<blks, 128, 0, ctx.stream()>>>(
         x_in, z_lin, z_ld, z_bias, g0, g0_scale, norm_scale, tanh_out, prenorm_out, out, rows);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 64) {
     fused_tanh_res_g0_rmsnorm_spec_warp_kernel<T, 64><<<blks, 128, 0, ctx.stream()>>>(
         x_in, z_lin, z_ld, z_bias, g0, g0_scale, norm_scale, tanh_out, prenorm_out, out, rows);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 128) {
     fused_tanh_res_g0_rmsnorm_spec_warp_kernel<T, 128><<<blks, 128, 0, ctx.stream()>>>(
         x_in, z_lin, z_ld, z_bias, g0, g0_scale, norm_scale, tanh_out, prenorm_out, out, rows);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     fused_tanh_res_g0_rmsnorm_strided_warp_kernel<T><<<blks, 128, 0, ctx.stream()>>>(
         x_in, z_lin, z_ld, z_bias, g0, g0_scale, norm_scale, tanh_out, prenorm_out, out, rows, C);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -765,18 +706,22 @@ inline void launch_fused_rmsnorm_g0_tanh_vjp(CudaContext& ctx,
     fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 256><<<blks, 128, 0, ctx.stream()>>>(
         prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
         dz_out, dz_ld, rows);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 64) {
     fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 64><<<blks, 128, 0, ctx.stream()>>>(
         prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
         dz_out, dz_ld, rows);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 128) {
     fused_rmsnorm_g0_tanh_vjp_spec_warp_kernel<T, 128><<<blks, 128, 0, ctx.stream()>>>(
         prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
         dz_out, dz_ld, rows);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     fused_rmsnorm_g0_tanh_vjp_warp_kernel<T><<<blks, 128, 0, ctx.stream()>>>(
         prenorm, norm_scale, dy_in, g0_scale, dg0_acc, init_dg0_acc, add_dg0_to_dx, tanh_y, dx_out,
         dz_out, dz_ld, rows, C);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -848,6 +793,7 @@ inline bool launch_tanh_bias_vec(CudaContext& ctx, T* z, const T* bias, std::siz
       const std::size_t n4 = rows * (C >> 2);
       valgrad_tanh_bias_f32x4_kernel<<<static_cast<unsigned int>((n4 + 255) / 256), 256, 0, ctx.stream()>>>(
           z, bias, rows, static_cast<unsigned int>(C >> 2));
+      FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
   } else {
@@ -855,6 +801,7 @@ inline bool launch_tanh_bias_vec(CudaContext& ctx, T* z, const T* bias, std::siz
       const std::size_t n2 = rows * (C >> 1);
       valgrad_tanh_bias_f64x2_kernel<<<static_cast<unsigned int>((n2 + 255) / 256), 256, 0, ctx.stream()>>>(
           z, bias, rows, static_cast<unsigned int>(C >> 1));
+      FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
   }
@@ -868,6 +815,7 @@ inline bool launch_tanh_vjp_vec(CudaContext& ctx, const T* y, T* dz, std::size_t
       const std::size_t n4 = total >> 2;
       valgrad_tanh_vjp_f32x4_kernel<<<static_cast<unsigned int>((n4 + 255) / 256), 256, 0, ctx.stream()>>>(
           y, dz, n4);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
   } else {
@@ -875,6 +823,7 @@ inline bool launch_tanh_vjp_vec(CudaContext& ctx, const T* y, T* dz, std::size_t
       const std::size_t n2 = total >> 1;
       valgrad_tanh_vjp_f64x2_kernel<<<static_cast<unsigned int>((n2 + 255) / 256), 256, 0, ctx.stream()>>>(
           y, dz, n2);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
   }
@@ -2446,6 +2395,7 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
         static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 32 && v_dim == 32) {
@@ -2455,6 +2405,7 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
         static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 48 && v_dim == 48) {
@@ -2464,6 +2415,7 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
         static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
@@ -2473,6 +2425,7 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
         static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 8 && v_dim == 64) {
@@ -2487,6 +2440,7 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
           static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
           static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
           static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     };
     if (vt == 64u) {
       if (small) run_fwd(std::integral_constant<unsigned int, 64u>{}, std::true_type{});
@@ -2507,6 +2461,7 @@ inline void launch_attn_fwd_smem(CudaContext& ctx,
       static_cast<unsigned int>(q_stride), static_cast<unsigned int>(k_stride),
       static_cast<unsigned int>(v_stride), b_u_all, static_cast<unsigned int>(bias_ld),
       static_cast<unsigned int>(bias_col0), bias_head_major, out, accum_out, probs_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2602,6 +2557,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
         static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 32 && v_dim == 32) {
@@ -2613,6 +2569,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
         static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 48 && v_dim == 48) {
@@ -2624,6 +2581,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
         static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (ne <= 64 && qk_dim == 8 && v_dim == 16) {
@@ -2635,6 +2593,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
         static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
         static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
         static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (qk_dim == 8 && v_dim == 64) {
@@ -2653,6 +2612,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
           static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
           static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
           static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+      FERMINET_CUDA_LAUNCH_CHECK();
     };
     if (mode == 2) {
       if (small) run_bwd(std::true_type{}, std::true_type{});
@@ -2673,6 +2633,7 @@ inline void launch_attn_bwd_smem(CudaContext& ctx,
       static_cast<unsigned int>(dq_stride), static_cast<unsigned int>(dk_stride),
       static_cast<unsigned int>(dv_stride), d_b_u_all, static_cast<unsigned int>(bias_ld),
       static_cast<unsigned int>(bias_col0), bias_head_major, dB_ordered);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // =============================================================================
@@ -3314,6 +3275,7 @@ inline void launch_block_slogdet_invT_inplace(CudaContext& ctx,
     valgrad_warp_slogdet_invT_inplace_kernel<T, 16u>
         <<<static_cast<unsigned int>((M_mats + 7) / 8), 128, smem, ctx.stream()>>>(
             M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   if (ne <= 32) {
@@ -3321,12 +3283,14 @@ inline void launch_block_slogdet_invT_inplace(CudaContext& ctx,
     valgrad_warp_slogdet_invT_inplace_kernel<T, 32u>
         <<<static_cast<unsigned int>((M_mats + 3) / 4), 128, smem, ctx.stream()>>>(
             M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   const std::size_t smem = 1152 + (ne * LD + ne * 9) * sizeof(T);
   valgrad_block_slogdet_invT_dgetri_kernel<T>
       <<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
           M_mats, static_cast<unsigned int>(ne), full_A_inout, signs_k, logdets_k);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // Ultra-lean 1-warp-per-walker logsumexp & determinant weight kernel (`~0.005 ms`):
@@ -3935,6 +3899,7 @@ inline void launch_iso_env_lr_fwd(CudaContext& ctx,
         static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
         static_cast<unsigned int>(rank), is_null_env, pi0, sig0, pi1, sig1, d_ae, d_r_ae, olr_spin,
         env_lr_v, env_lr_coord, plr_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t t4 = (B_c * ns0 + 3) / 4 + ((ns1 > 0) ? ((B_c * ns1 + 3) / 4) : 0);
     const dim3 grid(static_cast<unsigned int>((mr + 255) / 256), static_cast<unsigned int>(t4));
@@ -3944,6 +3909,7 @@ inline void launch_iso_env_lr_fwd(CudaContext& ctx,
         static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
         static_cast<unsigned int>(rank), is_null_env, pi0, sig0, pi1, sig1, d_ae, d_r_ae, olr_spin,
         env_lr_v, env_lr_coord, plr_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3983,6 +3949,7 @@ inline void launch_iso_env_1e_and_lowrank_A(CudaContext& ctx,
             static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
             static_cast<unsigned int>(rank), is_null_env, o1_spin, bias0, bias1, pi0, sig0, pi1,
             sig1, d_ae, d_r_ae, plr_in, v_mat, env1_v, env1_coord, full_A_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t t4 = (B_c * ns0 + 3) / 4 + ((ns1 > 0) ? ((B_c * ns1 + 3) / 4) : 0);
     const dim3 grid(static_cast<unsigned int>((m1 + 255) / 256), static_cast<unsigned int>(t4));
@@ -3993,6 +3960,7 @@ inline void launch_iso_env_1e_and_lowrank_A(CudaContext& ctx,
             static_cast<unsigned int>(ns1), static_cast<unsigned int>(k_tot),
             static_cast<unsigned int>(rank), is_null_env, o1_spin, bias0, bias1, pi0, sig0, pi1,
             sig1, d_ae, d_r_ae, plr_in, v_mat, env1_v, env1_coord, full_A_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -4193,6 +4161,7 @@ inline bool launch_lowrank_dP_smem(CudaContext& ctx,
           <<<static_cast<unsigned int>(M_mats), 128, smem, ctx.stream()>>>(
               M_mats, static_cast<unsigned int>(k_tot), static_cast<unsigned int>(ne),
               static_cast<unsigned int>(rank), dA, wk_k, v_mat, dP_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return true;
     }
   }
@@ -4202,6 +4171,7 @@ inline bool launch_lowrank_dP_smem(CudaContext& ctx,
         <<<static_cast<unsigned int>(M_mats), 256, smem, ctx.stream()>>>(
             M_mats, static_cast<unsigned int>(k_tot), static_cast<unsigned int>(ne),
             static_cast<unsigned int>(rank), dA, wk_k, v_mat, dP_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return true;
   }
   return false;
@@ -4763,12 +4733,14 @@ inline void launch_nj_fused_act_w2_sum_bwd_upair(CudaContext& ctx,
     nj_fused_act_w2_sum_bwd_upair_h48_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
         B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs), scale, damping, d_R,
         b1, w2, nj_h_u_inout, j_neural_out, nj_du_coeff_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t smem = (2 * d_h + 3 * ne) * sizeof(T);
     nj_fused_act_w2_sum_bwd_upair_kernel<T><<<grid, 256, smem, ctx.stream()>>>(
         B_c, static_cast<unsigned int>(ne), static_cast<unsigned int>(n_upairs),
         static_cast<unsigned int>(d_h), scale, damping, d_R, b1, w2, nj_h_u_inout, j_neural_out,
         nj_du_coeff_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -5030,7 +5002,10 @@ __global__ __launch_bounds__(256) void valgrad_accum_coord_vjp_obc_smem_kernel(
           const T df5 = df_a[5];
           const T df6 = df_a[6];
           const T df7 = df_a[7];
-          const T z_s = (I < 64u) ? static_cast<T>(fp.z_scale[I]) : T(1);
+          const T z_s =
+              (I < static_cast<unsigned int>(fp.z_scale_len) && fp.d_z_scale != nullptr)
+                  ? static_cast<T>(fp.d_z_scale[I])
+                  : T(1);
           const T g_z = z_s / (T(1) + z_s * r);
           const T dot_z = df5 * u0 + df6 * u1 + df7 * u2;
           const T rad_z = g_z * (df4 - g_z * dot_z);

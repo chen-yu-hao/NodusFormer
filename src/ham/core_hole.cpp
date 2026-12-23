@@ -434,7 +434,7 @@ void CoreOrbitalSpec::validate(bool check_norm) const {
   }
 }
 
-double CoreOrbitalSpec::eval_point(const double r[3]) const noexcept {
+double CoreOrbitalSpec::eval_point(const double r[3]) const {
   const std::size_t nao = basis.num_ao();
   if (nao == 0 || coeff.size() != nao) return 0.0;
   double stack_buf[512];
@@ -452,13 +452,19 @@ double CoreOrbitalSpec::eval_point(const double r[3]) const noexcept {
   return acc;
 }
 
-void CoreOrbitalSpec::eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const noexcept {
+void CoreOrbitalSpec::eval_batch(core::ConstMatrixView pts_n_x_3, double* chi_out) const {
   const std::size_t n = pts_n_x_3.rows();
   const std::size_t nao = basis.num_ao();
   if (n == 0 || chi_out == nullptr) return;
-  std::vector<double> ao(nao, 0.0);
+  double stack_buf[512]{};
+  std::vector<double> heap_buf;
+  double* ao = stack_buf;
+  if (nao > 512) {
+    heap_buf.assign(nao, 0.0);
+    ao = heap_buf.data();
+  }
   for (std::size_t i = 0; i < n; ++i) {
-    basis.eval_ao(pts_n_x_3.row_ptr(i), ao.data());
+    basis.eval_ao(pts_n_x_3.row_ptr(i), ao);
     double acc = 0.0;
     for (std::size_t mu = 0; mu < nao; ++mu) acc += ao[mu] * coeff[mu];
     chi_out[i] = acc;

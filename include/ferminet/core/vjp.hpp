@@ -90,7 +90,7 @@ void layernorm_vjp(ConstMatrixView X,
                    double* dgamma = nullptr,
                    double* dbeta = nullptr,
                    bool accumulate_params = true,
-                   bool accumulate_dx = false) noexcept;
+                   bool accumulate_dx = false);
 
 /// Reverse-mode VJP of `Y = RMSNorm(X; gamma, eps)` across each row of `[T, C]`.
 void rmsnorm_vjp(ConstMatrixView X,
@@ -100,13 +100,13 @@ void rmsnorm_vjp(ConstMatrixView X,
                  MatrixView<double> dX,
                  double* dgamma = nullptr,
                  bool accumulate_params = true,
-                 bool accumulate_dx = false) noexcept;
+                 bool accumulate_dx = false);
 
 /// Reverse-mode VJP of row-wise `P = softmax(S)` on `[T, K]` from primal logits `S`.
 void softmax_vjp(ConstMatrixView S,
                  ConstMatrixView dP,
                  MatrixView<double> dS,
-                 bool accumulate_ds = false) noexcept;
+                 bool accumulate_ds = false);
 
 /// Reverse-mode VJP of row-wise `P = softmax(S)` on `[T, K]` using cached probabilities `P`.
 void softmax_vjp_from_probs(ConstMatrixView P,

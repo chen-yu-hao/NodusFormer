@@ -8,9 +8,12 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace ferminet::opt {
 
@@ -349,42 +352,65 @@ SystemSpec SystemConfig::to_system_spec() const {
   return spec;
 }
 
-void FermiNetConfig::sync_subconfigs() noexcept {
-  optim.adam.lr = optim.lr;
-  optim.lamb.lr = optim.lr;
-  optim.kfac.lr = optim.lr;
-  optim.spring.lr = optim.lr;
-  optim.spring.clip_local_energy = optim.clip_local_energy;
-  optim.spring.clip_from_median = optim.clip_median;
-  optim.spring.center_at_clipped_energy = optim.center_at_clip;
-  optim.kspring.lr = optim.lr;
-  optim.kspring.clip_local_energy = optim.clip_local_energy;
-  optim.kspring.clip_from_median = optim.clip_median;
-  optim.kspring.center_at_clipped_energy = optim.center_at_clip;
-  optim.ekspring.lr = optim.lr;
-  optim.ekspring.clip_local_energy = optim.clip_local_energy;
-  optim.ekspring.clip_from_median = optim.clip_median;
-  optim.ekspring.center_at_clipped_energy = optim.center_at_clip;
-  optim.res.lr = optim.lr;
-  optim.res.clip_local_energy = optim.clip_local_energy;
-  optim.res.clip_from_median = optim.clip_median;
-  optim.res.center_at_clipped_energy = optim.center_at_clip;
-  RobustOptConfig r_synced = optim.robust;
-  if (r_synced.total_iterations <= 0) r_synced.total_iterations = optim.iterations;
-  optim.spring.robust = r_synced;
-  optim.ekspring.robust = r_synced;
-  optim.res.robust = r_synced;
-  Round2OptConfig r2_synced = optim.round2;
-  if (r2_synced.total_iterations <= 0) r2_synced.total_iterations = optim.iterations;
-  optim.spring.round2 = r2_synced;
-  optim.ekspring.round2 = r2_synced;
-  optim.res.round2 = r2_synced;
-  if (optim.optimizer == "lifecycle_ekspring") {
-    optim.lifecycle.enabled = true;
+namespace {
+void sync_subconfigs_impl(FermiNetConfig& cfg,
+                          const std::unordered_set<std::string>* expl) noexcept {
+  auto has = [expl](const std::string& p) noexcept -> bool {
+    return expl != nullptr && expl->count(p) != 0;
+  };
+  auto sync_lr = [&](const char* prefix, LrScheduleConfig& dst) {
+    const std::string pfx(prefix);
+    if (!has(pfx + ".rate")) dst.rate = cfg.optim.lr.rate;
+    if (!has(pfx + ".decay")) dst.decay = cfg.optim.lr.decay;
+    if (!has(pfx + ".delay")) dst.delay = cfg.optim.lr.delay;
+  };
+  sync_lr("optim.adam.lr", cfg.optim.adam.lr);
+  sync_lr("optim.lamb.lr", cfg.optim.lamb.lr);
+  sync_lr("optim.kfac.lr", cfg.optim.kfac.lr);
+  sync_lr("optim.spring.lr", cfg.optim.spring.lr);
+  sync_lr("optim.kspring.lr", cfg.optim.kspring.lr);
+  sync_lr("optim.ekspring.lr", cfg.optim.ekspring.lr);
+  sync_lr("optim.res.lr", cfg.optim.res.lr);
+
+  auto sync_clip = [&](const char* prefix, auto& dst) {
+    const std::string pfx(prefix);
+    if (!has(pfx + ".clip_local_energy")) dst.clip_local_energy = cfg.optim.clip_local_energy;
+    if (!has(pfx + ".clip_from_median")) dst.clip_from_median = cfg.optim.clip_median;
+    if (!has(pfx + ".center_at_clipped_energy")) {
+      dst.center_at_clipped_energy = cfg.optim.center_at_clip;
+    }
+  };
+  sync_clip("optim.spring", cfg.optim.spring);
+  sync_clip("optim.kspring", cfg.optim.kspring);
+  sync_clip("optim.ekspring", cfg.optim.ekspring);
+  sync_clip("optim.res", cfg.optim.res);
+
+  RobustOptConfig r_synced = cfg.optim.robust;
+  if (r_synced.total_iterations <= 0) r_synced.total_iterations = cfg.optim.iterations;
+  cfg.optim.spring.robust = r_synced;
+  cfg.optim.ekspring.robust = r_synced;
+  cfg.optim.res.robust = r_synced;
+  Round2OptConfig r2_synced = cfg.optim.round2;
+  if (r2_synced.total_iterations <= 0) r2_synced.total_iterations = cfg.optim.iterations;
+  cfg.optim.spring.round2 = r2_synced;
+  cfg.optim.ekspring.round2 = r2_synced;
+  cfg.optim.res.round2 = r2_synced;
+  if (cfg.optim.optimizer == "lifecycle_ekspring" && !has("optim.lifecycle.enabled")) {
+    cfg.optim.lifecycle.enabled = true;
   }
 }
+}  // namespace
+
+void FermiNetConfig::sync_subconfigs() noexcept {
+  sync_subconfigs_impl(*this, nullptr);
+}
+
+namespace {
+void validate_fields_from_table(const FermiNetConfig& cfg);
+}  // namespace
 
 void FermiNetConfig::validate(std::size_t num_ranks) const {
+  validate_fields_from_table(*this);
   if (is_lapnet(network.network_type)) {
     const auto& l = network.lapnet;
     if (system.pbc_lattice.enabled || system.states || network.spinor || network.complex_output || system.relativistic.hamiltonian != "none" || !network.full_det ||
@@ -525,7 +551,6 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
       throw std::invalid_argument("optim.second_order.slm_mad_clip must be finite and >= 0");
     }
   }
-  const bool net_full_det = is_zora_so || is_so_ecp || use_so || network.spinor || network.full_det;
   std::string spin_rep = rc.spin_representation;
   if (spin_rep.empty()) {
     if (is_so_ecp || mcmc.spin_sampling || (is_zora_so && network.network_type == "psiformer")) {
@@ -538,9 +563,6 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   const bool use_spin_sampling = is_zora_so || is_so_ecp || use_so || mcmc.spin_sampling ||
                                  (use_spinor && rc.spin_representation == "continuous");
 
-  if (use_spinor && !net_full_det) {
-    throw std::invalid_argument("Two-component spinor wavefunctions require network.full_det=true");
-  }
   if (use_spinor && system.states > 0) {
     throw std::invalid_argument("Two-component spinor wavefunctions require system.states == 0");
   }
@@ -877,92 +899,15 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
   }
   {
     const auto& ek = optim.ekspring;
-    if (!std::isfinite(ek.damping.damping_max) || ek.damping.damping_max <= 0.0 ||
-        ek.damping.damping_max < ek.damping.damping_min) {
+    if (ek.damping.damping_max < ek.damping.damping_min) {
       throw std::invalid_argument(
-          "optim.ekspring.max_damping must be finite, > 0, and >= min_damping");
+          "optim.ekspring.max_damping must be >= min_damping");
     }
-    if (!std::isfinite(ek.damping.damping_decay) || ek.damping.damping_decay < 0.0) {
-      throw std::invalid_argument("optim.ekspring.damping_decay must be finite and >= 0.0");
-    }
-    if (!std::isfinite(ek.damping.damping_delay) || ek.damping.damping_delay < 0.0) {
-      throw std::invalid_argument("optim.ekspring.damping_delay must be finite and >= 0.0");
-    }
-    if (!std::isfinite(ek.lr_damping_coscale) || ek.lr_damping_coscale < 0.0) {
-      throw std::invalid_argument("optim.ekspring.lr_damping_coscale must be finite and >= 0.0");
-    }
-    if (!std::isfinite(ek.damping_noise_floor_scale) || ek.damping_noise_floor_scale < 0.0) {
+    if (ek.adaptive_fs_nc_max < ek.adaptive_fs_nc_min) {
       throw std::invalid_argument(
-          "optim.ekspring.damping_noise_floor_scale must be finite and >= 0.0");
+          "optim.ekspring.adaptive_fs_nc_{min,max} must satisfy min <= max");
     }
-    if (!std::isfinite(ek.envelope_pi_damping_mult) || ek.envelope_pi_damping_mult <= 0.0) {
-      throw std::invalid_argument(
-          "optim.ekspring.envelope_pi_damping_mult must be finite and > 0.0");
-    }
-    if (!std::isfinite(ek.envelope_sigma_damping_mult) || ek.envelope_sigma_damping_mult <= 0.0) {
-      throw std::invalid_argument(
-          "optim.ekspring.envelope_sigma_damping_mult must be finite and > 0.0");
-    }
-    if (!std::isfinite(ek.det_weights_damping_mult) || ek.det_weights_damping_mult <= 0.0) {
-      throw std::invalid_argument(
-          "optim.ekspring.det_weights_damping_mult must be finite and > 0.0");
-    }
-    if (!std::isfinite(ek.lowrank_v_damping_mult) || ek.lowrank_v_damping_mult <= 0.0) {
-      throw std::invalid_argument(
-          "optim.ekspring.lowrank_v_damping_mult must be finite and > 0.0");
-    }
-    if (!std::isfinite(ek.det_weights_wd) || ek.det_weights_wd < 0.0) {
-      throw std::invalid_argument("optim.ekspring.det_weights_wd must be finite and >= 0.0");
-    }
-  }
-  {
-    const auto& ec = optim.ekspring;
-    if (!std::isfinite(ec.damping.damping_decay) || ec.damping.damping_decay < 0.0) {
-      throw std::invalid_argument("optim.ekspring.damping_decay must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.damping.damping_delay) || ec.damping.damping_delay <= 0.0) {
-      throw std::invalid_argument("optim.ekspring.damping_delay must be finite and > 0");
-    }
-    if (ec.ring_slots < 1 || ec.ring_slots > 64) {
-      throw std::invalid_argument("optim.ekspring.ring_slots must be in [1, 64]");
-    }
-    if (!std::isfinite(ec.ring_decay) || ec.ring_decay <= 0.0 || ec.ring_decay > 1.0) {
-      throw std::invalid_argument("optim.ekspring.ring_decay must be in (0, 1]");
-    }
-    if (!std::isfinite(ec.ring_geodesic_sigma_fs) || ec.ring_geodesic_sigma_fs < 0.0) {
-      throw std::invalid_argument("optim.ekspring.ring_geodesic_sigma_fs must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.ring_reset_fs_norm) || ec.ring_reset_fs_norm < 0.0) {
-      throw std::invalid_argument("optim.ekspring.ring_reset_fs_norm must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.ring_vram_budget_gib) || ec.ring_vram_budget_gib < 0.0) {
-      throw std::invalid_argument("optim.ekspring.ring_vram_budget_gib must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.geodesic_max_ratio) || ec.geodesic_max_ratio < 0.0) {
-      throw std::invalid_argument("optim.ekspring.geodesic_max_ratio must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.geodesic_min_fs_norm) || ec.geodesic_min_fs_norm < 0.0) {
-      throw std::invalid_argument("optim.ekspring.geodesic_min_fs_norm must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.geodesic_clip_mad) || ec.geodesic_clip_mad < 0.0) {
-      throw std::invalid_argument("optim.ekspring.geodesic_clip_mad must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.geodesic_damping) || ec.geodesic_damping < 0.0) {
-      throw std::invalid_argument("optim.ekspring.geodesic_damping must be finite and >= 0");
-    }
-    if (!std::isfinite(ec.adaptive_fs_nc_min) || ec.adaptive_fs_nc_min <= 0.0 ||
-        !std::isfinite(ec.adaptive_fs_nc_max) || ec.adaptive_fs_nc_max < ec.adaptive_fs_nc_min) {
-      throw std::invalid_argument(
-          "optim.ekspring.adaptive_fs_nc_{min,max} must be finite with 0 < min <= max");
-    }
-    if (!std::isfinite(ec.adaptive_fs_target_defect) || ec.adaptive_fs_target_defect <= 0.0 ||
-        !std::isfinite(ec.adaptive_fs_min_ess) || ec.adaptive_fs_min_ess < 0.0 ||
-        ec.adaptive_fs_min_ess > 1.0 || !std::isfinite(ec.adaptive_fs_grow) ||
-        ec.adaptive_fs_grow < 1.0 || !std::isfinite(ec.adaptive_fs_shrink) ||
-        ec.adaptive_fs_shrink <= 0.0 || ec.adaptive_fs_shrink > 1.0) {
-      throw std::invalid_argument("Invalid optim.ekspring.adaptive_fs_* parameters");
-    }
-    if (ec.ring_slots > 1 && optim.round2.history_len > 0) {
+    if (ek.ring_slots > 1 && optim.round2.history_len > 0) {
       throw std::invalid_argument(
           "optim.ekspring.ring_slots > 1 cannot be combined with optim.round2.history_len > 0");
     }
@@ -972,102 +917,12 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     if (rc.rnc_order != 1 && rc.rnc_order != 2) {
       throw std::invalid_argument("optim.res.k (rnc_order) must be 1 or 2");
     }
-    if (rc.subsample_size < 1) {
-      throw std::invalid_argument("optim.res.r (subsample_size) must be >= 1");
+    if (rc.damping.damping_max < rc.damping.damping_min) {
+      throw std::invalid_argument("optim.res.max_damping must be >= min_damping");
     }
-    if (rc.ring_slots < 1 || rc.ring_slots > 64) {
-      throw std::invalid_argument("optim.res.h (ring_slots) must be in [1, 64]");
-    }
-    if (!std::isfinite(rc.alpha.alpha) || rc.alpha.alpha <= 0.0 || rc.alpha.alpha > 1.0) {
-      throw std::invalid_argument("optim.res.alpha must be finite and in (0, 1]");
-    }
-    if (!std::isfinite(rc.damping.damping) || rc.damping.damping <= 0.0) {
-      throw std::invalid_argument("optim.res.damping must be finite and > 0");
-    }
-    if (!std::isfinite(rc.damping.damping_min) || rc.damping.damping_min < 0.0) {
-      throw std::invalid_argument("optim.res.min_damping must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.damping.damping_decay) || rc.damping.damping_decay < 0.0) {
-      throw std::invalid_argument("optim.res.damping_decay must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.damping.damping_delay) || rc.damping.damping_delay <= 0.0) {
-      throw std::invalid_argument("optim.res.damping_delay must be finite and > 0");
-    }
-    if (rc.cov_update_every < 1) {
-      throw std::invalid_argument("optim.res.cov_update_every must be >= 1");
-    }
-    if (rc.eig_update_every < 0) {
-      throw std::invalid_argument("optim.res.eig_update_every must be >= 0 (0 = auto)");
-    }
-    if (rc.cov_warmup_steps < 0) {
-      throw std::invalid_argument("optim.res.cov_warmup_steps must be >= 0");
-    }
-    if (!std::isfinite(rc.cov_ema_decay) || rc.cov_ema_decay <= 0.0 || rc.cov_ema_decay > 1.0) {
-      throw std::invalid_argument("optim.res.cov_ema_decay must be in (0, 1]");
-    }
-    if (!std::isfinite(rc.ekfac_ema_decay) || rc.ekfac_ema_decay <= 0.0 || rc.ekfac_ema_decay > 1.0) {
-      throw std::invalid_argument("optim.res.ekfac_ema_decay must be in (0, 1]");
-    }
-    if (!std::isfinite(rc.centered_shrink_tau) || rc.centered_shrink_tau < 0.0 ||
-        rc.centered_shrink_tau > 1.0) {
-      throw std::invalid_argument("optim.res.centered_shrink_tau must be finite and in [0.0, 1.0]");
-    }
-    if (!std::isfinite(rc.oos_fs_scale) || rc.oos_fs_scale <= 0.0) {
-      throw std::invalid_argument("optim.res.oos_fs_scale must be finite and > 0");
-    }
-    if (!std::isfinite(rc.geodesic_max_ratio) || rc.geodesic_max_ratio < 0.0) {
-      throw std::invalid_argument("optim.res.geodesic_max_ratio must be finite and >= 0");
-    }
-    if (rc.geodesic_warmup_steps < 0) {
-      throw std::invalid_argument("optim.res.geodesic_warmup_steps must be >= 0");
-    }
-    if (!std::isfinite(rc.geodesic_min_fs_norm) || rc.geodesic_min_fs_norm < 0.0) {
-      throw std::invalid_argument("optim.res.geodesic_min_fs_norm must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.geodesic_clip_mad) || rc.geodesic_clip_mad < 0.0) {
-      throw std::invalid_argument("optim.res.geodesic_clip_mad must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.geodesic_damping) || rc.geodesic_damping < 0.0) {
-      throw std::invalid_argument("optim.res.geodesic_damping must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.adaptive_fs_nc_min) || rc.adaptive_fs_nc_min <= 0.0 ||
-        !std::isfinite(rc.adaptive_fs_nc_max) || rc.adaptive_fs_nc_max < rc.adaptive_fs_nc_min) {
+    if (rc.adaptive_fs_nc_max < rc.adaptive_fs_nc_min) {
       throw std::invalid_argument(
-          "optim.res.adaptive_fs_nc_{min,max} must be finite with 0 < min <= max");
-    }
-    if (!std::isfinite(rc.adaptive_fs_target_defect) || rc.adaptive_fs_target_defect <= 0.0 ||
-        !std::isfinite(rc.adaptive_fs_min_ess) || rc.adaptive_fs_min_ess < 0.0 ||
-        rc.adaptive_fs_min_ess > 1.0 || !std::isfinite(rc.adaptive_fs_grow) ||
-        rc.adaptive_fs_grow < 1.0 || !std::isfinite(rc.adaptive_fs_shrink) ||
-        rc.adaptive_fs_shrink <= 0.0 || rc.adaptive_fs_shrink > 1.0) {
-      throw std::invalid_argument("Invalid optim.res.adaptive_fs_* parameters");
-    }
-    if (!std::isfinite(rc.ring_decay) || rc.ring_decay <= 0.0 || rc.ring_decay > 1.0) {
-      throw std::invalid_argument("optim.res.ring_decay must be in (0, 1]");
-    }
-    if (!std::isfinite(rc.ring_geodesic_sigma_fs) || rc.ring_geodesic_sigma_fs < 0.0) {
-      throw std::invalid_argument("optim.res.ring_geodesic_sigma_fs must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.ring_reset_fs_norm) || rc.ring_reset_fs_norm < 0.0) {
-      throw std::invalid_argument("optim.res.ring_reset_fs_norm must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.ring_vram_budget_gib) || rc.ring_vram_budget_gib < 0.0) {
-      throw std::invalid_argument("optim.res.ring_vram_budget_gib must be finite and >= 0");
-    }
-    if (!std::isfinite(rc.envelope_pi_damping_mult) || rc.envelope_pi_damping_mult <= 0.0) {
-      throw std::invalid_argument("optim.res.envelope_pi_damping_mult must be finite and > 0");
-    }
-    if (!std::isfinite(rc.envelope_sigma_damping_mult) || rc.envelope_sigma_damping_mult <= 0.0) {
-      throw std::invalid_argument("optim.res.envelope_sigma_damping_mult must be finite and > 0");
-    }
-    if (!std::isfinite(rc.det_weights_damping_mult) || rc.det_weights_damping_mult <= 0.0) {
-      throw std::invalid_argument("optim.res.det_weights_damping_mult must be finite and > 0");
-    }
-    if (!std::isfinite(rc.lowrank_v_damping_mult) || rc.lowrank_v_damping_mult <= 0.0) {
-      throw std::invalid_argument("optim.res.lowrank_v_damping_mult must be finite and > 0");
-    }
-    if (!std::isfinite(rc.det_weights_wd) || rc.det_weights_wd < 0.0) {
-      throw std::invalid_argument("optim.res.det_weights_wd must be finite and >= 0");
+          "optim.res.adaptive_fs_nc_{min,max} must satisfy min <= max");
     }
     if (optim.optimizer == "res" && rc.ring_slots > 1 && optim.round2.history_len > 0) {
       throw std::invalid_argument(
@@ -1820,796 +1675,1361 @@ std::string ekfac_mode_str(EkfacMode m) {
   return "trace_matched";
 }
 
-void apply_symmetry_subconfig_path(SymmetrySubConfig& sc,
-                                   const std::string& field,
-                                   const std::string& raw_val) {
-  auto as_bool = [&]() { return raw_val == "true" || raw_val == "True" || raw_val == "1"; };
-  auto as_int = [&]() { return std::stoi(raw_val); };
-  auto as_dbl = [&]() { return std::stod(raw_val); };
+enum class FieldKind {
+  Bool,
+  Int,
+  Int64,
+  SizeT,
+  Double,
+  String,
+  OptBool,
+  SpinInBackbone,
+  TargetMj,
+  DampingModeE,
+  EkfacModeE,
+  GramModeE,
+  NystromDiagRegE,
+  WdModeE,
+  TrustMetricE,
+  SolverTypeE,
+  KfacDiagModeE,
+  AlphaModeE,
+  SubsampleModeE,
+  MomentumGainModeE,
+  ResUseGeodesic,
+  GeodesicGuardBool,
+};
 
-  if (field == "enabled") sc.enabled = as_bool();
-  else if (field == "weight") sc.weight = as_dbl();
-  else if (field == "omega_symm_var") sc.omega_symm_var = as_dbl();
-  else if (field == "equalize_residuals") sc.equalize_residuals = as_bool();
-  else if (field == "clip_log_ratio") sc.clip_log_ratio = as_dbl();
-  else if (field == "clip_symm_ratio") sc.clip_symm_ratio = as_dbl();
-  else if (field == "rollback_threshold") sc.rollback_threshold = as_dbl();
-  else if (field == "rollback_interval") sc.rollback_interval = as_int();
-  else if (field == "group") sc.group = raw_val;
-  else if (field == "irrep") sc.irrep = raw_val;
-  else if (field == "spin_flip") sc.spin_flip = as_bool();
-  else if (field == "spin_parity") sc.spin_parity = as_int();
-  else if (field == "primary_axis") sc.primary_axis = raw_val;
-  else if (field == "component") sc.component = as_int();
-  else if (field == "include_inversion") sc.include_inversion = as_bool();
-  else if (field == "use_c3_only") sc.use_c3_only = as_bool();
-  else if (field == "random_so3_weight") sc.random_so3_weight = as_dbl();
-  else if (field == "log_ratio_clip") sc.log_ratio_clip = as_dbl();
-  else if (field == "axis") sc.axis = as_int();
-  else if (field == "target") sc.target = as_dbl();
-  else if (field == "angle") sc.angle = as_dbl();
-  else if (field == "origin.0" || field == "origin_x") sc.origin[0] = as_dbl();
-  else if (field == "origin.1" || field == "origin_y") sc.origin[1] = as_dbl();
-  else if (field == "origin.2" || field == "origin_z") sc.origin[2] = as_dbl();
-  else throw std::invalid_argument("Unknown SymmetrySubConfig key: " + field);
+enum class RangeRule {
+  None,
+  MinIncl,
+  MinExcl,
+  MaxIncl,
+  Closed,
+  HalfOpenLo,
+  HalfOpenHi,
+  Open,
+};
+
+enum class ValidateScope {
+  Always,
+  AdamEkSpring,
+  SecondOrder,
+  Round2Enabled,
+  CoreHoleEnabled,
+  LifecycleEnabled,
+  NodusFormer,
+  FirNodusFormer,
+};
+
+struct FieldDesc {
+  const char* path = "";
+  FieldKind kind = FieldKind::Bool;
+  void* (*mut_ptr)(FermiNetConfig&) = nullptr;
+  const void* (*const_ptr)(const FermiNetConfig&) = nullptr;
+  ValidateScope scope = ValidateScope::Always;
+  RangeRule range = RangeRule::None;
+  double lo = 0.0;
+  double hi = 0.0;
+  bool emit_in_json = true;
+  const char* alias1 = nullptr;
+  const char* alias2 = nullptr;
+  void (*post_set)(FermiNetConfig&, const std::unordered_set<std::string>*) = nullptr;
+};
+
+bool parse_bool_strict(const std::string& raw) {
+  if (raw == "true" || raw == "True" || raw == "TRUE" || raw == "1") return true;
+  if (raw == "false" || raw == "False" || raw == "FALSE" || raw == "0") return false;
+  throw std::invalid_argument("Invalid boolean string: '" + raw + "'");
 }
 
-void write_symmetry_subconfig_json(std::ostringstream& o, const SymmetrySubConfig& sc) {
-  o << "{\"enabled\": " << (sc.enabled ? "true" : "false")
-    << ", \"weight\": " << sc.weight
-    << ", \"omega_symm_var\": " << sc.omega_symm_var
-    << ", \"equalize_residuals\": " << (sc.equalize_residuals ? "true" : "false")
-    << ", \"clip_log_ratio\": " << sc.clip_log_ratio
-    << ", \"clip_symm_ratio\": " << sc.clip_symm_ratio
-    << ", \"rollback_threshold\": " << sc.rollback_threshold
-    << ", \"rollback_interval\": " << sc.rollback_interval
-    << ", \"group\": " << json_escape(sc.group)
-    << ", \"irrep\": " << json_escape(sc.irrep)
-    << ", \"spin_flip\": " << (sc.spin_flip ? "true" : "false")
-    << ", \"spin_parity\": " << sc.spin_parity
-    << ", \"primary_axis\": " << json_escape(sc.primary_axis)
-    << ", \"component\": " << sc.component
-    << ", \"include_inversion\": " << (sc.include_inversion ? "true" : "false")
-    << ", \"use_c3_only\": " << (sc.use_c3_only ? "true" : "false")
-    << ", \"random_so3_weight\": " << sc.random_so3_weight
-    << ", \"log_ratio_clip\": " << sc.log_ratio_clip
-    << ", \"axis\": " << sc.axis
-    << ", \"target\": " << sc.target
-    << ", \"angle\": " << sc.angle
-    << ", \"origin\": [" << sc.origin[0] << ", " << sc.origin[1] << ", " << sc.origin[2] << "]}";
+int parse_int_strict(const std::string& raw) {
+  std::size_t idx = 0;
+  int v = std::stoi(raw, &idx);
+  while (idx < raw.size() && std::isspace(static_cast<unsigned char>(raw[idx]))) ++idx;
+  if (idx != raw.size()) throw std::invalid_argument("Invalid integer value: '" + raw + "'");
+  return v;
 }
 
-void apply_scalar_path(FermiNetConfig& cfg, const std::string& key, const std::string& raw_val) {
-  auto as_bool = [&]() {
-    return raw_val == "true" || raw_val == "True" || raw_val == "1";
-  };
-  auto as_int = [&]() { return std::stoi(raw_val); };
-  auto as_i64 = [&]() { return static_cast<std::int64_t>(std::stoll(raw_val)); };
-  auto as_u64 = [&]() { return static_cast<std::size_t>(std::stoull(raw_val)); };
-  auto as_dbl = [&]() { return std::stod(raw_val); };
-  auto as_dbl_vec = [&]() {
-    std::vector<double> out;
-    std::string cur;
-    for (char ch : raw_val) {
-      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ' || ch == '\t') continue;
-      if (ch == ',') {
-        if (!cur.empty()) {
-          out.push_back(std::stod(cur));
-          cur.clear();
-        }
-      } else {
-        cur.push_back(ch);
-      }
-    }
-    if (!cur.empty()) out.push_back(std::stod(cur));
-    return out;
-  };
+std::int64_t parse_i64_strict(const std::string& raw) {
+  std::size_t idx = 0;
+  auto v = static_cast<std::int64_t>(std::stoll(raw, &idx));
+  while (idx < raw.size() && std::isspace(static_cast<unsigned char>(raw[idx]))) ++idx;
+  if (idx != raw.size()) throw std::invalid_argument("Invalid int64 value: '" + raw + "'");
+  return v;
+}
 
-  if (key == "batch_size") cfg.batch_size = as_u64();
-  else if (key == "use_x64") cfg.use_x64 = as_bool();
-  else if (key == "config_module") cfg.config_module = raw_val;
-  // System:
-  else if (key == "system.ndim") cfg.system.ndim = as_int();
-  else if (key == "system.parity") cfg.system.parity = as_int();
-  else if (key == "system.charge") cfg.system.charge = as_int();
-  else if (key == "system.spin") cfg.system.spin = as_int();
-  else if (key == "system.units") cfg.system.units = raw_val;
-  else if (key == "system.states") cfg.system.states = as_int();
-  else if (key == "system.ecp") cfg.system.ecp = raw_val;
-  else if (key == "system.ecp_quadrature_id") cfg.system.ecp_quadrature_id = raw_val;
-  else if (key == "system.relativistic.hamiltonian") cfg.system.relativistic.hamiltonian = raw_val;
-  else if (key == "system.relativistic.speed_of_light") cfg.system.relativistic.speed_of_light = as_dbl();
-  else if (key == "system.relativistic.zora_potential") cfg.system.relativistic.zora_potential = raw_val;
-  else if (key == "system.relativistic.spin_orbit") cfg.system.relativistic.spin_orbit = as_bool();
-  else if (key == "system.relativistic.nuclear_singularity") cfg.system.relativistic.nuclear_singularity = as_bool();
-  else if (key == "system.relativistic.singularity_radius") cfg.system.relativistic.singularity_radius = as_dbl();
-  else if (key == "system.relativistic.spin_representation") cfg.system.relativistic.spin_representation = raw_val;
-  else if (key == "system.relativistic.spin_backbone_max_electrons") cfg.system.relativistic.spin_backbone_max_electrons = as_int();
-  else if (key == "system.relativistic.so_adapted_orbitals") cfg.system.relativistic.so_adapted_orbitals = as_bool();
-  else if (key == "system.relativistic.thomson_cusp") cfg.system.relativistic.thomson_cusp = as_bool();
-  else if (key == "system.relativistic.marginal_spin_max_electrons") cfg.system.relativistic.marginal_spin_max_electrons = as_int();
-  else if (key == "system.relativistic.so_screening") cfg.system.relativistic.so_screening = raw_val;
-  else if (key == "system.relativistic.has_target_mj") cfg.system.relativistic.has_target_mj = as_bool();
-  else if (key == "system.relativistic.target_mj") {
-    if (raw_val == "none" || raw_val == "None" || raw_val == "null" || raw_val.empty()) {
-      cfg.system.relativistic.has_target_mj = false;
-      cfg.system.relativistic.target_mj = 0.0;
-    } else {
-      cfg.system.relativistic.has_target_mj = true;
-      cfg.system.relativistic.target_mj = as_dbl();
+std::size_t parse_u64_strict(const std::string& raw) {
+  for (char c : raw) {
+    if (c == '-') throw std::invalid_argument("Invalid unsigned integer value: '" + raw + "'");
+  }
+  std::size_t idx = 0;
+  auto v = static_cast<std::size_t>(std::stoull(raw, &idx));
+  while (idx < raw.size() && std::isspace(static_cast<unsigned char>(raw[idx]))) ++idx;
+  if (idx != raw.size()) throw std::invalid_argument("Invalid size_t value: '" + raw + "'");
+  return v;
+}
+
+double parse_dbl_strict(const std::string& raw) {
+  std::size_t idx = 0;
+  double v = std::stod(raw, &idx);
+  while (idx < raw.size() && std::isspace(static_cast<unsigned char>(raw[idx]))) ++idx;
+  if (idx != raw.size()) throw std::invalid_argument("Invalid floating-point value: '" + raw + "'");
+  return v;
+}
+
+std::string to_lower_ascii(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return s;
+}
+
+SubsampleMode parse_subsample_mode(const std::string& s) {
+  const std::string m = to_lower_ascii(s);
+  if (m == "jittered_stratified" || m == "stratified") return SubsampleMode::JitteredStratified;
+  if (m == "contiguous" || m == "rotating") return SubsampleMode::Contiguous;
+  throw std::invalid_argument("Unknown subsample_mode: " + s);
+}
+
+const char* subsample_mode_str(SubsampleMode m) {
+  switch (m) {
+    case SubsampleMode::JitteredStratified: return "jittered_stratified";
+    case SubsampleMode::Contiguous: return "contiguous";
+  }
+  return "jittered_stratified";
+}
+
+MomentumGainMode parse_momentum_gain_mode(const std::string& s) {
+  const std::string m = to_lower_ascii(s);
+  if (m == "unit_ema" || m == "unitema") return MomentumGainMode::UnitEma;
+  if (m == "calibrated") return MomentumGainMode::Calibrated;
+  if (m == "ema") return MomentumGainMode::Ema;
+  throw std::invalid_argument("Unknown momentum_gain_mode: " + s);
+}
+
+const char* momentum_gain_mode_str(MomentumGainMode m) {
+  switch (m) {
+    case MomentumGainMode::Calibrated: return "calibrated";
+    case MomentumGainMode::Ema: return "ema";
+    case MomentumGainMode::UnitEma: return "unit_ema";
+  }
+  return "unit_ema";
+}
+
+TrustRegionMetric parse_trust_metric(const std::string& s) {
+  const std::string m = to_lower_ascii(s);
+  if (m == "none") return TrustRegionMetric::None;
+  if (m == "fubini_study") return TrustRegionMetric::FubiniStudy;
+  if (m == "damped_fubini_study") return TrustRegionMetric::DampedFubiniStudy;
+  if (m == "fubini_study_pure") return TrustRegionMetric::FubiniStudyPure;
+  if (m == "precond") return TrustRegionMetric::Precond;
+  if (m == "euclidean") return TrustRegionMetric::Euclidean;
+  if (m == "feff") return TrustRegionMetric::Feff;
+  if (m == "hybrid_kl") return TrustRegionMetric::HybridKl;
+  if (m == "subspace_kl") return TrustRegionMetric::SubspaceKl;
+  if (m == "ekfac_kl") return TrustRegionMetric::EkfacKl;
+  throw std::invalid_argument("Unknown trust_region_metric: " + s);
+}
+
+const char* trust_metric_str(TrustRegionMetric m) {
+  switch (m) {
+    case TrustRegionMetric::None: return "none";
+    case TrustRegionMetric::FubiniStudy: return "fubini_study";
+    case TrustRegionMetric::DampedFubiniStudy: return "damped_fubini_study";
+    case TrustRegionMetric::FubiniStudyPure: return "fubini_study_pure";
+    case TrustRegionMetric::Precond: return "precond";
+    case TrustRegionMetric::Euclidean: return "euclidean";
+    case TrustRegionMetric::Feff: return "feff";
+    case TrustRegionMetric::HybridKl: return "hybrid_kl";
+    case TrustRegionMetric::SubspaceKl: return "subspace_kl";
+    case TrustRegionMetric::EkfacKl: return "ekfac_kl";
+  }
+  return "hybrid_kl";
+}
+
+SolverType parse_solver_type(const std::string& s) {
+  const std::string m = to_lower_ascii(s);
+  if (m == "cholesky") return SolverType::Cholesky;
+  if (m == "eigh") return SolverType::Eigh;
+  throw std::invalid_argument("Unknown solver: " + s);
+}
+
+const char* solver_type_str(SolverType m) {
+  switch (m) {
+    case SolverType::Cholesky: return "cholesky";
+    case SolverType::Eigh: return "eigh";
+  }
+  return "cholesky";
+}
+
+KfacGenericDiagMode parse_kfac_diag_mode(const std::string& s) {
+  const std::string m = to_lower_ascii(s);
+  if (m == "per_walker_exact") return KfacGenericDiagMode::PerWalkerExact;
+  if (m == "kfac_jax_naive") return KfacGenericDiagMode::KfacJaxNaive;
+  throw std::invalid_argument("Unknown generic_diag_mode: " + s);
+}
+
+const char* kfac_diag_mode_str(KfacGenericDiagMode m) {
+  switch (m) {
+    case KfacGenericDiagMode::PerWalkerExact: return "per_walker_exact";
+    case KfacGenericDiagMode::KfacJaxNaive: return "kfac_jax_naive";
+  }
+  return "per_walker_exact";
+}
+
+AlphaScheduleMode parse_alpha_mode(const std::string& s) {
+  const std::string m = to_lower_ascii(s);
+  if (m == "fixed") return AlphaScheduleMode::Fixed;
+  if (m == "decay") return AlphaScheduleMode::Decay;
+  if (m == "cosine") return AlphaScheduleMode::Cosine;
+  throw std::invalid_argument("Unknown alpha_mode: " + s);
+}
+
+const char* alpha_mode_str(AlphaScheduleMode m) {
+  switch (m) {
+    case AlphaScheduleMode::Fixed: return "fixed";
+    case AlphaScheduleMode::Decay: return "decay";
+    case AlphaScheduleMode::Cosine: return "cosine";
+  }
+  return "fixed";
+}
+
+NystromDiagReg parse_nystrom_diag_reg(const std::string& s) {
+  const std::string m = to_lower_ascii(s);
+  if (m == "tail_mean") return NystromDiagReg::TailMean;
+  if (m == "woodbury") return NystromDiagReg::Woodbury;
+  if (m == "projected") return NystromDiagReg::Projected;
+  throw std::invalid_argument("Unknown nystrom_diagonal_reg: " + s);
+}
+
+const char* nystrom_diag_reg_str(NystromDiagReg m) {
+  switch (m) {
+    case NystromDiagReg::TailMean: return "tail_mean";
+    case NystromDiagReg::Woodbury: return "woodbury";
+    case NystromDiagReg::Projected: return "projected";
+  }
+  return "tail_mean";
+}
+
+template <typename T>
+struct KindOf;
+template <> struct KindOf<bool> { static constexpr FieldKind value = FieldKind::Bool; };
+template <> struct KindOf<int> { static constexpr FieldKind value = FieldKind::Int; };
+template <> struct KindOf<std::int64_t> { static constexpr FieldKind value = FieldKind::Int64; };
+template <> struct KindOf<std::size_t> { static constexpr FieldKind value = FieldKind::SizeT; };
+template <> struct KindOf<double> { static constexpr FieldKind value = FieldKind::Double; };
+template <> struct KindOf<std::string> { static constexpr FieldKind value = FieldKind::String; };
+template <> struct KindOf<std::optional<bool>> { static constexpr FieldKind value = FieldKind::OptBool; };
+template <> struct KindOf<DampingMode> { static constexpr FieldKind value = FieldKind::DampingModeE; };
+template <> struct KindOf<EkfacMode> { static constexpr FieldKind value = FieldKind::EkfacModeE; };
+template <> struct KindOf<GramMode> { static constexpr FieldKind value = FieldKind::GramModeE; };
+template <> struct KindOf<NystromDiagReg> { static constexpr FieldKind value = FieldKind::NystromDiagRegE; };
+template <> struct KindOf<WeightDecayMode> { static constexpr FieldKind value = FieldKind::WdModeE; };
+template <> struct KindOf<TrustRegionMetric> { static constexpr FieldKind value = FieldKind::TrustMetricE; };
+template <> struct KindOf<SolverType> { static constexpr FieldKind value = FieldKind::SolverTypeE; };
+template <> struct KindOf<KfacGenericDiagMode> { static constexpr FieldKind value = FieldKind::KfacDiagModeE; };
+template <> struct KindOf<AlphaScheduleMode> { static constexpr FieldKind value = FieldKind::AlphaModeE; };
+template <> struct KindOf<SubsampleMode> { static constexpr FieldKind value = FieldKind::SubsampleModeE; };
+template <> struct KindOf<MomentumGainMode> { static constexpr FieldKind value = FieldKind::MomentumGainModeE; };
+
+#define FD_ENTRY_BASE(path_str, member) \
+  FieldDesc{ \
+      path_str, \
+      KindOf<std::decay_t<decltype(std::declval<FermiNetConfig&>().member)>>::value, \
+      +[](FermiNetConfig& c) -> void* { return &(c.member); }, \
+      +[](const FermiNetConfig& c) -> const void* { return &(c.member); }}
+
+#define FD_ENTRY_EX(path_str, member, ...) \
+  FieldDesc{ \
+      path_str, \
+      KindOf<std::decay_t<decltype(std::declval<FermiNetConfig&>().member)>>::value, \
+      +[](FermiNetConfig& c) -> void* { return &(c.member); }, \
+      +[](const FermiNetConfig& c) -> const void* { return &(c.member); }, \
+      __VA_ARGS__}
+
+#define FD_SELECT(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, NAME, ...) NAME
+#define FD_ENTRY(...) \
+  FD_SELECT(__VA_ARGS__, FD_ENTRY_EX, FD_ENTRY_EX, FD_ENTRY_EX, FD_ENTRY_EX, \
+            FD_ENTRY_EX, FD_ENTRY_EX, FD_ENTRY_EX, FD_ENTRY_EX, FD_ENTRY_BASE, _)(__VA_ARGS__)
+
+#define FD_CUSTOM_BASE(path_str, kind_val, member) \
+  FieldDesc{ \
+      path_str, \
+      kind_val, \
+      +[](FermiNetConfig& c) -> void* { return &(c.member); }, \
+      +[](const FermiNetConfig& c) -> const void* { return &(c.member); }}
+
+#define FD_CUSTOM_EX(path_str, kind_val, member, ...) \
+  FieldDesc{ \
+      path_str, \
+      kind_val, \
+      +[](FermiNetConfig& c) -> void* { return &(c.member); }, \
+      +[](const FermiNetConfig& c) -> const void* { return &(c.member); }, \
+      __VA_ARGS__}
+
+#define FD_CUSTOM(...) \
+  FD_SELECT(__VA_ARGS__, FD_CUSTOM_EX, FD_CUSTOM_EX, FD_CUSTOM_EX, FD_CUSTOM_EX, \
+            FD_CUSTOM_EX, FD_CUSTOM_EX, FD_CUSTOM_EX, FD_CUSTOM_BASE, _, _)(__VA_ARGS__)
+
+#define FD_SYM_BLOCK(pfx, member) \
+  FD_ENTRY(pfx ".enabled", member.enabled), \
+  FD_ENTRY(pfx ".weight", member.weight), \
+  FD_ENTRY(pfx ".omega_symm_var", member.omega_symm_var), \
+  FD_ENTRY(pfx ".equalize_residuals", member.equalize_residuals), \
+  FD_ENTRY(pfx ".clip_log_ratio", member.clip_log_ratio), \
+  FD_ENTRY(pfx ".clip_symm_ratio", member.clip_symm_ratio), \
+  FD_ENTRY(pfx ".rollback_threshold", member.rollback_threshold), \
+  FD_ENTRY(pfx ".rollback_interval", member.rollback_interval), \
+  FD_ENTRY(pfx ".group", member.group), \
+  FD_ENTRY(pfx ".irrep", member.irrep), \
+  FD_ENTRY(pfx ".spin_flip", member.spin_flip), \
+  FD_ENTRY(pfx ".spin_parity", member.spin_parity), \
+  FD_ENTRY(pfx ".primary_axis", member.primary_axis), \
+  FD_ENTRY(pfx ".component", member.component), \
+  FD_ENTRY(pfx ".include_inversion", member.include_inversion), \
+  FD_ENTRY(pfx ".use_c3_only", member.use_c3_only), \
+  FD_ENTRY(pfx ".random_so3_weight", member.random_so3_weight), \
+  FD_ENTRY(pfx ".log_ratio_clip", member.log_ratio_clip), \
+  FD_ENTRY(pfx ".axis", member.axis), \
+  FD_ENTRY(pfx ".target", member.target), \
+  FD_ENTRY(pfx ".angle", member.angle), \
+  FD_ENTRY(pfx ".origin.0", member.origin[0], ValidateScope::Always, RangeRule::None, 0.0, 0.0, false, pfx ".origin_x"), \
+  FD_ENTRY(pfx ".origin.1", member.origin[1], ValidateScope::Always, RangeRule::None, 0.0, 0.0, false, pfx ".origin_y"), \
+  FD_ENTRY(pfx ".origin.2", member.origin[2], ValidateScope::Always, RangeRule::None, 0.0, 0.0, false, pfx ".origin_z")
+
+#define FD_EKSPRING_COMMON(pfx, member) \
+  FD_ENTRY(pfx ".lr.rate", member.lr.rate), \
+  FD_ENTRY(pfx ".lr.decay", member.lr.decay), \
+  FD_ENTRY(pfx ".lr.delay", member.lr.delay), \
+  FD_ENTRY(pfx ".step_scale", member.step_scale), \
+  FD_ENTRY(pfx ".lr_damping_coscale", member.lr_damping_coscale, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".damping_noise_floor_scale", member.damping_noise_floor_scale, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".subsample_mode", member.subsample_mode), \
+  FD_ENTRY(pfx ".alpha", member.alpha.alpha, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0), \
+  FD_ENTRY(pfx ".alpha_mode", member.alpha.mode), \
+  FD_ENTRY(pfx ".alpha_min", member.alpha.alpha_min), \
+  FD_ENTRY(pfx ".alpha_decay", member.alpha.alpha_decay), \
+  FD_ENTRY(pfx ".alpha_delay", member.alpha.alpha_delay), \
+  FD_ENTRY(pfx ".momentum", member.momentum.mu), \
+  FD_ENTRY(pfx ".momentum_init", member.momentum.mu_init), \
+  FD_ENTRY(pfx ".momentum_warmup", member.momentum.warmup_steps), \
+  FD_ENTRY(pfx ".momentum_gain_mode", member.momentum_gain_mode), \
+  FD_ENTRY(pfx ".damping", member.damping.damping, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".min_damping", member.damping.damping_min, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".max_damping", member.damping.damping_max, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".damping_mode", member.damping.mode), \
+  FD_ENTRY(pfx ".damping_decay", member.damping.damping_decay, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".damping_delay", member.damping.damping_delay, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".spectral_scale", member.damping.spectral_scale), \
+  FD_ENTRY(pfx ".var_ema_decay", member.damping.var_ema_decay), \
+  FD_ENTRY(pfx ".l2_reg", member.l2_reg), \
+  FD_ENTRY(pfx ".cov_ema_decay", member.cov_ema_decay, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0), \
+  FD_ENTRY(pfx ".cov_update_every", member.cov_update_every, ValidateScope::Always, RangeRule::MinIncl, 1.0), \
+  FD_ENTRY(pfx ".eig_update_every", member.eig_update_every, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".cov_warmup_steps", member.cov_warmup_steps, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".use_ekfac", member.use_ekfac), \
+  FD_ENTRY(pfx ".ekfac_mode", member.ekfac_mode), \
+  FD_ENTRY(pfx ".centered_shrink_tau", member.centered_shrink_tau, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0), \
+  FD_ENTRY(pfx ".center_diag", member.center_diag), \
+  FD_ENTRY(pfx ".use_pi_damping", member.use_pi_damping), \
+  FD_ENTRY(pfx ".ekfac_ema_decay", member.ekfac_ema_decay, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0), \
+  FD_ENTRY(pfx ".diag_raw_ekfac", member.diag_raw_ekfac), \
+  FD_ENTRY(pfx ".envelope_pi_damping_mult", member.envelope_pi_damping_mult, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".envelope_sigma_damping_mult", member.envelope_sigma_damping_mult, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".det_weights_damping_mult", member.det_weights_damping_mult, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".lowrank_v_damping_mult", member.lowrank_v_damping_mult, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".det_weights_wd", member.det_weights_wd, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".norm_constraint", member.norm_anneal.nc_init), \
+  FD_ENTRY(pfx ".norm_constraint_min", member.norm_anneal.nc_min), \
+  FD_ENTRY(pfx ".norm_constraint_anneal_steps", member.norm_anneal.anneal_steps, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, pfx ".norm_anneal_steps"), \
+  FD_ENTRY(pfx ".trust_region_mode", member.trust_region_mode), \
+  FD_ENTRY(pfx ".use_oos_trust_region", member.use_oos_trust_region), \
+  FD_ENTRY(pfx ".oos_subsample_size", member.oos_subsample_size), \
+  FD_ENTRY(pfx ".oos_fs_scale", member.oos_fs_scale, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".constrain_momentum", member.constrain_momentum), \
+  FD_ENTRY(pfx ".anti_windup_factor", member.anti_windup_factor), \
+  FD_ENTRY(pfx ".disjoint_grad", member.disjoint_grad), \
+  FD_ENTRY(pfx ".solver", member.solver), \
+  FD_ENTRY(pfx ".mean_score_weight", member.mean_score_weight), \
+  FD_ENTRY(pfx ".clip_local_energy", member.clip_local_energy), \
+  FD_ENTRY(pfx ".clip_from_median", member.clip_from_median), \
+  FD_ENTRY(pfx ".center_at_clipped_energy", member.center_at_clipped_energy), \
+  FD_ENTRY(pfx ".weight_decay", member.weight_decay), \
+  FD_ENTRY(pfx ".weight_decay_mode", member.weight_decay_mode), \
+  FD_ENTRY(pfx ".geodesic_max_ratio", member.geodesic_max_ratio, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".geodesic_warmup_steps", member.geodesic_warmup_steps, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".geodesic_full_batch_vjp", member.geodesic_full_batch_vjp), \
+  FD_ENTRY(pfx ".geodesic_vjp_batch_size", member.geodesic_vjp_batch_size), \
+  FD_ENTRY(pfx ".geodesic_self_curvature", member.geodesic_self_curvature), \
+  FD_ENTRY(pfx ".geodesic_compare_tangent", member.geodesic_compare_tangent), \
+  FD_ENTRY(pfx ".geodesic_min_fs_norm", member.geodesic_min_fs_norm, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".geodesic_clip_mad", member.geodesic_clip_mad, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".geodesic_damping", member.geodesic_damping, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".geodesic_oos_guard", member.geodesic_oos_guard), \
+  FD_CUSTOM(pfx ".geodesic_guard", FieldKind::GeodesicGuardBool, member.geodesic_guard, ValidateScope::Always, RangeRule::None, 0.0, 0.0, false), \
+  FD_ENTRY(pfx ".geodesic_guard_min_ess", member.geodesic_guard.min_ess), \
+  FD_ENTRY(pfx ".geodesic_guard_max_defect", member.geodesic_guard.max_defect), \
+  FD_ENTRY(pfx ".adaptive_fs_tr", member.adaptive_fs_tr), \
+  FD_ENTRY(pfx ".adaptive_fs_nc_min", member.adaptive_fs_nc_min, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".adaptive_fs_nc_max", member.adaptive_fs_nc_max, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".adaptive_fs_target_defect", member.adaptive_fs_target_defect, ValidateScope::Always, RangeRule::MinExcl, 0.0), \
+  FD_ENTRY(pfx ".adaptive_fs_min_ess", member.adaptive_fs_min_ess, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0), \
+  FD_ENTRY(pfx ".adaptive_fs_grow", member.adaptive_fs_grow, ValidateScope::Always, RangeRule::MinIncl, 1.0), \
+  FD_ENTRY(pfx ".adaptive_fs_shrink", member.adaptive_fs_shrink, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0), \
+  FD_ENTRY(pfx ".ring_decay", member.ring_decay, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0), \
+  FD_ENTRY(pfx ".ring_geodesic_sigma_fs", member.ring_geodesic_sigma_fs, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".ring_reset_fs_norm", member.ring_reset_fs_norm, ValidateScope::Always, RangeRule::MinIncl, 0.0), \
+  FD_ENTRY(pfx ".ring_vram_budget_gib", member.ring_vram_budget_gib, ValidateScope::Always, RangeRule::MinIncl, 0.0)
+
+const std::vector<FieldDesc>& field_table() {
+  static const std::vector<FieldDesc> kFields = []() {
+    std::vector<FieldDesc> f = {
+        FD_ENTRY("batch_size", batch_size, ValidateScope::Always, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("use_x64", use_x64),
+        FD_ENTRY("config_module", config_module),
+
+        FD_ENTRY("system.ndim", system.ndim),
+        FD_ENTRY("system.parity", system.parity),
+        FD_ENTRY("system.charge", system.charge),
+        FD_ENTRY("system.spin", system.spin),
+        FD_ENTRY("system.units", system.units),
+        FD_ENTRY("system.states", system.states),
+        FD_ENTRY("system.ecp", system.ecp),
+        FD_ENTRY("system.ecp_quadrature_id", system.ecp_quadrature_id),
+        FD_ENTRY("system.make_local_energy_fn", system.make_local_energy_fn),
+        FD_ENTRY("system.gen_ecp.enabled", system.gen_ecp.enabled),
+        FD_ENTRY("system.gen_ecp.path", system.gen_ecp.path),
+        FD_ENTRY("system.gen_ecp.up_to_l", system.gen_ecp.up_to_l),
+        FD_ENTRY("system.gen_ecp.quadrature_id", system.gen_ecp.quadrature_id),
+        FD_ENTRY("system.pseudo_hamiltonian.enabled", system.pseudo_hamiltonian.enabled),
+        FD_ENTRY("system.pseudo_hamiltonian.path", system.pseudo_hamiltonian.path),
+        FD_ENTRY("system.relativistic.hamiltonian", system.relativistic.hamiltonian),
+        FD_ENTRY("system.relativistic.speed_of_light", system.relativistic.speed_of_light),
+        FD_ENTRY("system.relativistic.zora_potential", system.relativistic.zora_potential),
+        FD_ENTRY("system.relativistic.spin_orbit", system.relativistic.spin_orbit),
+        FD_ENTRY("system.relativistic.nuclear_singularity", system.relativistic.nuclear_singularity),
+        FD_ENTRY("system.relativistic.singularity_radius", system.relativistic.singularity_radius),
+        FD_ENTRY("system.relativistic.spin_representation", system.relativistic.spin_representation),
+        FD_ENTRY("system.relativistic.spin_backbone_max_electrons", system.relativistic.spin_backbone_max_electrons),
+        FD_ENTRY("system.relativistic.so_adapted_orbitals", system.relativistic.so_adapted_orbitals),
+        FD_ENTRY("system.relativistic.thomson_cusp", system.relativistic.thomson_cusp),
+        FD_ENTRY("system.relativistic.marginal_spin_max_electrons", system.relativistic.marginal_spin_max_electrons),
+        FD_ENTRY("system.relativistic.so_screening", system.relativistic.so_screening),
+        FD_ENTRY("system.relativistic.has_target_mj", system.relativistic.has_target_mj),
+        FD_CUSTOM("system.relativistic.target_mj", FieldKind::TargetMj, system.relativistic),
+        FD_ENTRY("system.relativistic.mj_projection_order", system.relativistic.mj_projection_order),
+        FD_ENTRY("system.relativistic.so_ecp_quad_points", system.relativistic.so_ecp_quad_points),
+        FD_ENTRY("system.relativistic.so_ecp", system.relativistic.so_ecp),
+        FD_ENTRY("system.relativistic.j0_projection", system.relativistic.j0_projection),
+
+        FD_ENTRY("mcmc.burn_in", mcmc.burn_in),
+        FD_ENTRY("mcmc.restore_burn_in", mcmc.restore_burn_in),
+        FD_ENTRY("mcmc.steps", mcmc.steps),
+        FD_ENTRY("mcmc.init_width", mcmc.init_width),
+        FD_ENTRY("mcmc.move_width", mcmc.move_width),
+        FD_ENTRY("mcmc.adapt_frequency", mcmc.adapt_frequency),
+        FD_ENTRY("mcmc.use_hmc", mcmc.use_hmc),
+        FD_ENTRY("mcmc.num_leapfrog_steps", mcmc.num_leapfrog_steps),
+        FD_ENTRY("mcmc.blocks", mcmc.blocks),
+        FD_ENTRY("mcmc.scale_by_nuclear_distance", mcmc.scale_by_nuclear_distance),
+        FD_ENTRY("mcmc.kernel", mcmc.kernel),
+        FD_ENTRY("mcmc.adapt_mode", mcmc.adapt_mode),
+        FD_ENTRY("mcmc.target_acceptance", mcmc.target_acceptance),
+        FD_ENTRY("mcmc.scale_mode", mcmc.scale_mode),
+        FD_ENTRY("mcmc.core_scale", mcmc.core_scale),
+        FD_ENTRY("mcmc.drift_damping", mcmc.drift_damping),
+        FD_ENTRY("mcmc.max_drift_norm", mcmc.max_drift_norm, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, "mcmc.unr_max_global_drift_norm"),
+        FD_ENTRY("mcmc.momentum_persistence", mcmc.momentum_persistence, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, "mcmc.unr_momentum_persistence"),
+        FD_ENTRY("mcmc.metric_drift", mcmc.metric_drift, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, "mcmc.unr_metric_drift"),
+        FD_ENTRY("mcmc.single_electron_steps", mcmc.single_electron_steps),
+        FD_ENTRY("mcmc.mtm_trials", mcmc.mtm_trials),
+        FD_ENTRY("mcmc.spin_sampling", mcmc.spin_sampling),
+        FD_ENTRY("mcmc.spin_flips", mcmc.spin_flips),
+        FD_ENTRY("smc.enabled", smc.enabled),
+        FD_ENTRY("smc.ess_threshold", smc.ess_threshold),
+        FD_ENTRY("smc.resampling", smc.resampling),
+        FD_ENTRY("smc.log_weight_clip", smc.log_weight_clip),
+        FD_ENTRY("smc.adaptive_steps", smc.adaptive_steps),
+        FD_ENTRY("smc.min_steps", smc.min_steps),
+        FD_ENTRY("smc.max_steps", smc.max_steps),
+
+        FD_ENTRY("network.network_type", network.network_type),
+        FD_ENTRY("network.complex", network.complex_output),
+        FD_ENTRY("network.spinor", network.spinor),
+        FD_ENTRY("network.determinants", network.determinants),
+        FD_ENTRY("network.full_det", network.full_det),
+        FD_ENTRY("network.bias_orbitals", network.bias_orbitals),
+        FD_ENTRY("network.rescale_inputs", network.rescale_inputs, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, nullptr, nullptr,
+                 +[](FermiNetConfig& c, const std::unordered_set<std::string>* expl) {
+                   if (!expl || !expl->count("network.lapnet.rescale_inputs")) {
+                     c.network.lapnet.rescale_inputs = c.network.rescale_inputs;
+                   }
+                 }),
+        FD_ENTRY("network.zora_features", network.zora_features),
+        FD_ENTRY("network.jastrow", network.jastrow),
+        FD_ENTRY("network.envelope", network.envelope),
+        FD_ENTRY("network.make_feature_layer_fn", network.make_feature_layer_fn, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, nullptr, nullptr,
+                 +[](FermiNetConfig& c, const std::unordered_set<std::string>* expl) {
+                   if (c.network.make_feature_layer_fn == "ferminet.relativistic.make_zora_features" &&
+                       (!expl || !expl->count("network.zora_features"))) {
+                     c.network.zora_features = true;
+                   }
+                 }),
+        FD_ENTRY("network.make_envelope_fn", network.make_envelope_fn),
+        FD_ENTRY("network.ferminet.use_last_layer", network.ferminet.use_last_layer),
+        FD_ENTRY("network.ferminet.separate_spin_channels", network.ferminet.separate_spin_channels),
+        FD_ENTRY("network.ferminet.nuclear_embedding_dim", network.ferminet.nuclear_embedding_dim),
+        FD_ENTRY("network.lapnet.num_layers", network.lapnet.num_layers),
+        FD_ENTRY("network.lapnet.num_heads", network.lapnet.num_heads),
+        FD_ENTRY("network.lapnet.heads_dim", network.lapnet.heads_dim),
+        FD_ENTRY("network.lapnet.num_local_updates", network.lapnet.num_local_updates),
+        FD_ENTRY("network.lapnet.use_layer_norm", network.lapnet.use_layer_norm),
+        FD_ENTRY("network.lapnet.use_input_bias", network.lapnet.use_input_bias),
+        FD_ENTRY("network.lapnet.use_backbone_bias", network.lapnet.use_backbone_bias),
+        FD_ENTRY("network.lapnet.rescale_inputs", network.lapnet.rescale_inputs),
+        FD_ENTRY("network.lapnet.abs_isotropic", network.lapnet.abs_isotropic),
+        FD_ENTRY("network.lapnet.jastrow_alpha_init", network.lapnet.jastrow_alpha_init),
+        FD_ENTRY("network.psiformer.num_layers", network.psiformer.num_layers),
+        FD_ENTRY("network.psiformer.num_heads", network.psiformer.num_heads),
+        FD_ENTRY("network.psiformer.heads_dim", network.psiformer.heads_dim),
+        FD_ENTRY("network.psiformer.use_layer_norm", network.psiformer.use_layer_norm),
+        FD_ENTRY("network.psiformer.norm_type", network.psiformer.norm_type),
+        FD_ENTRY("network.psiformer.norm_position", network.psiformer.norm_position),
+        FD_ENTRY("network.psiformer.final_norm", network.psiformer.final_norm),
+        FD_ENTRY("network.psiformer.mlp_linear_out", network.psiformer.mlp_linear_out),
+        FD_ENTRY("network.psiformer.residual_init_scale", network.psiformer.residual_init_scale),
+        FD_CUSTOM("network.psiformer.spin_in_backbone", FieldKind::SpinInBackbone, network.psiformer.spin_in_backbone),
+        FD_ENTRY("network.nodusformer.num_layers", network.nodusformer.num_layers, ValidateScope::NodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.nodusformer.embed_dim", network.nodusformer.embed_dim, ValidateScope::NodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.nodusformer.num_heads", network.nodusformer.num_heads, ValidateScope::NodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.nodusformer.heads_dim", network.nodusformer.heads_dim, ValidateScope::NodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.nodusformer.qk_dim", network.nodusformer.qk_dim, ValidateScope::NodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.nodusformer.use_layer_norm", network.nodusformer.use_layer_norm),
+        FD_ENTRY("network.nodusformer.lowrank_rank", network.nodusformer.lowrank_rank, ValidateScope::NodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.nodusformer.use_neural_pair_jastrow", network.nodusformer.use_neural_pair_jastrow),
+        FD_ENTRY("network.nodusformer.pair_jastrow_ctx_dim", network.nodusformer.pair_jastrow_ctx_dim),
+        FD_ENTRY("network.nodusformer.pair_jastrow_hidden_dim", network.nodusformer.pair_jastrow_hidden_dim),
+        FD_ENTRY("network.nodusformer.pair_jastrow_scale", network.nodusformer.pair_jastrow_scale),
+        FD_ENTRY("network.nodusformer.pair_jastrow_r0", network.nodusformer.pair_jastrow_r0, ValidateScope::NodusFormer, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("network.nodusformer.pair_jastrow_cutoff", network.nodusformer.pair_jastrow_cutoff, ValidateScope::NodusFormer, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("network.nodusformer.attn_mode", network.nodusformer.attn_mode, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, nullptr, nullptr,
+                 +[](FermiNetConfig& c, const std::unordered_set<std::string>*) { c.network.nodusformer.attn_mode = to_lower_ascii(c.network.nodusformer.attn_mode); }),
+        FD_ENTRY("network.nodusformer.use_attn_out_proj", network.nodusformer.use_attn_out_proj),
+        FD_ENTRY("network.nodusformer.use_det_weights", network.nodusformer.use_det_weights),
+        FD_ENTRY("network.nodusformer.envelope_sigma_min", network.nodusformer.envelope_sigma_min, ValidateScope::NodusFormer, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("network.nodusformer.pair_rbf_profile", network.nodusformer.pair_rbf_profile, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, nullptr, nullptr,
+                 +[](FermiNetConfig& c, const std::unordered_set<std::string>*) { c.network.nodusformer.pair_rbf_profile = to_lower_ascii(c.network.nodusformer.pair_rbf_profile); }),
+        FD_ENTRY("network.nodusformer.use_l0_residual", network.nodusformer.use_l0_residual),
+        FD_ENTRY("network.nodusformer.use_mb_jastrow", network.nodusformer.use_mb_jastrow),
+        FD_ENTRY("network.nodusformer.mb_jastrow_hidden_dim", network.nodusformer.mb_jastrow_hidden_dim, ValidateScope::NodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.nodusformer.use_en_jastrow", network.nodusformer.use_en_jastrow),
+        FD_ENTRY("network.nodusformer.en_jastrow_init_cusp_frac", network.nodusformer.en_jastrow_init_cusp_frac, ValidateScope::NodusFormer, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("network.nodusformer.normalize_envelope_pi", network.nodusformer.normalize_envelope_pi),
+        FD_ENTRY("network.nodusformer.normalize_lowrank_heads", network.nodusformer.normalize_lowrank_heads),
+        FD_ENTRY("network.nodusformer.zora_envelope_init", network.nodusformer.zora_envelope_init),
+        FD_ENTRY("network.nodusformer.lowrank_v_kfac_kronecker", network.nodusformer.lowrank_v_kfac_kronecker),
+        FD_ENTRY("network.fir_nodusformer.num_layers", network.fir_nodusformer.num_layers, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.fir_nodusformer.embed_dim", network.fir_nodusformer.embed_dim, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.fir_nodusformer.num_heads", network.fir_nodusformer.num_heads, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.fir_nodusformer.heads_dim", network.fir_nodusformer.heads_dim, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.fir_nodusformer.qk_dim", network.fir_nodusformer.qk_dim, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.fir_nodusformer.use_layer_norm", network.fir_nodusformer.use_layer_norm),
+        FD_ENTRY("network.fir_nodusformer.lowrank_rank", network.fir_nodusformer.lowrank_rank, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("network.fir_nodusformer.use_neural_pair_jastrow", network.fir_nodusformer.use_neural_pair_jastrow),
+        FD_ENTRY("network.fir_nodusformer.pair_jastrow_ctx_dim", network.fir_nodusformer.pair_jastrow_ctx_dim),
+        FD_ENTRY("network.fir_nodusformer.pair_jastrow_hidden_dim", network.fir_nodusformer.pair_jastrow_hidden_dim),
+        FD_ENTRY("network.fir_nodusformer.pair_jastrow_scale", network.fir_nodusformer.pair_jastrow_scale),
+        FD_ENTRY("network.fir_nodusformer.pair_jastrow_r0", network.fir_nodusformer.pair_jastrow_r0, ValidateScope::FirNodusFormer, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("network.fir_nodusformer.ee_cutoff", network.fir_nodusformer.ee_cutoff, ValidateScope::FirNodusFormer, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("network.fir_nodusformer.en_cutoff", network.fir_nodusformer.en_cutoff),
+        FD_ENTRY("network.fir_nodusformer.envelope_cutoff", network.fir_nodusformer.envelope_cutoff),
+        FD_ENTRY("network.fir_nodusformer.jastrow_cutoff", network.fir_nodusformer.jastrow_cutoff),
+        FD_ENTRY("network.fir_nodusformer.max_ee_neighbors", network.fir_nodusformer.max_ee_neighbors, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("network.fir_nodusformer.max_en_neighbors", network.fir_nodusformer.max_en_neighbors, ValidateScope::FirNodusFormer, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("network.fir_nodusformer.use_register_jastrow", network.fir_nodusformer.use_register_jastrow),
+        FD_ENTRY("network.fir_nodusformer.num_registers", network.fir_nodusformer.num_registers),
+        FD_ENTRY("network.fir_nodusformer.register_dim", network.fir_nodusformer.register_dim),
+        FD_ENTRY("network.fir_nodusformer.register_mlp_dim", network.fir_nodusformer.register_mlp_dim),
+        FD_SYM_BLOCK("network.symmetry_projection", network.symmetry_projection),
+
+        FD_ENTRY("optim.objective", optim.objective),
+        FD_ENTRY("optim.iterations", optim.iterations),
+        FD_ENTRY("optim.optimizer", optim.optimizer),
+        FD_ENTRY("optim.max_vmap_batch_size", optim.max_vmap_batch_size),
+        FD_ENTRY("optim.clip_local_energy", optim.clip_local_energy),
+        FD_ENTRY("optim.clip_local_energy_late", optim.clip_local_energy_late, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.clip_ramp_start", optim.clip_ramp_start, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.clip_median", optim.clip_median),
+        FD_ENTRY("optim.center_at_clip", optim.center_at_clip),
+        FD_ENTRY("optim.reset_if_nan", optim.reset_if_nan),
+        FD_ENTRY("optim.ema_decay", optim.ema_decay, ValidateScope::Always, RangeRule::HalfOpenHi, 0.0, 1.0),
+        FD_ENTRY("optim.ema_start_step", optim.ema_start_step),
+        FD_ENTRY("optim.spin_energy", optim.spin_energy),
+        FD_ENTRY("optim.restore_warmup_steps", optim.restore_warmup_steps),
+        FD_ENTRY("optim.init_warmup_steps", optim.init_warmup_steps, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.det_gauge_recenter_every", optim.det_gauge_recenter_every, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.det_log_weight_floor", optim.det_log_weight_floor, ValidateScope::Always, RangeRule::MaxIncl, 0.0),
+        FD_ENTRY("optim.det_log_weight_pull", optim.det_log_weight_pull, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.det_log_weight_warmup_steps", optim.det_log_weight_warmup_steps, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.det_homeostat_floor", optim.det_homeostat_floor, ValidateScope::Always, RangeRule::MaxIncl, 0.0),
+        FD_ENTRY("optim.det_homeostat_rate", optim.det_homeostat_rate, ValidateScope::Always, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.det_homeostat_max_step", optim.det_homeostat_max_step, ValidateScope::Always, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.det_homeostat_stop_step", optim.det_homeostat_stop_step, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.det_mitosis_every", optim.det_mitosis_every, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.det_mitosis_min_prob", optim.det_mitosis_min_prob, ValidateScope::Always, RangeRule::Open, 0.0, 1.0),
+        FD_ENTRY("optim.det_mitosis_noise", optim.det_mitosis_noise, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.det_mitosis_max_per_event", optim.det_mitosis_max_per_event, ValidateScope::Always, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.det_mitosis_stop_step", optim.det_mitosis_stop_step, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+
+        FD_ENTRY("optim.lr.rate", optim.lr.rate),
+        FD_ENTRY("optim.lr.decay", optim.lr.decay),
+        FD_ENTRY("optim.lr.delay", optim.lr.delay),
+        FD_ENTRY("optim.adam.lr.rate", optim.adam.lr.rate),
+        FD_ENTRY("optim.adam.lr.decay", optim.adam.lr.decay),
+        FD_ENTRY("optim.adam.lr.delay", optim.adam.lr.delay),
+        FD_ENTRY("optim.adam.b1", optim.adam.b1),
+        FD_ENTRY("optim.adam.b2", optim.adam.b2),
+        FD_ENTRY("optim.adam.eps", optim.adam.eps),
+        FD_ENTRY("optim.adam.eps_root", optim.adam.eps_root),
+        FD_ENTRY("optim.lamb.lr.rate", optim.lamb.lr.rate),
+        FD_ENTRY("optim.lamb.lr.decay", optim.lamb.lr.decay),
+        FD_ENTRY("optim.lamb.lr.delay", optim.lamb.lr.delay),
+        FD_ENTRY("optim.lamb.global_grad_clip", optim.lamb.global_grad_clip),
+        FD_ENTRY("optim.lamb.b1", optim.lamb.b1),
+        FD_ENTRY("optim.lamb.b2", optim.lamb.b2),
+        FD_ENTRY("optim.lamb.eps", optim.lamb.eps),
+        FD_ENTRY("optim.kfac.lr.rate", optim.kfac.lr.rate),
+        FD_ENTRY("optim.kfac.lr.decay", optim.kfac.lr.decay),
+        FD_ENTRY("optim.kfac.lr.delay", optim.kfac.lr.delay),
+        FD_ENTRY("optim.kfac.damping", optim.kfac.damping),
+        FD_ENTRY("optim.kfac.min_damping", optim.kfac.min_damping),
+        FD_ENTRY("optim.kfac.l2_reg", optim.kfac.l2_reg),
+        FD_ENTRY("optim.kfac.momentum", optim.kfac.momentum),
+        FD_ENTRY("optim.kfac.norm_constraint", optim.kfac.norm_constraint),
+        FD_ENTRY("optim.kfac.cov_ema_decay", optim.kfac.cov_ema_decay),
+        FD_ENTRY("optim.kfac.cov_update_every", optim.kfac.cov_update_every),
+        FD_ENTRY("optim.kfac.invert_every", optim.kfac.invert_every),
+        FD_ENTRY("optim.kfac.center_diag", optim.kfac.center_diag),
+        FD_ENTRY("optim.kfac.generic_diag_mode", optim.kfac.generic_diag_mode),
+
+        FD_ENTRY("optim.spring.lr.rate", optim.spring.lr.rate),
+        FD_ENTRY("optim.spring.lr.decay", optim.spring.lr.decay),
+        FD_ENTRY("optim.spring.lr.delay", optim.spring.lr.delay),
+        FD_ENTRY("optim.spring.step_scale", optim.spring.step_scale),
+        FD_ENTRY("optim.spring.mu", optim.spring.momentum.mu),
+        FD_ENTRY("optim.spring.mu_init", optim.spring.momentum.mu_init),
+        FD_ENTRY("optim.spring.mu_warmup_steps", optim.spring.momentum.warmup_steps),
+        FD_ENTRY("optim.spring.damping", optim.spring.damping.damping),
+        FD_ENTRY("optim.spring.damping_mode", optim.spring.damping.mode),
+        FD_ENTRY("optim.spring.min_damping", optim.spring.damping.damping_min),
+        FD_ENTRY("optim.spring.max_damping", optim.spring.damping.damping_max),
+        FD_ENTRY("optim.spring.damping_decay", optim.spring.damping.damping_decay),
+        FD_ENTRY("optim.spring.damping_delay", optim.spring.damping.damping_delay),
+        FD_ENTRY("optim.spring.spectral_scale", optim.spring.damping.spectral_scale),
+        FD_ENTRY("optim.spring.var_ema_decay", optim.spring.damping.var_ema_decay),
+        FD_ENTRY("optim.spring.precond_power", optim.spring.precond.beta),
+        FD_ENTRY("optim.spring.precond_ema_decay", optim.spring.precond.ema_decay),
+        FD_ENTRY("optim.spring.precond_eps", optim.spring.precond.eps),
+        FD_ENTRY("optim.spring.precond_per_leaf", optim.spring.precond.per_leaf_rms),
+        FD_ENTRY("optim.spring.precond_normalize", optim.spring.precond.normalize),
+        FD_ENTRY("optim.spring.gram_mode", optim.spring.gram.mode),
+        FD_ENTRY("optim.spring.jacobian_chunk_size", optim.spring.gram.jacobian_chunk_size),
+        FD_ENTRY("optim.spring.streaming_max_bytes", optim.spring.gram.streaming_max_bytes),
+        FD_ENTRY("optim.spring.sharded_num_shards", optim.spring.gram.sharded_num_shards),
+        FD_ENTRY("optim.spring.sharded_tile_bytes", optim.spring.gram.sharded_tile_bytes),
+        FD_ENTRY("optim.spring.nystrom_rank", optim.spring.gram.nystrom_rank),
+        FD_ENTRY("optim.spring.nystrom_diagonal_reg", optim.spring.gram.nystrom_diagonal_reg),
+        FD_ENTRY("optim.spring.solver", optim.spring.gram.solver),
+        FD_ENTRY("optim.spring.mean_score_weight", optim.spring.gram.mean_score_weight),
+        FD_ENTRY("optim.spring.norm_constraint", optim.spring.norm_constraint),
+        FD_ENTRY("optim.spring.trust_region_metric", optim.spring.trust_region_metric),
+        FD_ENTRY("optim.spring.constrain_momentum", optim.spring.constrain_momentum),
+        FD_ENTRY("optim.spring.clip_local_energy", optim.spring.clip_local_energy),
+        FD_ENTRY("optim.spring.clip_from_median", optim.spring.clip_from_median),
+        FD_ENTRY("optim.spring.center_at_clipped_energy", optim.spring.center_at_clipped_energy),
+        FD_ENTRY("optim.spring.weight_decay", optim.spring.weight_decay),
+        FD_ENTRY("optim.spring.weight_decay_mode", optim.spring.weight_decay_mode),
+        FD_ENTRY("optim.spring.rnc_order", optim.spring.rnc.order),
+        FD_ENTRY("optim.spring.rnc_max_accel_ratio", optim.spring.rnc.max_accel_ratio),
+        FD_ENTRY("optim.spring.rnc_max_k3_ratio", optim.spring.rnc.max_k3_ratio),
+        FD_ENTRY("optim.spring.rnc_k3_tangent_rotation", optim.spring.rnc.k3_tangent_rotation),
+        FD_ENTRY("optim.spring.rnc_min_ess", optim.spring.rnc.min_ess),
+        FD_ENTRY("optim.spring.rnc_max_defect", optim.spring.rnc.max_defect),
+        FD_ENTRY("optim.spring.rnc_max_backtracks", optim.spring.rnc.max_backtracks),
+        FD_ENTRY("optim.spring.rnc_backtrack_factor", optim.spring.rnc.backtrack_factor),
+        FD_ENTRY("optim.spring.rnc_min_step_fraction", optim.spring.rnc.min_step_fraction),
+        FD_ENTRY("optim.spring.rnc_warmup_steps", optim.spring.rnc.warmup_steps),
+
+        FD_ENTRY("optim.kspring.lr.rate", optim.kspring.lr.rate),
+        FD_ENTRY("optim.kspring.lr.decay", optim.kspring.lr.decay),
+        FD_ENTRY("optim.kspring.lr.delay", optim.kspring.lr.delay),
+        FD_ENTRY("optim.kspring.step_scale", optim.kspring.step_scale),
+        FD_ENTRY("optim.kspring.subsample_size", optim.kspring.subsample_size),
+        FD_ENTRY("optim.kspring.alpha", optim.kspring.alpha.alpha),
+        FD_ENTRY("optim.kspring.alpha_mode", optim.kspring.alpha.mode),
+        FD_ENTRY("optim.kspring.alpha_min", optim.kspring.alpha.alpha_min),
+        FD_ENTRY("optim.kspring.alpha_decay", optim.kspring.alpha.alpha_decay),
+        FD_ENTRY("optim.kspring.alpha_delay", optim.kspring.alpha.alpha_delay),
+        FD_ENTRY("optim.kspring.momentum", optim.kspring.momentum),
+        FD_ENTRY("optim.kspring.damping", optim.kspring.damping.damping),
+        FD_ENTRY("optim.kspring.damping_mode", optim.kspring.damping.mode),
+        FD_ENTRY("optim.kspring.min_damping", optim.kspring.damping.damping_min),
+        FD_ENTRY("optim.kspring.max_damping", optim.kspring.damping.damping_max),
+        FD_ENTRY("optim.kspring.damping_decay", optim.kspring.damping.damping_decay),
+        FD_ENTRY("optim.kspring.damping_delay", optim.kspring.damping.damping_delay),
+        FD_ENTRY("optim.kspring.l2_reg", optim.kspring.l2_reg),
+        FD_ENTRY("optim.kspring.cov_ema_decay", optim.kspring.cov_ema_decay),
+        FD_ENTRY("optim.kspring.cov_update_every", optim.kspring.cov_update_every),
+        FD_ENTRY("optim.kspring.invert_every", optim.kspring.invert_every),
+        FD_ENTRY("optim.kspring.norm_constraint", optim.kspring.norm_constraint),
+        FD_ENTRY("optim.kspring.trust_region_metric", optim.kspring.trust_region_metric),
+        FD_ENTRY("optim.kspring.constrain_momentum", optim.kspring.constrain_momentum),
+        FD_ENTRY("optim.kspring.disjoint_grad", optim.kspring.disjoint_grad),
+        FD_ENTRY("optim.kspring.solver", optim.kspring.solver),
+        FD_ENTRY("optim.kspring.mean_score_weight", optim.kspring.mean_score_weight),
+        FD_ENTRY("optim.kspring.clip_local_energy", optim.kspring.clip_local_energy),
+        FD_ENTRY("optim.kspring.clip_from_median", optim.kspring.clip_from_median),
+        FD_ENTRY("optim.kspring.center_at_clipped_energy", optim.kspring.center_at_clipped_energy),
+        FD_ENTRY("optim.kspring.weight_decay", optim.kspring.weight_decay),
+        FD_ENTRY("optim.kspring.weight_decay_mode", optim.kspring.weight_decay_mode),
+        FD_ENTRY("optim.kspring.rnc_order", optim.kspring.rnc.order),
+
+        FD_EKSPRING_COMMON("optim.ekspring", optim.ekspring),
+        FD_ENTRY("optim.ekspring.subsample_size", optim.ekspring.subsample_size),
+        FD_ENTRY("optim.ekspring.use_geodesic", optim.ekspring.use_geodesic),
+        FD_ENTRY("optim.ekspring.centered_marginal_kfac", optim.ekspring.centered_marginal_kfac),
+        FD_ENTRY("optim.ekspring.ring_slots", optim.ekspring.ring_slots, ValidateScope::Always, RangeRule::Closed, 1.0, 64.0),
+
+        FD_EKSPRING_COMMON("optim.res", optim.res),
+        FD_ENTRY("optim.res.k", optim.res.rnc_order, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, "optim.res.K", "optim.res.rnc_order",
+                 +[](FermiNetConfig& c, const std::unordered_set<std::string>* expl) {
+                   if (!expl || !expl->count("optim.res.use_geodesic")) {
+                     c.optim.res.use_geodesic = (c.optim.res.rnc_order >= 2);
+                   }
+                 }),
+        FD_ENTRY("optim.res.r", optim.res.subsample_size, ValidateScope::Always, RangeRule::MinIncl, 1.0, 0.0, true, "optim.res.subsample_size"),
+        FD_ENTRY("optim.res.h", optim.res.ring_slots, ValidateScope::Always, RangeRule::Closed, 1.0, 64.0, true, "optim.res.H", "optim.res.ring_slots"),
+        FD_ENTRY("optim.res.ck_ekfac", optim.res.ck_ekfac, ValidateScope::Always, RangeRule::None, 0.0, 0.0, true, "optim.res.centered_marginal_kfac", nullptr,
+                 +[](FermiNetConfig& c, const std::unordered_set<std::string>*) { c.optim.res.centered_marginal_kfac = c.optim.res.ck_ekfac; }),
+        FD_CUSTOM("optim.res.use_geodesic", FieldKind::ResUseGeodesic, optim.res, ValidateScope::Always, RangeRule::None, 0.0, 0.0, false),
+
+        FD_ENTRY("optim.adam_ekspring.b1", optim.adam_ekspring.b1, ValidateScope::AdamEkSpring, RangeRule::HalfOpenHi, 0.0, 1.0),
+        FD_ENTRY("optim.adam_ekspring.b2", optim.adam_ekspring.b2, ValidateScope::AdamEkSpring, RangeRule::HalfOpenHi, 0.0, 1.0),
+        FD_ENTRY("optim.adam_ekspring.eps_rel", optim.adam_ekspring.eps_rel, ValidateScope::AdamEkSpring, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.adam_ekspring.q_max", optim.adam_ekspring.q_max, ValidateScope::AdamEkSpring, RangeRule::Closed, 0.0, 0.5),
+        FD_ENTRY("optim.adam_ekspring.rho_0", optim.adam_ekspring.rho_0),
+        FD_ENTRY("optim.adam_ekspring.rho_ema_decay", optim.adam_ekspring.rho_ema_decay),
+        FD_ENTRY("optim.adam_ekspring.adam_damping", optim.adam_ekspring.adam_damping),
+        FD_ENTRY("optim.adam_ekspring.fs_scale", optim.adam_ekspring.fs_scale, ValidateScope::AdamEkSpring, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.adam_ekspring.oos_fs_scale_adam", optim.adam_ekspring.oos_fs_scale_adam),
+        FD_ENTRY("optim.adam_ekspring.progressive", optim.adam_ekspring.progressive),
+
+        FD_ENTRY("optim.robust.ps_clip", optim.robust.ps_clip),
+        FD_ENTRY("optim.robust.ps_clip_c_o", optim.robust.ps_clip_c_o, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.robust.ps_clip_c_e", optim.robust.ps_clip_c_e, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.robust.ps_clip_ess_min", optim.robust.ps_clip_ess_min, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.robust.ms_sr", optim.robust.ms_sr),
+        FD_ENTRY("optim.robust.ms_sr_k", optim.robust.ms_sr_k, ValidateScope::Always, RangeRule::Closed, 1.0, 16.0),
+        FD_ENTRY("optim.robust.ms_sr_lambda_min", optim.robust.ms_sr_lambda_min, ValidateScope::Always, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.robust.ms_sr_use_gcv", optim.robust.ms_sr_use_gcv),
+        FD_ENTRY("optim.robust.prime_momentum", optim.robust.prime_momentum),
+        FD_ENTRY("optim.robust.prime_c0", optim.robust.prime_c0, ValidateScope::Always, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.robust.prime_mu_max", optim.robust.prime_mu_max, ValidateScope::Always, RangeRule::HalfOpenHi, 0.0, 1.0),
+        FD_ENTRY("optim.robust.prime_beta", optim.robust.prime_beta, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.robust.prime_restart_cos", optim.robust.prime_restart_cos, ValidateScope::Always, RangeRule::Closed, -1.0, 1.0),
+        FD_ENTRY("optim.robust.prime_restart_factor", optim.robust.prime_restart_factor, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.robust.fs_sgld", optim.robust.fs_sgld),
+        FD_ENTRY("optim.robust.fs_sgld_sigma0", optim.robust.fs_sgld_sigma0, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.robust.fs_sgld_max_radius", optim.robust.fs_sgld_max_radius, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.robust.fs_sgld_polish_frac", optim.robust.fs_sgld_polish_frac, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.robust.fs_sgld_seed", optim.robust.fs_sgld_seed),
+        FD_ENTRY("optim.robust.sgdr_cycles", optim.robust.sgdr_cycles, ValidateScope::Always, RangeRule::Closed, 0.0, 64.0),
+        FD_ENTRY("optim.robust.sgdr_cycle_mult", optim.robust.sgdr_cycle_mult, ValidateScope::Always, RangeRule::Closed, 1.0, 10.0),
+        FD_ENTRY("optim.robust.sgdr_lr_min_ratio", optim.robust.sgdr_lr_min_ratio, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.robust.sgdr_reset_velocity", optim.robust.sgdr_reset_velocity),
+        FD_ENTRY("optim.robust.sgdr_best_restore", optim.robust.sgdr_best_restore),
+        FD_ENTRY("optim.robust.sgdr_ema_alpha", optim.robust.sgdr_ema_alpha, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.robust.sgdr_eval_warmup", optim.robust.sgdr_eval_warmup, ValidateScope::Always, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.robust.total_iterations", optim.robust.total_iterations),
+
+        FD_ENTRY("optim.second_order.cs_tr", optim.second_order.cs_tr),
+        FD_ENTRY("optim.second_order.cs_every", optim.second_order.cs_every, ValidateScope::SecondOrder, RangeRule::Closed, 1.0, 100.0),
+        FD_ENTRY("optim.second_order.cs_warmup_steps", optim.second_order.cs_warmup_steps, ValidateScope::SecondOrder, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.second_order.cs_ess_min", optim.second_order.cs_ess_min, ValidateScope::SecondOrder, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.second_order.cs_ucb_kappa", optim.second_order.cs_ucb_kappa, ValidateScope::SecondOrder, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.second_order.cs_nc_min", optim.second_order.cs_nc_min, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.cs_nc_max", optim.second_order.cs_nc_max, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.cs_damping_min", optim.second_order.cs_damping_min, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.cs_damping_max", optim.second_order.cs_damping_max, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.cs_damping_factor", optim.second_order.cs_damping_factor, ValidateScope::SecondOrder, RangeRule::MinExcl, 1.0),
+        FD_ENTRY("optim.second_order.cs_use_scale_candidates", optim.second_order.cs_use_scale_candidates),
+        FD_ENTRY("optim.second_order.slm", optim.second_order.slm),
+        FD_ENTRY("optim.second_order.slm_every", optim.second_order.slm_every, ValidateScope::SecondOrder, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.second_order.slm_dim", optim.second_order.slm_dim, ValidateScope::SecondOrder, RangeRule::Closed, 1.0, 8.0),
+        FD_ENTRY("optim.second_order.slm_fd_eps", optim.second_order.slm_fd_eps, ValidateScope::SecondOrder, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.second_order.slm_log_psi_fd_eps", optim.second_order.slm_log_psi_fd_eps, ValidateScope::SecondOrder, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.second_order.slm_diag_shift", optim.second_order.slm_diag_shift, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.slm_shift_min", optim.second_order.slm_shift_min, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.slm_shift_max", optim.second_order.slm_shift_max, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.slm_xi", optim.second_order.slm_xi, ValidateScope::SecondOrder, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.second_order.slm_max_radius", optim.second_order.slm_max_radius, ValidateScope::SecondOrder, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.second_order.slm_ess_min", optim.second_order.slm_ess_min, ValidateScope::SecondOrder, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.second_order.slm_ucb_kappa", optim.second_order.slm_ucb_kappa, ValidateScope::SecondOrder, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.second_order.slm_mad_clip", optim.second_order.slm_mad_clip, ValidateScope::SecondOrder, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.second_order.slm_svd_tol", optim.second_order.slm_svd_tol, ValidateScope::SecondOrder, RangeRule::Open, 0.0, 1.0),
+        FD_ENTRY("optim.second_order.slm_warmup_steps", optim.second_order.slm_warmup_steps, ValidateScope::SecondOrder, RangeRule::MinIncl, 0.0),
+
+        FD_ENTRY("optim.wqmc.huber_delta", optim.wqmc.huber_delta),
+        FD_ENTRY("optim.wqmc.score_clip", optim.wqmc.score_clip),
+        FD_ENTRY("optim.wqmc.grad_clip", optim.wqmc.grad_clip),
+        FD_ENTRY("optim.vmc_overlap.overlap_penalty", optim.vmc_overlap.overlap_penalty),
+        FD_SYM_BLOCK("optim.symmetry", optim.symmetry),
+        FD_ENTRY("optim.basis_anchor.enabled", optim.basis_anchor.enabled),
+        FD_ENTRY("optim.basis_anchor.target_state", optim.basis_anchor.target_state),
+        FD_ENTRY("optim.basis_anchor.basis", optim.basis_anchor.basis),
+        FD_ENTRY("optim.basis_anchor.estimator", optim.basis_anchor.estimator),
+        FD_ENTRY("optim.basis_anchor.guiding_weight", optim.basis_anchor.guiding_weight),
+        FD_ENTRY("optim.basis_anchor.anchor_batch_size", optim.basis_anchor.anchor_batch_size),
+        FD_ENTRY("optim.basis_anchor.pretrain_orbital_iterations", optim.basis_anchor.pretrain_orbital_iterations),
+        FD_ENTRY("optim.basis_anchor.pretrain_iterations", optim.basis_anchor.pretrain_iterations),
+        FD_ENTRY("optim.basis_anchor.pretrain_lr", optim.basis_anchor.pretrain_lr),
+        FD_ENTRY("optim.basis_anchor.pretrain_wf_lr", optim.basis_anchor.pretrain_wf_lr),
+        FD_ENTRY("optim.basis_anchor.clip_overlap", optim.basis_anchor.clip_overlap),
+        FD_ENTRY("optim.maxmin_anchor.enabled", optim.maxmin_anchor.enabled),
+        FD_ENTRY("optim.maxmin_anchor.subspace_dim", optim.maxmin_anchor.subspace_dim),
+        FD_ENTRY("optim.maxmin_anchor.num_targets", optim.maxmin_anchor.num_targets),
+        FD_ENTRY("optim.maxmin_anchor.stiefel_lr", optim.maxmin_anchor.stiefel_lr),
+        FD_ENTRY("optim.maxmin_anchor.stiefel_steps", optim.maxmin_anchor.stiefel_steps),
+        FD_ENTRY("optim.maxmin_anchor.retraction", optim.maxmin_anchor.retraction),
+        FD_ENTRY("optim.maxmin_anchor.penalty_weight", optim.maxmin_anchor.penalty_weight),
+        FD_ENTRY("optim.maxmin_anchor.m_clip", optim.maxmin_anchor.m_clip),
+        FD_ENTRY("optim.maxmin_anchor.anchor_batch_size", optim.maxmin_anchor.anchor_batch_size),
+        FD_ENTRY("optim.core_hole.enabled", optim.core_hole.enabled),
+        FD_ENTRY("optim.core_hole.atom", optim.core_hole.atom),
+        FD_ENTRY("optim.core_hole.spin", optim.core_hole.spin),
+        FD_ENTRY("optim.core_hole.lam", optim.core_hole.lam, ValidateScope::CoreHoleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.core_hole.lam_init", optim.core_hole.lam_init, ValidateScope::CoreHoleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.core_hole.ramp_steps", optim.core_hole.ramp_steps, ValidateScope::CoreHoleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.core_hole.num_electrons", optim.core_hole.num_electrons, ValidateScope::CoreHoleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.core_hole.estimator", optim.core_hole.estimator),
+        FD_ENTRY("optim.core_hole.num_samples", optim.core_hole.num_samples),
+        FD_ENTRY("optim.core_hole.antithetic", optim.core_hole.antithetic),
+        FD_ENTRY("optim.core_hole.num_radial", optim.core_hole.num_radial),
+        FD_ENTRY("optim.core_hole.num_angular", optim.core_hole.num_angular),
+        FD_ENTRY("optim.core_hole.quadrature_scale", optim.core_hole.quadrature_scale),
+        FD_ENTRY("optim.core_hole.sample_electrons", optim.core_hole.sample_electrons),
+        FD_ENTRY("optim.core_hole.ht_eps", optim.core_hole.ht_eps, ValidateScope::CoreHoleEnabled, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.core_hole.eval_deterministic_electrons", optim.core_hole.eval_deterministic_electrons),
+        FD_ENTRY("optim.core_hole.proposal_power", optim.core_hole.proposal_power),
+        FD_ENTRY("optim.core_hole.proposal_components", optim.core_hole.proposal_components),
+        FD_ENTRY("optim.core_hole.proposal_broad_weight", optim.core_hole.proposal_broad_weight),
+        FD_ENTRY("optim.core_hole.log_ratio_clip", optim.core_hole.log_ratio_clip),
+        FD_ENTRY("optim.core_hole.chi_source", optim.core_hole.chi_source),
+        FD_ENTRY("optim.core_hole.chi_file", optim.core_hole.chi_file),
+        FD_ENTRY("optim.core_hole.basis", optim.core_hole.basis),
+        FD_ENTRY("optim.core_hole.pretrain_delta_scf", optim.core_hole.pretrain_delta_scf),
+        FD_ENTRY("optim.landscape.tempered_mcmc", optim.landscape.tempered_mcmc),
+        FD_ENTRY("optim.landscape.alpha_init", optim.landscape.alpha_init),
+        FD_ENTRY("optim.landscape.alpha_min", optim.landscape.alpha_min, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 2.0),
+        FD_ENTRY("optim.landscape.ess_target_start", optim.landscape.ess_target_start, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.landscape.ess_target_end", optim.landscape.ess_target_end, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.landscape.alpha_anneal_frac", optim.landscape.alpha_anneal_frac, ValidateScope::Always, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.landscape.alpha_ctrl_gain", optim.landscape.alpha_ctrl_gain, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.logw_clip", optim.landscape.logw_clip, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.homotopy", optim.landscape.homotopy),
+        FD_ENTRY("optim.landscape.vee_scale_init", optim.landscape.vee_scale_init, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.vee_soft_eps_init", optim.landscape.vee_soft_eps_init, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.homotopy_frac", optim.landscape.homotopy_frac, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.landscape.off_policy_steps", optim.landscape.off_policy_steps, ValidateScope::Always, RangeRule::Closed, 1.0, 16.0),
+        FD_ENTRY("optim.landscape.off_policy_ess_min", optim.landscape.off_policy_ess_min, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.landscape.off_policy_kl_max", optim.landscape.off_policy_kl_max, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.off_policy_logr_clip", optim.landscape.off_policy_logr_clip, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.off_policy_se_mult", optim.landscape.off_policy_se_mult, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.adaptive_rejuv_fs_thresh", optim.landscape.adaptive_rejuv_fs_thresh, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.adaptive_rejuv_extra_steps", optim.landscape.adaptive_rejuv_extra_steps, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.landscape.ema_eval_every", optim.landscape.ema_eval_every, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+
+        FD_ENTRY("optim.round2.history_len", optim.round2.history_len, ValidateScope::Always, RangeRule::Closed, 0.0, 16.0),
+        FD_ENTRY("optim.round2.history_gamma", optim.round2.history_gamma, ValidateScope::Round2Enabled, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.round2.history_sigma_fs", optim.round2.history_sigma_fs, ValidateScope::Round2Enabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.round2.gauge_weight", optim.round2.gauge_weight, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.round2.pt_rungs", optim.round2.pt_rungs, ValidateScope::Always, RangeRule::Closed, 0.0, 16.0),
+        FD_ENTRY("optim.round2.pt_gamma_init", optim.round2.pt_gamma_init),
+        FD_ENTRY("optim.round2.pt_gamma_min", optim.round2.pt_gamma_min),
+        FD_ENTRY("optim.round2.pt_target_swap", optim.round2.pt_target_swap),
+        FD_ENTRY("optim.round2.pt_ctrl_gain", optim.round2.pt_ctrl_gain),
+        FD_ENTRY("optim.round2.pt_anneal_frac", optim.round2.pt_anneal_frac),
+        FD_ENTRY("optim.round2.pt_logw_clip", optim.round2.pt_logw_clip),
+        FD_ENTRY("optim.round2.two_way_damping", optim.round2.two_way_damping),
+        FD_ENTRY("optim.round2.damping_min", optim.round2.damping_min, ValidateScope::Round2Enabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.round2.damping_max", optim.round2.damping_max, ValidateScope::Round2Enabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.round2.snr_trust_region", optim.round2.snr_trust_region),
+        FD_ENTRY("optim.round2.nc_min", optim.round2.nc_min, ValidateScope::Round2Enabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.round2.nc_max", optim.round2.nc_max, ValidateScope::Round2Enabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.round2.snr_c_lo", optim.round2.snr_c_lo, ValidateScope::Round2Enabled, RangeRule::Closed, -1.0, 1.0),
+        FD_ENTRY("optim.round2.snr_c_hi", optim.round2.snr_c_hi, ValidateScope::Round2Enabled, RangeRule::Closed, -1.0, 1.0),
+        FD_ENTRY("optim.round2.snr_oos_cap", optim.round2.snr_oos_cap, ValidateScope::Round2Enabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.round2.snr_polish_frac", optim.round2.snr_polish_frac, ValidateScope::Round2Enabled, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.round2.snr_warmup_steps", optim.round2.snr_warmup_steps, ValidateScope::Round2Enabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.round2.total_iterations", optim.round2.total_iterations),
+
+        FD_ENTRY("optim.lifecycle.enabled", optim.lifecycle.enabled),
+        FD_ENTRY("optim.lifecycle.probe_steps", optim.lifecycle.probe_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.lifecycle.steady_vpe_thresh", optim.lifecycle.steady_vpe_thresh, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.steady_fs_thresh", optim.lifecycle.steady_fs_thresh, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.probe_steady_fs_thresh", optim.lifecycle.probe_steady_fs_thresh, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.descent_rel_vpe_thresh", optim.lifecycle.descent_rel_vpe_thresh, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.descent_rel_vpe_ratio", optim.lifecycle.descent_rel_vpe_ratio, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.steady_vpe_ratio_min", optim.lifecycle.steady_vpe_ratio_min, ValidateScope::LifecycleEnabled, RangeRule::Closed, 0.0, 2.0),
+        FD_ENTRY("optim.lifecycle.steady_cos_max", optim.lifecycle.steady_cos_max, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0, 0.0, true, "optim.lifecycle.steady_cos_thresh"),
+        FD_ENTRY("optim.lifecycle.allow_homotopy", optim.lifecycle.allow_homotopy),
+        FD_ENTRY("optim.lifecycle.homotopy_min_electrons", optim.lifecycle.homotopy_min_electrons, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.lifecycle.homotopy_max_vpe", optim.lifecycle.homotopy_max_vpe, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.homotopy_vee_scale_init", optim.lifecycle.homotopy_vee_scale_init, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.escape_frac", optim.lifecycle.escape_frac, ValidateScope::LifecycleEnabled, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.escape_min_steps", optim.lifecycle.escape_min_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.lifecycle.escape_max_steps", optim.lifecycle.escape_max_steps),
+        FD_ENTRY("optim.lifecycle.min_descent_steps", optim.lifecycle.min_descent_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.max_descent_dwell_steps", optim.lifecycle.max_descent_dwell_steps),
+        FD_ENTRY("optim.lifecycle.steady_confirm_steps", optim.lifecycle.steady_confirm_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.lifecycle.steady_min_remaining_steps", optim.lifecycle.steady_min_remaining_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.descent_damping_min", optim.lifecycle.descent_damping_min, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.descent_damping_max", optim.lifecycle.descent_damping_max),
+        FD_ENTRY("optim.lifecycle.descent_nc_min", optim.lifecycle.descent_nc_min, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.descent_nc_max", optim.lifecycle.descent_nc_max),
+        FD_ENTRY("optim.lifecycle.history_len", optim.lifecycle.history_len, ValidateScope::LifecycleEnabled, RangeRule::Closed, 0.0, 16.0),
+        FD_ENTRY("optim.lifecycle.history_vram_budget_gib", optim.lifecycle.history_vram_budget_gib, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.history_gamma", optim.lifecycle.history_gamma, ValidateScope::LifecycleEnabled, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.history_sigma_fs", optim.lifecycle.history_sigma_fs, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.history_gauge_weight", optim.lifecycle.history_gauge_weight, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.history_alpha_target", optim.lifecycle.history_alpha_target, ValidateScope::LifecycleEnabled, RangeRule::Open, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.alpha_ramp_steps", optim.lifecycle.alpha_ramp_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.steady_damping_min", optim.lifecycle.steady_damping_min, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.steady_damping_max", optim.lifecycle.steady_damping_max),
+        FD_ENTRY("optim.lifecycle.steady_nc_min", optim.lifecycle.steady_nc_min, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.steady_nc_max", optim.lifecycle.steady_nc_max),
+        FD_ENTRY("optim.lifecycle.min_steady_steps", optim.lifecycle.min_steady_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.max_steady_dwell_steps", optim.lifecycle.max_steady_dwell_steps),
+        FD_ENTRY("optim.lifecycle.downshift_grace_steps", optim.lifecycle.downshift_grace_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.downshift_confirm_steps", optim.lifecycle.downshift_confirm_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.lifecycle.downshift_vpe_mult", optim.lifecycle.downshift_vpe_mult, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 1.0),
+        FD_ENTRY("optim.lifecycle.downshift_fs_mult", optim.lifecycle.downshift_fs_mult, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 1.0),
+        FD_ENTRY("optim.lifecycle.plateau_downshift_vpe_mult", optim.lifecycle.plateau_downshift_vpe_mult, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 1.0),
+        FD_ENTRY("optim.lifecycle.allow_plateau_break", optim.lifecycle.allow_plateau_break),
+        FD_ENTRY("optim.lifecycle.plateau_window", optim.lifecycle.plateau_window, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 2.0),
+        FD_ENTRY("optim.lifecycle.plateau_z", optim.lifecycle.plateau_z, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.max_plateau_bursts", optim.lifecycle.max_plateau_bursts, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.plateau_burst_frac", optim.lifecycle.plateau_burst_frac, ValidateScope::LifecycleEnabled, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.plateau_burst_min_steps", optim.lifecycle.plateau_burst_min_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.lifecycle.plateau_burst_max_steps", optim.lifecycle.plateau_burst_max_steps),
+        FD_ENTRY("optim.lifecycle.temp_alpha_init", optim.lifecycle.temp_alpha_init),
+        FD_ENTRY("optim.lifecycle.temp_alpha_min", optim.lifecycle.temp_alpha_min, ValidateScope::LifecycleEnabled, RangeRule::HalfOpenLo, 0.0, 2.0),
+        FD_ENTRY("optim.lifecycle.temp_ess_start", optim.lifecycle.temp_ess_start, ValidateScope::LifecycleEnabled, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.temp_ess_end", optim.lifecycle.temp_ess_end, ValidateScope::LifecycleEnabled, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.temp_anneal_frac", optim.lifecycle.temp_anneal_frac, ValidateScope::LifecycleEnabled, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.temp_ctrl_gain", optim.lifecycle.temp_ctrl_gain, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.temp_logw_clip", optim.lifecycle.temp_logw_clip, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.polish_frac", optim.lifecycle.polish_frac, ValidateScope::LifecycleEnabled, RangeRule::Closed, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.polish_min_steps", optim.lifecycle.polish_min_steps, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.polish_hist_vpe_max", optim.lifecycle.polish_hist_vpe_max, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.polish_hist_fs_max", optim.lifecycle.polish_hist_fs_max, ValidateScope::LifecycleEnabled, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("optim.lifecycle.polish_lr_min_ratio", optim.lifecycle.polish_lr_min_ratio, ValidateScope::LifecycleEnabled, RangeRule::HalfOpenLo, 0.0, 1.0),
+        FD_ENTRY("optim.lifecycle.use_ps_clip", optim.lifecycle.use_ps_clip),
+        FD_ENTRY("optim.lifecycle.ps_clip_min_electrons", optim.lifecycle.ps_clip_min_electrons, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 1.0),
+        FD_ENTRY("optim.lifecycle.ps_clip_c_o", optim.lifecycle.ps_clip_c_o, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.ps_clip_c_e", optim.lifecycle.ps_clip_c_e, ValidateScope::LifecycleEnabled, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.lifecycle.total_iterations", optim.lifecycle.total_iterations),
+
+        FD_ENTRY("log.stats_frequency", log.stats_frequency),
+        FD_ENTRY("log.save_frequency", log.save_frequency),
+        FD_ENTRY("log.save_path", log.save_path),
+        FD_ENTRY("log.restore_path", log.restore_path),
+        FD_ENTRY("pretrain.method", pretrain.method),
+        FD_ENTRY("pretrain.iterations", pretrain.iterations),
+        FD_ENTRY("pretrain.basis", pretrain.basis),
+        FD_ENTRY("pretrain.scf_fraction", pretrain.scf_fraction),
+        FD_ENTRY("pretrain.optimizer", pretrain.optimizer),
+        FD_ENTRY("pretrain.lr", pretrain.lr, ValidateScope::Always, RangeRule::MinExcl, 0.0),
+        FD_ENTRY("observables.s2", observables.s2),
+        FD_ENTRY("observables.dipole", observables.dipole),
+        FD_ENTRY("observables.density", observables.density),
+        FD_ENTRY("observables.density_basis", observables.density_basis),
+        FD_ENTRY("observables.breit_pauli", observables.breit_pauli),
+        FD_ENTRY("observables.breit_pauli_width", observables.breit_pauli_width),
+        FD_ENTRY("observables.spin_orbit", observables.spin_orbit),
+        FD_ENTRY("observables.has_spin_orbit_center", observables.has_spin_orbit_center),
+        FD_ENTRY("observables.zora_scaled", observables.zora_scaled),
+        FD_ENTRY("observables.bp_so_2e", observables.bp_so_2e),
+        FD_ENTRY("observables.bp_so_2e_width", observables.bp_so_2e_width),
+        FD_SYM_BLOCK("observables.symmetry", observables.symmetry),
+        FD_ENTRY("debug.deterministic", debug.deterministic),
+        FD_ENTRY("debug.check_nan", debug.check_nan),
+    };
+    return f;
+  }();
+  return kFields;
+}
+
+#undef FD_ENTRY
+#undef FD_CUSTOM
+#undef FD_SYM_BLOCK
+#undef FD_EKSPRING_COMMON
+
+const std::unordered_map<std::string_view, const FieldDesc*>& field_lookup() {
+  static const std::unordered_map<std::string_view, const FieldDesc*> kMap = []() {
+    std::unordered_map<std::string_view, const FieldDesc*> m;
+    const auto& table = field_table();
+    m.reserve(table.size() * 2);
+    for (const auto& fd : table) {
+      m[fd.path] = &fd;
+      if (fd.alias1) m[fd.alias1] = &fd;
+      if (fd.alias2) m[fd.alias2] = &fd;
     }
+    return m;
+  }();
+  return kMap;
+}
+
+bool scope_active(const FermiNetConfig& cfg, ValidateScope s) {
+  switch (s) {
+    case ValidateScope::Always: return true;
+    case ValidateScope::AdamEkSpring: return cfg.optim.optimizer == "adam_ekspring";
+    case ValidateScope::SecondOrder: return cfg.optim.second_order.any_enabled();
+    case ValidateScope::Round2Enabled: return cfg.optim.round2.any_enabled();
+    case ValidateScope::CoreHoleEnabled: return cfg.optim.core_hole.enabled;
+    case ValidateScope::LifecycleEnabled:
+      return cfg.optim.lifecycle.enabled || cfg.optim.optimizer == "lifecycle_ekspring";
+    case ValidateScope::NodusFormer:
+      return cfg.network.network_type == "nodusformer" ||
+             cfg.network.network_type == "fast_psiformer_lowrank";
+    case ValidateScope::FirNodusFormer:
+      return is_fir_nodusformer(cfg.network.network_type);
   }
-  else if (key == "system.relativistic.mj_projection_order") cfg.system.relativistic.mj_projection_order = as_int();
-  else if (key == "system.relativistic.so_ecp_quad_points") cfg.system.relativistic.so_ecp_quad_points = as_int();
-  else if (key == "system.relativistic.so_ecp") cfg.system.relativistic.so_ecp = raw_val;
-  else if (key == "system.relativistic.j0_projection") cfg.system.relativistic.j0_projection = raw_val;
-  // MCMC & SMC:
-  else if (key == "mcmc.burn_in") cfg.mcmc.burn_in = as_int();
-  else if (key == "mcmc.restore_burn_in") cfg.mcmc.restore_burn_in = as_int();
-  else if (key == "mcmc.steps") cfg.mcmc.steps = as_int();
-  else if (key == "mcmc.init_width") cfg.mcmc.init_width = as_dbl();
-  else if (key == "mcmc.move_width") cfg.mcmc.move_width = as_dbl();
-  else if (key == "mcmc.adapt_frequency") cfg.mcmc.adapt_frequency = as_int();
-  else if (key == "mcmc.blocks") cfg.mcmc.blocks = as_int();
-  else if (key == "mcmc.scale_by_nuclear_distance") cfg.mcmc.scale_by_nuclear_distance = as_bool();
-  else if (key == "mcmc.spin_sampling") cfg.mcmc.spin_sampling = as_bool();
-  else if (key == "mcmc.spin_flips") cfg.mcmc.spin_flips = as_int();
-  else if (key == "mcmc.kernel") cfg.mcmc.kernel = raw_val;
-  else if (key == "mcmc.adapt_mode") cfg.mcmc.adapt_mode = raw_val;
-  else if (key == "mcmc.target_acceptance") cfg.mcmc.target_acceptance = as_dbl();
-  else if (key == "mcmc.scale_mode") cfg.mcmc.scale_mode = raw_val;
-  else if (key == "mcmc.core_scale") cfg.mcmc.core_scale = as_dbl();
-  else if (key == "mcmc.drift_damping") cfg.mcmc.drift_damping = raw_val;
-  else if (key == "mcmc.max_drift_norm" || key == "mcmc.unr_max_global_drift_norm") cfg.mcmc.max_drift_norm = as_dbl();
-  else if (key == "mcmc.momentum_persistence" || key == "mcmc.unr_momentum_persistence") cfg.mcmc.momentum_persistence = as_dbl();
-  else if (key == "mcmc.metric_drift" || key == "mcmc.unr_metric_drift") {
-    if (raw_val == "null" || raw_val == "None" || raw_val == "auto") cfg.mcmc.metric_drift.reset();
-    else cfg.mcmc.metric_drift = as_bool();
+  return false;
+}
+
+bool check_range_rule(double v, RangeRule rule, double lo, double hi) {
+  switch (rule) {
+    case RangeRule::None: return true;
+    case RangeRule::MinIncl: return v >= lo;
+    case RangeRule::MinExcl: return v > lo;
+    case RangeRule::MaxIncl: return v <= hi;
+    case RangeRule::Closed: return v >= lo && v <= hi;
+    case RangeRule::HalfOpenLo: return v > lo && v <= hi;
+    case RangeRule::HalfOpenHi: return v >= lo && v < hi;
+    case RangeRule::Open: return v > lo && v < hi;
   }
-  else if (key == "mcmc.single_electron_steps") cfg.mcmc.single_electron_steps = as_int();
-  else if (key == "mcmc.mtm_trials") cfg.mcmc.mtm_trials = as_int();
-  else if (key == "smc.enabled") cfg.smc.enabled = as_bool();
-  else if (key == "smc.ess_threshold") cfg.smc.ess_threshold = as_dbl();
-  else if (key == "smc.resampling") cfg.smc.resampling = raw_val;
-  else if (key == "smc.log_weight_clip") cfg.smc.log_weight_clip = as_dbl();
-  else if (key == "smc.adaptive_steps") cfg.smc.adaptive_steps = as_bool();
-  // Network:
-  else if (key == "network.network_type") cfg.network.network_type = raw_val;
-  else if (key == "network.complex") cfg.network.complex_output = as_bool();
-  else if (key == "network.spinor") cfg.network.spinor = as_bool();
-  else if (key == "network.determinants") cfg.network.determinants = as_int();
-  else if (key == "network.full_det") cfg.network.full_det = as_bool();
-  else if (key == "network.bias_orbitals") cfg.network.bias_orbitals = as_bool();
-  else if (key == "network.rescale_inputs") {
-    cfg.network.rescale_inputs = as_bool();
-    cfg.network.lapnet.rescale_inputs = as_bool();
-  }
-  else if (key == "network.zora_features") cfg.network.zora_features = as_bool();
-  else if (key == "network.make_feature_layer_fn") {
-    cfg.network.make_feature_layer_fn = raw_val;
-    if (raw_val == "ferminet.relativistic.make_zora_features") cfg.network.zora_features = true;
-  }
-  else if (key == "network.jastrow") cfg.network.jastrow = raw_val;
-  else if (key == "network.envelope") cfg.network.envelope = raw_val;
-  else if (key == "network.lapnet.num_layers") cfg.network.lapnet.num_layers = as_int();
-  else if (key == "network.lapnet.num_heads") cfg.network.lapnet.num_heads = as_int();
-  else if (key == "network.lapnet.heads_dim") cfg.network.lapnet.heads_dim = as_int();
-  else if (key == "network.lapnet.num_local_updates") cfg.network.lapnet.num_local_updates = as_int();
-  else if (key == "network.lapnet.use_layer_norm") cfg.network.lapnet.use_layer_norm = as_bool();
-  else if (key == "network.lapnet.use_input_bias") cfg.network.lapnet.use_input_bias = as_bool();
-  else if (key == "network.lapnet.use_backbone_bias") cfg.network.lapnet.use_backbone_bias = as_bool();
-  else if (key == "network.lapnet.jastrow_alpha_init") cfg.network.lapnet.jastrow_alpha_init = as_dbl();
-  else if (key == "network.lapnet.abs_isotropic") cfg.network.lapnet.abs_isotropic = as_bool();
-  else if (key == "network.psiformer.num_layers") cfg.network.psiformer.num_layers = as_int();
-  else if (key == "network.psiformer.num_heads") cfg.network.psiformer.num_heads = as_int();
-  else if (key == "network.psiformer.heads_dim") cfg.network.psiformer.heads_dim = as_int();
-  else if (key == "network.psiformer.mlp_hidden_dims") {
-    cfg.network.psiformer.mlp_hidden_dims.clear();
-    std::string cleaned;
-    for (char c : raw_val) {
-      if (c != '[' && c != ']' && c != '(' && c != ')') cleaned.push_back(c == ',' ? ' ' : c);
-    }
-    std::istringstream iss(cleaned);
-    int v = 0;
-    while (iss >> v) cfg.network.psiformer.mlp_hidden_dims.push_back(v);
-  }
-  else if (key == "network.psiformer.use_layer_norm") cfg.network.psiformer.use_layer_norm = as_bool();
-  else if (key == "network.psiformer.norm_type") cfg.network.psiformer.norm_type = raw_val;
-  else if (key == "network.psiformer.norm_position") cfg.network.psiformer.norm_position = raw_val;
-  else if (key == "network.psiformer.final_norm") cfg.network.psiformer.final_norm = as_bool();
-  else if (key == "network.psiformer.mlp_linear_out") cfg.network.psiformer.mlp_linear_out = as_bool();
-  else if (key == "network.psiformer.residual_init_scale") cfg.network.psiformer.residual_init_scale = as_dbl();
-  else if (key == "network.psiformer.spin_in_backbone") {
-    if (raw_val == "auto" || raw_val == "none" || raw_val == "None" || raw_val == "null" || raw_val == "-1") {
-      cfg.network.psiformer.spin_in_backbone = -1;
-    } else {
-      cfg.network.psiformer.spin_in_backbone = as_bool() ? 1 : 0;
-    }
-  }
-  else if (key == "network.nodusformer.num_layers") cfg.network.nodusformer.num_layers = as_int();
-  else if (key == "network.nodusformer.embed_dim") cfg.network.nodusformer.embed_dim = as_int();
-  else if (key == "network.nodusformer.num_heads") cfg.network.nodusformer.num_heads = as_int();
-  else if (key == "network.nodusformer.heads_dim") cfg.network.nodusformer.heads_dim = as_int();
-  else if (key == "network.nodusformer.qk_dim") cfg.network.nodusformer.qk_dim = as_int();
-  else if (key == "network.nodusformer.use_layer_norm") cfg.network.nodusformer.use_layer_norm = as_bool();
-  else if (key == "network.nodusformer.lowrank_rank") cfg.network.nodusformer.lowrank_rank = as_int();
-  else if (key == "network.nodusformer.use_neural_pair_jastrow") cfg.network.nodusformer.use_neural_pair_jastrow = as_bool();
-  else if (key == "network.nodusformer.pair_jastrow_ctx_dim") cfg.network.nodusformer.pair_jastrow_ctx_dim = as_int();
-  else if (key == "network.nodusformer.pair_jastrow_hidden_dim") cfg.network.nodusformer.pair_jastrow_hidden_dim = as_int();
-  else if (key == "network.nodusformer.pair_jastrow_scale") cfg.network.nodusformer.pair_jastrow_scale = as_dbl();
-  else if (key == "network.nodusformer.pair_jastrow_r0") cfg.network.nodusformer.pair_jastrow_r0 = as_dbl();
-  else if (key == "network.nodusformer.pair_jastrow_cutoff") cfg.network.nodusformer.pair_jastrow_cutoff = as_dbl();
-  else if (key == "network.nodusformer.attn_mode") {
-    std::string mode = raw_val;
-    std::transform(mode.begin(), mode.end(), mode.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    cfg.network.nodusformer.attn_mode = std::move(mode);
-  }
-  else if (key == "network.nodusformer.use_attn_out_proj") cfg.network.nodusformer.use_attn_out_proj = as_bool();
-  else if (key == "network.nodusformer.use_det_weights") cfg.network.nodusformer.use_det_weights = as_bool();
-  else if (key == "network.nodusformer.envelope_sigma_min") cfg.network.nodusformer.envelope_sigma_min = as_dbl();
-  else if (key == "network.nodusformer.pair_rbf_profile") {
-    std::string prof = raw_val;
-    std::transform(prof.begin(), prof.end(), prof.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    cfg.network.nodusformer.pair_rbf_profile = std::move(prof);
-  }
-  else if (key == "network.nodusformer.use_l0_residual") cfg.network.nodusformer.use_l0_residual = as_bool();
-  else if (key == "network.nodusformer.use_mb_jastrow") cfg.network.nodusformer.use_mb_jastrow = as_bool();
-  else if (key == "network.nodusformer.mb_jastrow_hidden_dim") cfg.network.nodusformer.mb_jastrow_hidden_dim = as_int();
-  else if (key == "network.nodusformer.use_en_jastrow") cfg.network.nodusformer.use_en_jastrow = as_bool();
-  else if (key == "network.nodusformer.en_jastrow_init_cusp_frac") cfg.network.nodusformer.en_jastrow_init_cusp_frac = as_dbl();
-  else if (key == "network.nodusformer.normalize_envelope_pi") cfg.network.nodusformer.normalize_envelope_pi = as_bool();
-  else if (key == "network.nodusformer.normalize_lowrank_heads") cfg.network.nodusformer.normalize_lowrank_heads = as_bool();
-  else if (key == "network.nodusformer.zora_envelope_init") cfg.network.nodusformer.zora_envelope_init = as_bool();
-  else if (key == "network.nodusformer.lowrank_v_kfac_kronecker") cfg.network.nodusformer.lowrank_v_kfac_kronecker = as_bool();
-  else if (key == "network.nodusformer.dense_steps" || key == "network.nodusformer.mlp_hidden_dims") {
-    if (key == "network.nodusformer.dense_steps" && raw_val == "null") {
-      cfg.network.nodusformer.dense_steps.reset();
-      return;
-    }
-    std::vector<int> dst;
-    std::string cur;
-    for (char ch : raw_val) {
-      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ') continue;
-      if (ch == ',') {
-        if (!cur.empty()) {
-          dst.push_back(std::stoi(cur));
-          cur.clear();
-        }
-      } else {
-        cur.push_back(ch);
+  return true;
+}
+
+void validate_fields_from_table(const FermiNetConfig& cfg) {
+  for (const auto& fd : field_table()) {
+    const void* p = fd.const_ptr(cfg);
+    if (fd.kind == FieldKind::Double) {
+      const double v = *static_cast<const double*>(p);
+      if (!std::isfinite(v)) {
+        throw std::invalid_argument(std::string("Config field '") + fd.path + "' must be finite");
+      }
+      if (scope_active(cfg, fd.scope) && !check_range_rule(v, fd.range, fd.lo, fd.hi)) {
+        throw std::invalid_argument(std::string("Config field '") + fd.path + "' out of valid range");
+      }
+    } else if (scope_active(cfg, fd.scope) && fd.range != RangeRule::None) {
+      double v = 0.0;
+      if (fd.kind == FieldKind::Int) v = static_cast<double>(*static_cast<const int*>(p));
+      else if (fd.kind == FieldKind::Int64) v = static_cast<double>(*static_cast<const std::int64_t*>(p));
+      else if (fd.kind == FieldKind::SizeT) v = static_cast<double>(*static_cast<const std::size_t*>(p));
+      else continue;
+      if (!check_range_rule(v, fd.range, fd.lo, fd.hi)) {
+        throw std::invalid_argument(std::string("Config field '") + fd.path + "' out of valid range");
       }
     }
-    if (!cur.empty()) dst.push_back(std::stoi(cur));
-    if (key == "network.nodusformer.dense_steps") cfg.network.nodusformer.dense_steps = std::move(dst);
-    else cfg.network.nodusformer.mlp_hidden_dims = std::move(dst);
   }
-  else if (key == "network.fir_nodusformer.num_layers") cfg.network.fir_nodusformer.num_layers = as_int();
-  else if (key == "network.fir_nodusformer.embed_dim") cfg.network.fir_nodusformer.embed_dim = as_int();
-  else if (key == "network.fir_nodusformer.num_heads") cfg.network.fir_nodusformer.num_heads = as_int();
-  else if (key == "network.fir_nodusformer.heads_dim") cfg.network.fir_nodusformer.heads_dim = as_int();
-  else if (key == "network.fir_nodusformer.qk_dim") cfg.network.fir_nodusformer.qk_dim = as_int();
-  else if (key == "network.fir_nodusformer.use_layer_norm") cfg.network.fir_nodusformer.use_layer_norm = as_bool();
-  else if (key == "network.fir_nodusformer.lowrank_rank") cfg.network.fir_nodusformer.lowrank_rank = as_int();
-  else if (key == "network.fir_nodusformer.use_neural_pair_jastrow") cfg.network.fir_nodusformer.use_neural_pair_jastrow = as_bool();
-  else if (key == "network.fir_nodusformer.pair_jastrow_ctx_dim") cfg.network.fir_nodusformer.pair_jastrow_ctx_dim = as_int();
-  else if (key == "network.fir_nodusformer.pair_jastrow_hidden_dim") cfg.network.fir_nodusformer.pair_jastrow_hidden_dim = as_int();
-  else if (key == "network.fir_nodusformer.pair_jastrow_scale") cfg.network.fir_nodusformer.pair_jastrow_scale = as_dbl();
-  else if (key == "network.fir_nodusformer.pair_jastrow_r0") cfg.network.fir_nodusformer.pair_jastrow_r0 = as_dbl();
-  else if (key == "network.fir_nodusformer.ee_cutoff") cfg.network.fir_nodusformer.ee_cutoff = as_dbl();
-  else if (key == "network.fir_nodusformer.en_cutoff") cfg.network.fir_nodusformer.en_cutoff = as_dbl();
-  else if (key == "network.fir_nodusformer.envelope_cutoff") cfg.network.fir_nodusformer.envelope_cutoff = as_dbl();
-  else if (key == "network.fir_nodusformer.jastrow_cutoff") cfg.network.fir_nodusformer.jastrow_cutoff = as_dbl();
-  else if (key == "network.fir_nodusformer.max_ee_neighbors") cfg.network.fir_nodusformer.max_ee_neighbors = as_int();
-  else if (key == "network.fir_nodusformer.max_en_neighbors") cfg.network.fir_nodusformer.max_en_neighbors = as_int();
-  else if (key == "network.fir_nodusformer.use_register_jastrow") cfg.network.fir_nodusformer.use_register_jastrow = as_bool();
-  else if (key == "network.fir_nodusformer.num_registers") cfg.network.fir_nodusformer.num_registers = as_int();
-  else if (key == "network.fir_nodusformer.register_dim") cfg.network.fir_nodusformer.register_dim = as_int();
-  else if (key == "network.fir_nodusformer.register_mlp_dim") cfg.network.fir_nodusformer.register_mlp_dim = as_int();
-  else if (key == "network.fir_nodusformer.dense_steps" || key == "network.fir_nodusformer.mlp_hidden_dims") {
-    if (key == "network.fir_nodusformer.dense_steps" && (raw_val == "null" || raw_val == "None")) {
-      cfg.network.fir_nodusformer.dense_steps.reset();
-      return;
+}
+
+std::vector<int> parse_int_list_str(const std::string& raw_val) {
+  std::vector<int> dst;
+  std::string cur;
+  for (char ch : raw_val) {
+    if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ' || ch == '\t') continue;
+    if (ch == ',') {
+      if (!cur.empty()) {
+        dst.push_back(parse_int_strict(cur));
+        cur.clear();
+      }
+    } else {
+      cur.push_back(ch);
     }
-    std::vector<int> dst;
-    std::string cur;
-    for (char ch : raw_val) {
-      if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ') continue;
-      if (ch == ',') {
-        if (!cur.empty()) {
-          dst.push_back(std::stoi(cur));
-          cur.clear();
+  }
+  if (!cur.empty()) dst.push_back(parse_int_strict(cur));
+  return dst;
+}
+
+std::vector<double> parse_dbl_list_str(const std::string& raw_val) {
+  std::vector<double> out;
+  std::string cur;
+  for (char ch : raw_val) {
+    if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == ' ' || ch == '\t') continue;
+    if (ch == ',') {
+      if (!cur.empty()) {
+        out.push_back(parse_dbl_strict(cur));
+        cur.clear();
+      }
+    } else {
+      cur.push_back(ch);
+    }
+  }
+  if (!cur.empty()) out.push_back(parse_dbl_strict(cur));
+  return out;
+}
+
+std::vector<std::string> parse_str_list_str(const std::string& raw_val) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char ch : raw_val) {
+    if (ch == '[' || ch == ']' || ch == '(' || ch == ')' || ch == '"' || ch == '\'' || ch == ' ' || ch == '\t') continue;
+    if (ch == ',') {
+      if (!cur.empty()) {
+        out.push_back(cur);
+        cur.clear();
+      }
+    } else {
+      cur.push_back(ch);
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+
+void apply_scalar_path(FermiNetConfig& cfg,
+                       const std::string& key,
+                       const std::string& raw_val,
+                       const std::unordered_set<std::string>* explicit_paths = nullptr) {
+  const auto& lookup = field_lookup();
+  const auto it = lookup.find(key);
+  if (it != lookup.end()) {
+    const FieldDesc* fd = it->second;
+    void* dst = fd->mut_ptr(cfg);
+    switch (fd->kind) {
+      case FieldKind::Bool: *static_cast<bool*>(dst) = parse_bool_strict(raw_val); break;
+      case FieldKind::Int: *static_cast<int*>(dst) = parse_int_strict(raw_val); break;
+      case FieldKind::Int64: *static_cast<std::int64_t*>(dst) = parse_i64_strict(raw_val); break;
+      case FieldKind::SizeT: *static_cast<std::size_t*>(dst) = parse_u64_strict(raw_val); break;
+      case FieldKind::Double: *static_cast<double*>(dst) = parse_dbl_strict(raw_val); break;
+      case FieldKind::String: *static_cast<std::string*>(dst) = raw_val; break;
+      case FieldKind::OptBool: {
+        auto* opt = static_cast<std::optional<bool>*>(dst);
+        if (raw_val == "null" || raw_val == "None" || raw_val == "auto") opt->reset();
+        else *opt = parse_bool_strict(raw_val);
+        break;
+      }
+      case FieldKind::SpinInBackbone: {
+        auto* sib = static_cast<int*>(dst);
+        if (raw_val == "auto" || raw_val == "none" || raw_val == "None" ||
+            raw_val == "null" || raw_val == "-1") {
+          *sib = -1;
+        } else {
+          *sib = parse_bool_strict(raw_val) ? 1 : 0;
         }
-      } else {
-        cur.push_back(ch);
+        break;
+      }
+      case FieldKind::TargetMj: {
+        auto* rc = static_cast<RelativisticConfig*>(dst);
+        if (raw_val == "none" || raw_val == "None" || raw_val == "null" || raw_val.empty()) {
+          rc->has_target_mj = false;
+          rc->target_mj = 0.0;
+        } else {
+          rc->has_target_mj = true;
+          rc->target_mj = parse_dbl_strict(raw_val);
+        }
+        break;
+      }
+      case FieldKind::DampingModeE: *static_cast<DampingMode*>(dst) = parse_damping_mode(raw_val); break;
+      case FieldKind::EkfacModeE: *static_cast<EkfacMode*>(dst) = parse_ekfac_mode(raw_val); break;
+      case FieldKind::GramModeE: *static_cast<GramMode*>(dst) = parse_gram_mode(raw_val); break;
+      case FieldKind::NystromDiagRegE: *static_cast<NystromDiagReg*>(dst) = parse_nystrom_diag_reg(raw_val); break;
+      case FieldKind::WdModeE: *static_cast<WeightDecayMode*>(dst) = parse_wd_mode(raw_val); break;
+      case FieldKind::TrustMetricE: *static_cast<TrustRegionMetric*>(dst) = parse_trust_metric(raw_val); break;
+      case FieldKind::SolverTypeE: *static_cast<SolverType*>(dst) = parse_solver_type(raw_val); break;
+      case FieldKind::KfacDiagModeE: *static_cast<KfacGenericDiagMode*>(dst) = parse_kfac_diag_mode(raw_val); break;
+      case FieldKind::AlphaModeE: *static_cast<AlphaScheduleMode*>(dst) = parse_alpha_mode(raw_val); break;
+      case FieldKind::SubsampleModeE: *static_cast<SubsampleMode*>(dst) = parse_subsample_mode(raw_val); break;
+      case FieldKind::MomentumGainModeE: *static_cast<MomentumGainMode*>(dst) = parse_momentum_gain_mode(raw_val); break;
+      case FieldKind::ResUseGeodesic: {
+        auto* rc = static_cast<ResConfig*>(dst);
+        const bool en = parse_bool_strict(raw_val);
+        rc->rnc_order = en ? 2 : 1;
+        rc->use_geodesic = en;
+        break;
+      }
+      case FieldKind::GeodesicGuardBool: {
+        auto* rg = static_cast<RncConfig*>(dst);
+        const bool en = parse_bool_strict(raw_val);
+        rg->min_ess = en ? 0.85 : 0.0;
+        rg->max_defect = en ? 0.5 : 0.0;
+        break;
       }
     }
-    if (!cur.empty()) dst.push_back(std::stoi(cur));
-    if (key == "network.fir_nodusformer.dense_steps") cfg.network.fir_nodusformer.dense_steps = std::move(dst);
-    else cfg.network.fir_nodusformer.mlp_hidden_dims = std::move(dst);
+    if (fd->post_set) fd->post_set(cfg, explicit_paths);
+    return;
   }
-  else if (key.rfind("network.symmetry_projection.", 0) == 0) {
-    apply_symmetry_subconfig_path(cfg.network.symmetry_projection, key.substr(28), raw_val);
+
+  if (key == "system.gen_ecp.species") cfg.system.gen_ecp.species = parse_str_list_str(raw_val);
+  else if (key == "system.pseudo_hamiltonian.species") cfg.system.pseudo_hamiltonian.species = parse_str_list_str(raw_val);
+  else if (key == "network.ferminet.schnet_electron_electron_convolutions") cfg.network.ferminet.schnet_electron_electron_convolutions = parse_int_list_str(raw_val);
+  else if (key == "network.ferminet.electron_nuclear_aux_dims") cfg.network.ferminet.electron_nuclear_aux_dims = parse_int_list_str(raw_val);
+  else if (key == "network.psiformer.mlp_hidden_dims") cfg.network.psiformer.mlp_hidden_dims = parse_int_list_str(raw_val);
+  else if (key == "network.nodusformer.mlp_hidden_dims") cfg.network.nodusformer.mlp_hidden_dims = parse_int_list_str(raw_val);
+  else if (key == "network.nodusformer.dense_steps") {
+    if (raw_val == "null" || raw_val == "None") cfg.network.nodusformer.dense_steps.reset();
+    else cfg.network.nodusformer.dense_steps = parse_int_list_str(raw_val);
   }
-  // Optim:
-  else if (key == "optim.objective") cfg.optim.objective = raw_val;
-  else if (key == "optim.iterations") cfg.optim.iterations = as_i64();
-  else if (key == "optim.optimizer") cfg.optim.optimizer = raw_val;
-  else if (key == "optim.clip_local_energy") cfg.optim.clip_local_energy = as_dbl();
-  else if (key == "optim.clip_local_energy_late") cfg.optim.clip_local_energy_late = as_dbl();
-  else if (key == "optim.clip_ramp_start") cfg.optim.clip_ramp_start = as_i64();
-  else if (key == "optim.clip_median") cfg.optim.clip_median = as_bool();
-  else if (key == "optim.center_at_clip") cfg.optim.center_at_clip = as_bool();
-  else if (key == "optim.reset_if_nan") cfg.optim.reset_if_nan = as_bool();
-  else if (key == "optim.ema_decay") cfg.optim.ema_decay = as_dbl();
-  else if (key == "optim.ema_start_step") cfg.optim.ema_start_step = as_i64();
-  else if (key == "optim.spin_energy") cfg.optim.spin_energy = as_dbl();
-  else if (key == "optim.restore_warmup_steps") cfg.optim.restore_warmup_steps = as_int();
-  else if (key == "optim.init_warmup_steps") cfg.optim.init_warmup_steps = as_int();
-  else if (key == "optim.det_gauge_recenter_every") cfg.optim.det_gauge_recenter_every = as_int();
-  else if (key == "optim.det_log_weight_floor") cfg.optim.det_log_weight_floor = as_dbl();
-  else if (key == "optim.det_log_weight_pull") cfg.optim.det_log_weight_pull = as_dbl();
-  else if (key == "optim.det_log_weight_warmup_steps") cfg.optim.det_log_weight_warmup_steps = as_i64();
-  else if (key == "optim.det_homeostat_floor") cfg.optim.det_homeostat_floor = as_dbl();
-  else if (key == "optim.det_homeostat_rate") cfg.optim.det_homeostat_rate = as_dbl();
-  else if (key == "optim.det_homeostat_max_step") cfg.optim.det_homeostat_max_step = as_dbl();
-  else if (key == "optim.det_homeostat_stop_step") cfg.optim.det_homeostat_stop_step = as_i64();
-  else if (key == "optim.det_mitosis_every") cfg.optim.det_mitosis_every = as_int();
-  else if (key == "optim.det_mitosis_min_prob") cfg.optim.det_mitosis_min_prob = as_dbl();
-  else if (key == "optim.det_mitosis_noise") cfg.optim.det_mitosis_noise = as_dbl();
-  else if (key == "optim.det_mitosis_max_per_event") cfg.optim.det_mitosis_max_per_event = as_int();
-  else if (key == "optim.det_mitosis_stop_step") cfg.optim.det_mitosis_stop_step = as_i64();
-  else if (key == "optim.lr.rate") cfg.optim.lr.rate = as_dbl();
-  else if (key == "optim.lr.decay") cfg.optim.lr.decay = as_dbl();
-  else if (key == "optim.lr.delay") cfg.optim.lr.delay = as_dbl();
-  else if (key == "optim.adam.b1") cfg.optim.adam.b1 = as_dbl();
-  else if (key == "optim.adam.b2") cfg.optim.adam.b2 = as_dbl();
-  else if (key == "optim.adam.eps") cfg.optim.adam.eps = as_dbl();
-  else if (key == "optim.kfac.damping") cfg.optim.kfac.damping = as_dbl();
-  else if (key == "optim.kfac.l2_reg") cfg.optim.kfac.l2_reg = as_dbl();
-  else if (key == "optim.kfac.momentum") cfg.optim.kfac.momentum = as_dbl();
-  else if (key == "optim.kfac.norm_constraint") cfg.optim.kfac.norm_constraint = as_dbl();
-  else if (key == "optim.kfac.cov_ema_decay") cfg.optim.kfac.cov_ema_decay = as_dbl();
-  else if (key == "optim.kfac.invert_every") cfg.optim.kfac.invert_every = as_int();
-  else if (key == "optim.kfac.center_diag") cfg.optim.kfac.center_diag = as_bool();
-  else if (key == "optim.spring.mu") cfg.optim.spring.momentum.mu = as_dbl();
-  else if (key == "optim.spring.mu_init") cfg.optim.spring.momentum.mu_init = as_dbl();
-  else if (key == "optim.spring.mu_warmup_steps") cfg.optim.spring.momentum.warmup_steps = as_i64();
-  else if (key == "optim.spring.damping") cfg.optim.spring.damping.damping = as_dbl();
-  else if (key == "optim.spring.damping_mode") cfg.optim.spring.damping.mode = parse_damping_mode(raw_val);
-  else if (key == "optim.spring.precond_power") cfg.optim.spring.precond.beta = as_dbl();
-  else if (key == "optim.spring.precond_ema_decay") cfg.optim.spring.precond.ema_decay = as_dbl();
-  else if (key == "optim.spring.precond_eps") cfg.optim.spring.precond.eps = as_dbl();
-  else if (key == "optim.spring.norm_constraint") cfg.optim.spring.norm_constraint = as_dbl();
-  else if (key == "optim.spring.gram_mode") cfg.optim.spring.gram.mode = parse_gram_mode(raw_val);
-  else if (key == "optim.spring.nystrom_rank") cfg.optim.spring.gram.nystrom_rank = as_u64();
-  else if (key == "optim.spring.mean_score_weight") cfg.optim.spring.gram.mean_score_weight = as_dbl();
-  else if (key == "optim.spring.weight_decay") cfg.optim.spring.weight_decay = as_dbl();
-  else if (key == "optim.spring.weight_decay_mode") cfg.optim.spring.weight_decay_mode = parse_wd_mode(raw_val);
-  else if (key == "optim.spring.rnc_order") cfg.optim.spring.rnc.order = as_int();
-  else if (key == "optim.spring.rnc_k3_tangent_rotation") cfg.optim.spring.rnc.k3_tangent_rotation = as_bool();
-  else if (key == "optim.kspring.subsample_size") cfg.optim.kspring.subsample_size = as_u64();
-  else if (key == "optim.kspring.alpha") cfg.optim.kspring.alpha.alpha = as_dbl();
-  else if (key == "optim.kspring.damping") cfg.optim.kspring.damping.damping = as_dbl();
-  else if (key == "optim.kspring.disjoint_grad") cfg.optim.kspring.disjoint_grad = as_bool();
-  else if (key == "optim.kspring.rnc_order") cfg.optim.kspring.rnc.order = as_int();
-  else if (key == "optim.ekspring.subsample_size") cfg.optim.ekspring.subsample_size = as_u64();
-  else if (key == "optim.ekspring.subsample_mode") {
-    std::string m = raw_val;
-    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (m == "jittered_stratified" || m == "stratified") cfg.optim.ekspring.subsample_mode = SubsampleMode::JitteredStratified;
-    else if (m == "contiguous" || m == "rotating") cfg.optim.ekspring.subsample_mode = SubsampleMode::Contiguous;
-    else throw std::invalid_argument("Unknown optim.ekspring.subsample_mode: " + raw_val);
+  else if (key == "network.fir_nodusformer.mlp_hidden_dims") cfg.network.fir_nodusformer.mlp_hidden_dims = parse_int_list_str(raw_val);
+  else if (key == "network.fir_nodusformer.dense_steps") {
+    if (raw_val == "null" || raw_val == "None") cfg.network.fir_nodusformer.dense_steps.reset();
+    else cfg.network.fir_nodusformer.dense_steps = parse_int_list_str(raw_val);
   }
-  else if (key == "optim.ekspring.alpha") cfg.optim.ekspring.alpha.alpha = as_dbl();
-  else if (key == "optim.ekspring.damping") cfg.optim.ekspring.damping.damping = as_dbl();
-  else if (key == "optim.ekspring.min_damping") cfg.optim.ekspring.damping.damping_min = as_dbl();
-  else if (key == "optim.ekspring.max_damping") cfg.optim.ekspring.damping.damping_max = as_dbl();
-  else if (key == "optim.ekspring.damping_mode") cfg.optim.ekspring.damping.mode = parse_damping_mode(raw_val);
-  else if (key == "optim.ekspring.damping_decay") cfg.optim.ekspring.damping.damping_decay = as_dbl();
-  else if (key == "optim.ekspring.damping_delay") cfg.optim.ekspring.damping.damping_delay = as_dbl();
-  else if (key == "optim.ekspring.lr_damping_coscale") cfg.optim.ekspring.lr_damping_coscale = as_dbl();
-  else if (key == "optim.ekspring.damping_noise_floor_scale") cfg.optim.ekspring.damping_noise_floor_scale = as_dbl();
-  else if (key == "optim.ekspring.cov_update_every") cfg.optim.ekspring.cov_update_every = as_int();
-  else if (key == "optim.ekspring.eig_update_every") cfg.optim.ekspring.eig_update_every = as_int();
-  else if (key == "optim.ekspring.cov_warmup_steps") cfg.optim.ekspring.cov_warmup_steps = as_int();
-  else if (key == "optim.ekspring.use_ekfac") cfg.optim.ekspring.use_ekfac = as_bool();
-  else if (key == "optim.ekspring.ekfac_mode") cfg.optim.ekspring.ekfac_mode = parse_ekfac_mode(raw_val);
-  else if (key == "optim.ekspring.centered_shrink_tau") cfg.optim.ekspring.centered_shrink_tau = as_dbl();
-  else if (key == "optim.ekspring.center_diag") cfg.optim.ekspring.center_diag = as_bool();
-  else if (key == "optim.ekspring.use_pi_damping") cfg.optim.ekspring.use_pi_damping = as_bool();
-  else if (key == "optim.ekspring.diag_raw_ekfac") cfg.optim.ekspring.diag_raw_ekfac = as_bool();
-  else if (key == "optim.ekspring.envelope_pi_damping_mult") cfg.optim.ekspring.envelope_pi_damping_mult = as_dbl();
-  else if (key == "optim.ekspring.envelope_sigma_damping_mult") cfg.optim.ekspring.envelope_sigma_damping_mult = as_dbl();
-  else if (key == "optim.ekspring.det_weights_damping_mult") cfg.optim.ekspring.det_weights_damping_mult = as_dbl();
-  else if (key == "optim.ekspring.lowrank_v_damping_mult") cfg.optim.ekspring.lowrank_v_damping_mult = as_dbl();
-  else if (key == "optim.ekspring.det_weights_wd") cfg.optim.ekspring.det_weights_wd = as_dbl();
-  else if (key == "optim.ekspring.use_oos_trust_region") cfg.optim.ekspring.use_oos_trust_region = as_bool();
-  else if (key == "optim.ekspring.oos_subsample_size") cfg.optim.ekspring.oos_subsample_size = as_u64();
-  else if (key == "optim.ekspring.oos_fs_scale") cfg.optim.ekspring.oos_fs_scale = as_dbl();
-  else if (key == "optim.ekspring.momentum") cfg.optim.ekspring.momentum.mu = as_dbl();
-  else if (key == "optim.ekspring.momentum_init") cfg.optim.ekspring.momentum.mu_init = as_dbl();
-  else if (key == "optim.ekspring.momentum_warmup") cfg.optim.ekspring.momentum.warmup_steps = as_i64();
-  else if (key == "optim.ekspring.norm_constraint") cfg.optim.ekspring.norm_anneal.nc_init = as_dbl();
-  else if (key == "optim.ekspring.norm_constraint_min") cfg.optim.ekspring.norm_anneal.nc_min = as_dbl();
-  else if (key == "optim.ekspring.norm_constraint_anneal_steps") cfg.optim.ekspring.norm_anneal.anneal_steps = as_i64();
-  else if (key == "optim.ekspring.anti_windup_factor") cfg.optim.ekspring.anti_windup_factor = as_dbl();
-  else if (key == "optim.ekspring.momentum_gain_mode") {
-    std::string m = raw_val;
-    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (m == "unit_ema" || m == "unitema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::UnitEma;
-    else if (m == "calibrated") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Calibrated;
-    else if (m == "ema") cfg.optim.ekspring.momentum_gain_mode = MomentumGainMode::Ema;
-    else throw std::invalid_argument("Unknown optim.ekspring.momentum_gain_mode: " + raw_val);
-  }
-  else if (key == "optim.ekspring.use_geodesic") cfg.optim.ekspring.use_geodesic = as_bool();
-  else if (key == "optim.ekspring.geodesic_max_ratio") cfg.optim.ekspring.geodesic_max_ratio = as_dbl();
-  else if (key == "optim.ekspring.geodesic_warmup_steps") cfg.optim.ekspring.geodesic_warmup_steps = as_i64();
-  else if (key == "optim.ekspring.geodesic_full_batch_vjp") cfg.optim.ekspring.geodesic_full_batch_vjp = as_bool();
-  else if (key == "optim.ekspring.geodesic_vjp_batch_size") cfg.optim.ekspring.geodesic_vjp_batch_size = as_u64();
-  else if (key == "optim.ekspring.geodesic_self_curvature") cfg.optim.ekspring.geodesic_self_curvature = as_bool();
-  else if (key == "optim.ekspring.geodesic_compare_tangent") cfg.optim.ekspring.geodesic_compare_tangent = as_bool();
-  else if (key == "optim.ekspring.geodesic_min_fs_norm") cfg.optim.ekspring.geodesic_min_fs_norm = as_dbl();
-  else if (key == "optim.ekspring.geodesic_clip_mad") cfg.optim.ekspring.geodesic_clip_mad = as_dbl();
-  else if (key == "optim.ekspring.geodesic_damping") cfg.optim.ekspring.geodesic_damping = as_dbl();
-  else if (key == "optim.ekspring.geodesic_oos_guard") cfg.optim.ekspring.geodesic_oos_guard = as_bool();
-  else if (key == "optim.ekspring.adaptive_fs_tr") cfg.optim.ekspring.adaptive_fs_tr = as_bool();
-  else if (key == "optim.ekspring.adaptive_fs_nc_min") cfg.optim.ekspring.adaptive_fs_nc_min = as_dbl();
-  else if (key == "optim.ekspring.adaptive_fs_nc_max") cfg.optim.ekspring.adaptive_fs_nc_max = as_dbl();
-  else if (key == "optim.ekspring.adaptive_fs_target_defect") cfg.optim.ekspring.adaptive_fs_target_defect = as_dbl();
-  else if (key == "optim.ekspring.adaptive_fs_min_ess") cfg.optim.ekspring.adaptive_fs_min_ess = as_dbl();
-  else if (key == "optim.ekspring.adaptive_fs_grow") cfg.optim.ekspring.adaptive_fs_grow = as_dbl();
-  else if (key == "optim.ekspring.adaptive_fs_shrink") cfg.optim.ekspring.adaptive_fs_shrink = as_dbl();
-  else if (key == "optim.ekspring.geodesic_guard") {
-    const bool en = as_bool();
-    cfg.optim.ekspring.geodesic_guard.min_ess = en ? 0.85 : 0.0;
-    cfg.optim.ekspring.geodesic_guard.max_defect = en ? 0.5 : 0.0;
-  }
-  else if (key == "optim.ekspring.centered_marginal_kfac") cfg.optim.ekspring.centered_marginal_kfac = as_bool();
-  else if (key == "optim.ekspring.ring_slots") cfg.optim.ekspring.ring_slots = as_u64();
-  else if (key == "optim.ekspring.ring_decay") cfg.optim.ekspring.ring_decay = as_dbl();
-  else if (key == "optim.ekspring.ring_geodesic_sigma_fs") cfg.optim.ekspring.ring_geodesic_sigma_fs = as_dbl();
-  else if (key == "optim.ekspring.ring_reset_fs_norm") cfg.optim.ekspring.ring_reset_fs_norm = as_dbl();
-  else if (key == "optim.ekspring.ring_vram_budget_gib") cfg.optim.ekspring.ring_vram_budget_gib = as_dbl();
-  else if (key == "optim.res.k" || key == "optim.res.K" || key == "optim.res.rnc_order") cfg.optim.res.rnc_order = as_int();
-  else if (key == "optim.res.r" || key == "optim.res.subsample_size") cfg.optim.res.subsample_size = as_u64();
-  else if (key == "optim.res.h" || key == "optim.res.H" || key == "optim.res.ring_slots") cfg.optim.res.ring_slots = as_u64();
-  else if (key == "optim.res.ck_ekfac" || key == "optim.res.centered_marginal_kfac") cfg.optim.res.ck_ekfac = as_bool();
-  else if (key == "optim.res.subsample_mode") {
-    std::string m = raw_val;
-    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (m == "jittered_stratified" || m == "stratified") cfg.optim.res.subsample_mode = SubsampleMode::JitteredStratified;
-    else if (m == "contiguous" || m == "rotating") cfg.optim.res.subsample_mode = SubsampleMode::Contiguous;
-    else throw std::invalid_argument("Unknown optim.res.subsample_mode: " + raw_val);
-  }
-  else if (key == "optim.res.alpha") cfg.optim.res.alpha.alpha = as_dbl();
-  else if (key == "optim.res.damping") cfg.optim.res.damping.damping = as_dbl();
-  else if (key == "optim.res.min_damping") cfg.optim.res.damping.damping_min = as_dbl();
-  else if (key == "optim.res.damping_mode") cfg.optim.res.damping.mode = parse_damping_mode(raw_val);
-  else if (key == "optim.res.damping_decay") cfg.optim.res.damping.damping_decay = as_dbl();
-  else if (key == "optim.res.damping_delay") cfg.optim.res.damping.damping_delay = as_dbl();
-  else if (key == "optim.res.l2_reg") cfg.optim.res.l2_reg = as_dbl();
-  else if (key == "optim.res.cov_ema_decay") cfg.optim.res.cov_ema_decay = as_dbl();
-  else if (key == "optim.res.cov_update_every") cfg.optim.res.cov_update_every = as_int();
-  else if (key == "optim.res.eig_update_every") cfg.optim.res.eig_update_every = as_int();
-  else if (key == "optim.res.cov_warmup_steps") cfg.optim.res.cov_warmup_steps = as_int();
-  else if (key == "optim.res.use_ekfac") cfg.optim.res.use_ekfac = as_bool();
-  else if (key == "optim.res.ekfac_mode") cfg.optim.res.ekfac_mode = parse_ekfac_mode(raw_val);
-  else if (key == "optim.res.centered_shrink_tau") cfg.optim.res.centered_shrink_tau = as_dbl();
-  else if (key == "optim.res.use_pi_damping") cfg.optim.res.use_pi_damping = as_bool();
-  else if (key == "optim.res.ekfac_ema_decay") cfg.optim.res.ekfac_ema_decay = as_dbl();
-  else if (key == "optim.res.use_oos_trust_region") cfg.optim.res.use_oos_trust_region = as_bool();
-  else if (key == "optim.res.oos_subsample_size") cfg.optim.res.oos_subsample_size = as_u64();
-  else if (key == "optim.res.oos_fs_scale") cfg.optim.res.oos_fs_scale = as_dbl();
-  else if (key == "optim.res.constrain_momentum") cfg.optim.res.constrain_momentum = as_bool();
-  else if (key == "optim.res.disjoint_grad") cfg.optim.res.disjoint_grad = as_bool();
-  else if (key == "optim.res.momentum") cfg.optim.res.momentum.mu = as_dbl();
-  else if (key == "optim.res.momentum_init") cfg.optim.res.momentum.mu_init = as_dbl();
-  else if (key == "optim.res.momentum_warmup") cfg.optim.res.momentum.warmup_steps = as_i64();
-  else if (key == "optim.res.norm_constraint") cfg.optim.res.norm_anneal.nc_init = as_dbl();
-  else if (key == "optim.res.norm_constraint_min") cfg.optim.res.norm_anneal.nc_min = as_dbl();
-  else if (key == "optim.res.norm_constraint_anneal_steps" || key == "optim.res.norm_anneal_steps") {
-    cfg.optim.res.norm_anneal.anneal_steps = as_i64();
-  }
-  else if (key == "optim.res.anti_windup_factor") cfg.optim.res.anti_windup_factor = as_dbl();
-  else if (key == "optim.res.momentum_gain_mode") {
-    std::string m = raw_val;
-    std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (m == "unit_ema" || m == "unitema") cfg.optim.res.momentum_gain_mode = MomentumGainMode::UnitEma;
-    else if (m == "calibrated") cfg.optim.res.momentum_gain_mode = MomentumGainMode::Calibrated;
-    else if (m == "ema") cfg.optim.res.momentum_gain_mode = MomentumGainMode::Ema;
-    else throw std::invalid_argument("Unknown optim.res.momentum_gain_mode: " + raw_val);
-  }
-  else if (key == "optim.res.weight_decay") cfg.optim.res.weight_decay = as_dbl();
-  else if (key == "optim.res.weight_decay_mode") cfg.optim.res.weight_decay_mode = parse_wd_mode(raw_val);
-  else if (key == "optim.res.mean_score_weight") cfg.optim.res.mean_score_weight = as_dbl();
-  else if (key == "optim.res.use_geodesic") cfg.optim.res.rnc_order = as_bool() ? 2 : 1;
-  else if (key == "optim.res.geodesic_max_ratio") cfg.optim.res.geodesic_max_ratio = as_dbl();
-  else if (key == "optim.res.geodesic_warmup_steps") cfg.optim.res.geodesic_warmup_steps = as_i64();
-  else if (key == "optim.res.geodesic_full_batch_vjp") cfg.optim.res.geodesic_full_batch_vjp = as_bool();
-  else if (key == "optim.res.geodesic_vjp_batch_size") cfg.optim.res.geodesic_vjp_batch_size = as_u64();
-  else if (key == "optim.res.geodesic_self_curvature") cfg.optim.res.geodesic_self_curvature = as_bool();
-  else if (key == "optim.res.geodesic_compare_tangent") cfg.optim.res.geodesic_compare_tangent = as_bool();
-  else if (key == "optim.res.geodesic_min_fs_norm") cfg.optim.res.geodesic_min_fs_norm = as_dbl();
-  else if (key == "optim.res.geodesic_clip_mad") cfg.optim.res.geodesic_clip_mad = as_dbl();
-  else if (key == "optim.res.geodesic_damping") cfg.optim.res.geodesic_damping = as_dbl();
-  else if (key == "optim.res.geodesic_oos_guard") cfg.optim.res.geodesic_oos_guard = as_bool();
-  else if (key == "optim.res.adaptive_fs_tr") cfg.optim.res.adaptive_fs_tr = as_bool();
-  else if (key == "optim.res.adaptive_fs_nc_min") cfg.optim.res.adaptive_fs_nc_min = as_dbl();
-  else if (key == "optim.res.adaptive_fs_nc_max") cfg.optim.res.adaptive_fs_nc_max = as_dbl();
-  else if (key == "optim.res.adaptive_fs_target_defect") cfg.optim.res.adaptive_fs_target_defect = as_dbl();
-  else if (key == "optim.res.adaptive_fs_min_ess") cfg.optim.res.adaptive_fs_min_ess = as_dbl();
-  else if (key == "optim.res.adaptive_fs_grow") cfg.optim.res.adaptive_fs_grow = as_dbl();
-  else if (key == "optim.res.adaptive_fs_shrink") cfg.optim.res.adaptive_fs_shrink = as_dbl();
-  else if (key == "optim.res.geodesic_guard") {
-    const bool en = as_bool();
-    cfg.optim.res.geodesic_guard.min_ess = en ? 0.85 : 0.0;
-    cfg.optim.res.geodesic_guard.max_defect = en ? 0.5 : 0.0;
-  }
-  else if (key == "optim.res.ring_decay") cfg.optim.res.ring_decay = as_dbl();
-  else if (key == "optim.res.ring_geodesic_sigma_fs") cfg.optim.res.ring_geodesic_sigma_fs = as_dbl();
-  else if (key == "optim.res.ring_reset_fs_norm") cfg.optim.res.ring_reset_fs_norm = as_dbl();
-  else if (key == "optim.res.ring_vram_budget_gib") cfg.optim.res.ring_vram_budget_gib = as_dbl();
-  else if (key == "optim.res.diag_raw_ekfac") cfg.optim.res.diag_raw_ekfac = as_bool();
-  else if (key == "optim.res.envelope_pi_damping_mult") cfg.optim.res.envelope_pi_damping_mult = as_dbl();
-  else if (key == "optim.res.envelope_sigma_damping_mult") cfg.optim.res.envelope_sigma_damping_mult = as_dbl();
-  else if (key == "optim.res.det_weights_damping_mult") cfg.optim.res.det_weights_damping_mult = as_dbl();
-  else if (key == "optim.res.lowrank_v_damping_mult") cfg.optim.res.lowrank_v_damping_mult = as_dbl();
-  else if (key == "optim.res.det_weights_wd") cfg.optim.res.det_weights_wd = as_dbl();
-  else if (key == "optim.adam_ekspring.b1") cfg.optim.adam_ekspring.b1 = as_dbl();
-  else if (key == "optim.adam_ekspring.b2") cfg.optim.adam_ekspring.b2 = as_dbl();
-  else if (key == "optim.adam_ekspring.eps_rel") cfg.optim.adam_ekspring.eps_rel = as_dbl();
-  else if (key == "optim.adam_ekspring.q_max") cfg.optim.adam_ekspring.q_max = as_dbl();
-  else if (key == "optim.adam_ekspring.rho_0") cfg.optim.adam_ekspring.rho_0 = as_dbl();
-  else if (key == "optim.adam_ekspring.rho_ema_decay") cfg.optim.adam_ekspring.rho_ema_decay = as_dbl();
-  else if (key == "optim.adam_ekspring.adam_damping") cfg.optim.adam_ekspring.adam_damping = as_dbl();
-  else if (key == "optim.adam_ekspring.fs_scale") cfg.optim.adam_ekspring.fs_scale = as_dbl();
-  else if (key == "optim.adam_ekspring.oos_fs_scale_adam") cfg.optim.adam_ekspring.oos_fs_scale_adam = as_dbl();
-  else if (key == "optim.adam_ekspring.progressive") cfg.optim.adam_ekspring.progressive = as_bool();
-  else if (key == "optim.robust.ps_clip") cfg.optim.robust.ps_clip = as_bool();
-  else if (key == "optim.robust.ps_clip_c_o") cfg.optim.robust.ps_clip_c_o = as_dbl();
-  else if (key == "optim.robust.ps_clip_c_e") cfg.optim.robust.ps_clip_c_e = as_dbl();
-  else if (key == "optim.robust.ps_clip_ess_min") cfg.optim.robust.ps_clip_ess_min = as_dbl();
-  else if (key == "optim.robust.ms_sr") cfg.optim.robust.ms_sr = as_bool();
-  else if (key == "optim.robust.ms_sr_k") cfg.optim.robust.ms_sr_k = as_int();
-  else if (key == "optim.robust.ms_sr_lambda_min") cfg.optim.robust.ms_sr_lambda_min = as_dbl();
-  else if (key == "optim.robust.ms_sr_use_gcv") cfg.optim.robust.ms_sr_use_gcv = as_bool();
-  else if (key == "optim.robust.prime_momentum") cfg.optim.robust.prime_momentum = as_bool();
-  else if (key == "optim.robust.prime_c0") cfg.optim.robust.prime_c0 = as_dbl();
-  else if (key == "optim.robust.prime_mu_max") cfg.optim.robust.prime_mu_max = as_dbl();
-  else if (key == "optim.robust.prime_beta") cfg.optim.robust.prime_beta = as_dbl();
-  else if (key == "optim.robust.prime_restart_cos") cfg.optim.robust.prime_restart_cos = as_dbl();
-  else if (key == "optim.robust.prime_restart_factor") cfg.optim.robust.prime_restart_factor = as_dbl();
-  else if (key == "optim.robust.fs_sgld") cfg.optim.robust.fs_sgld = as_bool();
-  else if (key == "optim.robust.fs_sgld_sigma0") cfg.optim.robust.fs_sgld_sigma0 = as_dbl();
-  else if (key == "optim.robust.fs_sgld_max_radius") cfg.optim.robust.fs_sgld_max_radius = as_dbl();
-  else if (key == "optim.robust.fs_sgld_polish_frac") cfg.optim.robust.fs_sgld_polish_frac = as_dbl();
-  else if (key == "optim.robust.fs_sgld_seed") cfg.optim.robust.fs_sgld_seed = as_u64();
-  else if (key == "optim.robust.sgdr_cycles") cfg.optim.robust.sgdr_cycles = as_int();
-  else if (key == "optim.robust.sgdr_cycle_mult") cfg.optim.robust.sgdr_cycle_mult = as_dbl();
-  else if (key == "optim.robust.sgdr_lr_min_ratio") cfg.optim.robust.sgdr_lr_min_ratio = as_dbl();
-  else if (key == "optim.robust.sgdr_reset_velocity") cfg.optim.robust.sgdr_reset_velocity = as_bool();
-  else if (key == "optim.robust.sgdr_best_restore") cfg.optim.robust.sgdr_best_restore = as_bool();
-  else if (key == "optim.robust.sgdr_ema_alpha") cfg.optim.robust.sgdr_ema_alpha = as_dbl();
-  else if (key == "optim.robust.sgdr_eval_warmup") cfg.optim.robust.sgdr_eval_warmup = as_int();
-  else if (key == "optim.robust.total_iterations") cfg.optim.robust.total_iterations = as_i64();
-  else if (key == "optim.second_order.cs_tr") cfg.optim.second_order.cs_tr = as_bool();
-  else if (key == "optim.second_order.cs_every") cfg.optim.second_order.cs_every = as_int();
-  else if (key == "optim.second_order.cs_warmup_steps") cfg.optim.second_order.cs_warmup_steps = as_int();
-  else if (key == "optim.second_order.cs_ess_min") cfg.optim.second_order.cs_ess_min = as_dbl();
-  else if (key == "optim.second_order.cs_ucb_kappa") cfg.optim.second_order.cs_ucb_kappa = as_dbl();
-  else if (key == "optim.second_order.cs_nc_min") cfg.optim.second_order.cs_nc_min = as_dbl();
-  else if (key == "optim.second_order.cs_nc_max") cfg.optim.second_order.cs_nc_max = as_dbl();
-  else if (key == "optim.second_order.cs_damping_min") cfg.optim.second_order.cs_damping_min = as_dbl();
-  else if (key == "optim.second_order.cs_damping_max") cfg.optim.second_order.cs_damping_max = as_dbl();
-  else if (key == "optim.second_order.cs_damping_factor") cfg.optim.second_order.cs_damping_factor = as_dbl();
-  else if (key == "optim.second_order.cs_use_scale_candidates") cfg.optim.second_order.cs_use_scale_candidates = as_bool();
-  else if (key == "optim.second_order.slm") cfg.optim.second_order.slm = as_bool();
-  else if (key == "optim.second_order.slm_every") cfg.optim.second_order.slm_every = as_int();
-  else if (key == "optim.second_order.slm_dim") cfg.optim.second_order.slm_dim = as_int();
-  else if (key == "optim.second_order.slm_fd_eps") cfg.optim.second_order.slm_fd_eps = as_dbl();
-  else if (key == "optim.second_order.slm_log_psi_fd_eps") cfg.optim.second_order.slm_log_psi_fd_eps = as_dbl();
-  else if (key == "optim.second_order.slm_diag_shift") cfg.optim.second_order.slm_diag_shift = as_dbl();
-  else if (key == "optim.second_order.slm_shift_min") cfg.optim.second_order.slm_shift_min = as_dbl();
-  else if (key == "optim.second_order.slm_shift_max") cfg.optim.second_order.slm_shift_max = as_dbl();
-  else if (key == "optim.second_order.slm_xi") cfg.optim.second_order.slm_xi = as_dbl();
-  else if (key == "optim.second_order.slm_max_radius") cfg.optim.second_order.slm_max_radius = as_dbl();
-  else if (key == "optim.second_order.slm_ess_min") cfg.optim.second_order.slm_ess_min = as_dbl();
-  else if (key == "optim.second_order.slm_ucb_kappa") cfg.optim.second_order.slm_ucb_kappa = as_dbl();
-  else if (key == "optim.second_order.slm_mad_clip") cfg.optim.second_order.slm_mad_clip = as_dbl();
-  else if (key == "optim.second_order.slm_svd_tol") cfg.optim.second_order.slm_svd_tol = as_dbl();
-  else if (key == "optim.second_order.slm_warmup_steps") cfg.optim.second_order.slm_warmup_steps = as_int();
-  else if (key == "optim.basis_anchor.enabled") cfg.optim.basis_anchor.enabled = as_bool();
-  else if (key == "optim.basis_anchor.target_state") cfg.optim.basis_anchor.target_state = as_int();
-  else if (key == "optim.basis_anchor.basis") cfg.optim.basis_anchor.basis = raw_val;
-  else if (key == "optim.basis_anchor.estimator") cfg.optim.basis_anchor.estimator = raw_val;
-  else if (key == "optim.basis_anchor.guiding_weight") cfg.optim.basis_anchor.guiding_weight = as_dbl();
-  else if (key == "optim.basis_anchor.anchor_batch_size") cfg.optim.basis_anchor.anchor_batch_size = as_int();
-  else if (key == "optim.basis_anchor.pretrain_orbital_iterations") cfg.optim.basis_anchor.pretrain_orbital_iterations = as_int();
-  else if (key == "optim.basis_anchor.pretrain_iterations") cfg.optim.basis_anchor.pretrain_iterations = as_int();
-  else if (key == "optim.basis_anchor.pretrain_lr") cfg.optim.basis_anchor.pretrain_lr = as_dbl();
-  else if (key == "optim.basis_anchor.pretrain_wf_lr") cfg.optim.basis_anchor.pretrain_wf_lr = as_dbl();
-  else if (key == "optim.basis_anchor.clip_overlap") cfg.optim.basis_anchor.clip_overlap = as_dbl();
-  else if (key == "optim.basis_anchor.penalty_weights") cfg.optim.basis_anchor.penalty_weights = as_dbl_vec();
-  else if (key == "optim.maxmin_anchor.enabled") cfg.optim.maxmin_anchor.enabled = as_bool();
-  else if (key == "optim.maxmin_anchor.subspace_dim") cfg.optim.maxmin_anchor.subspace_dim = as_int();
-  else if (key == "optim.maxmin_anchor.num_targets") cfg.optim.maxmin_anchor.num_targets = as_int();
-  else if (key == "optim.maxmin_anchor.stiefel_lr") cfg.optim.maxmin_anchor.stiefel_lr = as_dbl();
-  else if (key == "optim.maxmin_anchor.stiefel_steps") cfg.optim.maxmin_anchor.stiefel_steps = as_int();
-  else if (key == "optim.maxmin_anchor.retraction") cfg.optim.maxmin_anchor.retraction = raw_val;
-  else if (key == "optim.maxmin_anchor.penalty_weight") cfg.optim.maxmin_anchor.penalty_weight = as_dbl();
-  else if (key == "optim.maxmin_anchor.m_clip") cfg.optim.maxmin_anchor.m_clip = as_dbl();
-  else if (key == "optim.maxmin_anchor.anchor_batch_size") cfg.optim.maxmin_anchor.anchor_batch_size = as_int();
-  else if (key == "optim.core_hole.enabled") cfg.optim.core_hole.enabled = as_bool();
-  else if (key == "optim.core_hole.atom") cfg.optim.core_hole.atom = as_int();
-  else if (key == "optim.core_hole.spin") cfg.optim.core_hole.spin = as_int();
-  else if (key == "optim.core_hole.lam") cfg.optim.core_hole.lam = as_dbl();
-  else if (key == "optim.core_hole.lam_init") cfg.optim.core_hole.lam_init = as_dbl();
-  else if (key == "optim.core_hole.ramp_steps") cfg.optim.core_hole.ramp_steps = as_int();
-  else if (key == "optim.core_hole.num_electrons") cfg.optim.core_hole.num_electrons = as_int();
-  else if (key == "optim.core_hole.estimator") cfg.optim.core_hole.estimator = raw_val;
-  else if (key == "optim.core_hole.num_samples") cfg.optim.core_hole.num_samples = as_int();
-  else if (key == "optim.core_hole.antithetic") cfg.optim.core_hole.antithetic = as_bool();
-  else if (key == "optim.core_hole.num_radial") cfg.optim.core_hole.num_radial = as_int();
-  else if (key == "optim.core_hole.num_angular") cfg.optim.core_hole.num_angular = as_int();
-  else if (key == "optim.core_hole.quadrature_scale") cfg.optim.core_hole.quadrature_scale = as_dbl();
-  else if (key == "optim.core_hole.sample_electrons") cfg.optim.core_hole.sample_electrons = as_int();
-  else if (key == "optim.core_hole.ht_eps") cfg.optim.core_hole.ht_eps = as_dbl();
-  else if (key == "optim.core_hole.eval_deterministic_electrons") cfg.optim.core_hole.eval_deterministic_electrons = as_bool();
-  else if (key == "optim.core_hole.proposal_power") cfg.optim.core_hole.proposal_power = as_dbl();
-  else if (key == "optim.core_hole.proposal_components") cfg.optim.core_hole.proposal_components = as_int();
-  else if (key == "optim.core_hole.proposal_broad_weight") cfg.optim.core_hole.proposal_broad_weight = as_dbl();
-  else if (key == "optim.core_hole.log_ratio_clip") cfg.optim.core_hole.log_ratio_clip = as_dbl();
-  else if (key == "optim.core_hole.chi_source") cfg.optim.core_hole.chi_source = raw_val;
-  else if (key == "optim.core_hole.chi_file") cfg.optim.core_hole.chi_file = raw_val;
-  else if (key == "optim.core_hole.basis") cfg.optim.core_hole.basis = raw_val;
-  else if (key == "optim.core_hole.pretrain_delta_scf") cfg.optim.core_hole.pretrain_delta_scf = as_bool();
-  else if (key == "optim.landscape.tempered_mcmc") cfg.optim.landscape.tempered_mcmc = as_bool();
-  else if (key == "optim.landscape.alpha_init") cfg.optim.landscape.alpha_init = as_dbl();
-  else if (key == "optim.landscape.alpha_min") cfg.optim.landscape.alpha_min = as_dbl();
-  else if (key == "optim.landscape.ess_target_start") cfg.optim.landscape.ess_target_start = as_dbl();
-  else if (key == "optim.landscape.ess_target_end") cfg.optim.landscape.ess_target_end = as_dbl();
-  else if (key == "optim.landscape.alpha_anneal_frac") cfg.optim.landscape.alpha_anneal_frac = as_dbl();
-  else if (key == "optim.landscape.alpha_ctrl_gain") cfg.optim.landscape.alpha_ctrl_gain = as_dbl();
-  else if (key == "optim.landscape.logw_clip") cfg.optim.landscape.logw_clip = as_dbl();
-  else if (key == "optim.landscape.homotopy") cfg.optim.landscape.homotopy = as_bool();
-  else if (key == "optim.landscape.vee_scale_init") cfg.optim.landscape.vee_scale_init = as_dbl();
-  else if (key == "optim.landscape.vee_soft_eps_init") cfg.optim.landscape.vee_soft_eps_init = as_dbl();
-  else if (key == "optim.landscape.homotopy_frac") cfg.optim.landscape.homotopy_frac = as_dbl();
-  else if (key == "optim.landscape.off_policy_steps") cfg.optim.landscape.off_policy_steps = as_int();
-  else if (key == "optim.landscape.off_policy_ess_min") cfg.optim.landscape.off_policy_ess_min = as_dbl();
-  else if (key == "optim.landscape.off_policy_kl_max") cfg.optim.landscape.off_policy_kl_max = as_dbl();
-  else if (key == "optim.landscape.off_policy_logr_clip") cfg.optim.landscape.off_policy_logr_clip = as_dbl();
-  else if (key == "optim.landscape.off_policy_se_mult") cfg.optim.landscape.off_policy_se_mult = as_dbl();
-  else if (key == "optim.landscape.adaptive_rejuv_fs_thresh") cfg.optim.landscape.adaptive_rejuv_fs_thresh = as_dbl();
-  else if (key == "optim.landscape.adaptive_rejuv_extra_steps") cfg.optim.landscape.adaptive_rejuv_extra_steps = as_int();
-  else if (key == "optim.landscape.ema_eval_every") cfg.optim.landscape.ema_eval_every = as_int();
-  else if (key == "optim.round2.history_len") cfg.optim.round2.history_len = as_int();
-  else if (key == "optim.round2.history_gamma") cfg.optim.round2.history_gamma = as_dbl();
-  else if (key == "optim.round2.history_sigma_fs") cfg.optim.round2.history_sigma_fs = as_dbl();
-  else if (key == "optim.round2.gauge_weight") cfg.optim.round2.gauge_weight = as_dbl();
-  else if (key == "optim.round2.pt_rungs") cfg.optim.round2.pt_rungs = as_int();
-  else if (key == "optim.round2.pt_gamma_init") cfg.optim.round2.pt_gamma_init = as_dbl();
-  else if (key == "optim.round2.pt_gamma_min") cfg.optim.round2.pt_gamma_min = as_dbl();
-  else if (key == "optim.round2.pt_target_swap") cfg.optim.round2.pt_target_swap = as_dbl();
-  else if (key == "optim.round2.pt_ctrl_gain") cfg.optim.round2.pt_ctrl_gain = as_dbl();
-  else if (key == "optim.round2.pt_anneal_frac") cfg.optim.round2.pt_anneal_frac = as_dbl();
-  else if (key == "optim.round2.pt_logw_clip") cfg.optim.round2.pt_logw_clip = as_dbl();
-  else if (key == "optim.round2.two_way_damping") cfg.optim.round2.two_way_damping = as_bool();
-  else if (key == "optim.round2.damping_min") cfg.optim.round2.damping_min = as_dbl();
-  else if (key == "optim.round2.damping_max") cfg.optim.round2.damping_max = as_dbl();
-  else if (key == "optim.round2.snr_trust_region") cfg.optim.round2.snr_trust_region = as_bool();
-  else if (key == "optim.round2.nc_min") cfg.optim.round2.nc_min = as_dbl();
-  else if (key == "optim.round2.nc_max") cfg.optim.round2.nc_max = as_dbl();
-  else if (key == "optim.round2.snr_c_lo") cfg.optim.round2.snr_c_lo = as_dbl();
-  else if (key == "optim.round2.snr_c_hi") cfg.optim.round2.snr_c_hi = as_dbl();
-  else if (key == "optim.round2.snr_oos_cap") cfg.optim.round2.snr_oos_cap = as_dbl();
-  else if (key == "optim.round2.snr_polish_frac") cfg.optim.round2.snr_polish_frac = as_dbl();
-  else if (key == "optim.round2.snr_warmup_steps") cfg.optim.round2.snr_warmup_steps = as_int();
-  else if (key == "optim.round2.total_iterations") cfg.optim.round2.total_iterations = as_i64();
-  else if (key == "optim.lifecycle.enabled") cfg.optim.lifecycle.enabled = as_bool();
-  else if (key == "optim.lifecycle.probe_steps") cfg.optim.lifecycle.probe_steps = as_int();
-  else if (key == "optim.lifecycle.steady_vpe_thresh") cfg.optim.lifecycle.steady_vpe_thresh = as_dbl();
-  else if (key == "optim.lifecycle.steady_fs_thresh") cfg.optim.lifecycle.steady_fs_thresh = as_dbl();
-  else if (key == "optim.lifecycle.probe_steady_fs_thresh") cfg.optim.lifecycle.probe_steady_fs_thresh = as_dbl();
-  else if (key == "optim.lifecycle.descent_rel_vpe_thresh") cfg.optim.lifecycle.descent_rel_vpe_thresh = as_dbl();
-  else if (key == "optim.lifecycle.descent_rel_vpe_ratio") cfg.optim.lifecycle.descent_rel_vpe_ratio = as_dbl();
-  else if (key == "optim.lifecycle.steady_vpe_ratio_min") cfg.optim.lifecycle.steady_vpe_ratio_min = as_dbl();
-  else if (key == "optim.lifecycle.steady_cos_max" || key == "optim.lifecycle.steady_cos_thresh") cfg.optim.lifecycle.steady_cos_max = as_dbl();
-  else if (key == "optim.lifecycle.allow_homotopy") cfg.optim.lifecycle.allow_homotopy = as_bool();
-  else if (key == "optim.lifecycle.homotopy_min_electrons") cfg.optim.lifecycle.homotopy_min_electrons = as_int();
-  else if (key == "optim.lifecycle.homotopy_max_vpe") cfg.optim.lifecycle.homotopy_max_vpe = as_dbl();
-  else if (key == "optim.lifecycle.homotopy_vee_scale_init") cfg.optim.lifecycle.homotopy_vee_scale_init = as_dbl();
-  else if (key == "optim.lifecycle.escape_frac") cfg.optim.lifecycle.escape_frac = as_dbl();
-  else if (key == "optim.lifecycle.escape_min_steps") cfg.optim.lifecycle.escape_min_steps = as_int();
-  else if (key == "optim.lifecycle.escape_max_steps") cfg.optim.lifecycle.escape_max_steps = as_int();
-  else if (key == "optim.lifecycle.min_descent_steps") cfg.optim.lifecycle.min_descent_steps = as_int();
-  else if (key == "optim.lifecycle.max_descent_dwell_steps") cfg.optim.lifecycle.max_descent_dwell_steps = as_int();
-  else if (key == "optim.lifecycle.steady_confirm_steps") cfg.optim.lifecycle.steady_confirm_steps = as_int();
-  else if (key == "optim.lifecycle.steady_min_remaining_steps") cfg.optim.lifecycle.steady_min_remaining_steps = as_int();
-  else if (key == "optim.lifecycle.descent_damping_min") cfg.optim.lifecycle.descent_damping_min = as_dbl();
-  else if (key == "optim.lifecycle.descent_damping_max") cfg.optim.lifecycle.descent_damping_max = as_dbl();
-  else if (key == "optim.lifecycle.descent_nc_min") cfg.optim.lifecycle.descent_nc_min = as_dbl();
-  else if (key == "optim.lifecycle.descent_nc_max") cfg.optim.lifecycle.descent_nc_max = as_dbl();
-  else if (key == "optim.lifecycle.history_len") cfg.optim.lifecycle.history_len = as_int();
-  else if (key == "optim.lifecycle.history_vram_budget_gib") cfg.optim.lifecycle.history_vram_budget_gib = as_dbl();
-  else if (key == "optim.lifecycle.history_gamma") cfg.optim.lifecycle.history_gamma = as_dbl();
-  else if (key == "optim.lifecycle.history_sigma_fs") cfg.optim.lifecycle.history_sigma_fs = as_dbl();
-  else if (key == "optim.lifecycle.history_gauge_weight") cfg.optim.lifecycle.history_gauge_weight = as_dbl();
-  else if (key == "optim.lifecycle.history_alpha_target") cfg.optim.lifecycle.history_alpha_target = as_dbl();
-  else if (key == "optim.lifecycle.alpha_ramp_steps") cfg.optim.lifecycle.alpha_ramp_steps = as_int();
-  else if (key == "optim.lifecycle.steady_damping_min") cfg.optim.lifecycle.steady_damping_min = as_dbl();
-  else if (key == "optim.lifecycle.steady_damping_max") cfg.optim.lifecycle.steady_damping_max = as_dbl();
-  else if (key == "optim.lifecycle.steady_nc_min") cfg.optim.lifecycle.steady_nc_min = as_dbl();
-  else if (key == "optim.lifecycle.steady_nc_max") cfg.optim.lifecycle.steady_nc_max = as_dbl();
-  else if (key == "optim.lifecycle.min_steady_steps") cfg.optim.lifecycle.min_steady_steps = as_int();
-  else if (key == "optim.lifecycle.max_steady_dwell_steps") cfg.optim.lifecycle.max_steady_dwell_steps = as_int();
-  else if (key == "optim.lifecycle.downshift_grace_steps") cfg.optim.lifecycle.downshift_grace_steps = as_int();
-  else if (key == "optim.lifecycle.downshift_confirm_steps") cfg.optim.lifecycle.downshift_confirm_steps = as_int();
-  else if (key == "optim.lifecycle.downshift_vpe_mult") cfg.optim.lifecycle.downshift_vpe_mult = as_dbl();
-  else if (key == "optim.lifecycle.downshift_fs_mult") cfg.optim.lifecycle.downshift_fs_mult = as_dbl();
-  else if (key == "optim.lifecycle.plateau_downshift_vpe_mult") cfg.optim.lifecycle.plateau_downshift_vpe_mult = as_dbl();
-  else if (key == "optim.lifecycle.allow_plateau_break") cfg.optim.lifecycle.allow_plateau_break = as_bool();
-  else if (key == "optim.lifecycle.plateau_window") cfg.optim.lifecycle.plateau_window = as_int();
-  else if (key == "optim.lifecycle.plateau_z") cfg.optim.lifecycle.plateau_z = as_dbl();
-  else if (key == "optim.lifecycle.max_plateau_bursts") cfg.optim.lifecycle.max_plateau_bursts = as_int();
-  else if (key == "optim.lifecycle.plateau_burst_frac") cfg.optim.lifecycle.plateau_burst_frac = as_dbl();
-  else if (key == "optim.lifecycle.plateau_burst_min_steps") cfg.optim.lifecycle.plateau_burst_min_steps = as_int();
-  else if (key == "optim.lifecycle.plateau_burst_max_steps") cfg.optim.lifecycle.plateau_burst_max_steps = as_int();
-  else if (key == "optim.lifecycle.temp_alpha_init") cfg.optim.lifecycle.temp_alpha_init = as_dbl();
-  else if (key == "optim.lifecycle.temp_alpha_min") cfg.optim.lifecycle.temp_alpha_min = as_dbl();
-  else if (key == "optim.lifecycle.temp_ess_start") cfg.optim.lifecycle.temp_ess_start = as_dbl();
-  else if (key == "optim.lifecycle.temp_ess_end") cfg.optim.lifecycle.temp_ess_end = as_dbl();
-  else if (key == "optim.lifecycle.temp_anneal_frac") cfg.optim.lifecycle.temp_anneal_frac = as_dbl();
-  else if (key == "optim.lifecycle.temp_ctrl_gain") cfg.optim.lifecycle.temp_ctrl_gain = as_dbl();
-  else if (key == "optim.lifecycle.temp_logw_clip") cfg.optim.lifecycle.temp_logw_clip = as_dbl();
-  else if (key == "optim.lifecycle.polish_frac") cfg.optim.lifecycle.polish_frac = as_dbl();
-  else if (key == "optim.lifecycle.polish_min_steps") cfg.optim.lifecycle.polish_min_steps = as_int();
-  else if (key == "optim.lifecycle.polish_hist_vpe_max") cfg.optim.lifecycle.polish_hist_vpe_max = as_dbl();
-  else if (key == "optim.lifecycle.polish_hist_fs_max") cfg.optim.lifecycle.polish_hist_fs_max = as_dbl();
-  else if (key == "optim.lifecycle.polish_lr_min_ratio") cfg.optim.lifecycle.polish_lr_min_ratio = as_dbl();
-  else if (key == "optim.lifecycle.use_ps_clip") cfg.optim.lifecycle.use_ps_clip = as_bool();
-  else if (key == "optim.lifecycle.ps_clip_min_electrons") cfg.optim.lifecycle.ps_clip_min_electrons = as_int();
-  else if (key == "optim.lifecycle.ps_clip_c_o") cfg.optim.lifecycle.ps_clip_c_o = as_dbl();
-  else if (key == "optim.lifecycle.ps_clip_c_e") cfg.optim.lifecycle.ps_clip_c_e = as_dbl();
-  else if (key == "optim.lifecycle.total_iterations") cfg.optim.lifecycle.total_iterations = as_i64();
-  else if (key == "optim.vmc_overlap.overlap_penalty") cfg.optim.vmc_overlap.overlap_penalty = as_dbl();
-  else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = as_dbl_vec();
-  else if (key.rfind("optim.symmetry.", 0) == 0) {
-    apply_symmetry_subconfig_path(cfg.optim.symmetry, key.substr(15), raw_val);
-  }
-  // Log, Pretrain, Observables, Debug:
-  else if (key == "log.stats_frequency") cfg.log.stats_frequency = as_int();
-  else if (key == "log.save_frequency") cfg.log.save_frequency = as_dbl();
-  else if (key == "log.save_path") cfg.log.save_path = raw_val;
-  else if (key == "log.restore_path") cfg.log.restore_path = raw_val;
-  else if (key == "pretrain.method") cfg.pretrain.method = raw_val;
-  else if (key == "pretrain.iterations") cfg.pretrain.iterations = as_int();
-  else if (key == "pretrain.basis") cfg.pretrain.basis = raw_val;
-  else if (key == "pretrain.scf_fraction") cfg.pretrain.scf_fraction = as_dbl();
-  else if (key == "pretrain.optimizer") cfg.pretrain.optimizer = raw_val;
-  else if (key == "pretrain.lr") cfg.pretrain.lr = as_dbl();
-  else if (key == "observables.s2") cfg.observables.s2 = as_bool();
-  else if (key == "observables.dipole") cfg.observables.dipole = as_bool();
-  else if (key == "observables.density") cfg.observables.density = as_bool();
-  else if (key == "observables.breit_pauli") cfg.observables.breit_pauli = as_bool();
-  else if (key == "observables.breit_pauli_width") cfg.observables.breit_pauli_width = as_dbl();
-  else if (key == "observables.spin_orbit") cfg.observables.spin_orbit = as_bool();
-  else if (key == "observables.zora_scaled") cfg.observables.zora_scaled = as_bool();
-  else if (key == "observables.bp_so_2e") cfg.observables.bp_so_2e = as_bool();
-  else if (key == "observables.bp_so_2e_width") cfg.observables.bp_so_2e_width = as_dbl();
-  else if (key.rfind("observables.symmetry.", 0) == 0) {
-    apply_symmetry_subconfig_path(cfg.observables.symmetry, key.substr(21), raw_val);
-  }
-  else if (key == "debug.deterministic") cfg.debug.deterministic = as_bool();
-  else if (key == "debug.check_nan") cfg.debug.check_nan = as_bool();
+  else if (key == "optim.basis_anchor.penalty_weights") cfg.optim.basis_anchor.penalty_weights = parse_dbl_list_str(raw_val);
+  else if (key == "optim.vmc_overlap.weights") cfg.optim.vmc_overlap.weights = parse_dbl_list_str(raw_val);
   else {
     throw std::invalid_argument("Unknown FermiNetConfig key: " + key);
   }
 }
 
-void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVal& v) {
+struct JsonBuilder {
+  struct Item {
+    std::string key;
+    std::string raw_json;
+    std::unique_ptr<JsonBuilder> obj;
+  };
+  std::vector<Item> items;
+  std::unordered_map<std::string, std::size_t> index;
+
+  void set_raw(std::string_view path, std::string raw) {
+    const std::size_t dot = path.find('.');
+    if (dot == std::string_view::npos) {
+      std::string k(path);
+      auto it = index.find(k);
+      if (it == index.end()) {
+        index.emplace(k, items.size());
+        items.push_back(Item{std::move(k), std::move(raw), nullptr});
+      } else {
+        items[it->second].raw_json = std::move(raw);
+        items[it->second].obj.reset();
+      }
+      return;
+    }
+    std::string head(path.substr(0, dot));
+    auto it = index.find(head);
+    JsonBuilder* child = nullptr;
+    if (it == index.end()) {
+      auto ptr = std::make_unique<JsonBuilder>();
+      child = ptr.get();
+      index.emplace(head, items.size());
+      items.push_back(Item{std::move(head), {}, std::move(ptr)});
+    } else {
+      if (!items[it->second].obj) {
+        items[it->second].obj = std::make_unique<JsonBuilder>();
+        items[it->second].raw_json.clear();
+      }
+      child = items[it->second].obj.get();
+    }
+    child->set_raw(path.substr(dot + 1), std::move(raw));
+  }
+
+  void emit(std::ostringstream& o, int indent = 0) const {
+    const std::string pad(static_cast<std::size_t>(indent), ' ');
+    const std::string cpad(static_cast<std::size_t>(indent + 2), ' ');
+    o << "{\n";
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      o << cpad << json_escape(items[i].key) << ": ";
+      if (items[i].obj) {
+        items[i].obj->emit(o, indent + 2);
+      } else {
+        o << items[i].raw_json;
+      }
+      o << (i + 1 < items.size() ? ",\n" : "\n");
+    }
+    o << pad << "}";
+  }
+};
+
+std::string format_finite_double(double v, const char* path) {
+  if (!std::isfinite(v)) {
+    throw std::invalid_argument(std::string("Non-finite floating-point value for config key '") + path + "'");
+  }
+  std::ostringstream oss;
+  oss.precision(16);
+  oss << v;
+  return oss.str();
+}
+
+std::string format_int_vec(const std::vector<int>& vec) {
+  std::ostringstream o;
+  o << "[";
+  for (std::size_t i = 0; i < vec.size(); ++i) o << (i ? ", " : "") << vec[i];
+  o << "]";
+  return o.str();
+}
+
+std::string format_dbl_vec(const std::vector<double>& vec, const char* path) {
+  std::ostringstream o;
+  o.precision(16);
+  o << "[";
+  for (std::size_t i = 0; i < vec.size(); ++i) {
+    if (!std::isfinite(vec[i])) {
+      throw std::invalid_argument(std::string("Non-finite floating-point element in '") + path + "'");
+    }
+    o << (i ? ", " : "") << vec[i];
+  }
+  o << "]";
+  return o.str();
+}
+
+std::string format_str_vec(const std::vector<std::string>& vec) {
+  std::ostringstream o;
+  o << "[";
+  for (std::size_t i = 0; i < vec.size(); ++i) o << (i ? ", " : "") << json_escape(vec[i]);
+  o << "]";
+  return o.str();
+}
+
+std::string format_vec3(const std::array<double, 3>& v, const char* path) {
+  for (double x : v) {
+    if (!std::isfinite(x)) {
+      throw std::invalid_argument(std::string("Non-finite floating-point element in '") + path + "'");
+    }
+  }
+  std::ostringstream o;
+  o.precision(16);
+  o << "[" << v[0] << ", " << v[1] << ", " << v[2] << "]";
+  return o.str();
+}
+
+void collect_json_field_paths(const std::string& prefix,
+                              const JsonVal& v,
+                              std::unordered_set<std::string>& out) {
+  if (v.type == JsonVal::kObj) {
+    for (const auto& kv : v.obj) {
+      const std::string sub = prefix.empty() ? kv.first : (prefix + "." + kv.first);
+      collect_json_field_paths(sub, kv.second, out);
+    }
+    return;
+  }
+  if (!prefix.empty()) {
+    const auto& lookup = field_lookup();
+    const auto it = lookup.find(prefix);
+    if (it != lookup.end()) {
+      out.insert(it->second->path);
+    } else {
+      out.insert(prefix);
+    }
+  }
+}
+
+void walk_json_tree(FermiNetConfig& cfg,
+                    const std::string& prefix,
+                    const JsonVal& v,
+                    const std::unordered_set<std::string>* explicit_paths = nullptr) {
   if (prefix == "system.electrons" && v.type == JsonVal::kArr && v.arr.size() == 2) {
     cfg.system.electrons = {static_cast<int>(v.arr[0].num), static_cast<int>(v.arr[1].num)};
     return;
@@ -2639,6 +3059,16 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     cfg.system.pbc_lattice = LatticeSpec::from_lattice(A);
     return;
   }
+  if (prefix == "system.gen_ecp.species" && v.type == JsonVal::kArr) {
+    cfg.system.gen_ecp.species.clear();
+    for (const auto& x : v.arr) cfg.system.gen_ecp.species.push_back(x.str);
+    return;
+  }
+  if (prefix == "system.pseudo_hamiltonian.species" && v.type == JsonVal::kArr) {
+    cfg.system.pseudo_hamiltonian.species.clear();
+    for (const auto& x : v.arr) cfg.system.pseudo_hamiltonian.species.push_back(x.str);
+    return;
+  }
   if (prefix == "network.ferminet.hidden_dims" && v.type == JsonVal::kArr) {
     cfg.network.ferminet.hidden_dims.clear();
     for (const auto& pair : v.arr) {
@@ -2647,6 +3077,16 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
             static_cast<int>(pair.arr[0].num), static_cast<int>(pair.arr[1].num));
       }
     }
+    return;
+  }
+  if (prefix == "network.ferminet.schnet_electron_electron_convolutions" && v.type == JsonVal::kArr) {
+    cfg.network.ferminet.schnet_electron_electron_convolutions.clear();
+    for (const auto& x : v.arr) cfg.network.ferminet.schnet_electron_electron_convolutions.push_back(static_cast<int>(x.num));
+    return;
+  }
+  if (prefix == "network.ferminet.electron_nuclear_aux_dims" && v.type == JsonVal::kArr) {
+    cfg.network.ferminet.electron_nuclear_aux_dims.clear();
+    for (const auto& x : v.arr) cfg.network.ferminet.electron_nuclear_aux_dims.push_back(static_cast<int>(x.num));
     return;
   }
   if (prefix == "network.psiformer.mlp_hidden_dims" && v.type == JsonVal::kArr) {
@@ -2704,7 +3144,6 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     for (const auto& x : v.arr) cfg.optim.vmc_overlap.weights.push_back(x.num);
     return;
   }
-
   if (prefix == "observables.spin_orbit_center") {
     if (v.type == JsonVal::kNull) {
       cfg.observables.has_spin_orbit_center = false;
@@ -2715,697 +3154,189 @@ void walk_json_tree(FermiNetConfig& cfg, const std::string& prefix, const JsonVa
     return;
   }
   if (v.type == JsonVal::kNull) {
-    if (prefix == "system.relativistic.target_mj" || prefix == "network.psiformer.spin_in_backbone") {
-      apply_scalar_path(cfg, prefix, "null");
+    if (prefix == "system.relativistic.target_mj" ||
+        prefix == "network.psiformer.spin_in_backbone" ||
+        prefix == "mcmc.metric_drift" ||
+        prefix == "mcmc.unr_metric_drift") {
+      apply_scalar_path(cfg, prefix, "null", explicit_paths);
     }
-    return;
-  }
-
-  if (v.type == JsonVal::kNull && (prefix == "mcmc.metric_drift" || prefix == "mcmc.unr_metric_drift")) {
-    cfg.mcmc.metric_drift.reset();
     return;
   }
   if (v.type == JsonVal::kObj) {
     for (const auto& kv : v.obj) {
       const std::string sub = prefix.empty() ? kv.first : (prefix + "." + kv.first);
-      walk_json_tree(cfg, sub, kv.second);
+      walk_json_tree(cfg, sub, kv.second, explicit_paths);
     }
     return;
   }
   if (v.type == JsonVal::kBool) {
-    apply_scalar_path(cfg, prefix, v.b ? "true" : "false");
+    apply_scalar_path(cfg, prefix, v.b ? "true" : "false", explicit_paths);
   } else if (v.type == JsonVal::kStr) {
-    apply_scalar_path(cfg, prefix, v.str);
+    apply_scalar_path(cfg, prefix, v.str, explicit_paths);
   } else if (v.type == JsonVal::kNum) {
     std::ostringstream oss;
     oss.precision(17);
     oss << v.num;
-    apply_scalar_path(cfg, prefix, oss.str());
+    apply_scalar_path(cfg, prefix, oss.str(), explicit_paths);
   }
 }
 
 }  // namespace
 
 std::string FermiNetConfig::to_json() const {
-  std::ostringstream o;
-  o.precision(16);
-  o << "{\n";
-  o << "  \"batch_size\": " << batch_size << ",\n";
-  o << "  \"use_x64\": " << (use_x64 ? "true" : "false") << ",\n";
-  o << "  \"config_module\": " << json_escape(config_module) << ",\n";
-
-  o << "  \"system\": {\n";
-  o << "    \"electrons\": [" << system.electrons[0] << ", " << system.electrons[1] << "],\n";
-  o << "    \"ndim\": " << system.ndim << ",\n";
-  o << "    \"parity\": " << system.parity << ",\n";
-  o << "    \"charge\": " << system.charge << ",\n";
-  o << "    \"spin\": " << system.spin << ",\n";
-  o << "    \"units\": " << json_escape(system.units) << ",\n";
-  o << "    \"states\": " << system.states << ",\n";
-  o << "    \"ecp\": " << json_escape(system.ecp) << ",\n";
-  o << "    \"ecp_quadrature_id\": " << json_escape(system.ecp_quadrature_id) << ",\n";
-  {
-    const auto& rc = system.relativistic;
-    o << "    \"relativistic\": {\"hamiltonian\": " << json_escape(rc.hamiltonian)
-      << ", \"speed_of_light\": " << rc.speed_of_light
-      << ", \"zora_potential\": " << json_escape(rc.zora_potential)
-      << ", \"spin_orbit\": " << (rc.spin_orbit ? "true" : "false")
-      << ", \"nuclear_singularity\": " << (rc.nuclear_singularity ? "true" : "false")
-      << ", \"singularity_radius\": " << rc.singularity_radius
-      << ", \"spin_representation\": " << json_escape(rc.spin_representation)
-      << ", \"spin_backbone_max_electrons\": " << rc.spin_backbone_max_electrons
-      << ", \"so_adapted_orbitals\": " << (rc.so_adapted_orbitals ? "true" : "false")
-      << ", \"thomson_cusp\": " << (rc.thomson_cusp ? "true" : "false")
-      << ", \"marginal_spin_max_electrons\": " << rc.marginal_spin_max_electrons
-      << ", \"so_screening\": " << json_escape(rc.so_screening)
-      << ", \"target_mj\": ";
-    if (rc.has_target_mj) o << rc.target_mj;
-    else o << "null";
-    o << ", \"mj_projection_order\": " << rc.mj_projection_order
-      << ", \"so_ecp_quad_points\": " << rc.so_ecp_quad_points
-      << ", \"so_ecp\": " << json_escape(rc.so_ecp)
-      << ", \"j0_projection\": " << json_escape(rc.j0_projection) << "},\n";
+  JsonBuilder jb;
+  for (const auto& fd : field_table()) {
+    if (!fd.emit_in_json) continue;
+    const void* p = fd.const_ptr(*this);
+    switch (fd.kind) {
+      case FieldKind::Bool:
+        jb.set_raw(fd.path, *static_cast<const bool*>(p) ? "true" : "false");
+        break;
+      case FieldKind::Int:
+        jb.set_raw(fd.path, std::to_string(*static_cast<const int*>(p)));
+        break;
+      case FieldKind::Int64:
+        jb.set_raw(fd.path, std::to_string(*static_cast<const std::int64_t*>(p)));
+        break;
+      case FieldKind::SizeT:
+        jb.set_raw(fd.path, std::to_string(*static_cast<const std::size_t*>(p)));
+        break;
+      case FieldKind::Double:
+        jb.set_raw(fd.path, format_finite_double(*static_cast<const double*>(p), fd.path));
+        break;
+      case FieldKind::String:
+        jb.set_raw(fd.path, json_escape(*static_cast<const std::string*>(p)));
+        break;
+      case FieldKind::OptBool: {
+        const auto& ob = *static_cast<const std::optional<bool>*>(p);
+        jb.set_raw(fd.path, ob.has_value() ? (*ob ? "true" : "false") : "null");
+        break;
+      }
+      case FieldKind::SpinInBackbone: {
+        const int v = *static_cast<const int*>(p);
+        jb.set_raw(fd.path, v < 0 ? "null" : (v ? "true" : "false"));
+        break;
+      }
+      case FieldKind::TargetMj: {
+        const auto& rc = *static_cast<const RelativisticConfig*>(p);
+        jb.set_raw(fd.path, rc.has_target_mj
+                                ? format_finite_double(rc.target_mj, fd.path)
+                                : "null");
+        break;
+      }
+      case FieldKind::DampingModeE:
+        jb.set_raw(fd.path, json_escape(damping_mode_str(*static_cast<const DampingMode*>(p))));
+        break;
+      case FieldKind::EkfacModeE:
+        jb.set_raw(fd.path, json_escape(ekfac_mode_str(*static_cast<const EkfacMode*>(p))));
+        break;
+      case FieldKind::GramModeE:
+        jb.set_raw(fd.path, json_escape(gram_mode_str(*static_cast<const GramMode*>(p))));
+        break;
+      case FieldKind::NystromDiagRegE:
+        jb.set_raw(fd.path, json_escape(nystrom_diag_reg_str(*static_cast<const NystromDiagReg*>(p))));
+        break;
+      case FieldKind::WdModeE:
+        jb.set_raw(fd.path, json_escape(wd_mode_str(*static_cast<const WeightDecayMode*>(p))));
+        break;
+      case FieldKind::TrustMetricE:
+        jb.set_raw(fd.path, json_escape(trust_metric_str(*static_cast<const TrustRegionMetric*>(p))));
+        break;
+      case FieldKind::SolverTypeE:
+        jb.set_raw(fd.path, json_escape(solver_type_str(*static_cast<const SolverType*>(p))));
+        break;
+      case FieldKind::KfacDiagModeE:
+        jb.set_raw(fd.path, json_escape(kfac_diag_mode_str(*static_cast<const KfacGenericDiagMode*>(p))));
+        break;
+      case FieldKind::AlphaModeE:
+        jb.set_raw(fd.path, json_escape(alpha_mode_str(*static_cast<const AlphaScheduleMode*>(p))));
+        break;
+      case FieldKind::SubsampleModeE:
+        jb.set_raw(fd.path, json_escape(subsample_mode_str(*static_cast<const SubsampleMode*>(p))));
+        break;
+      case FieldKind::MomentumGainModeE:
+        jb.set_raw(fd.path, json_escape(momentum_gain_mode_str(*static_cast<const MomentumGainMode*>(p))));
+        break;
+      case FieldKind::ResUseGeodesic:
+      case FieldKind::GeodesicGuardBool:
+        break;
+    }
   }
+
+  jb.set_raw("system.electrons",
+             "[" + std::to_string(system.electrons[0]) + ", " + std::to_string(system.electrons[1]) + "]");
+  jb.set_raw("system.gen_ecp.species", format_str_vec(system.gen_ecp.species));
+  jb.set_raw("system.pseudo_hamiltonian.species", format_str_vec(system.pseudo_hamiltonian.species));
   if (system.pbc_lattice.enabled) {
-    o << "    \"pbc_lattice\": [";
-    for (int i = 0; i < 9; ++i) o << (i ? ", " : "") << system.pbc_lattice.lattice[i];
-    o << "],\n";
-  }
-  o << "    \"molecule\": [";
-  for (std::size_t i = 0; i < system.molecule.size(); ++i) {
-    const auto& a = system.molecule[i];
-    o << (i ? ", " : "") << "{\"symbol\": " << json_escape(a.symbol)
-      << ", \"atomic_number\": " << a.atomic_number
-      << ", \"charge\": " << a.charge
-      << ", \"core_electrons\": " << a.core_electrons
-      << ", \"coords\": [" << a.coords[0] << ", " << a.coords[1] << ", " << a.coords[2] << "]}";
-  }
-  o << "]\n  },\n";
-
-  o << "  \"mcmc\": {\n";
-  o << "    \"burn_in\": " << mcmc.burn_in << ", \"restore_burn_in\": " << mcmc.restore_burn_in
-    << ", \"steps\": " << mcmc.steps
-    << ", \"init_width\": " << mcmc.init_width << ", \"move_width\": " << mcmc.move_width
-    << ", \"adapt_frequency\": " << mcmc.adapt_frequency << ", \"blocks\": " << mcmc.blocks
-    << ", \"kernel\": " << json_escape(mcmc.kernel)
-    << ", \"adapt_mode\": " << json_escape(mcmc.adapt_mode)
-    << ", \"scale_mode\": " << json_escape(mcmc.scale_mode)
-    << ", \"core_scale\": " << mcmc.core_scale
-    << ", \"drift_damping\": " << json_escape(mcmc.drift_damping)
-    << ", \"max_drift_norm\": " << mcmc.max_drift_norm
-    << ", \"momentum_persistence\": " << mcmc.momentum_persistence
-    << ", \"metric_drift\": "
-    << (mcmc.metric_drift.has_value() ? (*mcmc.metric_drift ? "true" : "false") : "null")
-    << ", \"single_electron_steps\": " << mcmc.single_electron_steps
-    << ", \"mtm_trials\": " << mcmc.mtm_trials
-    << ", \"scale_by_nuclear_distance\": " << (mcmc.scale_by_nuclear_distance ? "true" : "false")
-    << ", \"spin_sampling\": " << (mcmc.spin_sampling ? "true" : "false")
-    << ", \"spin_flips\": " << mcmc.spin_flips << "\n  },\n";
-
-  o << "  \"smc\": {\"enabled\": " << (smc.enabled ? "true" : "false")
-    << ", \"ess_threshold\": " << smc.ess_threshold
-    << ", \"resampling\": " << json_escape(smc.resampling)
-    << ", \"log_weight_clip\": " << smc.log_weight_clip
-    << ", \"adaptive_steps\": " << (smc.adaptive_steps ? "true" : "false") << "},\n";
-
-  o << "  \"network\": {\n";
-  o << "    \"network_type\": " << json_escape(network.network_type)
-    << ", \"complex\": " << (network.complex_output ? "true" : "false")
-    << ", \"spinor\": " << (network.spinor ? "true" : "false")
-    << ", \"determinants\": " << network.determinants
-    << ", \"full_det\": " << (network.full_det ? "true" : "false")
-    << ", \"bias_orbitals\": " << (network.bias_orbitals ? "true" : "false")
-    << ", \"rescale_inputs\": " << ((is_lapnet(network.network_type) ? network.lapnet.rescale_inputs : network.rescale_inputs) ? "true" : "false")
-    << ", \"zora_features\": " << (network.zora_features ? "true" : "false")
-    << ", \"jastrow\": " << json_escape(network.jastrow)
-    << ", \"envelope\": " << json_escape(network.envelope) << ",\n";
-  o << "    \"ferminet\": {\"hidden_dims\": [";
-  for (std::size_t i = 0; i < network.ferminet.hidden_dims.size(); ++i) {
-    o << (i ? ", " : "") << "[" << network.ferminet.hidden_dims[i].first << ", "
-      << network.ferminet.hidden_dims[i].second << "]";
-  }
-  o << "]},\n";
-  if (is_lapnet(network.network_type)) {
-    o << "    \"lapnet\": {"
-      << "\"num_layers\": " << network.lapnet.num_layers
-      << ", \"num_heads\": " << network.lapnet.num_heads
-      << ", \"heads_dim\": " << network.lapnet.heads_dim
-      << ", \"num_local_updates\": " << network.lapnet.num_local_updates
-      << ", \"use_layer_norm\": " << (network.lapnet.use_layer_norm ? "true" : "false")
-      << ", \"use_input_bias\": " << (network.lapnet.use_input_bias ? "true" : "false")
-      << ", \"use_backbone_bias\": " << (network.lapnet.use_backbone_bias ? "true" : "false")
-      << ", \"jastrow_alpha_init\": " << network.lapnet.jastrow_alpha_init
-      << ", \"abs_isotropic\": " << (network.lapnet.abs_isotropic ? "true" : "false")
-      << "},\n";
-  }
-  o << "    \"psiformer\": {\"num_layers\": " << network.psiformer.num_layers
-    << ", \"num_heads\": " << network.psiformer.num_heads
-    << ", \"heads_dim\": " << network.psiformer.heads_dim
-    << ", \"mlp_hidden_dims\": [";
-  for (std::size_t i = 0; i < network.psiformer.mlp_hidden_dims.size(); ++i) {
-    o << (i ? ", " : "") << network.psiformer.mlp_hidden_dims[i];
-  }
-  o << "]"
-    << ", \"use_layer_norm\": " << (network.psiformer.use_layer_norm ? "true" : "false")
-    << ", \"norm_type\": " << json_escape(network.psiformer.norm_type)
-    << ", \"norm_position\": " << json_escape(network.psiformer.norm_position)
-    << ", \"final_norm\": " << (network.psiformer.final_norm ? "true" : "false")
-    << ", \"mlp_linear_out\": " << (network.psiformer.mlp_linear_out ? "true" : "false")
-    << ", \"residual_init_scale\": " << network.psiformer.residual_init_scale
-    << ", \"spin_in_backbone\": "
-    << (network.psiformer.spin_in_backbone < 0 ? "null"
-        : (network.psiformer.spin_in_backbone ? "true" : "false")) << "},\n";
-  o << "    \"nodusformer\": {\"num_layers\": " << network.nodusformer.num_layers
-    << ", \"embed_dim\": " << network.nodusformer.embed_dim
-    << ", \"num_heads\": " << network.nodusformer.num_heads
-    << ", \"heads_dim\": " << network.nodusformer.heads_dim
-    << ", \"qk_dim\": " << network.nodusformer.qk_dim
-    << ", \"use_layer_norm\": " << (network.nodusformer.use_layer_norm ? "true" : "false")
-    << ", \"lowrank_rank\": " << network.nodusformer.lowrank_rank
-    << ", \"use_neural_pair_jastrow\": " << (network.nodusformer.use_neural_pair_jastrow ? "true" : "false")
-    << ", \"pair_jastrow_ctx_dim\": " << network.nodusformer.pair_jastrow_ctx_dim
-    << ", \"pair_jastrow_hidden_dim\": " << network.nodusformer.pair_jastrow_hidden_dim
-    << ", \"pair_jastrow_scale\": " << network.nodusformer.pair_jastrow_scale
-    << ", \"pair_jastrow_r0\": " << network.nodusformer.pair_jastrow_r0
-    << ", \"pair_jastrow_cutoff\": " << network.nodusformer.pair_jastrow_cutoff
-    << ", \"attn_mode\": " << json_escape(network.nodusformer.attn_mode)
-    << ", \"use_attn_out_proj\": " << (network.nodusformer.use_attn_out_proj ? "true" : "false")
-    << ", \"use_det_weights\": " << (network.nodusformer.use_det_weights ? "true" : "false")
-    << ", \"envelope_sigma_min\": " << network.nodusformer.envelope_sigma_min
-    << ", \"pair_rbf_profile\": " << json_escape(network.nodusformer.pair_rbf_profile)
-    << ", \"use_l0_residual\": " << (network.nodusformer.use_l0_residual ? "true" : "false")
-    << ", \"use_mb_jastrow\": " << (network.nodusformer.use_mb_jastrow ? "true" : "false")
-    << ", \"mb_jastrow_hidden_dim\": " << network.nodusformer.mb_jastrow_hidden_dim
-    << ", \"use_en_jastrow\": " << (network.nodusformer.use_en_jastrow ? "true" : "false")
-    << ", \"en_jastrow_init_cusp_frac\": " << network.nodusformer.en_jastrow_init_cusp_frac
-    << ", \"normalize_envelope_pi\": " << (network.nodusformer.normalize_envelope_pi ? "true" : "false")
-    << ", \"normalize_lowrank_heads\": " << (network.nodusformer.normalize_lowrank_heads ? "true" : "false")
-    << ", \"zora_envelope_init\": " << (network.nodusformer.zora_envelope_init ? "true" : "false")
-    << ", \"lowrank_v_kfac_kronecker\": " << (network.nodusformer.lowrank_v_kfac_kronecker ? "true" : "false")
-    << ", \"mlp_hidden_dims\": [";
-  for (std::size_t i = 0; i < network.nodusformer.mlp_hidden_dims.size(); ++i) {
-    o << (i ? ", " : "") << network.nodusformer.mlp_hidden_dims[i];
-  }
-  o << "], \"dense_steps\": ";
-  if (network.nodusformer.dense_steps) {
-    o << "[";
-    const auto& steps = *network.nodusformer.dense_steps;
-    for (std::size_t i = 0; i < steps.size(); ++i) o << (i ? ", " : "") << steps[i];
-    o << "]";
-  } else o << "null";
-  o << "},\n";
-  o << "    \"fir_nodusformer\": {\"num_layers\": " << network.fir_nodusformer.num_layers
-    << ", \"embed_dim\": " << network.fir_nodusformer.embed_dim
-    << ", \"num_heads\": " << network.fir_nodusformer.num_heads
-    << ", \"heads_dim\": " << network.fir_nodusformer.heads_dim
-    << ", \"qk_dim\": " << network.fir_nodusformer.qk_dim
-    << ", \"use_layer_norm\": " << (network.fir_nodusformer.use_layer_norm ? "true" : "false")
-    << ", \"lowrank_rank\": " << network.fir_nodusformer.lowrank_rank
-    << ", \"use_neural_pair_jastrow\": " << (network.fir_nodusformer.use_neural_pair_jastrow ? "true" : "false")
-    << ", \"pair_jastrow_ctx_dim\": " << network.fir_nodusformer.pair_jastrow_ctx_dim
-    << ", \"pair_jastrow_hidden_dim\": " << network.fir_nodusformer.pair_jastrow_hidden_dim
-    << ", \"pair_jastrow_scale\": " << network.fir_nodusformer.pair_jastrow_scale
-    << ", \"pair_jastrow_r0\": " << network.fir_nodusformer.pair_jastrow_r0
-    << ", \"ee_cutoff\": " << network.fir_nodusformer.ee_cutoff
-    << ", \"en_cutoff\": " << network.fir_nodusformer.en_cutoff
-    << ", \"envelope_cutoff\": " << network.fir_nodusformer.envelope_cutoff
-    << ", \"jastrow_cutoff\": " << network.fir_nodusformer.jastrow_cutoff
-    << ", \"max_ee_neighbors\": " << network.fir_nodusformer.max_ee_neighbors
-    << ", \"max_en_neighbors\": " << network.fir_nodusformer.max_en_neighbors
-    << ", \"use_register_jastrow\": " << (network.fir_nodusformer.use_register_jastrow ? "true" : "false")
-    << ", \"num_registers\": " << network.fir_nodusformer.num_registers
-    << ", \"register_dim\": " << network.fir_nodusformer.register_dim
-    << ", \"register_mlp_dim\": " << network.fir_nodusformer.register_mlp_dim
-    << ", \"mlp_hidden_dims\": [";
-  for (std::size_t i = 0; i < network.fir_nodusformer.mlp_hidden_dims.size(); ++i) {
-    o << (i ? ", " : "") << network.fir_nodusformer.mlp_hidden_dims[i];
-  }
-  o << "], \"dense_steps\": ";
-  if (network.fir_nodusformer.dense_steps) {
-    o << "[";
-    const auto& steps = *network.fir_nodusformer.dense_steps;
-    for (std::size_t i = 0; i < steps.size(); ++i) o << (i ? ", " : "") << steps[i];
-    o << "]";
-  } else o << "null";
-  o << "},\n";
-  o << "    \"symmetry_projection\": ";
-  write_symmetry_subconfig_json(o, network.symmetry_projection);
-  o << "\n  },\n";
-
-  o << "  \"optim\": {\n";
-  o << "    \"objective\": " << json_escape(optim.objective)
-    << ", \"iterations\": " << optim.iterations
-    << ", \"optimizer\": " << json_escape(optim.optimizer)
-    << ", \"clip_local_energy\": " << optim.clip_local_energy
-    << ", \"clip_local_energy_late\": " << optim.clip_local_energy_late
-    << ", \"clip_ramp_start\": " << optim.clip_ramp_start
-    << ", \"clip_median\": " << (optim.clip_median ? "true" : "false")
-    << ", \"center_at_clip\": " << (optim.center_at_clip ? "true" : "false")
-    << ", \"reset_if_nan\": " << (optim.reset_if_nan ? "true" : "false")
-    << ", \"ema_decay\": " << optim.ema_decay
-    << ", \"ema_start_step\": " << optim.ema_start_step
-    << ", \"spin_energy\": " << optim.spin_energy
-    << ", \"restore_warmup_steps\": " << optim.restore_warmup_steps
-    << ", \"init_warmup_steps\": " << optim.init_warmup_steps
-    << ", \"det_gauge_recenter_every\": " << optim.det_gauge_recenter_every
-    << ", \"det_log_weight_floor\": " << optim.det_log_weight_floor
-    << ", \"det_log_weight_pull\": " << optim.det_log_weight_pull
-    << ", \"det_log_weight_warmup_steps\": " << optim.det_log_weight_warmup_steps
-    << ", \"det_homeostat_floor\": " << optim.det_homeostat_floor
-    << ", \"det_homeostat_rate\": " << optim.det_homeostat_rate
-    << ", \"det_homeostat_max_step\": " << optim.det_homeostat_max_step
-    << ", \"det_homeostat_stop_step\": " << optim.det_homeostat_stop_step
-    << ", \"det_mitosis_every\": " << optim.det_mitosis_every
-    << ", \"det_mitosis_min_prob\": " << optim.det_mitosis_min_prob
-    << ", \"det_mitosis_noise\": " << optim.det_mitosis_noise
-    << ", \"det_mitosis_max_per_event\": " << optim.det_mitosis_max_per_event
-    << ", \"det_mitosis_stop_step\": " << optim.det_mitosis_stop_step << ",\n";
-  o << "    \"lr\": {\"rate\": " << optim.lr.rate << ", \"decay\": " << optim.lr.decay
-    << ", \"delay\": " << optim.lr.delay << "},\n";
-  o << "    \"kfac\": {\"damping\": " << optim.kfac.damping << ", \"l2_reg\": " << optim.kfac.l2_reg
-    << ", \"momentum\": " << optim.kfac.momentum << ", \"norm_constraint\": " << optim.kfac.norm_constraint
-    << ", \"cov_ema_decay\": " << optim.kfac.cov_ema_decay << ", \"invert_every\": " << optim.kfac.invert_every
-    << ", \"center_diag\": " << (optim.kfac.center_diag ? "true" : "false") << "},\n";
-  o << "    \"spring\": {\"mu\": " << optim.spring.momentum.mu
-    << ", \"mu_init\": " << optim.spring.momentum.mu_init
-    << ", \"mu_warmup_steps\": " << optim.spring.momentum.warmup_steps
-    << ", \"damping\": " << optim.spring.damping.damping
-    << ", \"damping_mode\": " << json_escape(damping_mode_str(optim.spring.damping.mode))
-    << ", \"precond_power\": " << optim.spring.precond.beta
-    << ", \"precond_ema_decay\": " << optim.spring.precond.ema_decay
-    << ", \"precond_eps\": " << optim.spring.precond.eps
-    << ", \"norm_constraint\": " << optim.spring.norm_constraint
-    << ", \"gram_mode\": " << json_escape(gram_mode_str(optim.spring.gram.mode))
-    << ", \"nystrom_rank\": " << optim.spring.gram.nystrom_rank
-    << ", \"mean_score_weight\": " << optim.spring.gram.mean_score_weight
-    << ", \"weight_decay\": " << optim.spring.weight_decay
-    << ", \"weight_decay_mode\": " << json_escape(wd_mode_str(optim.spring.weight_decay_mode))
-    << ", \"rnc_order\": " << optim.spring.rnc.order
-    << ", \"rnc_k3_tangent_rotation\": " << (optim.spring.rnc.k3_tangent_rotation ? "true" : "false") << "},\n";
-  o << "    \"kspring\": {\"subsample_size\": " << optim.kspring.subsample_size
-    << ", \"alpha\": " << optim.kspring.alpha.alpha
-    << ", \"damping\": " << optim.kspring.damping.damping
-    << ", \"disjoint_grad\": " << (optim.kspring.disjoint_grad ? "true" : "false")
-    << ", \"rnc_order\": " << optim.kspring.rnc.order << "},\n";
-  o << "    \"ekspring\": {\"subsample_size\": " << optim.ekspring.subsample_size
-    << ", \"subsample_mode\": "
-    << json_escape(optim.ekspring.subsample_mode == SubsampleMode::Contiguous ? "contiguous" : "jittered_stratified")
-    << ", \"alpha\": " << optim.ekspring.alpha.alpha
-    << ", \"damping\": " << optim.ekspring.damping.damping
-    << ", \"min_damping\": " << optim.ekspring.damping.damping_min
-    << ", \"max_damping\": " << optim.ekspring.damping.damping_max
-    << ", \"damping_mode\": " << json_escape(damping_mode_str(optim.ekspring.damping.mode))
-    << ", \"damping_decay\": " << optim.ekspring.damping.damping_decay
-    << ", \"damping_delay\": " << optim.ekspring.damping.damping_delay
-    << ", \"lr_damping_coscale\": " << optim.ekspring.lr_damping_coscale
-    << ", \"damping_noise_floor_scale\": " << optim.ekspring.damping_noise_floor_scale
-    << ", \"use_ekfac\": " << (optim.ekspring.use_ekfac ? "true" : "false")
-    << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.ekspring.ekfac_mode))
-    << ", \"centered_shrink_tau\": " << optim.ekspring.centered_shrink_tau
-    << ", \"center_diag\": " << (optim.ekspring.center_diag ? "true" : "false")
-    << ", \"use_pi_damping\": " << (optim.ekspring.use_pi_damping ? "true" : "false")
-    << ", \"diag_raw_ekfac\": " << (optim.ekspring.diag_raw_ekfac ? "true" : "false")
-    << ", \"envelope_pi_damping_mult\": " << optim.ekspring.envelope_pi_damping_mult
-    << ", \"envelope_sigma_damping_mult\": " << optim.ekspring.envelope_sigma_damping_mult
-    << ", \"det_weights_damping_mult\": " << optim.ekspring.det_weights_damping_mult
-    << ", \"lowrank_v_damping_mult\": " << optim.ekspring.lowrank_v_damping_mult
-    << ", \"det_weights_wd\": " << optim.ekspring.det_weights_wd
-    << ", \"use_oos_trust_region\": " << (optim.ekspring.use_oos_trust_region ? "true" : "false")
-    << ", \"oos_subsample_size\": " << optim.ekspring.oos_subsample_size
-    << ", \"oos_fs_scale\": " << optim.ekspring.oos_fs_scale
-    << ", \"eig_update_every\": " << optim.ekspring.eig_update_every
-    << ", \"cov_update_every\": " << optim.ekspring.cov_update_every
-    << ", \"cov_warmup_steps\": " << optim.ekspring.cov_warmup_steps
-    << ", \"momentum\": " << optim.ekspring.momentum.mu
-    << ", \"momentum_init\": " << optim.ekspring.momentum.mu_init
-    << ", \"momentum_warmup\": " << optim.ekspring.momentum.warmup_steps
-    << ", \"momentum_gain_mode\": "
-    << json_escape(optim.ekspring.momentum_gain_mode == MomentumGainMode::UnitEma
-                       ? "unit_ema"
-                       : (optim.ekspring.momentum_gain_mode == MomentumGainMode::Calibrated
-                              ? "calibrated"
-                              : "ema"))
-    << ", \"anti_windup_factor\": " << optim.ekspring.anti_windup_factor
-    << ", \"norm_constraint\": " << optim.ekspring.norm_anneal.nc_init
-    << ", \"norm_constraint_min\": " << optim.ekspring.norm_anneal.nc_min
-    << ", \"norm_constraint_anneal_steps\": " << optim.ekspring.norm_anneal.anneal_steps
-    << ", \"use_geodesic\": " << (optim.ekspring.use_geodesic ? "true" : "false")
-    << ", \"geodesic_max_ratio\": " << optim.ekspring.geodesic_max_ratio
-    << ", \"geodesic_warmup_steps\": " << optim.ekspring.geodesic_warmup_steps
-    << ", \"geodesic_full_batch_vjp\": " << (optim.ekspring.geodesic_full_batch_vjp ? "true" : "false")
-    << ", \"geodesic_vjp_batch_size\": " << optim.ekspring.geodesic_vjp_batch_size
-    << ", \"geodesic_self_curvature\": " << (optim.ekspring.geodesic_self_curvature ? "true" : "false")
-    << ", \"geodesic_compare_tangent\": " << (optim.ekspring.geodesic_compare_tangent ? "true" : "false")
-    << ", \"geodesic_min_fs_norm\": " << optim.ekspring.geodesic_min_fs_norm
-    << ", \"geodesic_clip_mad\": " << optim.ekspring.geodesic_clip_mad
-    << ", \"geodesic_damping\": " << optim.ekspring.geodesic_damping
-    << ", \"geodesic_oos_guard\": " << (optim.ekspring.geodesic_oos_guard ? "true" : "false")
-    << ", \"adaptive_fs_tr\": " << (optim.ekspring.adaptive_fs_tr ? "true" : "false")
-    << ", \"adaptive_fs_nc_min\": " << optim.ekspring.adaptive_fs_nc_min
-    << ", \"adaptive_fs_nc_max\": " << optim.ekspring.adaptive_fs_nc_max
-    << ", \"adaptive_fs_target_defect\": " << optim.ekspring.adaptive_fs_target_defect
-    << ", \"adaptive_fs_min_ess\": " << optim.ekspring.adaptive_fs_min_ess
-    << ", \"adaptive_fs_grow\": " << optim.ekspring.adaptive_fs_grow
-    << ", \"adaptive_fs_shrink\": " << optim.ekspring.adaptive_fs_shrink
-    << ", \"geodesic_guard\": "
-    << ((optim.ekspring.geodesic_guard.min_ess > 0.0 ||
-         optim.ekspring.geodesic_guard.max_defect > 0.0) ? "true" : "false")
-    << ", \"centered_marginal_kfac\": " << (optim.ekspring.centered_marginal_kfac ? "true" : "false")
-    << ", \"ring_slots\": " << optim.ekspring.ring_slots
-    << ", \"ring_decay\": " << optim.ekspring.ring_decay
-    << ", \"ring_geodesic_sigma_fs\": " << optim.ekspring.ring_geodesic_sigma_fs
-    << ", \"ring_reset_fs_norm\": " << optim.ekspring.ring_reset_fs_norm
-    << ", \"ring_vram_budget_gib\": " << optim.ekspring.ring_vram_budget_gib << "},\n";
-  o << "    \"res\": {\"k\": " << optim.res.rnc_order
-    << ", \"r\": " << optim.res.subsample_size
-    << ", \"h\": " << optim.res.ring_slots
-    << ", \"ck_ekfac\": " << (optim.res.ck_ekfac ? "true" : "false")
-    << ", \"subsample_mode\": "
-    << json_escape(optim.res.subsample_mode == SubsampleMode::Contiguous ? "contiguous" : "jittered_stratified")
-    << ", \"alpha\": " << optim.res.alpha.alpha
-    << ", \"damping\": " << optim.res.damping.damping
-    << ", \"min_damping\": " << optim.res.damping.damping_min
-    << ", \"damping_mode\": " << json_escape(damping_mode_str(optim.res.damping.mode))
-    << ", \"damping_decay\": " << optim.res.damping.damping_decay
-    << ", \"damping_delay\": " << optim.res.damping.damping_delay
-    << ", \"l2_reg\": " << optim.res.l2_reg
-    << ", \"use_ekfac\": " << (optim.res.use_ekfac ? "true" : "false")
-    << ", \"ekfac_mode\": " << json_escape(ekfac_mode_str(optim.res.ekfac_mode))
-    << ", \"centered_shrink_tau\": " << optim.res.centered_shrink_tau
-    << ", \"use_pi_damping\": " << (optim.res.use_pi_damping ? "true" : "false")
-    << ", \"cov_ema_decay\": " << optim.res.cov_ema_decay
-    << ", \"ekfac_ema_decay\": " << optim.res.ekfac_ema_decay
-    << ", \"eig_update_every\": " << optim.res.eig_update_every
-    << ", \"cov_update_every\": " << optim.res.cov_update_every
-    << ", \"cov_warmup_steps\": " << optim.res.cov_warmup_steps
-    << ", \"momentum\": " << optim.res.momentum.mu
-    << ", \"momentum_init\": " << optim.res.momentum.mu_init
-    << ", \"momentum_warmup\": " << optim.res.momentum.warmup_steps
-    << ", \"momentum_gain_mode\": "
-    << json_escape(optim.res.momentum_gain_mode == MomentumGainMode::UnitEma
-                       ? "unit_ema"
-                       : (optim.res.momentum_gain_mode == MomentumGainMode::Calibrated
-                              ? "calibrated"
-                              : "ema"))
-    << ", \"constrain_momentum\": " << (optim.res.constrain_momentum ? "true" : "false")
-    << ", \"anti_windup_factor\": " << optim.res.anti_windup_factor
-    << ", \"disjoint_grad\": " << (optim.res.disjoint_grad ? "true" : "false")
-    << ", \"norm_constraint\": " << optim.res.norm_anneal.nc_init
-    << ", \"norm_constraint_min\": " << optim.res.norm_anneal.nc_min
-    << ", \"norm_constraint_anneal_steps\": " << optim.res.norm_anneal.anneal_steps
-    << ", \"use_oos_trust_region\": " << (optim.res.use_oos_trust_region ? "true" : "false")
-    << ", \"oos_subsample_size\": " << optim.res.oos_subsample_size
-    << ", \"oos_fs_scale\": " << optim.res.oos_fs_scale
-    << ", \"geodesic_max_ratio\": " << optim.res.geodesic_max_ratio
-    << ", \"geodesic_warmup_steps\": " << optim.res.geodesic_warmup_steps
-    << ", \"geodesic_full_batch_vjp\": " << (optim.res.geodesic_full_batch_vjp ? "true" : "false")
-    << ", \"geodesic_vjp_batch_size\": " << optim.res.geodesic_vjp_batch_size
-    << ", \"geodesic_self_curvature\": " << (optim.res.geodesic_self_curvature ? "true" : "false")
-    << ", \"geodesic_compare_tangent\": " << (optim.res.geodesic_compare_tangent ? "true" : "false")
-    << ", \"geodesic_min_fs_norm\": " << optim.res.geodesic_min_fs_norm
-    << ", \"geodesic_clip_mad\": " << optim.res.geodesic_clip_mad
-    << ", \"geodesic_damping\": " << optim.res.geodesic_damping
-    << ", \"geodesic_oos_guard\": " << (optim.res.geodesic_oos_guard ? "true" : "false")
-    << ", \"adaptive_fs_tr\": " << (optim.res.adaptive_fs_tr ? "true" : "false")
-    << ", \"adaptive_fs_nc_min\": " << optim.res.adaptive_fs_nc_min
-    << ", \"adaptive_fs_nc_max\": " << optim.res.adaptive_fs_nc_max
-    << ", \"adaptive_fs_target_defect\": " << optim.res.adaptive_fs_target_defect
-    << ", \"adaptive_fs_min_ess\": " << optim.res.adaptive_fs_min_ess
-    << ", \"adaptive_fs_grow\": " << optim.res.adaptive_fs_grow
-    << ", \"adaptive_fs_shrink\": " << optim.res.adaptive_fs_shrink
-    << ", \"geodesic_guard\": "
-    << ((optim.res.geodesic_guard.min_ess > 0.0 ||
-         optim.res.geodesic_guard.max_defect > 0.0) ? "true" : "false")
-    << ", \"ring_decay\": " << optim.res.ring_decay
-    << ", \"ring_geodesic_sigma_fs\": " << optim.res.ring_geodesic_sigma_fs
-    << ", \"ring_reset_fs_norm\": " << optim.res.ring_reset_fs_norm
-    << ", \"ring_vram_budget_gib\": " << optim.res.ring_vram_budget_gib
-    << ", \"weight_decay\": " << optim.res.weight_decay
-    << ", \"weight_decay_mode\": " << json_escape(wd_mode_str(optim.res.weight_decay_mode))
-    << ", \"mean_score_weight\": " << optim.res.mean_score_weight
-    << ", \"diag_raw_ekfac\": " << (optim.res.diag_raw_ekfac ? "true" : "false")
-    << ", \"envelope_pi_damping_mult\": " << optim.res.envelope_pi_damping_mult
-    << ", \"envelope_sigma_damping_mult\": " << optim.res.envelope_sigma_damping_mult
-    << ", \"det_weights_damping_mult\": " << optim.res.det_weights_damping_mult
-    << ", \"lowrank_v_damping_mult\": " << optim.res.lowrank_v_damping_mult
-    << ", \"det_weights_wd\": " << optim.res.det_weights_wd << "},\n";
-  o << "    \"adam_ekspring\": {\"b1\": " << optim.adam_ekspring.b1
-    << ", \"b2\": " << optim.adam_ekspring.b2
-    << ", \"eps_rel\": " << optim.adam_ekspring.eps_rel
-    << ", \"q_max\": " << optim.adam_ekspring.q_max
-    << ", \"rho_0\": " << optim.adam_ekspring.rho_0
-    << ", \"rho_ema_decay\": " << optim.adam_ekspring.rho_ema_decay
-    << ", \"adam_damping\": " << optim.adam_ekspring.adam_damping
-    << ", \"fs_scale\": " << optim.adam_ekspring.fs_scale
-    << ", \"oos_fs_scale_adam\": " << optim.adam_ekspring.oos_fs_scale_adam
-    << ", \"progressive\": " << (optim.adam_ekspring.progressive ? "true" : "false") << "},\n";
-  o << "    \"robust\": {\"ps_clip\": " << (optim.robust.ps_clip ? "true" : "false")
-    << ", \"ps_clip_c_o\": " << optim.robust.ps_clip_c_o
-    << ", \"ps_clip_c_e\": " << optim.robust.ps_clip_c_e
-    << ", \"ps_clip_ess_min\": " << optim.robust.ps_clip_ess_min
-    << ", \"ms_sr\": " << (optim.robust.ms_sr ? "true" : "false")
-    << ", \"ms_sr_k\": " << optim.robust.ms_sr_k
-    << ", \"ms_sr_lambda_min\": " << optim.robust.ms_sr_lambda_min
-    << ", \"ms_sr_use_gcv\": " << (optim.robust.ms_sr_use_gcv ? "true" : "false")
-    << ", \"prime_momentum\": " << (optim.robust.prime_momentum ? "true" : "false")
-    << ", \"prime_c0\": " << optim.robust.prime_c0
-    << ", \"prime_mu_max\": " << optim.robust.prime_mu_max
-    << ", \"prime_beta\": " << optim.robust.prime_beta
-    << ", \"prime_restart_cos\": " << optim.robust.prime_restart_cos
-    << ", \"prime_restart_factor\": " << optim.robust.prime_restart_factor
-    << ", \"fs_sgld\": " << (optim.robust.fs_sgld ? "true" : "false")
-    << ", \"fs_sgld_sigma0\": " << optim.robust.fs_sgld_sigma0
-    << ", \"fs_sgld_max_radius\": " << optim.robust.fs_sgld_max_radius
-    << ", \"fs_sgld_polish_frac\": " << optim.robust.fs_sgld_polish_frac
-    << ", \"fs_sgld_seed\": " << optim.robust.fs_sgld_seed
-    << ", \"sgdr_cycles\": " << optim.robust.sgdr_cycles
-    << ", \"sgdr_cycle_mult\": " << optim.robust.sgdr_cycle_mult
-    << ", \"sgdr_lr_min_ratio\": " << optim.robust.sgdr_lr_min_ratio
-    << ", \"sgdr_reset_velocity\": " << (optim.robust.sgdr_reset_velocity ? "true" : "false")
-    << ", \"sgdr_best_restore\": " << (optim.robust.sgdr_best_restore ? "true" : "false")
-    << ", \"sgdr_ema_alpha\": " << optim.robust.sgdr_ema_alpha
-    << ", \"sgdr_eval_warmup\": " << optim.robust.sgdr_eval_warmup
-    << ", \"total_iterations\": " << optim.robust.total_iterations << "},\n";
-  {
-    const auto& so = optim.second_order;
-    o << "    \"second_order\": {\"cs_tr\": " << (so.cs_tr ? "true" : "false")
-      << ", \"cs_every\": " << so.cs_every
-      << ", \"cs_warmup_steps\": " << so.cs_warmup_steps
-      << ", \"cs_ess_min\": " << so.cs_ess_min
-      << ", \"cs_ucb_kappa\": " << so.cs_ucb_kappa
-      << ", \"cs_nc_min\": " << so.cs_nc_min
-      << ", \"cs_nc_max\": " << so.cs_nc_max
-      << ", \"cs_damping_min\": " << so.cs_damping_min
-      << ", \"cs_damping_max\": " << so.cs_damping_max
-      << ", \"cs_damping_factor\": " << so.cs_damping_factor
-      << ", \"cs_use_scale_candidates\": " << (so.cs_use_scale_candidates ? "true" : "false")
-      << ", \"slm\": " << (so.slm ? "true" : "false")
-      << ", \"slm_every\": " << so.slm_every
-      << ", \"slm_dim\": " << so.slm_dim
-      << ", \"slm_fd_eps\": " << so.slm_fd_eps
-      << ", \"slm_log_psi_fd_eps\": " << so.slm_log_psi_fd_eps
-      << ", \"slm_diag_shift\": " << so.slm_diag_shift
-      << ", \"slm_shift_min\": " << so.slm_shift_min
-      << ", \"slm_shift_max\": " << so.slm_shift_max
-      << ", \"slm_xi\": " << so.slm_xi
-      << ", \"slm_max_radius\": " << so.slm_max_radius
-      << ", \"slm_ess_min\": " << so.slm_ess_min
-      << ", \"slm_ucb_kappa\": " << so.slm_ucb_kappa
-      << ", \"slm_mad_clip\": " << so.slm_mad_clip
-      << ", \"slm_svd_tol\": " << so.slm_svd_tol
-      << ", \"slm_warmup_steps\": " << so.slm_warmup_steps << "},\n";
-  }
-  o << "    \"basis_anchor\": {\"enabled\": " << (optim.basis_anchor.enabled ? "true" : "false")
-    << ", \"target_state\": " << optim.basis_anchor.target_state
-    << ", \"anchor_batch_size\": " << optim.basis_anchor.anchor_batch_size
-    << ", \"pretrain_orbital_iterations\": " << optim.basis_anchor.pretrain_orbital_iterations
-    << ", \"pretrain_iterations\": " << optim.basis_anchor.pretrain_iterations
-    << ", \"clip_overlap\": " << optim.basis_anchor.clip_overlap << "},\n";
-  o << "    \"maxmin_anchor\": {\"enabled\": " << (optim.maxmin_anchor.enabled ? "true" : "false")
-    << ", \"subspace_dim\": " << optim.maxmin_anchor.subspace_dim
-    << ", \"num_targets\": " << optim.maxmin_anchor.num_targets
-    << ", \"penalty_weight\": " << optim.maxmin_anchor.penalty_weight << "},\n";
-  {
-    const auto& ch = optim.core_hole;
-    o << "    \"core_hole\": {\"enabled\": " << (ch.enabled ? "true" : "false")
-      << ", \"atom\": " << ch.atom
-      << ", \"spin\": " << ch.spin
-      << ", \"lam\": " << ch.lam
-      << ", \"lam_init\": " << ch.lam_init
-      << ", \"ramp_steps\": " << ch.ramp_steps
-      << ", \"num_electrons\": " << ch.num_electrons
-      << ", \"estimator\": " << json_escape(ch.estimator)
-      << ", \"num_samples\": " << ch.num_samples
-      << ", \"antithetic\": " << (ch.antithetic ? "true" : "false")
-      << ", \"num_radial\": " << ch.num_radial
-      << ", \"num_angular\": " << ch.num_angular
-      << ", \"quadrature_scale\": " << ch.quadrature_scale
-      << ", \"sample_electrons\": " << ch.sample_electrons
-      << ", \"ht_eps\": " << ch.ht_eps
-      << ", \"eval_deterministic_electrons\": " << (ch.eval_deterministic_electrons ? "true" : "false")
-      << ", \"proposal_power\": " << ch.proposal_power
-      << ", \"proposal_components\": " << ch.proposal_components
-      << ", \"proposal_broad_weight\": " << ch.proposal_broad_weight
-      << ", \"log_ratio_clip\": " << ch.log_ratio_clip
-      << ", \"chi_source\": " << json_escape(ch.chi_source)
-      << ", \"chi_file\": " << json_escape(ch.chi_file)
-      << ", \"basis\": " << json_escape(ch.basis)
-      << ", \"pretrain_delta_scf\": " << (ch.pretrain_delta_scf ? "true" : "false") << "},\n";
+    std::ostringstream pbc;
+    pbc.precision(16);
+    pbc << "[";
+    for (int i = 0; i < 9; ++i) {
+      if (!std::isfinite(system.pbc_lattice.lattice[i])) {
+        throw std::invalid_argument("Non-finite floating-point value in 'system.pbc_lattice'");
+      }
+      pbc << (i ? ", " : "") << system.pbc_lattice.lattice[i];
+    }
+    pbc << "]";
+    jb.set_raw("system.pbc_lattice", pbc.str());
   }
   {
-    const auto& lc = optim.landscape;
-    o << "    \"landscape\": {\"tempered_mcmc\": " << (lc.tempered_mcmc ? "true" : "false")
-      << ", \"alpha_init\": " << lc.alpha_init
-      << ", \"alpha_min\": " << lc.alpha_min
-      << ", \"ess_target_start\": " << lc.ess_target_start
-      << ", \"ess_target_end\": " << lc.ess_target_end
-      << ", \"alpha_anneal_frac\": " << lc.alpha_anneal_frac
-      << ", \"alpha_ctrl_gain\": " << lc.alpha_ctrl_gain
-      << ", \"logw_clip\": " << lc.logw_clip
-      << ", \"homotopy\": " << (lc.homotopy ? "true" : "false")
-      << ", \"vee_scale_init\": " << lc.vee_scale_init
-      << ", \"vee_soft_eps_init\": " << lc.vee_soft_eps_init
-      << ", \"homotopy_frac\": " << lc.homotopy_frac
-      << ", \"off_policy_steps\": " << lc.off_policy_steps
-      << ", \"off_policy_ess_min\": " << lc.off_policy_ess_min
-      << ", \"off_policy_kl_max\": " << lc.off_policy_kl_max
-      << ", \"off_policy_logr_clip\": " << lc.off_policy_logr_clip
-      << ", \"off_policy_se_mult\": " << lc.off_policy_se_mult
-      << ", \"adaptive_rejuv_fs_thresh\": " << lc.adaptive_rejuv_fs_thresh
-      << ", \"adaptive_rejuv_extra_steps\": " << lc.adaptive_rejuv_extra_steps
-      << ", \"ema_eval_every\": " << lc.ema_eval_every << "},\n";
+    std::ostringstream mol;
+    mol.precision(16);
+    mol << "[";
+    for (std::size_t i = 0; i < system.molecule.size(); ++i) {
+      const auto& a = system.molecule[i];
+      if (!std::isfinite(a.charge)) {
+        throw std::invalid_argument("Non-finite charge in 'system.molecule'");
+      }
+      mol << (i ? ", " : "") << "{\"symbol\": " << json_escape(a.symbol)
+          << ", \"atomic_number\": " << a.atomic_number
+          << ", \"charge\": " << a.charge
+          << ", \"core_electrons\": " << a.core_electrons
+          << ", \"coords\": " << format_vec3(a.coords, "system.molecule.coords") << "}";
+    }
+    mol << "]";
+    jb.set_raw("system.molecule", mol.str());
   }
   {
-    const auto& r2 = optim.round2;
-    o << "    \"round2\": {\"history_len\": " << r2.history_len
-      << ", \"history_gamma\": " << r2.history_gamma
-      << ", \"history_sigma_fs\": " << r2.history_sigma_fs
-      << ", \"gauge_weight\": " << r2.gauge_weight
-      << ", \"pt_rungs\": " << r2.pt_rungs
-      << ", \"pt_gamma_init\": " << r2.pt_gamma_init
-      << ", \"pt_gamma_min\": " << r2.pt_gamma_min
-      << ", \"pt_target_swap\": " << r2.pt_target_swap
-      << ", \"pt_ctrl_gain\": " << r2.pt_ctrl_gain
-      << ", \"pt_anneal_frac\": " << r2.pt_anneal_frac
-      << ", \"pt_logw_clip\": " << r2.pt_logw_clip
-      << ", \"two_way_damping\": " << (r2.two_way_damping ? "true" : "false")
-      << ", \"damping_min\": " << r2.damping_min
-      << ", \"damping_max\": " << r2.damping_max
-      << ", \"snr_trust_region\": " << (r2.snr_trust_region ? "true" : "false")
-      << ", \"nc_min\": " << r2.nc_min
-      << ", \"nc_max\": " << r2.nc_max
-      << ", \"snr_c_lo\": " << r2.snr_c_lo
-      << ", \"snr_c_hi\": " << r2.snr_c_hi
-      << ", \"snr_oos_cap\": " << r2.snr_oos_cap
-      << ", \"snr_polish_frac\": " << r2.snr_polish_frac
-      << ", \"snr_warmup_steps\": " << r2.snr_warmup_steps
-      << ", \"total_iterations\": " << r2.total_iterations << "},\n";
+    std::ostringstream hd;
+    hd << "[";
+    for (std::size_t i = 0; i < network.ferminet.hidden_dims.size(); ++i) {
+      hd << (i ? ", " : "") << "[" << network.ferminet.hidden_dims[i].first << ", "
+         << network.ferminet.hidden_dims[i].second << "]";
+    }
+    hd << "]";
+    jb.set_raw("network.ferminet.hidden_dims", hd.str());
   }
-  {
-    const auto& lf = optim.lifecycle;
-    o << "    \"lifecycle\": {\"enabled\": " << (lf.enabled ? "true" : "false")
-      << ", \"probe_steps\": " << lf.probe_steps
-      << ", \"steady_vpe_thresh\": " << lf.steady_vpe_thresh
-      << ", \"steady_fs_thresh\": " << lf.steady_fs_thresh
-      << ", \"probe_steady_fs_thresh\": " << lf.probe_steady_fs_thresh
-      << ", \"descent_rel_vpe_thresh\": " << lf.descent_rel_vpe_thresh
-      << ", \"descent_rel_vpe_ratio\": " << lf.descent_rel_vpe_ratio
-      << ", \"steady_vpe_ratio_min\": " << lf.steady_vpe_ratio_min
-      << ", \"steady_cos_max\": " << lf.steady_cos_max
-      << ", \"allow_homotopy\": " << (lf.allow_homotopy ? "true" : "false")
-      << ", \"homotopy_min_electrons\": " << lf.homotopy_min_electrons
-      << ", \"homotopy_max_vpe\": " << lf.homotopy_max_vpe
-      << ", \"homotopy_vee_scale_init\": " << lf.homotopy_vee_scale_init
-      << ", \"escape_frac\": " << lf.escape_frac
-      << ", \"escape_min_steps\": " << lf.escape_min_steps
-      << ", \"escape_max_steps\": " << lf.escape_max_steps
-      << ", \"min_descent_steps\": " << lf.min_descent_steps
-      << ", \"max_descent_dwell_steps\": " << lf.max_descent_dwell_steps
-      << ", \"steady_confirm_steps\": " << lf.steady_confirm_steps
-      << ", \"steady_min_remaining_steps\": " << lf.steady_min_remaining_steps
-      << ", \"descent_damping_min\": " << lf.descent_damping_min
-      << ", \"descent_damping_max\": " << lf.descent_damping_max
-      << ", \"descent_nc_min\": " << lf.descent_nc_min
-      << ", \"descent_nc_max\": " << lf.descent_nc_max
-      << ", \"history_len\": " << lf.history_len
-      << ", \"history_vram_budget_gib\": " << lf.history_vram_budget_gib
-      << ", \"history_gamma\": " << lf.history_gamma
-      << ", \"history_sigma_fs\": " << lf.history_sigma_fs
-      << ", \"history_gauge_weight\": " << lf.history_gauge_weight
-      << ", \"history_alpha_target\": " << lf.history_alpha_target
-      << ", \"alpha_ramp_steps\": " << lf.alpha_ramp_steps
-      << ", \"steady_damping_min\": " << lf.steady_damping_min
-      << ", \"steady_damping_max\": " << lf.steady_damping_max
-      << ", \"steady_nc_min\": " << lf.steady_nc_min
-      << ", \"steady_nc_max\": " << lf.steady_nc_max
-      << ", \"min_steady_steps\": " << lf.min_steady_steps
-      << ", \"max_steady_dwell_steps\": " << lf.max_steady_dwell_steps
-      << ", \"downshift_grace_steps\": " << lf.downshift_grace_steps
-      << ", \"downshift_confirm_steps\": " << lf.downshift_confirm_steps
-      << ", \"downshift_vpe_mult\": " << lf.downshift_vpe_mult
-      << ", \"downshift_fs_mult\": " << lf.downshift_fs_mult
-      << ", \"plateau_downshift_vpe_mult\": " << lf.plateau_downshift_vpe_mult
-      << ", \"allow_plateau_break\": " << (lf.allow_plateau_break ? "true" : "false")
-      << ", \"plateau_window\": " << lf.plateau_window
-      << ", \"plateau_z\": " << lf.plateau_z
-      << ", \"max_plateau_bursts\": " << lf.max_plateau_bursts
-      << ", \"plateau_burst_frac\": " << lf.plateau_burst_frac
-      << ", \"plateau_burst_min_steps\": " << lf.plateau_burst_min_steps
-      << ", \"plateau_burst_max_steps\": " << lf.plateau_burst_max_steps
-      << ", \"temp_alpha_init\": " << lf.temp_alpha_init
-      << ", \"temp_alpha_min\": " << lf.temp_alpha_min
-      << ", \"temp_ess_start\": " << lf.temp_ess_start
-      << ", \"temp_ess_end\": " << lf.temp_ess_end
-      << ", \"temp_anneal_frac\": " << lf.temp_anneal_frac
-      << ", \"temp_ctrl_gain\": " << lf.temp_ctrl_gain
-      << ", \"temp_logw_clip\": " << lf.temp_logw_clip
-      << ", \"polish_frac\": " << lf.polish_frac
-      << ", \"polish_min_steps\": " << lf.polish_min_steps
-      << ", \"polish_hist_vpe_max\": " << lf.polish_hist_vpe_max
-      << ", \"polish_hist_fs_max\": " << lf.polish_hist_fs_max
-      << ", \"polish_lr_min_ratio\": " << lf.polish_lr_min_ratio
-      << ", \"use_ps_clip\": " << (lf.use_ps_clip ? "true" : "false")
-      << ", \"ps_clip_min_electrons\": " << lf.ps_clip_min_electrons
-      << ", \"ps_clip_c_o\": " << lf.ps_clip_c_o
-      << ", \"ps_clip_c_e\": " << lf.ps_clip_c_e
-      << ", \"total_iterations\": " << lf.total_iterations << "},\n";
-  }
-  o << "    \"symmetry\": ";
-  write_symmetry_subconfig_json(o, optim.symmetry);
-  o << "\n  },\n";
+  jb.set_raw("network.ferminet.schnet_electron_electron_convolutions",
+             format_int_vec(network.ferminet.schnet_electron_electron_convolutions));
+  jb.set_raw("network.ferminet.electron_nuclear_aux_dims",
+             format_int_vec(network.ferminet.electron_nuclear_aux_dims));
+  jb.set_raw("network.psiformer.mlp_hidden_dims", format_int_vec(network.psiformer.mlp_hidden_dims));
+  jb.set_raw("network.nodusformer.mlp_hidden_dims", format_int_vec(network.nodusformer.mlp_hidden_dims));
+  jb.set_raw("network.nodusformer.dense_steps",
+             network.nodusformer.dense_steps ? format_int_vec(*network.nodusformer.dense_steps) : "null");
+  jb.set_raw("network.fir_nodusformer.mlp_hidden_dims",
+             format_int_vec(network.fir_nodusformer.mlp_hidden_dims));
+  jb.set_raw("network.fir_nodusformer.dense_steps",
+             network.fir_nodusformer.dense_steps ? format_int_vec(*network.fir_nodusformer.dense_steps) : "null");
+  jb.set_raw("network.symmetry_projection.origin",
+             format_vec3(network.symmetry_projection.origin, "network.symmetry_projection.origin"));
+  jb.set_raw("optim.basis_anchor.penalty_weights",
+             format_dbl_vec(optim.basis_anchor.penalty_weights, "optim.basis_anchor.penalty_weights"));
+  jb.set_raw("optim.vmc_overlap.weights",
+             format_dbl_vec(optim.vmc_overlap.weights, "optim.vmc_overlap.weights"));
+  jb.set_raw("optim.symmetry.origin", format_vec3(optim.symmetry.origin, "optim.symmetry.origin"));
+  jb.set_raw("observables.spin_orbit_center",
+             observables.has_spin_orbit_center
+                 ? format_vec3(observables.spin_orbit_center, "observables.spin_orbit_center")
+                 : "null");
+  jb.set_raw("observables.symmetry.origin",
+             format_vec3(observables.symmetry.origin, "observables.symmetry.origin"));
 
-  o << "  \"log\": {\"stats_frequency\": " << log.stats_frequency
-    << ", \"save_frequency\": " << log.save_frequency
-    << ", \"save_path\": " << json_escape(log.save_path)
-    << ", \"restore_path\": " << json_escape(log.restore_path) << "},\n";
-  o << "  \"pretrain\": {\"method\": " << json_escape(pretrain.method)
-    << ", \"iterations\": " << pretrain.iterations
-    << ", \"basis\": " << json_escape(pretrain.basis)
-    << ", \"scf_fraction\": " << pretrain.scf_fraction
-    << ", \"optimizer\": " << json_escape(pretrain.optimizer)
-    << ", \"lr\": " << pretrain.lr << "},\n";
-  o << "  \"observables\": {\"s2\": " << (observables.s2 ? "true" : "false")
-    << ", \"dipole\": " << (observables.dipole ? "true" : "false")
-    << ", \"density\": " << (observables.density ? "true" : "false")
-    << ", \"breit_pauli\": " << (observables.breit_pauli ? "true" : "false")
-    << ", \"breit_pauli_width\": " << observables.breit_pauli_width
-    << ", \"spin_orbit\": " << (observables.spin_orbit ? "true" : "false")
-    << ", \"spin_orbit_center\": ";
-  if (observables.has_spin_orbit_center) {
-    o << "[" << observables.spin_orbit_center[0] << ", " << observables.spin_orbit_center[1]
-      << ", " << observables.spin_orbit_center[2] << "]";
-  } else {
-    o << "null";
-  }
-  o << ", \"zora_scaled\": " << (observables.zora_scaled ? "true" : "false")
-    << ", \"bp_so_2e\": " << (observables.bp_so_2e ? "true" : "false")
-    << ", \"bp_so_2e_width\": " << observables.bp_so_2e_width
-    << ", \"symmetry\": ";
-  write_symmetry_subconfig_json(o, observables.symmetry);
-  o << "},\n";
-  o << "  \"debug\": {\"deterministic\": " << (debug.deterministic ? "true" : "false")
-    << ", \"check_nan\": " << (debug.check_nan ? "true" : "false") << "}\n";
-  o << "}\n";
+  std::ostringstream o;
+  jb.emit(o, 0);
+  o << "\n";
   return o.str();
 }
 
@@ -3413,8 +3344,10 @@ FermiNetConfig FermiNetConfig::from_json(const std::string& json_text) {
   FermiNetConfig cfg;
   JsonParser parser(json_text);
   JsonVal root = parser.parse();
-  walk_json_tree(cfg, "", root);
-  cfg.sync_subconfigs();
+  std::unordered_set<std::string> explicit_paths;
+  collect_json_field_paths("", root, explicit_paths);
+  walk_json_tree(cfg, "", root, &explicit_paths);
+  sync_subconfigs_impl(cfg, &explicit_paths);
   return cfg;
 }
 
@@ -3457,6 +3390,45 @@ void FermiNetConfig::apply_cli_args(int argc, const char* const* argv) {
       apply_cli_override(arg);
     }
   }
+}
+
+std::unique_ptr<Optimizer> make_optimizer(const OptimConfig& cfg,
+                                          const std::vector<ParamBlockMeta>& blocks,
+                                          std::size_t num_params,
+                                          const double* init_params) {
+  if (cfg.optimizer == "none") return nullptr;
+  if (cfg.optimizer == "adam") {
+    auto opt = std::make_unique<AdamOptimizer>(cfg.adam);
+    opt->init(num_params);
+    return opt;
+  }
+  if (cfg.optimizer == "lamb") {
+    auto opt = std::make_unique<LambOptimizer>(cfg.lamb, blocks);
+    opt->init(num_params);
+    return opt;
+  }
+  if (cfg.optimizer == "kfac") {
+    return std::make_unique<KfacOptimizer>(cfg.kfac, blocks, num_params);
+  }
+  if (cfg.optimizer == "spring") {
+    auto opt = std::make_unique<SpringOptimizer>(cfg.spring, blocks);
+    opt->init(num_params, init_params);
+    return opt;
+  }
+  if (cfg.optimizer == "kspring") {
+    return std::make_unique<KSpringOptimizer>(cfg.kspring, blocks, num_params, init_params);
+  }
+  if (cfg.optimizer == "proximal_ekspring") {
+    return std::make_unique<ProximalEkSpringOptimizer>(cfg.ekspring, blocks, num_params, init_params);
+  }
+  if (cfg.optimizer == "res") {
+    return std::make_unique<EkSpringOptimizer>(cfg.res.to_ekspring_config(), blocks, num_params, init_params);
+  }
+  if (cfg.optimizer == "ekspring" || cfg.optimizer == "adam_ekspring" ||
+      cfg.optimizer == "lifecycle_ekspring") {
+    return std::make_unique<EkSpringOptimizer>(cfg.ekspring, blocks, num_params, init_params);
+  }
+  throw std::invalid_argument("Unrecognized optim.optimizer: " + cfg.optimizer);
 }
 
 // =============================================================================

@@ -5,22 +5,20 @@
 #include <memory>
 #include <vector>
 
+#include "ferminet/core/rng.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_SCOPED_EMPTY_EXTENSION 1
-#define __extension__
-#endif
 #include "ferminet/net/ferminet.hpp"
 #include "ferminet/net/fir_nodusformer.hpp"
 #include "ferminet/net/lapnet.hpp"
 #include "ferminet/net/nodusformer.hpp"
 #include "ferminet/net/psiformer.hpp"
-#ifdef FERMINET_CUDA_SCOPED_EMPTY_EXTENSION
-#undef __extension__
-#undef FERMINET_CUDA_SCOPED_EMPTY_EXTENSION
-#endif
 
 namespace ferminet::cuda {
+
+namespace detail {
+struct NodusFormerAccess;
+struct FirNodusFormerAccess;
+}  // namespace detail
 
 /// High-performance CUDA GPU FermiNet Wavefunction (`T = float` or `double`, targeting RTX 4090 `sm_89`):
 /// - Exact 5-plane (`coord_dim = 3`) relative 2-electron Forward-Laplacian Jet across `B_c * N_e^2`
@@ -146,6 +144,7 @@ class GpuFermiNet final : public GpuWavefunction<T> {
   DeviceBuffer<T> d_atoms_;    ///< `[N_atom * 3]`
   DeviceBuffer<T> d_charges_;  ///< `[N_atom]`
   DeviceBuffer<T> d_kpoints_;  ///< `[N_k * 3]` (for `kPbcMultiwave`)
+  DeviceBuffer<double> d_z_scales_;  ///< `[N_atom]` (ZORA scaling)
 };
 
 template <typename T>
@@ -206,6 +205,7 @@ class GpuLapNet final : public GpuWavefunction<T> {
   const T* evaluation_params(CudaContext& ctx) const;
   net::LapNetWavefunction cpu_;
   DeviceBuffer<T> d_params_, atoms_, spins_;
+  DeviceBuffer<double> d_z_scales_;
 };
 
 /// High-performance CUDA GPU Psiformer Self-Attention Wavefunction (`T = float` or `double`, `sm_89`):
@@ -344,6 +344,7 @@ class GpuPsiformer final : public GpuWavefunction<T> {
   DeviceBuffer<T> d_atoms_;    ///< `[N_atom * 3]`
   DeviceBuffer<T> d_spins_;    ///< `[N_e]`
   DeviceBuffer<T> d_kpoints_;  ///< `[N_k * 3]` (for `kPbcMultiwave`)
+  DeviceBuffer<double> d_z_scales_;  ///< `[N_atom]` (ZORA scaling)
 };
 
 struct GpuDetDiagnostics {
@@ -747,10 +748,12 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   std::size_t num_params_ = 0;
   std::vector<ParamBlockMeta> blocks_;
 
+  friend struct detail::NodusFormerAccess;
   DeviceBuffer<T> d_params_;
   DeviceBuffer<T> d_atoms_;
   DeviceBuffer<T> d_spins_;
   DeviceBuffer<T> d_kpoints_;
+  DeviceBuffer<double> d_z_scales_;
 
   mutable DeviceBuffer<double> last_raw_logdets_;
   mutable DeviceBuffer<double> last_signs_k_;
@@ -1124,6 +1127,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
   std::size_t jas_upair_cap_ = 0;
   bool graph_can_overflow_ = false;
 
+  friend struct detail::FirNodusFormerAccess;
   DeviceBuffer<T> d_params_;
   DeviceBuffer<T> d_atoms_;
   DeviceBuffer<T> d_spins_;

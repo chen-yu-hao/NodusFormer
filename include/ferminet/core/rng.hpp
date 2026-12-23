@@ -4,6 +4,20 @@
 #include <cstddef>
 #include <cstdint>
 
+/// Centralized `__extension__` compatibility helper for CUDA (`__CUDACC__`) vs GCC/Clang hosts.
+#if defined(__CUDACC__)
+#ifndef FERMINET_EXTENSION
+#define FERMINET_EXTENSION
+#endif
+#if !defined(__extension__)
+#define __extension__
+#endif
+#else
+#ifndef FERMINET_EXTENSION
+#define FERMINET_EXTENSION __extension__
+#endif
+#endif
+
 namespace ferminet::core {
 
 /// Fast, statistically strong 64-bit SplitMix64 seed mixer (Steele et al. 2014).
@@ -39,11 +53,7 @@ class SplitMix64 {
 /// Period 2^128 with 2^127 independent streams; bit-identical regardless of OpenMP thread count.
 class PCG64 {
  public:
-#if defined(__CUDACC__)
-  using u128 = unsigned __int128;
-#else
-  __extension__ using u128 = unsigned __int128;
-#endif
+  FERMINET_EXTENSION using u128 = unsigned __int128;
 
   static constexpr u128 kMultiplier =
       (static_cast<u128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;

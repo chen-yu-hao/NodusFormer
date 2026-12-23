@@ -1,6 +1,6 @@
 # FermiNet C++ Specification: Optimizers, Training Workflow, Checkpointing, Logging & Configuration Schema
 
-> **Scope & Provenance**: Complete 100% line-by-line mathematical and algorithmic specification of `/data2/lyl/VMC/ferminet/ferminet/optimizers/*` (`__init__.py`, `preconditioners.py`, `gram.py`, `rnc.py`, `spring.py`, `kspring.py`, `ekspring.py`), `curvature_tags_and_blocks.py`, `train.py`, `base_config.py`, `checkpoint.py`, `main.py`, `__init__.py`, `setup.py`, `configs/*` (including `configs/excited/*`), `utils/{statistics.py,writers.py,multi_host.py,analysis_tools.py,utils.py}`, plus `kfac_jax` / `optax` internals and all optimizer/training test suites (`spring_optimizer_test.py`, `kspring_optimizer_test.py`, `ekspring_optimizer_test.py`, `rnc_spring_test.py`, `spring_train_integration_test.py`, `train_test.py`, `utils/tests/statistics_test.py`).
+> **Scope & Provenance**: Complete 100% line-by-line mathematical and algorithmic specification of upstream `ferminet/optimizers/*` (`__init__.py`, `preconditioners.py`, `gram.py`, `rnc.py`, `spring.py`, `kspring.py`, `ekspring.py`), `curvature_tags_and_blocks.py`, `train.py`, `base_config.py`, `checkpoint.py`, `main.py`, `__init__.py`, `setup.py`, `configs/*` (including `configs/excited/*`), `utils/{statistics.py,writers.py,multi_host.py,analysis_tools.py,utils.py}`, plus `kfac_jax` / `optax` internals and all optimizer/training test suites (`spring_optimizer_test.py`, `kspring_optimizer_test.py`, `ekspring_optimizer_test.py`, `rnc_spring_test.py`, `spring_train_integration_test.py`, `train_test.py`, `utils/tests/statistics_test.py`).
 
 ---
 
@@ -880,7 +880,7 @@ To support 100% of `base_config.py` and `configs/*` cleanly in C++ without runti
 
 ## 10. Golden Verification Matrix for C++ Optimizers & Training Loop
 
-To verify bit-accurate equivalence (within `1e-11` in `float64` / `1e-5` in `float32`) against `/data2/lyl/VMC/ferminet`:
+To verify bit-accurate equivalence (within `1e-11` in `float64` / `1e-5` in `float32`) against upstream `ferminet`:
 
 | Test Target | Exact Reference Behavior to Verify Against JAX Golden Tensors |
 | :--- | :--- |

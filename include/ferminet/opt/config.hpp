@@ -3,10 +3,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
-#include <optional>
 
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
@@ -477,6 +478,12 @@ struct OptimConfig {
     return (optimizer == "res") ? res.to_ekspring_config() : ekspring;
   }
 };
+
+/// Factory creating a polymorphic `Optimizer` instance from `OptimConfig` (`nullptr` for `"none"`).
+std::unique_ptr<Optimizer> make_optimizer(const OptimConfig& cfg,
+                                          const std::vector<ParamBlockMeta>& blocks,
+                                          std::size_t num_params,
+                                          const double* init_params = nullptr);
 
 struct LogConfig {
   int stats_frequency = 1;

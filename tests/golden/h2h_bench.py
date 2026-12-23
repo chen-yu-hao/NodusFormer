@@ -311,7 +311,7 @@ def run_cpp(a: argparse.Namespace) -> List[Dict[str, Any]]:
     parity["sign_mismatch"] = int(np.sum(s != cache["sign"]))
     if "e_l" in cache.files:
       n = int(cache["npar"])
-      lg, g, lap = wf.jet(pos[:n])
+      _, lg, g, lap = wf.jet(pos[:n])
       el = ham.local_energy(wf, pos[:n], 1, 0)
       parity["max_abs_dgrad_r"] = float(np.max(np.abs(g - cache["grad_r"])))
       parity["max_abs_dlap_r"] = float(np.max(np.abs(lap - cache["lap_r"])))

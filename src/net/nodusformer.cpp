@@ -16,14 +16,21 @@
 #include "ferminet/core/linalg.hpp"
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/vjp.hpp"
+#include "layer_primitives.hpp"
 
 namespace ferminet::net {
 
 namespace {
 
-constexpr double kRmsNormEps = 1e-5;
-constexpr std::size_t kNumRbfPerSpin = kNfNumRbfPerSpin;  // 16
-constexpr std::size_t kPairFeatDim = kNfPairFeatDim;      // 32
+constexpr double kRmsNormEps = detail::kDefaultRmsNormEps;
+constexpr std::size_t kNumRbfPerSpin = detail::kNumRbfPerSpin;  // 16
+constexpr std::size_t kPairFeatDim = detail::kPairFeatDim;      // 32
+
+using detail::apply_rmsnorm_jet;
+using detail::apply_rmsnorm_primal;
+using detail::apply_rmsnorm_vjp;
+using detail::eval_rbf_16;
+using detail::get_pair_jacobians;
 
 inline bool envelope_uses_signed_sigma(EnvelopeKind kind) noexcept {
   return kind == EnvelopeKind::kIsotropic || kind == EnvelopeKind::kBottleneck;
@@ -280,7 +287,7 @@ inline void eval_en_jastrow_vjp(std::size_t N,
                                 core::ConstMatrixView r_ae,
                                 double* dp,
                                 KfacBlockAccumulator* kfac_s,
-                                core::Arena& arena) noexcept {
+                                core::Arena& arena) {
   if (N == 0 || na == 0) return;
   core::ArenaScope scope(arena);
   const double* c_arr = en_params;
@@ -419,147 +426,6 @@ class EnvParamTransformKfacProxy final : public KfacBlockAccumulator {
   core::Arena& arena_;
 };
 
-// Evaluate 16 smooth C^infinity RBF values (and optionally d1, d2 wrt u = r^2).
-inline void eval_rbf_16(double u, bool core_rbf, double* vals, double* d1 = nullptr, double* d2 = nullptr) noexcept {
-  if (core_rbf) {
-    for (int k = 0; k < static_cast<int>(kNumRbfPerSpin); ++k) {
-      eval_rbf_single_hd<double, true>(k, u, vals[k], d1 ? &d1[k] : nullptr, d2 ? &d2[k] : nullptr);
-    }
-  } else {
-    for (int k = 0; k < static_cast<int>(kNumRbfPerSpin); ++k) {
-      eval_rbf_single_hd<double, false>(k, u, vals[k], d1 ? &d1[k] : nullptr, d2 ? &d2[k] : nullptr);
-    }
-  }
-}
-
-// Primal RMSNorm: y = scale * x * rsqrt(mean(x^2) + eps)
-void apply_rmsnorm_primal(core::ConstMatrixView X,
-                          const double* scale,
-                          core::MatrixView<double> Y) noexcept {
-  const std::size_t T = X.rows();
-  const std::size_t C = X.cols();
-  const double inv_c = 1.0 / static_cast<double>(C);
-  for (std::size_t t = 0; t < T; ++t) {
-    const double* xr = X.row_ptr(t);
-    double* yr = Y.row_ptr(t);
-    double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
-    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
-    for (std::size_t c = 0; c < C; ++c) yr[c] = scale[c] * xr[c] * s;
-  }
-}
-
-// Exact Forward-Laplacian RMSNorm for any JetView (5-plane 1e or full (3N+2)-plane).
-// Supports in-place `X.data() == Y.data()` and computes `sum_ag` in a single cache-friendly pass!
-void apply_rmsnorm_jet(core::jet::ConstJetView X,
-                       const double* scale,
-                       core::jet::JetView<double> Y,
-                       core::Arena& arena) noexcept {
-  core::ArenaScope scope(arena);
-  const std::size_t D = X.coord_dim();
-  const std::size_t T = X.num_tokens();
-  const std::size_t C = X.channels();
-  const double inv_c = 1.0 / static_cast<double>(C);
-
-  double* y_unit = arena.alloc<double>(C);
-  double* sum_ag = arena.alloc<double>(C);
-
-  for (std::size_t t = 0; t < T; ++t) {
-    const double* x = X.val_matrix().row_ptr(t);
-    const double* lx = X.lap_matrix().row_ptr(t);
-    double* y_out = Y.val_matrix().row_ptr(t);
-    double* ly_out = Y.lap_matrix().row_ptr(t);
-
-    double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += x[c] * x[c];
-    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
-
-    double beta = 0.0;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double yu = x[c] * s;
-      y_unit[c] = yu;
-      y_out[c] = scale[c] * yu;
-      beta += yu * lx[c];
-      sum_ag[c] = 0.0;
-    }
-    beta *= inv_c;
-
-    double sum_quad = 0.0;
-    for (std::size_t k = 0; k < D; ++k) {
-      const double* gk = X.grad_matrix(k).row_ptr(t);
-      double a = 0.0;
-      double g2 = 0.0;
-      for (std::size_t c = 0; c < C; ++c) {
-        a += y_unit[c] * gk[c];
-        g2 += gk[c] * gk[c];
-      }
-      a *= inv_c;
-      g2 *= inv_c;
-      sum_quad += 3.0 * a * a - g2;
-
-      double* dyk = Y.grad_matrix(k).row_ptr(t);
-      for (std::size_t c = 0; c < C; ++c) {
-        const double g = gk[c];
-        sum_ag[c] += a * g;
-        dyk[c] = scale[c] * s * (g - y_unit[c] * a);
-      }
-    }
-
-    const double s2 = s * s;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double lu =
-          s * (lx[c] - y_unit[c] * beta) + s2 * (y_unit[c] * sum_quad - 2.0 * sum_ag[c]);
-      ly_out[c] = scale[c] * lu;
-    }
-  }
-}
-
-// Reverse-mode VJP of RMSNorm: y = scale * (x * s), s = rsqrt(mean(x^2) + eps)
-void apply_rmsnorm_vjp(core::ConstMatrixView X,
-                       const double* scale,
-                       core::ConstMatrixView dY,
-                       core::MatrixView<double> dX,
-                       double* dscale,
-                       bool accumulate_dx,
-                       KfacBlockAccumulator* kfac_acc,
-                       std::size_t blk_scale,
-                       core::Arena& arena) noexcept {
-  core::ArenaScope scope(arena);
-  const std::size_t T = X.rows();
-  const std::size_t C = X.cols();
-  const double inv_c = 1.0 / static_cast<double>(C);
-  double* ds_local = kfac_acc ? arena.alloc<double>(C) : nullptr;
-  if (ds_local) std::memset(ds_local, 0, C * sizeof(double));
-
-  for (std::size_t t = 0; t < T; ++t) {
-    const double* xr = X.row_ptr(t);
-    const double* dyr = dY.row_ptr(t);
-    double* dxr = dX.row_ptr(t);
-
-    double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
-    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
-
-    double dot = 0.0;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double yu = xr[c] * s;
-      const double ds = dyr[c] * yu;
-      if (dscale) dscale[c] += ds;
-      if (ds_local) ds_local[c] += ds;
-      dot += (dyr[c] * scale[c]) * yu;
-    }
-    const double coeff = dot * inv_c;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double yu = xr[c] * s;
-      const double val = s * (dyr[c] * scale[c] - yu * coeff);
-      dxr[c] = accumulate_dx ? (dxr[c] + val) : val;
-    }
-  }
-  if (kfac_acc) {
-    kfac_acc->accumulate_diagonal(blk_scale, ds_local, nullptr, C);
-  }
-}
-
 // Primal pair-biased multi-head attention:
 // Q: [N, H * qk_dim] (pre-scaled by 1/sqrt(qk_dim)), K: [N, H * qk_dim],
 // V: [N, H * v_dim], bias: [N * N, H], out: [N, H * v_dim] (overwritten or accumulated).
@@ -576,7 +442,7 @@ void eval_biased_attention_primal(core::ConstMatrixView Q,
                                   core::Arena& arena,
                                   const double* accepted_logits = nullptr,
                                   double* saved_logits = nullptr,
-                                  std::size_t electron = 0) noexcept {
+                                  std::size_t electron = 0) {
   core::ArenaScope scope(arena);
   const std::size_t N = Q.rows();
   const std::size_t d_v = H * v_dim;
@@ -644,7 +510,7 @@ void eval_biased_attention_vjp(core::ConstMatrixView Q,
                                core::MatrixView<double> dK,
                                core::MatrixView<double> dV,
                                core::MatrixView<double> dBias,
-                               core::Arena& arena) noexcept {
+                               core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = Q.rows();
   double* dP = arena.alloc<double>(N);
@@ -676,33 +542,6 @@ void eval_biased_attention_vjp(core::ConstMatrixView Q,
           dqi[m] += dz * kj[m];
           dkj[m] += dz * qi[m];
         }
-      }
-    }
-  }
-}
-
-// Pair metric derivatives for v = R[j] - R[i]:
-// Returns J_i[c][a] = d v_a / d r~_{i, c}, J_j[c][a] = d v_a / d r~_{j, c}.
-inline void get_pair_jacobians(std::size_t i,
-                               std::size_t j,
-                               const double* metric_chol_LT,
-                               double Ji[3][3],
-                               double Jj[3][3]) noexcept {
-  if (!metric_chol_LT) {
-    for (int c = 0; c < 3; ++c) {
-      for (int a = 0; a < 3; ++a) {
-        Ji[c][a] = (c == a) ? -1.0 : 0.0;
-        Jj[c][a] = (c == a) ? 1.0 : 0.0;
-      }
-    }
-  } else {
-    // metric_chol_LT stores N_e blocks of 3x3 row-major L_e where (L_e)_{a, c} = d r_{e, a} / d r~_{e, c}
-    const double* Li = metric_chol_LT + i * 9;
-    const double* Lj = metric_chol_LT + j * 9;
-    for (int c = 0; c < 3; ++c) {
-      for (int a = 0; a < 3; ++a) {
-        Ji[c][a] = -Li[a * 3 + c];
-        Jj[c][a] = Lj[a * 3 + c];
       }
     }
   }
@@ -789,7 +628,7 @@ void sparse_qk_bias_attention_jet(core::jet::ConstJetView q_5p,
                                   std::size_t qk_dim,
                                   std::size_t v_dim,
                                   core::jet::JetView<double> out,
-                                  core::Arena& arena) noexcept {
+                                  core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = q_5p.num_tokens();
   out.set_zero();
@@ -954,7 +793,7 @@ void sparse_qk_dense_v_bias_attention_jet(core::jet::ConstJetView q_5p,
                                           std::size_t qk_dim,
                                           std::size_t v_dim,
                                           core::jet::JetView<double> out,
-                                          core::Arena& arena) noexcept {
+                                          core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = q_5p.num_tokens();
   out.set_zero();
@@ -1135,7 +974,7 @@ void factored_dense_q_bias_attention_jet_accum(core::jet::ConstJetView q_full,
                                                std::size_t qk_dim,
                                                std::size_t v_dim,
                                                core::jet::JetView<double> out,
-                                               core::Arena& arena) noexcept {
+                                               core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = q_full.num_tokens();
   const std::size_t D = 3 * N;

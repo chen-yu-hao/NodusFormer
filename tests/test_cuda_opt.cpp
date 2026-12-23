@@ -8,7 +8,9 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ferminet/core/linalg.hpp"
@@ -4690,12 +4692,241 @@ void test_pr50_audit_regressions_gpu(CudaContext& ctx) {
   }
 }
 
+void test_p0_1d_optimizer_mismatch_throws(CudaContext& ctx) {
+  auto expect_invalid_arg = [](auto&& fn, const char* msg) {
+    bool threw = false;
+    try {
+      fn();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    REQUIRE_TRUE(threw, msg);
+  };
+
+  std::vector<ParamBlockMeta> blocks_a(1);
+  blocks_a[0].name = "diag_a";
+  blocks_a[0].kfac_type = ParamBlockType::Diagonal;
+  blocks_a[0].offset = 0;
+  blocks_a[0].size = 6;
+
+  std::vector<ParamBlockMeta> blocks_b(2);
+  blocks_b[0].name = "diag_b0";
+  blocks_b[0].kfac_type = ParamBlockType::Diagonal;
+  blocks_b[0].offset = 0;
+  blocks_b[0].size = 2;
+  blocks_b[1].name = "diag_b1";
+  blocks_b[1].kfac_type = ParamBlockType::Diagonal;
+  blocks_b[1].offset = 2;
+  blocks_b[1].size = 4;
+
+  std::vector<ParamBlockMeta> blocks_oob(1);
+  blocks_oob[0].name = "diag_oob";
+  blocks_oob[0].kfac_type = ParamBlockType::Diagonal;
+  blocks_oob[0].offset = 2;
+  blocks_oob[0].size = 6;  // exceeds P=6
+
+  // 1. GpuKfacOptimizer mismatch checks
+  {
+    GpuKfacOptimizer<double> kfac(KfacConfig{}, blocks_a, 6, &ctx);
+    DeviceBuffer<double> d_g(6);
+    std::vector<double> hg(6, 0.25);
+    d_g.upload(hg.data(), 6, ctx.stream());
+    GpuKfacBlockInput<double> inp{};
+    inp.d_diag = d_g.data();
+    kfac.update_ema(ctx, {inp}, 0.9);
+    const auto ema_before = kfac.download_block_ema_diag(ctx, 0);
+
+    expect_invalid_arg([&] { kfac.init(ctx, blocks_oob, 6); },
+                       "GpuKfacOptimizer::init throws on out-of-bounds blocks");
+    expect_invalid_arg([&] { kfac.update_ema(ctx, {inp, inp}, 0.9); },
+                       "GpuKfacOptimizer::update_ema throws on block_inputs size mismatch");
+    DeviceBuffer<double> d_p6(6);
+    expect_invalid_arg([&] { kfac.step(ctx, d_p6.data(), d_g.data(), {inp, inp}, 4); },
+                       "GpuKfacOptimizer::step throws on block_inputs size mismatch");
+    DeviceBuffer<double> d_scores_bad(4 * 5);
+    expect_invalid_arg(
+        [&] {
+          kfac.update_ema_from_centered_scores(
+              ctx, ConstDeviceMatrixView<double>(d_scores_bad.data(), 4, 5, 5), 0.9);
+        },
+        "GpuKfacOptimizer::update_ema_from_centered_scores throws on cols mismatch");
+
+    REQUIRE_TRUE(kfac.num_params() == 6 && kfac.blocks().size() == 1,
+                 "GpuKfacOptimizer preserves original num_params & blocks after failed init");
+    const auto ema_after = kfac.download_block_ema_diag(ctx, 0);
+    REQUIRE_TRUE(max_abs_diff(ema_before.data(), ema_after.data(), 6) < 1e-14,
+                 "GpuKfacOptimizer preserves EMA state when invalid init throws");
+
+    // Also test explicit constructor rejection on invalid blocks
+    expect_invalid_arg([&] { GpuKfacOptimizer<double> bad(KfacConfig{}, blocks_oob, 6, &ctx); },
+                       "GpuKfacOptimizer ctor throws on out-of-bounds blocks");
+  }
+
+  // 1b. GpuAdamOptimizer & GpuLambOptimizer mismatch checks (throw instead of silent re-init)
+  {
+    DeviceBuffer<double> d_p6(6), d_g6(6), d_p8(8), d_g8(8);
+    std::vector<double> ones6(6, 1.0), g6(6, 0.1), ones8(8, 1.0), g8(8, 0.1);
+    d_p6.upload(ones6.data(), 6, ctx.stream());
+    d_g6.upload(g6.data(), 6, ctx.stream());
+    d_p8.upload(ones8.data(), 8, ctx.stream());
+    d_g8.upload(g8.data(), 8, ctx.stream());
+    ctx.synchronize();
+
+    GpuAdamOptimizer<double> adam(AdamConfig{}, 0);
+    adam.step(ctx, d_p6.data(), d_g6.data(), 6);
+    const auto adam_st_before = adam.download_state(ctx);
+    expect_invalid_arg([&] { adam.step(ctx, d_p8.data(), d_g8.data(), 8); },
+                       "GpuAdamOptimizer::step throws on num_params mismatch");
+    const auto adam_st_after = adam.download_state(ctx);
+    REQUIRE_TRUE(adam.step_count() == 1 && adam_st_after.mu.size() == 6,
+                 "GpuAdamOptimizer preserves num_params & step_count after mismatch throw");
+    REQUIRE_TRUE(max_abs_diff(adam_st_before.mu.data(), adam_st_after.mu.data(), 6) < 1e-14,
+                 "GpuAdamOptimizer preserves state when step throws on mismatch");
+
+    GpuLambOptimizer<double> lamb(LambConfig{}, blocks_b, 0);
+    lamb.step(ctx, d_p6.data(), d_g6.data(), 6);
+    const auto lamb_st_before = lamb.download_state(ctx);
+    expect_invalid_arg([&] { lamb.step(ctx, d_p8.data(), d_g8.data(), 8); },
+                       "GpuLambOptimizer::step throws on num_params mismatch");
+    const auto lamb_st_after = lamb.download_state(ctx);
+    REQUIRE_TRUE(lamb.step_count() == 1 && lamb_st_after.mu.size() == 6,
+                 "GpuLambOptimizer preserves num_params & step_count after mismatch throw");
+    REQUIRE_TRUE(max_abs_diff(lamb_st_before.mu.data(), lamb_st_after.mu.data(), 6) < 1e-14,
+                 "GpuLambOptimizer preserves state when step throws on mismatch");
+  }
+
+  // 2. GpuSpringOptimizer mismatch checks
+  {
+    FermiNetConfig cfg;
+    cfg.optim.optimizer = "spring";
+    cfg.sync_subconfigs();
+    GpuSpringOptimizer<double> sp(cfg, blocks_a);
+    sp.init(ctx, 6);
+    expect_invalid_arg([&] { sp.init(ctx, 8); },
+                       "GpuSpringOptimizer::init throws on num_params mismatch");
+    REQUIRE_TRUE(sp.num_params() == 6, "GpuSpringOptimizer preserves num_params after throw");
+
+    GpuSpringOptimizer<double> sp_bad(cfg, blocks_oob);
+    expect_invalid_arg([&] { sp_bad.init(ctx, 6); },
+                       "GpuSpringOptimizer::init throws on out-of-bounds blocks");
+  }
+
+  // 3. GpuKSpringOptimizer mismatch checks
+  {
+    KSpringConfig kcfg;
+    GpuKSpringOptimizer<double> ks(kcfg, blocks_a, 6, &ctx);
+    expect_invalid_arg([&] { ks.init(ctx, 8); },
+                       "GpuKSpringOptimizer::init throws on num_params mismatch");
+    REQUIRE_TRUE(ks.num_params() == 6, "GpuKSpringOptimizer preserves num_params after throw");
+
+    expect_invalid_arg([&] { GpuKSpringOptimizer<double> bad(kcfg, blocks_oob, 6, &ctx); },
+                       "GpuKSpringOptimizer ctor throws on out-of-bounds blocks");
+  }
+
+  // 4. GpuEkSpringOptimizer mismatch checks
+  {
+    EkSpringConfig ecfg;
+    GpuEkSpringOptimizer<double> ek(ecfg, blocks_a, 6, &ctx);
+    expect_invalid_arg([&] { ek.init(ctx, 8); },
+                       "GpuEkSpringOptimizer::init throws on num_params mismatch");
+    REQUIRE_TRUE(ek.num_params() == 6, "GpuEkSpringOptimizer preserves num_params after throw");
+
+    expect_invalid_arg([&] { GpuEkSpringOptimizer<double> bad(ecfg, blocks_oob, 6, &ctx); },
+                       "GpuEkSpringOptimizer ctor throws on out-of-bounds blocks");
+  }
+}
+
+void test_p1_2a_concurrent_ozaki_fp64_accuracy(CudaContext& ctx) {
+  const int maj = ctx.props().major;
+  const int min = ctx.props().minor;
+  if (!((maj == 7 && min >= 5) || (maj >= 8))) {
+    std::printf("[SKIP] Ozaki FP64 concurrent test requires sm_75+\n");
+    return;
+  }
+
+  constexpr std::size_t B = 64;
+  constexpr std::size_t P = 1024;  // B * B * P = 2^22 -> triggers ozaki_fp64_gram_aat when enabled
+
+  core::PCG64 rng(202501ULL, 1ULL);
+  std::vector<double> h_O(B * P), h_E(B), h_p0(P);
+  for (double& v : h_O) v = rng.normal();
+  for (double& v : h_E) v = rng.normal();
+  for (double& v : h_p0) v = 0.05 * rng.normal();
+
+  FermiNetConfig cfg;
+  cfg.optim.optimizer = "spring";
+  cfg.optim.lr = {0.1, 0.0, 1.0};
+  cfg.optim.spring.damping.damping = 1.0e-2;
+  cfg.optim.spring.norm_constraint = 100.0;
+  cfg.optim.spring.momentum = {0.0, 0.0, 1};
+  cfg.optim.spring.clip_local_energy = 0.0;
+  cfg.sync_subconfigs();
+  cfg.optim.spring.lr = cfg.optim.lr;
+
+  const char* prev_oz = std::getenv("FERMINET_OZAKI_FP64");
+  const std::string saved_oz = prev_oz ? std::string(prev_oz) : std::string();
+  const bool had_oz = (prev_oz != nullptr);
+
+  // Reference IEEE FP64 cuBLAS path (Ozaki explicitly disabled)
+  setenv("FERMINET_OZAKI_FP64", "0", 1);
+  std::vector<double> ref_params(P);
+  {
+    GpuSpringOptimizer<double> sp_ref(cfg);
+    sp_ref.init(ctx, P);
+    DeviceBuffer<double> d_p(P), d_O(B * P), d_E(B);
+    d_p.upload(h_p0.data(), P, ctx.stream());
+    d_O.upload(h_O.data(), B * P, ctx.stream());
+    d_E.upload(h_E.data(), B, ctx.stream());
+    sp_ref.step(ctx, d_p.data(), ConstDeviceMatrixView<double>(d_O.data(), B, P, P), d_E.data());
+    ref_params = download_as_f64(ctx, d_p);
+  }
+
+  // Concurrent 4-thread Ozaki INT8-TC FP64 execution (validates race-free __device__ constexpr CRT)
+  setenv("FERMINET_OZAKI_FP64", "1", 1);
+  constexpr int kThreads = 4;
+  std::vector<std::vector<double>> thread_params(kThreads);
+  std::vector<std::string> thread_errs(kThreads);
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int tid = 0; tid < kThreads; ++tid) {
+    workers.emplace_back([&, tid]() {
+      try {
+        CudaContext tctx(0, 64ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);
+        GpuSpringOptimizer<double> sp(cfg);
+        sp.init(tctx, P);
+        DeviceBuffer<double> d_p(P), d_O(B * P), d_E(B);
+        d_p.upload(h_p0.data(), P, tctx.stream());
+        d_O.upload(h_O.data(), B * P, tctx.stream());
+        d_E.upload(h_E.data(), B, tctx.stream());
+        sp.step(tctx, d_p.data(), ConstDeviceMatrixView<double>(d_O.data(), B, P, P), d_E.data());
+        thread_params[tid] = download_as_f64(tctx, d_p);
+      } catch (const std::exception& e) {
+        thread_errs[tid] = e.what();
+      }
+    });
+  }
+  for (auto& th : workers) th.join();
+
+  if (had_oz) setenv("FERMINET_OZAKI_FP64", saved_oz.c_str(), 1);
+  else unsetenv("FERMINET_OZAKI_FP64");
+
+  double max_err = 0.0;
+  for (int tid = 0; tid < kThreads; ++tid) {
+    REQUIRE_TRUE(thread_errs[tid].empty(), thread_errs[tid].c_str());
+    const double d = max_rel_or_abs_diff(thread_params[tid].data(), ref_params.data(), P);
+    max_err = std::max(max_err, d);
+    REQUIRE_TRUE(d < 1.0e-12, "Concurrent Ozaki FP64 Gram diff must be < 1e-12 vs IEEE FP64");
+  }
+  std::printf("[PASS] P1.2a Concurrent 4-thread Ozaki FP64 Gram accuracy (max rel/abs diff = %.3e < 1e-12)\n",
+              max_err);
+}
+
 }  // namespace
 
 int main() {
   if (device_count() <= 0) {
-    std::fprintf(stderr, "No CUDA GPU visible!\n");
-    return 1;
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
   }
   CudaContext ctx(0, 256ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);
   std::printf("=== Running ferminet_cuda_opt test suite on GPU %d: %s (sm_%d%d, %.1f GiB) ===\n",
@@ -4853,6 +5084,11 @@ int main() {
     }
     std::printf("[PASS] 13. GpuKfacOptimizer determinant-gauge curvature transport (c_b^{-2} & D_R^{-1} G D_R^{-1})\n");
   }
+
+  test_p0_1d_optimizer_mismatch_throws(ctx);
+  std::printf("[PASS] 14. P0.1d Optimizer num_params & blocks_ mismatch throws std::invalid_argument\n");
+
+  test_p1_2a_concurrent_ozaki_fp64_accuracy(ctx);
 
   benchmark_rtx4090_optimizers(ctx);
   std::printf("=== ALL ferminet_cuda_opt TESTS PASSED (100%%) ===\n");

@@ -3,6 +3,10 @@
 # ------------------------------------------------------------------------------
 add_library(ferminet_cuda_opt STATIC
   src/cuda/opt.cu
+  src/cuda/opt_first_order.cu
+  src/cuda/opt_kfac.cu
+  src/cuda/opt_spring.cu
+  src/cuda/opt_ekspring.cu
   src/cuda/opt_second_order.cu
 )
 

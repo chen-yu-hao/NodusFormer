@@ -42,7 +42,7 @@ struct GenECPElementSpec {
 
 /// Return true if `symbol` is in the built-in 10-element `GEN_ECP_REGISTRY`
 /// (`C, Cl, Cu, F, Fe, N, O, P, S, Si`).
-bool is_builtin_gen_ecp_element(const std::string& symbol) noexcept;
+bool is_builtin_gen_ecp_element(const std::string& symbol);
 
 /// Return sorted list of all built-in `GEN_ECP_REGISTRY` element symbols.
 std::vector<std::string> builtin_gen_ecp_elements();
@@ -54,7 +54,7 @@ GenECPElementSpec load_builtin_gen_ecp(const std::string& symbol);
 ///   - Default 10-element registry: `"gen_ecp"`, `"gen-ecp"`, `"gen_ph"`, `"gen-ph"`, `"genph"`
 ///   - Hypervalent `SF6` (`S_hybrid` + `F_sf6`): `"gen_ph_sf6"`, `"gen-ph-sf6"`, `"gen_ecp_sf6"`, `"sf6_gen_ph"`
 ///   - Pure-local zero-NL `SF6` (`S_pure_v2` + `F_sf6`): `"gen_ph_sf6_pure"`, `"gen-ph-sf6-pure"`, `"gen_ecp_sf6_pure"`, `"sf6_gen_ph_pure"`
-bool is_builtin_gen_ecp_preset(const std::string& preset) noexcept;
+bool is_builtin_gen_ecp_preset(const std::string& preset);
 
 /// Retrieve a `GenECPElementSpec` from the named built-in Gen-PH preset.
 GenECPElementSpec load_builtin_gen_ecp_preset(const std::string& preset,

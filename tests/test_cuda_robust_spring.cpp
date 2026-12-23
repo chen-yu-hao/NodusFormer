@@ -1250,8 +1250,8 @@ void test_trainer_sgdr_restore_and_combined_smoke() {
 
 int main() {
   if (device_count() <= 0) {
-    std::fprintf(stderr, "No CUDA GPU visible!\n");
-    return 1;
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
   }
   CudaContext ctx(0, 256ULL * 1024ULL * 1024ULL, MatmulPrecision::kPedanticFp32);
   std::printf("=== Running test_cuda_robust_spring on GPU %d: %s ===\n",

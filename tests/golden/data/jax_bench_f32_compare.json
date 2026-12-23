@@ -1,6 +1,6 @@
 {
   "environment": {
-    "python_executable": "/home/lyl/anaconda3/envs/ferminet-gpu/bin/python3",
+    "python_executable": "$CONDA_PREFIX/bin/python3",
     "python_version": "3.12.16",
     "jax_version": "0.9.2",
     "jaxlib_version": "0.9.2",

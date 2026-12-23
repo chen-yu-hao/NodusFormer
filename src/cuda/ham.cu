@@ -1,14 +1,6 @@
 #include "ferminet/cuda/ham_vmc.hpp"
-
-#if defined(__CUDACC__) && !defined(__extension__)
-#define FERMINET_CUDA_HAM_CU_UNDEF_EXT 1
-#define __extension__
-#endif
+#include "ham_extracted_internal.hpp"
 #include "../ham/tables_internal.hpp"
-#if defined(FERMINET_CUDA_HAM_CU_UNDEF_EXT)
-#undef __extension__
-#undef FERMINET_CUDA_HAM_CU_UNDEF_EXT
-#endif
 
 #include <cuda_runtime.h>
 
@@ -33,7 +25,21 @@ constexpr unsigned int kFullWarpMask = 0xffffffffu;
 constexpr double kInvSqrtPi = 0.564189583547756286948079451560772586;
 constexpr int kMaxGtoL = 6;
 constexpr int kMaxCart = (kMaxGtoL + 1) * (kMaxGtoL + 2) / 2;  // 28
-constexpr int kMaxEcpChannels = 8;
+
+using detail::DevEwaldAtomHook;
+using detail::DevExpGroup;
+using detail::DevGenErfAtom;
+using detail::DevGenErfTerm;
+using detail::DevGenMassAtom;
+using detail::DevGenSharedExp;
+using detail::DevHigherPower;
+using detail::DevHookKind;
+using detail::DevLocalECPAtom;
+using detail::DevNlAtom;
+using detail::DevNlGaussianTerm;
+using detail::DevPHAtom;
+using detail::DevQuadRule;
+using detail::kMaxEcpChannels;
 
 // =============================================================================
 // Device Math, Warp Reduction & Stateless Philox4x32-10 Helpers (IEEE FP64 internal)
@@ -261,112 +267,8 @@ __device__ __forceinline__ double catmull_rom_eval_1d_dev(const double* pad_row,
 }
 
 // =============================================================================
-// Flattened POD Device Structs for LocalECP, PH, GenECP, Ewald & NonlocalECP
+// Active Nonlocal Pair Scratch Struct (Shared PODs live in `ham_extracted_internal.hpp`)
 // =============================================================================
-
-struct DevExpGroup {
-  double alpha;
-  double c0;
-  double c1;
-  double c2;
-  double c3;
-  int higher_offset;
-  int higher_count;
-};
-
-struct DevHigherPower {
-  int n_power;
-  double coeff;
-};
-
-struct DevLocalECPAtom {
-  int atom_idx;
-  double z_eff;
-  double z_res;
-  double delta_lin;
-  double r_cut;
-  int group_offset;
-  int group_count;
-};
-
-struct DevPHAtom {
-  int atom_idx;
-  int species_id;
-  double z_val;
-  double r_cut_loc;
-  double r_cut_l2;
-};
-
-struct DevGenSharedExp {
-  double alpha;
-  int a_offset;
-  int a_count;
-  int g_offset;
-  int g_count;
-};
-
-struct DevGenMassAtom {
-  int atom_idx;
-  double r_cut_mass;
-  int group_offset;
-  int group_count;
-};
-
-struct DevGenErfTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct DevGenErfAtom {
-  int atom_idx;
-  double z_eff;
-  double erf_alpha;
-  double r_cut;
-  int term_offset;
-  int term_count;
-};
-
-enum class DevHookKind : int {
-  kNone = 0,
-  kLocalEcp = 1,
-  kPh = 2,
-  kGenErf = 3,
-};
-
-struct DevEwaldAtomHook {
-  int hook_kind;        // DevHookKind
-  int local_entry_idx;  // index in DevLocalECPAtom / DevPHAtom / DevGenErfAtom
-  int common_offset;
-  int common_count;
-  int ew_only_offset;
-  int ew_only_count;
-  int loc_only_offset;
-  int loc_only_count;
-};
-
-struct DevNlGaussianTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct DevNlAtom {
-  int atom_idx;
-  int l_max;
-  int n_channels;
-  double r_cut;
-  int core_rule_idx;
-  int ch_term_offset[kMaxEcpChannels];
-  int ch_term_count[kMaxEcpChannels];
-};
-
-struct DevQuadRule {
-  int n_points;
-  int degree;
-  int pts_offset;      // offset in double [3 * total_pts]
-  int weights_offset;  // offset in double [total_pts]
-};
 
 struct DevActiveNlPair {
   int walker_idx;
@@ -2194,15 +2096,19 @@ void exclusive_scan_int_to_size_t(CudaContext& ctx,
   if (num_blocks == 1) {
     scan_block_exclusive_kernel<<<1, kScanBlockThreads, 0, ctx.stream()>>>(
         d_counts, d_prefix_out, nullptr, n);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   DeviceArenaScope scope(ctx.arena());
   std::size_t* d_blk = ctx.arena().alloc<std::size_t>(num_blocks + 1);
   scan_block_exclusive_kernel<<<static_cast<unsigned int>(num_blocks), kScanBlockThreads, 0,
                                 ctx.stream()>>>(d_counts, d_prefix_out, d_blk, n);
+  FERMINET_CUDA_LAUNCH_CHECK();
   scan_blocks_inplace_kernel<<<1, 1, 0, ctx.stream()>>>(d_blk, num_blocks);
+  FERMINET_CUDA_LAUNCH_CHECK();
   scan_add_block_offsets_kernel<<<static_cast<unsigned int>(num_blocks), kScanBlockThreads, 0,
                                   ctx.stream()>>>(d_prefix_out, d_blk, n, num_blocks);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -3046,199 +2952,6 @@ __global__ void cast_f64_array_to_t_kernel(std::size_t n, const double* src, T* 
 
 }  // namespace
 
-namespace detail {
-
-constexpr int kBridgeMaxEcpChannels = 8;
-
-struct BridgeExpGroup {
-  double alpha;
-  double c0;
-  double c1;
-  double c2;
-  double c3;
-  int higher_offset;
-  int higher_count;
-};
-
-struct BridgeHigherPower {
-  int n_power;
-  double coeff;
-};
-
-struct BridgeLocalECPAtom {
-  int atom_idx;
-  double z_eff;
-  double z_res;
-  double delta_lin;
-  double r_cut;
-  int group_offset;
-  int group_count;
-};
-
-struct BridgePHAtom {
-  int atom_idx;
-  int species_id;
-  double z_val;
-  double r_cut_loc;
-  double r_cut_l2;
-};
-
-struct BridgeGenSharedExp {
-  double alpha;
-  int a_offset;
-  int a_count;
-  int g_offset;
-  int g_count;
-};
-
-struct BridgeGenMassAtom {
-  int atom_idx;
-  double r_cut_mass;
-  int group_offset;
-  int group_count;
-};
-
-struct BridgeGenErfTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct BridgeGenErfAtom {
-  int atom_idx;
-  double z_eff;
-  double erf_alpha;
-  double r_cut;
-  int term_offset;
-  int term_count;
-};
-
-struct BridgeEwaldAtomHook {
-  int hook_kind;
-  int local_entry_idx;
-  int common_offset;
-  int common_count;
-  int ew_only_offset;
-  int ew_only_count;
-  int loc_only_offset;
-  int loc_only_count;
-};
-
-struct BridgeNlGaussianTerm {
-  int n_power;
-  double alpha;
-  double coeff;
-};
-
-struct BridgeNlAtom {
-  int atom_idx;
-  int l_max;
-  int n_channels;
-  double r_cut;
-  int core_rule_idx;
-  int ch_term_offset[kBridgeMaxEcpChannels];
-  int ch_term_count[kBridgeMaxEcpChannels];
-};
-
-struct BridgeQuadRule {
-  int n_points;
-  int degree;
-  int pts_offset;
-  int weights_offset;
-};
-
-struct ExtractedHamTables {
-  std::shared_ptr<void> cpu_eval_erased;
-  SystemSpec eff_sys{};
-  ham::PPOptions nl_pp_opts{};
-  bool has_metric_mass = false;
-  bool has_nonlocal_ecp = false;
-  bool pbc_enabled = false;
-  double v_ii_obc = 0.0;
-
-  std::vector<double> atom_coords;
-  std::vector<double> atom_charges;
-  std::vector<int> atom_replaces_coulomb;
-  std::vector<int> atom_to_local_ecp;
-
-  std::vector<BridgeLocalECPAtom> loc_ecp_atoms;
-  std::vector<BridgeExpGroup> loc_ecp_groups;
-  std::vector<BridgeHigherPower> loc_ecp_higher;
-
-  int n_ph_atoms = 0;
-  int ph_pad_cols = 0;
-  int ph_n_grid = 1;
-  double ph_inv_dr = 1000.0;
-  int n_ph_shifts = 0;
-  std::vector<BridgePHAtom> ph_atoms;
-  std::vector<double> ph_v_loc_padded;
-  std::vector<double> ph_v_l2_padded;
-  std::vector<double> ph_shifts;
-
-  int n_gen_mass_atoms = 0;
-  int n_gen_shifts = 0;
-  std::vector<BridgeGenMassAtom> gen_mass_atoms;
-  std::vector<BridgeGenSharedExp> gen_groups;
-  std::vector<double> gen_poly_coeffs;
-  std::vector<double> gen_shifts;
-
-  int n_gen_erf_atoms = 0;
-  std::vector<BridgeGenErfAtom> gen_erf_atoms;
-  std::vector<BridgeGenErfTerm> gen_erf_terms;
-
-  double ew_gamma = 0.0;
-  double ew_v_ii = 0.0;
-  double ew_v_ei_const = 0.0;
-  double ew_v_ee_const = 0.0;
-  int n_ew_shifts = 0;
-  int num_g = 0;
-  std::array<double, 9> A_lll{};
-  std::array<double, 9> inv_A_lll{};
-  std::vector<double> ew_shifts;
-  std::vector<double> g_vecs;
-  std::vector<double> g_weights;
-  std::vector<double> s_ion_re;
-  std::vector<double> s_ion_im;
-  std::vector<BridgeEwaldAtomHook> ewald_atom_hooks;
-  std::vector<double> ewald_hook_shifts;
-
-  int n_nl_atoms = 0;
-  int n_nl_img = 1;
-  int outer_rule_idx = 0;
-  int max_rule_nq = 1;
-  std::vector<BridgeNlAtom> nl_atoms;
-  std::vector<BridgeNlGaussianTerm> nl_terms;
-  std::vector<BridgeQuadRule> quad_rules;
-  std::vector<double> quad_pts;
-  std::vector<double> quad_weights;
-  std::vector<double> nl_shifts;
-
-  bool fde_enabled = false;
-  ham::FDEPotentialSpec fde_spec{};
-
-  bool zora_active = false;
-  int zora_potential_kind = 0;
-  int zora_so_screening = 0;
-  double zora_c = 137.035999084;
-  double zora_mapa_p = 8.0;
-  std::vector<double> zora_yukawa_amps;
-  std::vector<double> zora_yukawa_alphas;
-};
-
-ExtractedHamTables* make_extracted_from_sys(const SystemSpec& sys);
-ExtractedHamTables* make_extracted_from_opts(const SystemSpec& sys,
-                                             const ham::HamiltonianOptions& opts);
-ExtractedHamTables* make_extracted_from_pp(const SystemSpec& sys,
-                                           const ham::PPOptions& pp_opts,
-                                           const std::string& pp_type,
-                                           const std::vector<std::string>& pp_symbols);
-ExtractedHamTables* make_extracted_from_eval(const ham::LocalEnergyEvaluator& cpu_eval);
-void free_extracted_tables(ExtractedHamTables* p) noexcept;
-void update_erased_cpu_eval_fde(std::shared_ptr<void>& cpu_eval_erased,
-                                const ham::FDEPotentialSpec& spec);
-
-}  // namespace detail
-
 namespace {
 
 template <typename T>
@@ -3540,6 +3253,7 @@ struct DevFDEState {
 
       fde_smooth_bspline_kernel<T><<<blocks, kThreads, smem_bytes, ctx.stream()>>>(
           B, ne, use_smem, d_R_b_x_d, p, accumulate, v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (has_grid || n_atoms_B > 0) {
       const double* beta_ptr = !spec_empty_buf(d_v_emb_beta) ? d_v_emb_beta.data() : nullptr;
       fde_local_potential_kernel<T><<<blocks, kThreads, 0, ctx.stream()>>>(
@@ -3553,10 +3267,12 @@ struct DevFDEState {
           (n_atoms_B > 0) ? d_r_atoms_B.data() : nullptr,
           (n_atoms_B > 0) ? d_q_eff_B.data() : nullptr,
           c_e, accumulate, v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       const unsigned int c_blocks = static_cast<unsigned int>((B + kThreads - 1) / kThreads);
       fde_const_only_kernel<T><<<c_blocks, kThreads, 0, ctx.stream()>>>(
           B, c_e, accumulate, v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     if (has_pol && n_pol > 0) {
@@ -3574,6 +3290,7 @@ struct DevFDEState {
       fde_polarizable_potential_kernel<T><<<blocks, kThreads, smem_bytes, ctx.stream()>>>(
           B, ne, use_smem, d_R_b_x_d, pp, /*accumulate=*/true,
           v64_ptr, d_v_t_inout, d_v_ei_t_inout);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -3772,21 +3489,8 @@ double GpuLocalEnergy<T>::nuclear_repulsion() const noexcept {
 }
 
 template <typename T>
-void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
-  static_assert(sizeof(detail::BridgeExpGroup) == sizeof(DevExpGroup));
-  static_assert(sizeof(detail::BridgeHigherPower) == sizeof(DevHigherPower));
-  static_assert(sizeof(detail::BridgeLocalECPAtom) == sizeof(DevLocalECPAtom));
-  static_assert(sizeof(detail::BridgePHAtom) == sizeof(DevPHAtom));
-  static_assert(sizeof(detail::BridgeGenSharedExp) == sizeof(DevGenSharedExp));
-  static_assert(sizeof(detail::BridgeGenMassAtom) == sizeof(DevGenMassAtom));
-  static_assert(sizeof(detail::BridgeGenErfTerm) == sizeof(DevGenErfTerm));
-  static_assert(sizeof(detail::BridgeGenErfAtom) == sizeof(DevGenErfAtom));
-  static_assert(sizeof(detail::BridgeEwaldAtomHook) == sizeof(DevEwaldAtomHook));
-  static_assert(sizeof(detail::BridgeNlGaussianTerm) == sizeof(DevNlGaussianTerm));
-  static_assert(sizeof(detail::BridgeNlAtom) == sizeof(DevNlAtom));
-  static_assert(sizeof(detail::BridgeQuadRule) == sizeof(DevQuadRule));
-
-  auto& ex = *static_cast<detail::ExtractedHamTables*>(extracted_ptr);
+void GpuLocalEnergy<T>::init_from_extracted(detail::ExtractedHamTables* extracted_ptr) {
+  auto& ex = *extracted_ptr;
   impl_ = std::make_unique<Impl>();
   impl_->cpu_eval_erased = std::move(ex.cpu_eval_erased);
   impl_->eff_sys = std::move(ex.eff_sys);
@@ -3808,16 +3512,13 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
   }
 
   if (!ex.loc_ecp_atoms.empty()) {
-    impl_->d_loc_ecp_atoms.upload(
-        reinterpret_cast<const DevLocalECPAtom*>(ex.loc_ecp_atoms.data()), ex.loc_ecp_atoms.size());
+    impl_->d_loc_ecp_atoms.upload(ex.loc_ecp_atoms.data(), ex.loc_ecp_atoms.size());
   }
   if (!ex.loc_ecp_groups.empty()) {
-    impl_->d_loc_ecp_groups.upload(
-        reinterpret_cast<const DevExpGroup*>(ex.loc_ecp_groups.data()), ex.loc_ecp_groups.size());
+    impl_->d_loc_ecp_groups.upload(ex.loc_ecp_groups.data(), ex.loc_ecp_groups.size());
   }
   if (!ex.loc_ecp_higher.empty()) {
-    impl_->d_loc_ecp_higher.upload(
-        reinterpret_cast<const DevHigherPower*>(ex.loc_ecp_higher.data()), ex.loc_ecp_higher.size());
+    impl_->d_loc_ecp_higher.upload(ex.loc_ecp_higher.data(), ex.loc_ecp_higher.size());
   }
 
   impl_->n_ph_atoms = ex.n_ph_atoms;
@@ -3826,8 +3527,7 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
   impl_->ph_inv_dr = ex.ph_inv_dr;
   impl_->n_ph_shifts = ex.n_ph_shifts;
   if (!ex.ph_atoms.empty()) {
-    impl_->d_ph_atoms.upload(
-        reinterpret_cast<const DevPHAtom*>(ex.ph_atoms.data()), ex.ph_atoms.size());
+    impl_->d_ph_atoms.upload(ex.ph_atoms.data(), ex.ph_atoms.size());
   }
   if (!ex.ph_v_loc_padded.empty()) impl_->d_ph_v_loc_padded.upload(ex.ph_v_loc_padded.data(), ex.ph_v_loc_padded.size());
   if (!ex.ph_v_l2_padded.empty()) impl_->d_ph_v_l2_padded.upload(ex.ph_v_l2_padded.data(), ex.ph_v_l2_padded.size());
@@ -3836,24 +3536,20 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
   impl_->n_gen_mass_atoms = ex.n_gen_mass_atoms;
   impl_->n_gen_shifts = ex.n_gen_shifts;
   if (!ex.gen_mass_atoms.empty()) {
-    impl_->d_gen_mass_atoms.upload(
-        reinterpret_cast<const DevGenMassAtom*>(ex.gen_mass_atoms.data()), ex.gen_mass_atoms.size());
+    impl_->d_gen_mass_atoms.upload(ex.gen_mass_atoms.data(), ex.gen_mass_atoms.size());
   }
   if (!ex.gen_groups.empty()) {
-    impl_->d_gen_groups.upload(
-        reinterpret_cast<const DevGenSharedExp*>(ex.gen_groups.data()), ex.gen_groups.size());
+    impl_->d_gen_groups.upload(ex.gen_groups.data(), ex.gen_groups.size());
   }
   if (!ex.gen_poly_coeffs.empty()) impl_->d_gen_poly_coeffs.upload(ex.gen_poly_coeffs.data(), ex.gen_poly_coeffs.size());
   if (!ex.gen_shifts.empty()) impl_->d_gen_shifts.upload(ex.gen_shifts.data(), ex.gen_shifts.size());
 
   impl_->n_gen_erf_atoms = ex.n_gen_erf_atoms;
   if (!ex.gen_erf_atoms.empty()) {
-    impl_->d_gen_erf_atoms.upload(
-        reinterpret_cast<const DevGenErfAtom*>(ex.gen_erf_atoms.data()), ex.gen_erf_atoms.size());
+    impl_->d_gen_erf_atoms.upload(ex.gen_erf_atoms.data(), ex.gen_erf_atoms.size());
   }
   if (!ex.gen_erf_terms.empty()) {
-    impl_->d_gen_erf_terms.upload(
-        reinterpret_cast<const DevGenErfTerm*>(ex.gen_erf_terms.data()), ex.gen_erf_terms.size());
+    impl_->d_gen_erf_terms.upload(ex.gen_erf_terms.data(), ex.gen_erf_terms.size());
   }
 
   if (impl_->pbc_enabled) {
@@ -3873,8 +3569,7 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
       impl_->d_s_ion_im.upload(ex.s_ion_im.data(), ex.s_ion_im.size());
     }
     if (!ex.ewald_atom_hooks.empty()) {
-      impl_->d_ewald_atom_hooks.upload(
-          reinterpret_cast<const DevEwaldAtomHook*>(ex.ewald_atom_hooks.data()), ex.ewald_atom_hooks.size());
+      impl_->d_ewald_atom_hooks.upload(ex.ewald_atom_hooks.data(), ex.ewald_atom_hooks.size());
     }
     if (!ex.ewald_hook_shifts.empty()) {
       impl_->d_ewald_hook_shifts.upload(ex.ewald_hook_shifts.data(), ex.ewald_hook_shifts.size());
@@ -3886,16 +3581,13 @@ void GpuLocalEnergy<T>::init_from_extracted(void* extracted_ptr) {
   impl_->outer_rule_idx = ex.outer_rule_idx;
   impl_->max_rule_nq = ex.max_rule_nq;
   if (!ex.nl_atoms.empty()) {
-    impl_->d_nl_atoms.upload(
-        reinterpret_cast<const DevNlAtom*>(ex.nl_atoms.data()), ex.nl_atoms.size());
+    impl_->d_nl_atoms.upload(ex.nl_atoms.data(), ex.nl_atoms.size());
   }
   if (!ex.nl_terms.empty()) {
-    impl_->d_nl_terms.upload(
-        reinterpret_cast<const DevNlGaussianTerm*>(ex.nl_terms.data()), ex.nl_terms.size());
+    impl_->d_nl_terms.upload(ex.nl_terms.data(), ex.nl_terms.size());
   }
   if (!ex.quad_rules.empty()) {
-    impl_->d_quad_rules.upload(
-        reinterpret_cast<const DevQuadRule*>(ex.quad_rules.data()), ex.quad_rules.size());
+    impl_->d_quad_rules.upload(ex.quad_rules.data(), ex.quad_rules.size());
   }
   if (!ex.quad_pts.empty()) impl_->d_quad_pts.upload(ex.quad_pts.data(), ex.quad_pts.size());
   if (!ex.quad_weights.empty()) impl_->d_quad_weights.upload(ex.quad_weights.data(), ex.quad_weights.size());
@@ -3956,16 +3648,8 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
     const std::size_t smem_need =
         4 * static_cast<std::size_t>(std::max(impl_->na, 0)) * sizeof(double) +
         3 * static_cast<std::size_t>(std::max(impl_->ne, 0)) * sizeof(T);
-    constexpr std::size_t kStaticSmemReserve = 256;
-    const std::size_t max_optin_smem =
-        std::max(ctx.props().shared_mem_per_block, ctx.props().shared_mem_per_block_optin);
-    if (impl_->ne >= 64 && smem_need + kStaticSmemReserve <= max_optin_smem) {
-      if (smem_need + kStaticSmemReserve > ctx.props().shared_mem_per_block) {
-        FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-            obc_local_potentials_cta_smem_kernel<T>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(smem_need)));
-      }
+    if (impl_->ne >= 64 &&
+        configure_kernel_smem(ctx, obc_local_potentials_cta_smem_kernel<T>, smem_need, false)) {
       const unsigned int cta_blocks =
           static_cast<unsigned int>(std::min<std::size_t>(batch_size, 1048576ULL));
       obc_local_potentials_cta_smem_kernel<T><<<cta_blocks, threads, smem_need, ctx.stream()>>>(
@@ -3978,6 +3662,7 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
           impl_->v_ii_obc, vee_scale_, vee_soft_eps_ * vee_soft_eps_,
           d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       obc_local_potentials_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
           batch_size, impl_->ne, impl_->na, d_R_b_x_d,
@@ -3989,6 +3674,7 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
           impl_->v_ii_obc, vee_scale_, vee_soft_eps_ * vee_soft_eps_,
           d_v_tot_f64, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     if (impl_->fde.enabled) {
       impl_->fde.eval(ctx, batch_size, impl_->ne, d_R_b_x_d,
@@ -4011,6 +3697,7 @@ void GpuLocalEnergy<T>::eval_local_potentials_batch(CudaContext& ctx,
         impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
         vee_scale_, vee_soft_eps_ * vee_soft_eps_,
         nullptr, d_v_local_total_out, d_v_ee_out, d_v_ei_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -4047,6 +3734,7 @@ void GpuLocalEnergy<T>::eval_metric_chol_and_drift_batch(CudaContext& ctx,
         impl_->d_zora_yukawa_amps.data(), impl_->d_zora_yukawa_alphas.data(),
         d_metric_chol_LT_out, d_drift_b_out, d_u_vec_f64_out,
         nullptr, nullptr, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   compute_metric_chol_and_u_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
@@ -4058,6 +3746,7 @@ void GpuLocalEnergy<T>::eval_metric_chol_and_drift_batch(CudaContext& ctx,
       impl_->ph_pad_cols, impl_->ph_n_grid, impl_->ph_inv_dr,
       impl_->n_ph_shifts, impl_->d_ph_shifts.data(),
       d_metric_chol_LT_out, d_drift_b_out, d_u_vec_f64_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4079,6 +3768,7 @@ void GpuLocalEnergy<T>::eval_zora_fields_batch(CudaContext& ctx,
       impl_->d_zora_yukawa_amps.data(), impl_->d_zora_yukawa_alphas.data(),
       nullptr, nullptr, nullptr,
       d_k_ne_f64_out, d_grad_k_3ne_f64_out, d_w_so_3ne_f64_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4099,6 +3789,7 @@ void GpuLocalEnergy<T>::eval_scaled_zora_d_ibp_batch(CudaContext& ctx,
   compute_scaled_zora_d_ibp_kernel<T>
       <<<static_cast<unsigned int>((batch_size + 255) / 256), 256, 0, ctx.stream()>>>(
           batch_size, impl_->ne, impl_->zora_c, d_k, d_grad_re_b_x_d, d_grad_im_b_x_d, d_d_ibp_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4126,6 +3817,7 @@ void GpuLocalEnergy<T>::eval_scaled_zora_d_op_batch(CudaContext& ctx,
   build_scaled_zora_d_chol_u_kernel<T>
       <<<static_cast<unsigned int>((total_e + 255) / 256), 256, 0, ctx.stream()>>>(
           total_e, impl_->zora_c, d_k, d_gk, d_chol_D, d_u_D);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   T* d_s = ctx.arena().alloc<T>(batch_size);
   T* d_la = ctx.arena().alloc<T>(batch_size);
@@ -4137,6 +3829,7 @@ void GpuLocalEnergy<T>::eval_scaled_zora_d_op_batch(CudaContext& ctx,
       <<<static_cast<unsigned int>((batch_size + 255) / 256), 256, 0, ctx.stream()>>>(
           batch_size, static_cast<int>(D), /*has_metric=*/true, d_gt, d_lap, d_u_D,
           nullptr, nullptr, d_d_op_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 namespace {
@@ -4201,6 +3894,7 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
       pp_opts.adaptive_v_threshold, pp_opts.russian_roulette_tol,
       d_fixed_so3_rotations_f64 != nullptr, base_seed, step,
       d_active_flags, d_cand_pairs);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   exclusive_scan_int_to_size_t(ctx, d_active_flags, d_active_prefix, total_cand);
 
@@ -4227,6 +3921,7 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
 
   compact_active_pairs_kernel<<<cand_blocks, kThreads, 0, ctx.stream()>>>(
       total_cand, d_active_flags, d_active_prefix, d_cand_pairs, d_active_pairs, d_active_nq);
+  FERMINET_CUDA_LAUNCH_CHECK();
   exclusive_scan_int_to_size_t(ctx, d_active_nq, d_quad_offsets, m_active);
 
   if (se_fn) {
@@ -4236,6 +3931,7 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
     const unsigned int m_blocks = static_cast<unsigned int>((m_active + kThreads - 1) / kThreads);
     mark_se_group_starts_kernel<<<m_blocks, kThreads, 0, ctx.stream()>>>(
         m_active, d_active_pairs, d_is_new_group);
+    FERMINET_CUDA_LAUNCH_CHECK();
     exclusive_scan_int_to_size_t(ctx, d_is_new_group, d_group_prefix, m_active);
 
     std::size_t* h_meta = ctx.staging_ptr<std::size_t>(2);
@@ -4265,6 +3961,7 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
           d_quad_rules, d_quad_pts, d_fixed_so3_rotations_f64, base_seed, step,
           d_group_walker, d_group_elec, d_group_q_offsets,
           d_move_group, d_move_pos_3, d_cos_theta);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       se_fn(ctx, batch_size, d_R_b_x_d, num_groups, total_nq,
             d_group_walker, d_group_elec, d_group_q_offsets,
@@ -4274,10 +3971,12 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
           0, m_active, 0, d_active_pairs, d_quad_offsets, d_nl_atoms, d_quad_rules,
           d_quad_weights, d_denom_sign, d_denom_log_abs, d_quad_sign, d_quad_log_abs,
           d_cos_theta, pp_opts.use_expm1_centering, pp_opts.log_ratio_clip, d_pair_vnl);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       const unsigned int w_blocks = static_cast<unsigned int>((batch_size + kThreads - 1) / kThreads);
       sum_walker_nonlocal_ecp_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
           batch_size, pairs_per_w, d_active_prefix, d_pair_vnl, d_v_nl_f64_out, d_v_nl_t_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return;
     }
   }
@@ -4314,6 +4013,7 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
         m0, m1, q_begin, ne, pairs_per_w, d_R_b_x_d, d_active_pairs, d_quad_offsets,
         d_quad_rules, d_quad_pts, d_fixed_so3_rotations_f64, base_seed, step,
         d_R_quad, d_cos_theta);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     log_psi_fn(ctx, chunk_nq, d_R_quad, d_quad_sign, d_quad_log_abs);
 
@@ -4321,11 +4021,13 @@ void eval_nonlocal_ecp_internal(CudaContext& ctx,
         m0, m1, q_begin, d_active_pairs, d_quad_offsets, d_nl_atoms, d_quad_rules,
         d_quad_weights, d_denom_sign, d_denom_log_abs, d_quad_sign, d_quad_log_abs,
         d_cos_theta, pp_opts.use_expm1_centering, pp_opts.log_ratio_clip, d_pair_vnl);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   const unsigned int w_blocks = static_cast<unsigned int>((batch_size + kThreads - 1) / kThreads);
   sum_walker_nonlocal_ecp_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
       batch_size, pairs_per_w, d_active_prefix, d_pair_vnl, d_v_nl_f64_out, d_v_nl_t_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 }  // namespace
@@ -4397,6 +4099,7 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
     const unsigned int blocks = static_cast<unsigned int>((total_elecs + threads - 1) / threads);
     recover_euclidean_grad_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
         total_elecs, d_chol, d_grad_jet, d_grad_r_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 2. Local potentials in IEEE `double`
@@ -4415,6 +4118,7 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
           impl_->n_gen_erf_atoms, impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
           impl_->v_ii_obc, vee_scale_, vee_soft_eps_ * vee_soft_eps_,
           d_v_loc_f64, nullptr, nullptr, nullptr);
+      FERMINET_CUDA_LAUNCH_CHECK();
       if (impl_->fde.enabled) {
         impl_->fde.eval(ctx, batch_size, impl_->ne, d_R_b_x_d,
                         /*include_const_energy=*/true, /*accumulate=*/true,
@@ -4436,6 +4140,7 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
           impl_->d_gen_erf_atoms.data(), impl_->d_gen_erf_terms.data(),
           vee_scale_, vee_soft_eps_ * vee_soft_eps_,
           d_v_loc_f64, nullptr, nullptr, nullptr);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -4462,6 +4167,7 @@ void GpuLocalEnergy<T>::eval_batch(CudaContext& ctx,
   assemble_kinetic_and_local_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
       batch_size, static_cast<int>(D), use_metric, d_grad_jet, d_lap,
       d_u_vec_f64, d_v_loc_f64, d_v_nl_f64, d_E_L_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // =============================================================================
@@ -4946,6 +4652,7 @@ void GpuScfTarget<T>::eval_ao_batch(CudaContext& ctx,
       impl_->d_c2s_pool.data(), impl_->pbc_enabled,
       impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
       impl_->n_pbc_shifts, impl_->d_pbc_shifts.data(), d_ao_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -4969,6 +4676,7 @@ void GpuScfTarget<T>::eval_target_matrices_batch(CudaContext& ctx,
     const unsigned int s_blocks = static_cast<unsigned int>((n_pts * 3ULL + threads - 1) / threads);
     slice_spin_coords_kernel<T><<<s_blocks, threads, 0, ctx.stream()>>>(
         batch_size, impl_->ne, e_offset, n_spin, d_R_b_x_d, d_pts);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     eval_ao_batch(ctx, n_pts, d_pts, d_ao);
 
@@ -4983,6 +4691,7 @@ void GpuScfTarget<T>::eval_target_matrices_batch(CudaContext& ctx,
       const unsigned int p_blocks = static_cast<unsigned int>((total_el + threads - 1) / threads);
       permute_bnkn_to_bknn_kernel<T><<<p_blocks, threads, 0, ctx.stream()>>>(
           batch_size, impl_->K_det, n_spin, d_bnkn, d_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   };
 
@@ -5034,6 +4743,7 @@ void GpuScfTarget<T>::eval_planned_target_matrices_batch(CudaContext& ctx,
         batch_size, impl_->K_det, static_cast<int>(M_slots), impl_->n_alpha,
         /*apply_col0_sign=*/true, d_raw_a, impl_->d_plan_det_idx.data(),
         impl_->d_plan_scales.data(), impl_->d_plan_signs.data(), d_target_alpha_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (d_raw_b != nullptr) {
     const std::size_t total_b = batch_size * M_slots * nb * nb;
@@ -5042,6 +4752,7 @@ void GpuScfTarget<T>::eval_planned_target_matrices_batch(CudaContext& ctx,
         batch_size, impl_->K_det, static_cast<int>(M_slots), impl_->n_beta,
         /*apply_col0_sign=*/(na == 0), d_raw_b, impl_->d_plan_det_idx.data(),
         impl_->d_plan_scales.data(), impl_->d_plan_signs.data(), d_target_beta_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -5067,6 +4778,7 @@ void GpuScfTarget<T>::eval_full_det_target_batch(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((total + threads - 1) / threads);
   scatter_block_diag_full_det_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
       batch_size, impl_->K_det, impl_->n_alpha, impl_->n_beta, d_a, d_b, d_target_full_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -5156,9 +4868,11 @@ void GpuScfTarget<T>::eval_states_log_psi_batch(CudaContext& ctx,
       if (max_n <= 8) {
         scf_spin_block_slogdet_batch_kernel<T, 8><<<det_blks, kThr, 0, ctx.stream()>>>(
             bc, K, na, nb, d_ta, d_tb, d_det_sgn, d_det_log);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         scf_spin_block_slogdet_batch_kernel<T, 16><<<det_blks, kThr, 0, ctx.stream()>>>(
             bc, K, na, nb, d_ta, d_tb, d_det_sgn, d_det_log);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       const std::size_t n_sb = bc * num_states_eval;
       const unsigned int ci_blks = static_cast<unsigned int>((n_sb + kThr - 1) / kThr);
@@ -5167,6 +4881,7 @@ void GpuScfTarget<T>::eval_states_log_psi_batch(CudaContext& ctx,
           impl_->d_ci_weights_t.data(),
           (d_sign_s_x_b_out != nullptr) ? (d_sign_s_x_b_out + b0) : nullptr,
           (d_log_abs_s_x_b_out != nullptr) ? (d_log_abs_s_x_b_out + b0) : nullptr);
+      FERMINET_CUDA_LAUNCH_CHECK();
       continue;
     }
 
@@ -5232,6 +4947,7 @@ void GpuScfTarget<T>::eval_total_ansatz_log_psi_batch(CudaContext& ctx,
   for (std::size_t j = 0; j < S; ++j) {
     scf_slice_replica_coords_kernel<T><<<r_blocks, threads, 0, ctx.stream()>>>(
         batch_size, S, D1, j, d_R_b_x_sd, d_R_j);
+    FERMINET_CUDA_LAUNCH_CHECK();
     eval_states_log_psi_batch(ctx, batch_size, S, d_R_j,
                               d_s_ji + j * S * batch_size,
                               d_la_ji + j * S * batch_size);
@@ -5239,6 +4955,7 @@ void GpuScfTarget<T>::eval_total_ansatz_log_psi_batch(CudaContext& ctx,
   const unsigned int b_blocks = static_cast<unsigned int>((batch_size + threads - 1) / threads);
   scf_total_ansatz_slogdet_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(
       batch_size, static_cast<int>(S), d_s_ji, d_la_ji, d_sign_out, d_log_abs_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -5279,6 +4996,7 @@ void GpuScfTarget<T>::eval_jet_batch(CudaContext& ctx,
       const unsigned int s_blocks = static_cast<unsigned int>((n_pts * 3ULL + threads - 1) / threads);
       slice_spin_coords_kernel<T><<<s_blocks, threads, 0, ctx.stream()>>>(
           bc, impl_->ne, e_offset, n_spin, R_sub, d_pts);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       const unsigned int p_blocks = static_cast<unsigned int>((n_pts + threads - 1) / threads);
       eval_ao_val_grad_hess_f64_kernel<T><<<p_blocks, threads, 0, ctx.stream()>>>(
@@ -5287,6 +5005,7 @@ void GpuScfTarget<T>::eval_jet_batch(CudaContext& ctx,
           impl_->d_c2s_pool.data(), impl_->pbc_enabled,
           impl_->d_A_lll.data(), impl_->d_inv_A_lll.data(),
           impl_->n_pbc_shifts, impl_->d_pbc_shifts.data(), d_ao_10);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       blas::gemm<double>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
                          n_pts * 10ULL, static_cast<std::size_t>(cols), static_cast<std::size_t>(impl_->n_ao),
@@ -5298,6 +5017,7 @@ void GpuScfTarget<T>::eval_jet_batch(CudaContext& ctx,
       const unsigned int k_blocks = static_cast<unsigned int>((total_pack + threads - 1) / threads);
       pack_mo_hess_to_slater_jet_kernel<T><<<k_blocks, threads, 0, ctx.stream()>>>(
           bc, impl_->ne, e_offset, n_spin, impl_->K_det, d_mo_10, chol_sub, sjet);
+      FERMINET_CUDA_LAUNCH_CHECK();
       return sjet;
     };
 
@@ -5328,13 +5048,17 @@ void GpuScfTarget<T>::eval_jet_batch(CudaContext& ctx,
       const unsigned int threads = 256;
       const unsigned int b_blocks = static_cast<unsigned int>((bc + threads - 1) / threads);
       cast_f64_array_to_t_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(bc, s_d, d_sign_out + b0);
+      FERMINET_CUDA_LAUNCH_CHECK();
       cast_f64_array_to_t_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(bc, la_d, d_log_abs_out + b0);
+      FERMINET_CUDA_LAUNCH_CHECK();
       if (d_grad_r_out != nullptr && bc * D > 0) {
         const unsigned int g_blocks = static_cast<unsigned int>((bc * D + threads - 1) / threads);
         cast_f64_array_to_t_kernel<T><<<g_blocks, threads, 0, ctx.stream()>>>(bc * D, g_d, d_grad_r_out + b0 * D);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       if (d_lap_r_out != nullptr) {
         cast_f64_array_to_t_kernel<T><<<b_blocks, threads, 0, ctx.stream()>>>(bc, lap_d, d_lap_r_out + b0);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   }

@@ -399,7 +399,7 @@ GenECPElementSpec decode_raw_gen_entry(const detail::RawGenECPEntry& r) {
 }
 
 const detail::RawGenECPEntry* select_raw_gen_registry(const std::string& preset,
-                                                      std::size_t& count) noexcept {
+                                                      std::size_t& count) {
   const std::string k = normalize_gen_preset_key(preset);
   if (k == "gen_ecp" || k == "gen_ph" || k == "genph") {
     return detail::raw_gen_ecp_registry(count);
@@ -417,7 +417,7 @@ const detail::RawGenECPEntry* select_raw_gen_registry(const std::string& preset,
 
 }  // namespace
 
-bool is_builtin_gen_ecp_element(const std::string& symbol) noexcept {
+bool is_builtin_gen_ecp_element(const std::string& symbol) {
   const std::string canon = canonical_element_symbol(symbol);
   std::size_t count = 0;
   const detail::RawGenECPEntry* reg = detail::raw_gen_ecp_registry(count);
@@ -438,7 +438,7 @@ std::vector<std::string> builtin_gen_ecp_elements() {
   return out;
 }
 
-bool is_builtin_gen_ecp_preset(const std::string& preset) noexcept {
+bool is_builtin_gen_ecp_preset(const std::string& preset) {
   std::size_t count = 0;
   return select_raw_gen_registry(preset, count) != nullptr;
 }

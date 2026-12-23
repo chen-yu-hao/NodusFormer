@@ -282,6 +282,41 @@ enum class EkfacMode {
 };
 
 // =============================================================================
+// 0. Polymorphic Optimizer Interface
+// =============================================================================
+
+struct OptimizerWavefunctionContext {
+  double clip_local_energy = 5.0;
+  bool clip_from_median = false;
+  bool center_at_clipped_energy = true;
+  const double* smc_weights = nullptr;
+  core::PCG64* rng = nullptr;
+  std::uint64_t seed = 42;
+  int num_threads = 0;
+};
+
+class Optimizer {
+ public:
+  virtual ~Optimizer() = default;
+  virtual const char* name() const noexcept = 0;
+  virtual bool uses_wavefunction() const noexcept { return false; }
+  virtual void reset_velocity() noexcept = 0;
+
+  virtual OptimizerStepStats apply_gradient(double* params_inout,
+                                            const double* grad,
+                                            std::size_t num_params,
+                                            std::size_t batch_walkers = 0,
+                                            double loss_re = 0.0,
+                                            double variance = 0.0);
+
+  virtual OptimizerStepStats step_wavefunction_with(Wavefunction& wf,
+                                                    core::ConstMatrixView positions,
+                                                    const double* local_energy_re,
+                                                    const double* local_energy_im,
+                                                    const OptimizerWavefunctionContext& ctx);
+};
+
+// =============================================================================
 // 1. First-Order Optimizers: Adam & LAMB (`train.py:1406-1417`)
 // =============================================================================
 
@@ -305,9 +340,23 @@ struct AdamState {
   }
 };
 
-class AdamOptimizer {
+class AdamOptimizer final : public Optimizer {
  public:
   explicit AdamOptimizer(AdamConfig cfg = {}) : cfg_(cfg) {}
+
+  const char* name() const noexcept override { return "adam"; }
+  void reset_velocity() noexcept override {
+    std::fill(state_.mu.begin(), state_.mu.end(), 0.0);
+    std::fill(state_.nu.begin(), state_.nu.end(), 0.0);
+  }
+  OptimizerStepStats apply_gradient(double* params_inout,
+                                    const double* grad,
+                                    std::size_t num_params,
+                                    std::size_t /*batch_walkers*/,
+                                    double loss_re,
+                                    double variance) override {
+    return step(params_inout, grad, num_params, loss_re, variance);
+  }
 
   void init(std::size_t num_params) { state_.init(num_params); }
 
@@ -334,11 +383,25 @@ struct LambConfig {
   double eps = 1.0e-7;
 };
 
-class LambOptimizer {
+class LambOptimizer final : public Optimizer {
  public:
   explicit LambOptimizer(LambConfig cfg = {},
                          std::vector<ParamBlockMeta> blocks = {})
       : cfg_(cfg), blocks_(std::move(blocks)) {}
+
+  const char* name() const noexcept override { return "lamb"; }
+  void reset_velocity() noexcept override {
+    std::fill(state_.mu.begin(), state_.mu.end(), 0.0);
+    std::fill(state_.nu.begin(), state_.nu.end(), 0.0);
+  }
+  OptimizerStepStats apply_gradient(double* params_inout,
+                                    const double* grad,
+                                    std::size_t num_params,
+                                    std::size_t /*batch_walkers*/,
+                                    double loss_re,
+                                    double variance) override {
+    return step(params_inout, grad, num_params, loss_re, variance);
+  }
 
   void init(std::size_t num_params) { state_.init(num_params); }
 
@@ -466,6 +529,9 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   /// Refresh orthonormal Kronecker eigenvectors `(Q_A, Q_G)` and 1D factor eigenvalues `(s_A, s_G)`.
   void update_eigenbases(core::Arena* scratch = nullptr);
 
+  /// Whether `update_inverses()` has populated factor inverses since construction/invalidation.
+  bool inverses_ready() const noexcept { return inverses_ready_; }
+
   /// Whether `update_eigenbases()` has populated `(Q_A, Q_G, s_A, s_G)` since construction.
   /// Checkpoints do not serialize Kronecker EMAs/eigenbases, so a restored optimizer starts `false`.
   bool eigenbases_ready() const noexcept { return eigenbases_ready_; }
@@ -566,11 +632,31 @@ struct KfacConfig {
   KfacGenericDiagMode generic_diag_mode = KfacGenericDiagMode::PerWalkerExact;
 };
 
-class KfacOptimizer {
+class KfacOptimizer final : public Optimizer {
  public:
   KfacOptimizer(KfacConfig cfg,
                 const std::vector<ParamBlockMeta>& blocks,
                 std::size_t num_params);
+
+  const char* name() const noexcept override { return "kfac"; }
+  bool uses_wavefunction() const noexcept override { return true; }
+  OptimizerStepStats apply_gradient(double* params_inout,
+                                    const double* grad,
+                                    std::size_t /*num_params*/,
+                                    std::size_t batch_walkers,
+                                    double loss_re,
+                                    double variance) override {
+    return step_from_grad(params_inout, grad, batch_walkers, loss_re, variance);
+  }
+  OptimizerStepStats step_wavefunction_with(Wavefunction& wf,
+                                            core::ConstMatrixView positions,
+                                            const double* local_energy_re,
+                                            const double* local_energy_im,
+                                            const OptimizerWavefunctionContext& ctx) override {
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
+                             ctx.clip_local_energy, ctx.clip_from_median,
+                             ctx.center_at_clipped_energy, ctx.num_threads, ctx.smc_weights);
+  }
 
   KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
   const KfacCurvatureEstimator& estimator() const noexcept { return estimator_; }
@@ -593,12 +679,13 @@ class KfacOptimizer {
                                        double clip_local_energy = 5.0,
                                        bool clip_from_median = false,
                                        bool center_at_clipped_energy = true,
-                                       int num_threads = 0);
+                                       int num_threads = 0,
+                                       const double* smc_weights = nullptr);
 
   std::int64_t step_count() const noexcept { return step_; }
   const std::vector<double>& velocities() const noexcept { return velocities_; }
   std::vector<double>& velocities() noexcept { return velocities_; }
-  void reset_velocity() noexcept { std::fill(velocities_.begin(), velocities_.end(), 0.0); }
+  void reset_velocity() noexcept override { std::fill(velocities_.begin(), velocities_.end(), 0.0); }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
 
  private:
@@ -670,10 +757,21 @@ struct SpringState {
   }
 };
 
-class SpringOptimizer {
+class SpringOptimizer final : public Optimizer {
  public:
   explicit SpringOptimizer(SpringConfig cfg = {},
                            std::vector<ParamBlockMeta> blocks = {});
+
+  const char* name() const noexcept override { return "spring"; }
+  bool uses_wavefunction() const noexcept override { return true; }
+  OptimizerStepStats step_wavefunction_with(Wavefunction& wf,
+                                            core::ConstMatrixView positions,
+                                            const double* local_energy_re,
+                                            const double* local_energy_im,
+                                            const OptimizerWavefunctionContext& ctx) override {
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
+                             ctx.smc_weights, ctx.rng, ctx.num_threads);
+  }
 
   void init(std::size_t num_params, const double* init_params = nullptr);
 
@@ -700,7 +798,7 @@ class SpringOptimizer {
   const SpringConfig& config() const noexcept { return cfg_; }
   SpringState& state() noexcept { return state_; }
   const SpringState& state() const noexcept { return state_; }
-  void reset_velocity() noexcept { std::fill(state_.phi.begin(), state_.phi.end(), 0.0); }
+  void reset_velocity() noexcept override { std::fill(state_.phi.begin(), state_.phi.end(), 0.0); }
 
  private:
   SpringConfig cfg_;
@@ -758,14 +856,26 @@ struct KSpringState {
   std::int64_t step = 0;
   std::vector<double> velocity;       ///< `[P]` Heavy-ball velocity `v_{t-1}`
   std::vector<double> anchor_params;  ///< `[P]` optional anchor
+  AdaptiveVarState adaptive_var{};
 };
 
-class KSpringOptimizer {
+class KSpringOptimizer final : public Optimizer {
  public:
   KSpringOptimizer(KSpringConfig cfg,
                    const std::vector<ParamBlockMeta>& blocks,
                    std::size_t num_params,
                    const double* init_params = nullptr);
+
+  const char* name() const noexcept override { return "kspring"; }
+  bool uses_wavefunction() const noexcept override { return true; }
+  OptimizerStepStats step_wavefunction_with(Wavefunction& wf,
+                                            core::ConstMatrixView positions,
+                                            const double* local_energy_re,
+                                            const double* local_energy_im,
+                                            const OptimizerWavefunctionContext& ctx) override {
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
+                             ctx.num_threads, ctx.smc_weights);
+  }
 
   KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
   const KfacCurvatureEstimator& estimator() const noexcept { return estimator_; }
@@ -789,12 +899,13 @@ class KSpringOptimizer {
                                        core::ConstMatrixView positions,
                                        const double* local_energy_re,
                                        const double* local_energy_im = nullptr,
-                                       int num_threads = 0);
+                                       int num_threads = 0,
+                                       const double* smc_weights = nullptr);
 
   const KSpringConfig& config() const noexcept { return cfg_; }
   KSpringState& state() noexcept { return state_; }
   const KSpringState& state() const noexcept { return state_; }
-  void reset_velocity() noexcept { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
+  void reset_velocity() noexcept override { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
 
  private:
   KSpringConfig cfg_;
@@ -933,86 +1044,30 @@ struct EkSpringConfig {
 //   - Full-batch VJP-Wiener (`geodesic_damping = 0.1`) + Self2pt + OOS-Cmp 2nd-order RNC geodesic
 //     (`rnc_order` = K, default 2; K = 1 disables geodesic) + annealed OOS-FS trust region
 //   - Primal-space sign-flip invariant momentum (`UnitEma`, mu = 0.92)
-struct ResConfig {
-  LrScheduleConfig lr{0.05, 1.0, 10000.0};
-  double step_scale = 1.0;
-
+struct ResConfig : EkSpringConfig {
   int rnc_order = 2;                     ///< `K` in {1, 2}: `2` = polarized 2nd-order RNC geodesic; `1` = tangent step
-  std::size_t subsample_size = 128;      ///< `r` >= 1: cross-layer Woodbury subsample rank
-  std::size_t ring_slots = 16;           ///< `H` in [1, 64]: geodesic streaming Fisher ring depth (`1` = single-step)
   bool ck_ekfac = true;                  ///< Centered Kronecker-Marginal EKFAC (`CK-EKFAC`)
 
-  SubsampleMode subsample_mode = SubsampleMode::Contiguous;
-  AlphaScheduleConfig alpha{0.20, AlphaScheduleMode::Fixed, 0.05, 1.0, 10000.0};
-
-  MomentumScheduleConfig momentum{0.92, 0.0, 200};
-  MomentumGainMode momentum_gain_mode = MomentumGainMode::UnitEma;
-
-  DampingConfig damping{5.0e-4, DampingMode::Adaptive, 1.0e-4, 100.0, 1.5, 5000.0, 1.0e-3, 0.95};
-  double l2_reg = 0.0;
-
-  double cov_ema_decay = 0.95;
-  int cov_update_every = 5;
-  int eig_update_every = 0;              ///< `0` = auto (`25` when `H == 1`, `500` when `H > 1`); `> 0` = explicit
-  int cov_warmup_steps = 0;
-  bool use_ekfac = true;
-  EkfacMode ekfac_mode = EkfacMode::CenteredShrink;
-  double centered_shrink_tau = 0.15;     ///< Shrinkage toward centered Kronecker spectrum in `CenteredShrink` mode
-  bool use_pi_damping = true;
-  double ekfac_ema_decay = 0.95;
-  bool diag_raw_ekfac = false;               ///< Skip uncentered TraceMatched/pi_damping on Diagonal blocks
-  double envelope_pi_damping_mult = 1.0;     ///< Additive damping multiplier on `envelope*/pi` Diagonal blocks
-  double envelope_sigma_damping_mult = 1.0;  ///< Additive damping multiplier on `envelope*/sigma` Diagonal blocks
-  double det_weights_damping_mult = 1.0;     ///< Additive damping multiplier on `det_log_weights` Diagonal blocks
-  double lowrank_v_damping_mult = 1.0;       ///< Additive damping multiplier on `lowrank_v` Diagonal blocks
-  double det_weights_wd = 0.0;               ///< Optional decoupled L2 decay rate on `det_log_weights`
-
-  CosineAnnealConfig norm_anneal{2.0e-3, 5.0e-4, 10000};
-  TrustRegionMetric trust_region_mode = TrustRegionMetric::HybridKl;
-  bool use_oos_trust_region = true;
-  std::size_t oos_subsample_size = 0;    ///< `0` -> matches `subsample_size` (`r`)
-  double oos_fs_scale = 2.2;
-  bool constrain_momentum = true;
-  double anti_windup_factor = 1.0;
-  bool disjoint_grad = false;
-
-  SolverType solver = SolverType::Cholesky;
-  double mean_score_weight = 0.0;
-
-  double clip_local_energy = 5.0;
-  bool clip_from_median = true;
-  bool center_at_clipped_energy = true;
-
-  double weight_decay = 0.0;
-  WeightDecayMode weight_decay_mode = WeightDecayMode::Decoupled;
-
-  double geodesic_max_ratio = 0.5;
-  std::int64_t geodesic_warmup_steps = 25;
-  bool geodesic_full_batch_vjp = true;
-  std::size_t geodesic_vjp_batch_size = 1024;  ///< `0` = full batch `B`; `> 0` caps at `min(B, vjp_batch_size)` (~5.5% overhead at B=4096)
-  bool geodesic_self_curvature = true;
-  bool geodesic_compare_tangent = true;
-  double geodesic_min_fs_norm = 0.0;
-  double geodesic_clip_mad = 5.0;
-  double geodesic_damping = 0.1;
-  bool geodesic_oos_guard = true;
-  RncConfig geodesic_guard{2, 0.5, 0.25, true, 0.85, 0.5, 2, 0.5, 0.25, 100};
-
-  bool adaptive_fs_tr = false;
-  double adaptive_fs_nc_min = 5.0e-4;
-  double adaptive_fs_nc_max = 2.0e-2;
-  double adaptive_fs_target_defect = 0.15;
-  double adaptive_fs_min_ess = 0.90;
-  double adaptive_fs_grow = 1.15;
-  double adaptive_fs_shrink = 0.70;
-
-  double ring_decay = 0.95;              ///< Geometric age decay `gamma in (0, 1]` across ring slots
-  double ring_geodesic_sigma_fs = 0.10;  ///< `> 0`: smooth FS-distance Gaussian kernel `exp(-sum d_FS^2 / (2 sigma^2))`
-  double ring_reset_fs_norm = 0.0;       ///< `> 0`: hard flush threshold when `ring_geodesic_sigma_fs == 0`
-  double ring_vram_budget_gib = 6.0;     ///< Auto-VRAM cap (`min(budget, free_vram/3)`) for BF16/FP64 GPU ring
-
-  RobustOptConfig robust{};
-  Round2OptConfig round2{};
+  ResConfig() noexcept {
+    lr = {0.05, 1.0, 10000.0};
+    subsample_mode = SubsampleMode::Contiguous;
+    damping = {5.0e-4, DampingMode::Adaptive, 1.0e-4, 100.0, 1.5, 5000.0, 1.0e-3, 0.95};
+    eig_update_every = 0;  ///< `0` = auto (`25` when `H == 1`, `500` when `H > 1`); `> 0` = explicit
+    cov_warmup_steps = 0;
+    ekfac_mode = EkfacMode::CenteredShrink;
+    norm_anneal = {2.0e-3, 5.0e-4, 10000};
+    clip_from_median = true;
+    geodesic_warmup_steps = 25;
+    geodesic_full_batch_vjp = true;
+    geodesic_vjp_batch_size = 1024;
+    geodesic_self_curvature = true;
+    geodesic_compare_tangent = true;
+    geodesic_damping = 0.1;
+    geodesic_oos_guard = true;
+    centered_marginal_kfac = true;
+    ring_slots = 16;
+    ring_geodesic_sigma_fs = 0.10;
+  }
 
   int resolved_eig_update_every() const noexcept {
     if (eig_update_every > 0) return eig_update_every;
@@ -1020,74 +1075,11 @@ struct ResConfig {
   }
 
   EkSpringConfig to_ekspring_config() const noexcept {
-    EkSpringConfig ec{};
-    ec.lr = lr;
-    ec.step_scale = step_scale;
-    ec.subsample_size = subsample_size;
-    ec.subsample_mode = subsample_mode;
-    ec.alpha = alpha;
-    ec.momentum = momentum;
-    ec.momentum_gain_mode = momentum_gain_mode;
-    ec.damping = damping;
-    ec.l2_reg = l2_reg;
-    ec.cov_ema_decay = cov_ema_decay;
-    ec.cov_update_every = cov_update_every;
+    EkSpringConfig ec = static_cast<const EkSpringConfig&>(*this);
     ec.eig_update_every = resolved_eig_update_every();
-    ec.cov_warmup_steps = cov_warmup_steps;
-    ec.use_ekfac = use_ekfac;
-    ec.ekfac_mode = ekfac_mode;
-    ec.centered_shrink_tau = centered_shrink_tau;
-    ec.use_pi_damping = use_pi_damping;
-    ec.ekfac_ema_decay = ekfac_ema_decay;
-    ec.diag_raw_ekfac = diag_raw_ekfac;
-    ec.envelope_pi_damping_mult = envelope_pi_damping_mult;
-    ec.envelope_sigma_damping_mult = envelope_sigma_damping_mult;
-    ec.det_weights_damping_mult = det_weights_damping_mult;
-    ec.lowrank_v_damping_mult = lowrank_v_damping_mult;
-    ec.det_weights_wd = det_weights_wd;
-    ec.norm_anneal = norm_anneal;
-    ec.trust_region_mode = trust_region_mode;
-    ec.use_oos_trust_region = use_oos_trust_region;
-    ec.oos_subsample_size = oos_subsample_size;
-    ec.oos_fs_scale = oos_fs_scale;
-    ec.constrain_momentum = constrain_momentum;
-    ec.anti_windup_factor = anti_windup_factor;
-    ec.disjoint_grad = disjoint_grad;
-    ec.solver = solver;
-    ec.mean_score_weight = mean_score_weight;
-    ec.clip_local_energy = clip_local_energy;
-    ec.clip_from_median = clip_from_median;
-    ec.center_at_clipped_energy = center_at_clipped_energy;
-    ec.weight_decay = weight_decay;
-    ec.weight_decay_mode = weight_decay_mode;
     ec.use_geodesic = (rnc_order >= 2);
-    ec.geodesic_max_ratio = geodesic_max_ratio;
-    ec.geodesic_warmup_steps = geodesic_warmup_steps;
-    ec.geodesic_full_batch_vjp = geodesic_full_batch_vjp;
-    ec.geodesic_vjp_batch_size = geodesic_vjp_batch_size;
-    ec.geodesic_self_curvature = geodesic_self_curvature;
-    ec.geodesic_compare_tangent = geodesic_compare_tangent;
-    ec.geodesic_min_fs_norm = geodesic_min_fs_norm;
-    ec.geodesic_clip_mad = geodesic_clip_mad;
-    ec.geodesic_damping = geodesic_damping;
-    ec.geodesic_oos_guard = geodesic_oos_guard;
-    ec.geodesic_guard = geodesic_guard;
     ec.geodesic_guard.order = rnc_order;
-    ec.adaptive_fs_tr = adaptive_fs_tr;
-    ec.adaptive_fs_nc_min = adaptive_fs_nc_min;
-    ec.adaptive_fs_nc_max = adaptive_fs_nc_max;
-    ec.adaptive_fs_target_defect = adaptive_fs_target_defect;
-    ec.adaptive_fs_min_ess = adaptive_fs_min_ess;
-    ec.adaptive_fs_grow = adaptive_fs_grow;
-    ec.adaptive_fs_shrink = adaptive_fs_shrink;
-    ec.robust = robust;
-    ec.round2 = round2;
     ec.centered_marginal_kfac = ck_ekfac;
-    ec.ring_slots = ring_slots;
-    ec.ring_decay = ring_decay;
-    ec.ring_geodesic_sigma_fs = ring_geodesic_sigma_fs;
-    ec.ring_reset_fs_norm = ring_reset_fs_norm;
-    ec.ring_vram_budget_gib = ring_vram_budget_gib;
     return ec;
   }
 };
@@ -1161,14 +1153,25 @@ struct EkSpringState {
   double last_ms_lambda = 0.0;         ///< Last MS-SR effective shift `bar_rho`
 };
 
-class EkSpringOptimizer {
+class EkSpringOptimizer : public Optimizer {
  public:
   EkSpringOptimizer(EkSpringConfig cfg,
                     const std::vector<ParamBlockMeta>& blocks,
                     std::size_t num_params,
                     const double* init_params = nullptr);
 
-  virtual ~EkSpringOptimizer() = default;
+  ~EkSpringOptimizer() override = default;
+
+  const char* name() const noexcept override { return "ekspring"; }
+  bool uses_wavefunction() const noexcept override { return true; }
+  OptimizerStepStats step_wavefunction_with(Wavefunction& wf,
+                                            core::ConstMatrixView positions,
+                                            const double* local_energy_re,
+                                            const double* local_energy_im,
+                                            const OptimizerWavefunctionContext& ctx) override {
+    return step_wavefunction(wf, positions, local_energy_re, local_energy_im,
+                             ctx.seed, ctx.num_threads, ctx.smc_weights);
+  }
 
   KfacCurvatureEstimator& estimator() noexcept { return estimator_; }
   const KfacCurvatureEstimator& estimator() const noexcept { return estimator_; }
@@ -1200,7 +1203,8 @@ class EkSpringOptimizer {
                                        const double* local_energy_re,
                                        const double* local_energy_im = nullptr,
                                        std::uint64_t base_seed = 42,
-                                       int num_threads = 0);
+                                       int num_threads = 0,
+                                       const double* smc_weights = nullptr);
 
   const EkSpringConfig& config() const noexcept { return cfg_; }
   EkSpringState& state() noexcept { return state_; }
@@ -1217,7 +1221,7 @@ class EkSpringOptimizer {
     ring_step_fs_sq_.clear();
     ring_m_diag_ref_.clear();
   }
-  void reset_velocity() noexcept {
+  void reset_velocity() noexcept override {
     std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0);
     flush_ring();
   }

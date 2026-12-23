@@ -258,19 +258,23 @@ class Tensor {
   }
 
   Tensor(const Tensor& other) {
-    if (other.size_ > 0) {
+    if (other.rank_ > 0) {
       resize(other.shape_.data(), other.rank_, false);
-      std::memcpy(data_, other.data_, size_ * sizeof(T));
+      if (size_ > 0) {
+        std::memcpy(data_, other.data_, size_ * sizeof(T));
+      }
     }
   }
 
   Tensor& operator=(const Tensor& other) {
     if (this != &other) {
-      if (other.size_ == 0) {
+      if (other.rank_ == 0) {
         clear();
       } else {
         resize(other.shape_.data(), other.rank_, false);
-        std::memcpy(data_, other.data_, size_ * sizeof(T));
+        if (size_ > 0) {
+          std::memcpy(data_, other.data_, size_ * sizeof(T));
+        }
       }
     }
     return *this;
@@ -327,31 +331,45 @@ class Tensor {
     if (rank > kMaxTensorRank) {
       throw std::invalid_argument("Tensor rank exceeds kMaxTensorRank (6)");
     }
-    rank_ = rank;
-    shape_.fill(0);
-    strides_.fill(0);
-    if (rank_ == 0) {
+    if (rank == 0) {
+      rank_ = 0;
       size_ = 0;
+      shape_.fill(0);
+      strides_.fill(0);
       return;
     }
-    for (std::size_t i = 0; i < rank_; ++i) {
-      shape_[i] = dims[i];
+    if (dims == nullptr) {
+      throw std::invalid_argument("Tensor::resize: null dims pointer for non-zero rank");
     }
-    std::size_t s = 1;
-    for (std::size_t i = rank_; i > 0; --i) {
-      strides_[i - 1] = s;
-      const std::size_t d = shape_[i - 1];
-      if (d != 0 && s > std::numeric_limits<std::size_t>::max() / d) {
+    std::array<std::size_t, kMaxTensorRank> new_shape{};
+    std::array<std::size_t, kMaxTensorRank> new_strides{};
+    for (std::size_t i = 0; i < rank; ++i) {
+      new_shape[i] = dims[i];
+    }
+    std::size_t new_size = 1;
+    for (std::size_t i = rank; i > 0; --i) {
+      new_strides[i - 1] = new_size;
+      const std::size_t d = new_shape[i - 1];
+      if (d != 0 && new_size > std::numeric_limits<std::size_t>::max() / d) {
         throw std::overflow_error("Tensor element count overflow");
       }
-      s *= d;
+      new_size *= d;
     }
-    size_ = s;
-    if (size_ > capacity_) {
+    constexpr std::size_t kMaxAllocBytes =
+        std::numeric_limits<std::size_t>::max() - (kCacheLineAlign - 1);
+    if (new_size > kMaxAllocBytes / sizeof(T)) {
+      throw std::overflow_error("Tensor byte size overflow");
+    }
+    if (new_size > capacity_) {
+      T* new_data = static_cast<T*>(aligned_malloc(new_size * sizeof(T), kCacheLineAlign));
       aligned_free(data_);
-      data_ = static_cast<T*>(aligned_malloc(size_ * sizeof(T), kCacheLineAlign));
-      capacity_ = size_;
+      data_ = new_data;
+      capacity_ = new_size;
     }
+    rank_ = rank;
+    size_ = new_size;
+    shape_ = new_shape;
+    strides_ = new_strides;
     if (zero_init && size_ > 0) {
       std::memset(data_, 0, size_ * sizeof(T));
     }

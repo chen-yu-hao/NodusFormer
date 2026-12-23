@@ -15,58 +15,25 @@
 #include "ferminet/core/linalg.hpp"
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/vjp.hpp"
+#include "layer_primitives.hpp"
 
 namespace ferminet::net {
 
 namespace {
 
-constexpr double kRmsNormEps = 1e-5;
-constexpr double kRbfCoreC = 0.3;
-constexpr std::size_t kNumRbfShells = 12;
-constexpr std::size_t kNumRbfInvPow = 3;
-constexpr std::size_t kNumRbfPerSpin = 1 + kNumRbfShells + kNumRbfInvPow;  // 16
-constexpr std::size_t kPairFeatDim = 2 * kNumRbfPerSpin;                   // 32
+constexpr double kRmsNormEps = detail::kDefaultRmsNormEps;
+constexpr std::size_t kNumRbfPerSpin = detail::kNumRbfPerSpin;  // 16
+constexpr std::size_t kPairFeatDim = detail::kPairFeatDim;      // 32
 
-constexpr double kRbfShellMus[kNumRbfShells] = {
-    0.30, 0.50, 0.75, 1.05, 1.40, 1.80, 2.30, 2.90, 3.60, 4.40, 5.40, 6.60};
-constexpr double kRbfShellSigmas[kNumRbfShells] = {
-    0.25, 0.28, 0.32, 0.38, 0.45, 0.52, 0.62, 0.72, 0.85, 1.00, 1.15, 1.35};
-constexpr double kRbfInvPowAs[kNumRbfInvPow] = {0.30, 0.50, 1.00};
-constexpr double kRbfInvPowPs[kNumRbfInvPow] = {0.50, 1.00, 0.50};
-
-inline double stable_sigmoid(double x) noexcept {
-  if (x >= 0.0) {
-    const double e = std::exp(-x);
-    return 1.0 / (1.0 + e);
-  }
-  const double e = std::exp(x);
-  return e / (1.0 + e);
-}
-
-inline double eval_silu(double x) noexcept {
-  return x * stable_sigmoid(x);
-}
-
-// Smooth `s(r) = log(1 + r) / r` and derivatives wrt `r` (matches `src/net/features.cpp`).
-inline void rescale_scale_and_derivs(double r, double& s, double& ds, double& d2s) noexcept {
-  if (r < 1e-4) {
-    const double r2 = r * r;
-    const double r3 = r2 * r;
-    const double r4 = r2 * r2;
-    const double r5 = r4 * r;
-    const double r6 = r3 * r3;
-    s = 1.0 - 0.5 * r + (1.0 / 3.0) * r2 - 0.25 * r3 + 0.2 * r4 - (1.0 / 6.0) * r5 + (1.0 / 7.0) * r6;
-    ds = -0.5 + (2.0 / 3.0) * r - 0.75 * r2 + 0.8 * r3 - (5.0 / 6.0) * r4 + (6.0 / 7.0) * r5;
-    d2s = (2.0 / 3.0) - 1.5 * r + 2.4 * r2 - (10.0 / 3.0) * r3 + (30.0 / 7.0) * r4;
-  } else {
-    const double lp = std::log1p(r);
-    const double inv_r = 1.0 / r;
-    const double inv_1pr = 1.0 / (1.0 + r);
-    s = lp * inv_r;
-    ds = (inv_1pr - s) * inv_r;
-    d2s = (2.0 * lp * inv_r - (2.0 + 3.0 * r) * inv_1pr * inv_1pr) * inv_r * inv_r;
-  }
-}
+using detail::apply_rmsnorm_jet;
+using detail::apply_rmsnorm_primal;
+using detail::apply_rmsnorm_row_inplace;
+using detail::apply_rmsnorm_vjp;
+using detail::eval_rbf_16;
+using detail::eval_silu;
+using detail::get_pair_jacobians;
+using detail::rescale_scale_and_derivs;
+using detail::stable_sigmoid;
 
 // Evaluate radial p=4 C^2 cutoff `f_cut(r/c)` and radial derivatives `f_r`, `f_rr`.
 // Returns true iff `(u < c^2 && r/c < 1.0)` strictly.
@@ -99,69 +66,6 @@ inline bool eval_p4_cutoff_r(double u,
   f_r = (-60.0 * inv_c) * (x2 * x) * t2;
   f_rr = (-60.0 * inv_c2) * x2 * t * (3.0 - 5.0 * x);
   return true;
-}
-
-// Evaluate 16 smooth C^infinity RBF values (and optionally d1, d2 wrt u = r^2).
-inline void eval_rbf_16(double u, double* vals, double* d1 = nullptr, double* d2 = nullptr) noexcept {
-  vals[0] = 1.0;
-  if (d1) d1[0] = 0.0;
-  if (d2) d2[0] = 0.0;
-
-  const double s = std::sqrt(u + kRbfCoreC * kRbfCoreC);
-  const double inv_s = 1.0 / s;
-  const double s_prime = 0.5 * inv_s;
-  const double s_dprime = -0.25 * (inv_s * inv_s * inv_s);
-
-  for (std::size_t m = 0; m < kNumRbfShells; ++m) {
-    const double inv_sig2 = 1.0 / (kRbfShellSigmas[m] * kRbfShellSigmas[m]);
-    const double ds = s - kRbfShellMus[m];
-    const double g = std::exp(-0.5 * inv_sig2 * ds * ds);
-    vals[1 + m] = g;
-    if (d1 || d2) {
-      const double f_s = -inv_sig2 * ds * g;
-      if (d1) d1[1 + m] = f_s * s_prime;
-      if (d2) {
-        const double f_ss = inv_sig2 * (inv_sig2 * ds * ds - 1.0) * g;
-        d2[1 + m] = f_ss * (s_prime * s_prime) + f_s * s_dprime;
-      }
-    }
-  }
-
-  for (std::size_t m = 0; m < kNumRbfInvPow; ++m) {
-    const double a = kRbfInvPowAs[m];
-    const double p = kRbfInvPowPs[m];
-    const double w = 1.0 / (u + a * a);
-    const double ip = std::pow(w, p);
-    vals[1 + kNumRbfShells + m] = ip;
-    if (d1) d1[1 + kNumRbfShells + m] = -p * ip * w;
-    if (d2) d2[1 + kNumRbfShells + m] = p * (p + 1.0) * ip * (w * w);
-  }
-}
-
-// Pair metric Jacobians for `v = R[j] - R[i]`:
-// `Ji[c][a] = d v_a / d r~_{i, c} = -(L_i)_{a, c}`, `Jj[c][a] = d v_a / d r~_{j, c} = +(L_j)_{a, c}`.
-inline void get_pair_jacobians(std::size_t i,
-                               std::size_t j,
-                               const double* metric_chol_LT,
-                               double Ji[3][3],
-                               double Jj[3][3]) noexcept {
-  if (!metric_chol_LT) {
-    for (int c = 0; c < 3; ++c) {
-      for (int a = 0; a < 3; ++a) {
-        Ji[c][a] = (c == a) ? -1.0 : 0.0;
-        Jj[c][a] = (c == a) ? 1.0 : 0.0;
-      }
-    }
-  } else {
-    const double* Li = metric_chol_LT + i * 9;
-    const double* Lj = metric_chol_LT + j * 9;
-    for (int c = 0; c < 3; ++c) {
-      for (int a = 0; a < 3; ++a) {
-        Ji[c][a] = -Li[a * 3 + c];
-        Jj[c][a] = Lj[a * 3 + c];
-      }
-    }
-  }
 }
 
 // Compute 5-plane scalar cutoff jet `(w, wg[0..2], w_lap)` for 1e displacement `v = r_i - R_m`, `u = ||v||^2`.
@@ -348,140 +252,6 @@ inline void eval_atom_1e_raw_5plane(const double v[3],
       }
       f_lap[5 + a] = v[a] * lap_gz + 2.0 * dot_gu_gg;
     }
-  }
-}
-
-// Primal RMSNorm: `y = scale * x * rsqrt(mean(x^2) + eps)` (`X` and `Y` may alias).
-void apply_rmsnorm_primal(core::ConstMatrixView X,
-                          const double* scale,
-                          core::MatrixView<double> Y) noexcept {
-  const std::size_t T = X.rows();
-  const std::size_t C = X.cols();
-  const double inv_c = 1.0 / static_cast<double>(C);
-  for (std::size_t t = 0; t < T; ++t) {
-    const double* xr = X.row_ptr(t);
-    double* yr = Y.row_ptr(t);
-    double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
-    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
-    for (std::size_t c = 0; c < C; ++c) yr[c] = scale[c] * xr[c] * s;
-  }
-}
-
-// Single-row RMSNorm in-place: `x = scale * x * rsqrt(mean(x^2) + eps)`.
-inline void apply_rmsnorm_row_inplace(double* x, const double* scale, std::size_t C) noexcept {
-  const double inv_c = 1.0 / static_cast<double>(C);
-  double ms = 0.0;
-  for (std::size_t c = 0; c < C; ++c) ms += x[c] * x[c];
-  const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
-  for (std::size_t c = 0; c < C; ++c) x[c] = scale[c] * x[c] * s;
-}
-
-// Exact Forward-Laplacian RMSNorm for 5-plane JetView.
-void apply_rmsnorm_jet(core::jet::ConstJetView X,
-                       const double* scale,
-                       core::jet::JetView<double> Y,
-                       core::Arena& arena) noexcept {
-  core::ArenaScope scope(arena);
-  const std::size_t D = X.coord_dim();
-  const std::size_t T = X.num_tokens();
-  const std::size_t C = X.channels();
-  const double inv_c = 1.0 / static_cast<double>(C);
-
-  double* y_unit = arena.alloc<double>(C);
-  double* sum_ag = arena.alloc<double>(C);
-
-  for (std::size_t t = 0; t < T; ++t) {
-    const double* x = X.val_matrix().row_ptr(t);
-    const double* lx = X.lap_matrix().row_ptr(t);
-    double* y_out = Y.val_matrix().row_ptr(t);
-    double* ly_out = Y.lap_matrix().row_ptr(t);
-
-    double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += x[c] * x[c];
-    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
-
-    double beta = 0.0;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double yu = x[c] * s;
-      y_unit[c] = yu;
-      y_out[c] = scale[c] * yu;
-      beta += yu * lx[c];
-      sum_ag[c] = 0.0;
-    }
-    beta *= inv_c;
-
-    double sum_quad = 0.0;
-    for (std::size_t k = 0; k < D; ++k) {
-      const double* gk = X.grad_matrix(k).row_ptr(t);
-      double a = 0.0;
-      double g2 = 0.0;
-      for (std::size_t c = 0; c < C; ++c) {
-        a += y_unit[c] * gk[c];
-        g2 += gk[c] * gk[c];
-      }
-      a *= inv_c;
-      g2 *= inv_c;
-      sum_quad += 3.0 * a * a - g2;
-
-      double* dyk = Y.grad_matrix(k).row_ptr(t);
-      for (std::size_t c = 0; c < C; ++c) {
-        dyk[c] = scale[c] * s * (gk[c] - y_unit[c] * a);
-        sum_ag[c] += a * gk[c];
-      }
-    }
-
-    const double s2 = s * s;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double lu =
-          s * (lx[c] - y_unit[c] * beta) + s2 * (y_unit[c] * sum_quad - 2.0 * sum_ag[c]);
-      ly_out[c] = scale[c] * lu;
-    }
-  }
-}
-
-// Reverse-mode VJP of RMSNorm.
-void apply_rmsnorm_vjp(core::ConstMatrixView X,
-                       const double* scale,
-                       core::ConstMatrixView dY,
-                       core::MatrixView<double> dX,
-                       double* dscale,
-                       bool accumulate_dx,
-                       KfacBlockAccumulator* kfac_acc,
-                       std::size_t blk_scale,
-                       core::Arena& arena) noexcept {
-  core::ArenaScope scope(arena);
-  const std::size_t T = X.rows();
-  const std::size_t C = X.cols();
-  const double inv_c = 1.0 / static_cast<double>(C);
-  double* ds_local = kfac_acc ? arena.alloc_zero<double>(C) : nullptr;
-
-  for (std::size_t t = 0; t < T; ++t) {
-    const double* xr = X.row_ptr(t);
-    const double* dyr = dY.row_ptr(t);
-    double* dxr = dX.row_ptr(t);
-
-    double ms = 0.0;
-    for (std::size_t c = 0; c < C; ++c) ms += xr[c] * xr[c];
-    const double s = 1.0 / std::sqrt(ms * inv_c + kRmsNormEps);
-
-    double dot = 0.0;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double yu = xr[c] * s;
-      const double ds = dyr[c] * yu;
-      if (dscale) dscale[c] += ds;
-      if (ds_local) ds_local[c] += ds;
-      dot += (dyr[c] * scale[c]) * yu;
-    }
-    const double coeff = dot * inv_c;
-    for (std::size_t c = 0; c < C; ++c) {
-      const double yu = xr[c] * s;
-      const double val = s * (dyr[c] * scale[c] - yu * coeff);
-      dxr[c] = accumulate_dx ? (dxr[c] + val) : val;
-    }
-  }
-  if (kfac_acc) {
-    kfac_acc->accumulate_diagonal(blk_scale, ds_local, nullptr, C);
   }
 }
 
@@ -1108,7 +878,7 @@ struct SparseEEGraph {
 
 SparseEEGraph build_sparse_ee_graph(core::ConstMatrixView R_ne3,
                                     double cutoff,
-                                    core::Arena& arena) noexcept {
+                                    core::Arena& arena) {
   SparseEEGraph g;
   const std::size_t N = R_ne3.rows();
   g.N = N;
@@ -1316,7 +1086,7 @@ void sparse_rmsnorm_jet(const Sparse1HopJet& X,
                         const double* scale,
                         const SparseEEGraph& g,
                         Sparse1HopJet& Y,
-                        core::Arena& arena) noexcept {
+                        core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = X.N;
   const std::size_t C = X.C;
@@ -1465,7 +1235,7 @@ void eval_sparse_attention_primal(core::ConstMatrixView Q,
                                   bool accum_out,
                                   double* alpha_self_h_n,
                                   double* alpha_edge_h_e,
-                                  core::Arena& arena) noexcept {
+                                  core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = Q.rows();
   const std::size_t d_v = H * v_dim;
@@ -1550,7 +1320,7 @@ void eval_sparse_attention_vjp(core::ConstMatrixView Q,
                                core::MatrixView<double> dK,
                                core::MatrixView<double> dV,
                                core::MatrixView<double> dB_dir,
-                               core::Arena& arena) noexcept {
+                               core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = Q.rows();
   std::size_t max_deg = 0;
@@ -1636,7 +1406,7 @@ void sparse_attn_l0_jet(core::jet::ConstJetView q_5p,
                         std::size_t qk_dim,
                         std::size_t v_dim,
                         Sparse1HopJet& out,
-                        core::Arena& arena) noexcept {
+                        core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = g.N;
   out.set_zero();
@@ -1848,7 +1618,7 @@ void sparse_dense_q_attn_jet_accum(const Sparse1HopJet& q_sp,
                                    std::size_t qk_dim,
                                    std::size_t v_dim,
                                    Sparse1HopJet& out,
-                                   core::Arena& arena) noexcept {
+                                   core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t N = g.N;
 
@@ -2438,7 +2208,7 @@ inline double eval_reg_mlp_primal(const FirNodusFormerWavefunction::RegisterJast
                                   double* h_pre_out,
                                   double* h_act_out,
                                   double* y_reg_out,
-                                  core::Arena& arena) noexcept {
+                                  core::Arena& arena) {
   core::ArenaScope scope(arena);
   const std::size_t D_pool = 2 * reg.num_registers * reg.register_dim;
   const std::size_t d_mlp = reg.mlp_dim;
@@ -5047,7 +4817,7 @@ double eval_neural_pairs_for_electron(const FirNodusFormerConfig& cfg,
                                       const double* u_iota,
                                       core::ConstMatrixView u_base,
                                       const std::vector<std::size_t>& nbrs,
-                                      core::Arena& arena) noexcept {
+                                      core::Arena& arena) {
   const std::size_t n_p = nbrs.size();
   if (n_p == 0) return 0.0;
   core::ArenaScope scope(arena);

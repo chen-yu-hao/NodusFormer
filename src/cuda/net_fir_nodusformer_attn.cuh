@@ -201,6 +201,7 @@ inline void launch_sparse_linear_jet(CudaContext& ctx,
   if (d_bias != nullptr) {
     const unsigned int grid = static_cast<unsigned int>((bn * 32 + 127) / 128);
     add_bias_rows_kernel<T><<<grid, 128, 0, ctx.stream()>>>(bn, c_out, d_bias, out.val);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -253,6 +254,7 @@ inline void launch_add_5p_to_sparse_jet(CudaContext& ctx,
   const unsigned int grid = static_cast<unsigned int>((bn * 32 + 127) / 128);
   add_5p_to_sparse_jet_warp_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
       y_sparse.B_c, y_sparse.ne, y_sparse.C, scale, x_5p, y_sparse.val, y_sparse.lap, y_sparse.jac);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // -----------------------------------------------------------------------------
@@ -1033,24 +1035,28 @@ inline void launch_fused_sparse_tanh_res_rmsnorm_jet(CudaContext& ctx,
               a_sparse_inout.B_c, a_sparse_inout.ne, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
               ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
               a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (C == 64 && vec_align) {
       norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 64, kNorm>
           <<<grid, 128, 0, ctx.stream()>>>(
               a_sparse_inout.B_c, a_sparse_inout.ne, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
               ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
               a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (C <= 128) {
       norm_detail::fused_sparse_tanh_res_rmsnorm_jet_small_kernel<T, 4, kNorm>
           <<<grid, 128, 0, ctx.stream()>>>(
               a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
               ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
               a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (C <= 256) {
       norm_detail::fused_sparse_tanh_res_rmsnorm_jet_small_kernel<T, 8, kNorm>
           <<<grid, 128, 0, ctx.stream()>>>(
               a_sparse_inout.B_c, a_sparse_inout.ne, C, eps_t, g.ee_row_ptr, hg_5p, ha_sparse.val,
               ha_sparse.lap, ha_sparse.jac, b_a, gamma, a_sparse_inout.val, a_sparse_inout.lap,
               a_sparse_inout.jac, prenorm_val_out, tanh_val_out, attended_val_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       DeviceArenaScope scope(arena);
       T* scratch = arena.alloc<T>((kNorm ? 4 : 3) * bn * C);
@@ -1060,6 +1066,7 @@ inline void launch_fused_sparse_tanh_res_rmsnorm_jet(CudaContext& ctx,
               ha_sparse.lap, ha_sparse.jac, b_a, gamma, scratch, a_sparse_inout.val,
               a_sparse_inout.lap, a_sparse_inout.jac, prenorm_val_out, tanh_val_out,
               attended_val_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   };
   if (apply_norm) {
@@ -1151,17 +1158,20 @@ inline void launch_sparse_tanh_res_jet(CudaContext& ctx,
             a_sparse_inout.B_c, a_sparse_inout.ne, T(0), g.ee_row_ptr, hg_5p, ha_sparse.val,
             ha_sparse.lap, ha_sparse.jac, b_a, nullptr, a_sparse_inout.val, a_sparse_inout.lap,
             a_sparse_inout.jac, nullptr, nullptr, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 64 && vec_align) {
     norm_detail::fused_sparse_tanh_res_rmsnorm_jet_vec_kernel<T, 64, false>
         <<<grid, 128, 0, ctx.stream()>>>(
             a_sparse_inout.B_c, a_sparse_inout.ne, T(0), g.ee_row_ptr, hg_5p, ha_sparse.val,
             ha_sparse.lap, ha_sparse.jac, b_a, nullptr, a_sparse_inout.val, a_sparse_inout.lap,
             a_sparse_inout.jac, nullptr, nullptr, nullptr);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     sparse_tanh_res_jet_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
         a_sparse_inout.B_c, a_sparse_inout.ne, C, g.ee_row_ptr, hg_5p, ha_sparse.val,
         ha_sparse.lap, ha_sparse.jac, b_a, a_sparse_inout.val, a_sparse_inout.lap,
         a_sparse_inout.jac);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1383,24 +1393,29 @@ inline void launch_sparse_rmsnorm_jet(CudaContext& ctx,
     norm_detail::sparse_rmsnorm_jet_vec_kernel<T, 256><<<grid, 128, 0, ctx.stream()>>>(
         x_sparse.B_c, x_sparse.ne, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
         x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C == 64 && vec_align) {
     norm_detail::sparse_rmsnorm_jet_vec_kernel<T, 64><<<grid, 128, 0, ctx.stream()>>>(
         x_sparse.B_c, x_sparse.ne, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
         x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 128) {
     sparse_rmsnorm_jet_warp_small_kernel<T, 4><<<grid, 128, 0, ctx.stream()>>>(
         x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
         x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (C <= 256) {
     sparse_rmsnorm_jet_warp_small_kernel<T, 8><<<grid, 128, 0, ctx.stream()>>>(
         x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
         x_sparse.jac, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     DeviceArenaScope scope(arena);
     T* sc_buf = arena.alloc<T>(bn * C);
     sparse_rmsnorm_jet_warp_general_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
         x_sparse.B_c, x_sparse.ne, C, eps_t, g.ee_row_ptr, gamma, x_sparse.val, x_sparse.lap,
         x_sparse.jac, sc_buf, y_sparse.val, y_sparse.lap, y_sparse.jac, prenorm_val_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1795,11 +1810,13 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
     fuse_env_lr_self_inplace_kernel<T>
         <<<static_cast<unsigned int>((bn_all * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
             bn_all, D_out, env_lr_5p, plr_sparse.val, plr_sparse.lap, plr_sparse.jac);
+    FERMINET_CUDA_LAUNCH_CHECK();
     if (g.E_dir_total > 0) {
       fuse_env_lr_inplace_nb_kernel<T>
           <<<static_cast<unsigned int>((g.E_dir_total * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
               g.E_dir_total, ne, D_out, bn_all, g.ee_edge_w, g.ee_edge_src, env_lr_5p,
               plr_sparse.jac);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -1812,6 +1829,7 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
   count_spin_ch_edges_per_walker_kernel<<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0,
                                           ctx.stream()>>>(B_c, ne, row_off, n_el, g.ee_row_ptr,
                                                           ch_cnt);
+  FERMINET_CUDA_LAUNCH_CHECK();
   fir_nbr::exclusive_scan_size_t(ctx, arena, ch_cnt, ch_off, B_c);
 
   std::size_t E_ch = n_nb_ch_hint;
@@ -1845,6 +1863,7 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
       <<<static_cast<unsigned int>((ch_bn * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
           B_c, ne, row_off, n_el, d_a, g.ee_row_ptr, ch_off, a_sparse.val, a_sparse.lap,
           a_sparse.jac, a_ch_val, a_ch_lap, a_ch_jac, ch_bn);
+  FERMINET_CUDA_LAUNCH_CHECK();
   if (E_ch > 0) {
     const std::size_t avg_e = E_ch / std::max<std::size_t>(1, B_c) + 1;
     const unsigned int gy = static_cast<unsigned int>(std::min<std::size_t>(B_c, 65535));
@@ -1854,6 +1873,7 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
         std::max<std::size_t>(1, (avg_e * 3 * d_a / detail::Vec128Trait<T>::kWidth + 255) / 256)));
     gather_spin_ch_sparse_nb_jac_kernel<T><<<dim3(gx, gy), 256, 0, ctx.stream()>>>(
         B_c, ne, row_off, n_el, d_a, bn_all, ch_bn, g.ee_row_ptr, ch_off, a_sparse.jac, a_ch_jac);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   T* olr_base = arena.alloc<T>((2 * ch_bn + 3 * S_ch_alloc) * D_out);
@@ -1868,6 +1888,7 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
       <<<static_cast<unsigned int>((ch_bn * 32 + 127) / 128), 128, 0, ctx.stream()>>>(
           B_c, ne, row_off, n_el, D_out, olr_val, olr_lap, olr_jac, env_lr_5p, plr_sparse.val,
           plr_sparse.lap, plr_sparse.jac);
+  FERMINET_CUDA_LAUNCH_CHECK();
   if (E_ch > 0) {
     const std::size_t avg_e = E_ch / std::max<std::size_t>(1, B_c) + 1;
     const unsigned int gy = static_cast<unsigned int>(std::min<std::size_t>(B_c, 65535));
@@ -1876,6 +1897,7 @@ inline void launch_project_and_fuse_orbital_lr_sparse(CudaContext& ctx,
     scatter_fuse_env_lr_nb_kernel<T><<<dim3(gx, gy), 128, 0, ctx.stream()>>>(
         B_c, ne, row_off, n_el, D_out, bn_all, ch_bn, g.ee_row_ptr, g.ee_edge_src, ch_off, olr_jac,
         env_lr_5p, plr_sparse.jac);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1908,9 +1930,11 @@ inline T* build_pair_w_cat(CudaContext& ctx,
   const unsigned int blks = static_cast<unsigned int>((fir_math::kPairFeatDim * H + 255) / 256);
   pack_pair_w_cat_kernel<T><<<blks, 256, 0, ctx.stream()>>>(
       H, n_attn, 0, P + lay.attn_l0.pair_w.off_w, W_cat);
+  FERMINET_CUDA_LAUNCH_CHECK();
   for (std::size_t d = 0; d < lay.dense_attn.size(); ++d) {
     pack_pair_w_cat_kernel<T><<<blks, 256, 0, ctx.stream()>>>(
         H, n_attn, 1 + d, P + lay.dense_attn[d].pair_w.off_w, W_cat);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   return W_cat;
 }
@@ -3401,11 +3425,13 @@ inline void dispatch_primal(CudaContext& ctx,
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
             V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_primal_fast_kernel<T, IsCsr, 2, false, true><<<grid, 128, smem_bytes, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
             V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
@@ -3413,11 +3439,13 @@ inline void dispatch_primal(CudaContext& ctx,
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
             V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_primal_fast_kernel<T, IsCsr, 1, false, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
             V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
@@ -3425,11 +3453,13 @@ inline void dispatch_primal(CudaContext& ctx,
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
             V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_primal_fast_kernel<T, IsCsr, 2, false, false><<<grid, 128, smem_bytes, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K,
             V, B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
@@ -3438,6 +3468,7 @@ inline void dispatch_primal(CudaContext& ctx,
         B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, accum_out,
         ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, Q, K, V,
         B_u, c_val_u, O_out, alpha_self_out, alpha_edge_out, edivz_edge_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3496,20 +3527,24 @@ inline void dispatch_vjp(CudaContext& ctx,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
             dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
             dc_u_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, true, true><<<grid, 128, 0, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
             ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
             dV_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 2, false, true><<<grid, 128, smem_q_fast, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
             dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
             dc_u_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, false, true><<<grid, 128, 0, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
             ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
             dV_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
@@ -3518,20 +3553,24 @@ inline void dispatch_vjp(CudaContext& ctx,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
             dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
             dc_u_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 1, true, false><<<grid, 128, 0, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
             ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
             dV_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 1, false, false><<<grid, 128, smem_q_fast, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
             dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
             dc_u_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 1, false, false><<<grid, 128, 0, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
             ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
             dV_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
@@ -3540,20 +3579,24 @@ inline void dispatch_vjp(CudaContext& ctx,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
             dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
             dc_u_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, true, false><<<grid, 128, 0, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
             ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
             dV_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         fir_attn_vjp_q_fast_kernel<T, IsCsr, 2, false, false><<<grid, 128, smem_q_fast, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
             ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V,
             dO, alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc,
             dc_u_acc);
+        FERMINET_CUDA_LAUNCH_CHECK();
         fir_attn_vjp_kv_fast_kernel<T, IsCsr, 2, false, false><<<grid, 128, 0, ctx.stream()>>>(
             B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
             ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out,
             dV_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
@@ -3561,9 +3604,11 @@ inline void dispatch_vjp(CudaContext& ctx,
         B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_upair_cap, B_stride, B_col0, cap_deg, inv_sqrt_qk,
         ee_nbr_cnt, ee_nbr_idx, ee_nbr_to_upair, ee_row_ptr, ee_col_idx, ee_edge_to_upair, K, V, dO,
         alpha_self, alpha_edge, edivz_edge, c_val_u, dQ_out, dl_self, dl_edge, dB_u_acc, dc_u_acc);
+    FERMINET_CUDA_LAUNCH_CHECK();
     fir_attn_vjp_kv_general_kernel<T, IsCsr><<<grid, 128, 0, ctx.stream()>>>(
         B_c, ne, H, d_qk, d_v, ee_nbr_cap, ee_nbr_cnt, ee_nbr_idx, ee_nbr_rev_slot, ee_row_ptr,
         ee_col_idx, ee_rev_edge, Q, dO, alpha_self, alpha_edge, dl_self, dl_edge, dK_out, dV_out);
+FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3831,6 +3876,7 @@ inline void launch_fir_pair_w_vjp_kfac_csr(CudaContext& ctx,
       add_matrix_inplace_kernel<T>
           <<<static_cast<unsigned int>((a_sz + 255) / 256), 256, 0, ctx.stream()>>>(
               a_sz, pair_f_gram_precomp, kp.A_view().data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       ConstDeviceMatrixView<T> Pu(pair_f_u, g.E_u_total, fir_math::kPairFeatDim);
       blas::gemm<T>(ctx, Pu, Pu, kp.A_view(), scale, T(1), blas::Transpose::kTrans,
@@ -3854,20 +3900,24 @@ inline void launch_fir_pair_w_vjp_kfac_csr(CudaContext& ctx,
       <<<static_cast<unsigned int>((g.E_u_total * H + 255) / 256), 256, 0, ctx.stream()>>>(
           g.E_u_total, H, g.ee_upair_to_fwd, g.ee_rev_edge, g.ee_upair_w, dB_dir,
           linear_walker_weights, dB_sym_u, dB_sym_u_w);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (need_spring) {
     const std::size_t wh = fir_math::kPairFeatDim * H;
     const std::size_t smem_bytes = 32 * (fir_math::kPairFeatDim + H) * sizeof(T);
-    if (wh <= 256 && smem_bytes <= ctx.props().shared_mem_per_block) {
+    if (wh <= 256 &&
+        configure_kernel_smem(ctx, pair_w_spring_O_segmented_tiled_kernel<T>, smem_bytes, false)) {
       const unsigned int bdim = static_cast<unsigned int>((wh + 31) & ~std::size_t(31));
       pair_w_spring_O_segmented_tiled_kernel<T>
           <<<static_cast<unsigned int>(g.B_c), bdim, smem_bytes, ctx.stream()>>>(
               g.B_c, g.ne, H, pw_ref.off_w, g.ee_u_row_ptr, pair_f_u, dB_sym_u, spring_buf);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       const std::size_t tot = g.B_c * wh;
       pair_w_spring_O_segmented_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               g.B_c, g.ne, H, pw_ref.off_w, g.ee_u_row_ptr, pair_f_u, dB_sym_u, spring_buf);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -6212,12 +6262,14 @@ inline void launch_fir_attn_l0_jet_csr(CudaContext& ctx,
                 g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
                 g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
                 out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, false, true>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
                 g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
                 out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
@@ -6226,12 +6278,14 @@ inline void launch_fir_attn_l0_jet_csr(CudaContext& ctx,
                 g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
                 g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
                 out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 1, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
                 g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
                 out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
@@ -6240,12 +6294,14 @@ inline void launch_fir_attn_l0_jet_csr(CudaContext& ctx,
                 g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
                 g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
                 out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_attn_l0_jet_csr_fast_kernel<T, 2, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
                 g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
                 g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val,
                 out_sparse.lap, out_sparse.jac, alpha_self_out, alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
@@ -6254,6 +6310,7 @@ inline void launch_fir_attn_l0_jet_csr(CudaContext& ctx,
         g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, g.ee_row_ptr, g.ee_col_idx,
         g.ee_edge_to_upair, Q_5p, K_5p, V_5p, c_8p_u, b_8p_u, out_sparse.val, out_sparse.lap,
         out_sparse.jac, alpha_self_out, alpha_edge_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -6301,6 +6358,7 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
                 g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
                 b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
                 alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, false, true>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
@@ -6308,6 +6366,7 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
                 g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
                 b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
                 alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else if (d_v <= 32) {
       if (d_qk == 8) {
@@ -6317,6 +6376,7 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
                 g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
                 b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
                 alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 1, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
@@ -6324,6 +6384,7 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
                 g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
                 b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
                 alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     } else {
       if (d_qk == 8) {
@@ -6333,6 +6394,7 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
                 g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
                 b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
                 alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         attn_jet_detail::fir_dense_attn_jet_csr_fast_kernel<T, 2, false, false>
             <<<grid, 128, smem_bytes, ctx.stream()>>>(
@@ -6340,6 +6402,7 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
                 g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p, c_8p_u,
                 b_8p_u, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac, alpha_self_out,
                 alpha_edge_out);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
     return;
@@ -6348,32 +6411,33 @@ inline void launch_fir_dense_attn_jet_csr(CudaContext& ctx,
   // General fallback (`d_qk > 8 || d_v > 64`)
   const std::size_t per_warp_elems = d_qk + 5 * d_v + d_qk * d_v + d_qk * d_qk + 2 * cap_deg;
   const std::size_t per_warp_bytes = per_warp_elems * sizeof(T);
-  const std::size_t smem_lim = ctx.props().shared_mem_per_block;
+  auto kern = attn_jet_detail::fir_dense_attn_jet_csr_general_kernel<T>;
 
-  if (4 * per_warp_bytes <= smem_lim) {
+  if (configure_kernel_smem(ctx, kern, 4 * per_warp_bytes)) {
     const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
-    attn_jet_detail::fir_dense_attn_jet_csr_general_kernel<T>
-        <<<grid, 128, 4 * per_warp_bytes, ctx.stream()>>>(
-            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
-            g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
-            c_8p_u, b_8p_u, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
-            alpha_self_out, alpha_edge_out);
-  } else if (per_warp_bytes <= smem_lim) {
-    attn_jet_detail::fir_dense_attn_jet_csr_general_kernel<T>
-        <<<static_cast<unsigned int>(warps), 32, per_warp_bytes, ctx.stream()>>>(
-            g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
-            g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
-            c_8p_u, b_8p_u, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
-            alpha_self_out, alpha_edge_out);
+    kern<<<grid, 128, 4 * per_warp_bytes, ctx.stream()>>>(
+        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
+        g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
+        c_8p_u, b_8p_u, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
+        alpha_self_out, alpha_edge_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
+  } else if (configure_kernel_smem(ctx, kern, per_warp_bytes)) {
+    kern<<<static_cast<unsigned int>(warps), 32, per_warp_bytes, ctx.stream()>>>(
+        g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
+        g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
+        c_8p_u, b_8p_u, nullptr, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
+        alpha_self_out, alpha_edge_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     DeviceArenaScope scope(arena);
     T* gmem_ws = arena.alloc<T>(warps * per_warp_elems);
     const unsigned int grid = static_cast<unsigned int>((warps + 3) / 4);
-    attn_jet_detail::fir_dense_attn_jet_csr_general_kernel<T><<<grid, 128, 0, ctx.stream()>>>(
+    kern<<<grid, 128, 0, ctx.stream()>>>(
         g.B_c, g.ne, H, d_qk, d_v, B_stride, B_col0, cap_deg, per_warp_elems, g.ee_row_ptr,
         g.ee_col_idx, g.ee_edge_to_upair, Q_sparse.val, Q_sparse.lap, Q_sparse.jac, K_5p, V_5p,
         c_8p_u, b_8p_u, gmem_ws, a_sparse_inout.val, a_sparse_inout.lap, a_sparse_inout.jac,
         alpha_self_out, alpha_edge_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 

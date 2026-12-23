@@ -356,6 +356,7 @@ class GpuSpinorWavefunction final : public GpuWavefunction<T> {
   DeviceBuffer<net::SpinorWavefunction::ThomsonAtom> d_thomson_atoms_;
   DeviceBuffer<net::SpinorWavefunction::SingAtom> d_sing_atoms_;
   DeviceBuffer<GroupElemDev> d_group_elems_;
+  DeviceBuffer<double> d_z_scales_;
   mutable DeviceBuffer<double> d_spins_;
 };
 

@@ -20,8 +20,10 @@ double DensityMatrixEvaluator::eval_hf_prob(const double r_prime[3], core::Arena
 
   const core::ConstMatrixView R1(r_prime, 1, 3);
   if (sp.restricted || sp.mo_coeff_beta.empty()) {
-    if (na == 0) return 0.0;
+    const std::size_t n_occ = na + nb;
+    if (n_occ == 0) return 0.0;
     const std::size_t nmo = sp.mo_coeff_alpha.dim(1);
+    if (nmo == 0) return 0.0;
     core::MatrixView<double> mos = core::make_arena_matrix<double>(arena, 1, nmo, false);
     scf_wf_.eval_mos(R1, 0, mos, arena);
     double sum_sq = 0.0;
@@ -29,7 +31,11 @@ double DensityMatrixEvaluator::eval_hf_prob(const double r_prime[3], core::Arena
       const double v = mos(0, i);
       sum_sq += v * v;
     }
-    return sum_sq / static_cast<double>(na);
+    for (std::size_t i = 0; i < nb; ++i) {
+      const double v = mos(0, i);
+      sum_sq += v * v;
+    }
+    return sum_sq / static_cast<double>(n_occ);
   }
 
   const std::size_t n_occ = na + nb;
@@ -166,7 +172,7 @@ void DensityMatrixEvaluator::eval_one_rdm_batch(const Wavefunction& wf,
   assert(state.positions.dim(0) == B && state.probabilities.size() == B);
 
   const std::size_t n_ch = num_spin_channels();
-  const std::size_t n_orb = scf_wf_.spec().mo_coeff_alpha.dim(1);
+  const std::size_t n_orb = num_mo_alpha();
   rho_out.resize({n_ch, n_orb, n_orb}, true);
   if (B == 0 || ne == 0 || n_orb == 0) return;
 
@@ -199,13 +205,14 @@ void DensityMatrixEvaluator::eval_one_rdm_batch(const Wavefunction& wf,
           std::memcpy(r_trial.data(), Rw.data(), ne * 3 * sizeof(double));
         }
 
-        const std::size_t spin_elec_idx[2] = {0, na};
-        const std::size_t spin_counts[2] = {na, nb};
-        const double chan_mult = (n_ch == 1) ? 2.0 : 1.0;
+        const std::size_t spin_elec_idx[2] = {(na > 0) ? std::size_t{0} : std::size_t{0}, na};
+        const std::size_t spin_counts[2] = {(na > 0) ? na : nb, nb};
+        const int spin_ids[2] = {(na > 0) ? 0 : 1, 1};
+        const double chan_mult = 1.0;
 
         for (std::size_t ch = 0; ch < n_ch; ++ch) {
           const std::size_t ie = spin_elec_idx[ch];
-          const int spin_id = static_cast<int>(ch);
+          const int spin_id = spin_ids[ch];
 
           PsiVal ratio_val{};
           if (use_se) {

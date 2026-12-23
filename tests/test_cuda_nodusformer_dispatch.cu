@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -62,6 +63,7 @@ void check_projected_v(CudaContext& ctx) {
   detail_attn::assemble_l0_proj_compact_c256_kernel<float><<<rows, 128, 0, ctx.stream()>>>(
       B, N, f.s, f.gamma, f.norm, f.alpha, f.v, f.dv, f.o, f.diagonal, f.value, f.lap,
       dense.data(), nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
   auto run = [&](auto tag) {
     constexpr bool streamed = decltype(tag)::value;
     const int offset = streamed ? 1 : 0;
@@ -71,6 +73,7 @@ void check_projected_v(CudaContext& ctx) {
             B, N, 13, 4, 64, s, dq, dk, streamed ? nullptr : dense.data(), local,
             v, o, diag, lap.data() + offset * n, nullptr, hi, hi + D * n,
             scales.data() + offset * rows * D, f);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
   run(std::false_type{});
   run(std::true_type{});
@@ -105,6 +108,11 @@ int main() {
   if (!nf_se::prefer_full_forward<float>(device, cfg, 128, 512) ||
       nf_se::prefer_full_forward<float>(device, cfg, 1024, 4096))
     throw std::runtime_error("unexpected default hybrid trial dispatch");
+
+  if (ferminet::cuda::device_count() <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
 
   CudaContext ctx;
   if (nf_attn_fast::can_use_exact_tc_c256<float>(ctx))

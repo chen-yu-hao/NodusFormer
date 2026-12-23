@@ -15,13 +15,15 @@ for p in (str(PY_ROOT), FERMINET_ROOT):
   if p and os.path.isdir(p) and p not in sys.path:
     sys.path.insert(0, p)
 
-import folx
-import jax
-jax.config.update('jax_enable_x64', True)
-import jax.numpy as jnp
-import kfac_jax
 import numpy as np
 import pytest
+
+jax = pytest.importorskip('jax')
+jax.config.update('jax_enable_x64', True)
+jnp = pytest.importorskip('jax.numpy')
+folx = pytest.importorskip('folx')
+kfac_jax = pytest.importorskip('kfac_jax')
+pytest.importorskip('ferminet')
 
 from ferminet import curvature_tags_and_blocks
 from ferminet import hamiltonian
@@ -119,7 +121,7 @@ def test_antisymmetry_and_folx_parity():
 def test_multiref_variants_folx_and_native_parity():
   """Verify dense_v, hybrid, use_attn_out_proj, use_det_weights, envelope_sigma_min
   against jax.hessian (default) and native C++ FP64."""
-  import ferminet_cpp as fc
+  fc = pytest.importorskip('ferminet_cpp')
 
   atoms = jnp.array([[0.0, 0.0, -0.7], [0.0, 0.0, 0.7]], dtype=jnp.float64)
   charges = jnp.array([6.0, 6.0], dtype=jnp.float64)

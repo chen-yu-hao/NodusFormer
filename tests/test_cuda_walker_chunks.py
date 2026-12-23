@@ -1,6 +1,13 @@
 """CUDA scheduler, large Slater matrices and strided multi-walker LapNet parity."""
+import sys
+
 import numpy as np
-import ferminet_cpp as fc
+
+if "pytest" in sys.modules:
+    import pytest
+    fc = pytest.importorskip("ferminet_cpp")
+else:
+    import ferminet_cpp as fc
 
 
 def check(name, ne, args, precision):
@@ -37,7 +44,10 @@ def check(name, ne, args, precision):
     if precision == 'F64':
         s, val = cpu.log_psi(pos)
         np.testing.assert_array_equal(s, result[0])
-        for got, expected in zip((result[1], *result[2:5], result[-1]), (val, *cpu.jet(pos), cpu.param_grad(pos))):
+        csign, clog, cgrad, clap = cpu.jet(pos)
+        np.testing.assert_array_equal(csign, result[0])
+        for got, expected in zip((result[1], *result[2:5], result[-1]),
+                                 (val, clog, cgrad, clap, cpu.param_grad(pos))):
             np.testing.assert_allclose(got, expected, rtol=tol, atol=tol)
     gpu.set_workspace_budget(1)
     gpu.log_psi(pos)
@@ -75,7 +85,7 @@ def check_large_nodusformer_slater():
         matrices = cpu.orbitals(walker.reshape(-1, 3))[0]
         assert np.all(np.linalg.matrix_rank(matrices) == matrices.shape[-1])
     reference_sign, reference_log = cpu.log_psi(walkers)
-    _, reference_grad, _ = cpu.jet(walkers)
+    _, _, reference_grad, _ = cpu.jet(walkers)
     sign, log = gpu.log_psi(walkers)
     grad_sign, grad_log, grad = gpu.val_grad(walkers)
     assert np.all(reference_sign != 0) and np.isfinite(reference_grad).all()
@@ -153,6 +163,9 @@ def check_fir_nodusformer_caps():
 
 
 if __name__ == '__main__':
+    if not fc.has_cuda_support() or fc.cuda_device_count() <= 0:
+        print('SKIP: no CUDA GPU available')
+        raise SystemExit(0)
     check_large_nodusformer_slater()
     check_lapnet_fp32_energy()
     check_ekspring_benchmark()

@@ -1870,9 +1870,53 @@ void test_review_inplace_params_and_external_capture(CudaContext& ctx) {
   CHECK_COND(e_cap_g < 1e-10, "external capture tail val_grad parity");
 }
 
+void test_stream_capture_abort_unpoisoned(CudaContext& ctx) {
+  std::printf("\n=== 18. FiR-NodusFormer Stream Capture Abort Unpoisoned Check ===\n");
+  const auto sys = make_ch4_system();
+  const auto cfg = make_small_fir_cfg();
+  FirNodusFormerWavefunction cpu_wf(sys, cfg, 991ULL);
+  GpuFirNodusFormer<double> gpu_wf(ctx, cpu_wf);
+  const std::size_t B = 4;
+  const std::size_t D = sys.coord_dim();
+  const auto h_R = make_walkers(sys, B, 992ULL);
+  DeviceBuffer<double> d_R(B * D), d_s(B), d_l(B);
+  d_R.upload(h_R.data(), h_R.size(), ctx.stream());
+
+  bool threw = false;
+  try {
+    CudaGraphCapture cap(ctx.stream(), cudaStreamCaptureModeThreadLocal);
+    gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_l.data());
+    throw std::runtime_error("simulated capture failure");
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK_COND(threw, "simulated capture failure should propagate");
+
+  cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusInvalidated;
+  FERMINET_CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap_st));
+  CHECK_COND(cap_st == cudaStreamCaptureStatusNone,
+             "stream must be unpoisoned after CudaGraphCapture abort");
+
+  // Stream must remain fully usable for normal execution afterwards:
+  gpu_wf.eval_log_psi_batch(ctx, B, d_R.data(), d_s.data(), d_l.data());
+  const auto got_l = download_as_double(ctx, d_l);
+  core::Arena arena(16 * 1024 * 1024);
+  std::vector<double> ref_l(B);
+  for (std::size_t b = 0; b < B; ++b) {
+    ref_l[b] = cpu_wf.eval_log_psi(core::ConstMatrixView(h_R.data() + b * D, sys.num_electrons(), 3),
+                                   arena).log_abs;
+  }
+  const double err = max_rel_or_abs_diff(got_l.data(), ref_l.data(), B);
+  CHECK_COND(err < 1e-10, "post-abort stream evaluation parity");
+}
+
 }  // namespace
 
 int main() {
+  if (ferminet::cuda::device_count() <= 0) {
+    std::puts("SKIP: no CUDA GPU");
+    return 0;
+  }
   CudaContext ctx;
 
   // 1. Primary CH4 full FiR-NodusFormer (all features ON, non-zero reg_scale): FP64, FP32, TF32!
@@ -1971,6 +2015,9 @@ int main() {
 
   // 17. Review regressions: in-place d_params() invalidation + external capture tail cap safety
   test_review_inplace_params_and_external_capture(ctx);
+
+  // 18. Stream capture RAII abort safety
+  test_stream_capture_abort_unpoisoned(ctx);
 
   if (g_failures > 0) {
     std::cerr << "\n[SUMMARY] " << g_failures << " failure(s) in test_cuda_fir_nodusformer!\n";

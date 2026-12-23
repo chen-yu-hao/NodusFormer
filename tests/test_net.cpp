@@ -22,6 +22,7 @@
 #include "ferminet/core/rng.hpp"
 #include "ferminet/core/tensor.hpp"
 #include "ferminet/net/net.hpp"
+#include "ferminet/net/spinor.hpp"
 
 #ifndef FERMINET_GOLDEN_DATA_DIR
 #define FERMINET_GOLDEN_DATA_DIR "../tests/golden/data"
@@ -1654,6 +1655,75 @@ void run_speed_benchmarks(bool full_molecules = false) {
   }
 }
 
+void run_spinor_bounds_tests() {
+  std::printf("\n=== [P0.5a] Testing Spinor Marginalization Cap & ne=34 Stack Safety ===\n");
+  SystemSpec big_sys;
+  big_sys.atoms = {Atom("Ar", 18, {-2.0, 0.0, 0.0}), Atom("S", 16, {2.0, 0.0, 0.0})};
+  big_sys.nspins = {17, 17};
+  const std::size_t ne = big_sys.num_electrons();
+  const std::size_t D = 3 * ne;
+
+  SpinorConfig scfg;
+  scfg.backbone = "psiformer";
+  scfg.determinants = 1;
+  scfg.num_layers = 1;
+  scfg.num_heads = 1;
+  scfg.heads_dim = 4;
+  scfg.mlp_hidden_dims = {8};
+  scfg.jastrow = JastrowKind::kSimpleEE;
+  SpinorWavefunction wf(big_sys, scfg, 123ULL);
+
+  core::Arena arena(16ULL << 20);
+  core::ThreadArenaPool pool(16ULL << 20, 2);
+  core::Tensor<double> walkers({2, D});
+  core::Tensor<double> spins({2, ne});
+  core::PCG64 rng(456ULL);
+  rng.fill_normal(walkers.data(), walkers.size(), 0.0, 1.0);
+  for (std::size_t b = 0; b < 2; ++b) {
+    for (std::size_t i = 0; i < ne; ++i) {
+      spins(b, i) = (i < 17) ? 1.0 : -1.0;
+    }
+  }
+
+  // 1. Forward & Jet at ne = 34 (> 32) without stack OOB
+  {
+    core::ConstMatrixView R0(walkers.matrix_view().row_ptr(0), ne, 3);
+    const PsiVal pv = wf.eval_log_psi(R0, arena);
+    std::vector<double> g_la(D, 0.0), g_ph(D, 0.0);
+    const JetEvalResult jr = wf.eval_jet(R0, g_la.data(), g_ph.data(), arena);
+    CHECK_TRUE(std::isfinite(pv.log_abs) && std::isfinite(jr.lap_log_abs));
+  }
+
+  // 2. Reject marginal_spin_max_electrons > kMaxMarginalSpinElectrons (20)
+  {
+    SpinorMcmcConfig bad_cfg;
+    bad_cfg.steps = 1;
+    bad_cfg.marginalize_spins = true;
+    bad_cfg.marginal_spin_max_electrons = kMaxMarginalSpinElectrons + 1;
+    bool threw = false;
+    try {
+      (void)run_spinor_mcmc_batch(wf, walkers.matrix_view(), spins.matrix_view(),
+                                  bad_cfg, 789ULL, 0ULL, pool, 1);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK_TRUE(threw);
+  }
+
+  // 3. ne=34 with marginal_spin_max_electrons=8 safely uses Woodbury instead of 2^34
+  {
+    SpinorMcmcConfig ok_cfg;
+    ok_cfg.steps = 2;
+    ok_cfg.marginalize_spins = true;
+    ok_cfg.marginal_spin_max_electrons = 8;
+    const auto stats = run_spinor_mcmc_batch(wf, walkers.matrix_view(), spins.matrix_view(),
+                                             ok_cfg, 790ULL, 1ULL, pool, 1);
+    CHECK_TRUE(stats.pmove >= 0.0 && stats.pmove <= 1.0 &&
+               stats.spin_pmove >= 0.0 && stats.spin_pmove <= 1.0);
+  }
+  std::printf("  [PASS] Spinor P0.5a bounds & ne=34 stack safety\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1677,6 +1747,7 @@ int main(int argc, char** argv) {
     run_envelope_pbc_sto_tests();
     run_advanced_architecture_tests();
     run_symmetry_and_excited_state_tests();
+    run_spinor_bounds_tests();
     if (run_bench) {
       run_speed_benchmarks(bench_full);
     }

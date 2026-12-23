@@ -21,6 +21,7 @@
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/kernels.hpp"
 #include "ferminet/cuda/runtime.hpp"
+#include "../src/cuda/slater_lu.cuh"
 
 namespace {
 
@@ -1332,13 +1333,249 @@ void run_spring_gram_benchmark(CudaContext& ctx) {
               tflops);
 }
 
+void test_stage123_regressions(CudaContext& ctx) {
+  std::printf("\n=== 4. Stage 1-3 Regression Tests (Buffer OOM/Overflow, RAII, SlaterLU) ===\n");
+
+  // 4.1 P0.2b: DeviceBuffer & PinnedHostBuffer overflow + OOM invariants
+  {
+    DeviceBuffer<double> db(16);
+    check_cond(db.size() == 16 && db.capacity() == 16 && db.data() != nullptr,
+               "DeviceBuffer initial allocation");
+
+    bool threw_overflow = false;
+    try {
+      db.resize(std::numeric_limits<std::size_t>::max() / sizeof(double) + 1);
+    } catch (const std::overflow_error&) {
+      threw_overflow = true;
+    }
+    check_cond(threw_overflow && db.size() == 16 && db.capacity() == 16 && db.data() != nullptr,
+               "DeviceBuffer overflow throws without corrupting prior buffer");
+
+    bool threw_oom = false;
+    try {
+      db.resize(1ULL << 40);  // 8 TiB -> guaranteed cudaMalloc OOM
+    } catch (const std::runtime_error&) {
+      threw_oom = true;
+    }
+    (void)cudaGetLastError();
+    check_cond(threw_oom && db.size() == 0 && db.capacity() == 0 && db.data() == nullptr,
+               "DeviceBuffer OOM resets ptr/size/capacity to 0");
+    db.resize(64, true, ctx.stream());
+    ctx.synchronize();
+    check_cond(db.size() == 64 && db.capacity() == 64 && db.data() != nullptr,
+               "DeviceBuffer recovers cleanly on subsequent smaller resize(64)");
+
+    PinnedHostBuffer<double> pb(16);
+    bool pb_overflow = false;
+    try {
+      pb.resize(std::numeric_limits<std::size_t>::max() / sizeof(double) + 1);
+    } catch (const std::overflow_error&) {
+      pb_overflow = true;
+    }
+    check_cond(pb_overflow && pb.size() == 16 && pb.capacity() == 16 && pb.data() != nullptr,
+               "PinnedHostBuffer overflow throws without corrupting prior buffer");
+
+    bool pb_oom = false;
+    try {
+      pb.resize(1ULL << 42);  // 32 TiB -> guaranteed cudaHostAlloc OOM
+    } catch (const std::runtime_error&) {
+      pb_oom = true;
+    }
+    (void)cudaGetLastError();
+    check_cond(pb_oom && pb.size() == 0 && pb.capacity() == 0 && pb.data() == nullptr,
+               "PinnedHostBuffer OOM resets ptr/size/capacity to 0");
+    pb.resize(64);
+    check_cond(pb.size() == 64 && pb.capacity() == 64 && pb.data() != nullptr,
+               "PinnedHostBuffer recovers cleanly on subsequent smaller resize(64)");
+  }
+
+  // 4.2 P1.2b: ScopedMatmulPrecision & ScopedHighPrecisionMatmul noexcept unwinding
+  {
+    static_assert(std::is_nothrow_destructible_v<ferminet::cuda::ScopedMatmulPrecision>);
+    static_assert(std::is_nothrow_destructible_v<ferminet::cuda::ScopedHighPrecisionMatmul>);
+    ctx.set_matmul_precision(MatmulPrecision::kPedanticFp32);
+    try {
+      ferminet::cuda::ScopedMatmulPrecision g1(ctx, MatmulPrecision::kTensorTf32);
+      check_cond(ctx.matmul_precision() == MatmulPrecision::kTensorTf32,
+                 "ScopedMatmulPrecision switched to TF32");
+      {
+        ferminet::cuda::ScopedHighPrecisionMatmul g2(ctx);
+        check_cond(ctx.matmul_precision() == MatmulPrecision::kDefaultFp32,
+                   "ScopedHighPrecisionMatmul upgraded TF32 to DefaultFp32");
+        throw std::runtime_error("simulated unwinding");
+      }
+    } catch (const std::runtime_error&) {
+    }
+    check_cond(ctx.matmul_precision() == MatmulPrecision::kPedanticFp32,
+               "MatmulPrecision restored cleanly after nested exception unwinding");
+  }
+
+  // 4.3 Stage 3.1c: CudaEventHandle + CudaGraphCapture RAII unwinding & replay
+  {
+    ferminet::cuda::CudaEventHandle ev_start(cudaEventDefault);
+    ferminet::cuda::CudaEventHandle ev_end(cudaEventDefault);
+    ev_start.record(ctx.stream());
+    DeviceBuffer<float> d_tmp(256, true, ctx.stream());
+    ev_end.record(ctx.stream());
+    ev_end.synchronize();
+    const float ms = ev_end.elapsed_ms(ev_start);
+    check_cond(ms >= 0.0f && std::isfinite(ms), "CudaEventHandle elapsed_ms valid");
+
+    // Simulated exception during CudaGraphCapture must leave stream unpoisoned:
+    try {
+      ferminet::cuda::CudaGraphCapture cap(ctx.stream(), cudaStreamCaptureModeThreadLocal);
+      ferminet::cuda::cuda_rng_uniform<float>(ctx, d_tmp.data(), 256, 11ULL, 1ULL, 0ULL);
+      throw std::runtime_error("abort capture");
+    } catch (const std::runtime_error&) {
+    }
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusActive;
+    check_cond(cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess &&
+                   cap_st == cudaStreamCaptureStatusNone,
+               "CudaGraphCapture abort leaves stream unpoisoned");
+
+    // Successful capture -> instantiate -> launch:
+    ferminet::cuda::CudaGraphHandle graph;
+    {
+      ferminet::cuda::CudaGraphCapture cap(ctx.stream(), cudaStreamCaptureModeThreadLocal);
+      ferminet::cuda::cuda_rng_uniform<float>(ctx, d_tmp.data(), 256, 22ULL, 1ULL, 0ULL);
+      graph = cap.finish();
+    }
+    check_cond(static_cast<bool>(graph), "CudaGraphCapture::finish returns valid graph");
+    cudaGraphExec_t exec = graph.instantiate();
+    FERMINET_CUDA_CHECK(cudaGraphLaunch(exec, ctx.stream()));
+    ctx.synchronize();
+    FERMINET_CUDA_CHECK(cudaGraphExecDestroy(exec));
+  }
+
+  // 4.4 Stage 3.1c: slater_lu::slogdet_and_inv_batched<float/double> across small, block, and cuBLAS N
+  {
+    RNG rng(20261223ULL);
+    for (std::size_t N : {std::size_t(5), std::size_t(16), std::size_t(36), std::size_t(70)}) {
+      const std::size_t B = 4;
+      const std::size_t nn = N * N;
+      auto h_A = make_random_host<double>(rng, B * nn, 0.4);
+      for (std::size_t b = 0; b < B; ++b) {
+        for (std::size_t i = 0; i < N; ++i) h_A[b * nn + i * N + i] += 2.5;
+      }
+
+      // Make matrix B-1 singular to verify strict singular handling:
+      for (std::size_t j = 0; j < N; ++j) h_A[(B - 1) * nn + 0 * N + j] = 0.0;
+
+      DeviceBuffer<double> d_A(B * nn), d_invT(B * nn), d_inv(B * nn);
+      DeviceBuffer<double> d_s(B), d_la(B);
+      d_A.upload(h_A.data(), B * nn, ctx.stream());
+
+      ferminet::cuda::slater_lu::slogdet_and_inv_batched<double>(
+          ctx, B, N, d_A.data(), d_s.data(), d_la.data(), d_invT.data(), true, 0.0);
+      ferminet::cuda::slater_lu::slogdet_and_inv_batched<double>(
+          ctx, B, N, d_A.data(), nullptr, nullptr, d_inv.data(), false, 0.0);
+
+      std::vector<double> h_s(B), h_la(B), h_invT(B * nn), h_inv(B * nn);
+      d_s.download(h_s.data(), B, ctx.stream());
+      d_la.download(h_la.data(), B, ctx.stream());
+      d_invT.download(h_invT.data(), B * nn, ctx.stream());
+      d_inv.download(h_inv.data(), B * nn, ctx.stream());
+      ctx.synchronize();
+
+      // Check singular matrix B-1:
+      check_cond(h_s[B - 1] == 0.0 && h_la[B - 1] == -std::numeric_limits<double>::infinity(),
+                 "slater_lu singular slogdet == (0, -inf)");
+      double max_sing_inv = 0.0;
+      for (std::size_t idx = 0; idx < nn; ++idx) {
+        max_sing_inv = std::max(max_sing_inv, std::abs(h_invT[(B - 1) * nn + idx]));
+      }
+      check_cond(max_sing_inv == 0.0, "slater_lu singular inv == 0");
+
+      // Check non-singular matrices 0..B-2 against CPU slogdet & A * A_inv == I:
+      std::vector<double> tmp_lu(nn);
+      for (std::size_t b = 0; b < B - 1; ++b) {
+        std::copy_n(h_A.data() + b * nn, nn, tmp_lu.data());
+        const auto [cs, cla, cinfo] =
+            ferminet::core::linalg::slogdet(MatrixView<double>(tmp_lu.data(), N, N));
+        (void)cinfo;
+        check_cond(h_s[b] == cs && std::abs(h_la[b] - cla) < 1e-10 * std::max(1.0, std::abs(cla)),
+                   "slater_lu<double> slogdet parity", std::abs(h_la[b] - cla), 1e-10);
+        double max_id_err = 0.0;
+        for (std::size_t i = 0; i < N; ++i) {
+          for (std::size_t j = 0; j < N; ++j) {
+            double dot_v = 0.0;
+            for (std::size_t k = 0; k < N; ++k) {
+              dot_v += h_A[b * nn + i * N + k] * h_inv[b * nn + k * N + j];
+            }
+            const double exp_v = (i == j) ? 1.0 : 0.0;
+            max_id_err = std::max(max_id_err, std::abs(dot_v - exp_v));
+            max_id_err = std::max(max_id_err,
+                                  std::abs(h_inv[b * nn + i * N + j] - h_invT[b * nn + j * N + i]));
+          }
+        }
+        check_cond(max_id_err < 1e-10, "slater_lu<double> inverse & transpose parity", max_id_err,
+                   1e-10);
+      }
+
+      // Also verify float path for N:
+      std::vector<float> h_Af(B * nn);
+      for (std::size_t i = 0; i < B * nn; ++i) h_Af[i] = static_cast<float>(h_A[i]);
+      DeviceBuffer<float> d_Af(B * nn), d_invf(B * nn);
+      DeviceBuffer<double> d_sf(B), d_laf(B);
+      d_Af.upload(h_Af.data(), B * nn, ctx.stream());
+      ferminet::cuda::slater_lu::slogdet_and_inv_batched<float>(
+          ctx, B, N, d_Af.data(), d_sf.data(), d_laf.data(), d_invf.data(), false, 0.0);
+      std::vector<double> h_laf(B);
+      d_laf.download(h_laf.data(), B, ctx.stream());
+      ctx.synchronize();
+      check_cond(std::abs(h_laf[0] - h_la[0]) < 1e-3 * std::max(1.0, std::abs(h_la[0])),
+                 "slater_lu<float> slogdet parity", std::abs(h_laf[0] - h_la[0]), 1e-3);
+    }
+  }
+
+  // 4.5 Gate 2 regressions: staging_ptr overflow, CudaContext::mutex(), sticky CUDA error cleanup
+  {
+    // (a) staging_ptr<double> byte-size overflow guard without mutating staging_
+    (void)ctx.staging_ptr<double>(8);
+    const std::uint8_t* prev_ptr = ctx.pinned_staging().data();
+    const std::size_t prev_sz = ctx.pinned_staging().size();
+    bool threw_staging_overflow = false;
+    try {
+      (void)ctx.staging_ptr<double>(std::numeric_limits<std::size_t>::max() / sizeof(double) + 1);
+    } catch (const std::overflow_error&) {
+      threw_staging_overflow = true;
+    }
+    check_cond(threw_staging_overflow && ctx.pinned_staging().data() == prev_ptr &&
+                   ctx.pinned_staging().size() == prev_sz,
+               "CudaContext::staging_ptr overflow throws without mutating staging_");
+
+    // (b) CudaContext::mutex() recursive_mutex supports nested locking
+    {
+      std::lock_guard<std::recursive_mutex> lk1(ctx.mutex());
+      std::lock_guard<std::recursive_mutex> lk2(ctx.mutex());
+    }
+
+    // (c) check_cuda_call clears sticky CUDA error so valid device work succeeds cleanly
+    bool threw_bad_dev = false;
+    try {
+      CudaContext bad_ctx(99999, 1024);
+    } catch (const std::runtime_error&) {
+      threw_bad_dev = true;
+    }
+    const cudaError_t sticky = cudaPeekAtLastError();
+    check_cond(threw_bad_dev && sticky == cudaSuccess,
+               "CudaContext(invalid) clears sticky CUDA error before throwing");
+
+    CudaContext ok_ctx(0, 1024 * 1024, MatmulPrecision::kPedanticFp32);
+    const double* d_ones = ok_ctx.ones_f64(8);
+    FERMINET_CUDA_LAUNCH_CHECK();
+    ok_ctx.synchronize();
+    check_cond(d_ones != nullptr, "CudaContext(0) launches kernel cleanly after invalid device error");
+  }
+}
+
 }  // namespace
 
 int main() {
   try {
-    if (ferminet::cuda::device_count() == 0) {
-      std::fprintf(stderr, "No CUDA GPU visible! Ensure CUDA_VISIBLE_DEVICES is set.\n");
-      return 1;
+    if (ferminet::cuda::device_count() <= 0) {
+      std::puts("SKIP: no CUDA GPU");
+      return 0;
     }
 
     CudaContext ctx(/*device_id=*/0, /*initial_arena_bytes=*/256ULL << 20,
@@ -1358,6 +1595,8 @@ int main() {
     const double kern_f32 = test_kernels_suite<float>(ctx);
     std::printf("[Parity] cuda::kernels max rel/abs err: fp64 = %.3e (< 1e-11), fp32 = %.3e (< 5e-5)\n",
                 kern_f64, kern_f32);
+
+    test_stage123_regressions(ctx);
 
     if (g_failures == 0) {
       run_benchmarks_for_dtype<float>(ctx);

@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.9", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "nodusformer"
@@ -14,17 +14,24 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-fde = ["pyscf>=2.4"]
+fde = ["pyscf>=2.4", "scipy>=1.10"]
+core_hole = ["pyscf>=2.4"]
 relativistic = ["pyscf>=2.4", "scipy>=1.10"]
 jax = ["jax>=0.4.25", "folx", "kfac-jax"]
 dev = ["pytest>=7.0", "pybind11>=2.12"]
 
-[tool.setuptools]
-package-dir = {"" = "python"}
-
-[tool.setuptools.packages.find]
-where = ["python"]
-include = ["nodusformer*", "nodusformer_fde*", "nodusformer_relativistic*", "nodusformer_core_hole*"]
+[tool.scikit-build]
+wheel.packages = [
+    "python/nodusformer",
+    "python/nodusformer_fde",
+    "python/nodusformer_core_hole",
+    "python/nodusformer_relativistic",
+]
+cmake.args = [
+    "-DFERMINET_ENABLE_CUDA=OFF",
+    "-DFERMINET_BUILD_TESTS=OFF",
+    "-DFERMINET_ENABLE_NATIVE_ARCH=OFF",
+]
 
 [tool.pytest.ini_options]
 testpaths = [

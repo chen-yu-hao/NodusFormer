@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -2428,6 +2429,103 @@ void test_unr_ghmc_shock_absorber_and_singularity_guard() {
   }
 }
 
+void test_audit_remediation_vmc_regressions() {
+  std::cout << "[Audit Remediation 1B Regressions in test_vmc]\n";
+
+  // 1. P0.5c: exact_quantile and clip_local_values handle NaN / +Inf / -Inf without comparator UB:
+  {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double q = exact_quantile({nan, 10.0, inf, 2.0, -inf, 6.0}, 0.5);
+    CHECK_NEAR(q, 6.0, 1.0e-12, "P0.5c: exact_quantile filters NaN/Inf and returns median(2,6,10)=6");
+    CHECK_NEAR(exact_quantile({nan, inf, -inf}, 0.5), 0.0, 1.0e-12,
+               "P0.5c: exact_quantile returns 0.0 cleanly on all-non-finite input");
+
+    const double el[5] = {nan, 1.0, 2.0, inf, 3.0};
+    double diff[5] = {};
+    const double center = clip_local_values(el, 5, 2.0, 5.0, /*clip_from_median=*/true, true, diff);
+    CHECK_TRUE(std::isfinite(center), "P0.5c: clip_local_values median center stays finite with NaN/Inf inputs");
+  }
+
+  // 2. P1.1d: pretrain_to_reference_wf z <= 0.0 preserves exact-tie shift gradient:
+  {
+    struct TieParamWf final : public Wavefunction {
+      SystemSpec sys;
+      std::vector<ParamBlockMeta> blocks{{"w", 0, 1, 1, 1, 1, false, 0, false, ParamBlockType::Diagonal, {1}}};
+      double theta = 0.0;
+      TieParamWf() {
+        sys.atoms = {Atom("H", 1, {0.0, 0.0, 0.0})};
+        sys.nspins = {1, 0};
+        sys.ndim = 3;
+      }
+      const SystemSpec& system() const noexcept override { return sys; }
+      std::size_t num_params() const noexcept override { return 1; }
+      const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks; }
+      void get_params(double* out) const override { out[0] = theta; }
+      void set_params(const double* in) override { theta = in[0]; }
+      PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena&) const override {
+        const double x = R(0, 0);
+        return PsiVal{1.0, theta * x, false};
+      }
+      JetEvalResult eval_jet(core::ConstMatrixView, double*, double*, core::Arena&, const double*) const override {
+        return {};
+      }
+      PsiVal eval_param_grad(core::ConstMatrixView R, double* dtheta, double*, core::Arena&, KfacBlockAccumulator*) const override {
+        const double x = R(0, 0);
+        if (dtheta) dtheta[0] = x;
+        return PsiVal{1.0, theta * x, false};
+      }
+    };
+
+    TieParamWf wf;
+    AnchorCache cache;
+    cache.positions.resize({3, 1, 3}, true);
+    cache.positions(0, 0, 0) = 1.0;  // dtheta = 1.0, log|phi| = 0 -> diff_la = 0 == shift == log_c!
+    cache.positions(1, 0, 0) = 0.0;  // dtheta = 0.0, log|phi| = 0
+    cache.positions(2, 0, 0) = 0.0;  // dtheta = 0.0, log|phi| = 5 -> diff_la = -5 < shift
+    cache.signs = {1.0, 1.0, 1.0};
+    cache.log_abs_phi = {0.0, 0.0, 5.0};
+
+    pretrain_to_reference_wf(wf, cache, /*seed=*/123ULL, /*iterations=*/10, /*batch_size=*/3, /*lr=*/1.0e-2);
+    double p_after = 0.0;
+    wf.get_params(&p_after);
+    CHECK_TRUE(std::abs(p_after) > 1.0e-4,
+               "P1.1d: pretrain_to_reference_wf z <= 0.0 applies fidelity gradient on exact-tie z==0 sample");
+  }
+
+  // 3. P1.1d: stiefel_retract_polar / solve_exact_matrix_maxmin throw std::runtime_error on LAPACK NaN failure:
+  {
+    core::Tensor<double> bad_m({2, 2}, false);
+    bad_m.fill(std::numeric_limits<double>::quiet_NaN());
+    bool threw_polar = false;
+    try {
+      (void)stiefel_retract_polar(bad_m.matrix_view());
+    } catch (const std::runtime_error&) {
+      threw_polar = true;
+    }
+    CHECK_TRUE(threw_polar, "P1.1d: stiefel_retract_polar throws std::runtime_error on SVD failure");
+  }
+
+  // 4. P1.1d: sample_anchor_cache DPP mode terminates cleanly with finite samples:
+  {
+    SystemSpec sys;
+    sys.atoms = {Atom("He", 2, {0.0, 0.0, 0.0})};
+    sys.nspins = {1, 1};
+    sys.ndim = 3;
+    const AOBasisParams ao = build_ao_params(sys, {BasisShellSpec::single_primitive(0, 0, 1.5)});
+    core::Tensor<double> mo({1, 1}, false);
+    mo(0, 0) = 1.0;
+    const auto dets = canonicalize_determinants({1.0}, {{0}}, {{0}}, 1, 1);
+    const auto ref = build_ref_params(ao, mo.matrix_view(), mo.matrix_view(), dets);
+    const auto cache = sample_anchor_cache(sys, ref, 16, 42ULL, "dpp", 16, 10, 1, 0.4);
+    CHECK_TRUE(cache.positions.dim(0) == 16 && cache.signs.size() == 16,
+               "P1.1d: DPP sample_anchor_cache terminates cleanly with 16 samples");
+    for (std::size_t i = 0; i < cache.positions.size(); ++i) {
+      CHECK_TRUE(std::isfinite(cache.positions.data()[i]), "P1.1d: DPP sampled positions are finite");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2438,6 +2536,7 @@ int main() {
     test_anchors_dpp_guiding_and_stiefel_maxmin();
     test_point_group_symmetry_constraints();
     test_unr_ghmc_shock_absorber_and_singularity_guard();
+    test_audit_remediation_vmc_regressions();
   } catch (const std::exception& e) {
     std::cerr << "[FATAL EXCEPTION] " << e.what() << "\n";
     return 1;

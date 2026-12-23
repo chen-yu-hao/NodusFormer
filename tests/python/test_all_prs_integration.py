@@ -9,7 +9,9 @@ import tempfile
 import numpy as np
 import pytest
 
-import ferminet_cpp as fcpp
+fcpp = pytest.importorskip("ferminet_cpp")
+pytest.importorskip("pyscf.gto")
+pytest.importorskip("scipy")
 from pyscf import gto
 from nodusformer_fde import (
     build_nodus_config_for_subsystem_A,

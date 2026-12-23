@@ -2184,7 +2184,7 @@ double logsumexp_array(const double* x, std::size_t n) noexcept {
 
 std::size_t sample_categorical_logits(const double* logits,
                                       std::size_t K,
-                                      core::PCG64& rng) noexcept {
+                                      core::PCG64& rng) {
   double m = -std::numeric_limits<double>::infinity();
   for (std::size_t k = 0; k < K; ++k) {
     if (std::isfinite(logits[k])) m = std::max(m, logits[k]);

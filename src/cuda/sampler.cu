@@ -1,4 +1,5 @@
 #include "ferminet/cuda/ham_vmc.hpp"
+#include "ferminet/core/rng.hpp"
 
 #include <cuda_runtime.h>
 
@@ -2409,7 +2410,337 @@ void GpuSampler<T>::wrap_to_cell_batch(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((total_elecs + threads - 1) / threads);
   wrap_walkers_to_cell_kernel<T><<<blocks, threads, 0, ctx.stream()>>>(
       total_elecs, d_walkers_b_x_d, impl_->d_lat.data(), impl_->d_inv_lat.data());
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
+
+namespace {
+
+struct alignas(16) DevSortItem {
+  double val;
+  double w;
+};
+
+constexpr std::size_t kBitonicSmemTile = 2048;
+
+__global__ void bitonic_sort_block_init_kernel(DevSortItem* data, unsigned int len) {
+  __shared__ DevSortItem s[kBitonicSmemTile];
+  const unsigned int tid = threadIdx.x;
+  const unsigned int half = len >> 1;
+  const std::size_t base = static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(len);
+
+  s[tid] = data[base + tid];
+  s[tid + half] = data[base + tid + half];
+  __syncthreads();
+
+  for (unsigned int k = 2u; k <= len; k <<= 1) {
+    for (unsigned int j = k >> 1; j > 0u; j >>= 1) {
+      const unsigned int low_mask = j - 1u;
+      const unsigned int lo = ((tid & ~low_mask) << 1) | (tid & low_mask);
+      const unsigned int hi = lo | j;
+      const bool ascending = (((base + lo) & static_cast<std::size_t>(k)) == 0);
+      const DevSortItem a = s[lo];
+      const DevSortItem b = s[hi];
+      if (ascending ? (b.val < a.val) : (a.val < b.val)) {
+        s[lo] = b;
+        s[hi] = a;
+      }
+      __syncthreads();
+    }
+  }
+
+  data[base + tid] = s[tid];
+  data[base + tid + half] = s[tid + half];
+}
+
+__global__ void bitonic_merge_block_kernel(DevSortItem* data, std::size_t k) {
+  __shared__ DevSortItem s[kBitonicSmemTile];
+  const unsigned int tid = threadIdx.x;
+  constexpr unsigned int half = static_cast<unsigned int>(kBitonicSmemTile >> 1);
+  const std::size_t base = static_cast<std::size_t>(blockIdx.x) * kBitonicSmemTile;
+  const bool ascending = ((base & k) == 0);
+
+  s[tid] = data[base + tid];
+  s[tid + half] = data[base + tid + half];
+  __syncthreads();
+
+  for (unsigned int j = half; j > 0u; j >>= 1) {
+    const unsigned int low_mask = j - 1u;
+    const unsigned int lo = ((tid & ~low_mask) << 1) | (tid & low_mask);
+    const unsigned int hi = lo | j;
+    const DevSortItem a = s[lo];
+    const DevSortItem b = s[hi];
+    if (ascending ? (b.val < a.val) : (a.val < b.val)) {
+      s[lo] = b;
+      s[hi] = a;
+    }
+    __syncthreads();
+  }
+
+  data[base + tid] = s[tid];
+  data[base + tid + half] = s[tid + half];
+}
+
+__global__ void bitonic_sort_step_kernel(DevSortItem* data, std::size_t N_pow2, std::size_t j, std::size_t k) {
+  const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (tid >= (N_pow2 >> 1)) return;
+  const std::size_t low_mask = j - 1;
+  const std::size_t lo = ((tid & ~low_mask) << 1) | (tid & low_mask);
+  const std::size_t hi = lo | j;
+  const bool ascending = ((lo & k) == 0);
+  const DevSortItem a = data[lo];
+  const DevSortItem b = data[hi];
+  if (ascending ? (b.val < a.val) : (a.val < b.val)) {
+    data[lo] = b;
+    data[hi] = a;
+  }
+}
+
+void run_device_bitonic_sort(CudaContext& ctx, DevSortItem* d_buf, std::size_t N_pow2) {
+  if (N_pow2 <= 1) return;
+  const std::size_t len = std::min(N_pow2, kBitonicSmemTile);
+  const unsigned int tile_threads = static_cast<unsigned int>(len >> 1);
+  const unsigned int tile_blocks = static_cast<unsigned int>(N_pow2 / len);
+  bitonic_sort_block_init_kernel<<<tile_blocks, tile_threads, 0, ctx.stream()>>>(
+      d_buf, static_cast<unsigned int>(len));
+  FERMINET_CUDA_LAUNCH_CHECK();
+
+  if (N_pow2 <= kBitonicSmemTile) return;
+
+  constexpr unsigned int kStepThreads = 256;
+  const unsigned int step_blocks =
+      static_cast<unsigned int>(((N_pow2 >> 1) + kStepThreads - 1) / kStepThreads);
+  for (std::size_t k = kBitonicSmemTile << 1; k <= N_pow2; k <<= 1) {
+    for (std::size_t j = k >> 1; j >= kBitonicSmemTile; j >>= 1) {
+      bitonic_sort_step_kernel<<<step_blocks, kStepThreads, 0, ctx.stream()>>>(d_buf, N_pow2, j, k);
+      FERMINET_CUDA_LAUNCH_CHECK();
+    }
+    bitonic_merge_block_kernel<<<tile_blocks, tile_threads, 0, ctx.stream()>>>(d_buf, k);
+    FERMINET_CUDA_LAUNCH_CHECK();
+  }
+}
+
+template <typename T>
+__global__ void smc_prep_logw_kernel(std::size_t B,
+                                     std::size_t N_pow2,
+                                     const T* sign_curr,
+                                     const T* log_abs_curr,
+                                     const double* log_psi_prev,
+                                     double* raw_log_w_out,
+                                     std::uint8_t* valid_out,
+                                     unsigned int* valid_cnt_out,
+                                     DevSortItem* sort_buf) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < B) {
+    const double s = static_cast<double>(sign_curr[idx]);
+    const double la = static_cast<double>(log_abs_curr[idx]);
+    const double lp_c = (s == 0.0 || !isfinite(la)) ? (-1.0 / 0.0) : la;
+    const double lp_p = log_psi_prev[idx];
+    if (isfinite(lp_c) && isfinite(lp_p)) {
+      const double rw = 2.0 * (lp_c - lp_p);
+      raw_log_w_out[idx] = rw;
+      valid_out[idx] = 1;
+      sort_buf[idx] = DevSortItem{rw, 1.0};
+      atomicAdd(valid_cnt_out, 1u);
+    } else {
+      raw_log_w_out[idx] = 0.0;
+      valid_out[idx] = 0;
+      sort_buf[idx] = DevSortItem{1.0 / 0.0, 0.0};
+    }
+  } else if (idx < N_pow2) {
+    sort_buf[idx] = DevSortItem{1.0 / 0.0, 0.0};
+  }
+}
+
+__global__ void smc_extract_median_kernel(const DevSortItem* sorted_vals,
+                                          const unsigned int* valid_cnt_in,
+                                          double* med_out) {
+  const unsigned int nf = *valid_cnt_in;
+  if (nf == 0u) {
+    *med_out = 0.0;
+    return;
+  }
+  const unsigned int mid = nf / 2u;
+  if ((nf & 1u) != 0u) {
+    *med_out = sorted_vals[mid].val;
+  } else {
+    *med_out = 0.5 * (sorted_vals[mid - 1u].val + sorted_vals[mid].val);
+  }
+}
+
+__global__ void smc_softmax_ess_kernel(std::size_t B,
+                                       const double* raw_log_w,
+                                       const std::uint8_t* valid,
+                                       const double* med_in,
+                                       double log_weight_clip,
+                                       double* unnorm_u_out,
+                                       double* stats2_out) {
+  __shared__ double smem[8];
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int wid = static_cast<int>(threadIdx.x >> 5);
+  const int num_warps = static_cast<int>(blockDim.x >> 5);
+  const double center = (med_in != nullptr) ? *med_in : 0.0;
+
+  double local_max = -1.0 / 0.0;
+  for (std::size_t b = threadIdx.x; b < B; b += blockDim.x) {
+    if (valid[b] != 0) {
+      const double lw = (log_weight_clip > 0.0)
+                            ? fmin(raw_log_w[b] - center, log_weight_clip)
+                            : raw_log_w[b];
+      unnorm_u_out[b] = lw;
+      if (lw > local_max) local_max = lw;
+    } else {
+      unnorm_u_out[b] = -1.0 / 0.0;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const double other = __shfl_xor_sync(kFullWarpMask, local_max, off);
+    if (other > local_max) local_max = other;
+  }
+  if (lane == 0) smem[wid] = local_max;
+  __syncthreads();
+  if (wid == 0) {
+    double m = (threadIdx.x < static_cast<unsigned int>(num_warps)) ? smem[threadIdx.x] : (-1.0 / 0.0);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const double other = __shfl_xor_sync(kFullWarpMask, m, off);
+      if (other > m) m = other;
+    }
+    if (threadIdx.x == 0) smem[0] = m;
+  }
+  __syncthreads();
+  const double max_lw = smem[0];
+
+  if (!isfinite(max_lw)) {
+    for (std::size_t b = threadIdx.x; b < B; b += blockDim.x) unnorm_u_out[b] = 1.0;
+    if (threadIdx.x == 0) {
+      stats2_out[0] = 1.0;
+      stats2_out[1] = 0.0;
+    }
+    return;
+  }
+
+  double s1_loc = 0.0;
+  double s2_loc = 0.0;
+  for (std::size_t b = threadIdx.x; b < B; b += blockDim.x) {
+    const double u = (valid[b] != 0) ? exp(unnorm_u_out[b] - max_lw) : 0.0;
+    unnorm_u_out[b] = u;
+    s1_loc += u;
+    s2_loc += u * u;
+  }
+  double w_s1 = warp_sum_f64_smp(s1_loc);
+  double w_s2 = warp_sum_f64_smp(s2_loc);
+  __shared__ double smem2[8];
+  if (lane == 0) {
+    smem[wid] = w_s1;
+    smem2[wid] = w_s2;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    double ts1 = (threadIdx.x < static_cast<unsigned int>(num_warps)) ? smem[threadIdx.x] : 0.0;
+    double ts2 = (threadIdx.x < static_cast<unsigned int>(num_warps)) ? smem2[threadIdx.x] : 0.0;
+    ts1 = warp_sum_f64_smp(ts1);
+    ts2 = warp_sum_f64_smp(ts2);
+    if (threadIdx.x == 0) {
+      const double b_f = static_cast<double>(B);
+      if (!(ts1 > 0.0) || !(ts2 > 0.0)) {
+        smem[0] = 0.0;
+        stats2_out[0] = 1.0;
+        stats2_out[1] = 0.0;
+      } else {
+        smem[0] = 1.0;
+        const double ess_r = (ts1 * ts1) / (b_f * ts2);
+        stats2_out[0] = fmin(fmax(ess_r, 1.0 / b_f), 1.0);
+        stats2_out[1] = 1.0;
+      }
+    }
+  }
+  __syncthreads();
+  if (smem[0] == 0.0) {
+    for (std::size_t b = threadIdx.x; b < B; b += blockDim.x) unnorm_u_out[b] = 1.0;
+  }
+}
+
+__global__ void smc_build_cdf_kernel(std::size_t B, const double* unnorm_u, double* cdf_out) {
+  if (threadIdx.x != 0 || B == 0) return;
+  double w_sum = 0.0;
+  for (std::size_t i = 0; i < B; ++i) w_sum += unnorm_u[i];
+  if (w_sum > 0.0) {
+    double acc = 0.0;
+    const double inv = 1.0 / fmax(w_sum, 1.0e-30);
+    for (std::size_t i = 0; i < B; ++i) {
+      acc += unnorm_u[i] * inv;
+      cdf_out[i] = acc;
+    }
+  } else {
+    for (std::size_t i = 0; i < B; ++i) {
+      cdf_out[i] = static_cast<double>(i + 1) / static_cast<double>(B);
+    }
+  }
+  cdf_out[B - 1] = 1.0;
+}
+
+__global__ void smc_systematic_search_kernel(std::size_t B,
+                                             const double* cdf,
+                                             double u0,
+                                             std::size_t* anc_idx_out) {
+  const std::size_t m = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (m >= B) return;
+  const double target = (u0 + static_cast<double>(m)) / static_cast<double>(B);
+  std::size_t lo = 0;
+  std::size_t hi = B - 1;
+  while (lo < hi) {
+    const std::size_t mid = lo + ((hi - lo) >> 1);
+    if (cdf[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  anc_idx_out[m] = lo;
+}
+
+template <typename T>
+__global__ void smc_gather_resampled_kernel(std::size_t B,
+                                            std::size_t D,
+                                            const std::size_t* anc_idx,
+                                            bool has_grad,
+                                            const T* R_old,
+                                            const T* sign_old,
+                                            const T* log_abs_old,
+                                            const T* grad_old,
+                                            const double* lp_old,
+                                            T* R_out,
+                                            T* sign_out,
+                                            T* log_abs_out,
+                                            T* grad_out,
+                                            double* lp_out) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  const std::size_t src = anc_idx[b];
+  sign_out[b] = sign_old[src];
+  log_abs_out[b] = log_abs_old[src];
+  lp_out[b] = lp_old[src];
+  const T* rs = R_old + src * D;
+  T* rd = R_out + b * D;
+  for (std::size_t d = 0; d < D; ++d) rd[d] = rs[d];
+  if (has_grad) {
+    const T* gs = grad_old + src * D;
+    T* gd = grad_out + b * D;
+    for (std::size_t d = 0; d < D; ++d) gd[d] = gs[d];
+  }
+}
+
+__global__ void check_lp_all_finite_kernel(std::size_t B,
+                                           const double* lp_curr,
+                                           unsigned int* nonfinite_cnt_out) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b < B && !lp_is_safe_dev(lp_curr[b])) {
+    atomicAdd(nonfinite_cnt_out, 1u);
+  }
+}
+
+}  // namespace
 
 template <typename T>
 vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
@@ -2487,6 +2818,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
   init_lp_from_psi_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
       batch_size, alpha, d_alpha_per_walker, state.d_sign.data(), state.d_log_abs.data(),
       d_lp_curr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // Moving-node cross-step GHMC momentum shock absorber (zero host sync!)
   if (use_ghmc && state.momentum_valid && !reuse_cached_psi) {
@@ -2494,10 +2826,102 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     ghmc_shock_mean_dlp_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
         batch_size, state.d_sign.data(), state.d_log_abs.data(),
         state.d_log_psi_prev.data(), d_sum_dlp);
+    FERMINET_CUDA_LAUNCH_CHECK();
     ghmc_shock_apply_warp_kernel<T><<<warp_blocks, 128, 0, ctx.stream()>>>(
         batch_size, static_cast<int>(D), state.has_prev_log_psi,
         state.d_sign.data(), state.d_log_abs.data(), state.d_log_psi_prev.data(),
         d_sum_dlp, base_seed ^ 0x51C0FFEEULL, step_idx, state.d_momentum.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
+  }
+
+  // 2. Optional GPU SMC importance reweighting & ESS-triggered systematic resampling:
+  double ess_ratio = 1.0;
+  bool resampled = false;
+  if ((scfg.smc_enabled || scfg.smc_adaptive_steps) && state.has_prev_log_psi) {
+    std::size_t n_pow2 = 1;
+    while (n_pow2 < batch_size) n_pow2 <<= 1;
+    DeviceArenaScope smc_scope(ctx.arena());
+    double* d_raw_log_w = ctx.arena().alloc<double>(batch_size);
+    std::uint8_t* d_valid = ctx.arena().alloc<std::uint8_t>(batch_size);
+    unsigned int* d_valid_cnt = ctx.arena().alloc_zero<unsigned int>(1, ctx.stream());
+    DevSortItem* d_sort = ctx.arena().alloc<DevSortItem>(n_pow2);
+    double* d_med = (scfg.smc_log_weight_clip > 0.0) ? ctx.arena().alloc_zero<double>(1, ctx.stream()) : nullptr;
+    double* d_unnorm_u = ctx.arena().alloc<double>(batch_size);
+    double* d_smc_stats = ctx.arena().alloc<double>(2);
+
+    const unsigned int p2_blocks = static_cast<unsigned int>((n_pow2 + kThreads - 1) / kThreads);
+    smc_prep_logw_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
+        batch_size, n_pow2, state.d_sign.data(), state.d_log_abs.data(),
+        state.d_log_psi_prev.data(), d_raw_log_w, d_valid, d_valid_cnt, d_sort);
+    FERMINET_CUDA_LAUNCH_CHECK();
+
+    if (scfg.smc_log_weight_clip > 0.0) {
+      run_device_bitonic_sort(ctx, d_sort, n_pow2);
+      smc_extract_median_kernel<<<1, 1, 0, ctx.stream()>>>(d_sort, d_valid_cnt, d_med);
+      FERMINET_CUDA_LAUNCH_CHECK();
+    }
+
+    smc_softmax_ess_kernel<<<1, kThreads, 0, ctx.stream()>>>(
+        batch_size, d_raw_log_w, d_valid, d_med, scfg.smc_log_weight_clip,
+        d_unnorm_u, d_smc_stats);
+    FERMINET_CUDA_LAUNCH_CHECK();
+
+    double* h_smc_stats = ctx.staging_ptr<double>(2);
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+        h_smc_stats, d_smc_stats, 2 * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
+    ctx.synchronize();
+    ess_ratio = h_smc_stats[0];
+
+    if (scfg.smc_enabled && ess_ratio < scfg.smc_ess_threshold) {
+      resampled = true;
+      core::PCG64 smc_rng = core::PCG64::for_walker(base_seed, step_idx * 4ULL + 1ULL, 0ULL);
+      const double u0 = smc_rng.uniform_01();
+
+      double* d_cdf = ctx.arena().alloc<double>(batch_size);
+      std::size_t* d_anc_idx = ctx.arena().alloc<std::size_t>(batch_size);
+      smc_build_cdf_kernel<<<1, kThreads, 0, ctx.stream()>>>(batch_size, d_unnorm_u, d_cdf);
+      FERMINET_CUDA_LAUNCH_CHECK();
+      smc_systematic_search_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
+          batch_size, d_cdf, u0, d_anc_idx);
+      FERMINET_CUDA_LAUNCH_CHECK();
+
+      T* d_R_old = ctx.arena().alloc<T>(batch_size * D);
+      T* d_sign_old = ctx.arena().alloc<T>(batch_size);
+      T* d_la_old = ctx.arena().alloc<T>(batch_size);
+      T* d_grad_old = state.grad_cache_valid ? ctx.arena().alloc<T>(batch_size * D) : nullptr;
+      double* d_lp_old = ctx.arena().alloc<double>(batch_size);
+
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+          d_R_old, d_walkers_b_x_d, batch_size * D * sizeof(T), cudaMemcpyDeviceToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+          d_sign_old, state.d_sign.data(), batch_size * sizeof(T), cudaMemcpyDeviceToDevice, ctx.stream()));
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+          d_la_old, state.d_log_abs.data(), batch_size * sizeof(T), cudaMemcpyDeviceToDevice, ctx.stream()));
+      if (state.grad_cache_valid) {
+        FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+            d_grad_old, state.d_grad_r.data(), batch_size * D * sizeof(T), cudaMemcpyDeviceToDevice, ctx.stream()));
+      }
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+          d_lp_old, d_lp_curr, batch_size * sizeof(double), cudaMemcpyDeviceToDevice, ctx.stream()));
+
+      smc_gather_resampled_kernel<T><<<w_blocks, kThreads, 0, ctx.stream()>>>(
+          batch_size, D, d_anc_idx, state.grad_cache_valid,
+          d_R_old, d_sign_old, d_la_old, d_grad_old, d_lp_old,
+          d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), state.d_grad_r.data(),
+          d_lp_curr);
+      FERMINET_CUDA_LAUNCH_CHECK();
+
+      if (use_ghmc) {
+        const std::size_t half_d = (D + 1) >> 1;
+        const unsigned int mom_blocks =
+            static_cast<unsigned int>((batch_size * half_d + kThreads - 1) / kThreads);
+        init_ghmc_momentum_kernel<<<mom_blocks, kThreads, 0, ctx.stream()>>>(
+            batch_size, static_cast<int>(D), base_seed ^ 0x5AC12345ULL, step_idx * 4ULL + 1ULL,
+            state.d_momentum.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
+        state.momentum_valid = true;
+      }
+    }
   }
 
   T* d_pos_before = nullptr;
@@ -2561,6 +2985,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             batch_size, impl_->ne, width, d_alpha_per_walker, std::max(scfg.blocks, 1), sub,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             base_seed, sub_tag, d_walkers_b_x_d, d_R_prop);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         const bool sig1_cached = can_reuse_sig1 && (sub > 0);
         const std::size_t smem_prop = sig1_cached ? 0ULL : smem_a;
@@ -2572,6 +2997,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             impl_->d_atom_coords.data(), impl_->d_atom_inv_z.data(),
             base_seed, sub_tag, d_walkers_b_x_d, d_R_prop, d_sig1);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
 
       log_psi_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop);
@@ -2586,6 +3012,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
           base_seed, sub_tag,
           d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
           d_R_prop, d_sign_prop, d_log_abs_prop, d_sig1, d_sig2_scr, d_counter_dst);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     state.grad_cache_valid = false;
     return total_sub;
@@ -2616,6 +3043,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     se_init_group_meta_kernel<<<static_cast<unsigned int>((meta_n + kThreads - 1) / kThreads),
                                 kThreads, 0, ctx.stream()>>>(
         batch_size, K_try, d_gw, d_gq, d_mg, d_gq_rev, d_mg_rev);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     T* d_y_cand = ctx.arena().alloc<T>(bk * 3);
     T* d_sign_cand = ctx.arena().alloc<T>(bk);
@@ -2660,6 +3088,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
           impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
           impl_->d_atom_coords.data(), impl_->d_atom_inv_z.data(),
           base_seed, sub_tag, d_walkers_b_x_d, d_ge, d_y_cand, d_sig_x, d_sig_y);
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       se_fn(ctx, batch_size, d_walkers_b_x_d, batch_size, bk,
             d_gw, d_ge, d_gq, d_mg, d_y_cand, d_sign_cand, d_log_abs_cand);
@@ -2671,6 +3100,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             base_seed, sub_tag,
             d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
             d_y_cand, d_sign_cand, d_log_abs_cand, d_sig_x, d_sig_y, d_counter_dst);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         se_mtm_select_and_propose_rev_kernel<T><<<w_blocks, kThreads, smem_a, ctx.stream()>>>(
             batch_size, impl_->ne, e, K_try, impl_->natoms, width, alpha, d_alpha_per_walker,
@@ -2681,6 +3111,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             base_seed, sub_tag,
             d_walkers_b_x_d, d_y_cand, d_sign_cand, d_log_abs_cand, d_sig_y,
             d_y_sel, d_sign_sel, d_log_abs_sel, d_log_num, d_sel_ok, d_x_star, d_sig_xstar);
+        FERMINET_CUDA_LAUNCH_CHECK();
 
         // Exact MTM reverse evaluation on UNMODIFIED `d_walkers_b_x_d` (100% Stage A cache hit!)
         se_fn(ctx, batch_size, d_walkers_b_x_d, batch_size, bkm1,
@@ -2693,6 +3124,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), d_lp_curr,
             d_sig_x, d_y_sel, d_sign_sel, d_log_abs_sel, d_log_num, d_sel_ok,
             d_x_star, d_sign_star, d_log_abs_star, d_sig_xstar, d_counter_dst);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
     state.grad_cache_valid = false;
@@ -2710,6 +3142,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
       if (use_ghmc && !state.momentum_valid) {
         init_ghmc_momentum_kernel<<<mom_blocks, kThreads, 0, ctx.stream()>>>(
             batch_size, static_cast<int>(D), base_seed, chain_tag, state.d_momentum.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
         state.momentum_valid = true;
       }
       return 0;
@@ -2739,6 +3172,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     if (use_ghmc && !state.momentum_valid) {
       init_ghmc_momentum_kernel<<<mom_blocks, kThreads, 0, ctx.stream()>>>(
           batch_size, static_cast<int>(D), base_seed, chain_tag, state.d_momentum.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       state.momentum_valid = true;
     }
 
@@ -2752,6 +3186,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
         impl_->d_atom_coords.data(), impl_->d_atom_inv_z.data(),
         d_walkers_b_x_d, state.d_sign.data(), state.d_log_abs.data(), state.d_grad_r.data(),
         d_lp_curr, d_state_ok, d_s1, d_sig1, d_ds1);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     for (int sub = 0; sub < total_sub; ++sub) {
       const std::uint8_t* d_mask =
@@ -2767,12 +3202,14 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             base_seed, sub_tag, d_walkers_b_x_d, d_sig1, d_ds1,
             use_ghmc ? state.d_momentum.data() : nullptr,
             d_R_prop, d_p_in, d_p_half, d_lq_fwd);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         propose_barker_substep_warp_kernel<T><<<warp_blocks, 128, 0, ctx.stream()>>>(
             batch_size, impl_->ne, d_mask,
             impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
             base_seed, sub_tag, d_walkers_b_x_d, d_sig1, d_ds1,
             d_R_prop, d_lq_fwd);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
 
       vg_fn(ctx, batch_size, d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop);
@@ -2793,6 +3230,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, d_p_in, d_p_half, d_lq_fwd,
             d_s2, d_sig2, d_ds2, d_p_out,
             d_counter_dst);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         accept_mala_substep_warp_kernel<T, true><<<warp_blocks, 128, smem_a, ctx.stream()>>>(
             batch_size, impl_->ne, impl_->natoms, width, alpha, d_alpha_per_walker,
@@ -2809,6 +3247,7 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
             d_R_prop, d_sign_prop, d_log_abs_prop, d_grad_prop, nullptr, nullptr, d_lq_fwd,
             d_s2, d_sig2, d_ds2, nullptr,
             d_counter_dst);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
     state.grad_cache_valid = true;
@@ -2817,46 +3256,78 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
   int primary_substeps = 0;
   int secondary_substeps = 0;
+  int steps_taken = 0;
+  const bool do_adapt_steps = scfg.smc_adaptive_steps;
   const double cur_width =
       (opts_.legacy_adapt_frequency > 0 && scfg.adapt_mode == vmc::AdaptMode::kLegacy)
           ? state.legacy_width
           : state.host.width;
 
   if (scfg.kernel == vmc::SamplerKernel::kSingleElectron && static_cast<bool>(se_fn)) {
+    const int n_sweeps = vmc::compute_adaptive_steps(
+        ess_ratio, resampled, scfg.steps, do_adapt_steps,
+        scfg.smc_min_steps, scfg.smc_max_steps, scfg.smc_ess_threshold, scfg.smc_high_ess_threshold);
     primary_substeps = run_single_electron_subchain(
-        scfg.steps, cur_width, eff_scale_, opts_.legacy_harmonic_scale, step_idx * 2ULL + 0ULL,
+        n_sweeps, cur_width, eff_scale_, opts_.legacy_harmonic_scale, step_idx * 4ULL + 2ULL,
         d_acc_counts + 0);
+    steps_taken = n_sweeps;
   } else if (scfg.kernel == vmc::SamplerKernel::kRwmh ||
              scfg.kernel == vmc::SamplerKernel::kMultiscaleRwmh ||
              scfg.kernel == vmc::SamplerKernel::kSingleElectron) {
+    const int n_steps = vmc::compute_adaptive_steps(
+        ess_ratio, resampled, scfg.steps, do_adapt_steps,
+        scfg.smc_min_steps, scfg.smc_max_steps, scfg.smc_ess_threshold, scfg.smc_high_ess_threshold);
     primary_substeps = run_rwmh_subchain(
-        scfg.steps, cur_width, eff_scale_, opts_.legacy_harmonic_scale, step_idx * 2ULL + 0ULL,
+        n_steps, cur_width, eff_scale_, opts_.legacy_harmonic_scale, step_idx * 4ULL + 2ULL,
         d_acc_counts + 0);
+    steps_taken = n_steps;
   } else if (scfg.kernel == vmc::SamplerKernel::kUnrMala ||
              scfg.kernel == vmc::SamplerKernel::kUnrGhmc) {
+    const int n_steps = vmc::compute_adaptive_steps(
+        ess_ratio, resampled, scfg.steps, do_adapt_steps,
+        scfg.smc_min_steps, scfg.smc_max_steps, scfg.smc_ess_threshold, scfg.smc_high_ess_threshold);
     primary_substeps = run_mala_subchain(
-        scfg.steps, cur_width, step_idx * 2ULL + 0ULL, d_acc_counts + 0);
+        n_steps, cur_width, step_idx * 4ULL + 2ULL, d_acc_counts + 0);
+    steps_taken = n_steps;
   } else if (scfg.kernel == vmc::SamplerKernel::kHybrid) {
+    int n_mala = scfg.hybrid_mala_steps;
+    int n_sec = scfg.hybrid_secondary_steps;
+    if (do_adapt_steps) {
+      const int base_tot = std::max(scfg.hybrid_mala_steps + scfg.hybrid_secondary_steps, 1);
+      const int tot_adapt = vmc::compute_adaptive_steps(
+          ess_ratio, resampled, base_tot, true, scfg.smc_min_steps, scfg.smc_max_steps,
+          scfg.smc_ess_threshold, scfg.smc_high_ess_threshold);
+      const double mala_frac = static_cast<double>(scfg.hybrid_mala_steps) / static_cast<double>(base_tot);
+      n_mala = std::clamp(static_cast<int>(std::llround(tot_adapt * mala_frac)), 0, tot_adapt);
+      n_sec = tot_adapt - n_mala;
+    }
     primary_substeps = run_mala_subchain(
-        scfg.hybrid_mala_steps, cur_width, step_idx * 2ULL + 0ULL, d_acc_counts + 0);
-    if (scfg.hybrid_secondary_steps > 0) {
+        n_mala, cur_width, step_idx * 4ULL + 2ULL, d_acc_counts + 0);
+    if (n_sec > 0) {
       if (scfg.hybrid_secondary_kernel == vmc::SamplerKernel::kSingleElectron &&
           static_cast<bool>(se_fn)) {
         secondary_substeps = run_single_electron_subchain(
-            scfg.hybrid_secondary_steps, state.host.secondary_width, eff_scale_, false,
-            step_idx * 2ULL + 1ULL, d_acc_counts + 1);
+            n_sec, state.host.secondary_width, eff_scale_, false,
+            step_idx * 4ULL + 3ULL, d_acc_counts + 1);
       } else if (log_psi_fn) {
         secondary_substeps = run_rwmh_subchain(
-            scfg.hybrid_secondary_steps, state.host.secondary_width, eff_scale_, false,
-            step_idx * 2ULL + 1ULL, d_acc_counts + 1);
+            n_sec, state.host.secondary_width, eff_scale_, false,
+            step_idx * 4ULL + 3ULL, d_acc_counts + 1);
       }
     }
+    steps_taken = n_mala + n_sec;
   }
 
-  if (use_ghmc) {
+  const bool keep_prev = (steps_taken == 0) && (!resampled) && state.has_prev_log_psi;
+  const bool update_prev_lp = (use_ghmc || scfg.smc_enabled || scfg.smc_adaptive_steps) && !keep_prev;
+  unsigned int* d_nonfinite_prev = update_prev_lp ? ctx.arena().alloc_zero<unsigned int>(1, ctx.stream()) : nullptr;
+  if (update_prev_lp) {
     save_log_psi_prev_from_lp_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
         batch_size, inv_alpha, d_alpha_per_walker, d_lp_curr, state.d_log_psi_prev.data());
-    state.has_prev_log_psi = true;
+    FERMINET_CUDA_LAUNCH_CHECK();
+    check_lp_all_finite_kernel<<<w_blocks, kThreads, 0, ctx.stream()>>>(
+        batch_size, d_lp_curr, d_nonfinite_prev);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   if (scfg.compute_diagnostics) {
@@ -2865,20 +3336,29 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
         impl_->pbc_enabled, impl_->d_lat.data(), impl_->d_inv_lat.data(),
         impl_->d_atom_coords.data(), impl_->d_atom_charges.data(),
         d_pos_before, d_walkers_b_x_d, d_lp_before, d_lp_curr, d_diag_stats);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
-  // Single end-of-sweep host synchronization (`16` + optional `96` bytes!)
-  std::uint8_t* h_stage = ctx.staging_ptr<std::uint8_t>(16 + 12 * sizeof(double));
+  // Single end-of-sweep host synchronization (`16` + `4` + optional `96` bytes!)
+  std::uint8_t* h_stage = ctx.staging_ptr<std::uint8_t>(24 + 12 * sizeof(double));
   auto* h_acc = reinterpret_cast<std::uint64_t*>(h_stage);
-  auto* h_diag = reinterpret_cast<double*>(h_stage + 16);
+  auto* h_nonfinite_prev = reinterpret_cast<unsigned int*>(h_stage + 16);
+  auto* h_diag = reinterpret_cast<double*>(h_stage + 24);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(
       h_acc, d_acc_counts, 2 * sizeof(std::uint64_t), cudaMemcpyDeviceToHost, ctx.stream()));
+  if (update_prev_lp) {
+    FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+        h_nonfinite_prev, d_nonfinite_prev, sizeof(unsigned int), cudaMemcpyDeviceToHost, ctx.stream()));
+  }
 
   if (scfg.compute_diagnostics) {
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(
         h_diag, d_diag_stats, 12 * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   }
   ctx.synchronize();
+  if (update_prev_lp) {
+    state.has_prev_log_psi = (*h_nonfinite_prev == 0u);
+  }
 
   const double pmove_pri =
       (primary_substeps > 0)
@@ -2912,7 +3392,10 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
     state.legacy_width = state.host.width;
   }
 
-  state.host.pmove_ema = 0.9 * state.host.pmove_ema + 0.1 * pmove_pri;
+  if (steps_taken > 0) {
+    state.host.pmove_ema = 0.9 * state.host.pmove_ema + 0.1 * pmove_pri;
+  }
+  state.host.ess_ema = 0.9 * state.host.ess_ema + 0.1 * ess_ratio;
 
   diag.pmove = (primary_substeps + secondary_substeps > 0)
                    ? (static_cast<double>(h_acc[0] + h_acc[1]) /
@@ -2920,12 +3403,9 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
                        static_cast<double>(batch_size)))
                    : 0.0;
   diag.width = state.host.width;
-  diag.ess_ratio = 1.0;
-  diag.smc_resampled = 0.0;
-  diag.steps_taken = static_cast<double>(
-      (scfg.kernel == vmc::SamplerKernel::kHybrid)
-          ? (scfg.hybrid_mala_steps + scfg.hybrid_secondary_steps)
-          : scfg.steps);
+  diag.ess_ratio = ess_ratio;
+  diag.smc_resampled = resampled ? 1.0 : 0.0;
+  diag.steps_taken = static_cast<double>(steps_taken);
 
   if (scfg.compute_diagnostics) {
     const double tot_sq = h_diag[0];
@@ -2964,13 +3444,6 @@ vmc::SamplerDiagnostics GpuSampler<T>::step(CudaContext& ctx,
 
 namespace {
 
-struct alignas(16) DevSortItem {
-  double val;
-  double w;
-};
-
-constexpr std::size_t kBitonicSmemTile = 2048;
-
 template <typename T>
 __global__ void loss_prepare_weights_and_sort_items_kernel(std::size_t B,
                                                            std::size_t N_pow2,
@@ -3000,103 +3473,6 @@ __global__ void loss_prepare_weights_and_sort_items_kernel(std::size_t B,
   const double w_warp = warp_sum_f64_smp(w_val);
   if ((threadIdx.x & 31) == 0 && w_warp > 0.0) {
     atomicAdd(w_sum_out, w_warp);
-  }
-}
-
-// Shared-memory bitonic sort for stages `k = 2 .. len` (`len = min(N_pow2, 2048)`).
-// Sorts `B <= 2048` completely in ONE launch (32 KB SMEM), or prepares alternating 2048-blocks for `B > 2048`!
-__global__ void bitonic_sort_block_init_kernel(DevSortItem* data, unsigned int len) {
-  __shared__ DevSortItem s[kBitonicSmemTile];
-  const unsigned int tid = threadIdx.x;
-  const unsigned int half = len >> 1;
-  const std::size_t base = static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(len);
-
-  s[tid] = data[base + tid];
-  s[tid + half] = data[base + tid + half];
-  __syncthreads();
-
-  for (unsigned int k = 2u; k <= len; k <<= 1) {
-    for (unsigned int j = k >> 1; j > 0u; j >>= 1) {
-      const unsigned int low_mask = j - 1u;
-      const unsigned int lo = ((tid & ~low_mask) << 1) | (tid & low_mask);
-      const unsigned int hi = lo | j;
-      const bool ascending = (((base + lo) & static_cast<std::size_t>(k)) == 0);
-      const DevSortItem a = s[lo];
-      const DevSortItem b = s[hi];
-      if (ascending ? (b.val < a.val) : (a.val < b.val)) {
-        s[lo] = b;
-        s[hi] = a;
-      }
-      __syncthreads();
-    }
-  }
-
-  data[base + tid] = s[tid];
-  data[base + tid + half] = s[tid + half];
-}
-
-// Shared-memory bitonic merge for `j = 1024 .. 1` within each 2048-element block for stage `k >= 4096`.
-__global__ void bitonic_merge_block_kernel(DevSortItem* data, std::size_t k) {
-  __shared__ DevSortItem s[kBitonicSmemTile];
-  const unsigned int tid = threadIdx.x;
-  constexpr unsigned int half = static_cast<unsigned int>(kBitonicSmemTile >> 1);
-  const std::size_t base = static_cast<std::size_t>(blockIdx.x) * kBitonicSmemTile;
-  const bool ascending = ((base & k) == 0);
-
-  s[tid] = data[base + tid];
-  s[tid + half] = data[base + tid + half];
-  __syncthreads();
-
-  for (unsigned int j = half; j > 0u; j >>= 1) {
-    const unsigned int low_mask = j - 1u;
-    const unsigned int lo = ((tid & ~low_mask) << 1) | (tid & low_mask);
-    const unsigned int hi = lo | j;
-    const DevSortItem a = s[lo];
-    const DevSortItem b = s[hi];
-    if (ascending ? (b.val < a.val) : (a.val < b.val)) {
-      s[lo] = b;
-      s[hi] = a;
-    }
-    __syncthreads();
-  }
-
-  data[base + tid] = s[tid];
-  data[base + tid + half] = s[tid + half];
-}
-
-__global__ void bitonic_sort_step_kernel(DevSortItem* data, std::size_t N_pow2, std::size_t j, std::size_t k) {
-  const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= (N_pow2 >> 1)) return;
-  const std::size_t low_mask = j - 1;
-  const std::size_t lo = ((tid & ~low_mask) << 1) | (tid & low_mask);
-  const std::size_t hi = lo | j;
-  const bool ascending = ((lo & k) == 0);
-  const DevSortItem a = data[lo];
-  const DevSortItem b = data[hi];
-  if (ascending ? (b.val < a.val) : (a.val < b.val)) {
-    data[lo] = b;
-    data[hi] = a;
-  }
-}
-
-void run_device_bitonic_sort(CudaContext& ctx, DevSortItem* d_buf, std::size_t N_pow2) {
-  if (N_pow2 <= 1) return;
-  const std::size_t len = std::min(N_pow2, kBitonicSmemTile);
-  const unsigned int tile_threads = static_cast<unsigned int>(len >> 1);
-  const unsigned int tile_blocks = static_cast<unsigned int>(N_pow2 / len);
-  bitonic_sort_block_init_kernel<<<tile_blocks, tile_threads, 0, ctx.stream()>>>(
-      d_buf, static_cast<unsigned int>(len));
-
-  if (N_pow2 <= kBitonicSmemTile) return;
-
-  constexpr unsigned int kStepThreads = 256;
-  const unsigned int step_blocks =
-      static_cast<unsigned int>(((N_pow2 >> 1) + kStepThreads - 1) / kStepThreads);
-  for (std::size_t k = kBitonicSmemTile << 1; k <= N_pow2; k <<= 1) {
-    for (std::size_t j = k >> 1; j >= kBitonicSmemTile; j >>= 1) {
-      bitonic_sort_step_kernel<<<step_blocks, kStepThreads, 0, ctx.stream()>>>(d_buf, N_pow2, j, k);
-    }
-    bitonic_merge_block_kernel<<<tile_blocks, tile_threads, 0, ctx.stream()>>>(d_buf, k);
   }
 }
 
@@ -3364,6 +3740,7 @@ GpuLossStats GpuLossClipper<T>::clip_and_weight(CudaContext& ctx,
 
   loss_prepare_weights_and_sort_items_kernel<T><<<p2_blocks, kThreads, 0, ctx.stream()>>>(
       batch_size, n_pow2, d_E_L, d_smc_weights, d_e_f64, d_w_norm, d_w_sum, d_sort);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (cfg_.clip_local_energy > 0.0 && cfg_.clip_from_median) {
     run_device_bitonic_sort(ctx, d_sort, n_pow2);
@@ -3371,14 +3748,17 @@ GpuLossStats GpuLossClipper<T>::clip_and_weight(CudaContext& ctx,
 
   normalize_weights_and_mean_kernel<<<b_blocks, kThreads, 0, ctx.stream()>>>(
       batch_size, d_e_f64, d_w_norm, d_w_sum, d_mean);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   compute_clip_center_kernel<<<1, kThreads, 0, ctx.stream()>>>(
       batch_size, cfg_.clip_from_median, d_smc_weights != nullptr,
       d_w_sum, d_mean, d_sort, d_clip_center);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   compute_clip_center_and_tv_kernel<<<p2_blocks, kThreads, 0, ctx.stream()>>>(
       batch_size, n_pow2, d_e_f64, d_w_norm, d_mean, d_clip_center,
       d_var, d_tv, d_abs_sort);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (cfg_.clip_local_energy > 0.0 && cfg_.use_p95_cap && d_abs_sort != nullptr) {
     run_device_bitonic_sort(ctx, d_abs_sort, n_pow2);
@@ -3388,11 +3768,13 @@ GpuLossStats GpuLossClipper<T>::clip_and_weight(CudaContext& ctx,
       batch_size, cfg_.clip_local_energy, cfg_.use_p95_cap,
       d_e_f64, d_w_norm, d_clip_center, d_tv, d_abs_sort,
       d_e_clip_f64, d_clipped_mean);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   finalize_loss_weights_kernel<T><<<b_blocks, kThreads, 0, ctx.stream()>>>(
       batch_size, cfg_.center_at_clipped_energy, d_e_clip_f64, d_w_norm,
       d_mean, d_var, d_clipped_mean,
       d_grad_weights_out, d_spring_eps_bar_out, d_E_clipped_out, d_stats6);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   double* h_stats = ctx.staging_ptr<double>(6);
   FERMINET_CUDA_CHECK(cudaMemcpyAsync(

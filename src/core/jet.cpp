@@ -257,7 +257,7 @@ void mean_tokens_jet(ConstJetView in,
   }
 }
 
-void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) noexcept {
+void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) {
   assert(vec3_in.coord_dim() == norm_out.coord_dim());
   assert(vec3_in.channels() == 3);
   assert(norm_out.num_tokens() == vec3_in.num_tokens() && norm_out.channels() == 1);
@@ -271,8 +271,17 @@ void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) noexcept {
   double* r_val = norm_out.val_ptr();
   double* r_lap = norm_out.lap_ptr();
 
-  std::vector<double> inv_r(T, 0.0);
-  std::vector<double> acc_num(T, 0.0);
+  constexpr std::size_t kSmallBuf = 256;
+  std::array<double, kSmallBuf> stack_inv_r{};
+  std::array<double, kSmallBuf> stack_acc_num{};
+  std::vector<double> heap_buf;
+  double* inv_r = stack_inv_r.data();
+  double* acc_num = stack_acc_num.data();
+  if (T > kSmallBuf) {
+    heap_buf.assign(2 * T, 0.0);
+    inv_r = heap_buf.data();
+    acc_num = heap_buf.data() + T;
+  }
 
   for (std::size_t t = 0; t < T; ++t) {
     const double ux = u_val[3 * t + 0];
@@ -558,7 +567,7 @@ void layernorm_jet(ConstJetView in,
                    const double* gamma,
                    const double* beta,
                    double eps,
-                   JetView<double> out) noexcept {
+                   JetView<double> out) {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.num_tokens() == out.num_tokens() && in.channels() == out.channels());
   const std::size_t D = in.coord_dim();
@@ -567,10 +576,18 @@ void layernorm_jet(ConstJetView in,
   if (T == 0 || C == 0) return;
 
   const double inv_c = 1.0 / static_cast<double>(C);
-  std::vector<double> u(C);
-  std::vector<double> lap_u(C);
-  std::vector<double> gn2_u(C);
-  std::vector<double> cross_ds_du(C);
+  constexpr std::size_t kSmallBuf = 256;
+  std::array<double, kSmallBuf * 4> stack_buf{};
+  std::vector<double> heap_buf;
+  double* buf = stack_buf.data();
+  if (C > kSmallBuf) {
+    heap_buf.resize(4 * C);
+    buf = heap_buf.data();
+  }
+  double* u = buf;
+  double* lap_u = buf + C;
+  double* gn2_u = buf + 2 * C;
+  double* cross_ds_du = buf + 3 * C;
 
   for (std::size_t t = 0; t < T; ++t) {
     const double* x = in.val_matrix().row_ptr(t);
@@ -648,7 +665,7 @@ void layernorm_jet(ConstJetView in,
 void rmsnorm_jet(ConstJetView in,
                  const double* gamma,
                  double eps,
-                 JetView<double> out) noexcept {
+                 JetView<double> out) {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.num_tokens() == out.num_tokens() && in.channels() == out.channels());
   const std::size_t D = in.coord_dim();
@@ -657,10 +674,18 @@ void rmsnorm_jet(ConstJetView in,
   if (T == 0 || C == 0) return;
 
   const double inv_c = 1.0 / static_cast<double>(C);
-  std::vector<double> u(C);
-  std::vector<double> lap_u(C);
-  std::vector<double> gn2_u(C);
-  std::vector<double> cross_ds_du(C);
+  constexpr std::size_t kSmallBuf = 256;
+  std::array<double, kSmallBuf * 4> stack_buf{};
+  std::vector<double> heap_buf;
+  double* buf = stack_buf.data();
+  if (C > kSmallBuf) {
+    heap_buf.resize(4 * C);
+    buf = heap_buf.data();
+  }
+  double* u = buf;
+  double* lap_u = buf + C;
+  double* gn2_u = buf + 2 * C;
+  double* cross_ds_du = buf + 3 * C;
 
   for (std::size_t t = 0; t < T; ++t) {
     const double* x = in.val_matrix().row_ptr(t);
@@ -720,7 +745,7 @@ void rmsnorm_jet(ConstJetView in,
   }
 }
 
-void softmax_jet(ConstJetView in, JetView<double> out) noexcept {
+void softmax_jet(ConstJetView in, JetView<double> out) {
   assert(in.coord_dim() == out.coord_dim());
   assert(in.num_tokens() == out.num_tokens() && in.channels() == out.channels());
   const std::size_t D = in.coord_dim();
@@ -728,8 +753,16 @@ void softmax_jet(ConstJetView in, JetView<double> out) noexcept {
   const std::size_t K = in.channels();
   if (T == 0 || K == 0) return;
 
-  std::vector<double> p(K);
-  std::vector<double> q(K);
+  constexpr std::size_t kSmallBuf = 256;
+  std::array<double, kSmallBuf * 2> stack_buf{};
+  std::vector<double> heap_buf;
+  double* buf = stack_buf.data();
+  if (K > kSmallBuf) {
+    heap_buf.resize(2 * K);
+    buf = heap_buf.data();
+  }
+  double* p = buf;
+  double* q = buf + K;
 
   for (std::size_t t = 0; t < T; ++t) {
     const double* s_val = in.val_matrix().row_ptr(t);

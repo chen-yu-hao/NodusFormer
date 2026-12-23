@@ -933,6 +933,7 @@ void transpose_attention_planes(CudaContext& ctx, const T* src, T* dst, std::siz
     const auto tiles = (rows * packed_width + 255) / 256;
     transpose_head_tiles<Pack, Merge, WideGrad><<<batch * heads * tiles, 256, 0, ctx.stream()>>>(
         packed_src, packed_dst, heads, packed_width, rows, tiles, combined_stride / elements_per_pack, token_heads);
+    FERMINET_CUDA_LAUNCH_CHECK();
   };
   if (width % (sizeof(uint4) / sizeof(T)) == 0 &&
       reinterpret_cast<std::uintptr_t>(src) % alignof(uint4) == 0 &&
@@ -1541,6 +1542,7 @@ void large_slater_derivatives(CudaContext& ctx, ConstDeviceJetView<T> matrices, 
       if constexpr (std::is_same_v<T, float>) {
         pack_slater_derivatives<<<static_cast<unsigned int>((count * stride + 255) / 256), 256, 0,
                                   ctx.stream()>>>(slice, first, planes, packed);
+        FERMINET_CUDA_LAUNCH_CHECK();
         grad = packed;
         ld_batch = stride;
       } else {
@@ -1553,9 +1555,11 @@ void large_slater_derivatives(CudaContext& ctx, ConstDeviceJetView<T> matrices, 
       slater_derivative_traces<<<static_cast<unsigned int>(count * planes), 128, 0, ctx.stream()>>>(
           products, signs + start, n, first, planes, dims,
           gradients ? gradients + start * dims : nullptr, squares);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     slater_laplacian_trace<<<static_cast<unsigned int>(count), 32, 0, ctx.stream()>>>(
         slice, inverse_t + start * nn, squares, signs + start, lap + start);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1861,6 +1865,7 @@ void cuda_rng_uniform(CudaContext& ctx,
   const std::size_t pairs = (n + 1) / 2;
   const unsigned int blocks = static_cast<unsigned int>((pairs + 255) / 256);
   rng_uniform_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(d_out, n, seed, step, subsequence);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1877,6 +1882,7 @@ void cuda_rng_normal(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((pairs + 255) / 256);
   rng_normal_kernel<T>
       <<<blocks, 256, 0, ctx.stream()>>>(d_out, n, seed, step, subsequence, mean, stddev);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1890,6 +1896,7 @@ void cuda_seed_coordinates_jet(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
   seed_coordinates_jet_kernel<T>
       <<<blocks, 256, 0, ctx.stream()>>>(d_positions_b_x_d, d_metric_chol_LT_b_x_ne_x_9, out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1910,6 +1917,7 @@ void cuda_add_jet(CudaContext& ctx,
   const std::size_t n = a.total_size();
   add_vec_kernel<T><<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(
       a.data(), b.data(), out.data(), n);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1929,6 +1937,7 @@ void cuda_add_bias_jet(CudaContext& ctx, const T* d_bias, DeviceJetView<T> x) {
   const std::size_t total = x.batch_size() * x.flat_dim();
   add_bias_jet_kernel<T>
       <<<static_cast<unsigned int>((total + 255) / 256), 256, 0, ctx.stream()>>>(d_bias, x);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1956,6 +1965,7 @@ void cuda_linear_jet(CudaContext& ctx,
       copy_or_accum_2d_kernel<float>
           <<<static_cast<unsigned int>((tot_w + 255) / 256), 256, 0, ctx.stream()>>>(
               W.data(), W.ld(), w_tmp_ptr, w_ld, W.rows(), W.cols(), false);
+      FERMINET_CUDA_LAUNCH_CHECK();
       blas::gemm<float>(ctx, in_mat, ConstDeviceMatrixView<float>(w_tmp_ptr, W.rows(), W.cols(), w_ld),
                         out_mat, 1.0f, 0.0f);
       if (d_bias != nullptr) {
@@ -1999,6 +2009,7 @@ void cuda_linear_jet_strided_walkers(CudaContext& ctx,
       copy_or_accum_2d_kernel<float>
           <<<static_cast<unsigned int>((tot_w + 255) / 256), 256, 0, ctx.stream()>>>(
               W.data(), W.ld(), w_tmp_ptr, w_ld, cin, cout, false);
+      FERMINET_CUDA_LAUNCH_CHECK();
       blas::gemm_strided_batched<float>(ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans,
                                         rows_per_walker, cout, cin, 1.0f, in.data(), cin, stride_in,
                                         w_tmp_ptr, w_ld, 0LL, 0.0f, out.data(), cout, stride_out,
@@ -2077,6 +2088,7 @@ void matmul_jet_impl(CudaContext& ctx, ConstDeviceJetView<T> A, ConstDeviceJetVi
         auto c = ctx.arena().alloc<float*>(B_eff);
         set_attention_operands<<<(B_eff + 127) / 128, 128, 0, ctx.stream()>>>(
             x, y, out, stride, heads, a, b, c, B_eff);
+        FERMINET_CUDA_LAUNCH_CHECK();
         // Row-major C = X op(Y) is column-major C^T = op(Y)^T X^T.
         FERMINET_CUBLAS_CHECK(cublasSgemmBatched(ctx.cublas(),
             op == blas::Transpose::kTrans ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N,
@@ -2108,6 +2120,7 @@ void matmul_jet_impl(CudaContext& ctx, ConstDeviceJetView<T> A, ConstDeviceJetVi
     add_transposed_grad_kernel<T>
         <<<static_cast<unsigned int>((total_cgrad + 255) / 256), 256, 0, ctx.stream()>>>(
             d_tmp, B_eff, D, M, N, C);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     // Permute B_grad [B_eff, D, K, N] -> [B_eff, K, D*N], multiply A_val[M, K] * B_perm[K, D*N]
     T* d_bperm = ctx.arena().alloc<T>(B_eff * K * D * N);
@@ -2118,6 +2131,7 @@ void matmul_jet_impl(CudaContext& ctx, ConstDeviceJetView<T> A, ConstDeviceJetVi
     add_bmdn_to_cgrad_kernel<T>
         <<<static_cast<unsigned int>((total_cgrad + 255) / 256), 256, 0, ctx.stream()>>>(
             d_tmp, B_eff, D, M, N, C);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   // 5. Laplacian Cross-Gradient: C_lap += 2 * alpha * sum_d A_grad[d] * op(B_grad[d]) in 1 GEMM!
@@ -2197,6 +2211,7 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
         copy_or_accum_2d_kernel<float>
             <<<static_cast<unsigned int>((Cin * Cin + 255) / 256), 256, 0, ctx.stream()>>>(
                 a_tmp, a_ld, A_ww.data(), A_ww.ld(), Cin, Cin, true);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         blas::gemm<T>(ctx, X_bt_x_cin, X_bt_x_cin, A_ww, inv_bt, T(1), blas::Transpose::kTrans,
                       blas::Transpose::kNoTrans);
@@ -2212,6 +2227,7 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
       kfac_bias_border_scatter_kernel<T>
           <<<static_cast<unsigned int>((Cin + 256) / 256), 256, 0, ctx.stream()>>>(
               d_col_mean, Cin, kfac_A, kfac_scale);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
   if (!kfac_G.empty()) {
@@ -2232,6 +2248,7 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
         copy_or_accum_2d_kernel<float>
             <<<static_cast<unsigned int>((Cout * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
                 g_tmp, g_ld, kfac_G.data(), kfac_G.ld(), Cout, Cout, true);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else if (Cout >= 1024 && kfac_G.rows() == Cout && kfac_G.cols() == Cout) {
         blas::syrk<T>(ctx, blas::Transpose::kTrans, Cout, BT, two_inv_bt, dY_bt_x_cout.data(),
                       dY_bt_x_cout.ld(), T(1), kfac_G.data(), kfac_G.ld());
@@ -2266,6 +2283,7 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
       scatter_spring_b_kernel<T>
           <<<static_cast<unsigned int>((tot_b + 255) / 256), 256, 0, ctx.stream()>>>(
               dY_bt_x_cout, batch_walkers, num_tokens, spring_dO, spring_b_offset);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -2281,10 +2299,12 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
                         static_cast<unsigned int>(batch_walkers));
         scale_contiguous_walkers_kernel<T><<<grid, 256, 0, ctx.stream()>>>(
             dY_bt_x_cout.data(), d_walker_weights, width, d_dy_w);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         scale_walker_rows_kernel<T>
             <<<static_cast<unsigned int>((BT * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
                 dY_bt_x_cout, d_walker_weights, batch_walkers, num_tokens, d_dy_w);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       dY_param = ConstDeviceMatrixView<T>(d_dy_w, BT, Cout, Cout);
     }
@@ -2301,6 +2321,7 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
           copy_or_accum_2d_kernel<float>
               <<<static_cast<unsigned int>((Cin * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
                   dw_tmp, dw_ld, dW.data(), dW.ld(), Cin, Cout, accumulate_params);
+          FERMINET_CUDA_LAUNCH_CHECK();
         } else {
           blas::gemm<T>(ctx, X_bt_x_cin, dY_param, dW, T(1), accumulate_params ? T(1) : T(0),
                         blas::Transpose::kTrans, blas::Transpose::kNoTrans);
@@ -2327,6 +2348,7 @@ void cuda_linear_vjp_batched(CudaContext& ctx,
         copy_or_accum_2d_kernel<float>
             <<<static_cast<unsigned int>((Cin * Cout + 255) / 256), 256, 0, ctx.stream()>>>(
                 W.data(), W.ld(), w_tmp, w_ld, Cin, Cout, false);
+        FERMINET_CUDA_LAUNCH_CHECK();
         blas::gemm<float>(ctx, dY_bt_x_cout, ConstDeviceMatrixView<float>(w_tmp, Cin, Cout, w_ld),
                           dX_bt_x_cin, 1.0f, accumulate_dx ? 1.0f : 0.0f, blas::Transpose::kNoTrans,
                           blas::Transpose::kTrans);
@@ -2353,6 +2375,7 @@ static void launch_unary_jet(CudaContext& ctx, ConstDeviceJetView<T> in, DeviceJ
   const dim3 blocks(static_cast<unsigned int>((in.flat_dim() + 255) / 256),
                     static_cast<unsigned int>(in.batch_size()));
   unary_jet_kernel<T, Op><<<blocks, 256, 0, ctx.stream()>>>(in, out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T, UnaryOpKind Op>
@@ -2362,6 +2385,7 @@ static void launch_unary_vjp(CudaContext& ctx, const T* d_x, const T* d_dy, T* d
   unary_vjp_kernel<T, Op>
       <<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(d_x, d_dy, d_dx, n,
                                                                              accum);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2380,6 +2404,7 @@ void cuda_tanh_vjp_from_output(CudaContext& ctx, const T* d_y, const T* d_dy, T*
   tanh_vjp_from_output_kernel<T>
       <<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(d_y, d_dy, d_dx, n,
                                                                              accumulate_dx);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2434,6 +2459,7 @@ void cuda_mul_jet(CudaContext& ctx,
   const dim3 blocks(static_cast<unsigned int>((a.flat_dim() + 255) / 256),
                     static_cast<unsigned int>(a.batch_size()));
   mul_jet_kernel<T><<<blocks, 256, 0, ctx.stream()>>>(a, b, out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2448,6 +2474,7 @@ void cuda_mul_vjp(CudaContext& ctx,
   if (n == 0) return;
   mul_vjp_kernel<T><<<static_cast<unsigned int>((n + 255) / 256), 256, 0, ctx.stream()>>>(
       d_a, d_b, d_dout, d_da, d_db, n, accumulate);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // -----------------------------------------------------------------------------
@@ -2468,8 +2495,10 @@ void cuda_layernorm_jet(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((warps * 32 + 127) / 128);
   if (in.channels() <= 512) {
     layernorm_jet_warp_kernel<T, 16><<<blocks, 128, 0, ctx.stream()>>>(in, d_gamma, d_beta, eps, out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (in.channels() <= 2048) {
     layernorm_jet_warp_kernel<T, 64><<<blocks, 128, 0, ctx.stream()>>>(in, d_gamma, d_beta, eps, out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     throw std::invalid_argument("cuda_layernorm_jet: channel width > 2048 unsupported");
   }
@@ -2495,6 +2524,7 @@ void cuda_layernorm_vjp(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((rows * 32 + 127) / 128);
   layernorm_vjp_warp_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(
       X_rows_x_c, d_gamma, eps, dY_rows_x_c, dX_rows_x_c, d_dy_xh, accumulate_dx);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (d_dgamma != nullptr) {
     blas::gemv<T>(ctx, blas::Transpose::kTrans, rows, C, T(1), d_dy_xh, C, ctx.ones_ptr<T>(rows),
@@ -2520,8 +2550,10 @@ void cuda_rmsnorm_jet(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((warps * 32 + 127) / 128);
   if (in.channels() <= 512) {
     rmsnorm_jet_warp_kernel<T, 16><<<blocks, 128, 0, ctx.stream()>>>(in, d_gamma, eps, out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (in.channels() <= 2048) {
     rmsnorm_jet_warp_kernel<T, 64><<<blocks, 128, 0, ctx.stream()>>>(in, d_gamma, eps, out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     throw std::invalid_argument("cuda_rmsnorm_jet: channel width > 2048 unsupported");
   }
@@ -2546,6 +2578,7 @@ void cuda_rmsnorm_vjp(CudaContext& ctx,
   const unsigned int blocks = static_cast<unsigned int>((rows * 32 + 127) / 128);
   rmsnorm_vjp_warp_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(
       X_rows_x_c, d_gamma, eps, dY_rows_x_c, dX_rows_x_c, d_dy_xh, accumulate_dx);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (d_dgamma != nullptr) {
     blas::gemv<T>(ctx, blas::Transpose::kTrans, rows, C, T(1), d_dy_xh, C, ctx.ones_ptr<T>(rows),
@@ -2562,8 +2595,10 @@ void cuda_softmax_jet(CudaContext& ctx, ConstDeviceJetView<T> in, DeviceJetView<
   const unsigned int blocks = static_cast<unsigned int>((warps * 32 + 127) / 128);
   if (in.channels() <= 512) {
     softmax_jet_warp_kernel<T, 16><<<blocks, 128, 0, ctx.stream()>>>(in, out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (in.channels() <= 2048) {
     softmax_jet_warp_kernel<T, 64><<<blocks, 128, 0, ctx.stream()>>>(in, out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     throw std::invalid_argument("cuda_softmax_jet: channel width > 2048 unsupported");
   }
@@ -2583,8 +2618,10 @@ void cuda_softmax_vjp(CudaContext& ctx,
   DeviceMatrixView<T> P = make_device_arena_matrix<T>(ctx.arena(), rows, K);
   const unsigned int blocks = static_cast<unsigned int>((rows * 32 + 127) / 128);
   softmax_fwd_warp_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(S_rows_x_k, P);
+  FERMINET_CUDA_LAUNCH_CHECK();
   softmax_vjp_from_probs_warp_kernel<T>
       <<<blocks, 128, 0, ctx.stream()>>>(P, dP_rows_x_k, dS_rows_x_k, accumulate_ds);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2728,12 +2765,15 @@ void cuda_attention_vjp(CudaContext& ctx,
   split_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_q + 255) / 256), 256, 0, ctx.stream()>>>(
           Q.data(), Qh, B, 1, t_q, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
   split_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_kv + 255) / 256), 256, 0, ctx.stream()>>>(
           K.data(), Kh, B, 1, t_kv, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
   split_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_kv + 255) / 256), 256, 0, ctx.stream()>>>(
           V.data(), Vh, B, 1, t_kv, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   const T scale = static_cast<T>(1.0 / std::sqrt(static_cast<double>(head_dim)));
   T* Sh = ctx.arena().alloc<T>(B_eff * t_q * t_kv);
@@ -2750,6 +2790,7 @@ void cuda_attention_vjp(CudaContext& ctx,
   const unsigned int s_blocks = static_cast<unsigned int>((s_rows * 32 + 127) / 128);
   softmax_fwd_warp_kernel<T><<<s_blocks, 128, 0, ctx.stream()>>>(
       ConstDeviceMatrixView<T>(Sh, s_rows, t_kv), DeviceMatrixView<T>(Ph, s_rows, t_kv));
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   blas::gemm_strided_batched<T>(
       ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, t_q, head_dim, t_kv, T(1), Ph,
@@ -2761,6 +2802,7 @@ void cuda_attention_vjp(CudaContext& ctx,
   merge_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_q + 255) / 256), 256, 0, ctx.stream()>>>(
           Ah, attn_concat.data(), B, 1, t_q, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // 1. VJP through W_out:
   DeviceMatrixView<T> dAttn = make_device_arena_matrix<T>(ctx.arena(), B * t_q, qkv_dim);
@@ -2771,6 +2813,7 @@ void cuda_attention_vjp(CudaContext& ctx,
   split_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_q + 255) / 256), 256, 0, ctx.stream()>>>(
           dAttn.data(), dAh, B, 1, t_q, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // 2. VJP through Ah = Ph * Vh -> dPh, dVh:
   T* dPh = ctx.arena().alloc<T>(B_eff * t_q * t_kv);
@@ -2792,6 +2835,7 @@ void cuda_attention_vjp(CudaContext& ctx,
   softmax_vjp_from_probs_warp_kernel<T><<<s_blocks, 128, 0, ctx.stream()>>>(
       ConstDeviceMatrixView<T>(Ph, s_rows, t_kv), ConstDeviceMatrixView<T>(dPh, s_rows, t_kv),
       DeviceMatrixView<T>(dSh, s_rows, t_kv), false);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   blas::gemm_strided_batched<T>(
       ctx, blas::Transpose::kNoTrans, blas::Transpose::kNoTrans, t_q, head_dim, t_kv, scale, dSh,
@@ -2811,12 +2855,15 @@ void cuda_attention_vjp(CudaContext& ctx,
   merge_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_q + 255) / 256), 256, 0, ctx.stream()>>>(
           dQh, dQ.data(), B, 1, t_q, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
   merge_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_kv + 255) / 256), 256, 0, ctx.stream()>>>(
           dKh, dK.data(), B, 1, t_kv, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
   merge_jet_heads_kernel<T>
       <<<static_cast<unsigned int>((tot_kv + 255) / 256), 256, 0, ctx.stream()>>>(
           dVh, dV.data(), B, 1, t_kv, num_heads, head_dim);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   // Zero d_query/d_key/d_value if `!accumulate_dx`, then accumulate (`+=`) all 3 safely!
   if (!accumulate_dx) {
@@ -2868,14 +2915,17 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
       const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
       slater_lu_only_fp64_kernel<T, 8, 4>
           <<<blocks, 128, 0, ctx.stream()>>>(A_mats, n_int, d_signs_out, d_logabs_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else if (N <= 16) {
       const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
       slater_lu_only_fp64_kernel<T, 16, 4>
           <<<blocks, 128, 0, ctx.stream()>>>(A_mats, n_int, d_signs_out, d_logabs_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       const unsigned int blocks = static_cast<unsigned int>((M_mats + 1) / 2);
       slater_lu_only_fp64_kernel<T, 32, 2>
           <<<blocks, 64, 0, ctx.stream()>>>(A_mats, n_int, d_signs_out, d_logabs_out);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -2884,14 +2934,17 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
     const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
     slater_per_matrix_fp64_kernel<T, 8, 4><<<blocks, 128, 0, ctx.stream()>>>(
         A_mats, n_int, d_signs_out, d_logabs_out, d_grads_out, d_laps_out, d_A_inv_T_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (N <= 16) {
     const unsigned int blocks = static_cast<unsigned int>((M_mats + 3) / 4);
     slater_per_matrix_fp64_kernel<T, 16, 4><<<blocks, 128, 0, ctx.stream()>>>(
         A_mats, n_int, d_signs_out, d_logabs_out, d_grads_out, d_laps_out, d_A_inv_T_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else if (N <= 32) {
     const unsigned int blocks = static_cast<unsigned int>(M_mats);
     slater_per_matrix_fp64_kernel<T, 32, 1><<<blocks, 32, 0, ctx.stream()>>>(
         A_mats, n_int, d_signs_out, d_logabs_out, d_grads_out, d_laps_out, d_A_inv_T_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     DeviceArenaScope scope(ctx.arena());
     const std::size_t stride_m = 3ULL * N * N + N;
@@ -2900,6 +2953,7 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
       double* inverse_t = need_inv_out ? d_A_inv_T_out : ctx.arena().alloc<double>(M_mats * N * N);
       slater_per_matrix_large_fp64_kernel<T><<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
           A_mats, n_int, d_work, d_signs_out, d_logabs_out, nullptr, nullptr, inverse_t);
+      FERMINET_CUDA_LAUNCH_CHECK();
       large_slater_derivatives(ctx, A_mats, N, inverse_t, d_signs_out, d_grads_out, d_laps_out);
       return;
     }
@@ -2907,6 +2961,7 @@ void cuda_slater_per_matrix_fp64(CudaContext& ctx,
         <<<static_cast<unsigned int>(M_mats), 256, 0, ctx.stream()>>>(
             A_mats, n_int, d_work, d_signs_out, d_logabs_out, d_grads_out, d_laps_out,
             d_A_inv_T_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -2919,6 +2974,7 @@ void cuda_combine_slater_matrices(CudaContext& ctx, std::size_t walkers, std::si
   logdet_matmul_walker_warp_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(
       walkers, determinants, dims, signs, logs, grads, laps, nullptr, nullptr, sign, log, grad,
       lap, nullptr);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -2950,6 +3006,7 @@ void cuda_slater_slogdet_jet_vjp(CudaContext& ctx,
     pack_bk_orbital_jet_kernel<T>
         <<<static_cast<unsigned int>((A_jet.total_size() + 255) / 256), 256, 0, ctx.stream()>>>(
             A_jet, d_packed);
+    FERMINET_CUDA_LAUNCH_CHECK();
     mats_view = ConstDeviceJetView<T>(d_packed, M_mats, D, 1, NN);
   }
 
@@ -2968,12 +3025,14 @@ void cuda_slater_slogdet_jet_vjp(CudaContext& ctx,
   logdet_matmul_walker_warp_kernel<T><<<w_blocks, 128, 0, ctx.stream()>>>(
       B, K_det, D, d_det_signs, d_det_logabs, d_det_grads, d_det_laps, d_det_weights,
       d_upstream_dlog, d_sign_out, d_logabs_out, d_grad_out, d_lap_out, d_alpha);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (d_A_bar_out != nullptr) {
     const std::size_t tot = M_mats * NN;
     scale_ainvt_to_abar_kernel<T>
         <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
             M_mats, NN, d_alpha, d_ainvt, d_A_bar_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3020,6 +3079,7 @@ void cuda_slater_spin_block_slogdet_jet_vjp(CudaContext& ctx,
     pack_bk_orbital_jet_kernel<T>
         <<<static_cast<unsigned int>((src.total_size() + 255) / 256), 256, 0, ctx.stream()>>>(src,
                                                                                               buf);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return ConstDeviceJetView<T>(buf, M_mats, D, 1, NN);
   };
 
@@ -3050,6 +3110,7 @@ void cuda_slater_spin_block_slogdet_jet_vjp(CudaContext& ctx,
   combine_spin_dets_fp64_kernel<<<static_cast<unsigned int>((M_mats + 255) / 256), 256, 0,
                                   ctx.stream()>>>(M_mats, D, sa, la, ga, lapa, sb, lb, gb, lapb,
                                                   s_tot, l_tot, g_tot, lap_tot);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   const bool need_vjp = (d_A_alpha_bar_out != nullptr) || (d_A_beta_bar_out != nullptr);
   double* d_alpha = need_vjp ? ctx.arena().alloc<double>(M_mats) : nullptr;
@@ -3058,16 +3119,19 @@ void cuda_slater_spin_block_slogdet_jet_vjp(CudaContext& ctx,
   logdet_matmul_walker_warp_kernel<T><<<w_blocks, 128, 0, ctx.stream()>>>(
       B, K_det, D, s_tot, l_tot, g_tot, lap_tot, d_det_weights, d_upstream_dlog, d_sign_out,
       d_logabs_out, d_grad_out, d_lap_out, d_alpha);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   if (d_A_alpha_bar_out != nullptr) {
     scale_ainvt_to_abar_kernel<T>
         <<<static_cast<unsigned int>((M_mats * NNa + 255) / 256), 256, 0, ctx.stream()>>>(
             M_mats, NNa, d_alpha, invta, d_A_alpha_bar_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (d_A_beta_bar_out != nullptr) {
     scale_ainvt_to_abar_kernel<T>
         <<<static_cast<unsigned int>((M_mats * NNb + 255) / 256), 256, 0, ctx.stream()>>>(
             M_mats, NNb, d_alpha, invtb, d_A_beta_bar_out);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -3084,6 +3148,7 @@ void cuda_sherman_morrison_row_ratio_batched(CudaContext& ctx,
   sm_row_ratio_batched_kernel<T>
       <<<static_cast<unsigned int>((num_items + 255) / 256), 256, 0, ctx.stream()>>>(
           d_A_inv_batch, N, d_inv_indices, d_row_indices, d_new_rows, num_items, d_ratios_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -3103,6 +3168,7 @@ void cuda_sherman_morrison_row_update_batched(CudaContext& ctx,
   sm_row_update_warp_kernel<T><<<blocks, 128, 0, ctx.stream()>>>(
       d_A_inv_batch, static_cast<int>(N), d_row_indices, d_new_rows, d_accept_mask, batch_size,
       d_ratios_out);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 // =============================================================================

@@ -926,4 +926,18 @@ class MaxMinAnchorOptimizer {
   int u_updates_done_ = 0;
 };
 
+namespace detail {
+
+std::pair<double, double> clipped_signed_logmeanexp(const double* signs,
+                                                    const double* log_abs,
+                                                    std::size_t n,
+                                                    double clip_scale,
+                                                    bool clip_from_median = true);
+
+bool prepare_normalized_smc_weights(const double* smc_weights,
+                                    std::size_t B,
+                                    std::vector<double>& p_norm_out);
+
+}  // namespace detail
+
 }  // namespace ferminet::vmc

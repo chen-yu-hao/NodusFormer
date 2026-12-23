@@ -1,3 +1,4 @@
+#include "src/cuda/cuda_math_primitives.cuh"
 #include "src/cuda/net_common.cuh"
 
 #include <algorithm>
@@ -12,15 +13,10 @@ namespace ferminet::cuda::detail {
 namespace {
 
 constexpr std::size_t kStoPolyOrder = net::kStoMaxPolyOrder;  // 5
-constexpr unsigned int kEnvWarpMask = 0xffffffffu;
 
 template <typename T>
 __device__ __forceinline__ T warp_sum_t_env(T val) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    val += __shfl_xor_sync(kEnvWarpMask, val, offset);
-  }
-  return val;
+  return primitives::warp_sum(val);
 }
 
 template <typename T>
@@ -1278,6 +1274,7 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
       fill_const_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               env_out.data(), tot, T(1));
+    FERMINET_CUDA_LAUNCH_CHECK();
       return;
 
     case net::EnvelopeKind::kIsotropic:
@@ -1285,6 +1282,7 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_r_ae_all, env_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
       return;
 
     case net::EnvelopeKind::kBottleneck: {
@@ -1296,6 +1294,7 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((rows * nenv + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nenv, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_r_ae_all, bn.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       blas::gemm<T>(ctx, bn, ConstDeviceMatrixView<T>(d_params + cm.off_w, nenv, D_out), env_out);
       return;
     }
@@ -1305,6 +1304,7 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_ae_all, env_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
       return;
 
     case net::EnvelopeKind::kFull:
@@ -1312,6 +1312,7 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, nullptr, d_ae_all, env_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
       return;
 
     case net::EnvelopeKind::kSto:
@@ -1319,6 +1320,7 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_params + cm.off_n, d_ae_all, env_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
       return;
 
     case net::EnvelopeKind::kStoPoly:
@@ -1326,6 +1328,7 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, nullptr, d_ae_all, env_out.data());
+    FERMINET_CUDA_LAUNCH_CHECK();
       return;
 
     case net::EnvelopeKind::kPbcMultiwave: {
@@ -1337,9 +1340,11 @@ void cuda_eval_envelope_channel_primal_batch(CudaContext& ctx,
       env_multiwave_waves_primal_kernel<T>
           <<<static_cast<unsigned int>((rows * nk + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nk, d_kpoints, d_ae_all, waves.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       square_params_kernel<T>
           <<<static_cast<unsigned int>((2 * nk * D_out + 255) / 256), 256, 0, ctx.stream()>>>(
               d_params + cm.off_sigma, sig_sq.data(), 2 * nk * D_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       blas::gemm<T>(ctx, waves, sig_sq, env_out);
       return;
     }
@@ -1378,6 +1383,7 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, rae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kBottleneck: {
       const std::size_t nenv = spec.cfg.bottleneck_nenv;
@@ -1386,6 +1392,7 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((rows * nenv + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nenv, d_params + cm.off_pi,
               d_params + cm.off_sigma, rae_loc_5p_all, bn_5p);
+      FERMINET_CUDA_LAUNCH_CHECK();
       cuda_linear_jet<T>(ctx, bn_5p, ConstDeviceMatrixView<T>(d_params + cm.off_w, nenv, D_out),
                          nullptr, env_5p);
       break;
@@ -1395,24 +1402,28 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kFull:
       env_aniso_5p_jet_kernel<T, 0>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, nullptr, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kSto:
       env_aniso_5p_jet_kernel<T, 1>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_params + cm.off_n, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kStoPoly:
       env_aniso_5p_jet_kernel<T, 2>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, nullptr, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kPbcMultiwave: {
       const std::size_t nk = spec.kpoints.dim(0);
@@ -1421,9 +1432,11 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
       env_multiwave_5p_waves_jet_kernel<T>
           <<<static_cast<unsigned int>((rows * nk + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nk, d_kpoints, ae_loc_5p_all, waves_5p);
+      FERMINET_CUDA_LAUNCH_CHECK();
       square_params_kernel<T>
           <<<static_cast<unsigned int>((2 * nk * D_out + 255) / 256), 256, 0, ctx.stream()>>>(
               d_params + cm.off_sigma, sig_sq.data(), 2 * nk * D_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       cuda_linear_jet<T>(ctx, waves_5p, sig_sq, nullptr, env_5p);
       break;
     }
@@ -1432,6 +1445,7 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
   fuse_env_5p_self_kernel<T>
       <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
           B_c, row_offset, n_el, D_out, env_5p, target_jet);
+  FERMINET_CUDA_LAUNCH_CHECK();
 
   const std::size_t D_coord = target_jet.coord_dim();
   if (D_coord > 0) {
@@ -1439,6 +1453,7 @@ void cuda_fuse_envelope_jet_sparse_batch(CudaContext& ctx,
                           static_cast<unsigned int>((D_coord + 15) / 16));
     fuse_env_5p_other_grads_kernel<T><<<grid_other, 256, 0, ctx.stream()>>>(
         B_c, row_offset, n_el, D_coord, D_out, env_5p, target_jet);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -1479,6 +1494,7 @@ void cuda_accum_envelope_coord_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, rae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kBottleneck: {
       const std::size_t nenv = spec.cfg.bottleneck_nenv;
@@ -1487,6 +1503,7 @@ void cuda_accum_envelope_coord_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((rows * nenv + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nenv, d_params + cm.off_pi,
               d_params + cm.off_sigma, rae_loc_5p_all, bn_5p);
+      FERMINET_CUDA_LAUNCH_CHECK();
       cuda_linear_jet<T>(ctx, bn_5p, ConstDeviceMatrixView<T>(d_params + cm.off_w, nenv, D_out),
                          nullptr, env_5p);
       break;
@@ -1496,24 +1513,28 @@ void cuda_accum_envelope_coord_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kFull:
       env_aniso_5p_jet_kernel<T, 0>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, nullptr, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kSto:
       env_aniso_5p_jet_kernel<T, 1>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_params + cm.off_n, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kStoPoly:
       env_aniso_5p_jet_kernel<T, 2>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, nullptr, ae_loc_5p_all, env_5p);
+    FERMINET_CUDA_LAUNCH_CHECK();
       break;
     case net::EnvelopeKind::kPbcMultiwave: {
       const std::size_t nk = spec.kpoints.dim(0);
@@ -1522,9 +1543,11 @@ void cuda_accum_envelope_coord_vjp_batch(CudaContext& ctx,
       env_multiwave_5p_waves_jet_kernel<T>
           <<<static_cast<unsigned int>((rows * nk + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nk, d_kpoints, ae_loc_5p_all, waves_5p);
+      FERMINET_CUDA_LAUNCH_CHECK();
       square_params_kernel<T>
           <<<static_cast<unsigned int>((2 * nk * D_out + 255) / 256), 256, 0, ctx.stream()>>>(
               d_params + cm.off_sigma, sig_sq.data(), 2 * nk * D_out);
+FERMINET_CUDA_LAUNCH_CHECK();
       cuda_linear_jet<T>(ctx, waves_5p, sig_sq, nullptr, env_5p);
       break;
     }
@@ -1533,6 +1556,7 @@ void cuda_accum_envelope_coord_vjp_batch(CudaContext& ctx,
   const unsigned int w_blocks = static_cast<unsigned int>((rows * 32 + 127) / 128);
   accum_env_coord_vjp_warp_kernel<T><<<w_blocks, 128, 0, ctx.stream()>>>(
       B_c, nelec_tot, row_offset, n_el, D_out, env_5p, dEnv.data(), d_grad_r_acc);
+  FERMINET_CUDA_LAUNCH_CHECK();
 }
 
 template <typename T>
@@ -1596,6 +1620,7 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * sz + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_r_ae_all, dEnv.data(), dpi_b, dsig_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
       commit_block(dpi_b, cm.off_pi, sz, cm.blk_pi);
       commit_block(dsig_b, cm.off_sigma, sz, cm.blk_sigma);
       return;
@@ -1608,6 +1633,7 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((rows * nenv + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nenv, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_r_ae_all, bn_mat.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
 
       DeviceMatrixView<T> dBn = make_device_arena_matrix<T>(ctx.arena(), rows, nenv);
       DeviceMatrixView<T> dW =
@@ -1626,6 +1652,7 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * sz + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nenv, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_r_ae_all, dBn.data(), dpi_b, dsig_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
       commit_block(dpi_b, cm.off_pi, sz, cm.blk_pi);
       commit_block(dsig_b, cm.off_sigma, sz, cm.blk_sigma);
       return;
@@ -1640,6 +1667,7 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * sz_pi + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
               d_params + cm.off_sigma, d_ae_all, dEnv.data(), dpi_b, dsig_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
       commit_block(dpi_b, cm.off_pi, sz_pi, cm.blk_pi);
       commit_block(dsig_b, cm.off_sigma, sz_sig, cm.blk_sigma);
       return;
@@ -1671,16 +1699,19 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
             B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
             d_params + cm.off_sigma, nullptr, d_ae_all, dEnv.data(), nullptr, dpi_b, dsig_b,
             dU_atoms);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else if (spec.cfg.kind == net::EnvelopeKind::kSto) {
         env_aniso_vjp_per_walker_kernel<T, 1><<<blocks, 256, 0, ctx.stream()>>>(
             B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
             d_params + cm.off_sigma, d_params + cm.off_n, d_ae_all, dEnv.data(), dn_b, dpi_b,
             dsig_b, dU_atoms);
+        FERMINET_CUDA_LAUNCH_CHECK();
       } else {
         env_aniso_vjp_per_walker_kernel<T, 2><<<blocks, 256, 0, ctx.stream()>>>(
             B_c, nelec_tot, row_offset, n_el, na, D_out, d_params + cm.off_pi,
             d_params + cm.off_sigma, nullptr, d_ae_all, dEnv.data(), nullptr, dpi_b, dsig_b,
             dU_atoms);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
 
       if (sz_n > 0) commit_block(dn_b, cm.off_n, sz_n, cm.blk_n);
@@ -1696,6 +1727,7 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
           gather_ae_atom_kernel<T>
               <<<static_cast<unsigned int>((rows + 255) / 256), 256, 0, ctx.stream()>>>(
                   B_c, nelec_tot, row_offset, n_el, na, I, d_ae_all, ae_atom.data());
+          FERMINET_CUDA_LAUNCH_CHECK();
           ConstDeviceMatrixView<T> dU_I(dU_atoms + I * rows * 3 * D_out, rows, 3 * D_out);
           blas::gemm<T>(ctx, ae_atom, ae_atom, st_sig.kron[I].A_view(), alpha_a, T(1),
                         blas::Transpose::kTrans, blas::Transpose::kNoTrans);
@@ -1714,10 +1746,12 @@ void cuda_eval_envelope_channel_vjp_batch(CudaContext& ctx,
       env_multiwave_waves_primal_kernel<T>
           <<<static_cast<unsigned int>((rows * nk + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, nelec_tot, row_offset, n_el, na, nk, d_kpoints, d_ae_all, waves.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       T* dsig_b = ctx.arena().alloc<T>(B_c * sz);
       env_multiwave_vjp_per_walker_kernel<T>
           <<<static_cast<unsigned int>((B_c * sz + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, n_el, nk2, D_out, d_params + cm.off_sigma, waves.data(), dEnv.data(), dsig_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
       commit_block(dsig_b, cm.off_sigma, sz, cm.blk_sigma);
       return;
     }
@@ -1765,6 +1799,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
     elemwise_mul_inplace_kernel<T>
         <<<static_cast<unsigned int>((B_c * ne * d_in + 255) / 256), 256, 0, ctx.stream()>>>(
             h_scaled.data(), env_pre.data(), B_c * ne * d_in);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h_in = h_scaled;
   }
 
@@ -1779,6 +1814,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
       gather_spin_rows_kernel<T>
           <<<static_cast<unsigned int>((buf.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, hm.row_offset, hm.n_elec_ch, d_in, h_in.data(), buf.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h_ch = buf;
     }
 
@@ -1792,6 +1828,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
       add_row_bias_kernel<T>
           <<<static_cast<unsigned int>((phi_ch[c].size() + 255) / 256), 256, 0, ctx.stream()>>>(
               phi_ch[c].data(), B_c * hm.n_elec_ch, hm.out_dim, d_params + hm.off_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     if (env_spec.stage == net::EnvelopeApplyStage::kPreDeterminant &&
         env_spec.cfg.kind != net::EnvelopeKind::kNull) {
@@ -1802,6 +1839,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
       elemwise_mul_inplace_kernel<T>
           <<<static_cast<unsigned int>((phi_ch[c].size() + 255) / 256), 256, 0, ctx.stream()>>>(
               phi_ch[c].data(), env_c.data(), phi_ch[c].size());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -1818,6 +1856,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, 1, 2, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne,
               phi_ch[c].data(), 1, A_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, ne, nullptr, nullptr, d_sign_dst, d_log_dst,
                                    nullptr, nullptr, nullptr);
@@ -1829,6 +1868,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, 1, 2, nc, 0, orb_spec.k_tot, s_use, K_det, nc, phi_ch[0].data(), 1, A_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, nc, nullptr, nullptr, d_sign_dst, d_log_dst,
                                      nullptr, nullptr, nullptr);
     } else {
@@ -1840,10 +1880,12 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * na * K_det * na + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, 1, 2, na, 0, orb_spec.k_tot, s_use, K_det, na, phi_ch[0].data(), 1,
                              Aa.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * nb * K_det * nb + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, 1, 2, nb, 0, orb_spec.k_tot, s_use, K_det, nb, phi_ch[1].data(), 1,
                              Ab.data());
+FERMINET_CUDA_LAUNCH_CHECK();
       cuda_slater_spin_block_slogdet_jet_vjp<T>(ctx, Aa, na, Ab, nb, nullptr, nullptr, d_sign_dst,
                                                 d_log_dst, nullptr, nullptr, nullptr, nullptr);
     }
@@ -1858,6 +1900,7 @@ void cuda_eval_orbitals_and_slater_primal_batch(CudaContext& ctx,
     add_vec_inplace_kernel<T>
         <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
             d_j_val, d_log_abs_out, B_c);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
   if (state0_scale != 0.0 && d_log_abs_out != nullptr) {
     add_constant_scalar_batch<T>(ctx, static_cast<T>(state0_scale), d_log_abs_out, B_c);
@@ -1909,6 +1952,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
       gather_spin_jet_kernel<T>
           <<<static_cast<unsigned int>((sub.total_size() + 255) / 256), 256, 0, ctx.stream()>>>(
               hm.row_offset, hm.n_elec_ch, h_to_orb_jet, sub);
+      FERMINET_CUDA_LAUNCH_CHECK();
       h_ch_jet = sub;
     }
 
@@ -1955,6 +1999,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
         const auto elements = count * planes * hm.n_elec_ch * ne;
         pack_slater_matrix_tile<T><<<static_cast<unsigned int>((elements + 255) / 256), 256, 0, ctx.stream()>>>(
             phi_jets[c], packed, first, K_det, s_use, hm.row_offset, ne);
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
       cuda_slater_per_matrix_fp64<T>(ctx, packed, ne, signs + first, logs + first,
                                      grads ? grads + first * D : nullptr, laps ? laps + first : nullptr, nullptr);
@@ -1970,6 +2015,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, planes, planes, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne,
               phi_jets[c].data(), planes, A_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, ne, nullptr, nullptr, d_sign_dst, d_log_dst,
                                    d_grad_r_out, d_lap_r_out, nullptr);
@@ -1982,6 +2028,7 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, planes, planes, nc, 0, orb_spec.k_tot, s_use, K_det, nc, phi_jets[0].data(), planes,
               A_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, nc, nullptr, nullptr, d_sign_dst, d_log_dst,
                                      d_grad_r_out, d_lap_r_out, nullptr);
     } else {
@@ -1993,10 +2040,12 @@ void cuda_eval_orbitals_and_slater_jet_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * planes * na * K_det * na + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, planes, planes, na, 0, orb_spec.k_tot, s_use, K_det, na,
                              phi_jets[0].data(), planes, Aa.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * planes * nb * K_det * nb + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, planes, planes, nb, 0, orb_spec.k_tot, s_use, K_det, nb,
                              phi_jets[1].data(), planes, Ab.data());
+FERMINET_CUDA_LAUNCH_CHECK();
       cuda_slater_spin_block_slogdet_jet_vjp<T>(ctx, Aa, na, Ab, nb, nullptr, nullptr, d_sign_dst,
                                                 d_log_dst, d_grad_r_out, d_lap_r_out, nullptr,
                                                 nullptr);
@@ -2055,6 +2104,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
     elemwise_mul_inplace_kernel<T>
         <<<static_cast<unsigned int>((B_c * ne * d_in + 255) / 256), 256, 0, ctx.stream()>>>(
             h_scaled.data(), env_pre.data(), B_c * ne * d_in);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h_post_pre = h_scaled;
   }
 
@@ -2071,6 +2121,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       gather_spin_rows_kernel<T>
           <<<static_cast<unsigned int>((buf.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, hm.row_offset, hm.n_elec_ch, d_in, h_post_pre.data(), buf.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h_ch_in[c] = buf;
     }
 
@@ -2086,6 +2137,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((phi_pre_env[c].size() + 255) / 256), 256, 0,
              ctx.stream()>>>(phi_pre_env[c].data(), B_c * hm.n_elec_ch, hm.out_dim,
                              d_params + hm.off_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     if (env_spec.stage == net::EnvelopeApplyStage::kPreDeterminant &&
@@ -2101,6 +2153,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       elemwise_mul_inplace_kernel<T>
           <<<static_cast<unsigned int>((phi_post_env[c].size() + 255) / 256), 256, 0,
              ctx.stream()>>>(phi_post_env[c].data(), env_c.data(), phi_post_env[c].size());
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       phi_post_env[c] = phi_pre_env[c];
     }
@@ -2129,6 +2182,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, 1, 2, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne,
               phi_post_env[c].data(), 1, A_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     T* d_A_bar = ctx.arena().alloc<T>(B_c * K_det * ne * ne);
     cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, ne, nullptr, d_upstream_dlog, d_sign_dst, d_log_dst,
@@ -2140,6 +2194,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, hm.n_elec_ch, hm.row_offset, orb_spec.k_tot, s_use, K_det, ne, d_A_bar, nullptr,
               dPhi_post[c].data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   } else {
     if (nch == 1) {
@@ -2149,6 +2204,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * nc * K_det * nc + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, 1, 2, nc, 0, orb_spec.k_tot, s_use, K_det, nc,
                              phi_post_env[0].data(), 1, A_jet.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       T* d_A_bar = ctx.arena().alloc<T>(B_c * K_det * nc * nc);
       cuda_slater_slogdet_jet_vjp<T>(ctx, A_jet, nc, nullptr, d_upstream_dlog, d_sign_dst,
                                      d_log_dst, nullptr, nullptr, d_A_bar);
@@ -2156,6 +2212,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * nc * K_det * nc + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, nc, 0, orb_spec.k_tot, s_use, K_det, nc, d_A_bar, nullptr,
                              dPhi_post[0].data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       const std::size_t na = orb_spec.heads[0].n_elec_ch;
       const std::size_t nb = orb_spec.heads[1].n_elec_ch;
@@ -2165,10 +2222,12 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * na * K_det * na + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, 1, 2, na, 0, orb_spec.k_tot, s_use, K_det, na,
                              phi_post_env[0].data(), 1, Aa.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       pack_phi_jet_to_det_kernel<T>
           <<<static_cast<unsigned int>((B_c * nb * K_det * nb + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, 1, 2, nb, 0, orb_spec.k_tot, s_use, K_det, nb,
                              phi_post_env[1].data(), 1, Ab.data());
+FERMINET_CUDA_LAUNCH_CHECK();
       T* d_Aa_bar = ctx.arena().alloc<T>(B_c * K_det * na * na);
       T* d_Ab_bar = ctx.arena().alloc<T>(B_c * K_det * nb * nb);
       cuda_slater_spin_block_slogdet_jet_vjp<T>(ctx, Aa, na, Ab, nb, nullptr, d_upstream_dlog,
@@ -2178,10 +2237,12 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * na * K_det * na + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, na, 0, orb_spec.k_tot, s_use, K_det, na, d_Aa_bar, nullptr,
                              dPhi_post[0].data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       unpack_det_bar_to_dphi_kernel<T>
           <<<static_cast<unsigned int>((B_c * nb * K_det * nb + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, nb, 0, orb_spec.k_tot, s_use, K_det, nb, d_Ab_bar, nullptr,
                              dPhi_post[1].data());
+FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -2196,6 +2257,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       add_vec_inplace_kernel<T>
           <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
               d_j_val, d_log_abs_out, B_c);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     const T* jas_weights = (d_walker_weights != nullptr) ? d_walker_weights : d_upstream_dlog;
     cuda_eval_jastrow_vjp_batch<T>(ctx, B_c, jp, d_params, d_ee, d_r_ee, jas_weights,
@@ -2242,6 +2304,7 @@ void cuda_eval_orbitals_and_slater_vjp_batch(CudaContext& ctx,
       scatter_add_spin_rows_kernel<T>
           <<<static_cast<unsigned int>((dh_ch.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, hm.row_offset, hm.n_elec_ch, d_in, dh_ch.data(), dh_post_pre.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
 
@@ -2295,6 +2358,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
     elemwise_mul_inplace_kernel<T>
         <<<static_cast<unsigned int>((B_c * ne * d_in + 255) / 256), 256, 0, ctx.stream()>>>(
             h_scaled.data(), env_pre.data(), B_c * ne * d_in);
+    FERMINET_CUDA_LAUNCH_CHECK();
     h_post_pre = h_scaled;
   }
 
@@ -2311,6 +2375,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
       gather_spin_rows_kernel<T>
           <<<static_cast<unsigned int>((buf.size() + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, ne, hm.row_offset, hm.n_elec_ch, d_in, h_post_pre.data(), buf.data());
+      FERMINET_CUDA_LAUNCH_CHECK();
       h_ch_in[c] = buf;
     }
 
@@ -2326,6 +2391,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((phi_pre_env[c].size() + 255) / 256), 256, 0,
              ctx.stream()>>>(phi_pre_env[c].data(), B_c * hm.n_elec_ch, hm.out_dim,
                              d_params + hm.off_b);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
 
     if (env_spec.stage == net::EnvelopeApplyStage::kPreDeterminant &&
@@ -2341,6 +2407,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
       elemwise_mul_inplace_kernel<T>
           <<<static_cast<unsigned int>((phi_post_env[c].size() + 255) / 256), 256, 0,
              ctx.stream()>>>(phi_post_env[c].data(), env_c.data(), phi_post_env[c].size());
+      FERMINET_CUDA_LAUNCH_CHECK();
     } else {
       phi_post_env[c] = phi_pre_env[c];
     }
@@ -2358,6 +2425,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
     compute_jscale_kernel<T>
         <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, ne, d_j_val, d_j_scale);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   double* d_loss_b = ctx.arena().alloc<double>(B_c);
@@ -2384,6 +2452,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, 1, 1, hm.n_elec_ch, hm.row_offset, k_tot, 0, k_tot, ne, phi_post_env[c].data(),
               1, d_unscaled);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     T* d_cot_full = need_grad ? ctx.arena().alloc<T>(B_c * k_tot * ne * ne) : nullptr;
     const double inv_denom = 1.0 / static_cast<double>(B_total * K_state * K_det * ne * ne);
@@ -2391,6 +2460,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
         <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
             B_c, K_state, K_det, ne, na, nb, inv_denom, d_unscaled, d_j_scale, d_target_alpha_c,
             d_target_beta_c, d_cot_full, d_loss_b, d_dL_dJ);
+    FERMINET_CUDA_LAUNCH_CHECK();
 
     if (need_grad) {
       for (std::size_t c = 0; c < nch; ++c) {
@@ -2400,6 +2470,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
             <<<static_cast<unsigned int>((tot + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, hm.n_elec_ch, hm.row_offset, k_tot, 0, k_tot, ne, d_cot_full, d_j_scale,
                 dPhi_post[c].data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   } else {
@@ -2411,6 +2482,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c * nc * k_tot * nc + 255) / 256), 256, 0,
              ctx.stream()>>>(B_c, 1, 1, nc, 0, k_tot, 0, k_tot, nc, phi_post_env[c].data(), 1,
                              d_unscaled_c);
+      FERMINET_CUDA_LAUNCH_CHECK();
       T* d_cot_c = need_grad ? ctx.arena().alloc<T>(B_c * k_tot * nc * nc) : nullptr;
       const T* d_targ_c = (hm.row_offset == 0 && na > 0) ? d_target_alpha_c : d_target_beta_c;
       const double inv_denom_c = 1.0 / static_cast<double>(B_total * K_state * K_det * nc * nc);
@@ -2418,11 +2490,13 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
           <<<static_cast<unsigned int>((B_c + 255) / 256), 256, 0, ctx.stream()>>>(
               B_c, K_state, K_det, nc, ne, inv_denom_c, d_unscaled_c, d_j_scale, d_targ_c, d_cot_c,
               d_loss_b, d_dL_dJ);
+      FERMINET_CUDA_LAUNCH_CHECK();
       if (need_grad) {
         unpack_det_bar_to_dphi_kernel<T>
             <<<static_cast<unsigned int>((B_c * nc * k_tot * nc + 255) / 256), 256, 0,
                ctx.stream()>>>(B_c, nc, 0, k_tot, 0, k_tot, nc, d_cot_c, d_j_scale,
                                dPhi_post[c].data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
   }
@@ -2468,6 +2542,7 @@ double cuda_eval_orbitals_mse_vjp_batch(CudaContext& ctx,
         scatter_add_spin_rows_kernel<T>
             <<<static_cast<unsigned int>((dh_ch.size() + 255) / 256), 256, 0, ctx.stream()>>>(
                 B_c, ne, hm.row_offset, hm.n_elec_ch, d_in, dh_ch.data(), dh_post_pre.data());
+        FERMINET_CUDA_LAUNCH_CHECK();
       }
     }
 

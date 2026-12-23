@@ -244,7 +244,7 @@ void mean_tokens_jet(ConstJetView in,
 
 /// Exact 3D Euclidean norm jet: for `vec3_in` of shape `[T, 3]`, computes `r_t = ||vec3_in[t]||_2`
 /// into `norm_out` of shape `[T, 1]`.
-void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out) noexcept;
+void l2_norm_3d_jet(ConstJetView vec3_in, JetView<double> norm_out);
 
 // -----------------------------------------------------------------------------
 // Fused Single-GEMM Linear Layer & Bilinear Matrix Multiply Jets
@@ -306,17 +306,17 @@ void layernorm_jet(ConstJetView in,
                    const double* gamma,
                    const double* beta,
                    double eps,
-                   JetView<double> out) noexcept;
+                   JetView<double> out);
 
 /// Exact Forward-Laplacian of RMSNorm along each token's `C`-channel vector:
 /// `y_{t, c} = gamma_c * x_{t, c} / sqrt(mean_c(x_{t, c}^2) + eps)` (`gamma` may be `nullptr` -> `1`).
 void rmsnorm_jet(ConstJetView in,
                  const double* gamma,
                  double eps,
-                 JetView<double> out) noexcept;
+                 JetView<double> out);
 
 /// Exact Forward-Laplacian of row-wise Softmax along each token's `C`-channel logits (`[T, C]`).
-void softmax_jet(ConstJetView in, JetView<double> out) noexcept;
+void softmax_jet(ConstJetView in, JetView<double> out);
 
 /// Exact Forward-Laplacian of Multi-Head Scaled Dot-Product Attention on projected `Q, K, V`:
 /// `Q` is `[T_q, num_heads * head_dim]`, `K, V` are `[T_kv, num_heads * head_dim]`,

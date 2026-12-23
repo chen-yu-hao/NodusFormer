@@ -1,12 +1,21 @@
 """Compare the native network to a pinned JAQMC evaluation without requiring JAX."""
 import json
 from pathlib import Path
+import sys
 
 import numpy as np
-import ferminet_cpp as fc
+
+if "pytest" in sys.modules:
+    import pytest
+    fc = pytest.importorskip("ferminet_cpp")
+else:
+    import ferminet_cpp as fc
 
 
 def main(precision=None):
+    if precision and (not fc.has_cuda_support() or fc.cuda_device_count() <= 0):
+        print("SKIP: no CUDA GPU available")
+        raise SystemExit(0)
     ref = json.loads((Path(__file__).parent / "golden/data/lapnet_jaqmc.json").read_text())
     atoms = [fc.Atom(s, z, pos) for s, z, pos in zip(("He", "H"), (2, 1), ref["atoms"])]
     wf = fc.LapNetWavefunction(fc.SystemSpec(atoms, [2, 1]), num_layers=2,
@@ -19,15 +28,14 @@ def main(precision=None):
     if precision:
         wf = getattr(fc, "GpuLapNet" + precision)(wf)
     sign, value = wf.log_psi(walkers)
+    jsign, jvalue, grad, lap = wf.jet(walkers)
+    np.testing.assert_array_equal(jsign, sign)
     if precision:
-        jsign, jvalue, grad, lap = wf.jet(walkers)
-        np.testing.assert_array_equal(jsign, sign)
         weights = np.array([.3, -.7])
         weighted, dp = wf.param_grad(walkers, weights, True)
         tol = 2e-4 if precision == "F32" else 2e-10
         np.testing.assert_allclose(weighted, weights @ dp, rtol=tol, atol=tol)
     else:
-        jvalue, grad, lap = wf.jet(walkers)
         dp = wf.param_grad(walkers)
         tol = 2e-10
     np.testing.assert_array_equal(sign, [ref["sign"], -ref["sign"]])
@@ -41,6 +49,5 @@ def main(precision=None):
 
 
 if __name__ == "__main__":
-    import sys
     for mode in sys.argv[1:] or [None]:
         main(mode)

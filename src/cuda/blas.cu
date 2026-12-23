@@ -245,6 +245,7 @@ void gemm<float>(CudaContext& ctx,
     const std::size_t blocks = (M * N + 255) / 256;
     scale_2d_kernel<float><<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(
         d_C, M, N, ldc, beta);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   // A100 wide linear-layer gradients and 256-channel KFAC covariance blocks.
@@ -268,6 +269,7 @@ void gemm<float>(CudaContext& ctx,
                   d_A + first * lda, lda, d_B + first * ldb, ldb, 0.0f, parts + batches * M * N, N);
     }
     finish_split_gemm<<<M * N / 256, 256, 0, ctx.stream()>>>(parts, count, alpha, beta, d_C, ldc);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   // Row-major C = opA(A) * opB(B)  <=>  Col-major C^T = opB(B)^T * opA(A)^T:
@@ -297,6 +299,7 @@ void gemm<double>(CudaContext& ctx,
     const std::size_t blocks = (M * N + 255) / 256;
     scale_2d_kernel<double><<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(
         d_C, M, N, ldc, beta);
+    FERMINET_CUDA_LAUNCH_CHECK();
     return;
   }
   FERMINET_CUBLAS_CHECK(cublasDgemm(ctx.cublas(), to_cublas_op(trans_b), to_cublas_op(trans_a),
@@ -332,6 +335,7 @@ void gemm_strided_batched<float>(CudaContext& ctx,
       scale_2d_strided_kernel<float>
           <<<dim3(blocks, static_cast<unsigned int>(bc)), 256, 0, ctx.stream()>>>(
               d_C + static_cast<std::ptrdiff_t>(b0) * stride_c, M, N, ldc, stride_c, bc, beta);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -369,6 +373,7 @@ void gemm_strided_batched<double>(CudaContext& ctx,
       scale_2d_strided_kernel<double>
           <<<dim3(blocks, static_cast<unsigned int>(bc)), 256, 0, ctx.stream()>>>(
               d_C + static_cast<std::ptrdiff_t>(b0) * stride_c, M, N, ldc, stride_c, bc, beta);
+      FERMINET_CUDA_LAUNCH_CHECK();
     }
     return;
   }
@@ -403,10 +408,12 @@ void syrk<float>(CudaContext& ctx,
     const unsigned int ntiles = static_cast<unsigned int>((N + 31) / 32);
     mirror_lower_to_upper_tiled_kernel<float>
         <<<dim3(ntiles, ntiles), dim3(32, 8), 0, ctx.stream()>>>(d_C, N, ldc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t blocks = (N * N + 255) / 256;
     mirror_lower_to_upper_rowmajor_kernel<float>
         <<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(d_C, N, ldc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -430,10 +437,12 @@ void syrk<double>(CudaContext& ctx,
     const unsigned int ntiles = static_cast<unsigned int>((N + 31) / 32);
     mirror_lower_to_upper_tiled_kernel<double>
         <<<dim3(ntiles, ntiles), dim3(32, 8), 0, ctx.stream()>>>(d_C, N, ldc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   } else {
     const std::size_t blocks = (N * N + 255) / 256;
     mirror_lower_to_upper_rowmajor_kernel<double>
         <<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(d_C, N, ldc);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 }
 
@@ -461,12 +470,14 @@ static int cholesky_solve_impl(CudaContext& ctx,
     const std::size_t blocks = (N * N + 255) / 256;
     copy_matrix_add_damping_kernel<T><<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(
         G.data(), G.ld(), d_G, N, N, N, damping);
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   if (B.data() != X.data() || B.ld() != X.ld()) {
     const std::size_t blocks = (N * K + 255) / 256;
     copy_matrix_add_damping_kernel<T><<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(
         B.data(), B.ld(), X.data(), X.ld(), N, K, T(0));
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   const int n = static_cast<int>(N);
@@ -562,6 +573,7 @@ static int syevd_impl(CudaContext& ctx,
     const std::size_t blocks = (N * N + 255) / 256;
     copy_matrix_add_damping_kernel<T><<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(
         A.data(), A.ld(), d_buf, N, N, N, T(0));
+    FERMINET_CUDA_LAUNCH_CHECK();
   }
 
   const int n = static_cast<int>(N);
@@ -594,6 +606,7 @@ static int syevd_impl(CudaContext& ctx,
   transpose_square_kernel<T>
       <<<static_cast<unsigned int>(blocks), 256, 0, ctx.stream()>>>(d_buf, eigvecs.data(), N,
                                                                     eigvecs.ld());
+  FERMINET_CUDA_LAUNCH_CHECK();
   return 0;
 }
 

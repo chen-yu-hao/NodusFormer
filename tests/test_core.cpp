@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -6,7 +7,10 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ferminet/core/arena.hpp"
@@ -1480,6 +1484,116 @@ void run_microbenchmarks() {
               bench_threads, ms_batch, walkers_per_sec);
 }
 
+void test_tensor_safety_and_noexcept_contracts() {
+  std::printf("=== 6. Testing P0.2a Tensor::resize Safety & P1.2c/3.1c Core Contracts ===\n");
+
+  // Stage 3.1c: PCG64::u128 compat type & determinism
+  static_assert(sizeof(PCG64::u128) == 16, "PCG64::u128 must be 128-bit");
+  {
+    auto r1 = PCG64::for_walker(42ULL, 7ULL, 3ULL);
+    auto r2 = PCG64::for_walker(42ULL, 7ULL, 3ULL);
+    CHECK_TRUE(r1.next_u64() == r2.next_u64());
+  }
+
+  // P0.2a: Tensor::resize overflow checks & strong exception safety (zero double-free on OOM)
+  {
+    Tensor<double> t({3, 4}, true);
+    t(1, 2) = 7.25;
+    const double* orig_ptr = t.data();
+
+    // 1. Element-count product overflow
+    bool threw_elem_ovf = false;
+    try {
+      t.resize({std::size_t{1} << 40, std::size_t{1} << 40});
+    } catch (const std::overflow_error&) {
+      threw_elem_ovf = true;
+    }
+    CHECK_TRUE(threw_elem_ovf);
+    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 &&
+               t.data() == orig_ptr && t(1, 2) == 7.25);
+
+    // 2. Byte-size overflow (element count fits in size_t, byte count overflows size_t)
+    bool threw_byte_ovf = false;
+    try {
+      const std::size_t ovf_elems = (std::numeric_limits<std::size_t>::max() / sizeof(double)) + 1;
+      t.resize({ovf_elems});
+    } catch (const std::overflow_error&) {
+      threw_byte_ovf = true;
+    }
+    CHECK_TRUE(threw_byte_ovf);
+    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 &&
+               t.data() == orig_ptr && t(1, 2) == 7.25);
+
+    // 3. OOM during aligned_malloc: must throw bad_alloc and leave prior buffer valid (no double-free)
+    bool threw_oom = false;
+    try {
+      const std::size_t huge_elems =
+          (std::numeric_limits<std::size_t>::max() - 128) / sizeof(double);
+      t.resize({huge_elems});
+    } catch (const std::bad_alloc&) {
+      threw_oom = true;
+    } catch (const std::overflow_error&) {
+      threw_oom = true;
+    }
+    CHECK_TRUE(threw_oom);
+    CHECK_TRUE(t.rank() == 2 && t.dim(0) == 3 && t.dim(1) == 4 && t.size() == 12 &&
+               t.data() == orig_ptr && t(1, 2) == 7.25);
+  }
+
+  // P1.2c: Compile-time noexcept removal checks for allocating jet/vjp ops
+  static_assert(!noexcept(jet::l2_norm_3d_jet(std::declval<jet::ConstJetView>(),
+                                              std::declval<jet::JetView<double>>())),
+                "l2_norm_3d_jet must not be noexcept");
+  static_assert(!noexcept(jet::layernorm_jet(std::declval<jet::ConstJetView>(), nullptr, nullptr, 1e-5,
+                                             std::declval<jet::JetView<double>>())),
+                "layernorm_jet must not be noexcept");
+  static_assert(!noexcept(jet::rmsnorm_jet(std::declval<jet::ConstJetView>(), nullptr, 1e-5,
+                                           std::declval<jet::JetView<double>>())),
+                "rmsnorm_jet must not be noexcept");
+  static_assert(!noexcept(jet::softmax_jet(std::declval<jet::ConstJetView>(),
+                                           std::declval<jet::JetView<double>>())),
+                "softmax_jet must not be noexcept");
+  static_assert(!noexcept(vjp::layernorm_vjp(std::declval<ConstMatrixView>(), nullptr, 1e-5,
+                                             std::declval<ConstMatrixView>(),
+                                             std::declval<MatrixView<double>>())),
+                "layernorm_vjp must not be noexcept");
+  static_assert(!noexcept(vjp::rmsnorm_vjp(std::declval<ConstMatrixView>(), nullptr, 1e-5,
+                                           std::declval<ConstMatrixView>(),
+                                           std::declval<MatrixView<double>>())),
+                "rmsnorm_vjp must not be noexcept");
+  static_assert(!noexcept(vjp::softmax_vjp(std::declval<ConstMatrixView>(),
+                                           std::declval<ConstMatrixView>(),
+                                           std::declval<MatrixView<double>>())),
+                "softmax_vjp must not be noexcept");
+
+  // Exercise both small-buffer (<=256) and heap-fallback (>256) paths cleanly
+  {
+    PCG64 rng(98765ULL);
+    for (std::size_t C : {std::size_t{16}, std::size_t{300}}) {
+      jet::Jet<double> in_j(3, 2, C, true);
+      jet::Jet<double> out_j(3, 2, C, true);
+      rng.fill_normal(in_j.data(), in_j.view().total_size(), 0.1, 0.5);
+      jet::layernorm_jet(in_j, nullptr, nullptr, 1e-5, out_j);
+      jet::rmsnorm_jet(in_j, nullptr, 1e-5, out_j);
+      jet::softmax_jet(in_j, out_j);
+      Tensor<double> dy({2, C}), dx({2, C});
+      rng.fill_normal(dy.data(), dy.size(), 0.0, 0.4);
+      vjp::layernorm_vjp(in_j.val_matrix(), nullptr, 1e-5, dy.matrix_view(), dx.matrix_view());
+      vjp::rmsnorm_vjp(in_j.val_matrix(), nullptr, 1e-5, dy.matrix_view(), dx.matrix_view());
+      vjp::softmax_vjp(in_j.val_matrix(), dy.matrix_view(), dx.matrix_view());
+      for (std::size_t i = 0; i < dx.size(); ++i) {
+        CHECK_TRUE(std::isfinite(dx.data()[i]));
+      }
+    }
+    jet::Jet<double> vec3_j(3, 300, 3, true);
+    jet::Jet<double> norm_j(3, 300, 1, true);
+    rng.fill_normal(vec3_j.data(), vec3_j.view().total_size(), 1.0, 0.3);
+    jet::l2_norm_3d_jet(vec3_j, norm_j);
+    CHECK_TRUE(std::isfinite(norm_j.lap_ptr()[0]));
+  }
+  std::printf("  [PASS] Tensor::resize safety & P1.2c noexcept contracts\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1493,6 +1607,7 @@ int main() {
   test_jets_finite_difference();
   test_rng_and_parallel();
   test_vjp_and_shared_interfaces();
+  test_tensor_safety_and_noexcept_contracts();
   run_microbenchmarks();
 
   if (g_failures == 0) {
