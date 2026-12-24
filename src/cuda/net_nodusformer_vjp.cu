@@ -1591,6 +1591,7 @@ void GpuNodusFormer<T>::eval_param_grad_batch_view_impl(CudaContext& ctx,
                                                         DeviceKfacStats<T>* kfac_stats,
                                                         T* d_sign_out,
                                                         T* d_log_abs_out) const {
+  ctx.bind_device();
   const bool multi_state = (d_state_coeffs_s_x_b != nullptr);
   const bool reuse = (!multi_state && B > 0) ? matches_tape(ctx, B, d_R) : false;
   if (d_grad_params_out != nullptr && num_params_ > 0) {

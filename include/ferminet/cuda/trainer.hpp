@@ -28,6 +28,7 @@
 #include "ferminet/opt/lifecycle_controller.hpp"
 
 #if !defined(__CUDACC__)
+#include "ferminet/cuda/comm.hpp"
 #include "ferminet/cuda/excited.hpp"
 #include "ferminet/train/trainer.hpp"
 #endif
@@ -47,6 +48,9 @@ const char* cuda_precision_name(CudaPrecision p) noexcept;
 struct GpuTrainerOptions {
   std::uint64_t seed = 42;
   int device_id = 0;
+  /// Optional list of CUDA device ordinals for single-node multi-GPU walker data parallelism.
+  /// Empty defaults to `{device_id}` (100% backward-compatible single-GPU fast path).
+  std::vector<int> device_ids{};
   CudaPrecision precision = CudaPrecision::kFp32;
   bool verbose = true;
   int print_every = 10;
@@ -210,6 +214,8 @@ class GpuTrainer {
   // Accessors & explicit host<->VRAM synchronization (only invoked on user/Python/checkpoint request):
   CudaContext& context() noexcept { return ctx_; }
   const CudaContext& context() const noexcept { return ctx_; }
+  int num_devices() const noexcept { return static_cast<int>(device_ids_.size()); }
+  const std::vector<int>& device_ids() const noexcept { return device_ids_; }
   const ferminet::opt::FermiNetConfig& config() const noexcept { return cfg_; }
   const SystemSpec& system() const noexcept { return sys_; }
   GpuWavefunction<T>& gpu_wavefunction() noexcept { return *wf_; }
@@ -342,8 +348,48 @@ class GpuTrainer {
   void sync_ema_params_to_host() const noexcept;
   std::pair<double, double> evaluate_ema_energy_impl(const T* d_sampling_log_abs);
 
+  // Single-node multi-GPU walker data parallelism (`shards_` empty when `num_devices() == 1`):
+  struct GpuShard;
+  bool multi_gpu_active() const noexcept { return !shards_.empty(); }
+  void validate_multi_gpu_config_pre_build() const;
+  void build_multi_gpu_shards();
+  void sync_all_shards() const;
+  void broadcast_params_to_shards();
+  void invalidate_all_sampler_caches(bool clear_momentum_and_prev = false) noexcept;
+  void sync_sampler_state_to_shards() noexcept;
+  void set_all_vee_homotopy(double vee_scale, double vee_soft_eps) noexcept;
+  void eval_local_energy_parallel(std::uint64_t base_seed,
+                                  std::uint64_t step_idx,
+                                  T* d_E_L_out,
+                                  T* d_log_abs_out = nullptr);
+  void eval_param_grad_parallel(const T* d_grad_weights_global,
+                                T* d_grad_out,
+                                DeviceKfacStats<T>* kfac_stats_out);
+  void eval_spring_scores_parallel(T* d_spring_O_global);
+  void eval_subsample_vjp_parallel(std::size_t r,
+                                   std::size_t r_oos,
+                                   bool need_cov,
+                                   bool use_is_weights,
+                                   const std::vector<std::size_t>& sub_idx_in,
+                                   const std::vector<std::size_t>& oos_idx_in,
+                                   std::vector<std::size_t>& sub_counts_out,
+                                   std::vector<std::size_t>& oos_counts_out,
+                                   std::vector<const T*>& sub_R_ptrs_out,
+                                   std::vector<const T*>& oos_R_ptrs_out);
+  opt::GpuLogPsiMultiParamsFn<T> make_multi_log_psi_fn_mgpu(
+      std::vector<const T*> d_R_per_rank,
+      std::vector<std::size_t> counts_per_rank);
+  CudaContext& rank_ctx(int rank) noexcept;
+  GpuWavefunction<T>& rank_wf(int rank) noexcept;
+  GpuWavefunction<T>& rank_raw_wf(int rank) noexcept;
+  GpuLocalEnergy<T>& rank_ham(int rank) noexcept;
+  GpuSampler<T>& rank_sampler(int rank) noexcept;
+  GpuSamplerState<T>& rank_sampler_state(int rank) noexcept;
+  T* rank_d_R(int rank) noexcept;
+
   ferminet::opt::FermiNetConfig cfg_;
   GpuTrainerOptions opts_;
+  std::vector<int> device_ids_;
   CudaContext ctx_;
   bool initialized_ = false;
   bool init_warmup_done_ = false;
@@ -357,6 +403,7 @@ class GpuTrainer {
 
   std::shared_ptr<Wavefunction> cpu_wf_init_;
   std::shared_ptr<GpuWavefunction<T>> inner_gpu_wf_;
+  std::shared_ptr<GpuWavefunction<T>> raw_wf_;
   std::shared_ptr<GpuWavefunction<T>> base_wf_;
   std::shared_ptr<GpuWavefunction<T>> wf_;
   GpuSpinorWavefunction<T>* spinor_wf_ = nullptr;
@@ -504,6 +551,15 @@ class GpuTrainer {
   std::unique_ptr<ferminet::opt::CsvStatsWriter> csv_;
   std::unique_ptr<ferminet::opt::PeriodicCheckpointer> ckpt_;
   std::string save_dir_;
+
+  // Multi-GPU walker data-parallelism state (empty / null when `num_devices() == 1`):
+  WalkerPartition walker_partition_{};
+  std::vector<double> walker_weights_;
+  std::size_t local_batch_size_ = 0;
+  std::unique_ptr<DeviceWorkerPool> worker_pool_;
+  std::unique_ptr<DeviceComm> comm_;
+  std::vector<std::unique_ptr<GpuShard>> shards_;  ///< Replicas for ranks `1 .. G-1`
+  std::vector<CudaContext*> shard_ctxs_;           ///< `[&ctx_, shards_[0]->ctx, ...]`
 };
 
 /// Type-erased runtime wrapper dispatching `kFp32`/`kTf32` (`GpuTrainer<float>`) or
@@ -564,6 +620,8 @@ class CudaTrainerRunner {
   double mcmc_width() const noexcept;
   const std::string& save_dir() const noexcept;
   std::string device_name() const;
+  int num_devices() const noexcept;
+  const std::vector<int>& device_ids() const noexcept;
   CudaPrecision precision() const noexcept { return precision_; }
   bool is_spinor() const noexcept;
   bool has_core_hole() const noexcept;

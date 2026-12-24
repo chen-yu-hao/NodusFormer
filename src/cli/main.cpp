@@ -19,6 +19,7 @@
 #include "ferminet/train/trainer.hpp"
 
 #ifdef FERMINET_HAS_CUDA_TRAIN
+#include "ferminet/cuda/comm.hpp"
 #include "ferminet/cuda/runtime.hpp"
 #include "ferminet/cuda/trainer.hpp"
 #endif
@@ -38,6 +39,7 @@ void print_usage() {
       "  --device=DEV         auto|cuda|cpu (default: auto -> cuda if built & GPU visible)\n"
       "  --gpu-workspace-mib=N  per-chunk scratch target (default: automatic from available VRAM)\n"
       "  --gpu=ID             CUDA device ordinal (default 0)\n"
+      "  --gpus=SPEC          multi-GPU CUDA device ordinals (e.g. 0,1,2,3 or all)\n"
       "  --precision=PREC     fp32|pedantic_fp32|fp64|tf32 for CUDA execution (default fp32)\n"
       "  --seed=N             master RNG seed (default 42)\n"
       "  --threads=N          OpenMP CPU walker threads (default: OMP_NUM_THREADS / all)\n"
@@ -104,6 +106,9 @@ int main(int argc, char** argv) {
   std::string precision;
   bool precision_set = false;
   int gpu_id = 0;
+  bool gpu_id_set = false;
+  std::string gpus_spec;
+  bool gpus_set = false;
   std::size_t workspace_mib = 0;
   std::vector<std::string> overrides;
   train::TrainerOptions topts;
@@ -160,7 +165,26 @@ int main(int argc, char** argv) {
         return 2;
       }
     }
-    else if (starts_with(a, "--gpu=")) gpu_id = std::atoi(a.c_str() + 6);
+    else if (starts_with(a, "--gpu=")) {
+      const char* start = a.data() + std::strlen("--gpu=");
+      const char* end = a.data() + a.size();
+      int parsed_id = -1;
+      auto parsed = std::from_chars(start, end, parsed_id);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || parsed_id < 0) {
+        std::fprintf(stderr, "Invalid --gpu value: '%s' (expected non-negative integer)\n", start);
+        return 2;
+      }
+      gpu_id = parsed_id;
+      gpu_id_set = true;
+    }
+    else if (starts_with(a, "--gpus=")) {
+      gpus_spec = a.substr(std::strlen("--gpus="));
+      if (gpus_spec.empty()) {
+        std::fprintf(stderr, "Invalid --gpus value: specification must not be empty\n");
+        return 2;
+      }
+      gpus_set = true;
+    }
     else if (starts_with(a, "--precision=")) { precision = to_lower(a.substr(12)); precision_set = true; }
     else if (starts_with(a, "--seed=")) topts.seed = std::strtoull(a.c_str() + 7, nullptr, 10);
     else if (starts_with(a, "--threads=")) topts.num_threads = std::atoi(a.c_str() + 10);
@@ -179,6 +203,12 @@ int main(int argc, char** argv) {
   try {
     if (device != "auto" && device != "cpu" && device != "cuda" && device != "gpu") {
       throw std::invalid_argument("--device must be auto, cuda, or cpu (got '" + device + "')");
+    }
+    if (gpu_id_set && gpus_set) {
+      throw std::invalid_argument("cannot specify both --gpu= and --gpus=");
+    }
+    if (gpus_set && device == "cpu") {
+      throw std::invalid_argument("cannot combine --gpus= with --device=cpu");
     }
     if (!preset.empty() && !config_path.empty()) {
       throw std::invalid_argument(
@@ -229,7 +259,13 @@ int main(int argc, char** argv) {
                 opt_lc == "ekspring" || opt_lc == "res" || opt_lc == "proximal_ekspring" ||
                 opt_lc == "adam_ekspring" || opt_lc == "lifecycle_ekspring" ||
                 opt_lc == "adam" || opt_lc == "lamb" || opt_lc == "none"));
-    if (device == "cuda" || device == "gpu") {
+    if (gpus_set) {
+      if (cuda::device_count() <= 0) {
+        throw std::runtime_error("--gpus=" + gpus_spec +
+                                 " requested, but no CUDA GPUs are visible");
+      }
+      use_cuda = true;
+    } else if (device == "cuda" || device == "gpu") {
       if (cuda::device_count() <= 0) {
         throw std::runtime_error("--device=cuda requested, but no CUDA GPUs are visible");
       }
@@ -241,7 +277,12 @@ int main(int argc, char** argv) {
     if (use_cuda) {
       cuda::GpuTrainerOptions gopts;
       gopts.seed = topts.seed;
-      gopts.device_id = gpu_id;
+      if (gpus_set) {
+        gopts.device_ids = cuda::parse_gpu_device_ids(gpus_spec);
+        gopts.device_id = gopts.device_ids.front();
+      } else {
+        gopts.device_id = gpu_id;
+      }
       gopts.workspace_bytes = workspace_mib << 20;
       gopts.precision = cuda::parse_cuda_precision(precision);
       gopts.verbose = topts.verbose;
@@ -250,8 +291,18 @@ int main(int argc, char** argv) {
 
       cuda::CudaTrainerRunner runner(cfg, gopts);
       runner.initialize();
+      std::string gpu_desc = runner.device_name();
+      if (runner.num_devices() > 1) {
+        gpu_desc = std::to_string(runner.num_devices()) + "x " + gpu_desc + " [";
+        const auto& ids = runner.device_ids();
+        for (std::size_t idx = 0; idx < ids.size(); ++idx) {
+          if (idx > 0) gpu_desc += ",";
+          gpu_desc += std::to_string(ids[idx]);
+        }
+        gpu_desc += "]";
+      }
       std::printf("[cli] backend = cuda (%s, %s) | save_dir = %s\n",
-                  runner.device_name().c_str(), cuda::cuda_precision_name(runner.precision()),
+                  gpu_desc.c_str(), cuda::cuda_precision_name(runner.precision()),
                   runner.save_dir().empty() ? "(none)" : runner.save_dir().c_str());
 
       if (benchmark) {
@@ -259,7 +310,7 @@ int main(int argc, char** argv) {
         const train::BenchmarkReport r = runner.benchmark(bench_iters);
         const std::string desc = std::string("CUDA ") +
                                  cuda::cuda_precision_name(runner.precision()) + " (" +
-                                 runner.device_name() + ")";
+                                 gpu_desc + ")";
         print_benchmark_table(desc.c_str(), r);
         return 0;
       }
@@ -271,9 +322,15 @@ int main(int argc, char** argv) {
     }
 #else
     (void)gpu_id;
+    (void)gpu_id_set;
+    (void)gpus_spec;
     (void)precision;
     (void)precision_set;
     (void)use_cuda;
+    if (gpus_set) {
+      throw std::runtime_error(
+          "--gpus= requested, but ferminet_cli was built without -DFERMINET_ENABLE_CUDA=ON");
+    }
     if (device == "cuda" || device == "gpu") {
       throw std::runtime_error(
           "--device=cuda requested, but ferminet_cli was built without -DFERMINET_ENABLE_CUDA=ON");

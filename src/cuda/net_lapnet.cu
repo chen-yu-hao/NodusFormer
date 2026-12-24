@@ -314,7 +314,7 @@ template void lapnet_linear_jet<double>(CudaContext&, ConstDeviceJetView<double>
 
 template <class T>
 GpuLapNet<T>::GpuLapNet(CudaContext& ctx, const net::LapNetWavefunction& cpu)
-    : cpu_(cpu),
+    : cpu_((ctx.bind_device(), cpu)),
       d_params_(cpu.num_params()),
       atoms_(cpu.atoms_.size()),
       spins_(cpu.system().num_electrons()) {
@@ -331,10 +331,12 @@ GpuLapNet<T>::GpuLapNet(CudaContext& ctx, const net::LapNetWavefunction& cpu)
 }
 template <class T>
 void GpuLapNet<T>::upload_params(CudaContext& ctx, const double* p) {
+  ctx.bind_device();
   detail::upload_fp64_array(ctx, p, d_params_.data(), num_params());
 }
 template <class T>
 void GpuLapNet<T>::download_params(CudaContext& ctx, double* p) const {
+  ctx.bind_device();
   detail::download_fp64_array(ctx, d_params_.data(), p, num_params());
 }
 
@@ -548,6 +550,7 @@ const T* GpuLapNet<T>::evaluation_params(CudaContext& ctx) const {
 
 template <class T>
 void GpuLapNet<T>::eval_log_psi_batch(CudaContext& ctx, std::size_t b, const T* r, T* sign, T* log) const {
+  ctx.bind_device();
   DeviceArenaScope outer(ctx.arena());
   const auto params = evaluation_params(ctx);
   this->walker_chunks(
@@ -564,6 +567,7 @@ void GpuLapNet<T>::eval_log_psi_batch(CudaContext& ctx, std::size_t b, const T* 
 template <class T>
 void GpuLapNet<T>::eval_jet_batch(CudaContext& ctx, std::size_t b, const T* r, T* sign, T* log, T* grad,
                                   T* lap, const T* metric) const {
+  ctx.bind_device();
   DeviceArenaScope outer(ctx.arena());
   const auto params = evaluation_params(ctx);
   this->walker_chunks(
@@ -583,6 +587,7 @@ template <class T>
 void GpuLapNet<T>::eval_param_grad_batch_view(CudaContext& ctx, std::size_t b, const T* r, const T* weights,
                                               T* dp, DeviceMatrixView<T> out, DeviceKfacStats<T>* stats,
                                               T* sign, T* log) const {
+  ctx.bind_device();
   if (stats) {
     if (stats->num_blocks() != cpu_.blocks_.size()) stats->init(cpu_.blocks_);
     stats->zero_async(ctx);
@@ -618,6 +623,7 @@ void GpuLapNet<T>::eval_param_grad_batch_view(CudaContext& ctx, std::size_t b, c
 template <class T>
 double GpuLapNet<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx, std::size_t b, const T* r,
                                                   const T* alpha, const T* beta, T* dp) const {
+  ctx.bind_device();
   double loss = 0;
   if (dp) FERMINET_CUDA_CHECK(cudaMemsetAsync(dp, 0, num_params() * sizeof(T), ctx.stream()));
   DeviceArenaScope outer(ctx.arena());

@@ -4084,6 +4084,7 @@ void save_plane(CudaContext& ctx,
 }
 
 struct JetGraphKey {
+  int device_id = 0;
   std::size_t B = 0;
   std::size_t chunk = 0;
   std::size_t active_state = 0;
@@ -4107,7 +4108,8 @@ struct JetGraphKey {
   std::size_t arena_off = 0;
 
   bool operator==(const JetGraphKey& o) const noexcept {
-    return B == o.B && chunk == o.chunk && active_state == o.active_state &&
+    return device_id == o.device_id && B == o.B && chunk == o.chunk &&
+           active_state == o.active_state &&
            all_states == o.all_states &&
            state_scale_bits == o.state_scale_bits && matmul_prec == o.matmul_prec &&
            record == o.record && d_R == o.d_R && d_sign == o.d_sign &&
@@ -6236,18 +6238,15 @@ void GpuNodusFormer<T>::eval_jet_batch_impl(CudaContext& ctx,
                                             const T* d_metric_chol_LT,
                                             bool all_states) const {
   if (B == 0) return;
+  ctx.bind_device();
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
   std::size_t chunk = this->jet_chunk_size_;
   // Keep `a_tm` L2-resident on wide `d_a >= 128` networks EVEN when caller (`GpuTrainer`) raises
   // `jet_chunk_size_` via `set_chunk_sizes(...)` — prevents 10x L2 thrashing!
   if (lay_.many_body_dim >= 128 && ne >= 8 && nf_attn_fast::is_non_dmma_sm80_plus<double>(ctx)) {
-    int dev = 0;
-    int l2_int = 0;
-    (void)cudaGetDevice(&dev);
-    (void)cudaDeviceGetAttribute(&l2_int, cudaDevAttrL2CacheSize, dev);
     const std::size_t l2_bytes =
-        (l2_int > 0) ? static_cast<std::size_t>(l2_int) : (32ull * 1024ull * 1024ull);
+        (ctx.props().l2_cache_bytes > 0) ? ctx.props().l2_cache_bytes : (32ull * 1024ull * 1024ull);
     const bool any_dv_batch = std::any_of(lay_.dense_attn.begin(), lay_.dense_attn.end(),
                                           [](const auto& da) { return da.is_dense_v; });
     const std::size_t d_a_b = lay_.many_body_dim;
@@ -6323,6 +6322,7 @@ void GpuNodusFormer<T>::eval_jet_batch_impl(CudaContext& ctx,
     }
     const std::size_t tot_before = ctx.arena().total_capacity_bytes();
     JetGraphKey key{};
+    key.device_id = ctx.device_id();
     key.B = B;
     key.chunk = chunk;
     key.active_state = all_states ? 0 : this->active_state();

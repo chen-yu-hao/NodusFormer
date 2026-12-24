@@ -68,6 +68,7 @@ void DeviceKfacStats<T>::init(const std::vector<ParamBlockMeta>& blocks) {
 
 template <typename T>
 void DeviceKfacStats<T>::zero_async(CudaContext& ctx) {
+  ctx.bind_device();
   for (auto& st : blocks_) {
     for (auto& kp : st.kron) {
       kp.d_A.zero(ctx.stream());
@@ -1653,6 +1654,7 @@ __global__ void eval_jastrow_per_walker_vjp_kernel(std::size_t B_c,
 template <typename T>
 void upload_fp64_array(CudaContext& ctx, const double* h_src, T* d_dst, std::size_t n) {
   if (n == 0) return;
+  ctx.bind_device();
   if constexpr (std::is_same_v<T, double>) {
     FERMINET_CUDA_CHECK(
         cudaMemcpyAsync(d_dst, h_src, n * sizeof(double), cudaMemcpyHostToDevice, ctx.stream()));
@@ -1668,6 +1670,7 @@ void upload_fp64_array(CudaContext& ctx, const double* h_src, T* d_dst, std::siz
 template <typename T>
 void download_fp64_array(CudaContext& ctx, const T* d_src, double* h_dst, std::size_t n) {
   if (n == 0) return;
+  ctx.bind_device();
   if constexpr (std::is_same_v<T, double>) {
     FERMINET_CUDA_CHECK(
         cudaMemcpyAsync(h_dst, d_src, n * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));

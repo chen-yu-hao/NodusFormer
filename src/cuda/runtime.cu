@@ -54,21 +54,26 @@ void check_cusolver_call(cusolverStatus_t st, const char* expr, const char* file
 }
 
 namespace {
+struct RegisteredStream {
+  int device_id = 0;
+  cudaStream_t stream = nullptr;
+};
+
 std::mutex& stream_registry_mutex() {
   static std::mutex mu;
   return mu;
 }
 
-std::vector<cudaStream_t>& registered_streams() {
-  static std::vector<cudaStream_t> streams;
+std::vector<RegisteredStream>& registered_streams() {
+  static std::vector<RegisteredStream> streams;
   return streams;
 }
 
-void register_cuda_stream(cudaStream_t s) noexcept {
+void register_cuda_stream(int device_id, cudaStream_t s) noexcept {
   if (s == nullptr) return;
   try {
     std::lock_guard<std::mutex> lk(stream_registry_mutex());
-    registered_streams().push_back(s);
+    registered_streams().push_back(RegisteredStream{device_id, s});
   } catch (...) {
   }
 }
@@ -78,7 +83,8 @@ void unregister_cuda_stream(cudaStream_t s) noexcept {
   try {
     std::lock_guard<std::mutex> lk(stream_registry_mutex());
     auto& vec = registered_streams();
-    auto it = std::find(vec.begin(), vec.end(), s);
+    auto it = std::find_if(vec.begin(), vec.end(),
+                           [s](const RegisteredStream& entry) { return entry.stream == s; });
     if (it != vec.end()) vec.erase(it);
   } catch (...) {
   }
@@ -87,10 +93,14 @@ void unregister_cuda_stream(cudaStream_t s) noexcept {
 
 bool any_registered_stream_capturing() noexcept {
   try {
+    int cur_dev = -1;
+    const bool have_dev = (cudaGetDevice(&cur_dev) == cudaSuccess);
     std::lock_guard<std::mutex> lk(stream_registry_mutex());
-    for (cudaStream_t s : registered_streams()) {
+    for (const RegisteredStream& entry : registered_streams()) {
+      if (have_dev && entry.device_id != cur_dev) continue;
       cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-      if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+      if (cudaStreamIsCapturing(entry.stream, &st) == cudaSuccess &&
+          st != cudaStreamCaptureStatusNone) {
         return true;
       }
     }
@@ -171,7 +181,7 @@ CudaContext::CudaContext(int device_id,
 
   try {
     FERMINET_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
-    detail::register_cuda_stream(stream_);
+    detail::register_cuda_stream(device_id_, stream_);
     FERMINET_CUBLAS_CHECK(cublasCreate(&cublas_));
     FERMINET_CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
     precision_ = static_cast<MatmulPrecision>(-1);
@@ -207,6 +217,12 @@ CudaContext::CudaContext(int device_id,
 }
 
 CudaContext::~CudaContext() {
+  int prev_dev = -1;
+  const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  const bool switched = have_prev && (prev_dev != device_id_);
+  if (switched) {
+    (void)cudaSetDevice(device_id_);
+  }
   if (cusolver_ != nullptr) {
     (void)cusolverDnDestroy(cusolver_);
   }
@@ -216,6 +232,9 @@ CudaContext::~CudaContext() {
   if (stream_ != nullptr) {
     detail::unregister_cuda_stream(stream_);
     (void)cudaStreamDestroy(stream_);
+  }
+  if (switched) {
+    (void)cudaSetDevice(prev_dev);
   }
 }
 
@@ -313,8 +332,10 @@ bool configure_kernel_smem_raw(const CudaContext& ctx,
   if (smem_bytes + e.static_smem > max_smem) return false;
   const std::size_t def_dyn = (def_smem > e.static_smem) ? (def_smem - e.static_smem) : 0;
   if (max_carveout && !e.carveout_set) {
-    (void)cudaFuncSetAttribute(kernel_fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
+    if (cudaFuncSetAttribute(kernel_fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
     e.carveout_set = true;
   }
   if (smem_bytes > def_dyn && smem_bytes > e.max_dyn_smem) {

@@ -125,15 +125,25 @@ class GpuWavefunction {
   /// Download `d_params()` into FP64 host buffer `h_params[0..num_params()-1]` (synchronizing `ctx`).
   virtual void download_params(CudaContext& ctx, double* h_params) const = 0;
 
+  /// Notify the wavefunction that `d_params()` was updated in-place externally (e.g., via
+  /// multi-GPU `cudaMemcpyPeerAsync` broadcast or direct VRAM write, without calling
+  /// `upload_params`). Invalidates parameter-dependent activation/single-electron caches while
+  /// preserving parameter-pointer-stable CUDA Graphs (which read `d_params()` directly on GPU).
+  virtual void on_params_updated() noexcept {}
+
   /// Typed host upload/download helpers (`T*`).
   void upload_params_typed(CudaContext& ctx, const T* h_params) {
-    if (num_params() == 0) return;
-    FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_params(), h_params, num_params() * sizeof(T),
-                                        cudaMemcpyHostToDevice, ctx.stream()));
-    ctx.synchronize();
+    ctx.bind_device();
+    if (num_params() > 0) {
+      FERMINET_CUDA_CHECK(cudaMemcpyAsync(d_params(), h_params, num_params() * sizeof(T),
+                                          cudaMemcpyHostToDevice, ctx.stream()));
+      ctx.synchronize();
+    }
+    on_params_updated();
   }
 
   void download_params_typed(CudaContext& ctx, T* h_params) const {
+    ctx.bind_device();
     if (num_params() == 0) return;
     FERMINET_CUDA_CHECK(cudaMemcpyAsync(h_params, d_params(), num_params() * sizeof(T),
                                         cudaMemcpyDeviceToHost, ctx.stream()));
@@ -411,6 +421,7 @@ class GpuWavefunction {
                      std::optional<std::size_t> graph_reusable = std::nullopt,
                      bool uniform_power_of_two = false) const {
     if (batch == 0) return;
+    ctx.bind_device();
     auto& arena = ctx.arena();
     auto& bytes = walker_bytes_[phase][mode];
     cudaStreamCaptureStatus capture;

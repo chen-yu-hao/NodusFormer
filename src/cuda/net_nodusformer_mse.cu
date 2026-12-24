@@ -269,6 +269,7 @@ double GpuNodusFormer<T>::eval_orbitals_mse_grad_multidet_batch(CudaContext& ctx
                                                                 const T* d_target_alpha,
                                                                 const T* d_target_beta,
                                                                 T* d_grad_params_out) const {
+  ctx.bind_device();
   if (d_grad_params_out != nullptr && num_params_ > 0) {
     FERMINET_CUDA_CHECK(
         cudaMemsetAsync(d_grad_params_out, 0, num_params_ * sizeof(T), ctx.stream()));

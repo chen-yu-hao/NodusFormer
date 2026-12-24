@@ -3,6 +3,7 @@
 # ------------------------------------------------------------------------------
 
 add_library(ferminet_cuda_train STATIC
+  src/cuda/comm.cu
   src/cuda/excited.cu
   src/cuda/trainer.cu
   src/cuda/trainer.cpp
@@ -119,6 +120,13 @@ if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_
   set_tests_properties(test_cuda_lifecycle_controller PROPERTIES TIMEOUT 600)
 endif()
 
+if(FERMINET_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_multi_gpu.cpp")
+  add_executable(test_cuda_multi_gpu tests/test_cuda_multi_gpu.cpp)
+  target_link_libraries(test_cuda_multi_gpu PRIVATE ferminet_cuda_train)
+  add_test(NAME test_cuda_multi_gpu COMMAND test_cuda_multi_gpu)
+  set_tests_properties(test_cuda_multi_gpu PROPERTIES TIMEOUT 600)
+endif()
+
 if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
   add_test(NAME test_cuda_lapnet_jaqmc COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lapnet.py" F32 F64)
@@ -129,6 +137,14 @@ if(FERMINET_BUILD_TESTS AND TARGET ferminet_cpp_py)
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cuda_walker_chunks.py")
   set_tests_properties(test_cuda_walker_chunks PROPERTIES
     ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_multi_gpu.py")
+    add_test(NAME test_python_multi_gpu COMMAND "${FERMINET_PYTHON_EXECUTABLE}"
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_multi_gpu.py")
+    set_tests_properties(test_python_multi_gpu PROPERTIES
+      ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python;OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1"
+      TIMEOUT 300)
+  endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_core_hole_pyscf.py")
     execute_process(

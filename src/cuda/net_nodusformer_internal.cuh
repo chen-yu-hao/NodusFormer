@@ -937,7 +937,13 @@ const T* build_packed_pair_weights(CudaContext& ctx, DeviceArena& arena,
                                    std::size_t H, const T* P, std::size_t& h_tot_out);
 
 template <typename T>
-void evict_se_cache(const T* d_params);
+void evict_se_cache(const T* d_params) noexcept;
+
+template <typename T>
+void evict_se_cache(int device_id, const T* d_params) noexcept;
+
+template <typename T>
+void invalidate_se_cache(int device_id, const T* d_params) noexcept;
 
 void launch_large_fp64_slogdet_inverse(CudaContext& ctx, DeviceArena& arena,
                                        std::size_t matrices, std::size_t n,

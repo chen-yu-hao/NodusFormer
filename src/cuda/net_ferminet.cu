@@ -636,6 +636,7 @@ GpuFermiNet<T>::GpuFermiNet(CudaContext& ctx,
 template <typename T>
 GpuFermiNet<T>::GpuFermiNet(CudaContext& ctx, const net::FermiNetWavefunction& cpu_wf)
     : sys_(cpu_wf.system()), cfg_(cpu_wf.config()) {
+  ctx.bind_device();
   if (cfg_.complex_output) {
     throw std::invalid_argument("GpuFermiNet: complex_output is not supported on GPU");
   }
@@ -842,11 +843,13 @@ GpuFermiNet<T>::GpuFermiNet(CudaContext& ctx, const net::FermiNetWavefunction& c
 
 template <typename T>
 void GpuFermiNet<T>::upload_params(CudaContext& ctx, const double* h_params) {
+  ctx.bind_device();
   detail::upload_fp64_array<T>(ctx, h_params, d_params_.data(), num_params_);
 }
 
 template <typename T>
 void GpuFermiNet<T>::download_params(CudaContext& ctx, double* h_params) const {
+  ctx.bind_device();
   detail::download_fp64_array<T>(ctx, d_params_.data(), h_params, num_params_);
 }
 
@@ -1053,6 +1056,7 @@ void GpuFermiNet<T>::eval_log_psi_batch(CudaContext& ctx,
                                         const T* d_R,
                                         T* d_sign,
                                         T* d_log_abs) const {
+  ctx.bind_device();
   const std::size_t D = 3 * sys_.num_electrons();
   const std::size_t chunk = this->log_psi_chunk_size_;
   this->walker_chunks(ctx, B, chunk, this->Forward, 0,
@@ -1328,6 +1332,7 @@ void GpuFermiNet<T>::eval_jet_batch(CudaContext& ctx,
                                     T* d_grad_r,
                                     T* d_lap_r,
                                     const T* d_metric_chol_LT) const {
+  ctx.bind_device();
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t chunk = this->jet_chunk_size_;
@@ -1894,6 +1899,7 @@ void GpuFermiNet<T>::eval_param_grad_batch_view(CudaContext& ctx,
                                                 DeviceKfacStats<T>* kfac_stats,
                                                 T* d_sign_out,
                                                 T* d_log_abs_out) const {
+  ctx.bind_device();
   if (kfac_stats != nullptr) {
     if (kfac_stats->num_blocks() != blocks_.size()) {
       kfac_stats->init(blocks_);
@@ -2422,6 +2428,7 @@ double GpuFermiNet<T>::eval_orbitals_mse_grad_batch(CudaContext& ctx,
                                                     const T* d_target_alpha,
                                                     const T* d_target_beta,
                                                     T* d_grad_params_out) const {
+  ctx.bind_device();
   if (d_grad_params_out != nullptr && num_params_ > 0) {
     FERMINET_CUDA_CHECK(
         cudaMemsetAsync(d_grad_params_out, 0, num_params_ * sizeof(T), ctx.stream()));

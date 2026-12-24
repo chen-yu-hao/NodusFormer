@@ -393,6 +393,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
 
   void upload_params(CudaContext& ctx, const double* h_params) override;
   void download_params(CudaContext& ctx, double* h_params) const override;
+  void on_params_updated() noexcept override;
 
   const net::NodusFormerConfig& config() const noexcept { return cfg_; }
   void set_spins(CudaContext& ctx, std::vector<double> spins);
@@ -749,6 +750,7 @@ class GpuNodusFormer final : public GpuWavefunction<T> {
   std::vector<ParamBlockMeta> blocks_;
 
   friend struct detail::NodusFormerAccess;
+  int device_id_ = 0;
   DeviceBuffer<T> d_params_;
   DeviceBuffer<T> d_atoms_;
   DeviceBuffer<T> d_spins_;
@@ -842,6 +844,7 @@ class GpuFirNodusFormer final : public GpuWavefunction<T> {
 
   void upload_params(CudaContext& ctx, const double* h_params) override;
   void download_params(CudaContext& ctx, double* h_params) const override;
+  void on_params_updated() noexcept override;
 
   const net::FirNodusFormerConfig& config() const noexcept { return cfg_; }
   const net::FirNodusFormerWavefunction::Layout& layout() const noexcept { return lay_; }

@@ -2993,12 +2993,14 @@ void launch_large_fp64_slogdet_inverse(CudaContext& ctx, DeviceArena& arena,
 
 template <typename T>
 GpuNodusFormer<T>::GpuNodusFormer(CudaContext& ctx, const net::NodusFormerWavefunction& cpu_wf)
-    : sys_(cpu_wf.system()),
+    // Bind the context's device BEFORE any member `DeviceBuffer`/`DeviceArena` allocation (multi-GPU safety).
+    : sys_((ctx.bind_device(), cpu_wf.system())),
       cfg_(cpu_wf.config()),
       lay_(cpu_wf.layout()),
       spins_(cpu_wf.spins()),
       num_params_(cpu_wf.num_params()),
       blocks_(cpu_wf.param_blocks()),
+      device_id_(ctx.device_id()),
       d_params_(cpu_wf.num_params()),
       d_atoms_(cpu_wf.system().num_atoms() * 3),
       d_spins_(cpu_wf.system().num_electrons()) {
@@ -3114,19 +3116,26 @@ GpuNodusFormer<T>::~GpuNodusFormer() {
   invalidate_log_psi_graphs();
   detail_nf::destroy_jet_graphs(this);
   if (d_params_.data() != nullptr) {
-    detail_nf::evict_se_cache<T>(d_params_.data());
+    detail_nf::evict_se_cache<T>(device_id_, d_params_.data());
   }
 }
 
 template <typename T>
 void GpuNodusFormer<T>::upload_params(CudaContext& ctx, const double* h_params) {
-  tape_.batch = 0;
+  ctx.bind_device();
   detail::upload_fp64_array<T>(ctx, h_params, d_params_.data(), num_params_);
+  on_params_updated();
 }
 
 template <typename T>
 void GpuNodusFormer<T>::download_params(CudaContext& ctx, double* h_params) const {
+  ctx.bind_device();
   detail::download_fp64_array<T>(ctx, d_params_.data(), h_params, num_params_);
+}
+
+template <typename T>
+void GpuNodusFormer<T>::on_params_updated() noexcept {
+  invalidate_eval_caches();
 }
 
 template <typename T>
@@ -3134,9 +3143,10 @@ void GpuNodusFormer<T>::set_spins(CudaContext& ctx, std::vector<double> spins) {
   if (spins.size() != sys_.num_electrons()) {
     throw std::invalid_argument("GpuNodusFormer::set_spins: length mismatch");
   }
-  tape_.batch = 0;
+  ctx.bind_device();
   spins_ = std::move(spins);
   detail::upload_fp64_array<T>(ctx, spins_.data(), d_spins_.data(), spins_.size());
+  on_params_updated();
 }
 
 
@@ -3327,6 +3337,7 @@ template <typename T>
 
 typename GpuNodusFormer<T>::DetDiagnostics GpuNodusFormer<T>::det_diagnostics(
     CudaContext& ctx) const {
+  ctx.bind_device();
   DetDiagnostics out;
   const std::size_t B = last_raw_logdets_batch_;
   const std::size_t K = cfg_.determinants;
@@ -3799,7 +3810,9 @@ static void apply_det_gauge_impl(CudaContext& ctx,
 template <typename T>
 void GpuNodusFormer<T>::invalidate_eval_caches() noexcept {
   tape_.batch = 0;
-  detail_nf::evict_se_cache<T>(d_params_.data());
+  if (d_params_.data() != nullptr) {
+    detail_nf::invalidate_se_cache<T>(device_id_, d_params_.data());
+  }
 }
 
 template <typename T>
@@ -3954,6 +3967,7 @@ typename GpuNodusFormer<T>::DetMitosisPlan GpuNodusFormer<T>::mitosis_dead_dets(
   template void GpuNodusFormer<T>::invalidate_log_psi_graphs() const noexcept; \
   template void GpuNodusFormer<T>::upload_params(CudaContext&, const double*); \
   template void GpuNodusFormer<T>::download_params(CudaContext&, double*) const; \
+  template void GpuNodusFormer<T>::on_params_updated() noexcept; \
   template void GpuNodusFormer<T>::set_spins(CudaContext&, std::vector<double>); \
   template bool GpuNodusFormer<T>::prepare_tape(CudaContext&, std::size_t, const T*) const; \
   template bool GpuNodusFormer<T>::matches_tape(CudaContext&, std::size_t, const T*) const; \

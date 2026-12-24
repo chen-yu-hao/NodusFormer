@@ -1363,10 +1363,11 @@ void GpuFirNodusFormer<T>::maybe_release_idle_caches(CudaContext& ctx,
 template <typename T>
 void GpuFirNodusFormer<T>::upload_params(CudaContext& ctx, const double* h_params) {
   ctx.bind_device();
-  tape_.batch = 0;
-  if (num_params_ == 0) return;
-  detail::upload_fp64_array<T>(ctx, h_params, d_params_.data(), num_params_);
-  ctx.synchronize();
+  if (num_params_ > 0) {
+    detail::upload_fp64_array<T>(ctx, h_params, d_params_.data(), num_params_);
+    ctx.synchronize();
+  }
+  on_params_updated();
 }
 
 template <typename T>
@@ -1375,6 +1376,12 @@ void GpuFirNodusFormer<T>::download_params(CudaContext& ctx, double* h_params) c
   if (num_params_ == 0) return;
   detail::download_fp64_array<T>(ctx, d_params_.data(), h_params, num_params_);
   ctx.synchronize();
+}
+
+template <typename T>
+void GpuFirNodusFormer<T>::on_params_updated() noexcept {
+  tape_.batch = 0;
+  tape_.level = TapeLevel::kNone;
 }
 
 template <typename T>
@@ -1703,6 +1710,7 @@ typename GpuFirNodusFormer<T>::TapeLevel GpuFirNodusFormer<T>::matches_tape(
   template void GpuFirNodusFormer<T>::maybe_release_idle_caches(CudaContext&, std::size_t) const; \
   template void GpuFirNodusFormer<T>::upload_params(CudaContext&, const double*); \
   template void GpuFirNodusFormer<T>::download_params(CudaContext&, double*) const; \
+  template void GpuFirNodusFormer<T>::on_params_updated() noexcept; \
   template void GpuFirNodusFormer<T>::set_spins(CudaContext&, std::vector<double>); \
   template typename GpuFirNodusFormer<T>::TapeLevel GpuFirNodusFormer<T>::prepare_tape(CudaContext&, std::size_t, const T*) const; \
   template typename GpuFirNodusFormer<T>::TapeLevel GpuFirNodusFormer<T>::matches_tape(CudaContext&, std::size_t, const T*) const;

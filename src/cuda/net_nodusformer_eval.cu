@@ -809,11 +809,23 @@ __global__ void accum_nf_coord_vjp_upair_warp_kernel(std::size_t B_c,
 
 namespace detail_nf {
 template <typename T>
-void evict_se_cache(const T* d_params) {
+void evict_se_cache(const T* d_params) noexcept {
   nf_se::evict_se_cache_for_params<T>(d_params);
 }
-template void evict_se_cache<float>(const float*);
-template void evict_se_cache<double>(const double*);
+template <typename T>
+void evict_se_cache(int device_id, const T* d_params) noexcept {
+  nf_se::evict_se_cache_for_params<T>(device_id, d_params);
+}
+template <typename T>
+void invalidate_se_cache(int device_id, const T* d_params) noexcept {
+  nf_se::invalidate_se_cache_for_params<T>(device_id, d_params);
+}
+template void evict_se_cache<float>(const float*) noexcept;
+template void evict_se_cache<double>(const double*) noexcept;
+template void evict_se_cache<float>(int, const float*) noexcept;
+template void evict_se_cache<double>(int, const double*) noexcept;
+template void invalidate_se_cache<float>(int, const float*) noexcept;
+template void invalidate_se_cache<double>(int, const double*) noexcept;
 }  // namespace detail_nf
 
 template <typename T>
@@ -1496,6 +1508,7 @@ void GpuNodusFormer<T>::eval_log_psi_batch(CudaContext& ctx,
                                            T* d_sign,
                                            T* d_log_abs) const {
   if (B == 0) return;
+  ctx.bind_device();
   const std::size_t ne = sys_.num_electrons();
   const std::size_t D = 3 * ne;
   const std::size_t auto_cap =
@@ -1528,6 +1541,7 @@ void GpuNodusFormer<T>::eval_states_log_psi_batch(CudaContext& ctx,
                                                   T* d_sign_s_x_b,
                                                   T* d_log_abs_s_x_b) const {
   if (B == 0) return;
+  ctx.bind_device();
   if (lay_.num_states <= 1) {
     eval_log_psi_batch(ctx, B, d_R, d_sign_s_x_b, d_log_abs_s_x_b);
     return;
@@ -2984,6 +2998,7 @@ void GpuNodusFormer<T>::eval_val_grad_batch(CudaContext& ctx,
                                             T* d_grad_r,
                                             const T* d_metric_chol_LT) const {
   if (B == 0) return;
+  ctx.bind_device();
   if (d_grad_r == nullptr) {
     eval_log_psi_batch(ctx, B, d_R, d_sign, d_log_abs);
     return;
@@ -3036,6 +3051,7 @@ void GpuNodusFormer<T>::eval_single_electron_batch(CudaContext& ctx,
                                                    const T* d_move_pos_3,
                                                    T* d_sign_out,
                                                    T* d_log_abs_out) const {
+  ctx.bind_device();
   auto fallback_fn = [this](CudaContext& c, std::size_t b, const T* r, T* s, T* la) {
     // Calibrate separately so the first fallback and subsequent full forwards
     // use the same GEMM shapes instead of splitting the first batch as 1 + (b-1).

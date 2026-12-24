@@ -1,6 +1,7 @@
 #include "bindings_common.hpp"
 
 #ifdef FERMINET_HAS_CUDA_TRAIN
+#include "ferminet/cuda/comm.hpp"
 #include "ferminet/cuda/trainer.hpp"
 #include "ferminet/ham/scf.hpp"
 #endif
@@ -28,13 +29,17 @@ struct PyGpuTrainer {
 }  // namespace
 
 void bind_cuda_trainer(py::module_& m) {
+  m.def("parse_gpu_device_ids", &cuda::parse_gpu_device_ids, py::arg("spec"),
+        "Parse a CUDA GPU specification (e.g. '0,1,2,3' or 'all') into validated device ordinals");
+
   py::class_<PyGpuTrainer, std::shared_ptr<PyGpuTrainer>>(m, "GpuTrainer")
       .def(py::init([](const opt::FermiNetConfig& cfg, const std::string& precision, int device_id,
                        std::uint64_t seed, bool verbose, bool write_outputs, int print_every,
-                       std::size_t workspace_mib) {
+                       std::size_t workspace_mib, std::vector<int> device_ids) {
              cuda::GpuTrainerOptions o;
              o.seed = seed;
              o.device_id = device_id;
+             o.device_ids = std::move(device_ids);
              o.precision = cuda::parse_cuda_precision(precision);
              o.verbose = verbose;
              o.write_outputs = write_outputs;
@@ -45,14 +50,15 @@ void bind_cuda_trainer(py::module_& m) {
              o.workspace_bytes = workspace_mib << 20;
              py::gil_scoped_release nogil;
              auto t = std::make_shared<PyGpuTrainer>();
-             t->device_id = device_id;
-             t->bind_device();
              t->runner = std::make_unique<cuda::CudaTrainerRunner>(cfg, o);
+             t->device_id = t->runner->device_ids().front();
+             t->bind_device();
              return t;
            }),
            py::arg("config"), py::arg("precision") = "fp32", py::arg("device_id") = 0,
            py::arg("seed") = 42, py::arg("verbose") = true, py::arg("write_outputs") = false,
-           py::arg("print_every") = 10, py::arg("workspace_mib") = 0)
+           py::arg("print_every") = 10, py::arg("workspace_mib") = 0,
+           py::arg("device_ids") = std::vector<int>{})
       .def("set_scf", [](PyGpuTrainer& t, std::shared_ptr<ham::ScfWavefunction> scf) {
              if (!scf) throw std::invalid_argument("GpuTrainer.set_scf: scf_wavefunction must not be None");
              const auto spec = scf->spec();
@@ -395,6 +401,20 @@ void bind_cuda_trainer(py::module_& m) {
              py::gil_scoped_release g;
              std::lock_guard<std::recursive_mutex> lk(t.mu);
              return t.runner->device_name();
+           })
+      .def_property_readonly("num_devices", [](const PyGpuTrainer& t) {
+             py::gil_scoped_release g;
+             std::lock_guard<std::recursive_mutex> lk(t.mu);
+             return t.runner->num_devices();
+           })
+      .def_property_readonly("device_ids", [](const PyGpuTrainer& t) {
+             std::vector<int> ids;
+             {
+               py::gil_scoped_release g;
+               std::lock_guard<std::recursive_mutex> lk(t.mu);
+               ids = t.runner->device_ids();
+             }
+             return ids;
            })
       .def_property_readonly("precision", [](const PyGpuTrainer& t) {
         py::gil_scoped_release g;

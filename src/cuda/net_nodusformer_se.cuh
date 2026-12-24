@@ -18,9 +18,11 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace ferminet::cuda::nf_se {
@@ -6286,6 +6288,7 @@ struct SeStageBSlot {
 template <typename T>
 struct SeBaseCache {
   bool valid = false;
+  bool params_dirty = false;
   std::uint64_t lru_tick = 0;
   std::size_t alloc_bytes = 0;
   int device_id = -1;
@@ -6378,6 +6381,7 @@ struct SeBaseCache {
 
   void release() {
     valid = false;
+    params_dirty = false;
     alloc_bytes = 0;
     device_id = -1;
     d_params_ptr = nullptr;
@@ -6470,9 +6474,22 @@ struct SeCachePool {
     return entries[chosen];
   }
 
-  void evict_params(const void* d_params_ptr) {
+  void evict_params(int dev_id, const void* d_params_ptr) {
     for (auto& e : entries) {
-      if (static_cast<const void*>(e.d_params_ptr) == d_params_ptr) e.release();
+      if ((dev_id < 0 || e.device_id == dev_id) &&
+          static_cast<const void*>(e.d_params_ptr) == d_params_ptr) {
+        e.release();
+      }
+    }
+  }
+
+  void invalidate_params(int dev_id, const void* d_params_ptr) noexcept {
+    for (auto& e : entries) {
+      if (e.valid && (dev_id < 0 || e.device_id == dev_id) &&
+          static_cast<const void*>(e.d_params_ptr) == d_params_ptr) {
+        e.params_dirty = true;
+        e.invalidate_slots();
+      }
     }
   }
 
@@ -6482,12 +6499,50 @@ struct SeCachePool {
 };
 
 template <typename T>
-inline std::pair<std::mutex&, SeCachePool<T>&> get_se_cache_pool() {
-  static std::mutex s_mu;
-  // Immortal singleton pool: avoids `cudaFree` during static teardown after CUDA driver unload;
-  // entries are explicitly bounded/evicted on key mismatch, VRAM pressure, or `evict_se_cache_for_params`.
-  static SeCachePool<T>* s_pool = new SeCachePool<T>();
-  return {s_mu, *s_pool};
+struct SeDevicePoolSlot {
+  std::mutex mu;
+  SeCachePool<T> pool;
+};
+
+template <typename T>
+struct SeDevicePoolRegistry {
+  std::mutex reg_mu;
+  std::unordered_map<int, std::unique_ptr<SeDevicePoolSlot<T>>> by_device;
+
+  SeDevicePoolSlot<T>& get_or_create(int device_id) {
+    std::lock_guard<std::mutex> lk(reg_mu);
+    auto& ptr = by_device[device_id];
+    if (!ptr) ptr = std::make_unique<SeDevicePoolSlot<T>>();
+    return *ptr;
+  }
+
+  SeDevicePoolSlot<T>* find(int device_id) noexcept {
+    try {
+      std::lock_guard<std::mutex> lk(reg_mu);
+      auto it = by_device.find(device_id);
+      return (it != by_device.end()) ? it->second.get() : nullptr;
+    } catch (...) {
+      return nullptr;
+    }
+  }
+
+  std::vector<SeDevicePoolSlot<T>*> snapshot_all() {
+    std::lock_guard<std::mutex> lk(reg_mu);
+    std::vector<SeDevicePoolSlot<T>*> out;
+    out.reserve(by_device.size());
+    for (auto& kv : by_device) {
+      if (kv.second) out.push_back(kv.second.get());
+    }
+    return out;
+  }
+};
+
+template <typename T>
+inline SeDevicePoolRegistry<T>& get_se_cache_registry() {
+  // Immortal singleton registry: avoids `cudaFree` during static teardown after CUDA driver unload;
+  // each GPU owns an independent `SeDevicePoolSlot<T>` (own mutex + own LRU/VRAM budget).
+  static auto* s_reg = new SeDevicePoolRegistry<T>();
+  return *s_reg;
 }
 
 inline std::uint64_t se_compute_config_fingerprint(
@@ -6652,17 +6707,47 @@ inline std::size_t se_compute_param_span(const SystemSpec& sys,
 // =============================================================================
 
 template <typename T>
-inline void evict_se_cache_for_params(const T* d_params) {
-  auto pool_pair = detail_se::get_se_cache_pool<T>();
-  std::lock_guard<std::mutex> lk(pool_pair.first);
-  pool_pair.second.evict_params(static_cast<const void*>(d_params));
+inline void evict_se_cache_for_params(int device_id, const T* d_params) noexcept {
+  if (d_params == nullptr) return;
+  try {
+    if (auto* slot = detail_se::get_se_cache_registry<T>().find(device_id)) {
+      std::lock_guard<std::mutex> lk(slot->mu);
+      slot->pool.evict_params(device_id, static_cast<const void*>(d_params));
+    }
+  } catch (...) {
+  }
+}
+
+template <typename T>
+inline void invalidate_se_cache_for_params(int device_id, const T* d_params) noexcept {
+  if (d_params == nullptr) return;
+  try {
+    if (auto* slot = detail_se::get_se_cache_registry<T>().find(device_id)) {
+      std::lock_guard<std::mutex> lk(slot->mu);
+      slot->pool.invalidate_params(device_id, static_cast<const void*>(d_params));
+    }
+  } catch (...) {
+  }
+}
+
+template <typename T>
+inline void evict_se_cache_for_params(const T* d_params) noexcept {
+  if (d_params == nullptr) return;
+  try {
+    for (auto* slot : detail_se::get_se_cache_registry<T>().snapshot_all()) {
+      std::lock_guard<std::mutex> lk(slot->mu);
+      slot->pool.evict_params(-1, static_cast<const void*>(d_params));
+    }
+  } catch (...) {
+  }
 }
 
 template <typename T>
 inline void clear_se_cache() {
-  auto pool_pair = detail_se::get_se_cache_pool<T>();
-  std::lock_guard<std::mutex> lk(pool_pair.first);
-  pool_pair.second.clear_all();
+  for (auto* slot : detail_se::get_se_cache_registry<T>().snapshot_all()) {
+    std::lock_guard<std::mutex> lk(slot->mu);
+    slot->pool.clear_all();
+  }
 }
 
 inline bool supports_single_electron_batch(const SystemSpec& sys,
@@ -6928,17 +7013,18 @@ void eval_single_electron_batch_impl(
   std::size_t prof_n_ref = 0;
   const char* prof_hit = "cold";
   prof_mark(ev_t0);
-  auto pool_pair = get_se_cache_pool<T>();
-  std::unique_lock<std::mutex> cache_lk(pool_pair.first, std::defer_lock);
+  auto& dev_slot = get_se_cache_registry<T>().get_or_create(ctx.device_id());
+  std::unique_lock<std::mutex> cache_lk(dev_slot.mu, std::defer_lock);
   SeBaseCache<T>* pcache_ptr = nullptr;
   if (use_persistent_cache) {
     cache_lk.lock();
-    pcache_ptr = &pool_pair.second.acquire(
+    pcache_ptr = &dev_slot.pool.acquire(
         ctx.device_id(), d_params, s_idx, cur_cfg_fp, need_persist_bytes, persist_cap);
   }
 
   const bool cache_key_ok =
       use_persistent_cache && pcache_ptr != nullptr && pcache_ptr->valid &&
+      !pcache_ptr->params_dirty &&
       (pcache_ptr->device_id == ctx.device_id()) &&
       (pcache_ptr->d_params_ptr == d_params) &&
       (pcache_ptr->d_atoms_ptr == d_atoms) &&
@@ -7332,6 +7418,7 @@ void eval_single_electron_batch_impl(
 
       if (need_stage_a) {
         pcache.valid = false;
+        pcache.params_dirty = false;
         pcache.invalidate_slots();
         pcache.release_unused_buffers(use_lemma, use_df64_inv, use_l0_o_cache,
                                       h_tot > 0, nj_enabled, any_jastrow);
@@ -7744,6 +7831,7 @@ FERMINET_CUDA_LAUNCH_CHECK();
         pcache.add_simple_ee = add_simple_ee;
         pcache.use_lemma = use_lemma;
         pcache.use_df64_inv = use_df64_inv;
+        pcache.params_dirty = false;
         pcache.valid = true;
       }
     }  // `need_stage_a`
