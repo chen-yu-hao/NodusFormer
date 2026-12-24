@@ -238,6 +238,14 @@ class GpuTrainer {
   const opt::GpuEkSpringOptimizer<T>* ekspring_optimizer() const noexcept {
     return ekspring_.get();
   }
+  const opt::GpuKSpringOptimizer<T>* kspring_optimizer() const noexcept {
+    return kspring_.get();
+  }
+  const opt::GpuKfacOptimizer<T>* kfac_optimizer() const noexcept {
+    return kfac_.get();
+  }
+  std::size_t symm_cache_hits() const noexcept;
+  std::size_t symm_cache_misses() const noexcept;
   const ferminet::opt::LifecycleController& lifecycle_controller() const noexcept {
     return lifecycle_ctrl_;
   }
@@ -353,6 +361,8 @@ class GpuTrainer {
   bool multi_gpu_active() const noexcept { return !shards_.empty(); }
   void validate_multi_gpu_config_pre_build() const;
   void build_multi_gpu_shards();
+  void wire_multi_gpu_exec_hooks() noexcept;
+  void clear_multi_gpu_exec_hooks() noexcept;
   void sync_all_shards() const;
   void broadcast_params_to_shards();
   void invalidate_all_sampler_caches(bool clear_momentum_and_prev = false) noexcept;
@@ -361,7 +371,8 @@ class GpuTrainer {
   void eval_local_energy_parallel(std::uint64_t base_seed,
                                   std::uint64_t step_idx,
                                   T* d_E_L_out,
-                                  T* d_log_abs_out = nullptr);
+                                  T* d_log_abs_out = nullptr,
+                                  T* d_sign_out = nullptr);
   void eval_param_grad_parallel(const T* d_grad_weights_global,
                                 T* d_grad_out,
                                 DeviceKfacStats<T>* kfac_stats_out);
@@ -414,6 +425,7 @@ class GpuTrainer {
 
   std::unique_ptr<GpuSymmetryPenalty<T>> symm_penalty_;
   std::unique_ptr<GpuSymmetryObservable<T>> symm_obs_;
+  GpuSymmetryEvalCache<T> symm_cache_;
   std::unique_ptr<GpuS2Evaluator<T>> s2_eval_;
   std::optional<ham::CoreOrbitalSpec> core_hole_spec_;
   std::unique_ptr<GpuCoreHoleProjector<T>> core_hole_eval_;

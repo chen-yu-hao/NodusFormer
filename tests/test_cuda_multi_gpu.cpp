@@ -32,9 +32,13 @@
 
 #include "ferminet/cuda/buffer.hpp"
 #include "ferminet/cuda/comm.hpp"
+#include "ferminet/cuda/net.hpp"
+#include "ferminet/cuda/opt.hpp"
 #include "ferminet/cuda/runtime.hpp"
+#include "ferminet/cuda/symmetry.hpp"
 #include "ferminet/cuda/trainer.hpp"
 #include "ferminet/cuda/wavefunction.hpp"
+#include "ferminet/net/symmetry.hpp"
 #include "ferminet/train/trainer.hpp"
 
 using namespace ferminet;
@@ -140,6 +144,54 @@ void test_partition_walkers_and_seeds() {
     CHECK(s1 == s2, "derive_rank_seed must be deterministic for rank %d", r);
     CHECK(seen.insert(s1).second, "derive_rank_seed produced collision at rank %d", r);
   }
+}
+
+void test_phase2_config_defaults_and_roundtrip() {
+  std::printf("\n=== 1a2. Config Defaults & JSON Round-Trip (Items 2 & 4, Host-Only) ===\n");
+
+  // Item 4: ResConfig default subsample_mode is JitteredStratified
+  const opt::ResConfig rc_default{};
+  CHECK(rc_default.subsample_mode == opt::SubsampleMode::JitteredStratified,
+        "ResConfig().subsample_mode must default to SubsampleMode::JitteredStratified");
+
+  opt::FermiNetConfig cfg = train::make_preset("be");
+  cfg.optim.optimizer = "res";
+  cfg.sync_subconfigs();
+  const opt::EkSpringConfig ec_res = cfg.optim.resolved_ekspring_config();
+  CHECK(ec_res.subsample_mode == opt::SubsampleMode::JitteredStratified,
+        "Resolved RES EkSpringConfig must default to JitteredStratified");
+
+  // Item 2: optim.det_gauge_flush_threshold default = 0.05, CLI override, JSON round-trip, validation
+  CHECK(std::abs(cfg.optim.det_gauge_flush_threshold - 0.05) < 1e-15,
+        "optim.det_gauge_flush_threshold default must be 0.05 (got %.6g)",
+        cfg.optim.det_gauge_flush_threshold);
+
+  cfg.apply_cli_override("optim.det_gauge_flush_threshold=0.125");
+  cfg.validate();
+  CHECK(std::abs(cfg.optim.det_gauge_flush_threshold - 0.125) < 1e-15,
+        "CLI override optim.det_gauge_flush_threshold=0.125 failed");
+
+  const opt::FermiNetConfig rt = opt::FermiNetConfig::from_json(cfg.to_json());
+  rt.validate();
+  CHECK(std::abs(rt.optim.det_gauge_flush_threshold - 0.125) < 1e-15,
+        "JSON round-trip for optim.det_gauge_flush_threshold failed (got %.6g)",
+        rt.optim.det_gauge_flush_threshold);
+
+  // Zero threshold is allowed (MinIncl 0.0); negative must fail validation
+  {
+    opt::FermiNetConfig c0 = cfg;
+    c0.apply_cli_override("optim.det_gauge_flush_threshold=0.0");
+    c0.validate();
+    CHECK(c0.optim.det_gauge_flush_threshold == 0.0,
+          "optim.det_gauge_flush_threshold=0.0 must be accepted");
+  }
+  CHECK(throws_invalid_arg([&] {
+          opt::FermiNetConfig bad = cfg;
+          bad.apply_cli_override("optim.det_gauge_flush_threshold=-0.01");
+          bad.validate();
+        }),
+        "Negative optim.det_gauge_flush_threshold must throw std::invalid_argument");
+  std::printf("  ResConfig::JitteredStratified & det_gauge_flush_threshold=0.05 round-trip OK\n");
 }
 
 void test_parse_gpu_device_ids(int n_dev) {
@@ -996,7 +1048,1007 @@ void test_unsupported_mode_rejections(int n_dev) {
     o.spring_max_dense_bytes = 64;  // tiny cap -> guaranteed rejection
     check_init_rejects("spring exceeding spring_max_dense_bytes", c, o);
   }
-  std::printf("  All 10 unsupported Phase 1 multi-GPU rejections verified\n");
+  // core_hole, spin_energy, observables.s2, point-group dual symmetry remain rejected
+  {
+    auto c = make_compact_nodusformer_cfg("be", 16, "adam");
+    c.optim.core_hole.enabled = true;
+    c.optim.core_hole.basis = "sto-3g";
+    check_init_rejects("optim.core_hole.enabled=true", c, opts_2g);
+  }
+  {
+    auto c = make_compact_nodusformer_cfg("be", 16, "adam");
+    c.optim.spin_energy = 0.5;
+    check_init_rejects("optim.spin_energy!=0", c, opts_2g);
+  }
+  {
+    auto c = make_compact_nodusformer_cfg("be", 16, "adam");
+    c.observables.s2 = true;
+    check_init_rejects("observables.s2=true", c, opts_2g);
+  }
+  {
+    auto c = make_compact_nodusformer_cfg("be", 16, "adam");
+    c.optim.symmetry.enabled = true;
+    c.optim.symmetry.group = "c2v";
+    c.optim.symmetry.irrep = "A1";
+    check_init_rejects("point-group optim.symmetry (c2v)", c, opts_2g);
+  }
+  // Item 5: non-point-group optim.symmetry + observables.symmetry (inversion) MUST NOT throw!
+  {
+    auto c = make_compact_nodusformer_cfg("be", 16, "res");
+    c.optim.symmetry.enabled = true;
+    c.optim.symmetry.group = "inversion";
+    c.optim.symmetry.target = 1.0;
+    c.optim.symmetry.weight = 1.0;
+    c.observables.symmetry.enabled = true;
+    c.sync_subconfigs();
+    bool threw = false;
+    try {
+      cuda::CudaTrainerRunner tr(c, opts_2g);
+      tr.initialize();
+    } catch (...) {
+      threw = true;
+    }
+    CHECK(!threw, "Multi-GPU must accept optim.symmetry + observables.symmetry (inversion)");
+  }
+  std::printf("  All Phase 1 rejections + inversion symmetry acceptance verified\n");
+}
+
+// =============================================================================
+// 6b. Multi-GPU Performance & Algorithmic Upgrade Verification (Items 1 - 5)
+// =============================================================================
+
+struct ScopedEnvVar {
+  std::string name;
+  bool had_prev = false;
+  std::string prev_val;
+
+  ScopedEnvVar(const char* key, const char* value) : name(key) {
+    if (const char* cur = std::getenv(key); cur != nullptr) {
+      had_prev = true;
+      prev_val = cur;
+    }
+    if (value != nullptr) {
+      ::setenv(name.c_str(), value, 1);
+    } else {
+      ::unsetenv(name.c_str());
+    }
+  }
+  ~ScopedEnvVar() {
+    if (had_prev) {
+      ::setenv(name.c_str(), prev_val.c_str(), 1);
+    } else {
+      ::unsetenv(name.c_str());
+    }
+  }
+};
+
+// --- Item 5 (1-GPU): Inversion Symmetry Psi(-R) Cache Reuse & Uncached Reference ---
+void test_item5_symmetry_cache_single_gpu() {
+  std::printf("\n=== 6b-5a. Item 5: 1-GPU Inversion Symmetry Psi(-R) Cache Reuse ===\n");
+
+  // (a) Direct GpuSymmetryEvalCache + GpuSymmetryPenalty + GpuSymmetryObservable + merge_shard_reports
+  {
+    auto cfg = make_compact_nodusformer_cfg("be", 17, "adam");
+    cuda::GpuTrainer<double> tr(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 501));
+    tr.initialize();
+    auto& ctx = tr.context();
+    const auto& wf = tr.gpu_wavefunction();
+    const std::size_t B = cfg.batch_size;
+    const std::size_t D = 3 * tr.system().num_electrons();
+    const auto h_w = tr.download_walkers();
+
+    cuda::DeviceBuffer<double> d_R(B * D), d_base_s(B), d_base_l(B);
+    d_R.upload(h_w.data(), B * D, ctx.stream());
+    wf.eval_log_psi_batch(ctx, B, d_R.data(), d_base_s.data(), d_base_l.data());
+    ctx.synchronize();
+
+    const std::vector<net::SymmetryOp> ops = {net::make_inversion_op(+1.0, 2.0)};
+    cuda::GpuSymmetryPenalty<double> pen(ops);
+    cuda::GpuSymmetryObservable<double> obs(ops);
+
+    // Uncached reference
+    const double pen_ref = pen.eval_batch(ctx, wf, B, d_R.data(), d_base_s.data(), d_base_l.data(),
+                                          11ULL, 0ULL, nullptr, nullptr, nullptr);
+    const auto rep_ref =
+        obs.eval_batch(ctx, wf, B, d_R.data(), d_base_s.data(), d_base_l.data(), 0.01, 0.01, nullptr);
+
+    // Cached: penalty populates Psi(-R), observable reuses with ZERO additional misses
+    cuda::GpuSymmetryEvalCache<double> cache;
+    cache.begin_step(d_R.data(), B);
+    const double pen_cached = pen.eval_batch(ctx, wf, B, d_R.data(), d_base_s.data(), d_base_l.data(),
+                                             11ULL, 0ULL, nullptr, nullptr, &cache);
+    const std::size_t misses_after_pen = cache.misses();
+    const std::size_t hits_after_pen = cache.hits();
+    const auto rep_cached =
+        obs.eval_batch(ctx, wf, B, d_R.data(), d_base_s.data(), d_base_l.data(), 0.01, 0.01, &cache);
+
+    CHECK(misses_after_pen == 1 && hits_after_pen == 0,
+          "Expected 1 miss / 0 hits after penalty (got misses=%zu, hits=%zu)",
+          misses_after_pen, hits_after_pen);
+    CHECK(cache.misses() == misses_after_pen && cache.hits() == 1,
+          "symm_obs must trigger 0 additional misses & 1 cache hit (misses=%zu, hits=%zu)",
+          cache.misses(), cache.hits());
+    CHECK(std::abs(pen_cached - pen_ref) < 1e-13 &&
+              std::abs(rep_cached.max_err - rep_ref.max_err) < 1e-13 &&
+              std::abs(rep_cached.max_var - rep_ref.max_var) < 1e-13,
+          "Cached vs uncached symmetry mismatch: dPen=%.3e dErr=%.3e dVar=%.3e",
+          std::abs(pen_cached - pen_ref), std::abs(rep_cached.max_err - rep_ref.max_err),
+          std::abs(rep_cached.max_var - rep_ref.max_var));
+
+    // Exact parallel variance merging across non-divisible {9, 8} shards vs full B=17
+    const std::size_t n0 = 9;
+    const std::size_t n1 = B - n0;
+    const auto rep_s0 = obs.eval_batch(ctx, wf, n0, d_R.data(), d_base_s.data(), d_base_l.data());
+    const auto rep_s1 = obs.eval_batch(ctx, wf, n1, d_R.data() + n0 * D, d_base_s.data() + n0,
+                                       d_base_l.data() + n0);
+    const auto rep_merged =
+        cuda::GpuSymmetryObservable<double>::merge_shard_reports({rep_s0, rep_s1}, {n0, n1});
+    CHECK(std::abs(rep_merged.max_err - rep_ref.max_err) < 1e-13 &&
+              std::abs(rep_merged.max_var - rep_ref.max_var) < 1e-13,
+          "merge_shard_reports mismatch on {9,8}: dErr=%.3e dVar=%.3e",
+          std::abs(rep_merged.max_err - rep_ref.max_err),
+          std::abs(rep_merged.max_var - rep_ref.max_var));
+  }
+
+  // (b) End-to-end 1-GPU GpuTrainer<double> with optim.symmetry + observables.symmetry (inversion)
+  {
+    auto cfg_both = make_compact_nodusformer_cfg("be", 16, "res");
+    cfg_both.optim.res.ck_ekfac = false;
+    cfg_both.optim.res.centered_marginal_kfac = false;
+    cfg_both.optim.symmetry.enabled = true;
+    cfg_both.optim.symmetry.group = "inversion";
+    cfg_both.optim.symmetry.target = 1.0;
+    cfg_both.optim.symmetry.weight = 1.5;
+    cfg_both.observables.symmetry.enabled = true;
+    cfg_both.sync_subconfigs();
+
+    auto cfg_pen_only = cfg_both;
+    cfg_pen_only.observables.symmetry.enabled = false;
+    cfg_pen_only.sync_subconfigs();
+
+    cuda::GpuTrainer<double> tr_both(cfg_both, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 502));
+    cuda::GpuTrainer<double> tr_ref(cfg_pen_only,
+                                    make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 502));
+    tr_both.initialize();
+    tr_ref.initialize();
+
+    const auto p0 = tr_both.download_params();
+    const auto w0 = tr_both.download_walkers();
+    tr_ref.upload_params(p0.data(), p0.size());
+    tr_ref.upload_walkers(w0.data(), w0.size());
+
+    // Direct uncached observable/penalty reference on initial (p0, w0)
+    auto& ctx = tr_both.context();
+    const std::size_t B = cfg_both.batch_size;
+    const std::size_t D = 3 * tr_both.system().num_electrons();
+    cuda::DeviceBuffer<double> d_R(B * D), d_bs(B), d_bl(B);
+    d_R.upload(w0.data(), B * D, ctx.stream());
+    tr_both.gpu_wavefunction().eval_log_psi_batch(ctx, B, d_R.data(), d_bs.data(), d_bl.data());
+    ctx.synchronize();
+    const std::vector<net::SymmetryOp> ops = {net::make_inversion_op(1.0, 1.5)};
+    cuda::GpuSymmetryPenalty<double> pen_eval(ops);
+    cuda::GpuSymmetryObservable<double> obs_eval(ops);
+    const double uncached_pen = pen_eval.eval_batch(
+        ctx, tr_both.gpu_wavefunction(), B, d_R.data(), d_bs.data(), d_bl.data(), 0ULL, 0ULL);
+    const auto uncached_rep =
+        obs_eval.eval_batch(ctx, tr_both.gpu_wavefunction(), B, d_R.data(), d_bs.data(), d_bl.data());
+
+    const auto st_both = tr_both.step();
+    const auto st_ref = tr_ref.step();
+    CHECK(st_both.finite && st_ref.finite, "1-GPU symmetry step non-finite");
+    CHECK(tr_both.symm_cache_hits() == 1 && tr_both.symm_cache_misses() == 1,
+          "1-GPU trainer step 0 expected hits=1, misses=1 (got hits=%zu, misses=%zu)",
+          tr_both.symm_cache_hits(), tr_both.symm_cache_misses());
+
+    const auto p_both = tr_both.download_params();
+    const auto p_ref = tr_ref.download_params();
+    const double dp_err = max_abs_diff(p_both, p_ref);
+    CHECK(std::abs(st_both.symm_penalty - uncached_pen) < 1e-12 &&
+              std::abs(st_both.symm_penalty - st_ref.symm_penalty) < 1e-12 &&
+              std::abs(st_both.symm_err - uncached_rep.max_err) < 1e-12 &&
+              std::abs(st_both.symm_var - uncached_rep.max_var) < 1e-12 && dp_err < 1e-12,
+          "1-GPU cached vs uncached symmetry parity failed: dPen=%.3e dErr=%.3e dVar=%.3e dp=%.3e",
+          std::abs(st_both.symm_penalty - uncached_pen),
+          std::abs(st_both.symm_err - uncached_rep.max_err),
+          std::abs(st_both.symm_var - uncached_rep.max_var), dp_err);
+
+    // Step 2: begin_step invalidates stale step-1 entry -> hits=2, misses=2 (0 extra obs misses!)
+    const auto st_both2 = tr_both.step();
+    CHECK(st_both2.finite && tr_both.symm_cache_hits() == 2 && tr_both.symm_cache_misses() == 2,
+          "1-GPU trainer step 1 expected hits=2, misses=2 (got hits=%zu, misses=%zu)",
+          tr_both.symm_cache_hits(), tr_both.symm_cache_misses());
+    std::printf("  1-GPU inversion cache: hits=%zu misses=%zu | dPen=%.2e dErr=%.2e dVar=%.2e dp=%.2e OK\n",
+                tr_both.symm_cache_hits(), tr_both.symm_cache_misses(),
+                std::abs(st_both.symm_penalty - uncached_pen),
+                std::abs(st_both.symm_err - uncached_rep.max_err),
+                std::abs(st_both.symm_var - uncached_rep.max_var), dp_err);
+  }
+}
+
+// --- Item 1 (Multi-GPU): Stratified Geodesic VJP + OOS across GPUs ---
+void test_item1_stratified_geodesic_vjp_and_oos(int n_dev) {
+  std::printf("\n=== 6b-1. Item 1: Stratified Geodesic VJP + OOS across GPUs (n_dev=%d) ===\n",
+              n_dev);
+
+  auto make_geo_cfg = [](std::size_t B, std::size_t b_geo, bool ck_ekfac, bool use_oos,
+                         std::size_t r_sub = 0) {
+    auto cfg = make_compact_nodusformer_cfg("be", B, "res");
+    cfg.optim.res.rnc_order = 2;
+    cfg.optim.res.use_geodesic = true;
+    cfg.optim.res.geodesic_full_batch_vjp = true;
+    cfg.optim.res.geodesic_vjp_batch_size = b_geo;
+    cfg.optim.res.geodesic_warmup_steps = 0;
+    cfg.optim.res.geodesic_self_curvature = true;
+    cfg.optim.res.geodesic_compare_tangent = true;
+    cfg.optim.res.use_oos_trust_region = use_oos;
+    cfg.optim.res.geodesic_oos_guard = use_oos;
+    cfg.optim.res.subsample_size = (r_sub > 0) ? r_sub : std::max<std::size_t>(4, B / 2);
+    cfg.optim.res.oos_subsample_size = std::max<std::size_t>(4, B / 4);
+    cfg.optim.res.ck_ekfac = ck_ekfac;
+    cfg.optim.res.centered_marginal_kfac = ck_ekfac;
+    cfg.sync_subconfigs();
+    return cfg;
+  };
+
+  // 1a. Exact 1-GPU vs 2-GPU (and 4-GPU if available) FP64 parity when geodesic_vjp_batch_size == B
+  std::vector<std::vector<int>> device_sets = {{0, 1}};
+  if (n_dev >= 4) device_sets.push_back({0, 1, 2, 3});
+
+  for (bool ck : {false, true}) {
+    // Self-curvature 2-pt FD uses h=1e-4 (1/h^2 = 1e8), amplifying ~1e-15 cross-shard FP64
+    // summation differences to ~1e-9..1e-8 on step 0 and ~1e-8..6e-8 after 2 coupled steps.
+    const double dp_tol_s0 = 2e-8;
+    const double dp_tol_s1 = ck ? 1e-6 : 1e-7;
+    const auto cfg = make_geo_cfg(16, 16, ck, /*use_oos=*/true);
+    cuda::GpuTrainer<double> tr1(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 601));
+    tr1.initialize();
+    const auto p0 = tr1.download_params();
+    const auto w0 = tr1.download_walkers();
+
+    const auto s1_0 = tr1.step();
+    const auto p1_0 = tr1.download_params();
+    const auto s1_1 = tr1.step();
+    const auto p1_1 = tr1.download_params();
+    CHECK(s1_0.finite && s1_1.finite, "1-GPU geodesic reference non-finite (ck=%d)",
+          static_cast<int>(ck));
+
+    for (const auto& devs : device_sets) {
+      cuda::GpuTrainer<double> trm(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, devs, 601));
+      trm.initialize();
+      trm.upload_params(p0.data(), p0.size());
+      trm.upload_walkers(w0.data(), w0.size());
+
+      const auto sm_0 = trm.step();
+      const auto pm_0 = trm.download_params();
+      const auto sm_1 = trm.step();
+      const auto pm_1 = trm.download_params();
+      const double dE0 = std::abs(s1_0.energy - sm_0.energy);
+      const double dE1 = std::abs(s1_1.energy - sm_1.energy);
+      const double dp_err0 = max_abs_diff(p1_0, pm_0);
+      const double dp_err1 = max_abs_diff(p1_1, pm_1);
+      CHECK(sm_0.finite && sm_1.finite &&
+                dE0 < 1e-10 * std::max(1.0, std::abs(s1_0.energy)) &&
+                dE1 < 1e-8 * std::max(1.0, std::abs(s1_1.energy)) &&
+                dp_err0 < dp_tol_s0 && dp_err1 < dp_tol_s1,
+            "Geodesic b_geo==B parity failed (%zu GPUs, ck=%d): "
+            "step0(dE=%.3e dp=%.3e tol=%.1e) step1(dE=%.3e dp=%.3e tol=%.1e)",
+            devs.size(), static_cast<int>(ck), dE0, dp_err0, dp_tol_s0, dE1, dp_err1, dp_tol_s1);
+      std::printf("  [%zu-GPU b_geo==B=16 ck=%d] s0(dE=%.2e dp=%.2e) s1(dE=%.2e dp=%.2e) OK\n",
+                  devs.size(), static_cast<int>(ck), dE0, dp_err0, dE1, dp_err1);
+    }
+  }
+
+  // 1b. Exact proof of cross-shard stratification & d_log_abs_geo0 packing when b_geo = B/2 < B:
+  //     2-GPU walkers [A(0..7), B(0..7)] take stratified [A(0..3), B(0..3)] for b_geo=8.
+  //     Reordering 1-GPU walkers to [A(0..3), B(0..3), A(4..7), B(4..7)] with r=B=16, use_oos=false
+  //     MUST match 2-GPU to < 1e-10 in FP64 (and swapping shards [B, A] on 2 GPUs MUST also match!).
+  {
+    const std::size_t B = 16;
+    const std::size_t b_geo = B / 2;
+    const auto cfg = make_geo_cfg(B, b_geo, /*ck_ekfac=*/false, /*use_oos=*/false, /*r_sub=*/B);
+
+    cuda::GpuTrainer<double> tr2_ab(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 602));
+    cuda::GpuTrainer<double> tr2_ba(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 602));
+    cuda::GpuTrainer<double> tr1_ord(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 602));
+    tr2_ab.initialize();
+    tr2_ba.initialize();
+    tr1_ord.initialize();
+
+    const auto p0 = tr2_ab.download_params();
+    const auto w_ab = tr2_ab.download_walkers();
+    const std::size_t D = w_ab.size() / B;
+
+    // Build shard-swapped [B(0..7), A(0..7)] and 1-GPU stratified-prefix [A(0..3), B(0..3), A(4..7), B(4..7)]
+    std::vector<double> w_ba(B * D), w_1g(B * D);
+    auto copy_row = [&](std::vector<double>& dst, std::size_t dst_row, std::size_t src_row) {
+      std::copy_n(w_ab.data() + src_row * D, D, dst.data() + dst_row * D);
+    };
+    for (std::size_t i = 0; i < 8; ++i) {
+      copy_row(w_ba, i, 8 + i);
+      copy_row(w_ba, 8 + i, i);
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+      copy_row(w_1g, i, i);              // A[0..3]
+      copy_row(w_1g, 4 + i, 8 + i);      // B[0..3]
+      copy_row(w_1g, 8 + i, 4 + i);      // A[4..7]
+      copy_row(w_1g, 12 + i, 12 + i);    // B[4..7]
+    }
+
+    tr2_ba.upload_params(p0.data(), p0.size());
+    tr2_ba.upload_walkers(w_ba.data(), w_ba.size());
+    tr1_ord.upload_params(p0.data(), p0.size());
+    tr1_ord.upload_walkers(w_1g.data(), w_1g.size());
+
+    const auto s_ab = tr2_ab.step();
+    const auto s_ba = tr2_ba.step();
+    const auto s_1g = tr1_ord.step();
+    const auto p_ab = tr2_ab.download_params();
+    const auto p_ba = tr2_ba.download_params();
+    const auto p_1g = tr1_ord.download_params();
+
+    const double err_vs_1g = max_abs_diff(p_ab, p_1g);
+    const double err_swap = max_abs_diff(p_ab, p_ba);
+    CHECK(s_ab.finite && s_ba.finite && s_1g.finite && err_vs_1g < 1e-9 && err_swap < 1e-9,
+          "Stratified b_geo=B/2 alignment/unbiased check failed: vs_1g=%.3e swap=%.3e",
+          err_vs_1g, err_swap);
+    std::printf("  [Stratified b_geo=8/16 proof] 2-GPU vs reordered 1-GPU=%.2e | shard-swap=%.2e OK\n",
+                err_vs_1g, err_swap);
+  }
+
+  // 1c. Multi-step finite execution with b_geo = B/2 + OOS + MCMC on 2 GPUs (B=16, B=17) & 4 GPUs (B=16)
+  for (const auto& devs : device_sets) {
+    const std::vector<std::pair<std::size_t, std::size_t>> cases =
+        (devs.size() == 2) ? std::vector<std::pair<std::size_t, std::size_t>>{{16, 8}, {17, 9}}
+                           : std::vector<std::pair<std::size_t, std::size_t>>{{16, 8}};
+    for (const auto& [B, b_geo] : cases) {
+      auto cfg = make_geo_cfg(B, b_geo, /*ck_ekfac=*/true, /*use_oos=*/true);
+      cfg.mcmc.steps = 2;
+      cfg.sync_subconfigs();
+      cuda::GpuTrainer<double> tr(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, devs, 603));
+      tr.initialize();
+      const auto p_init = tr.download_params();
+      const auto hist = tr.run(3);
+      bool all_fin = (hist.size() == 3);
+      for (const auto& st : hist) all_fin = all_fin && st.finite;
+      const double moved = max_abs_diff(p_init, tr.download_params());
+      CHECK(all_fin && moved > 1e-12,
+            "Stratified geodesic+OOS multi-step failed (%zu GPUs, B=%zu, b_geo=%zu): fin=%d |dp|=%.3e",
+            devs.size(), B, b_geo, static_cast<int>(all_fin), moved);
+    }
+  }
+}
+
+// --- Item 2 (Multi-GPU): Gauge Recenter Deadzone (`det_gauge_flush_threshold`) ---
+void test_item2_gauge_recenter_deadzone() {
+  std::printf("\n=== 6b-2. Item 2: Gauge Recenter Deadzone (det_gauge_flush_threshold) ===\n");
+
+  auto make_gauge_cfg = [](double flush_thresh) {
+    auto cfg = make_compact_nodusformer_cfg("be", 16, "res");
+    cfg.network.determinants = 4;  // K=4 so scaling det 0 leaves median mbar unchanged!
+    cfg.network.nodusformer.use_det_weights = true;
+    cfg.network.nodusformer.lowrank_rank = 4;
+    cfg.network.nodusformer.normalize_envelope_pi = false;
+    cfg.network.nodusformer.normalize_lowrank_heads = false;
+    cfg.optim.det_gauge_recenter_every = 1;
+    cfg.optim.det_gauge_flush_threshold = flush_thresh;
+    cfg.optim.det_log_weight_floor = 0.0;
+    cfg.optim.det_log_weight_warmup_steps = 0;
+    cfg.optim.lr = {1e-8, 0.0, 1000.0};
+    cfg.optim.res.ring_slots = 8;
+    cfg.optim.res.cov_update_every = 100;
+    cfg.optim.res.eig_update_every = 100;
+    cfg.optim.res.use_geodesic = false;
+    cfg.optim.res.rnc_order = 1;
+    cfg.optim.res.ck_ekfac = false;
+    cfg.optim.res.centered_marginal_kfac = false;
+    cfg.sync_subconfigs();
+    return cfg;
+  };
+
+  // Scale determinant 0 across all 5 gauge factors (`env_1e`/`orbital_1e` by sqrt(scale0),
+  // `env_lr`/`orbital_lr`/`lowrank_v` by cbrt(scale0)) so `A_0 -> scale0 * A_0` exactly ->
+  // `log|det_0|` shifts by `+ne * target_log_s` while dets 1..3 keep median `mbar` fixed ->
+  // `max_log_s == target_log_s`!
+  auto inject_det0_scale = [](cuda::GpuTrainer<double>& tr, double target_log_s) {
+    auto* nf = dynamic_cast<cuda::GpuNodusFormer<double>*>(&tr.gpu_wavefunction());
+    CHECK(nf != nullptr, "Expected GpuNodusFormer<double> in gauge deadzone test");
+    if (nf == nullptr) return;
+    const auto& lay = nf->layout();
+    const std::size_t K = nf->determinants();
+    const std::size_t ne = tr.system().num_electrons();
+    const std::size_t R = nf->config().lowrank_rank;
+    const double scale0 = std::exp(target_log_s);
+    const double s_sqrt = std::sqrt(scale0);
+    const double s_cbrt = std::cbrt(scale0);
+    auto p = tr.download_params();
+    for (const auto& ec : lay.env_1e_spec.channels) {
+      for (std::size_t a = 0; a < lay.env_1e_spec.natoms; ++a) {
+        for (std::size_t m = 0; m < ne; ++m) {
+          p[ec.off_pi + a * (K * ne) + m] *= s_sqrt;
+        }
+      }
+    }
+    for (const auto& o1 : lay.orbital_1e) {
+      for (std::size_t row = 0; row < o1.in_dim; ++row) {
+        for (std::size_t m = 0; m < ne; ++m) {
+          p[o1.off_w + row * (K * ne) + m] *= s_sqrt;
+        }
+      }
+      if (o1.has_bias) {
+        for (std::size_t m = 0; m < ne; ++m) {
+          p[o1.off_b + m] *= s_sqrt;
+        }
+      }
+    }
+    for (const auto& ec : lay.env_lr_spec.channels) {
+      for (std::size_t a = 0; a < lay.env_lr_spec.natoms; ++a) {
+        for (std::size_t m = 0; m < R; ++m) {
+          p[ec.off_pi + a * (K * R) + m] *= s_cbrt;
+        }
+      }
+    }
+    for (const auto& olr : lay.orbital_lr) {
+      for (std::size_t row = 0; row < olr.in_dim; ++row) {
+        for (std::size_t m = 0; m < R; ++m) {
+          p[olr.off_w + row * (K * R) + m] *= s_cbrt;
+        }
+      }
+      if (olr.has_bias) {
+        for (std::size_t m = 0; m < R; ++m) {
+          p[olr.off_b + m] *= s_cbrt;
+        }
+      }
+    }
+    for (std::size_t j = 0; j < R * ne; ++j) {
+      p[lay.off_lowrank_v + j] *= s_cbrt;
+    }
+    tr.upload_params(p.data(), p.size());
+  };
+
+  // (a) Default threshold 0.05: small drift (0.015 < 0.05) preserves Ring & eigenbases;
+  //     large drift (0.15 > 0.05) flushes Ring & invalidates eigenbases!
+  {
+    const auto cfg = make_gauge_cfg(0.05);
+    cuda::GpuTrainer<double> tr(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 611));
+    tr.initialize();
+    const auto* ek = tr.ekspring_optimizer();
+    CHECK(ek != nullptr, "ekspring_optimizer() must be non-null");
+
+    // Settle through cold-start eig refreshes (`t in {0,2,4,8}`) until `t >= 9` (`should_update_eig`
+    // is false for `t in [9, 15]`) and det scales are equalized (`ring_count >= 1` & ready).
+    for (int w = 0; w < 14; ++w) {
+      CHECK(tr.step().finite, "Gauge test settle step %d failed", w);
+      if (tr.current_step() >= 9 && ek->ring_count() >= 1 && ek->curvature().eigenbases_ready()) {
+        break;
+      }
+    }
+    const std::size_t ring_before = ek->ring_count();
+    const std::size_t refreshes_before = ek->curvature().eigenbasis_stats().refreshes;
+    CHECK(tr.current_step() >= 9 && tr.current_step() <= 14 && ring_before >= 1 &&
+              ek->curvature().eigenbases_ready(),
+          "Expected settled Ring & ready eigenbases at t=%lld before small drift (ring=%zu, ready=%d)",
+          static_cast<long long>(tr.current_step()), ring_before,
+          static_cast<int>(ek->curvature().eigenbases_ready()));
+
+    // Inject small drift (max_log_s ~= 0.015 < 0.05)
+    inject_det0_scale(tr, 0.015);
+    CHECK(tr.step().finite, "Gauge test small-drift step failed");
+    const std::size_t ring_after_small = ek->ring_count();
+    const bool eig_ready_after_small = ek->curvature().eigenbases_ready();
+    const std::size_t refreshes_after_small = ek->curvature().eigenbasis_stats().refreshes;
+    CHECK(ring_after_small == ring_before + 1 && eig_ready_after_small &&
+              refreshes_after_small == refreshes_before,
+          "Small gauge drift (0.015 < 0.05) must NOT flush Ring or invalidate eigenbases "
+          "(ring %zu->%zu, eig_ready=%d, refreshes %zu->%zu)",
+          ring_before, ring_after_small, static_cast<int>(eig_ready_after_small),
+          refreshes_before, refreshes_after_small);
+
+    // Verify 2-GPU replicas received broadcast recentered params
+    cuda::GpuTrainer<double> tr1_chk(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 611));
+    tr1_chk.initialize();
+    const auto p_now = tr.download_params();
+    const auto w_now = tr.download_walkers();
+    tr1_chk.upload_params(p_now.data(), p_now.size());
+    tr1_chk.upload_walkers(w_now.data(), w_now.size());
+    const auto [e2, v2] = tr.evaluate_energy();
+    const auto [e1, v1] = tr1_chk.evaluate_energy();
+    CHECK(std::abs(e2 - e1) < 1e-10 && std::abs(v2 - v1) < 1e-10,
+          "Replica param broadcast mismatch after small-drift recenter: dE=%.3e dV=%.3e",
+          std::abs(e2 - e1), std::abs(v2 - v1));
+
+    // Inject large drift (max_log_s ~= 0.15 > 0.05) -> MUST flush Ring & invalidate eigenbases!
+    inject_det0_scale(tr, 0.15);
+    CHECK(tr.step().finite, "Gauge test large-drift step failed");
+    CHECK(ek->ring_count() == 0 && !ek->curvature().eigenbases_ready(),
+          "Large gauge drift (0.15 > 0.05) must flush Ring & invalidate eigenbases "
+          "(ring=%zu, eig_ready=%d)",
+          ek->ring_count(), static_cast<int>(ek->curvature().eigenbases_ready()));
+    std::printf("  [thresh=0.05] small(0.015): ring %zu->%zu eig_ready=1 | large(0.15): ring=0 eig_ready=0 OK\n",
+                ring_before, ring_after_small);
+  }
+
+  // (b) Explicit low threshold 1e-6: same small drift (0.015 > 1e-6) MUST flush Ring & invalidate eigenbases!
+  {
+    const auto cfg = make_gauge_cfg(1e-6);
+    cuda::GpuTrainer<double> tr(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 611));
+    tr.initialize();
+    const auto* ek = tr.ekspring_optimizer();
+    for (int w = 0; w < 14; ++w) {
+      CHECK(tr.step().finite, "Low-threshold gauge settle step %d failed", w);
+      if (tr.current_step() >= 9 && ek->ring_count() >= 1 && ek->curvature().eigenbases_ready()) {
+        break;
+      }
+    }
+    CHECK(tr.current_step() >= 9 && tr.current_step() <= 14 && ek->ring_count() >= 1 &&
+              ek->curvature().eigenbases_ready(),
+          "Low-threshold trainer failed to settle at t=%lld before small-drift injection (ring=%zu, ready=%d)",
+          static_cast<long long>(tr.current_step()), ek->ring_count(),
+          static_cast<int>(ek->curvature().eigenbases_ready()));
+    inject_det0_scale(tr, 0.015);
+    CHECK(tr.step().finite, "Low-threshold gauge small-drift step failed");
+    CHECK(ek->ring_count() == 0 && !ek->curvature().eigenbases_ready(),
+          "det_gauge_flush_threshold=1e-6 must flush Ring & invalidate eigenbases on 0.015 drift "
+          "(ring=%zu, eig_ready=%d)",
+          ek->ring_count(), static_cast<int>(ek->curvature().eigenbases_ready()));
+    std::printf("  [thresh=1e-6] small(0.015): ring=0 eig_ready=0 OK\n");
+  }
+}
+
+// --- Item 3 (Multi-GPU): Block-Parallel FP64 EKFAC Dsyevd ---
+void test_item3_multi_gpu_block_parallel_dsyevd(int n_dev) {
+  std::printf("\n=== 6b-3. Item 3: Multi-GPU Block-Parallel EKFAC Dsyevd (n_dev=%d) ===\n", n_dev);
+
+  // Build representative multi-block curvature layout (DenseKronecker, RepeatedDenseKronecker,
+  // QmcBlockedDense, 1x1 edge case, and Diagonal)
+  std::vector<ParamBlockMeta> blocks;
+  std::size_t off = 0;
+  auto add_dense = [&](const char* name, ParamBlockType tp, std::size_t in_d, std::size_t out_d,
+                       bool has_bias, std::size_t rep = 1) {
+    ParamBlockMeta b{};
+    b.name = name;
+    b.kfac_type = tp;
+    b.offset = off;
+    b.in_dim = in_d;
+    b.out_dim = out_d;
+    b.repeat_count = rep;
+    b.has_bias = has_bias;
+    b.bias_offset = has_bias ? (off + in_d * out_d) : 0;
+    b.size = in_d * out_d + (has_bias ? out_d : 0);
+    b.shape = {in_d, out_d};
+    blocks.push_back(b);
+    off += b.size;
+  };
+  add_dense("blk0_dense", ParamBlockType::DenseKronecker, 15, 12, true);
+  add_dense("blk1_rep", ParamBlockType::RepeatedDenseKronecker, 23, 18, true, 4);
+  add_dense("blk2_dense", ParamBlockType::DenseKronecker, 10, 20, false);
+  {
+    ParamBlockMeta b{};
+    b.name = "blk3_qmc";
+    b.kfac_type = ParamBlockType::QmcBlockedDense;
+    b.offset = off;
+    b.in_dim = 3;
+    b.out_dim = 12;
+    b.repeat_count = 3;
+    b.size = 3 * 12 * 3;
+    b.shape = {3, 12, 3};
+    blocks.push_back(b);
+    off += b.size;
+  }
+  add_dense("blk4_1x1", ParamBlockType::DenseKronecker, 1, 1, false);
+  {
+    ParamBlockMeta b{};
+    b.name = "blk5_diag";
+    b.kfac_type = ParamBlockType::Diagonal;
+    b.offset = off;
+    b.in_dim = 15;
+    b.out_dim = 1;
+    b.size = 15;
+    b.shape = {15};
+    blocks.push_back(b);
+    off += b.size;
+  }
+  const std::size_t P = off;
+
+  auto make_spd_matrix = [](std::size_t n, std::mt19937_64& rng) {
+    std::normal_distribution<double> nd(0.0, 1.0);
+    std::vector<double> M(n * n, 0.0);
+    std::vector<double> R(n * n);
+    for (double& x : R) x = nd(rng);
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        double s = 0.0;
+        for (std::size_t k = 0; k < n; ++k) s += R[k * n + i] * R[k * n + j];
+        M[i * n + j] = s / static_cast<double>(n) + (i == j ? 0.1 : 0.0);
+      }
+    }
+    return M;
+  };
+
+  auto check_spectral_parity = [&](const std::vector<double>& s1, const std::vector<double>& sm,
+                                   const std::vector<double>& q1, const std::vector<double>& qm,
+                                   const std::vector<double>& ema, const char* tag) {
+    const std::size_t n = s1.size();
+    CHECK(sm.size() == n && q1.size() == n * n && qm.size() == n * n && ema.size() == n * n,
+          "Eigenbasis buffer size mismatch for %s", tag);
+    const double s_err = max_abs_diff(s1, sm);
+    // `blas::syevd_device` stores row-major `Q` (`[n, n]`) whose COLUMNS are eigenvectors:
+    // `Q(i, k) = q[i * n + k]`, so `(Q diag(s) Q^T)_{ij} = sum_k q[i*n + k] * s[k] * q[j*n + k]`.
+    double ortho_err = 0.0;
+    double recon_err = 0.0;
+    double ema_err = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      for (std::size_t j = 0; j < n; ++j) {
+        double dot_qq = 0.0;
+        double a1 = 0.0;
+        double am = 0.0;
+        for (std::size_t k = 0; k < n; ++k) {
+          dot_qq += qm[k * n + i] * qm[k * n + j];
+          a1 += q1[i * n + k] * s1[k] * q1[j * n + k];
+          am += qm[i * n + k] * sm[k] * qm[j * n + k];
+        }
+        ortho_err = std::max(ortho_err, std::abs(dot_qq - (i == j ? 1.0 : 0.0)));
+        recon_err = std::max(recon_err, std::abs(a1 - am));
+        ema_err = std::max(ema_err, std::abs(am - 0.5 * (ema[i * n + j] + ema[j * n + i])));
+      }
+    }
+    CHECK(s_err < 1e-12 && ortho_err < 1e-12 && recon_err < 1e-12 && ema_err < 1e-12,
+          "Direct Dsyevd parity failed [%s]: s_err=%.3e ortho=%.3e recon=%.3e ema=%.3e",
+          tag, s_err, ortho_err, recon_err, ema_err);
+  };
+
+  // (a) Direct GpuKfacOptimizer<double>::update_eigenbases (1-GPU vs 2-GPU P2P, 2-GPU fallback, 4-GPU)
+  {
+    cuda::CudaContext ctx0(0, 64ULL << 20);
+    ctx0.bind_device();
+    cuda::DeviceKfacStats<double> stats(blocks);
+    std::mt19937_64 rng(20261224ULL);
+    std::uniform_real_distribution<double> ud(0.1, 2.0);
+    std::normal_distribution<double> nd(0.0, 0.5);
+
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+      for (std::size_t j = 0; j < stats[bi].kron.size(); ++j) {
+        const auto d_a = stats[bi].kron[j].d_a;
+        const auto d_g = stats[bi].kron[j].d_g;
+        const auto hA = make_spd_matrix(d_a, rng);
+        const auto hG = make_spd_matrix(d_g, rng);
+        stats[bi].kron[j].d_A.upload(hA.data(), hA.size(), ctx0.stream());
+        stats[bi].kron[j].d_G.upload(hG.data(), hG.size(), ctx0.stream());
+      }
+      if (stats[bi].has_diagonal()) {
+        std::vector<double> hd(stats[bi].d_diag.size());
+        for (double& x : hd) x = ud(rng);
+        stats[bi].d_diag.upload(hd.data(), hd.size(), ctx0.stream());
+      }
+    }
+    std::vector<double> h_params0(P), h_grad(P);
+    for (std::size_t i = 0; i < P; ++i) {
+      h_params0[i] = nd(rng);
+      h_grad[i] = nd(rng);
+    }
+    cuda::DeviceBuffer<double> d_p1(P), d_pm(P), d_g(P), d_kdiag1(P), d_kdiagm(P), d_cross1(P),
+        d_crossm(P);
+    d_p1.upload(h_params0.data(), P, ctx0.stream());
+    d_g.upload(h_grad.data(), P, ctx0.stream());
+    ctx0.synchronize();
+
+    // Build GpuKfacBlockInput views
+    std::vector<cuda::opt::GpuKfacBlockInput<double>> inputs(blocks.size());
+    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+      inputs[bi].batch_scale = 1.0;
+      if (blocks[bi].kfac_type == ParamBlockType::QmcBlockedDense) {
+        for (std::size_t j = 0; j < stats[bi].kron.size(); ++j) {
+          inputs[bi].sub_A.push_back(stats[bi].d_A_ptr(j));
+          inputs[bi].sub_G.push_back(stats[bi].d_G_ptr(j));
+        }
+      } else if (!stats[bi].kron.empty()) {
+        inputs[bi].d_A = stats[bi].d_A_ptr(0);
+        inputs[bi].d_G = stats[bi].d_G_ptr(0);
+      }
+      if (stats[bi].has_diagonal()) inputs[bi].d_diag = stats[bi].d_diag.data();
+    }
+
+    opt::KfacConfig kcfg;
+    kcfg.damping = 1e-2;
+    kcfg.norm_constraint = 1e-2;
+    kcfg.cov_update_every = 1;
+    kcfg.invert_every = 1;
+
+    cuda::opt::GpuKfacOptimizer<double> kfac_1g(kcfg, blocks, P, &ctx0);
+    kfac_1g.update_ema(ctx0, inputs, 0.95);
+    kfac_1g.update_eigenbases(ctx0);
+    CHECK(kfac_1g.eigenbasis_stats().multi_gpu_eig_dispatches == 0,
+          "1-GPU KFAC must have 0 multi_gpu_eig_dispatches");
+    kfac_1g.extract_kfac_diag(ctx0, d_kdiag1.data());
+    kfac_1g.compute_pi_damping_cross(ctx0, d_kdiag1.data(), 1e-2, d_cross1.data());
+    const auto means_1g = kfac_1g.download_kron_eig_means(ctx0);
+
+    // Also capture 1-GPU eigenbasis-projected step via GpuEkSpringOptimizer or KFAC step + eigenbasis op
+    kfac_1g.step(ctx0, d_p1.data(), d_g.data(), inputs, /*batch_walkers=*/16);
+    std::vector<double> h_p1(P), h_kd1(P), h_cr1(P);
+    d_p1.download(h_p1.data(), P, ctx0.stream());
+    d_kdiag1.download(h_kd1.data(), P, ctx0.stream());
+    d_cross1.download(h_cr1.data(), P, ctx0.stream());
+    ctx0.synchronize();
+
+    struct DirectCase {
+      std::vector<int> devs;
+      bool p2p;
+      const char* label;
+    };
+    std::vector<DirectCase> cases = {
+        {{0, 1}, true, "2-GPU P2P"},
+        {{0, 1}, false, "2-GPU pinned-fallback"},
+    };
+    if (n_dev >= 4) cases.push_back({{0, 1, 2, 3}, true, "4-GPU P2P"});
+
+    for (const auto& tc : cases) {
+      std::vector<std::unique_ptr<cuda::CudaContext>> replica_ctxs;
+      std::vector<cuda::CudaContext*> all_ctxs = {&ctx0};
+      for (std::size_t r = 1; r < tc.devs.size(); ++r) {
+        replica_ctxs.push_back(std::make_unique<cuda::CudaContext>(tc.devs[r], 64ULL << 20));
+        all_ctxs.push_back(replica_ctxs.back().get());
+      }
+      cuda::DeviceWorkerPool pool(tc.devs);
+      cuda::CudaP2PComm comm(tc.devs, tc.p2p);
+
+      ctx0.bind_device();
+      cuda::opt::GpuKfacOptimizer<double> kfac_mg(kcfg, blocks, P, &ctx0);
+      kfac_mg.set_multi_gpu_exec(&pool, &all_ctxs, &comm);
+      kfac_mg.update_ema(ctx0, inputs, 0.95);
+      kfac_mg.update_eigenbases(ctx0);
+
+      CHECK(kfac_mg.eigenbasis_stats().multi_gpu_eig_dispatches == 1,
+            "[%s] Expected multi_gpu_eig_dispatches == 1 (got %zu)",
+            tc.label, kfac_mg.eigenbasis_stats().multi_gpu_eig_dispatches);
+
+      for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+        for (std::size_t j = 0; j < stats[bi].kron.size(); ++j) {
+          check_spectral_parity(kfac_1g.download_block_eig_s_a(ctx0, bi, j),
+                                kfac_mg.download_block_eig_s_a(ctx0, bi, j),
+                                kfac_1g.download_block_eig_q_a(ctx0, bi, j),
+                                kfac_mg.download_block_eig_q_a(ctx0, bi, j),
+                                kfac_1g.download_block_ema_a(ctx0, bi, j), tc.label);
+          check_spectral_parity(kfac_1g.download_block_eig_s_g(ctx0, bi, j),
+                                kfac_mg.download_block_eig_s_g(ctx0, bi, j),
+                                kfac_1g.download_block_eig_q_g(ctx0, bi, j),
+                                kfac_mg.download_block_eig_q_g(ctx0, bi, j),
+                                kfac_1g.download_block_ema_g(ctx0, bi, j), tc.label);
+        }
+      }
+
+      const auto means_mg = kfac_mg.download_kron_eig_means(ctx0);
+      const double means_err = max_abs_diff(means_1g, means_mg);
+      kfac_mg.extract_kfac_diag(ctx0, d_kdiagm.data());
+      kfac_mg.compute_pi_damping_cross(ctx0, d_kdiagm.data(), 1e-2, d_crossm.data());
+      d_pm.upload(h_params0.data(), P, ctx0.stream());
+      kfac_mg.step(ctx0, d_pm.data(), d_g.data(), inputs, /*batch_walkers=*/16);
+
+      std::vector<double> h_pm(P), h_kdm(P), h_crm(P);
+      d_pm.download(h_pm.data(), P, ctx0.stream());
+      d_kdiagm.download(h_kdm.data(), P, ctx0.stream());
+      d_crossm.download(h_crm.data(), P, ctx0.stream());
+      ctx0.synchronize();
+
+      // Clear multi-GPU hook BEFORE pool/comm/replica_ctxs destroy!
+      kfac_mg.set_multi_gpu_exec(nullptr, nullptr, nullptr);
+
+      const double kdiag_err = max_abs_diff(h_kd1, h_kdm);
+      const double cross_err = max_abs_diff(h_cr1, h_crm);
+      const double step_err = max_abs_diff(h_p1, h_pm);
+      CHECK(means_err < 1e-12 && kdiag_err < 1e-12 && cross_err < 1e-12 && step_err < 1e-12,
+            "[%s] Dsyevd derived quantities mismatch: means=%.3e kdiag=%.3e cross=%.3e step=%.3e",
+            tc.label, means_err, kdiag_err, cross_err, step_err);
+      std::printf("  [Direct %-21s] dispatches=%zu means=%.2e kdiag=%.2e cross=%.2e step=%.2e OK\n",
+                  tc.label, kfac_mg.eigenbasis_stats().multi_gpu_eig_dispatches,
+                  means_err, kdiag_err, cross_err, step_err);
+    }
+  }
+
+  // (b) End-to-end via GpuTrainer<double> (RES & EK-SPRING on 1 vs 2 GPUs, + 4 GPUs if available)
+  std::vector<std::vector<int>> device_sets = {{0, 1}};
+  if (n_dev >= 4) device_sets.push_back({0, 1, 2, 3});
+
+  for (const char* opt_name : {"res", "ekspring"}) {
+    auto cfg = make_compact_nodusformer_cfg("be", 16, opt_name);
+    if (std::string(opt_name) == "res") {
+      cfg.optim.res.ck_ekfac = false;
+      cfg.optim.res.centered_marginal_kfac = false;
+      cfg.sync_subconfigs();
+    }
+    cuda::GpuTrainer<double> tr1(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 621));
+    tr1.initialize();
+    const auto p0 = tr1.download_params();
+    const auto w0 = tr1.download_walkers();
+    CHECK(tr1.step().finite, "1-GPU trainer Dsyevd ref failed (%s)", opt_name);
+    const auto p1 = tr1.download_params();
+    CHECK(tr1.ekspring_optimizer()->curvature().eigenbasis_stats().multi_gpu_eig_dispatches == 0,
+          "1-GPU trainer (%s) must have 0 multi_gpu_eig_dispatches", opt_name);
+
+    for (const auto& devs : device_sets) {
+      cuda::GpuTrainer<double> trm(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, devs, 621));
+      trm.initialize();
+      trm.upload_params(p0.data(), p0.size());
+      trm.upload_walkers(w0.data(), w0.size());
+      CHECK(trm.step().finite, "%zu-GPU trainer Dsyevd step failed (%s)", devs.size(), opt_name);
+      const std::size_t disp =
+          trm.ekspring_optimizer()->curvature().eigenbasis_stats().multi_gpu_eig_dispatches;
+      const double dp_err = max_abs_diff(p1, trm.download_params());
+      CHECK(disp > 0 && dp_err < 1e-10,
+            "%zu-GPU trainer (%s) Dsyevd failed: dispatches=%zu dp_err=%.3e",
+            devs.size(), opt_name, disp, dp_err);
+      std::printf("  [Trainer %-8s %zu-GPU] multi_gpu_eig_dispatches=%zu dp_err=%.2e OK\n",
+                  opt_name, devs.size(), disp, dp_err);
+    }
+  }
+}
+
+// --- Item 4 (Multi-GPU): JitteredStratified & Contiguous Per-Shard Split-VJP Parity ---
+void test_item4_split_vjp_and_subsample_modes() {
+  std::printf("\n=== 6b-4. Item 4: JitteredStratified & Contiguous Per-Shard Split-VJP Parity ===\n");
+
+  const std::vector<std::pair<opt::SubsampleMode, const char*>> modes = {
+      {opt::SubsampleMode::JitteredStratified, "JitteredStratified"},
+      {opt::SubsampleMode::Contiguous, "Contiguous"},
+  };
+
+  for (const auto& [mode, mode_name] : modes) {
+    for (std::size_t B : {std::size_t(16), std::size_t(17)}) {
+      const std::size_t r = B / 2;  // strictly r < B -> exercises split-VJP!
+      struct SubCase {
+        const char* opt_name;
+        bool ck;
+        bool use_ekfac;
+        double dp_tol_s0;
+        double dp_tol_s1;
+        const char* label;
+      };
+      // Note: NodusFormer Kronecker factors have degenerate s=0 nullspaces where EKFAC's entrywise
+      // diagonal `E[(Q_A^T O_t Q_G)^2]` shifts by O(1e-6) under 1e-15 ULP perturbations on step 1
+      // when O_t changes subset. We check strict <1e-10/<1e-8 on step 0 for ALL cases, AND strict
+      // <1e-10 across BOTH steps (incl. Contiguous rotating offset) with rotation-invariant
+      // `ekspring(ekfac=0)`.
+      const std::vector<SubCase> cases = {
+          {"res", false, true, 1e-10, 1e-5, "res(ck=0)"},
+          {"res", true, true, 1e-8, 1e-5, "res(ck=1)"},
+          {"ekspring", false, true, 1e-10, 1e-5, "ekspring(ek=1)"},
+          {"ekspring", false, false, 1e-10, 1e-10, "ekspring(ek=0)"},
+      };
+      for (const auto& sc : cases) {
+        auto cfg = make_compact_nodusformer_cfg("be", B, sc.opt_name);
+        if (std::string(sc.opt_name) == "res") {
+          cfg.optim.res.subsample_size = r;
+          cfg.optim.res.subsample_mode = mode;
+          cfg.optim.res.rnc_order = 1;
+          cfg.optim.res.use_geodesic = false;
+          cfg.optim.res.ck_ekfac = sc.ck;
+          cfg.optim.res.centered_marginal_kfac = sc.ck;
+        } else {
+          cfg.optim.ekspring.subsample_size = r;
+          cfg.optim.ekspring.subsample_mode = mode;
+          cfg.optim.ekspring.use_geodesic = false;
+          cfg.optim.ekspring.use_ekfac = sc.use_ekfac;
+        }
+        cfg.sync_subconfigs();
+
+        cuda::GpuTrainer<double> tr1(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 631));
+        cuda::GpuTrainer<double> tr2(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 631));
+        tr1.initialize();
+        tr2.initialize();
+
+        const auto p0 = tr1.download_params();
+        const auto w0 = tr1.download_walkers();
+        tr2.upload_params(p0.data(), p0.size());
+        tr2.upload_walkers(w0.data(), w0.size());
+
+        // Step 0: exact split-VJP parity (< 1e-10 ck=0/ekspring, < 1e-8 ck=1)
+        const auto s1a = tr1.step();
+        const auto s2a = tr2.step();
+        const double dE0 = std::abs(s1a.energy - s2a.energy);
+        const double dp_err0 = max_abs_diff(tr1.download_params(), tr2.download_params());
+
+        // Step 1: rotating Contiguous offset + Ring + split-VJP
+        const auto s1b = tr1.step();
+        const auto s2b = tr2.step();
+        const double dE1 = std::abs(s1b.energy - s2b.energy);
+        const double dp_err1 = max_abs_diff(tr1.download_params(), tr2.download_params());
+
+        CHECK(s1a.finite && s2a.finite && s1b.finite && s2b.finite &&
+                  dE0 < 1e-10 * std::max(1.0, std::abs(s1a.energy)) && dp_err0 < sc.dp_tol_s0 &&
+                  dE1 < 1e-10 * std::max(1.0, std::abs(s1b.energy)) && dp_err1 < sc.dp_tol_s1,
+              "Split-VJP parity failed [%s, %s, B=%zu, r=%zu]: "
+              "s0(dE=%.3e dp=%.3e tol=%.1e) s1(dE=%.3e dp=%.3e tol=%.1e)",
+              mode_name, sc.label, B, r, dE0, dp_err0, sc.dp_tol_s0, dE1, dp_err1, sc.dp_tol_s1);
+        std::printf("  [%-18s %-14s B=%2zu r=%zu] s0(dE=%.2e dp=%.2e) s1(dE=%.2e dp=%.2e) OK\n",
+                    mode_name, sc.label, B, r, dE0, dp_err0, dE1, dp_err1);
+      }
+    }
+  }
+
+  // Explicitly verify 2-GPU split-VJP (default ON) vs 2-pass VJP (FERMINET_TRAINER_SPLIT_VJP=0)
+  {
+    auto cfg = make_compact_nodusformer_cfg("be", 17, "res");
+    cfg.optim.res.subsample_size = 8;
+    cfg.optim.res.subsample_mode = opt::SubsampleMode::JitteredStratified;
+    cfg.optim.res.ck_ekfac = false;
+    cfg.optim.res.centered_marginal_kfac = false;
+    cfg.sync_subconfigs();
+
+    cuda::GpuTrainer<double> tr_split(cfg,
+                                      make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 632));
+    cuda::GpuTrainer<double> tr_nosplit(cfg,
+                                        make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 632));
+    tr_split.initialize();
+    tr_nosplit.initialize();
+    const auto p0 = tr_split.download_params();
+    const auto w0 = tr_split.download_walkers();
+    tr_nosplit.upload_params(p0.data(), p0.size());
+    tr_nosplit.upload_walkers(w0.data(), w0.size());
+
+    {
+      ScopedEnvVar env_on("FERMINET_TRAINER_SPLIT_VJP", "1");
+      CHECK(tr_split.step().finite, "2-GPU split-VJP step failed");
+    }
+    {
+      ScopedEnvVar env_off("FERMINET_TRAINER_SPLIT_VJP", "0");
+      CHECK(tr_nosplit.step().finite, "2-GPU non-split-VJP step failed");
+    }
+    const double dp_err = max_abs_diff(tr_split.download_params(), tr_nosplit.download_params());
+    CHECK(dp_err < 1e-10, "2-GPU split-VJP vs 2-pass VJP parity failed: dp_err=%.3e", dp_err);
+    std::printf("  [2-GPU split-VJP vs 2-pass VJP B=17 r=8] dp_err=%.2e OK\n", dp_err);
+  }
+}
+
+// --- Item 5 (Multi-GPU): 1-GPU vs 2-GPU Inversion Symmetry Parity & Cross-Shard Cache Hits ---
+void test_item5_multi_gpu_inversion_symmetry_parity() {
+  std::printf("\n=== 6b-5b. Item 5: Multi-GPU Inversion Symmetry Parity & Cache Reuse ===\n");
+
+  for (std::size_t B : {std::size_t(16), std::size_t(17)}) {
+    auto cfg = make_compact_nodusformer_cfg("be", B, "res");
+    cfg.optim.res.ck_ekfac = false;
+    cfg.optim.res.centered_marginal_kfac = false;
+    cfg.optim.symmetry.enabled = true;
+    cfg.optim.symmetry.group = "inversion";
+    cfg.optim.symmetry.target = 1.0;
+    cfg.optim.symmetry.weight = 1.5;
+    cfg.observables.symmetry.enabled = true;
+    cfg.sync_subconfigs();
+
+    cuda::GpuTrainer<double> tr1(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0}, 641));
+    cuda::GpuTrainer<double> tr2(cfg, make_trainer_opts(cuda::CudaPrecision::kFp64, {0, 1}, 641));
+    tr1.initialize();
+    tr2.initialize();
+
+    const auto p0 = tr1.download_params();
+    const auto w0 = tr1.download_walkers();
+    tr2.upload_params(p0.data(), p0.size());
+    tr2.upload_walkers(w0.data(), w0.size());
+
+    const auto st1 = tr1.step();
+    const auto st2 = tr2.step();
+    CHECK(st1.finite && st2.finite, "Symmetry parity step non-finite (B=%zu)", B);
+
+    const double dE = std::abs(st1.energy - st2.energy);
+    const double dV = std::abs(st1.variance - st2.variance);
+    const double dPen = std::abs(st1.symm_penalty - st2.symm_penalty);
+    const double dErr = std::abs(st1.symm_err - st2.symm_err);
+    const double dSVar = std::abs(st1.symm_var - st2.symm_var);
+    const double dp_err = max_abs_diff(tr1.download_params(), tr2.download_params());
+
+    CHECK(tr1.symm_cache_hits() == 1 && tr1.symm_cache_misses() == 1,
+          "1-GPU symm cache counters mismatch (B=%zu): hits=%zu misses=%zu",
+          B, tr1.symm_cache_hits(), tr1.symm_cache_misses());
+    CHECK(tr2.symm_cache_hits() == 2 && tr2.symm_cache_misses() == 2,
+          "2-GPU symm cache counters mismatch across 2 shards (B=%zu): hits=%zu misses=%zu",
+          B, tr2.symm_cache_hits(), tr2.symm_cache_misses());
+    CHECK(dE < 1e-10 * std::max(1.0, std::abs(st1.energy)) &&
+              dV < 1e-10 * std::max(1.0, std::abs(st1.variance)) &&
+              dPen < 1e-10 * std::max(1.0, std::abs(st1.symm_penalty)) &&
+              dErr < 1e-10 && dSVar < 1e-10 && dp_err < 1e-10,
+          "1-GPU vs 2-GPU symmetry parity failed (B=%zu): dE=%.3e dV=%.3e dPen=%.3e dErr=%.3e dSVar=%.3e dp=%.3e",
+          B, dE, dV, dPen, dErr, dSVar, dp_err);
+    std::printf("  [Inversion B=%2zu] 2-GPU hits=%zu misses=%zu | dE=%.2e dPen=%.2e dErr=%.2e dSVar=%.2e dp=%.2e OK\n",
+                B, tr2.symm_cache_hits(), tr2.symm_cache_misses(), dE, dPen, dErr, dSVar, dp_err);
+  }
 }
 
 // =============================================================================
@@ -1048,6 +2100,17 @@ void run_throughput_benchmark(int n_dev) {
     c.optim.optimizer = "res";
     c.optim.res.subsample_size = 512;
     c.optim.res.oos_subsample_size = 256;
+    c.optim.res.use_geodesic = true;
+    c.optim.res.geodesic_full_batch_vjp = true;
+    c.optim.res.geodesic_vjp_batch_size = 1024;
+    c.optim.res.geodesic_warmup_steps = 0;
+    c.optim.res.use_oos_trust_region = true;
+    c.optim.res.geodesic_oos_guard = true;
+    c.optim.symmetry.enabled = true;
+    c.optim.symmetry.group = "inversion";
+    c.optim.symmetry.target = 1.0;
+    c.optim.symmetry.weight = 1.0;
+    c.observables.symmetry.enabled = true;
     c.sync_subconfigs();
     return c;
   };
@@ -1057,15 +2120,15 @@ void run_throughput_benchmark(int n_dev) {
 
   auto bench_system = [&](const char* label, const opt::FermiNetConfig& cfg) {
     std::printf("\n--- %s (B=%zu, NodusFormer-S1 + RES, fp32) ---\n", label, cfg.batch_size);
-    std::printf("%-8s %12s %12s %12s %12s %10s\n",
-                "GPUs", "step_ms", "mcmc_ms", "energy_ms", "opt_ms", "speedup");
+    std::printf("%-8s %12s %12s %12s %12s %10s %10s\n",
+                "GPUs", "step_ms", "mcmc_ms", "energy_ms", "opt_ms", "symm_hits", "speedup");
     double base_ms = 0.0;
     for (int g : gpu_counts) {
       std::vector<int> ids(static_cast<std::size_t>(g));
       std::iota(ids.begin(), ids.end(), 0);
       auto o = make_trainer_opts(cuda::CudaPrecision::kFp32, ids, 707);
       o.arena_bytes = 256ULL * 1024ULL * 1024ULL;
-      cuda::CudaTrainerRunner tr(cfg, o);
+      cuda::GpuTrainer<float> tr(cfg, o);
       tr.initialize();
       // Warmup 2 steps (populates CUDA graphs, arenas, P2P paths)
       for (int w = 0; w < 2; ++w) {
@@ -1088,13 +2151,78 @@ void run_throughput_benchmark(int n_dev) {
       u_ms /= kIters;
       if (g == 1) base_ms = s_ms;
       const double speedup = (s_ms > 0.0 && base_ms > 0.0) ? (base_ms / s_ms) : 0.0;
-      std::printf("%-8d %12.2f %12.2f %12.2f %12.2f %9.2fx\n",
-                  g, s_ms, m_ms, e_ms, u_ms, speedup);
+      std::printf("%-8d %12.2f %12.2f %12.2f %12.2f %10zu %9.2fx\n",
+                  g, s_ms, m_ms, e_ms, u_ms, tr.symm_cache_hits(), speedup);
     }
   };
 
   bench_system("H2O (10e)", make_h2o_cfg());
-  bench_system("C2H4 (16e)", make_c2h4_cfg());
+  bench_system("C2H4 (16e, Geodesic+OOS+InvSymm)", make_c2h4_cfg());
+
+  // (b) Standalone multi-GPU block-parallel EKFAC update_eigenbases (Dsyevd) micro-benchmark
+  {
+    auto cfg_eig = make_c2h4_cfg();
+    cfg_eig.batch_size = 32;
+    cfg_eig.optim.res.subsample_size = 16;
+    cfg_eig.optim.res.oos_subsample_size = 8;
+    cfg_eig.optim.symmetry.enabled = false;
+    cfg_eig.observables.symmetry.enabled = false;
+    cfg_eig.sync_subconfigs();
+
+    auto o0 = make_trainer_opts(cuda::CudaPrecision::kFp32, {0}, 708);
+    o0.arena_bytes = 256ULL * 1024ULL * 1024ULL;
+    cuda::GpuTrainer<float> tr_seed(cfg_eig, o0);
+    tr_seed.initialize();
+    tr_seed.warmup_curvature(1);
+
+    auto& ctx0 = tr_seed.context();
+    auto kfac_bench = tr_seed.ekspring_optimizer()->curvature().clone(ctx0);
+
+    std::printf("\n--- NodusFormer-S1 C2H4 EKFAC update_eigenbases (FP64 Dsyevd) ---\n");
+    std::printf("%-8s %12s %12s %10s\n", "GPUs", "dsyevd_ms", "dispatches", "speedup");
+    double base_eig_ms = 0.0;
+    for (int g : gpu_counts) {
+      std::vector<int> ids(static_cast<std::size_t>(g));
+      std::iota(ids.begin(), ids.end(), 0);
+      std::vector<std::unique_ptr<cuda::CudaContext>> replica_ctxs;
+      std::vector<cuda::CudaContext*> all_ctxs = {&ctx0};
+      std::unique_ptr<cuda::DeviceWorkerPool> pool;
+      std::unique_ptr<cuda::CudaP2PComm> comm;
+      if (g > 1) {
+        for (int r = 1; r < g; ++r) {
+          replica_ctxs.push_back(std::make_unique<cuda::CudaContext>(ids[static_cast<std::size_t>(r)],
+                                                                     128ULL << 20));
+          all_ctxs.push_back(replica_ctxs.back().get());
+        }
+        pool = std::make_unique<cuda::DeviceWorkerPool>(ids);
+        comm = std::make_unique<cuda::CudaP2PComm>(ids);
+        kfac_bench.set_multi_gpu_exec(pool.get(), &all_ctxs, comm.get());
+      } else {
+        kfac_bench.set_multi_gpu_exec(nullptr, nullptr, nullptr);
+      }
+
+      ctx0.bind_device();
+      kfac_bench.update_eigenbases(ctx0);
+      ctx0.synchronize();
+      const std::size_t disp_before = kfac_bench.eigenbasis_stats().multi_gpu_eig_dispatches;
+      constexpr int kEigIters = 5;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int it = 0; it < kEigIters; ++it) {
+        kfac_bench.update_eigenbases(ctx0);
+        ctx0.synchronize();
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      const std::size_t disp_delta =
+          kfac_bench.eigenbasis_stats().multi_gpu_eig_dispatches - disp_before;
+      const double eig_ms =
+          std::chrono::duration<double, std::milli>(t1 - t0).count() / kEigIters;
+      kfac_bench.set_multi_gpu_exec(nullptr, nullptr, nullptr);
+      if (g == 1) base_eig_ms = eig_ms;
+      const double speedup =
+          (eig_ms > 0.0 && base_eig_ms > 0.0) ? (base_eig_ms / eig_ms) : 0.0;
+      std::printf("%-8d %12.2f %12zu %9.2fx\n", g, eig_ms, disp_delta, speedup);
+    }
+  }
 }
 
 }  // namespace
@@ -1103,8 +2231,9 @@ int main() {
   try {
     const int n_dev = cuda::device_count();
 
-    // Always run host-only comm unit tests (even on 0-GPU login nodes)
+    // Always run host-only comm & config unit tests (even on 0-GPU login nodes)
     test_partition_walkers_and_seeds();
+    test_phase2_config_defaults_and_roundtrip();
     test_parse_gpu_device_ids(n_dev);
 
     if (n_dev <= 0) {
@@ -1114,6 +2243,7 @@ int main() {
     }
 
     test_worker_pool_single_gpu();
+    test_item5_symmetry_cache_single_gpu();
 
     if (n_dev < 2) {
       std::printf("\nSKIP: only 1 CUDA GPU visible; skipping multi-GPU tests (failures=%d)\n",
@@ -1127,6 +2257,11 @@ int main() {
     test_checkpoint_1_to_2_gpu_interop();
     test_multistep_stability_and_cache_invalidation();
     test_unsupported_mode_rejections(n_dev);
+    test_item1_stratified_geodesic_vjp_and_oos(n_dev);
+    test_item2_gauge_recenter_deadzone();
+    test_item3_multi_gpu_block_parallel_dsyevd(n_dev);
+    test_item4_split_vjp_and_subsample_modes();
+    test_item5_multi_gpu_inversion_symmetry_parity();
 
     if (const char* bench_env = std::getenv("FERMINET_MGPU_BENCH");
         bench_env != nullptr && bench_env[0] != '\0' && std::string(bench_env) != "0") {

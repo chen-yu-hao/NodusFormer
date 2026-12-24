@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -26,6 +27,51 @@ inline bool mat3_is_identity(const net::Mat3& m) noexcept {
     }
   }
   return true;
+}
+
+inline std::uint64_t double_to_canonical_bits(double x) noexcept {
+  if (x == 0.0) x = 0.0;  // Canonicalize -0.0 -> +0.0 while preserving exact non-zero FP64 bits.
+  std::uint64_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(double));
+  return bits;
+}
+
+template <typename T>
+inline void resolve_base_psi(CudaContext& ctx,
+                             const GpuWavefunction<T>& wf,
+                             std::size_t B,
+                             const T* d_R,
+                             const T* d_base_sign,
+                             const T* d_base_log_abs,
+                             GpuSymmetryEvalCache<T>* eval_cache,
+                             const T*& s0_out,
+                             const T*& l0_out) {
+  if (d_base_sign != nullptr && d_base_log_abs != nullptr) {
+    s0_out = d_base_sign;
+    l0_out = d_base_log_abs;
+    return;
+  }
+  if (eval_cache != nullptr) {
+    const auto base_key = GpuSymmetryEvalCache<T>::make_key(
+        net::identity_matrix_3x3(), std::array<double, 3>{0.0, 0.0, 0.0}, d_R, B, &wf,
+        ctx.device_id(), /*flags=*/1ULL);
+    if (const auto hit = eval_cache->lookup(base_key)) {
+      s0_out = hit.d_sign;
+      l0_out = hit.d_log_abs;
+      return;
+    }
+    auto slot = eval_cache->acquire_slot(ctx, base_key);
+    wf.eval_log_psi_batch(ctx, B, d_R, slot.d_sign, slot.d_log_abs);
+    eval_cache->commit_slot(slot.index);
+    s0_out = slot.d_sign;
+    l0_out = slot.d_log_abs;
+    return;
+  }
+  T* s0_tmp = ctx.arena().alloc<T>(B);
+  T* l0_tmp = ctx.arena().alloc<T>(B);
+  wf.eval_log_psi_batch(ctx, B, d_R, s0_tmp, l0_tmp);
+  s0_out = s0_tmp;
+  l0_out = l0_tmp;
 }
 
 __device__ __forceinline__ double warp_sum_f64_symm(double val) {
@@ -646,6 +692,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_log_psi_batch(CudaContext& ctx,
                                                              const T* d_R,
                                                              T* d_sign,
                                                              T* d_log_abs) const {
+  ctx.bind_device();
   if (B == 0) return;
   const std::size_t ne = system().num_electrons();
   const std::size_t D = 3 * ne;
@@ -691,6 +738,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_jet_batch(CudaContext& ctx,
                                                          T* d_grad_r,
                                                          T* d_lap_r,
                                                          const T* d_metric_chol_LT) const {
+  ctx.bind_device();
   if (B == 0) return;
   const std::size_t ne = system().num_electrons();
   const std::size_t D = 3 * ne;
@@ -771,6 +819,7 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
     DeviceKfacStats<T>* kfac_stats,
     T* d_sign_out,
     T* d_log_abs_out) const {
+  ctx.bind_device();
   const std::size_t P = num_params();
   if (kfac_stats != nullptr) {
     if (kfac_stats->num_blocks() != param_blocks().size()) {
@@ -915,6 +964,125 @@ void GpuSymmetryProjectedWavefunction<T>::eval_param_grad_batch_view(
 }
 
 // =============================================================================
+// 1B. `GpuSymmetryEvalCache<T>`
+// =============================================================================
+
+template <typename T>
+bool GpuSymmetryEvalCache<T>::Key::operator==(const Key& other) const noexcept {
+  return mat_bits == other.mat_bits && origin_bits == other.origin_bits && flags == other.flags &&
+         d_R_ptr == other.d_R_ptr && B == other.B && wf_ptr == other.wf_ptr &&
+         device_id == other.device_id;
+}
+
+template <typename T>
+typename GpuSymmetryEvalCache<T>::Key GpuSymmetryEvalCache<T>::make_key(
+    const net::Mat3& matrix,
+    const std::array<double, 3>& origin,
+    const T* d_R_ptr,
+    std::size_t B,
+    const void* wf_ptr,
+    int device_id,
+    std::uint64_t flags) noexcept {
+  Key k{};
+  for (std::size_t i = 0; i < 9; ++i) {
+    k.mat_bits[i] = double_to_canonical_bits(matrix[i]);
+  }
+  for (std::size_t i = 0; i < 3; ++i) {
+    k.origin_bits[i] = double_to_canonical_bits(origin[i]);
+  }
+  k.flags = flags;
+  k.d_R_ptr = d_R_ptr;
+  k.B = B;
+  k.wf_ptr = wf_ptr;
+  k.device_id = device_id;
+  return k;
+}
+
+template <typename T>
+void GpuSymmetryEvalCache<T>::begin_step(const T* d_R_ptr, std::size_t B) noexcept {
+  for (Entry& e : entries_) {
+    e.valid = false;
+  }
+  step_R_ptr_ = d_R_ptr;
+  step_B_ = B;
+}
+
+template <typename T>
+void GpuSymmetryEvalCache<T>::invalidate() noexcept {
+  for (Entry& e : entries_) {
+    e.valid = false;
+  }
+  step_R_ptr_ = nullptr;
+  step_B_ = 0;
+}
+
+template <typename T>
+typename GpuSymmetryEvalCache<T>::View GpuSymmetryEvalCache<T>::lookup(const Key& key) noexcept {
+  for (const Entry& e : entries_) {
+    if (e.valid && e.key == key) {
+      ++hits_;
+      return View{e.d_sign.data(), e.d_log_abs.data()};
+    }
+  }
+  ++misses_;
+  return View{};
+}
+
+template <typename T>
+typename GpuSymmetryEvalCache<T>::MutableSlot GpuSymmetryEvalCache<T>::acquire_slot(
+    CudaContext& ctx,
+    const Key& key) {
+  ctx.bind_device();
+  const int dev = ctx.device_id();
+
+  std::size_t idx = entries_.size();
+  // Prefer an existing slot matching the same key (even if stale) on the same device.
+  for (std::size_t i = 0; i < entries_.size(); ++i) {
+    if (entries_[i].alloc_device_id == dev && entries_[i].key == key) {
+      idx = i;
+      break;
+    }
+  }
+  // Otherwise reuse any stale slot already allocated on this device (zero cudaMalloc/cudaFree).
+  if (idx == entries_.size()) {
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+      if (!entries_[i].valid &&
+          (entries_[i].alloc_device_id == dev || entries_[i].alloc_device_id == -1)) {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx == entries_.size()) {
+    entries_.emplace_back();
+  }
+
+  Entry& e = entries_[idx];
+  e.valid = false;
+  e.key = key;
+  e.alloc_device_id = dev;
+  e.d_sign.resize(key.B, false, ctx.stream());
+  e.d_log_abs.resize(key.B, false, ctx.stream());
+  return MutableSlot{idx, e.d_sign.data(), e.d_log_abs.data()};
+}
+
+template <typename T>
+void GpuSymmetryEvalCache<T>::commit_slot(std::size_t slot_index) noexcept {
+  if (slot_index < entries_.size()) {
+    entries_[slot_index].valid = true;
+  }
+}
+
+template <typename T>
+std::size_t GpuSymmetryEvalCache<T>::num_valid() const noexcept {
+  std::size_t count = 0;
+  for (const Entry& e : entries_) {
+    if (e.valid) ++count;
+  }
+  return count;
+}
+
+// =============================================================================
 // 2. `GpuSymmetryPenalty<T>`
 // =============================================================================
 
@@ -953,7 +1121,9 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
                                          std::uint64_t seed,
                                          std::uint64_t step_idx,
                                          T* d_penalty_out,
-                                         T* d_add_to_energy) const {
+                                         T* d_add_to_energy,
+                                         GpuSymmetryEvalCache<T>* eval_cache) const {
+  ctx.bind_device();
   if (B == 0) return 0.0;
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t D = 3 * ne;
@@ -962,12 +1132,8 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
   DeviceArenaScope scope(ctx.arena());
   const T* s0 = d_base_sign;
   const T* l0 = d_base_log_abs;
-  if (s0 == nullptr || l0 == nullptr) {
-    T* s0_tmp = ctx.arena().alloc<T>(B);
-    T* l0_tmp = ctx.arena().alloc<T>(B);
-    wf.eval_log_psi_batch(ctx, B, d_R, s0_tmp, l0_tmp);
-    s0 = s0_tmp;
-    l0 = l0_tmp;
+  if (nt > 0 || so3_weight_ > 0.0) {
+    resolve_base_psi(ctx, wf, B, d_R, d_base_sign, d_base_log_abs, eval_cache, s0, l0);
   }
 
   double* d_acc = ctx.arena().alloc<double>(B);
@@ -976,17 +1142,40 @@ double GpuSymmetryPenalty<T>::eval_batch(CudaContext& ctx,
   FERMINET_CUDA_LAUNCH_CHECK();
 
   if (nt > 0) {
-    T* d_R_rot = ctx.arena().alloc<T>(B * D);
-    T* d_sg = ctx.arena().alloc<T>(B);
-    T* d_lg = ctx.arena().alloc<T>(B);
+    T* d_R_rot = (eval_cache == nullptr) ? ctx.arena().alloc<T>(B * D) : nullptr;
+    T* d_sg = (eval_cache == nullptr) ? ctx.arena().alloc<T>(B) : nullptr;
+    T* d_lg = (eval_cache == nullptr) ? ctx.arena().alloc<T>(B) : nullptr;
     const unsigned int rot_blocks = static_cast<unsigned int>((B * ne + 255) / 256);
     for (std::size_t m = 0; m < nt; ++m) {
-      transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
-          B, ne, d_R, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
-      FERMINET_CUDA_LAUNCH_CHECK();
-      wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
+      const T* sg_m = nullptr;
+      const T* lg_m = nullptr;
+      if (eval_cache != nullptr) {
+        const auto key = GpuSymmetryEvalCache<T>::make_key(
+            unique_terms_[m].matrix, origin_, d_R, B, &wf, ctx.device_id(), /*flags=*/0ULL);
+        if (const auto hit = eval_cache->lookup(key)) {
+          sg_m = hit.d_sign;
+          lg_m = hit.d_log_abs;
+        } else {
+          if (d_R_rot == nullptr) d_R_rot = ctx.arena().alloc<T>(B * D);
+          auto slot = eval_cache->acquire_slot(ctx, key);
+          transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
+              B, ne, d_R, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
+          FERMINET_CUDA_LAUNCH_CHECK();
+          wf.eval_log_psi_batch(ctx, B, d_R_rot, slot.d_sign, slot.d_log_abs);
+          eval_cache->commit_slot(slot.index);
+          sg_m = slot.d_sign;
+          lg_m = slot.d_log_abs;
+        }
+      } else {
+        transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
+            B, ne, d_R, d_matrices_.data() + m * 9, origin_[0], origin_[1], origin_[2], d_R_rot);
+        FERMINET_CUDA_LAUNCH_CHECK();
+        wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
+        sg_m = d_sg;
+        lg_m = d_lg;
+      }
       accum_ratio_term_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-          B, unique_terms_[m].coeff, log_ratio_clip_, s0, l0, d_sg, d_lg, d_acc);
+          B, unique_terms_[m].coeff, log_ratio_clip_, s0, l0, sg_m, lg_m, d_acc);
       FERMINET_CUDA_LAUNCH_CHECK();
     }
   }
@@ -1052,48 +1241,69 @@ GpuSymmetryObservable<T>::GpuSymmetryObservable(std::vector<net::SymmetryOp> ops
 }
 
 template <typename T>
-net::SymmetryStatsReport GpuSymmetryObservable<T>::eval_batch(CudaContext& ctx,
-                                                              const GpuWavefunction<T>& wf,
-                                                              std::size_t B,
-                                                              const T* d_R,
-                                                              const T* d_base_sign,
-                                                              const T* d_base_log_abs,
-                                                              double err_tol,
-                                                              double var_tol) const {
+net::SymmetryStatsReport GpuSymmetryObservable<T>::eval_batch(
+    CudaContext& ctx,
+    const GpuWavefunction<T>& wf,
+    std::size_t B,
+    const T* d_R,
+    const T* d_base_sign,
+    const T* d_base_log_abs,
+    double err_tol,
+    double var_tol,
+    GpuSymmetryEvalCache<T>* eval_cache) const {
+  ctx.bind_device();
   const std::size_t n_ops = cpu_obs_.num_static_ops();
   if (n_ops == 0 || B == 0) return net::SymmetryStatsReport{};
 
   const std::size_t ne = wf.system().num_electrons();
   const std::size_t D = 3 * ne;
-  const std::size_t nu = cpu_obs_.unique_mats().size();
+  const auto& umats = cpu_obs_.unique_mats();
+  const std::size_t nu = umats.size();
   const auto& origin = cpu_obs_.origin();
   const double log_clip = cpu_obs_.log_ratio_clip();
 
   DeviceArenaScope scope(ctx.arena());
   const T* s0 = d_base_sign;
   const T* l0 = d_base_log_abs;
-  if (s0 == nullptr || l0 == nullptr) {
-    T* s0_tmp = ctx.arena().alloc<T>(B);
-    T* l0_tmp = ctx.arena().alloc<T>(B);
-    wf.eval_log_psi_batch(ctx, B, d_R, s0_tmp, l0_tmp);
-    s0 = s0_tmp;
-    l0 = l0_tmp;
-  }
+  resolve_base_psi(ctx, wf, B, d_R, d_base_sign, d_base_log_abs, eval_cache, s0, l0);
 
   double* d_ratios = ctx.arena().alloc<double>(nu * B);
-  T* d_R_rot = ctx.arena().alloc<T>(B * D);
-  T* d_sg = ctx.arena().alloc<T>(B);
-  T* d_lg = ctx.arena().alloc<T>(B);
+  T* d_R_rot = (eval_cache == nullptr) ? ctx.arena().alloc<T>(B * D) : nullptr;
+  T* d_sg = (eval_cache == nullptr) ? ctx.arena().alloc<T>(B) : nullptr;
+  T* d_lg = (eval_cache == nullptr) ? ctx.arena().alloc<T>(B) : nullptr;
   const unsigned int rot_blocks = static_cast<unsigned int>((B * ne + 255) / 256);
   const unsigned int b_blocks = static_cast<unsigned int>((B + 255) / 256);
 
   for (std::size_t j = 0; j < nu; ++j) {
-    transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
-        B, ne, d_R, d_unique_mats_.data() + j * 9, origin[0], origin[1], origin[2], d_R_rot);
-    FERMINET_CUDA_LAUNCH_CHECK();
-    wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
+    const T* sg_j = nullptr;
+    const T* lg_j = nullptr;
+    if (eval_cache != nullptr) {
+      const auto key = GpuSymmetryEvalCache<T>::make_key(
+          umats[j], origin, d_R, B, &wf, ctx.device_id(), /*flags=*/0ULL);
+      if (const auto hit = eval_cache->lookup(key)) {
+        sg_j = hit.d_sign;
+        lg_j = hit.d_log_abs;
+      } else {
+        if (d_R_rot == nullptr) d_R_rot = ctx.arena().alloc<T>(B * D);
+        auto slot = eval_cache->acquire_slot(ctx, key);
+        transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
+            B, ne, d_R, d_unique_mats_.data() + j * 9, origin[0], origin[1], origin[2], d_R_rot);
+        FERMINET_CUDA_LAUNCH_CHECK();
+        wf.eval_log_psi_batch(ctx, B, d_R_rot, slot.d_sign, slot.d_log_abs);
+        eval_cache->commit_slot(slot.index);
+        sg_j = slot.d_sign;
+        lg_j = slot.d_log_abs;
+      }
+    } else {
+      transform_positions_3d_kernel<T><<<rot_blocks, 256, 0, ctx.stream()>>>(
+          B, ne, d_R, d_unique_mats_.data() + j * 9, origin[0], origin[1], origin[2], d_R_rot);
+      FERMINET_CUDA_LAUNCH_CHECK();
+      wf.eval_log_psi_batch(ctx, B, d_R_rot, d_sg, d_lg);
+      sg_j = d_sg;
+      lg_j = d_lg;
+    }
     store_ratio_row_kernel<T><<<b_blocks, 256, 0, ctx.stream()>>>(
-        B, log_clip, s0, l0, d_sg, d_lg, d_ratios + j * B);
+        B, log_clip, s0, l0, sg_j, lg_j, d_ratios + j * B);
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
@@ -1111,6 +1321,70 @@ net::SymmetryStatsReport GpuSymmetryObservable<T>::eval_batch(CudaContext& ctx,
   const double inv_b = 1.0 / static_cast<double>(B);
   for (std::size_t i = 0; i < 2 * n_ops; ++i) mean_kk2.data()[i] *= inv_b;
   return cpu_obs_.summarize(mean_kk2.matrix_view(), err_tol, var_tol);
+}
+
+template <typename T>
+net::SymmetryStatsReport GpuSymmetryObservable<T>::merge_shard_reports(
+    const std::vector<net::SymmetryStatsReport>& shard_reports,
+    const std::vector<std::size_t>& shard_counts,
+    double err_tol,
+    double var_tol) {
+  if (shard_reports.size() != shard_counts.size()) {
+    throw std::invalid_argument(
+        "GpuSymmetryObservable::merge_shard_reports: shard_reports and shard_counts size mismatch");
+  }
+
+  std::size_t total_n = 0;
+  std::size_t first_active = shard_reports.size();
+  for (std::size_t g = 0; g < shard_counts.size(); ++g) {
+    if (shard_counts[g] == 0) continue;
+    if (first_active == shard_reports.size()) first_active = g;
+    total_n += shard_counts[g];
+  }
+  if (total_n == 0 || first_active == shard_reports.size()) {
+    return net::SymmetryStatsReport{};
+  }
+
+  const std::size_t n_ops = shard_reports[first_active].ops.size();
+  if (n_ops == 0) {
+    return net::SymmetryStatsReport{};
+  }
+  for (std::size_t g = 0; g < shard_counts.size(); ++g) {
+    if (shard_counts[g] == 0) continue;
+    if (shard_reports[g].ops.size() != n_ops) {
+      throw std::invalid_argument(
+          "GpuSymmetryObservable::merge_shard_reports: mismatched operator count across shards");
+    }
+  }
+
+  const double inv_total = 1.0 / static_cast<double>(total_n);
+  net::SymmetryStatsReport merged;
+  merged.ops.reserve(n_ops);
+  for (std::size_t i = 0; i < n_ops; ++i) {
+    const auto& tmpl = shard_reports[first_active].ops[i];
+    double mean_sum = 0.0;
+    for (std::size_t g = 0; g < shard_counts.size(); ++g) {
+      if (shard_counts[g] == 0) continue;
+      mean_sum += static_cast<double>(shard_counts[g]) * shard_reports[g].ops[i].mean;
+    }
+    const double mean = mean_sum * inv_total;
+
+    double m2_sum = 0.0;
+    for (std::size_t g = 0; g < shard_counts.size(); ++g) {
+      if (shard_counts[g] == 0) continue;
+      const double ng = static_cast<double>(shard_counts[g]);
+      const double dm = shard_reports[g].ops[i].mean - mean;
+      const double vg = std::max(0.0, shard_reports[g].ops[i].var);
+      m2_sum += ng * vg + ng * dm * dm;
+    }
+    const double var = std::max(0.0, m2_sum * inv_total);
+    const double err = std::abs(mean - tmpl.target);
+    merged.ops.push_back(net::SymmetryOpSummary{tmpl.name, mean, tmpl.target, err, var});
+    merged.max_err = std::max(merged.max_err, err);
+    merged.max_var = std::max(merged.max_var, var);
+  }
+  merged.passed = (merged.max_err < err_tol) && (merged.max_var < var_tol);
+  return merged;
 }
 
 // =============================================================================
@@ -1148,6 +1422,7 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
                                      T* d_s2_out,
                                      double spin_energy_weight,
                                      T* d_add_to_energy) const {
+  ctx.bind_device();
   if (B == 0) return 0.0;
   const std::size_t D = 3 * ne_;
   const std::size_t total_pairs = n_up_ * n_dn_;
@@ -1209,6 +1484,8 @@ double GpuS2Evaluator<T>::eval_batch(CudaContext& ctx,
 
 template class GpuSymmetryProjectedWavefunction<float>;
 template class GpuSymmetryProjectedWavefunction<double>;
+template class GpuSymmetryEvalCache<float>;
+template class GpuSymmetryEvalCache<double>;
 template class GpuSymmetryPenalty<float>;
 template class GpuSymmetryPenalty<double>;
 template class GpuSymmetryObservable<float>;

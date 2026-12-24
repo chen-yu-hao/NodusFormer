@@ -1050,7 +1050,7 @@ struct ResConfig : EkSpringConfig {
 
   ResConfig() noexcept {
     lr = {0.05, 1.0, 10000.0};
-    subsample_mode = SubsampleMode::Contiguous;
+    subsample_mode = SubsampleMode::JitteredStratified;
     damping = {5.0e-4, DampingMode::Adaptive, 1.0e-4, 100.0, 1.5, 5000.0, 1.0e-3, 0.95};
     eig_update_every = 0;  ///< `0` = auto (`25` when `H == 1`, `500` when `H > 1`); `> 0` = explicit
     cov_warmup_steps = 0;

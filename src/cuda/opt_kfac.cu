@@ -1371,6 +1371,18 @@ __global__ void clamp_nonneg_f64_kernel(double* x, std::size_t n) {
   }
 }
 
+__global__ void vec_mean_nonneg_f64_kernel(const double* s, std::size_t n, double* mean_out) {
+  __shared__ double smem[8];
+  double loc = 0.0;
+  for (std::size_t i = threadIdx.x; i < n; i += blockDim.x) {
+    loc += fmax(s[i], 0.0);
+  }
+  const double sum = block_sum_f64(loc, smem);
+  if (threadIdx.x == 0) {
+    mean_out[0] = (n > 0) ? (sum / static_cast<double>(n)) : 0.0;
+  }
+}
+
 __global__ void calibrate_ekfac_floor_f64_kernel(const double* ekfac_hat,
                                                  const double* kfac_diag,
                                                  double* out,
@@ -2576,6 +2588,260 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
     FERMINET_CUDA_LAUNCH_CHECK();
   }
 
+  std::vector<std::size_t> gt1_indices;
+  gt1_indices.reserve(tasks.size() > ones ? (tasks.size() - ones) : 0);
+  for (std::size_t i = ones; i < tasks.size(); ++i) {
+    if (tasks[i].n > 1) gt1_indices.push_back(i);
+  }
+
+  const bool use_multi_gpu = [&]() noexcept {
+    if (mgpu_pool_ == nullptr || mgpu_parallel_for_ == nullptr || mgpu_rank_count_ == nullptr ||
+        mgpu_ctxs_ == nullptr || mgpu_comm_ == nullptr || mgpu_can_p2p_ == nullptr) {
+      return false;
+    }
+    const std::size_t G = mgpu_ctxs_->size();
+    if (G <= 1 || gt1_indices.size() < 2) return false;
+    if (mgpu_rank_count_(mgpu_pool_) != static_cast<int>(G)) return false;
+    for (std::size_t g = 0; g < G; ++g) {
+      if ((*mgpu_ctxs_)[g] == nullptr) return false;
+    }
+    if ((*mgpu_ctxs_)[0]->device_id() != ctx.device_id()) return false;
+    return true;
+  }();
+
+  if (use_multi_gpu) {
+    const std::size_t G = mgpu_ctxs_->size();
+    std::stable_sort(gt1_indices.begin(), gt1_indices.end(), [&](std::size_t a, std::size_t b) {
+      const double na = static_cast<double>(tasks[a].n);
+      const double nb = static_cast<double>(tasks[b].n);
+      return (na * na * na) > (nb * nb * nb);
+    });
+
+    std::vector<double> gpu_cost(G, 0.0);
+    std::vector<std::vector<std::size_t>> gpu_tasks(G);
+    for (std::size_t ti : gt1_indices) {
+      std::size_t best_g = 0;
+      for (std::size_t g = 1; g < G; ++g) {
+        if (gpu_cost[g] < gpu_cost[best_g]) best_g = g;
+      }
+      const double n = static_cast<double>(tasks[ti].n);
+      gpu_cost[best_g] += n * n * n;
+      gpu_tasks[best_g].push_back(ti);
+    }
+
+    const int leader_dev = ctx.device_id();
+    ctx.bind_device();
+
+    std::vector<std::uint8_t> use_p2p(G, 1);
+    bool any_host_staging = false;
+    for (std::size_t g = 1; g < G; ++g) {
+      if (gpu_tasks[g].empty()) continue;
+      const int gi = static_cast<int>(g);
+      use_p2p[g] = (mgpu_can_p2p_(mgpu_comm_, 0, gi) && mgpu_can_p2p_(mgpu_comm_, gi, 0)) ? 1u : 0u;
+      if (!use_p2p[g]) any_host_staging = true;
+    }
+
+    struct TaskHostLayout {
+      std::size_t ema_off = 0;
+      std::size_t s_off = 0;
+      std::size_t q_off = 0;
+      std::size_t mean_off = 0;
+    };
+    std::vector<std::vector<TaskHostLayout>> host_layouts(G);
+    if (any_host_staging) {
+      if (mgpu_host_staging_.size() < G) {
+        mgpu_host_staging_.resize(G);
+      }
+      auto align16 = [](std::size_t b) noexcept -> std::size_t {
+        return (b + 15u) & ~std::size_t(15u);
+      };
+      for (std::size_t g = 1; g < G; ++g) {
+        if (gpu_tasks[g].empty() || use_p2p[g]) continue;
+        host_layouts[g].resize(gpu_tasks[g].size());
+        std::size_t cursor = 0;
+        for (std::size_t k = 0; k < gpu_tasks[g].size(); ++k) {
+          const std::size_t n = tasks[gpu_tasks[g][k]].n;
+          host_layouts[g][k].ema_off = cursor;
+          cursor = align16(cursor + n * n * sizeof(double));
+        }
+        for (std::size_t k = 0; k < gpu_tasks[g].size(); ++k) {
+          const std::size_t n = tasks[gpu_tasks[g][k]].n;
+          host_layouts[g][k].s_off = cursor;
+          cursor = align16(cursor + n * sizeof(double));
+          host_layouts[g][k].q_off = cursor;
+          cursor = align16(cursor + n * n * sizeof(T));
+          host_layouts[g][k].mean_off = cursor;
+          cursor = align16(cursor + sizeof(double));
+        }
+        mgpu_host_staging_[g].resize(cursor);
+        std::uint8_t* h_base = mgpu_host_staging_[g].data();
+        for (std::size_t k = 0; k < gpu_tasks[g].size(); ++k) {
+          const EigTask& tk = tasks[gpu_tasks[g][k]];
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              h_base + host_layouts[g][k].ema_off, tk.d_ema, tk.n * tk.n * sizeof(double),
+              cudaMemcpyDeviceToHost, ctx.stream()));
+        }
+      }
+    }
+
+    CudaEventHandle leader_ready_ev;
+    leader_ready_ev.record(ctx.stream());
+    std::vector<CudaEventHandle> replica_done_evs(G);
+
+    mgpu_parallel_for_(mgpu_pool_, [&](int rank) {
+      if (rank < 0 || static_cast<std::size_t>(rank) >= G) return;
+      const std::size_t g = static_cast<std::size_t>(rank);
+      const auto& rank_tasks = gpu_tasks[g];
+      if (rank_tasks.empty()) return;
+
+      if (g == 0) {
+        ctx.bind_device();
+        for (std::size_t ti : rank_tasks) {
+          const EigTask& tk = tasks[ti];
+          const std::size_t n = tk.n;
+          const std::size_t nn = n * n;
+          const unsigned int blk_nn =
+              static_cast<unsigned int>((nn + kBlockThreads - 1) / kBlockThreads);
+          const unsigned int blk_n =
+              static_cast<unsigned int>((n + kBlockThreads - 1) / kBlockThreads);
+          DeviceArenaScope scope(ctx.arena());
+          double* d_sym = ctx.arena().alloc<double>(nn);
+          double* d_q_f64 = ctx.arena().alloc<double>(nn);
+          symmetrize_f64_inplace_kernel<<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(
+              tk.d_ema, d_sym, n);
+          FERMINET_CUDA_LAUNCH_CHECK();
+          const int info = blas::syevd_device<double>(
+              ctx, ConstDeviceMatrixView<double>(d_sym, n, n, n), tk.d_s_out,
+              DeviceMatrixView<double>(d_q_f64, n, n, n));
+          if (info != 0) {
+            throw std::runtime_error("KFAC multi-GPU eigensolve failed on rank 0: n=" +
+                                     std::to_string(n) + ", info=" + std::to_string(info));
+          }
+          clamp_nonneg_f64_kernel<<<blk_n, kBlockThreads, 0, ctx.stream()>>>(tk.d_s_out, n);
+          FERMINET_CUDA_LAUNCH_CHECK();
+          cast_vec_kernel<double, T><<<blk_nn, kBlockThreads, 0, ctx.stream()>>>(
+              d_q_f64, tk.d_q_out, nn);
+          FERMINET_CUDA_LAUNCH_CHECK();
+          vec_mean_nonneg_f64_kernel<<<1, kBlockThreads, 0, ctx.stream()>>>(
+              tk.d_s_out, n, tk.d_mean_out);
+          FERMINET_CUDA_LAUNCH_CHECK();
+        }
+        return;
+      }
+
+      CudaContext& ctx_g = *(*mgpu_ctxs_)[g];
+      const int dev_g = ctx_g.device_id();
+      ctx_g.bind_device();
+      const bool p2p = (use_p2p[g] != 0u);
+      if (p2p) {
+        FERMINET_CUDA_CHECK(cudaStreamWaitEvent(ctx_g.stream(), leader_ready_ev.get(), 0));
+      } else {
+        leader_ready_ev.synchronize();
+      }
+      std::uint8_t* h_base = p2p ? nullptr : mgpu_host_staging_[g].data();
+
+      for (std::size_t k = 0; k < rank_tasks.size(); ++k) {
+        const EigTask& tk = tasks[rank_tasks[k]];
+        const std::size_t n = tk.n;
+        const std::size_t nn = n * n;
+        const unsigned int blk_nn =
+            static_cast<unsigned int>((nn + kBlockThreads - 1) / kBlockThreads);
+        const unsigned int blk_n =
+            static_cast<unsigned int>((n + kBlockThreads - 1) / kBlockThreads);
+
+        DeviceArenaScope scope(ctx_g.arena());
+        double* d_ema_g = ctx_g.arena().alloc<double>(nn);
+        double* d_sym_g = ctx_g.arena().alloc<double>(nn);
+        double* d_q_f64_g = ctx_g.arena().alloc<double>(nn);
+        double* d_s_g = ctx_g.arena().alloc<double>(n);
+        T* d_q_t_g = ctx_g.arena().alloc<T>(nn);
+        double* d_mean_g = ctx_g.arena().alloc<double>(1);
+
+        if (p2p) {
+          FERMINET_CUDA_CHECK(cudaMemcpyPeerAsync(
+              d_ema_g, dev_g, tk.d_ema, leader_dev, nn * sizeof(double), ctx_g.stream()));
+        } else {
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              d_ema_g, h_base + host_layouts[g][k].ema_off, nn * sizeof(double),
+              cudaMemcpyHostToDevice, ctx_g.stream()));
+        }
+
+        symmetrize_f64_inplace_kernel<<<blk_nn, kBlockThreads, 0, ctx_g.stream()>>>(
+            d_ema_g, d_sym_g, n);
+        FERMINET_CUDA_LAUNCH_CHECK();
+        const int info = blas::syevd_device<double>(
+            ctx_g, ConstDeviceMatrixView<double>(d_sym_g, n, n, n), d_s_g,
+            DeviceMatrixView<double>(d_q_f64_g, n, n, n));
+        if (info != 0) {
+          throw std::runtime_error("KFAC multi-GPU eigensolve failed on rank " +
+                                   std::to_string(rank) + ": n=" + std::to_string(n) +
+                                   ", info=" + std::to_string(info));
+        }
+        clamp_nonneg_f64_kernel<<<blk_n, kBlockThreads, 0, ctx_g.stream()>>>(d_s_g, n);
+        FERMINET_CUDA_LAUNCH_CHECK();
+        cast_vec_kernel<double, T><<<blk_nn, kBlockThreads, 0, ctx_g.stream()>>>(
+            d_q_f64_g, d_q_t_g, nn);
+        FERMINET_CUDA_LAUNCH_CHECK();
+        vec_mean_nonneg_f64_kernel<<<1, kBlockThreads, 0, ctx_g.stream()>>>(
+            d_s_g, n, d_mean_g);
+        FERMINET_CUDA_LAUNCH_CHECK();
+
+        if (p2p) {
+          FERMINET_CUDA_CHECK(cudaMemcpyPeerAsync(
+              tk.d_s_out, leader_dev, d_s_g, dev_g, n * sizeof(double), ctx_g.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyPeerAsync(
+              tk.d_q_out, leader_dev, d_q_t_g, dev_g, nn * sizeof(T), ctx_g.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyPeerAsync(
+              tk.d_mean_out, leader_dev, d_mean_g, dev_g, sizeof(double), ctx_g.stream()));
+        } else {
+          const auto& lay = host_layouts[g][k];
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              h_base + lay.s_off, d_s_g, n * sizeof(double), cudaMemcpyDeviceToHost,
+              ctx_g.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              h_base + lay.q_off, d_q_t_g, nn * sizeof(T), cudaMemcpyDeviceToHost,
+              ctx_g.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              h_base + lay.mean_off, d_mean_g, sizeof(double), cudaMemcpyDeviceToHost,
+              ctx_g.stream()));
+        }
+      }
+
+      if (p2p) {
+        replica_done_evs[g].record(ctx_g.stream());
+      } else {
+        ctx_g.synchronize();
+      }
+    });
+
+    ctx.bind_device();
+    for (std::size_t g = 1; g < G; ++g) {
+      if (gpu_tasks[g].empty()) continue;
+      if (use_p2p[g]) {
+        FERMINET_CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), replica_done_evs[g].get(), 0));
+      } else {
+        const std::uint8_t* h_base = mgpu_host_staging_[g].data();
+        for (std::size_t k = 0; k < gpu_tasks[g].size(); ++k) {
+          const EigTask& tk = tasks[gpu_tasks[g][k]];
+          const auto& lay = host_layouts[g][k];
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              tk.d_s_out, h_base + lay.s_off, tk.n * sizeof(double), cudaMemcpyHostToDevice,
+              ctx.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              tk.d_q_out, h_base + lay.q_off, tk.n * tk.n * sizeof(T), cudaMemcpyHostToDevice,
+              ctx.stream()));
+          FERMINET_CUDA_CHECK(cudaMemcpyAsync(
+              tk.d_mean_out, h_base + lay.mean_off, sizeof(double), cudaMemcpyHostToDevice,
+              ctx.stream()));
+        }
+      }
+    }
+    if (any_host_staging) {
+      ctx.synchronize();
+    }
+    ++eigenbasis_stats_.multi_gpu_eig_dispatches;
+  } else {
+
   auto fallback_single_f64 = [&](const EigTask& tk) {
     DeviceArenaScope scope(ctx.arena());
     const std::size_t n = tk.n;
@@ -2741,6 +3007,7 @@ void GpuKfacOptimizer<T>::update_eigenbases(CudaContext& ctx) {
         FERMINET_CUDA_LAUNCH_CHECK();
   }
 #endif
+  }
 
   eigenbases_ready_ = true;
   ++eigenbasis_stats_.refreshes;
@@ -3417,7 +3684,8 @@ double GpuKfacOptimizer<T>::rescale_kron_g_det_cols(CudaContext& ctx,
                                                     std::size_t block_idx,
                                                     std::size_t K,
                                                     std::size_t cols_per_det,
-                                                    const double* h_det_inv_c) {
+                                                    const double* h_det_inv_c,
+                                                    bool invalidate_eig) {
   if (!initialized_ || block_idx >= states_.size() || K == 0 || cols_per_det == 0 ||
       h_det_inv_c == nullptr) {
     return 1.0;
@@ -3448,7 +3716,7 @@ double GpuKfacOptimizer<T>::rescale_kron_g_det_cols(CudaContext& ctx,
       cudaMemcpyAsync(h_tr, d_tr, 2 * sizeof(double), cudaMemcpyDeviceToHost, ctx.stream()));
   ctx.synchronize();
   inverses_ready_ = false;
-  eigenbases_ready_ = false;
+  if (invalidate_eig) eigenbases_ready_ = false;
   if (h_tr[0] > 1.0e-300) {
     const double ratio = h_tr[1] / h_tr[0];
     if (std::isfinite(ratio) && ratio > 0.0) return ratio;
@@ -3460,7 +3728,8 @@ template <typename T>
 void GpuKfacOptimizer<T>::rescale_kron_block_scalars(CudaContext& ctx,
                                                      std::size_t block_idx,
                                                      double scale_a,
-                                                     double scale_g) {
+                                                     double scale_g,
+                                                     bool invalidate_eig) {
   if (!initialized_ || block_idx >= states_.size()) return;
   BlockStateGpu& st = states_[block_idx];
   if (st.kron.empty()) return;
@@ -3468,12 +3737,12 @@ void GpuKfacOptimizer<T>::rescale_kron_block_scalars(CudaContext& ctx,
   if (sk.d_a > 0 && sk.d_ema_a.size() >= sk.d_a * sk.d_a && scale_a != 1.0) {
     scale_f64_span_cuda(ctx, sk.d_ema_a.data(), sk.d_a * sk.d_a, scale_a);
     inverses_ready_ = false;
-    eigenbases_ready_ = false;
+    if (invalidate_eig) eigenbases_ready_ = false;
   }
   if (sk.d_g > 0 && sk.d_ema_g.size() >= sk.d_g * sk.d_g && scale_g != 1.0) {
     scale_f64_span_cuda(ctx, sk.d_ema_g.data(), sk.d_g * sk.d_g, scale_g);
     inverses_ready_ = false;
-    eigenbases_ready_ = false;
+    if (invalidate_eig) eigenbases_ready_ = false;
   }
 }
 
@@ -3515,6 +3784,80 @@ std::vector<double> GpuKfacOptimizer<T>::download_block_ema_g(CudaContext& ctx,
   if (buf.empty()) return {};
   std::vector<double> out(buf.size());
   buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
+}
+
+template <typename T>
+std::vector<double> GpuKfacOptimizer<T>::download_block_eig_s_a(CudaContext& ctx,
+                                                                std::size_t block_idx,
+                                                                std::size_t sub_idx) const {
+  if (!initialized_ || block_idx >= states_.size() || sub_idx >= states_[block_idx].kron.size()) {
+    return {};
+  }
+  const auto& buf = states_[block_idx].kron[sub_idx].d_eig_s_a;
+  if (buf.empty()) return {};
+  ctx.bind_device();
+  std::vector<double> out(buf.size());
+  buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
+}
+
+template <typename T>
+std::vector<double> GpuKfacOptimizer<T>::download_block_eig_s_g(CudaContext& ctx,
+                                                                std::size_t block_idx,
+                                                                std::size_t sub_idx) const {
+  if (!initialized_ || block_idx >= states_.size() || sub_idx >= states_[block_idx].kron.size()) {
+    return {};
+  }
+  const auto& buf = states_[block_idx].kron[sub_idx].d_eig_s_g;
+  if (buf.empty()) return {};
+  ctx.bind_device();
+  std::vector<double> out(buf.size());
+  buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
+}
+
+template <typename T>
+std::vector<T> GpuKfacOptimizer<T>::download_block_eig_q_a(CudaContext& ctx,
+                                                           std::size_t block_idx,
+                                                           std::size_t sub_idx) const {
+  if (!initialized_ || block_idx >= states_.size() || sub_idx >= states_[block_idx].kron.size()) {
+    return {};
+  }
+  const auto& buf = states_[block_idx].kron[sub_idx].d_eig_q_a;
+  if (buf.empty()) return {};
+  ctx.bind_device();
+  std::vector<T> out(buf.size());
+  buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
+}
+
+template <typename T>
+std::vector<T> GpuKfacOptimizer<T>::download_block_eig_q_g(CudaContext& ctx,
+                                                           std::size_t block_idx,
+                                                           std::size_t sub_idx) const {
+  if (!initialized_ || block_idx >= states_.size() || sub_idx >= states_[block_idx].kron.size()) {
+    return {};
+  }
+  const auto& buf = states_[block_idx].kron[sub_idx].d_eig_q_g;
+  if (buf.empty()) return {};
+  ctx.bind_device();
+  std::vector<T> out(buf.size());
+  buf.download(out.data(), out.size(), ctx.stream());
+  ctx.synchronize();
+  return out;
+}
+
+template <typename T>
+std::vector<double> GpuKfacOptimizer<T>::download_kron_eig_means(CudaContext& ctx) const {
+  if (!initialized_ || d_kron_eig_means_.empty()) return {};
+  ctx.bind_device();
+  std::vector<double> out(d_kron_eig_means_.size());
+  d_kron_eig_means_.download(out.data(), out.size(), ctx.stream());
   ctx.synchronize();
   return out;
 }

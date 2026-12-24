@@ -852,6 +852,10 @@ void FermiNetConfig::validate(std::size_t num_ranks) const {
     throw std::invalid_argument(
         "optim.det_gauge_recenter_every > 0 requires network.nodusformer.use_det_weights=true");
   }
+  if (!std::isfinite(optim.det_gauge_flush_threshold) ||
+      optim.det_gauge_flush_threshold < 0.0) {
+    throw std::invalid_argument("optim.det_gauge_flush_threshold must be finite and >= 0.0");
+  }
   if (!std::isfinite(optim.det_log_weight_floor) || optim.det_log_weight_floor > 0.0) {
     throw std::invalid_argument("optim.det_log_weight_floor must be finite and <= 0.0");
   }
@@ -2268,6 +2272,7 @@ const std::vector<FieldDesc>& field_table() {
         FD_ENTRY("optim.restore_warmup_steps", optim.restore_warmup_steps),
         FD_ENTRY("optim.init_warmup_steps", optim.init_warmup_steps, ValidateScope::Always, RangeRule::MinIncl, 0.0),
         FD_ENTRY("optim.det_gauge_recenter_every", optim.det_gauge_recenter_every, ValidateScope::Always, RangeRule::MinIncl, 0.0),
+        FD_ENTRY("optim.det_gauge_flush_threshold", optim.det_gauge_flush_threshold, ValidateScope::Always, RangeRule::MinIncl, 0.0),
         FD_ENTRY("optim.det_log_weight_floor", optim.det_log_weight_floor, ValidateScope::Always, RangeRule::MaxIncl, 0.0),
         FD_ENTRY("optim.det_log_weight_pull", optim.det_log_weight_pull, ValidateScope::Always, RangeRule::Closed, 0.0, 1.0),
         FD_ENTRY("optim.det_log_weight_warmup_steps", optim.det_log_weight_warmup_steps, ValidateScope::Always, RangeRule::MinIncl, 0.0),

@@ -2330,7 +2330,7 @@ void test_ekspring_p1_centered_ring() {
   REQUIRE_NEAR(ec.centered_shrink_tau, 0.15, 1.0e-15, "P-I centered_shrink_tau");
   REQUIRE_TRUE(ec.cov_update_every == 5 && ec.eig_update_every == 500 && ec.cov_warmup_steps == 0,
                "P-I curvature cadence");
-  REQUIRE_TRUE(ec.ring_slots == 16 && ec.subsample_mode == SubsampleMode::Contiguous &&
+  REQUIRE_TRUE(ec.ring_slots == 16 && ec.subsample_mode == SubsampleMode::JitteredStratified &&
                    ec.momentum_gain_mode == MomentumGainMode::UnitEma,
                "P-I ring/subsample/momentum_gain_mode");
   REQUIRE_NEAR(ec.ring_decay, 0.95, 1.0e-15, "P-I ring_decay");
@@ -2355,7 +2355,7 @@ void test_ekspring_p1_centered_ring() {
   REQUIRE_TRUE(rt.optim.optimizer == "res" && rt.optim.ema_start_step == 0 &&
                    rt_ec.centered_marginal_kfac && rt_ec.ekfac_mode == EkfacMode::CenteredShrink &&
                    rt_ec.ring_slots == 16 && rt_ec.eig_update_every == 500 &&
-                   rt_ec.subsample_mode == SubsampleMode::Contiguous &&
+                   rt_ec.subsample_mode == SubsampleMode::JitteredStratified &&
                    rt_ec.damping.mode == DampingMode::Adaptive,
                "P-I JSON round-trip flags");
   REQUIRE_NEAR(rt_ec.centered_shrink_tau, 0.15, 1.0e-15, "P-I JSON round-trip centered_shrink_tau");
@@ -2626,7 +2626,7 @@ void test_res_optimizer() {
   REQUIRE_TRUE(ec_def.use_geodesic && ec_def.geodesic_guard.order == 2 && ec_def.subsample_size == 128 &&
                    ec_def.ring_slots == 16 && ec_def.centered_marginal_kfac &&
                    ec_def.ekfac_mode == EkfacMode::CenteredShrink && ec_def.use_pi_damping &&
-                   ec_def.subsample_mode == SubsampleMode::Contiguous &&
+                   ec_def.subsample_mode == SubsampleMode::JitteredStratified &&
                    ec_def.eig_update_every == 500,
                "RES default resolved EkSpringConfig (H=16)");
   REQUIRE_NEAR(ec_def.centered_shrink_tau, 0.15, 1.0e-15, "RES resolved centered_shrink_tau");

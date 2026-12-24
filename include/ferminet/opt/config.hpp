@@ -438,7 +438,8 @@ struct OptimConfig {
   double spin_energy = 0.0;
   int restore_warmup_steps = -1;     ///< `< 0` auto (10 frozen-param curvature EMA steps on cold-opt restore); `0` off
   int init_warmup_steps = 0;         ///< `> 0` runs frozen-param curvature EMA warmup once before step 0
-  int det_gauge_recenter_every = 0;  ///< `> 0` runs exact log-det gauge recentering every N steps (requires `use_det_weights`)
+  int det_gauge_recenter_every = 0;  ///< `> 0` runs exact log-det gauge recentering every N steps (recommended `100` when `use_det_weights=true`)
+  double det_gauge_flush_threshold = 0.05;  ///< `>= 0` deadzone on `max_log_s` (`0.05` = >5% scale drift before flushing Ring & invalidating eigenbases; small drift handled by exact `transport_kfac_curv`)
   double det_log_weight_floor = 0.0; ///< `< 0` clamps or softly pulls `alpha_k - max(alpha) >= floor`
   double det_log_weight_pull = 0.0;  ///< `> 0` smooth soft-tail pull rate in `(0, 1]` for `alpha_k < floor` (0 = hard clamp)
   std::int64_t det_log_weight_warmup_steps = 0;  ///< Holds `alpha_k = 0` for `t < warmup` while recentering orbitals

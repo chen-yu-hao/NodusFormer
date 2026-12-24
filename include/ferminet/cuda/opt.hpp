@@ -24,6 +24,11 @@
 #undef FERMINET_OPT_UNDEF_EXT
 #endif
 
+namespace ferminet::cuda {
+class DeviceWorkerPool;
+class DeviceComm;
+}  // namespace ferminet::cuda
+
 namespace ferminet::cuda::opt {
 
 struct GpuLeafSpan {
@@ -316,10 +321,63 @@ class GpuKfacOptimizer {
     std::size_t batched_matrices = 0;
     std::size_t fallback_matrices = 0;
     std::size_t status_downloads = 0;
+    std::size_t multi_gpu_eig_dispatches = 0;
   };
   const EigenbasisStats& eigenbasis_stats() const noexcept { return eigenbasis_stats_; }
 
-  /// Refresh Kronecker eigenvectors and eigenvalues in FP64 (batched on CUDA 12.6+).
+  /// Opt-in multi-GPU execution hook for block-parallel FP64 Kronecker `Dsyevd` in
+  /// `update_eigenbases()`. Non-owning: caller must clear via `set_multi_gpu_exec(nullptr, nullptr, nullptr)`
+  /// before destroying `pool`, `ctxs`, or `comm`.
+  void set_multi_gpu_exec(std::nullptr_t,
+                          const std::vector<CudaContext*>* = nullptr,
+                          std::nullptr_t = nullptr) noexcept {
+    clear_multi_gpu_exec();
+  }
+
+  template <typename PoolT = DeviceWorkerPool, typename CommT = DeviceComm>
+  void set_multi_gpu_exec(PoolT* pool,
+                          const std::vector<CudaContext*>* ctxs,
+                          CommT* comm) noexcept {
+    using RawCommT = std::remove_const_t<CommT>;
+    static_assert(std::is_same_v<PoolT, DeviceWorkerPool>,
+                  "GpuKfacOptimizer::set_multi_gpu_exec: pool must be DeviceWorkerPool*");
+    static_assert(std::disjunction_v<std::is_same<RawCommT, DeviceComm>,
+                                     std::is_base_of<DeviceComm, RawCommT>>,
+                  "GpuKfacOptimizer::set_multi_gpu_exec: comm must be DeviceComm*");
+    if (pool != nullptr && ctxs != nullptr && comm != nullptr) {
+      mgpu_pool_ = pool;
+      mgpu_ctxs_ = ctxs;
+      mgpu_comm_ = comm;
+      mgpu_parallel_for_ = +[](void* p, const std::function<void(int)>& fn) {
+        static_cast<PoolT*>(p)->parallel_for(fn);
+      };
+      mgpu_rank_count_ = +[](const void* p) noexcept -> int {
+        return static_cast<const PoolT*>(p)->rank_count();
+      };
+      mgpu_can_p2p_ = +[](const void* c, int src, int dst) noexcept -> bool {
+        return static_cast<const RawCommT*>(c)->can_p2p(src, dst);
+      };
+    } else {
+      clear_multi_gpu_exec();
+    }
+  }
+
+  template <typename PoolT>
+  void set_multi_gpu_exec(PoolT* /*pool*/,
+                          const std::vector<CudaContext*>* /*ctxs*/,
+                          std::nullptr_t) noexcept {
+    clear_multi_gpu_exec();
+  }
+
+  template <typename CommT>
+  void set_multi_gpu_exec(std::nullptr_t,
+                          const std::vector<CudaContext*>* /*ctxs*/,
+                          CommT* /*comm*/) noexcept {
+    clear_multi_gpu_exec();
+  }
+
+  /// Refresh Kronecker eigenvectors and eigenvalues in FP64 (batched on CUDA 12.6+, or
+  /// LPT block-parallel across GPUs when `set_multi_gpu_exec(...)` is active).
   void update_eigenbases(CudaContext& ctx);
 
   /// Extract flat `[P]` FP64 KFAC eigenbasis diagonal (`scale * (s_A kron s_G)` / `scale * diag`).
@@ -384,18 +442,21 @@ class GpuKfacOptimizer {
 
   /// Congruently rescale `DenseKronecker`/`RepeatedDenseKronecker` block `block_idx`'s FP64 `d_ema_g`
   /// (`[K * cols_per_det, K * cols_per_det]`) via `G'_{ij} = d_{i/M} * G_{ij} * d_{j/M}` (`d_k = c_k^{-1}`),
-  /// returning `Tr(G') / Tr(G)` (`1.0` when `Tr(G) <= 0`) and invalidating cached eigenbases/inverses.
+  /// returning `Tr(G') / Tr(G)` (`1.0` when `Tr(G) <= 0`). Sets `inverses_ready_ = false`, and
+  /// invalidates cached eigenbases when `invalidate_eig == true`.
   double rescale_kron_g_det_cols(CudaContext& ctx,
                                  std::size_t block_idx,
                                  std::size_t K,
                                  std::size_t cols_per_det,
-                                 const double* h_det_inv_c);
+                                 const double* h_det_inv_c,
+                                 bool invalidate_eig = true);
 
   /// Uniformly rescale `SubKroneckerGpu` `(d_ema_a, d_ema_g)` of block `block_idx` by `(scale_a, scale_g)`.
   void rescale_kron_block_scalars(CudaContext& ctx,
                                   std::size_t block_idx,
                                   double scale_a,
-                                  double scale_g);
+                                  double scale_g,
+                                  bool invalidate_eig = true);
 
   /// Download helpers for curvature factor inspection & gauge-transport unit tests.
   std::vector<double> download_block_ema_diag(CudaContext& ctx, std::size_t block_idx) const;
@@ -405,6 +466,21 @@ class GpuKfacOptimizer {
   std::vector<double> download_block_ema_g(CudaContext& ctx,
                                            std::size_t block_idx,
                                            std::size_t sub_idx = 0) const;
+
+  /// Download helpers for cached Kronecker eigenbases & means (multi-GPU parity tests).
+  std::vector<double> download_block_eig_s_a(CudaContext& ctx,
+                                             std::size_t block_idx,
+                                             std::size_t sub_idx = 0) const;
+  std::vector<double> download_block_eig_s_g(CudaContext& ctx,
+                                             std::size_t block_idx,
+                                             std::size_t sub_idx = 0) const;
+  std::vector<T> download_block_eig_q_a(CudaContext& ctx,
+                                        std::size_t block_idx,
+                                        std::size_t sub_idx = 0) const;
+  std::vector<T> download_block_eig_q_g(CudaContext& ctx,
+                                        std::size_t block_idx,
+                                        std::size_t sub_idx = 0) const;
+  std::vector<double> download_kron_eig_means(CudaContext& ctx) const;
 
   std::int64_t step_count() const noexcept { return step_; }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
@@ -510,6 +586,15 @@ class GpuKfacOptimizer {
     std::size_t start, count, n_pad;
   };
 
+  void clear_multi_gpu_exec() noexcept {
+    mgpu_pool_ = nullptr;
+    mgpu_ctxs_ = nullptr;
+    mgpu_comm_ = nullptr;
+    mgpu_parallel_for_ = nullptr;
+    mgpu_rank_count_ = nullptr;
+    mgpu_can_p2p_ = nullptr;
+  }
+
   void rebuild_cached_descriptors(CudaContext& ctx);
   void refresh_kron_eig_ptrs(CudaContext& ctx);
   void update_kron_pi_coeffs(CudaContext& ctx, double id_w) const;
@@ -568,6 +653,15 @@ class GpuKfacOptimizer {
   mutable DeviceBuffer<double> d_cal_ratios_;   ///< `[num_cal_blocks]` trace ratios (`< 0` = fallback)
   mutable DeviceBuffer<T*> d_batched_qa_ptrs_;  ///< Persistent pointer arrays for `cublasGemmBatched`
   mutable DeviceBuffer<T*> d_batched_qg_ptrs_;
+
+  // Optional non-owning multi-GPU execution hook for block-parallel `update_eigenbases()`:
+  DeviceWorkerPool* mgpu_pool_ = nullptr;
+  const std::vector<CudaContext*>* mgpu_ctxs_ = nullptr;
+  const DeviceComm* mgpu_comm_ = nullptr;
+  void (*mgpu_parallel_for_)(void*, const std::function<void(int)>&) = nullptr;
+  int (*mgpu_rank_count_)(const void*) noexcept = nullptr;
+  bool (*mgpu_can_p2p_)(const void*, int, int) noexcept = nullptr;
+  std::vector<PinnedHostBuffer<std::uint8_t>> mgpu_host_staging_;
 };
 
 // =============================================================================
@@ -900,6 +994,11 @@ class GpuKSpringOptimizer {
   const ferminet::opt::KSpringConfig& config() const noexcept { return cfg_; }
   GpuKfacOptimizer<T>& curvature() noexcept { return curv_; }
   const GpuKfacOptimizer<T>& curvature() const noexcept { return curv_; }
+  template <typename PoolArg, typename CtxArg, typename CommArg>
+  void set_multi_gpu_exec(PoolArg&& pool, CtxArg&& ctxs, CommArg&& comm) noexcept {
+    curv_.set_multi_gpu_exec(std::forward<PoolArg>(pool), std::forward<CtxArg>(ctxs),
+                             std::forward<CommArg>(comm));
+  }
 
   void upload_state(CudaContext& ctx, const ferminet::opt::KSpringState& host_state);
   ferminet::opt::KSpringState download_state(CudaContext& ctx) const;
@@ -1159,6 +1258,11 @@ class GpuEkSpringOptimizer {
   const ferminet::opt::EkSpringConfig& config() const noexcept { return cfg_; }
   GpuKfacOptimizer<T>& curvature() noexcept { return curv_; }
   const GpuKfacOptimizer<T>& curvature() const noexcept { return curv_; }
+  template <typename PoolArg, typename CtxArg, typename CommArg>
+  void set_multi_gpu_exec(PoolArg&& pool, CtxArg&& ctxs, CommArg&& comm) noexcept {
+    curv_.set_multi_gpu_exec(std::forward<PoolArg>(pool), std::forward<CtxArg>(ctxs),
+                             std::forward<CommArg>(comm));
+  }
 
   void upload_state(CudaContext& ctx, const ferminet::opt::EkSpringState& host_state);
   ferminet::opt::EkSpringState download_state(CudaContext& ctx) const;
