@@ -4348,16 +4348,14 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
       (lay_.attn_l0.has_out_proj ||
        std::any_of(lay_.dense_attn.begin(), lay_.dense_attn.end(),
                    [](const auto& da) { return da.has_out_proj; }));
+  const std::size_t smem_dense = smem_attn / 4;
   const bool coop_fp64_attn =
       !any_dense_v && !any_out_proj &&
       use_cooperative_dense_jet<T>(ne, cfg_.qk_dim, cfg_.heads_dim) &&
-      ctx.props().major >= 8 && smem_attn <= max_smem;
-  const std::size_t smem_dense = smem_attn / 4;
-  if (coop_fp64_attn) {
-    (void)configure_kernel_smem(ctx, sparse_qk_bias_attention_jet_upair_kernel<T>, smem_attn, false);
-    (void)configure_kernel_smem(ctx, dense_jet_attention_kernel<T>(ne, cfg_.qk_dim, cfg_.heads_dim),
-                                smem_dense, false);
-  }
+      ctx.props().major >= 8 && smem_attn <= max_smem &&
+      configure_kernel_smem(ctx, sparse_qk_bias_attention_jet_upair_kernel<T>, smem_attn, false) &&
+      configure_kernel_smem(ctx, dense_jet_attention_kernel<T>(ne, cfg_.qk_dim, cfg_.heads_dim),
+                            smem_dense, false);
   const unsigned int attn_warp_blks = static_cast<unsigned int>((B_c * H * ne + 3) / 4);
 
   const auto needs_ae_grad = [](net::EnvelopeKind kind) {
@@ -6011,9 +6009,9 @@ void GpuNodusFormer<T>::eval_jet_chunk(CudaContext& ctx,
             640 + ne * ne * sizeof(T) + std::max(ne * ne * sizeof(T), work2_bytes);
         const bool prefer_block_jet =
             (std::is_same_v<T, double> || !nf_slater::prefer_gemm_lowrank_jet<T>(ne, rank)) &&
-            ne <= 108 && smem_jet <= max_smem;
+            ne <= 108 && smem_jet <= max_smem &&
+            configure_kernel_smem(ctx, block_lowrank_jet_kernel<T>(rank), smem_jet, false);
         if (prefer_block_jet) {
-          (void)configure_kernel_smem(ctx, block_lowrank_jet_kernel<T>(rank), smem_jet, false);
           block_lowrank_jet_kernel<T>(rank)
               <<<static_cast<unsigned int>(M_tile), 256, smem_jet, ctx.stream()>>>(
                   B_c, k_len, ne, rank, a1e_val, a1e_grad, a1e_lap, plr_val, plr_grad, plr_lap,

@@ -1544,7 +1544,7 @@ __global__ __launch_bounds__(256) void fused_bt_smem_lowrank_traces_r16_kernel(
 //   3) Register-blocked `4 x 8` FFMA `LDS.128` epilogue (ZERO SHFLs!) + XOR-swizzled FP64 `t1, t2, cross, q22`!
 constexpr std::size_t kFusedOlrTracesSmemBytes = (8192 + 512 + 15360 + 3840 + 960) * sizeof(float);
 
-__global__ __launch_bounds__(256, 2) inline void fused_olr_traces_r16_fp32_kernel(
+static __global__ __launch_bounds__(256, 2) void fused_olr_traces_r16_fp32_kernel(
     std::size_t w0,
     std::size_t bk0,
     std::size_t W_tile,
@@ -2906,7 +2906,7 @@ __global__ __launch_bounds__(128) void lowrank_jet_ectile_traces_kernel(std::siz
   }
 }
 
-__global__ __launch_bounds__(128) inline void subtract_q_partials_kernel(std::size_t bk0,
+static __global__ __launch_bounds__(128) void subtract_q_partials_kernel(std::size_t bk0,
                                                                   std::size_t M_wtile,
                                                                   std::size_t num_ec_blks,
                                                                   const double* __restrict__ signs_all,

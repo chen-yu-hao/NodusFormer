@@ -233,6 +233,7 @@ void GpuAdamOptimizer<T>::upload_state(CudaContext& ctx, const ferminet::opt::Ad
   d_mu_.upload(state.mu.data(), num_params_, ctx.stream());
   d_nu_.upload(state.nu.data(), num_params_, ctx.stream());
   d_scalars_.resize(4, false, ctx.stream());
+  ctx.synchronize();
 }
 
 template <typename T>
@@ -401,6 +402,7 @@ void GpuLambOptimizer<T>::upload_state(CudaContext& ctx, const ferminet::opt::Ad
   step_ = state.step;
   d_mu_.upload(state.mu.data(), num_params_, ctx.stream());
   d_nu_.upload(state.nu.data(), num_params_, ctx.stream());
+  ctx.synchronize();
 }
 
 template <typename T>

@@ -3019,6 +3019,9 @@ struct DevFDEState {
       }
       dst.upload(tmp.data(), tmp.size(), stream);
     }
+    if (stream != nullptr) {
+      FERMINET_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
   }
 
   void upload(const ham::FDEPotentialSpec& spec,
@@ -3115,6 +3118,9 @@ struct DevFDEState {
         if (has_near_mu_or_beta_usr) {
           d_near_mu4.upload(h_mu4.data(), h_mu4.size(), stream);
         }
+        if (stream != nullptr) {
+          FERMINET_CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
       }
 
       has_macro = spec.has_macro_grid();
@@ -3158,6 +3164,9 @@ struct DevFDEState {
       }
     } else {
       n_pol = 0;
+    }
+    if (stream != nullptr) {
+      FERMINET_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
   }
 
@@ -3616,6 +3625,7 @@ void GpuLocalEnergy<T>::update_fde(CudaContext& ctx, const ham::FDEPotentialSpec
     throw std::invalid_argument(
         "GpuLocalEnergy::update_fde: FDE embedding potential is only supported for OBC (!pbc.enabled)");
   }
+  ctx.bind_device();
   detail::update_erased_cpu_eval_fde(impl_->cpu_eval_erased, spec);
   impl_->fde.upload(spec, &impl_->eff_sys, ctx.stream());
 }

@@ -27,6 +27,7 @@ void register_gpu_wf_precision(py::module_& m, const std::string& sfx) {
       .def_property_readonly("system", [](const PyGpuWavefunction<T>& w) { return w.wf->system(); })
       .def_property_readonly("context", [](const PyGpuWavefunction<T>& w) { return w.ctx; })
       .def_property_readonly("last_chunk_sizes", [](const PyGpuWavefunction<T>& w) {
+             py::gil_scoped_release nogil;
              ScopedCudaContextLock lk(*w.ctx);
              return w.wf->last_chunk_sizes();
            }, "Largest chunk used by forward, Jet, VJP and pretraining in the last call to each.")
@@ -355,10 +356,12 @@ void register_gpu_wf_precision(py::module_& m, const std::string& sfx) {
              return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).en_neighbor_cap();
            })
       .def_property_readonly("overflow_fallback_count", [](const PyGpuFirNodusFormer<T>& w) {
+             py::gil_scoped_release nogil;
              ScopedCudaContextLock lk(*w.ctx);
              return static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).overflow_fallback_count();
            })
       .def("reset_overflow_fallback_count", [](const PyGpuFirNodusFormer<T>& w) {
+             py::gil_scoped_release nogil;
              ScopedCudaContextLock lk(*w.ctx);
              static_cast<const cuda::GpuFirNodusFormer<T>&>(*w.wf).reset_overflow_fallback_count();
            })
@@ -396,8 +399,17 @@ void register_gpu_wf_precision(py::module_& m, const std::string& sfx) {
                        const std::string& envelope, const std::string& jastrow,
                        bool rescale_inputs, bool zora_features, int states,
                        std::uint64_t seed, std::shared_ptr<cuda::CudaContext> ctx, int device_id) {
-             if (max_ee_neighbors < 0 || max_en_neighbors < 0) {
-               throw std::invalid_argument("max_ee_neighbors and max_en_neighbors must be >= 0");
+             if (num_layers < 0 || embed_dim < 0 || num_heads < 0 || heads_dim < 0 ||
+                 qk_dim < 0 || lowrank_rank < 0 || pair_jastrow_ctx_dim < 0 ||
+                 pair_jastrow_hidden_dim < 0 || max_ee_neighbors < 0 || max_en_neighbors < 0 ||
+                 num_registers < 0 || register_dim < 0 || register_mlp_dim < 0 ||
+                 determinants < 0 || states < 0) {
+               throw std::invalid_argument("GpuFirNodusFormer dimensions/counts must be >= 0");
+             }
+             for (int d : mlp_hidden_dims) {
+               if (d < 0) {
+                 throw std::invalid_argument("mlp_hidden_dims entries must be >= 0");
+               }
              }
              net::FirNodusFormerConfig c;
              c.num_layers = static_cast<std::size_t>(num_layers);
@@ -405,7 +417,11 @@ void register_gpu_wf_precision(py::module_& m, const std::string& sfx) {
              c.num_heads = static_cast<std::size_t>(num_heads);
              c.heads_dim = static_cast<std::size_t>(heads_dim);
              c.qk_dim = static_cast<std::size_t>(qk_dim);
-             c.mlp_hidden_dims.assign(mlp_hidden_dims.begin(), mlp_hidden_dims.end());
+             c.mlp_hidden_dims.clear();
+             c.mlp_hidden_dims.reserve(mlp_hidden_dims.size());
+             for (int d : mlp_hidden_dims) {
+               c.mlp_hidden_dims.push_back(static_cast<std::size_t>(d));
+             }
              c.dense_steps = std::move(dense_steps);
              c.use_layer_norm = use_layer_norm;
              c.lowrank_rank = static_cast<std::size_t>(lowrank_rank);
@@ -572,12 +588,15 @@ void register_gpu_wf_precision(py::module_& m, const std::string& sfx) {
 void bind_cuda_wf(py::module_& m) {
   py::class_<cuda::CudaContext, std::shared_ptr<cuda::CudaContext>>(m, "CudaContext")
       .def(py::init([](int device_id, std::size_t arena_mb, const std::string& precision) {
+             if (arena_mb > ((std::numeric_limits<std::size_t>::max)() >> 20)) {
+               throw std::invalid_argument("arena_mb is too large");
+             }
              const auto p = cuda::parse_cuda_precision(precision);
              const auto mp = (p == cuda::CudaPrecision::kTf32)          ? cuda::MatmulPrecision::kTensorTf32
                              : (p == cuda::CudaPrecision::kPedanticFp32) ? cuda::MatmulPrecision::kPedanticFp32
                                                                         : cuda::MatmulPrecision::kDefaultFp32;
              py::gil_scoped_release nogil;
-             return std::make_shared<cuda::CudaContext>(device_id, arena_mb * 1024ULL * 1024ULL, mp);
+             return std::make_shared<cuda::CudaContext>(device_id, arena_mb << 20, mp);
            }),
            py::arg("device_id") = 0, py::arg("arena_mb") = 256, py::arg("precision") = "fp32")
       .def("synchronize", [](const cuda::CudaContext& c) {

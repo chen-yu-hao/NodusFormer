@@ -59,6 +59,13 @@ inline void maybe_sync_launch_check(const char* file, int line) {
   (void)line;
 #endif
 }
+
+inline std::size_t checked_mul_cuda(std::size_t a, std::size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+    throw std::overflow_error(what);
+  }
+  return a * b;
+}
 }  // namespace detail
 
 #define FERMINET_CUDA_CHECK(expr) \
@@ -438,6 +445,9 @@ class DeviceArena {
  public:
   explicit DeviceArena(std::size_t initial_bytes = 0) {
     if (initial_bytes > 0) {
+      if (initial_bytes > std::numeric_limits<std::size_t>::max() - (kCudaAlign - 1)) {
+        throw std::overflow_error("DeviceArena: initial_bytes alignment overflow");
+      }
       add_slab(align_up_cuda(initial_bytes, kCudaAlign));
     }
   }
@@ -501,30 +511,45 @@ class DeviceArena {
   };
 
   void* allocate_bytes(std::size_t bytes, std::size_t align = kCudaAlign) {
+    if (align == 0 || (align & (align - 1)) != 0) {
+      throw std::invalid_argument("DeviceArena::allocate_bytes: align must be a power of 2");
+    }
     if (bytes == 0) bytes = align;
+    const std::size_t max_align = std::max(align, kCudaAlign);
+    if (bytes > std::numeric_limits<std::size_t>::max() - (max_align - 1)) {
+      throw std::overflow_error("DeviceArena::allocate_bytes: byte size overflow");
+    }
     if (slabs_.empty()) {
-      add_slab(std::max<std::size_t>(align_up_cuda(bytes, align), 64ULL << 20));
+      add_slab(std::max<std::size_t>(align_up_cuda(bytes, max_align), 64ULL << 20));
     }
-    while (true) {
-      Slab& cur = slabs_[slab_idx_];
-      const std::size_t off = align_up_cuda(offset_, align);
-      if (off + bytes <= cur.capacity) {
-        void* p = cur.ptr + off;
-        live_ += off + bytes - offset_;
-        peak_ = std::max(peak_, live_);
-        offset_ = off + bytes;
-        return p;
+    std::size_t idx = slab_idx_;
+    std::size_t cur_off = offset_;
+    while (idx < slabs_.size()) {
+      Slab& cur = slabs_[idx];
+      if (cur_off <= cur.capacity &&
+          cur_off <= std::numeric_limits<std::size_t>::max() - (align - 1)) {
+        const std::size_t off = align_up_cuda(cur_off, align);
+        if (off <= cur.capacity && bytes <= cur.capacity - off) {
+          void* p = cur.ptr + off;
+          slab_idx_ = idx;
+          live_ += (off - cur_off) + bytes;
+          peak_ = std::max(peak_, live_);
+          offset_ = off + bytes;
+          return p;
+        }
       }
-      if (slab_idx_ + 1 < slabs_.size()) {
-        ++slab_idx_;
-        offset_ = 0;
-      } else {
-        const std::size_t next_cap = std::max(std::min<std::size_t>(cur.capacity * 2, 256ULL << 20), align_up_cuda(bytes, align));
-        add_slab(next_cap);
-        ++slab_idx_;
-        offset_ = 0;
-      }
+      ++idx;
+      cur_off = 0;
     }
+    const std::size_t last_cap = slabs_.back().capacity;
+    const std::size_t doubled = (last_cap <= (128ULL << 20)) ? (last_cap * 2) : (256ULL << 20);
+    const std::size_t next_cap = std::max(doubled, align_up_cuda(bytes, max_align));
+    add_slab(next_cap);
+    slab_idx_ = slabs_.size() - 1;
+    offset_ = bytes;
+    live_ += bytes;
+    peak_ = std::max(peak_, live_);
+    return slabs_.back().ptr;
   }
 
   template <typename T>
@@ -561,7 +586,11 @@ class DeviceArena {
   };
 
   void add_slab(std::size_t cap) {
+    if (cap > std::numeric_limits<std::size_t>::max() - (kCudaAlign - 1)) {
+      throw std::overflow_error("DeviceArena::add_slab: capacity alignment overflow");
+    }
     const std::size_t aligned = align_up_cuda(cap, kCudaAlign);
+    slabs_.reserve(slabs_.size() + 1);
     void* raw = nullptr;
     FERMINET_CUDA_CHECK(cudaMalloc(&raw, aligned));
     slabs_.push_back(Slab{static_cast<std::uint8_t*>(raw), aligned});
@@ -592,7 +621,9 @@ inline DeviceMatrixView<T> make_device_arena_matrix(DeviceArena& arena,
                                                     std::size_t cols,
                                                     bool zero_init = false,
                                                     cudaStream_t stream = nullptr) {
-  T* p = zero_init ? arena.alloc_zero<T>(rows * cols, stream) : arena.alloc<T>(rows * cols);
+  const std::size_t total =
+      detail::checked_mul_cuda(rows, cols, "make_device_arena_matrix: dimension overflow");
+  T* p = zero_init ? arena.alloc_zero<T>(total, stream) : arena.alloc<T>(total);
   return DeviceMatrixView<T>(p, rows, cols, cols);
 }
 
@@ -604,7 +635,16 @@ inline DeviceJetView<T> make_device_arena_jet(DeviceArena& arena,
                                               std::size_t channels,
                                               bool zero_init = false,
                                               cudaStream_t stream = nullptr) {
-  const std::size_t total = batch_size * (coord_dim + 2) * num_tokens * channels;
+  if (coord_dim > std::numeric_limits<std::size_t>::max() - 2) {
+    throw std::overflow_error("make_device_arena_jet: coord_dim overflow");
+  }
+  const std::size_t planes = coord_dim + 2;
+  const std::size_t bp =
+      detail::checked_mul_cuda(batch_size, planes, "make_device_arena_jet: dimension overflow");
+  const std::size_t bpt =
+      detail::checked_mul_cuda(bp, num_tokens, "make_device_arena_jet: dimension overflow");
+  const std::size_t total =
+      detail::checked_mul_cuda(bpt, channels, "make_device_arena_jet: dimension overflow");
   T* p = zero_init ? arena.alloc_zero<T>(total, stream) : arena.alloc<T>(total);
   return DeviceJetView<T>(p, batch_size, coord_dim, num_tokens, channels);
 }

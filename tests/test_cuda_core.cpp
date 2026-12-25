@@ -1544,10 +1544,29 @@ void test_stage123_regressions(CudaContext& ctx) {
                    ctx.pinned_staging().size() == prev_sz,
                "CudaContext::staging_ptr overflow throws without mutating staging_");
 
-    // (b) CudaContext::mutex() recursive_mutex supports nested locking
+    // (b) CudaContext::mutex() & ScopedCudaContextLock support nested locking + device bind
     {
-      std::lock_guard<std::recursive_mutex> lk1(ctx.mutex());
-      std::lock_guard<std::recursive_mutex> lk2(ctx.mutex());
+      ferminet::cuda::ScopedCudaContextLock lk1(ctx);
+      ferminet::cuda::ScopedCudaContextLock lk2(ctx);
+    }
+
+    // (b2) DeviceArena wraparound & multi-slab OOM exception safety without DeviceArenaScope
+    {
+      ferminet::cuda::DeviceArena arena(1024);
+      float* p0 = arena.alloc<float>(8);
+      const auto cp_before = arena.save();
+      bool threw_wrap = false;
+      try {
+        (void)arena.allocate_bytes(
+            std::numeric_limits<std::size_t>::max() - (ferminet::cuda::kCudaAlign - 1));
+      } catch (const std::runtime_error&) {
+        threw_wrap = true;
+      }
+      const auto cp_after = arena.save();
+      check_cond(p0 != nullptr && threw_wrap && cudaPeekAtLastError() == cudaSuccess &&
+                     cp_after.slab_idx == cp_before.slab_idx &&
+                     cp_after.offset == cp_before.offset && cp_after.live == cp_before.live,
+                 "DeviceArena huge alloc fails cleanly without wraparound or state mutation");
     }
 
     // (c) check_cuda_call clears sticky CUDA error so valid device work succeeds cleanly
@@ -1569,10 +1588,69 @@ void test_stage123_regressions(CudaContext& ctx) {
   }
 }
 
+void test_device_arena_overflow_host_guards() {
+  ferminet::cuda::DeviceArena arena(0);
+  constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+
+  bool threw_align = false;
+  try {
+    (void)arena.allocate_bytes(64, 3);
+  } catch (const std::invalid_argument&) {
+    threw_align = true;
+  }
+  check_cond(threw_align, "DeviceArena::allocate_bytes rejects non-power-of-2 align");
+
+  bool threw_bytes = false;
+  try {
+    (void)arena.allocate_bytes(kMax - 3);
+  } catch (const std::overflow_error&) {
+    threw_bytes = true;
+  }
+  check_cond(threw_bytes, "DeviceArena::allocate_bytes rejects alignment wraparound bytes");
+
+  bool threw_init = false;
+  try {
+    ferminet::cuda::DeviceArena bad_init(kMax - 1);
+    (void)bad_init;
+  } catch (const std::overflow_error&) {
+    threw_init = true;
+  }
+  check_cond(threw_init, "DeviceArena(initial_bytes) rejects alignment overflow");
+
+  bool threw_mat = false;
+  try {
+    (void)ferminet::cuda::make_device_arena_matrix<float>(arena, (1ULL << 33), (1ULL << 33));
+  } catch (const std::overflow_error&) {
+    threw_mat = true;
+  }
+  check_cond(threw_mat, "make_device_arena_matrix rejects dimension multiplication overflow");
+
+  bool threw_jet_dim = false;
+  try {
+    (void)ferminet::cuda::make_device_arena_jet<float>(arena, 4, kMax - 1, 2, 2);
+  } catch (const std::overflow_error&) {
+    threw_jet_dim = true;
+  }
+  bool threw_jet_mul = false;
+  try {
+    (void)ferminet::cuda::make_device_arena_jet<float>(arena, (1ULL << 20), 6, (1ULL << 24),
+                                                       (1ULL << 24));
+  } catch (const std::overflow_error&) {
+    threw_jet_mul = true;
+  }
+  check_cond(threw_jet_dim && threw_jet_mul,
+             "make_device_arena_jet rejects coord_dim and dimension multiplication overflow");
+}
+
 }  // namespace
 
 int main() {
   try {
+    test_device_arena_overflow_host_guards();
+    if (g_failures != 0) {
+      std::fprintf(stderr, "\n[FAIL] %d host arena guard checks failed!\n", g_failures);
+      return 1;
+    }
     if (ferminet::cuda::device_count() <= 0) {
       std::puts("SKIP: no CUDA GPU");
       return 0;

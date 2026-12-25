@@ -2509,8 +2509,8 @@ void launch_nf_slogdet_and_inv(CudaContext& ctx,
   const std::size_t smem_need =
       640 + ((ainv_typed_out != nullptr) ? 2 : 1) * ne * ne * sizeof(T);
   const std::size_t smem_cap_ne = (ainv_typed_out == nullptr) ? 108 : 79;
-  if (ne <= smem_cap_ne && smem_need <= max_smem) {
-    (void)configure_kernel_smem(ctx, block_slogdet_and_inv_kernel<T>, smem_need, false);
+  if (ne <= smem_cap_ne && smem_need <= max_smem &&
+      configure_kernel_smem(ctx, block_slogdet_and_inv_kernel<T>, smem_need, false)) {
     block_slogdet_and_inv_kernel<T>
         <<<static_cast<unsigned int>(M_mats), 256, smem_need, ctx.stream()>>>(
             M_mats, ne, full_A, signs_k, logdets_k, ainv_typed_out);

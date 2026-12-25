@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -289,8 +290,11 @@ bool configure_kernel_smem_raw(const CudaContext& ctx,
   }
 
   cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(ctx.stream(), &cap_st) != cudaSuccess ||
-      cap_st != cudaStreamCaptureStatusNone) {
+  const cudaError_t cap_err = cudaStreamIsCapturing(ctx.stream(), &cap_st);
+  if (cap_err != cudaSuccess) {
+    (void)cudaGetLastError();
+  }
+  if (cap_err != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
     std::lock_guard<std::mutex> lk(s_mu);
     auto it = s_cache.find(key);
     if (it != s_cache.end() && it->second.inited) {
@@ -306,20 +310,31 @@ bool configure_kernel_smem_raw(const CudaContext& ctx,
   CacheEntry& e = s_cache[key];
   if (!e.inited) {
     cudaFuncAttributes attr{};
-    FERMINET_CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel_fn));
+    if (cudaFuncGetAttributes(&attr, kernel_fn) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
     e.static_smem = attr.sharedSizeBytes;
     e.inited = true;
   }
   if (smem_bytes + e.static_smem > max_smem) return false;
   const std::size_t def_dyn = (def_smem > e.static_smem) ? (def_smem - e.static_smem) : 0;
   if (max_carveout && !e.carveout_set) {
-    (void)cudaFuncSetAttribute(kernel_fn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
+    if (cudaFuncSetAttribute(kernel_fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+      (void)cudaGetLastError();
+    }
     e.carveout_set = true;
   }
   if (smem_bytes > def_dyn && smem_bytes > e.max_dyn_smem) {
-    FERMINET_CUDA_CHECK(cudaFuncSetAttribute(
-        kernel_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
+    if (smem_bytes > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      return false;
+    }
+    if (cudaFuncSetAttribute(kernel_fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(smem_bytes)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
     e.max_dyn_smem = smem_bytes;
   }
   return true;

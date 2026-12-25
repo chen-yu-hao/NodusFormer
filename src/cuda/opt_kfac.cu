@@ -1201,6 +1201,7 @@ void GpuKfacOptimizer<T>::upload_velocities(CudaContext& ctx, const double* host
     for (std::size_t j = 0; j < num_params_; ++j) tmp[j] = static_cast<float>(host_vel_in[j]);
     d_velocities_.upload(tmp.data(), num_params_, ctx.stream());
   }
+  ctx.synchronize();
 }
 
 template <typename T>
@@ -3408,7 +3409,8 @@ void GpuKfacOptimizer<T>::rescale_diag_block_det_cols(CudaContext& ctx,
   diag_det_cols_scale_f64_kernel
       <<<static_cast<unsigned int>((total + kBlockThreads - 1) / kBlockThreads), kBlockThreads, 0,
          ctx.stream()>>>(rows, K, cols_per_det, d_sc, st.d_ema_diag.data());
-      FERMINET_CUDA_LAUNCH_CHECK();
+  FERMINET_CUDA_LAUNCH_CHECK();
+  ctx.synchronize();
   inverses_ready_ = false;
 }
 

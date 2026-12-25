@@ -189,7 +189,7 @@ __device__ __forceinline__ double block_max_f64_ls(double v) {
 // Fast On-Device FP64 Bitonic Sort (for exact finite-value medians on GPU)
 // -----------------------------------------------------------------------------
 
-__global__ void bitonic_sort_f64_block_init_kernel(double* data, unsigned int len) {
+static __global__ void bitonic_sort_f64_block_init_kernel(double* data, unsigned int len) {
   __shared__ double s[kLandscapeBitonicTile];
   const unsigned int tid = threadIdx.x;
   const unsigned int half = len >> 1;
@@ -219,7 +219,7 @@ __global__ void bitonic_sort_f64_block_init_kernel(double* data, unsigned int le
   data[base + tid + half] = s[tid + half];
 }
 
-__global__ void bitonic_merge_f64_block_kernel(double* data, std::size_t k) {
+static __global__ void bitonic_merge_f64_block_kernel(double* data, std::size_t k) {
   __shared__ double s[kLandscapeBitonicTile];
   const unsigned int tid = threadIdx.x;
   constexpr unsigned int half = static_cast<unsigned int>(kLandscapeBitonicTile >> 1);
@@ -247,7 +247,7 @@ __global__ void bitonic_merge_f64_block_kernel(double* data, std::size_t k) {
   data[base + tid + half] = s[tid + half];
 }
 
-__global__ void bitonic_sort_f64_step_kernel(double* data, std::size_t N_pow2, std::size_t j, std::size_t k) {
+static __global__ void bitonic_sort_f64_step_kernel(double* data, std::size_t N_pow2, std::size_t j, std::size_t k) {
   const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (tid >= (N_pow2 >> 1)) return;
   const std::size_t low_mask = j - 1;
@@ -286,7 +286,7 @@ inline void run_bitonic_sort_f64(CudaContext& ctx, double* d_buf, std::size_t N_
   }
 }
 
-__global__ void extract_finite_median_kernel(const double* sorted_vals,
+static __global__ void extract_finite_median_kernel(const double* sorted_vals,
                                              const unsigned int* num_finite_in,
                                              double* median_out) {
   const unsigned int nf = *num_finite_in;
@@ -306,7 +306,7 @@ __global__ void extract_finite_median_kernel(const double* sorted_vals,
 // -----------------------------------------------------------------------------
 
 template <typename T>
-__global__ void prep_tempered_logw_kernel(std::size_t B,
+static __global__ void prep_tempered_logw_kernel(std::size_t B,
                                           std::size_t N_pow2,
                                           const T* log_abs,
                                           double delta_alpha,
@@ -337,7 +337,7 @@ __global__ void prep_tempered_logw_kernel(std::size_t B,
 }
 
 template <typename T>
-__global__ void prep_off_policy_logr_kernel(std::size_t B,
+static __global__ void prep_off_policy_logr_kernel(std::size_t B,
                                             std::size_t N_pow2,
                                             const T* log_abs_cur,
                                             const T* log_abs_ref0,
@@ -396,7 +396,7 @@ __global__ void prep_off_policy_logr_kernel(std::size_t B,
 // Clip + Softmax + ESS + KL + Importance-Reweighted Energy / Var / SE Kernels
 // -----------------------------------------------------------------------------
 
-__global__ void clip_and_combine_logw_kernel(std::size_t B,
+static __global__ void clip_and_combine_logw_kernel(std::size_t B,
                                              const double* move_raw,
                                              const double* move_median_in,
                                              double sym_clip,
@@ -442,7 +442,7 @@ __global__ void clip_and_combine_logw_kernel(std::size_t B,
 // Single-block 256-thread exact softmax + statistics reduction (zero multi-block atomic race
 // for max/sum, handles arbitrary B with strided loops in < 5 us for B <= 4096!).
 template <typename T>
-__global__ __launch_bounds__(256) void softmax_and_stats_kernel(std::size_t B,
+static __global__ __launch_bounds__(256) void softmax_and_stats_kernel(std::size_t B,
                                          const double* logw_in,
                                          const T* E_L_opt,
                                          const double* base_w_opt,
@@ -566,7 +566,7 @@ __global__ __launch_bounds__(256) void softmax_and_stats_kernel(std::size_t B,
 // On-Device Systematic Importance Resampling (1-Block Tiled Scan + Binary Search)
 // -----------------------------------------------------------------------------
 
-__global__ void build_cdf_f64_kernel(std::size_t B,
+static __global__ void build_cdf_f64_kernel(std::size_t B,
                                      const double* weights_f64,
                                      double* cdf_out) {
   __shared__ double s_warp_tot[8];
@@ -624,7 +624,7 @@ __global__ void build_cdf_f64_kernel(std::size_t B,
   }
 }
 
-__global__ void systematic_resample_search_kernel(std::size_t B,
+static __global__ void systematic_resample_search_kernel(std::size_t B,
                                                   std::size_t r,
                                                   const double* cdf,
                                                   double u0,
@@ -691,7 +691,7 @@ __device__ __forceinline__ std::size_t pt_feistel_perm_dev(std::size_t x,
 }
 
 template <typename T>
-__global__ void pt_replica_exchange_kernel(std::size_t M,
+static __global__ void pt_replica_exchange_kernel(std::size_t M,
                                            std::size_t D,
                                            int num_pairs,
                                            int parity,
@@ -782,7 +782,7 @@ __global__ void pt_replica_exchange_kernel(std::size_t M,
 }
 
 template <typename T>
-__global__ __launch_bounds__(256) void pt_stratified_combine_and_stats_kernel(std::size_t B,
+static __global__ __launch_bounds__(256) void pt_stratified_combine_and_stats_kernel(std::size_t B,
                                                        std::size_t M,
                                                        int L,
                                                        const double* logw_in,
@@ -947,7 +947,7 @@ __global__ __launch_bounds__(256) void pt_stratified_combine_and_stats_kernel(st
   }
 }
 
-__global__ void pt_cold_unique_indices_kernel(std::size_t M,
+static __global__ void pt_cold_unique_indices_kernel(std::size_t M,
                                               std::size_t start_rank,
                                               std::size_t count,
                                               unsigned int half_bits,
@@ -960,7 +960,7 @@ __global__ void pt_cold_unique_indices_kernel(std::size_t M,
   indices_out[k] = pt_feistel_perm_dev(rank, M, half_bits, half_mask, key);
 }
 
-__global__ void systematic_resample_offset_search_kernel(std::size_t n_hot,
+static __global__ void systematic_resample_offset_search_kernel(std::size_t n_hot,
                                                          std::size_t offset,
                                                          std::size_t r_hot,
                                                          const double* cdf_hot,
@@ -985,8 +985,14 @@ __global__ void systematic_resample_offset_search_kernel(std::size_t n_hot,
 
 }  // namespace landscape_kernels
 
+#if defined(__GNUC__) || defined(__clang__)
+#define FERMINET_LANDSCAPE_HOST_EXPORT_INLINE inline __attribute__((used))
+#else
+#define FERMINET_LANDSCAPE_HOST_EXPORT_INLINE inline
+#endif
+
 template <typename T>
-ImportanceWeightStats compute_tempered_born_weights_cuda(CudaContext& ctx,
+inline ImportanceWeightStats compute_tempered_born_weights_cuda(CudaContext& ctx,
                                                          std::size_t B,
                                                          const T* d_log_abs,
                                                          const T* d_E_L,
@@ -1060,7 +1066,7 @@ ImportanceWeightStats compute_tempered_born_weights_cuda(CudaContext& ctx,
 }
 
 template <typename T>
-ImportanceWeightStats compute_off_policy_weights_cuda(CudaContext& ctx,
+inline ImportanceWeightStats compute_off_policy_weights_cuda(CudaContext& ctx,
                                                       std::size_t B,
                                                       const T* d_log_abs_cur,
                                                       const T* d_log_abs_ref0,
@@ -1153,12 +1159,13 @@ ImportanceWeightStats compute_off_policy_weights_cuda(CudaContext& ctx,
   return out;
 }
 
-void systematic_resample_indices_cuda(CudaContext& ctx,
-                                      std::size_t B,
-                                      std::size_t r,
-                                      const double* d_weights_f64,
-                                      double u0,
-                                      std::size_t* d_indices_out) {
+FERMINET_LANDSCAPE_HOST_EXPORT_INLINE void systematic_resample_indices_cuda(
+    CudaContext& ctx,
+    std::size_t B,
+    std::size_t r,
+    const double* d_weights_f64,
+    double u0,
+    std::size_t* d_indices_out) {
   if (B == 0 || r == 0 || d_weights_f64 == nullptr || d_indices_out == nullptr) return;
   ctx.bind_device();
   const double u_safe = std::clamp(u0, 1.0e-9, 1.0 - 1.0e-9);
@@ -1173,7 +1180,7 @@ void systematic_resample_indices_cuda(CudaContext& ctx,
 }
 
 template <typename T>
-PtSwapStats pt_replica_exchange_cuda(CudaContext& ctx,
+inline PtSwapStats pt_replica_exchange_cuda(CudaContext& ctx,
                                      std::size_t B,
                                      std::size_t D,
                                      int L,
@@ -1224,7 +1231,7 @@ PtSwapStats pt_replica_exchange_cuda(CudaContext& ctx,
 }
 
 template <typename T>
-ImportanceWeightStats compute_pt_stratified_weights_cuda(
+inline ImportanceWeightStats compute_pt_stratified_weights_cuda(
     CudaContext& ctx,
     std::size_t B,
     int L,
@@ -1341,15 +1348,16 @@ ImportanceWeightStats compute_pt_stratified_weights_cuda(
   return out;
 }
 
-void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
-                                          std::size_t B,
-                                          int L,
-                                          std::size_t r,
-                                          const double* d_weights_f64,
-                                          std::uint64_t rng_seed,
-                                          std::size_t* d_sub_indices_out,
-                                          std::size_t r_oos,
-                                          std::size_t* d_oos_indices_out) {
+FERMINET_LANDSCAPE_HOST_EXPORT_INLINE void pt_stratified_subsample_indices_cuda(
+    CudaContext& ctx,
+    std::size_t B,
+    int L,
+    std::size_t r,
+    const double* d_weights_f64,
+    std::uint64_t rng_seed,
+    std::size_t* d_sub_indices_out,
+    std::size_t r_oos,
+    std::size_t* d_oos_indices_out) {
   if (B == 0 || r == 0 || d_weights_f64 == nullptr || d_sub_indices_out == nullptr) return;
   ctx.bind_device();
   const auto mix64 = [](std::uint64_t x) -> std::uint64_t {
@@ -1426,6 +1434,8 @@ void pt_stratified_subsample_indices_cuda(CudaContext& ctx,
     }
   }
 }
+
+#undef FERMINET_LANDSCAPE_HOST_EXPORT_INLINE
 
 #endif  // defined(__CUDACC__)
 

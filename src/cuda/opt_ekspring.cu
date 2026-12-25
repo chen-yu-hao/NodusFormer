@@ -5413,8 +5413,8 @@ void GpuEkSpringOptimizer<T>::upload_state(CudaContext& ctx,
       tmp.resize(host_state.anchor_params.size());
       for (std::size_t j = 0; j < tmp.size(); ++j) tmp[j] = static_cast<T>(host_state.anchor_params[j]);
       d_anchor_params_.upload(tmp.data(), tmp.size(), ctx.stream());
-      ctx.synchronize();
     }
+    ctx.synchronize();
   }
 }
 
@@ -5638,6 +5638,7 @@ void GpuEkSpringOptimizer<T>::upload_progressive_adam_state(
   if (P > 0 && st.mu.size() == P && st.nu.size() == P) {
     d_prog_adam_mu_.upload(st.mu.data(), P, ctx.stream());
     d_prog_adam_nu_.upload(st.nu.data(), P, ctx.stream());
+    ctx.synchronize();
   }
 }
 
