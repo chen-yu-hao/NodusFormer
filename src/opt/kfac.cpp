@@ -1221,6 +1221,147 @@ const core::Tensor<double>& KfacCurvatureEstimator::factor_diag(std::size_t bloc
   return states_.at(block_idx).ema_diag.value;
 }
 
+bool KfacCurvatureEstimator::has_curvature_stats() const noexcept {
+  if (inverses_ready_ || eigenbases_ready_ || uncovered_ema_.weight > 0.0) {
+    return true;
+  }
+  for (const auto& st : states_) {
+    if (st.ema_diag.weight > 0.0) {
+      return true;
+    }
+    for (const auto& sk : st.kron) {
+      if (sk.ema_a.weight > 0.0 || sk.ema_g.weight > 0.0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void KfacCurvatureEstimator::copy_diag_det_cols(std::size_t block_idx,
+                                                std::size_t rows,
+                                                std::size_t num_dets,
+                                                std::size_t cols_per_det,
+                                                std::size_t parent_det,
+                                                std::size_t child_det) {
+  if (block_idx >= states_.size() || rows == 0 || num_dets < 2 || cols_per_det == 0 || parent_det >= num_dets ||
+      child_det >= num_dets || parent_det == child_det) {
+    return;
+  }
+  BlockState& st = states_[block_idx];
+  if (st.meta.kfac_type != ParamBlockType::Diagonal && st.meta.kfac_type != ParamBlockType::ScaleShiftDiagonal) {
+    return;
+  }
+  const std::size_t stride = num_dets * cols_per_det;
+  if (st.ema_diag.value.size() != rows * stride) {
+    return;
+  }
+  double* d = st.ema_diag.value.data();
+  for (std::size_t r = 0; r < rows; ++r) {
+    double* row = d + r * stride;
+    std::memcpy(row + child_det * cols_per_det, row + parent_det * cols_per_det, cols_per_det * sizeof(double));
+  }
+  inverses_ready_ = false;
+}
+
+void KfacCurvatureEstimator::clone_kron_g_det_cols(std::size_t block_idx,
+                                                   std::size_t num_dets,
+                                                   std::size_t cols_per_det,
+                                                   std::size_t parent_det,
+                                                   std::size_t child_det) {
+  if (block_idx >= states_.size() || num_dets < 2 || cols_per_det == 0 || parent_det >= num_dets ||
+      child_det >= num_dets || parent_det == child_det) {
+    return;
+  }
+  BlockState& st = states_[block_idx];
+  if (st.kron.empty()) {
+    return;
+  }
+  const std::size_t group_stride = num_dets * cols_per_det;
+  bool touched = false;
+  for (auto& sk : st.kron) {
+    if (sk.d_g == 0 || (sk.d_g % group_stride) != 0 || sk.ema_g.value.size() != sk.d_g * sk.d_g) {
+      continue;
+    }
+    const std::size_t outer_groups = sk.d_g / group_stride;
+    core::MatrixView<double> G = sk.ema_g.value.matrix_view();
+    // Congruent PSD-preserving clone G' = T_{kp->kd} G T_{kp->kd}^T:
+    // 1. Copy parent rows to child rows across all columns.
+    for (std::size_t g = 0; g < outer_groups; ++g) {
+      const std::size_t base_p = g * group_stride + parent_det * cols_per_det;
+      const std::size_t base_d = g * group_stride + child_det * cols_per_det;
+      for (std::size_t m = 0; m < cols_per_det; ++m) {
+        std::memcpy(G.row_ptr(base_d + m), G.row_ptr(base_p + m), sk.d_g * sizeof(double));
+      }
+    }
+    // 2. Copy parent cols to child cols across all rows (including updated child rows -> G'[kd,kd] = G[kp,kp]).
+    for (std::size_t r = 0; r < sk.d_g; ++r) {
+      double* row = G.row_ptr(r);
+      for (std::size_t g = 0; g < outer_groups; ++g) {
+        const std::size_t base_p = g * group_stride + parent_det * cols_per_det;
+        const std::size_t base_d = g * group_stride + child_det * cols_per_det;
+        std::memcpy(row + base_d, row + base_p, cols_per_det * sizeof(double));
+      }
+    }
+    touched = true;
+  }
+  if (touched) {
+    inverses_ready_ = false;
+    eigenbases_ready_ = false;
+    last_centered_ratios_.clear();
+  }
+}
+
+void KfacCurvatureEstimator::copy_kron_block(std::size_t src_block_idx, std::size_t dst_block_idx) {
+  if (src_block_idx >= states_.size() || dst_block_idx >= states_.size() || src_block_idx == dst_block_idx) {
+    return;
+  }
+  const BlockState& src = states_[src_block_idx];
+  BlockState& dst = states_[dst_block_idx];
+  if (src.kron.empty() || src.kron.size() != dst.kron.size()) {
+    return;
+  }
+  bool touched = false;
+  for (std::size_t j = 0; j < src.kron.size(); ++j) {
+    if (src.kron[j].d_a != dst.kron[j].d_a || src.kron[j].d_g != dst.kron[j].d_g) {
+      continue;
+    }
+    dst.kron[j].ema_a = src.kron[j].ema_a;
+    dst.kron[j].ema_g = src.kron[j].ema_g;
+    touched = true;
+  }
+  if (touched) {
+    inverses_ready_ = false;
+    eigenbases_ready_ = false;
+    last_centered_ratios_.clear();
+  }
+}
+
+void KfacCurvatureEstimator::apply_det_mitosis(const DetCurvatureMitosisSpec& spec) {
+  if (spec.num_dets < 2) {
+    return;
+  }
+  const std::size_t n_pairs = std::min(spec.parents.size(), spec.children.size());
+  for (std::size_t pi = 0; pi < n_pairs; ++pi) {
+    const std::size_t kp = spec.parents[pi];
+    const std::size_t kd = spec.children[pi];
+    if (kp >= spec.num_dets || kd >= spec.num_dets || kp == kd) {
+      continue;
+    }
+    for (const auto& db : spec.diag_blocks) {
+      copy_diag_det_cols(db.block_idx, db.rows, spec.num_dets, db.cols_per_det, kp, kd);
+    }
+    for (const auto& jb : spec.joint_kron_blocks) {
+      clone_kron_g_det_cols(jb.block_idx, spec.num_dets, jb.cols_per_det, kp, kd);
+    }
+    for (const auto& grp : spec.per_det_kron_groups) {
+      if (grp.det_block_indices.size() == spec.num_dets) {
+        copy_kron_block(grp.det_block_indices[kp], grp.det_block_indices[kd]);
+      }
+    }
+  }
+}
+
 // -----------------------------------------------------------------------------
 // KfacOptimizer
 // -----------------------------------------------------------------------------
@@ -1469,6 +1610,20 @@ OptimizerStepStats KfacOptimizer::step_wavefunction(Wavefunction& wf,
   st.loss_im = clip.mean_im;
   wf.set_params(theta_buf_.data());
   return st;
+}
+
+void KfacOptimizer::sync_after_det_mitosis(const DetCurvatureMitosisSpec& spec) {
+  const bool was_inv_ready = estimator_.inverses_ready();
+  const bool was_eig_ready = estimator_.eigenbases_ready();
+  const bool has_stats = was_inv_ready || was_eig_ready || estimator_.has_curvature_stats();
+  estimator_.apply_det_mitosis(spec);
+  if (has_stats) {
+    const double id_weight = std::max(cfg_.damping + cfg_.l2_reg, 1.0e-30);
+    estimator_.update_inverses(id_weight);
+    if (was_eig_ready) {
+      estimator_.update_eigenbases();
+    }
+  }
 }
 
 }  // namespace ferminet::opt

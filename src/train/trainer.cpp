@@ -2610,6 +2610,79 @@ TrainStepStats Trainer::step() {
               net::NodusFormerWavefunction::apply_det_mitosis_f64(sys_, nf->config(), lay, nf->param_blocks(),
                                                                   ema_params_.data(), mplan, /*mode=*/1);
             }
+            auto build_curv_mitosis_spec = [&]() {
+              opt::DetCurvatureMitosisSpec cspec;
+              cspec.num_dets = K;
+              cspec.parents = mplan.parents;
+              cspec.children = mplan.children;
+              const auto& blocks = nf->param_blocks();
+              const std::size_t rank = nf->config().lowrank_rank;
+
+              auto add_env_blocks = [&](const net::EnvelopeSpec& env_spec, std::size_t M) {
+                if (env_spec.stage != net::EnvelopeApplyStage::kPreDeterminant || K == 0 || M == 0) {
+                  return;
+                }
+                const auto kind = env_spec.cfg.kind;
+                if (kind == net::EnvelopeKind::kNull) {
+                  return;
+                }
+                const std::size_t D_out = K * M;
+                for (const auto& cm : env_spec.channels) {
+                  if (cm.out_dim != D_out) {
+                    continue;
+                  }
+                  auto handle_blk = [&](std::size_t blk_idx) {
+                    if (blk_idx >= blocks.size()) {
+                      return;
+                    }
+                    const ParamBlockMeta& bm = blocks[blk_idx];
+                    if (bm.kfac_type == ParamBlockType::Diagonal ||
+                        bm.kfac_type == ParamBlockType::ScaleShiftDiagonal) {
+                      if (bm.size > 0 && (bm.size % D_out) == 0) {
+                        cspec.diag_blocks.push_back(opt::DetDiagMitosisBlock{blk_idx, bm.size / D_out, M});
+                      }
+                    } else if (bm.kfac_type == ParamBlockType::DenseKronecker ||
+                               bm.kfac_type == ParamBlockType::RepeatedDenseKronecker ||
+                               bm.kfac_type == ParamBlockType::QmcBlockedDense) {
+                      if (bm.out_dim > 0 && (bm.out_dim % D_out) == 0) {
+                        cspec.joint_kron_blocks.push_back(opt::DetKronGMitosisBlock{blk_idx, M});
+                      }
+                    }
+                  };
+                  if (kind == net::EnvelopeKind::kBottleneck) {
+                    handle_blk(cm.blk_w);
+                  } else if (kind == net::EnvelopeKind::kPbcMultiwave) {
+                    handle_blk(cm.blk_sigma);
+                  } else {
+                    handle_blk(cm.blk_pi);
+                    handle_blk(cm.blk_sigma);
+                  }
+                }
+              };
+
+              add_env_blocks(lay.env_1e_spec, ne);
+              if (rank > 0) {
+                add_env_blocks(lay.env_lr_spec, rank);
+              }
+              for (const auto& o1 : lay.orbital_1e) {
+                cspec.joint_kron_blocks.push_back(opt::DetKronGMitosisBlock{o1.blk_idx, ne});
+              }
+              if (rank > 0) {
+                for (const auto& olr : lay.orbital_lr) {
+                  cspec.joint_kron_blocks.push_back(opt::DetKronGMitosisBlock{olr.blk_idx, rank});
+                }
+                if (!lay.lowrank_v_kronecker) {
+                  cspec.diag_blocks.push_back(opt::DetDiagMitosisBlock{lay.blk_lowrank_v, 1, rank * ne});
+                } else if (lay.blk_lowrank_v_kron.size() == K) {
+                  cspec.per_det_kron_groups.push_back(opt::DetPerDetKronMitosisGroup{lay.blk_lowrank_v_kron});
+                }
+              }
+              if (lay.has_det_weights) {
+                cspec.diag_blocks.push_back(opt::DetDiagMitosisBlock{lay.blk_det_log_weights, 1, 1});
+              }
+              return cspec;
+            };
+
             if (optb_->ekspring) {
               auto& est = optb_->ekspring->state();
               if (est.velocity.size() == P_cur) {
@@ -2624,8 +2697,7 @@ TrainStepStats Trainer::step() {
                 net::NodusFormerWavefunction::apply_det_mitosis_f64(sys_, nf->config(), lay, nf->param_blocks(),
                                                                     est.ekfac_diag_ema.data(), mplan, /*mode=*/3);
               }
-              optb_->ekspring->estimator().invalidate_eigenbases();
-              optb_->ekspring->flush_ring();
+              optb_->ekspring->sync_after_det_mitosis(build_curv_mitosis_spec());
             } else if (optb_->kspring) {
               auto& kst = optb_->kspring->state();
               if (kst.velocity.size() == P_cur) {
@@ -2636,14 +2708,14 @@ TrainStepStats Trainer::step() {
                 net::NodusFormerWavefunction::apply_det_mitosis_f64(sys_, nf->config(), lay, nf->param_blocks(),
                                                                     kst.anchor_params.data(), mplan, /*mode=*/1);
               }
-              optb_->kspring->estimator().invalidate_eigenbases();
+              optb_->kspring->sync_after_det_mitosis(build_curv_mitosis_spec());
             } else if (optb_->kfac) {
               auto& kvel = optb_->kfac->velocities();
               if (kvel.size() == P_cur) {
                 net::NodusFormerWavefunction::apply_det_mitosis_f64(sys_, nf->config(), lay, nf->param_blocks(),
                                                                     kvel.data(), mplan, /*mode=*/2);
               }
-              optb_->kfac->estimator().invalidate_eigenbases();
+              optb_->kfac->sync_after_det_mitosis(build_curv_mitosis_spec());
             } else if (optb_->spring) {
               auto& sst = optb_->spring->state();
               if (sst.phi.size() == P_cur) {

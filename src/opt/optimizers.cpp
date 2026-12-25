@@ -1022,6 +1022,23 @@ OptimizerStepStats KSpringOptimizer::step_wavefunction(Wavefunction& wf,
   return st;
 }
 
+void KSpringOptimizer::sync_after_det_mitosis(const DetCurvatureMitosisSpec& spec) {
+  const bool was_inv_ready = estimator_.inverses_ready();
+  const bool was_eig_ready = estimator_.eigenbases_ready();
+  const bool has_stats = was_inv_ready || was_eig_ready || estimator_.has_curvature_stats();
+  estimator_.apply_det_mitosis(spec);
+  if (has_stats) {
+    AdaptiveVarState av_copy = state_.adaptive_var;
+    const double ref_var = av_copy.initialized ? av_copy.ema_energy_var : 0.0;
+    const double lam_t = compute_damping(cfg_.damping, state_.step, 0.0, ref_var, &av_copy);
+    const double id_weight = std::max(lam_t + cfg_.l2_reg, 1.0e-30);
+    estimator_.update_inverses(id_weight);
+    if (was_eig_ready) {
+      estimator_.update_eigenbases();
+    }
+  }
+}
+
 // =============================================================================
 // 5. EkSpringOptimizer (`ekspring.py`)
 // =============================================================================
@@ -1059,6 +1076,130 @@ void EkSpringOptimizer::warmup_curvature(std::size_t full_batch_walkers, bool re
     estimator_.update_eigenbases();
     estimator_.extract_kfac_diag(state_.kfac_diag.data());
     flush_ring();
+  }
+}
+
+void EkSpringOptimizer::sync_after_det_mitosis(const DetCurvatureMitosisSpec& spec) {
+  const std::size_t P = estimator_.num_params();
+  const auto& blocks = estimator_.blocks();
+  const std::size_t n_pairs = std::min(spec.parents.size(), spec.children.size());
+
+  // 1. Copy per-determinant Diagonal / ScaleShiftDiagonal slots in `state_.ekfac_diag_ema`:
+  if (spec.num_dets >= 2 && state_.ekfac_diag_ema.size() == P) {
+    for (std::size_t pi = 0; pi < n_pairs; ++pi) {
+      const std::size_t kp = spec.parents[pi];
+      const std::size_t kd = spec.children[pi];
+      if (kp >= spec.num_dets || kd >= spec.num_dets || kp == kd) {
+        continue;
+      }
+      for (const auto& db : spec.diag_blocks) {
+        if (db.block_idx >= blocks.size() || db.rows == 0 || db.cols_per_det == 0) {
+          continue;
+        }
+        const ParamBlockMeta& bm = blocks[db.block_idx];
+        if (bm.kfac_type != ParamBlockType::Diagonal && bm.kfac_type != ParamBlockType::ScaleShiftDiagonal) {
+          continue;
+        }
+        const std::size_t stride = spec.num_dets * db.cols_per_det;
+        if (bm.size != db.rows * stride || bm.offset + bm.size > P) {
+          continue;
+        }
+        double* base = state_.ekfac_diag_ema.data() + bm.offset;
+        for (std::size_t r = 0; r < db.rows; ++r) {
+          double* row = base + r * stride;
+          std::memcpy(row + kd * db.cols_per_det, row + kp * db.cols_per_det, db.cols_per_det * sizeof(double));
+        }
+      }
+    }
+  }
+
+  // 2. Transport `ema_diag`, PSD-preserving `ema_g`, and per-det Kronecker `(ema_a, ema_g)`:
+  const bool was_inv_ready = estimator_.inverses_ready();
+  const bool was_eig_ready = estimator_.eigenbases_ready();
+  const bool has_stats = was_inv_ready || was_eig_ready || estimator_.has_curvature_stats();
+  estimator_.apply_det_mitosis(spec);
+  flush_ring();
+
+  if (!has_stats) {
+    return;
+  }
+
+  // 3. Synchronously refresh eigenbases & `state_.kfac_diag` (and inverses if active):
+  if (state_.kfac_diag.size() != P) {
+    state_.kfac_diag.assign(P, 0.0);
+  }
+  estimator_.update_eigenbases();
+  estimator_.extract_kfac_diag(state_.kfac_diag.data());
+  if (was_inv_ready) {
+    AdaptiveVarState av_copy = state_.adaptive_var;
+    const double ref_var = av_copy.initialized ? av_copy.ema_energy_var : 0.0;
+    double lam_t = 0.0;
+    if (cfg_.damping.mode == DampingMode::Adaptive) {
+      lam_t = compute_coscaled_adaptive_damping(cfg_.damping, state_.step, ref_var,
+                                                std::max<std::size_t>(cfg_.subsample_size, 1),
+                                                cfg_.damping_noise_floor_scale, cfg_.lr_damping_coscale, &av_copy)
+                  .lam;
+    } else {
+      lam_t = compute_damping(cfg_.damping, state_.step, 0.0, ref_var, &av_copy);
+    }
+    estimator_.update_inverses(std::max(lam_t + cfg_.l2_reg, 1.0e-30));
+  }
+
+  // 4. Reset ONLY affected Kronecker blocks' `ekfac_diag_ema` in the refreshed eigenbasis with
+  //    exact EMA bias-correction matching `(1 - beta_ek^ek_steps) * kfac_diag` (`0.0` if `ek_steps == 0`):
+  if (state_.ekfac_diag_ema.size() != P) {
+    state_.ekfac_diag_ema.assign(P, 0.0);
+  }
+  const double beta_ek = cfg_.ekfac_ema_decay;
+  const double ema_bias_scale =
+      (state_.ekfac_step > 0)
+          ? ((beta_ek > 0.0) ? std::max(1.0 - std::pow(beta_ek, static_cast<double>(state_.ekfac_step)), 0.0) : 1.0)
+          : 0.0;
+
+  std::vector<std::uint8_t> reset_blk(blocks.size(), 0u);
+  for (const auto& jb : spec.joint_kron_blocks) {
+    if (jb.block_idx < blocks.size()) {
+      reset_blk[jb.block_idx] = 1u;
+    }
+  }
+  for (std::size_t pi = 0; pi < n_pairs; ++pi) {
+    const std::size_t kp = spec.parents[pi];
+    const std::size_t kd = spec.children[pi];
+    if (kp >= spec.num_dets || kd >= spec.num_dets || kp == kd) {
+      continue;
+    }
+    for (const auto& grp : spec.per_det_kron_groups) {
+      if (grp.det_block_indices.size() == spec.num_dets) {
+        const std::size_t child_blk = grp.det_block_indices[kd];
+        if (child_blk < blocks.size()) {
+          reset_blk[child_blk] = 1u;
+        }
+      }
+    }
+  }
+
+  for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+    if (!reset_blk[bi]) {
+      continue;
+    }
+    const ParamBlockMeta& m = blocks[bi];
+    auto reset_span = [&](std::size_t off, std::size_t len) {
+      if (off >= P) {
+        return;
+      }
+      const std::size_t end = std::min(off + len, P);
+      for (std::size_t j = off; j < end; ++j) {
+        state_.ekfac_diag_ema[j] = ema_bias_scale * state_.kfac_diag[j];
+      }
+    };
+    if (m.kfac_type == ParamBlockType::DenseKronecker || m.kfac_type == ParamBlockType::RepeatedDenseKronecker) {
+      reset_span(m.offset, m.in_dim * m.out_dim);
+      if (m.has_bias) {
+        reset_span(m.bias_offset, m.out_dim);
+      }
+    } else if (m.kfac_type == ParamBlockType::QmcBlockedDense) {
+      reset_span(m.offset, m.size);
+    }
   }
 }
 

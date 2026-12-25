@@ -442,6 +442,32 @@ struct WeightedMovingAverage {
   void update(const double* batch_stat, double ema_old, double ema_new = 1.0);
 };
 
+struct DetDiagMitosisBlock {
+  std::size_t block_idx = 0;
+  std::size_t rows = 0;
+  std::size_t cols_per_det = 0;
+};
+
+struct DetKronGMitosisBlock {
+  std::size_t block_idx = 0;
+  std::size_t cols_per_det = 0;
+};
+
+struct DetPerDetKronMitosisGroup {
+  std::vector<std::size_t> det_block_indices;  ///< Size `num_dets`: `block_idx` for det `0 .. K-1`
+};
+
+/// Network-agnostic descriptor of determinant-indexed blocks for KFAC / K-SPRING / EK-SPRING
+/// curvature transport upon dead-determinant mitosis (`parent_det -> child_det`).
+struct DetCurvatureMitosisSpec {
+  std::size_t num_dets = 0;
+  std::vector<std::size_t> parents;
+  std::vector<std::size_t> children;
+  std::vector<DetDiagMitosisBlock> diag_blocks;
+  std::vector<DetKronGMitosisBlock> joint_kron_blocks;
+  std::vector<DetPerDetKronMitosisGroup> per_det_kron_groups;
+};
+
 /// Native C++ Kronecker-factored curvature estimator supporting all 5 `ParamBlockType`s
 /// (`DenseKronecker`, `RepeatedDenseKronecker`, `QmcBlockedDense`, `ScaleShiftDiagonal`, `Diagonal`),
 /// single-pass `KfacBlockAccumulator` collection, pi-adjusted Kronecker inverses, and EKFAC eigenbases!
@@ -570,6 +596,31 @@ class KfacCurvatureEstimator final : public KfacBlockAccumulator {
   const core::Tensor<double>& factor_G(std::size_t block_idx, std::size_t sub_idx = 0) const;
   const core::Tensor<double>& factor_diag(std::size_t block_idx) const;
 
+  /// Whether any curvature EMA statistics have been accumulated (or inverses/eigenbases populated).
+  bool has_curvature_stats() const noexcept;
+
+  /// Copy determinant-indexed `Diagonal` / `ScaleShiftDiagonal` `ema_diag` columns (`child_det <- parent_det`).
+  void copy_diag_det_cols(std::size_t block_idx,
+                          std::size_t rows,
+                          std::size_t num_dets,
+                          std::size_t cols_per_det,
+                          std::size_t parent_det,
+                          std::size_t child_det);
+
+  /// PSD-preserving congruent parent->child clone `G' = T_{kp->kd} G T_{kp->kd}^T` on joint-determinant
+  /// Kronecker `ema_g` (`DenseKronecker`, `RepeatedDenseKronecker`, or `QmcBlockedDense`).
+  void clone_kron_g_det_cols(std::size_t block_idx,
+                             std::size_t num_dets,
+                             std::size_t cols_per_det,
+                             std::size_t parent_det,
+                             std::size_t child_det);
+
+  /// Copy per-determinant Kronecker `(ema_a, ema_g)` from `src_block_idx` (`kp`) to `dst_block_idx` (`kd`).
+  void copy_kron_block(std::size_t src_block_idx, std::size_t dst_block_idx);
+
+  /// Apply all determinant-mitosis curvature copies (`ema_diag`, joint `ema_g`, and per-det Kronecker blocks).
+  void apply_det_mitosis(const DetCurvatureMitosisSpec& spec);
+
  private:
   struct SubKroneckerState {
     std::size_t d_a = 0;
@@ -676,6 +727,9 @@ class KfacOptimizer final : public Optimizer {
   std::vector<double>& velocities() noexcept { return velocities_; }
   void reset_velocity() noexcept override { std::fill(velocities_.begin(), velocities_.end(), 0.0); }
   void set_step_count(std::int64_t s) noexcept { step_ = s; }
+
+  /// Transport determinant-indexed curvature across mitosis pairs and synchronously refresh inverses.
+  void sync_after_det_mitosis(const DetCurvatureMitosisSpec& spec);
 
  private:
   KfacConfig cfg_;
@@ -891,6 +945,9 @@ class KSpringOptimizer final : public Optimizer {
   KSpringState& state() noexcept { return state_; }
   const KSpringState& state() const noexcept { return state_; }
   void reset_velocity() noexcept override { std::fill(state_.velocity.begin(), state_.velocity.end(), 0.0); }
+
+  /// Transport determinant-indexed curvature across mitosis pairs and synchronously refresh inverses.
+  void sync_after_det_mitosis(const DetCurvatureMitosisSpec& spec);
 
  private:
   KSpringConfig cfg_;
@@ -1226,6 +1283,10 @@ class EkSpringOptimizer : public Optimizer {
   /// Frozen-parameter curvature EMA warmup (finalizes accumulated KFAC stats & optionally refreshes
   /// eigenbases without modifying parameters or advancing `state_.step`).
   void warmup_curvature(std::size_t full_batch_walkers, bool refresh_eigenbases);
+
+  /// Transport determinant-indexed curvature across mitosis pairs, synchronously refresh eigenbases &
+  /// `state_.kfac_diag`, flush ring, and bias-aware reset affected Kronecker blocks' `ekfac_diag_ema`.
+  void sync_after_det_mitosis(const DetCurvatureMitosisSpec& spec);
 
  private:
   EkSpringConfig cfg_;

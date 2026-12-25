@@ -4683,6 +4683,724 @@ void test_audit_remediation_regressions() {
   }
 }
 
+void test_det_mitosis_curvature_sync() {
+  // Multi-determinant NodusFormer-structured test wavefunction (K=4, ne=3, rank=2, d_g=4, d_a=4, na=2)
+  // covering ALL block types involved in det_mitosis:
+  //   - Unaffected backbone `layers/embed` (RepeatedDenseKronecker [3, 4])
+  //   - Det-indexed `envelope/0/pi` (Diagonal [na=2, K*ne=12])
+  //   - Det-indexed `envelope/0/sigma` (QmcBlockedDense [3, 3, na=2, K*ne=12], out_dim = 3*K*ne = 36)
+  //   - Det-indexed `orbital_1e/0` (RepeatedDenseKronecker [d_g=4, K*ne=12] WITH bias placed before weights!)
+  //   - Det-indexed `orbital_lr/0` (RepeatedDenseKronecker [d_a=4, K*rank=8])
+  //   - Det-indexed `lowrank_v` in BOTH `!lowrank_v_kronecker` (Diagonal [K=4, rank=2, ne=3])
+  //     and `lowrank_v_kronecker` (4 per-det RepeatedDenseKronecker [rank=2, ne=3]) modes
+  //   - Det-indexed `det_log_weights` (Diagonal [K=4])
+  struct MitosisMockWavefunction final : Wavefunction {
+    enum : std::size_t { kDets = 4, kNe = 3, kRank = 2, kNa = 2, kDg = 4, kDa = 4 };
+
+    SystemSpec sys;
+    bool lv_kron = false;
+    std::vector<ParamBlockMeta> blocks;
+    std::vector<double> theta;
+
+    std::size_t blk_embed = 0, off_embed = 0;
+    std::size_t blk_env_pi = 0, off_env_pi = 0;
+    std::size_t blk_env_sig = 0, off_env_sig = 0;
+    std::size_t blk_o1e = 0, off_o1e_b = 0, off_o1e_w = 0;
+    std::size_t blk_olr = 0, off_olr_w = 0;
+    std::size_t blk_lv_diag = 0, off_lv = 0;
+    std::vector<std::size_t> blk_lv_kron;
+    std::size_t blk_det_w = 0, off_det_w = 0;
+
+    explicit MitosisMockWavefunction(bool lowrank_v_kron) : lv_kron(lowrank_v_kron) {
+      sys.ndim = 3;
+      sys.nspins = {2, 1};
+      sys.atoms = {Atom("Li", 3, {0.0, 0.0, 0.0}), Atom("H", 1, {0.0, 0.0, 2.0})};
+
+      std::size_t cur = 0;
+      auto push_blk = [&](ParamBlockMeta b) {
+        const std::size_t idx = blocks.size();
+        blocks.push_back(std::move(b));
+        return idx;
+      };
+
+      // 1. Unaffected backbone `layers/embed` [3, 4]
+      off_embed = cur;
+      blk_embed = push_blk({"layers/embed",
+                            cur,
+                            3 * kDg,
+                            3,
+                            kDg,
+                            kNe,
+                            false,
+                            0,
+                            true,
+                            ParamBlockType::RepeatedDenseKronecker,
+                            {3, kDg}});
+      cur += 3 * kDg;
+
+      // 2. `envelope/0/pi` Diagonal [na=2, K*ne=12]
+      off_env_pi = cur;
+      blk_env_pi = push_blk({"envelope/0/pi",
+                             cur,
+                             kNa * kDets * kNe,
+                             0,
+                             0,
+                             1,
+                             false,
+                             0,
+                             false,
+                             ParamBlockType::Diagonal,
+                             {kNa, kDets * kNe}});
+      cur += kNa * kDets * kNe;
+
+      // 3. `envelope/0/sigma` QmcBlockedDense [3, 3, na=2, K*ne=12] (out_dim = 3 * K * ne = 36, repeat_count = na = 2)
+      off_env_sig = cur;
+      const std::size_t sz_esig = 3 * 3 * kNa * kDets * kNe;
+      blk_env_sig = push_blk({"envelope/0/sigma",
+                              cur,
+                              sz_esig,
+                              3,
+                              3 * kDets * kNe,
+                              kNa,
+                              false,
+                              0,
+                              false,
+                              ParamBlockType::QmcBlockedDense,
+                              {3, 3, kNa, kDets * kNe}});
+      cur += sz_esig;
+
+      // 4. `orbital_1e/0`: bias [K*ne] BEFORE weight [d_g, K*ne] (exact NodusFormer alphabetical order!)
+      const std::size_t d_out_1e = kDets * kNe;
+      off_o1e_b = cur;
+      cur += d_out_1e;
+      off_o1e_w = cur;
+      blk_o1e = push_blk({"orbital_1e/0",
+                          off_o1e_w,
+                          kDg * d_out_1e + d_out_1e,
+                          kDg,
+                          d_out_1e,
+                          kNe,
+                          true,
+                          off_o1e_b,
+                          true,
+                          ParamBlockType::RepeatedDenseKronecker,
+                          {kDg, d_out_1e}});
+      cur += kDg * d_out_1e;
+
+      // 5. `orbital_lr/0` [d_a=4, K*rank=8]
+      const std::size_t d_out_lr = kDets * kRank;
+      off_olr_w = cur;
+      blk_olr = push_blk({"orbital_lr/0",
+                          cur,
+                          kDa * d_out_lr,
+                          kDa,
+                          d_out_lr,
+                          kNe,
+                          false,
+                          0,
+                          true,
+                          ParamBlockType::RepeatedDenseKronecker,
+                          {kDa, d_out_lr}});
+      cur += kDa * d_out_lr;
+
+      // 6. `lowrank_v` [K=4, rank=2, ne=3]
+      off_lv = cur;
+      const std::size_t sz_lv_one = kRank * kNe;
+      if (!lv_kron) {
+        blk_lv_diag = push_blk({"lowrank_v",
+                                cur,
+                                kDets * sz_lv_one,
+                                0,
+                                0,
+                                1,
+                                false,
+                                0,
+                                true,
+                                ParamBlockType::Diagonal,
+                                {kDets, kRank, kNe}});
+        cur += kDets * sz_lv_one;
+      } else {
+        blk_lv_kron.resize(kDets);
+        for (std::size_t k = 0; k < kDets; ++k) {
+          blk_lv_kron[k] = push_blk({"lowrank_v/" + std::to_string(k),
+                                     cur,
+                                     sz_lv_one,
+                                     kRank,
+                                     kNe,
+                                     kNe,
+                                     false,
+                                     0,
+                                     true,
+                                     ParamBlockType::RepeatedDenseKronecker,
+                                     {kRank, kNe}});
+          cur += sz_lv_one;
+        }
+      }
+
+      // 7. `det_log_weights` Diagonal [K=4]
+      off_det_w = cur;
+      blk_det_w =
+          push_blk({"det_log_weights", cur, kDets, 0, 0, 1, false, 0, false, ParamBlockType::Diagonal, {kDets}});
+      cur += kDets;
+
+      theta.resize(cur, 0.0);
+      core::PCG64 rng(20261225ULL);
+      rng.fill_normal(theta.data(), theta.size(), 0.0, 0.25);
+      // Make det 0 dominant, dets 1 & 2 moderate, and det 3 dead (`alpha_3 = -60` -> ~0 gradient/curvature!):
+      theta[off_det_w + 0] = 1.6;
+      theta[off_det_w + 1] = 0.2;
+      theta[off_det_w + 2] = -0.3;
+      theta[off_det_w + 3] = -60.0;
+    }
+
+    DetCurvatureMitosisSpec make_mitosis_spec(std::size_t kp, std::size_t kd) const {
+      DetCurvatureMitosisSpec s;
+      s.num_dets = kDets;
+      s.parents = {kp};
+      s.children = {kd};
+      s.diag_blocks.push_back({blk_env_pi, kNa, kNe});
+      s.diag_blocks.push_back({blk_det_w, 1, 1});
+      if (!lv_kron) {
+        s.diag_blocks.push_back({blk_lv_diag, 1, kRank * kNe});
+      } else {
+        s.per_det_kron_groups.push_back({blk_lv_kron});
+      }
+      s.joint_kron_blocks.push_back({blk_env_sig, kNe});
+      s.joint_kron_blocks.push_back({blk_o1e, kNe});
+      s.joint_kron_blocks.push_back({blk_olr, kRank});
+      return s;
+    }
+
+    void apply_param_mitosis(std::size_t kp, std::size_t kd) {
+      auto copy_cols = [&](std::size_t off, std::size_t rows, std::size_t M) {
+        const std::size_t stride = kDets * M;
+        for (std::size_t r = 0; r < rows; ++r) {
+          std::memcpy(theta.data() + off + r * stride + kd * M, theta.data() + off + r * stride + kp * M,
+                      M * sizeof(double));
+        }
+      };
+      copy_cols(off_env_pi, kNa, kNe);
+      copy_cols(off_env_sig, 3 * 3 * kNa, kNe);
+      copy_cols(off_o1e_b, 1, kNe);
+      copy_cols(off_o1e_w, kDg, kNe);
+      copy_cols(off_olr_w, kDa, kRank);
+      copy_cols(off_lv, 1, kRank * kNe);
+      const double a_split = theta[off_det_w + kp] - std::log(2.0);
+      theta[off_det_w + kp] = a_split;
+      theta[off_det_w + kd] = a_split;
+    }
+
+    const SystemSpec& system() const noexcept override { return sys; }
+    std::size_t num_params() const noexcept override { return theta.size(); }
+    const std::vector<ParamBlockMeta>& param_blocks() const noexcept override { return blocks; }
+    void get_params(double* out) const override { std::memcpy(out, theta.data(), theta.size() * sizeof(double)); }
+    void set_params(const double* in) override { std::memcpy(theta.data(), in, theta.size() * sizeof(double)); }
+
+    // Smooth log-sum-exp over K determinants with exact analytic gradients & KFAC accumulator calls!
+    PsiVal eval_impl(core::ConstMatrixView R, double* dtheta, KfacBlockAccumulator* kfac_acc) const {
+      // Embed: g = R @ W_embed  ([ne=3, 3] @ [3, d_g=4] -> [3, 4])
+      double g[kNe][kDg]{};
+      for (std::size_t i = 0; i < kNe; ++i) {
+        for (std::size_t c = 0; c < kDg; ++c) {
+          double acc = 0.0;
+          for (std::size_t d = 0; d < 3; ++d) {
+            acc += R(i, d) * theta[off_embed + d * kDg + c];
+          }
+          g[i][c] = std::tanh(acc + 0.1 * static_cast<double>(i + 1));
+        }
+      }
+      // Per-det scalar proxy `L_k` combining env_pi, env_sig, orbital_1e (w+b), orbital_lr, lowrank_v:
+      double L[kDets]{};
+      for (std::size_t k = 0; k < kDets; ++k) {
+        double lk = 0.0;
+        for (std::size_t i = 0; i < kNe; ++i) {
+          const std::size_t col1e = k * kNe + i;
+          double orb = theta[off_o1e_b + col1e];
+          for (std::size_t c = 0; c < kDg; ++c) {
+            orb += g[i][c] * theta[off_o1e_w + c * (kDets * kNe) + col1e];
+          }
+          double env = 0.0;
+          for (std::size_t a = 0; a < kNa; ++a) {
+            const double dx = R(i, 0) - sys.atoms[a].coords[0];
+            const double dy = R(i, 1) - sys.atoms[a].coords[1];
+            const double dz = R(i, 2) - sys.atoms[a].coords[2];
+            const double u[3] = {dx, dy, dz};
+            double r_sq = 1.0e-4;
+            for (std::size_t al = 0; al < 3; ++al) {
+              for (std::size_t be = 0; be < 3; ++be) {
+                const double s = theta[off_env_sig + ((al * 3 + be) * kNa + a) * (kDets * kNe) + col1e];
+                r_sq += 0.05 * (u[al] * s) * (u[al] * s);
+              }
+            }
+            env += theta[off_env_pi + a * (kDets * kNe) + col1e] * std::exp(-0.2 * std::sqrt(r_sq));
+          }
+          double lr = 0.0;
+          for (std::size_t r = 0; r < kRank; ++r) {
+            const std::size_t col_lr = k * kRank + r;
+            double p_ir = 0.0;
+            for (std::size_t c = 0; c < kDa; ++c) {
+              p_ir += g[i][c] * theta[off_olr_w + c * (kDets * kRank) + col_lr];
+            }
+            lr += p_ir * theta[off_lv + (k * kRank + r) * kNe + i];
+          }
+          lk += (orb * env + lr) * (0.3 + 0.1 * static_cast<double>(i));
+        }
+        L[k] = lk;
+      }
+
+      double mean_a = 0.0;
+      for (std::size_t k = 0; k < kDets; ++k)
+        mean_a += theta[off_det_w + k];
+      mean_a /= static_cast<double>(kDets);
+      double eff[kDets]{};
+      double max_e = -1.0e300;
+      for (std::size_t k = 0; k < kDets; ++k) {
+        eff[k] = L[k] + (theta[off_det_w + k] - mean_a);
+        max_e = std::max(max_e, eff[k]);
+      }
+      double sum_w = 0.0;
+      double pk[kDets]{};
+      for (std::size_t k = 0; k < kDets; ++k) {
+        pk[k] = std::exp(eff[k] - max_e);
+        sum_w += pk[k];
+      }
+      for (std::size_t k = 0; k < kDets; ++k)
+        pk[k] /= sum_w;
+      const double log_abs = max_e + std::log(sum_w);
+
+      if (dtheta != nullptr || kfac_acc != nullptr) {
+        std::vector<double> g_local(theta.size(), 0.0);
+        double* dg_out = dtheta ? dtheta : g_local.data();
+        std::memset(dg_out, 0, theta.size() * sizeof(double));
+
+        core::Tensor<double> X_emb({kNe, 3}, true);
+        core::Tensor<double> dY_emb({kNe, kDg}, true);
+        core::Tensor<double> X_g({kNe, kDg}, true);
+        core::Tensor<double> dY_o1e({kNe, kDets * kNe}, true);
+        core::Tensor<double> dY_olr({kNe, kDets * kRank}, true);
+        std::array<core::Tensor<double>, kNa> ae_atom;
+        std::array<core::Tensor<double>, kNa> dY_esig;
+        for (std::size_t a = 0; a < kNa; ++a) {
+          ae_atom[a].resize({kNe, 3}, true);
+          dY_esig[a].resize({kNe, 3 * kDets * kNe}, true);
+        }
+        std::array<core::Tensor<double>, kDets> X_lv, dY_lv;
+        for (std::size_t k = 0; k < kDets; ++k) {
+          X_lv[k].resize({kNe, kRank}, true);
+          dY_lv[k].resize({kNe, kNe}, true);
+        }
+
+        for (std::size_t i = 0; i < kNe; ++i) {
+          for (std::size_t d = 0; d < 3; ++d)
+            X_emb(i, d) = R(i, d);
+          for (std::size_t c = 0; c < kDg; ++c)
+            X_g(i, c) = g[i][c];
+          for (std::size_t a = 0; a < kNa; ++a) {
+            for (std::size_t d = 0; d < 3; ++d) {
+              ae_atom[a](i, d) = R(i, d) - sys.atoms[a].coords[d];
+            }
+          }
+        }
+
+        for (std::size_t k = 0; k < kDets; ++k) {
+          dg_out[off_det_w + k] = pk[k] - (1.0 / static_cast<double>(kDets));
+          const double dlk = pk[k];
+          for (std::size_t i = 0; i < kNe; ++i) {
+            const double wi = dlk * (0.3 + 0.1 * static_cast<double>(i));
+            const std::size_t col1e = k * kNe + i;
+            double orb = theta[off_o1e_b + col1e];
+            for (std::size_t c = 0; c < kDg; ++c) {
+              orb += g[i][c] * theta[off_o1e_w + c * (kDets * kNe) + col1e];
+            }
+            double env = 0.0;
+            for (std::size_t a = 0; a < kNa; ++a) {
+              double r_sq = 1.0e-4;
+              for (std::size_t al = 0; al < 3; ++al) {
+                const double u_al = ae_atom[a](i, al);
+                for (std::size_t be = 0; be < 3; ++be) {
+                  const double s = theta[off_env_sig + ((al * 3 + be) * kNa + a) * (kDets * kNe) + col1e];
+                  r_sq += 0.05 * (u_al * s) * (u_al * s);
+                }
+              }
+              env += theta[off_env_pi + a * (kDets * kNe) + col1e] * std::exp(-0.2 * std::sqrt(r_sq));
+            }
+
+            const double d_orb = wi * env;
+            const double d_env = wi * orb;
+            dY_o1e(i, col1e) += d_orb;
+            dg_out[off_o1e_b + col1e] += d_orb;
+            for (std::size_t c = 0; c < kDg; ++c) {
+              dg_out[off_o1e_w + c * (kDets * kNe) + col1e] += g[i][c] * d_orb;
+              dY_emb(i, c) += d_orb * theta[off_o1e_w + c * (kDets * kNe) + col1e] * (1.0 - g[i][c] * g[i][c]);
+            }
+
+            for (std::size_t a = 0; a < kNa; ++a) {
+              double r_sq = 1.0e-4;
+              for (std::size_t al = 0; al < 3; ++al) {
+                const double u_al = ae_atom[a](i, al);
+                for (std::size_t be = 0; be < 3; ++be) {
+                  const double s = theta[off_env_sig + ((al * 3 + be) * kNa + a) * (kDets * kNe) + col1e];
+                  r_sq += 0.05 * (u_al * s) * (u_al * s);
+                }
+              }
+              const double r_norm = std::sqrt(r_sq);
+              const double ex = std::exp(-0.2 * r_norm);
+              const double pi_v = theta[off_env_pi + a * (kDets * kNe) + col1e];
+              dg_out[off_env_pi + a * (kDets * kNe) + col1e] += d_env * ex;
+              const double coeff = d_env * pi_v * ex * (-0.2 / (2.0 * r_norm)) * 0.1;
+              for (std::size_t al = 0; al < 3; ++al) {
+                const double u_al = ae_atom[a](i, al);
+                for (std::size_t be = 0; be < 3; ++be) {
+                  const std::size_t idx = off_env_sig + ((al * 3 + be) * kNa + a) * (kDets * kNe) + col1e;
+                  const double s = theta[idx];
+                  dg_out[idx] += coeff * u_al * u_al * s;
+                  dY_esig[a](i, be * (kDets * kNe) + col1e) += coeff * u_al * s;
+                }
+              }
+            }
+
+            for (std::size_t r = 0; r < kRank; ++r) {
+              const std::size_t col_lr = k * kRank + r;
+              double p_ir = 0.0;
+              for (std::size_t c = 0; c < kDa; ++c) {
+                p_ir += g[i][c] * theta[off_olr_w + c * (kDets * kRank) + col_lr];
+              }
+              const double v_val = theta[off_lv + (k * kRank + r) * kNe + i];
+              const double d_pir = wi * v_val;
+              dY_olr(i, col_lr) += d_pir;
+              for (std::size_t c = 0; c < kDa; ++c) {
+                dg_out[off_olr_w + c * (kDets * kRank) + col_lr] += g[i][c] * d_pir;
+                dY_emb(i, c) += d_pir * theta[off_olr_w + c * (kDets * kRank) + col_lr] * (1.0 - g[i][c] * g[i][c]);
+              }
+              dg_out[off_lv + (k * kRank + r) * kNe + i] += wi * p_ir;
+              X_lv[k](i, r) = p_ir;
+              dY_lv[k](i, i) += wi;
+            }
+          }
+        }
+
+        for (std::size_t i = 0; i < kNe; ++i) {
+          for (std::size_t d = 0; d < 3; ++d) {
+            for (std::size_t c = 0; c < kDg; ++c) {
+              dg_out[off_embed + d * kDg + c] += X_emb(i, d) * dY_emb(i, c);
+            }
+          }
+        }
+
+        if (kfac_acc != nullptr) {
+          kfac_acc->accumulate_dense(blk_embed, X_emb.matrix_view(), false, dY_emb.matrix_view());
+          kfac_acc->accumulate_diagonal(blk_env_pi, dg_out + off_env_pi, nullptr, kNa * kDets * kNe);
+          for (std::size_t a = 0; a < kNa; ++a) {
+            kfac_acc->accumulate_qmc_blocked_dense(blk_env_sig, a, ae_atom[a].matrix_view(), dY_esig[a].matrix_view());
+          }
+          kfac_acc->accumulate_dense(blk_o1e, X_g.matrix_view(), true, dY_o1e.matrix_view());
+          kfac_acc->accumulate_dense(blk_olr, X_g.matrix_view(), false, dY_olr.matrix_view());
+          if (!lv_kron) {
+            kfac_acc->accumulate_diagonal(blk_lv_diag, dg_out + off_lv, nullptr, kDets * kRank * kNe);
+          } else {
+            for (std::size_t k = 0; k < kDets; ++k) {
+              kfac_acc->accumulate_dense(blk_lv_kron[k], X_lv[k].matrix_view(), false, dY_lv[k].matrix_view());
+            }
+          }
+          kfac_acc->accumulate_diagonal(blk_det_w, dg_out + off_det_w, nullptr, kDets);
+        }
+      }
+      return PsiVal{1.0, log_abs, false};
+    }
+
+    PsiVal eval_log_psi(core::ConstMatrixView R, core::Arena&) const override { return eval_impl(R, nullptr, nullptr); }
+    JetEvalResult eval_jet(core::ConstMatrixView R, double*, double*, core::Arena& a, const double*) const override {
+      JetEvalResult jr;
+      jr.psi = eval_log_psi(R, a);
+      return jr;
+    }
+    PsiVal eval_param_grad(core::ConstMatrixView R,
+                           double* dtheta_re,
+                           double*,
+                           core::Arena&,
+                           KfacBlockAccumulator* kfac_acc) const override {
+      return eval_impl(R, dtheta_re, kfac_acc);
+    }
+  };
+
+  constexpr std::size_t B = 16;
+  constexpr std::size_t D = 3 * MitosisMockWavefunction::kNe;
+  core::Tensor<double> walkers({B, D}, false);
+  std::vector<double> el(B, 0.0);
+  {
+    core::PCG64 rng(7711ULL);
+    rng.fill_normal(walkers.data(), walkers.size(), 0.0, 0.7);
+    for (std::size_t b = 0; b < B; ++b) {
+      el[b] = -7.4 + 0.15 * std::sin(static_cast<double>(b + 1));
+    }
+  }
+
+  auto check_g_mitosis_and_psd = [](const core::Tensor<double>& G_before, const core::Tensor<double>& G_after,
+                                    std::size_t K, std::size_t cols_per_det, std::size_t kp, std::size_t kd,
+                                    const char* label) {
+    const std::size_t dg = G_after.dim(0);
+    const std::size_t group_stride = K * cols_per_det;
+    REQUIRE_TRUE(dg > 0 && (dg % group_stride) == 0, label);
+    const std::size_t groups = dg / group_stride;
+    for (std::size_t g1 = 0; g1 < groups; ++g1) {
+      for (std::size_t k1 = 0; k1 < K; ++k1) {
+        const std::size_t src_k1 = (k1 == kd) ? kp : k1;
+        for (std::size_t m1 = 0; m1 < cols_per_det; ++m1) {
+          const std::size_t r = g1 * group_stride + k1 * cols_per_det + m1;
+          const std::size_t sr = g1 * group_stride + src_k1 * cols_per_det + m1;
+          for (std::size_t g2 = 0; g2 < groups; ++g2) {
+            for (std::size_t k2 = 0; k2 < K; ++k2) {
+              const std::size_t src_k2 = (k2 == kd) ? kp : k2;
+              for (std::size_t m2 = 0; m2 < cols_per_det; ++m2) {
+                const std::size_t c = g2 * group_stride + k2 * cols_per_det + m2;
+                const std::size_t sc = g2 * group_stride + src_k2 * cols_per_det + m2;
+                REQUIRE_NEAR(G_after(r, c), G_before(sr, sc), 1.0e-14, label);
+                REQUIRE_NEAR(G_after(r, c), G_after(c, r), 1.0e-14, label);
+              }
+            }
+          }
+        }
+      }
+    }
+    core::Tensor<double> Q({dg, dg}, false);
+    std::vector<double> evals(dg, 0.0);
+    REQUIRE_TRUE(core::linalg::eigh_symmetric(G_after.matrix_view(), evals.data(), Q.matrix_view()) == 0, label);
+    for (double ev : evals) {
+      REQUIRE_TRUE(std::isfinite(ev) && ev >= -1.0e-12, label);
+    }
+  };
+
+  constexpr std::size_t kp = 0;
+  constexpr std::size_t kd = 3;
+
+  // Test across BOTH `lowrank_v_kronecker in {false, true}` AND `centered_marginal_kfac in {false, true}`:
+  for (bool lv_kron : {false, true}) {
+    for (bool ck_mode : {false, true}) {
+      MitosisMockWavefunction wf(lv_kron);
+      EkSpringConfig ekc;
+      ekc.subsample_size = 8;
+      ekc.ring_slots = 4;
+      ekc.cov_update_every = 1;
+      ekc.eig_update_every = 25;
+      ekc.cov_warmup_steps = 10;
+      ekc.ekfac_ema_decay = 0.95;
+      ekc.centered_marginal_kfac = ck_mode;
+      ekc.ekfac_mode = ck_mode ? EkfacMode::CenteredShrink : EkfacMode::TraceMatched;
+      ekc.use_geodesic = false;
+
+      EkSpringOptimizer opt(ekc, wf.param_blocks(), wf.num_params());
+      for (int s = 0; s < 3; ++s) {
+        const auto st = opt.step_wavefunction(wf, walkers.matrix_view(), el.data(), nullptr, 42ULL + s, 1);
+        REQUIRE_TRUE(std::isfinite(st.step_norm), "pre-mitosis EkSpring step finite");
+      }
+      REQUIRE_TRUE(opt.state().ekfac_step == 3, "EkSpring accumulated 3 EKFAC steps");
+      REQUIRE_TRUE(opt.ring_count() >= 1, "EkSpring accumulated ring slots before mitosis");
+
+      // Snapshot pre-mitosis curvature & ekfac_diag_ema:
+      const auto G_o1e_pre = opt.estimator().factor_G(wf.blk_o1e);
+      const auto G_olr_pre = opt.estimator().factor_G(wf.blk_olr);
+      const auto G_esig0_pre = opt.estimator().factor_G(wf.blk_env_sig, 0);
+      const auto G_esig1_pre = opt.estimator().factor_G(wf.blk_env_sig, 1);
+      const auto D_epi_pre = opt.estimator().factor_diag(wf.blk_env_pi);
+      const auto D_dw_pre = opt.estimator().factor_diag(wf.blk_det_w);
+      const auto ek_ema_pre = opt.state().ekfac_diag_ema;
+
+      // Dead det `kd == 3` must have ~0 envelope/orbital curvature before mitosis while parent `kp == 0` is > 0
+      // (and `det_log_weights` differs between active `kp` and dead `kd`):
+      REQUIRE_TRUE(D_epi_pre.data()[kp * MitosisMockWavefunction::kNe] > 1.0e-8 &&
+                       D_epi_pre.data()[kd * MitosisMockWavefunction::kNe] < 1.0e-20,
+                   "Dead det has ~0 env_pi diag curvature before mitosis while parent is active");
+      REQUIRE_TRUE(std::abs(D_dw_pre.data()[kp] - D_dw_pre.data()[kd]) > 1.0e-6,
+                   "Parent and dead det have distinct det_log_weights diag curvature before mitosis");
+      REQUIRE_TRUE(G_o1e_pre(kp * MitosisMockWavefunction::kNe, kp * MitosisMockWavefunction::kNe) > 1.0e-8 &&
+                       G_o1e_pre(kd * MitosisMockWavefunction::kNe, kd * MitosisMockWavefunction::kNe) < 1.0e-20,
+                   "Dead det has ~0 Kronecker G curvature before mitosis while parent is active");
+
+      core::Tensor<double> A_lv_kp_pre, G_lv_kp_pre, A_lv_1_pre, G_lv_1_pre, D_lv_pre;
+      if (lv_kron) {
+        A_lv_kp_pre = opt.estimator().factor_A(wf.blk_lv_kron[kp]);
+        G_lv_kp_pre = opt.estimator().factor_G(wf.blk_lv_kron[kp]);
+        A_lv_1_pre = opt.estimator().factor_A(wf.blk_lv_kron[1]);
+        G_lv_1_pre = opt.estimator().factor_G(wf.blk_lv_kron[1]);
+      } else {
+        D_lv_pre = opt.estimator().factor_diag(wf.blk_lv_diag);
+      }
+
+      // Apply parameter + curvature mitosis (`kp=0 -> kd=3`):
+      wf.apply_param_mitosis(kp, kd);
+      const auto mspec = wf.make_mitosis_spec(kp, kd);
+      opt.sync_after_det_mitosis(mspec);
+
+      // 1. Synchronous refresh & ring flush checks:
+      REQUIRE_TRUE(opt.estimator().eigenbases_ready(), "EkSpring eigenbases refreshed synchronously on mitosis");
+      REQUIRE_TRUE(opt.ring_count() == 0, "EkSpring ring flushed on mitosis");
+
+      // 2. Diagonal blocks `ema_diag[kd] == ema_diag[kp]` (and `ekfac_diag_ema[kd] == ekfac_diag_ema_pre[kp]`):
+      const auto& D_epi_post = opt.estimator().factor_diag(wf.blk_env_pi);
+      const auto& D_dw_post = opt.estimator().factor_diag(wf.blk_det_w);
+      REQUIRE_NEAR(D_dw_post.data()[kd], D_dw_pre.data()[kp], 1.0e-15, "det_log_weights ema_diag[kd] == ema_diag[kp]");
+      REQUIRE_NEAR(opt.state().ekfac_diag_ema[wf.off_det_w + kd], ek_ema_pre[wf.off_det_w + kp], 1.0e-15,
+                   "det_log_weights ekfac_diag_ema[kd] == ekfac_diag_ema[kp]");
+      for (std::size_t a = 0; a < MitosisMockWavefunction::kNa; ++a) {
+        for (std::size_t i = 0; i < MitosisMockWavefunction::kNe; ++i) {
+          const std::size_t ip = a * (4 * 3) + kp * 3 + i;
+          const std::size_t id = a * (4 * 3) + kd * 3 + i;
+          REQUIRE_NEAR(D_epi_post.data()[id], D_epi_pre.data()[ip], 1.0e-15, "env_pi ema_diag[kd] == ema_diag[kp]");
+          REQUIRE_NEAR(opt.state().ekfac_diag_ema[wf.off_env_pi + id], ek_ema_pre[wf.off_env_pi + ip], 1.0e-15,
+                       "env_pi ekfac_diag_ema[kd] == ekfac_diag_ema[kp]");
+        }
+      }
+
+      // 3. Joint Kronecker `ema_g` congruent clone & symmetric PSD preservation:
+      check_g_mitosis_and_psd(G_o1e_pre, opt.estimator().factor_G(wf.blk_o1e), 4, 3, kp, kd, "orbital_1e G mitosis");
+      check_g_mitosis_and_psd(G_olr_pre, opt.estimator().factor_G(wf.blk_olr), 4, 2, kp, kd, "orbital_lr G mitosis");
+      check_g_mitosis_and_psd(G_esig0_pre, opt.estimator().factor_G(wf.blk_env_sig, 0), 4, 3, kp, kd,
+                              "env_sig atom0 QmcBlockedDense G mitosis");
+      check_g_mitosis_and_psd(G_esig1_pre, opt.estimator().factor_G(wf.blk_env_sig, 1), 4, 3, kp, kd,
+                              "env_sig atom1 QmcBlockedDense G mitosis");
+
+      // 4. `lowrank_v` Diagonal vs per-det Kronecker copy:
+      if (!lv_kron) {
+        const auto& D_lv_post = opt.estimator().factor_diag(wf.blk_lv_diag);
+        for (std::size_t j = 0; j < 6; ++j) {
+          REQUIRE_NEAR(D_lv_post.data()[kd * 6 + j], D_lv_pre.data()[kp * 6 + j], 1.0e-15,
+                       "lowrank_v Diagonal ema_diag[kd] == ema_diag[kp]");
+          REQUIRE_NEAR(opt.state().ekfac_diag_ema[wf.off_lv + kd * 6 + j], ek_ema_pre[wf.off_lv + kp * 6 + j], 1.0e-15,
+                       "lowrank_v Diagonal ekfac_diag_ema[kd] == ekfac_diag_ema[kp]");
+        }
+      } else {
+        const auto& A_kd = opt.estimator().factor_A(wf.blk_lv_kron[kd]);
+        const auto& G_kd = opt.estimator().factor_G(wf.blk_lv_kron[kd]);
+        for (std::size_t j = 0; j < A_kd.size(); ++j) {
+          REQUIRE_NEAR(A_kd.data()[j], A_lv_kp_pre.data()[j], 1.0e-15, "lowrank_v_kron[kd] A == [kp] A");
+        }
+        for (std::size_t j = 0; j < G_kd.size(); ++j) {
+          REQUIRE_NEAR(G_kd.data()[j], G_lv_kp_pre.data()[j], 1.0e-15, "lowrank_v_kron[kd] G == [kp] G");
+        }
+        // Uninvolved det 1 factor_A/G unchanged:
+        for (std::size_t j = 0; j < A_lv_1_pre.size(); ++j) {
+          REQUIRE_TRUE(opt.estimator().factor_A(wf.blk_lv_kron[1]).data()[j] == A_lv_1_pre.data()[j],
+                       "uninvolved lowrank_v_kron[1] A untouched");
+        }
+      }
+
+      // 5. Bias-aware `ekfac_diag_ema` reset on affected Kronecker blocks vs preservation on unaffected blocks:
+      const double expected_bias = 1.0 - std::pow(ekc.ekfac_ema_decay, 3.0);
+      const auto& kd_ref = opt.state().kfac_diag;
+      const auto& ek_post = opt.state().ekfac_diag_ema;
+
+      // Unaffected backbone `layers/embed` must be bit-identical:
+      for (std::size_t j = wf.off_embed; j < wf.off_embed + 3 * 4; ++j) {
+        REQUIRE_TRUE(ek_post[j] == ek_ema_pre[j], "Unaffected backbone layers/embed ekfac_diag_ema preserved");
+      }
+      // Affected `orbital_1e/0` BOTH bias span AND weight span reset to `(1 - beta^3) * kfac_diag`:
+      for (std::size_t j = wf.off_o1e_b; j < wf.off_o1e_b + 12; ++j) {
+        REQUIRE_NEAR(ek_post[j] / expected_bias, kd_ref[j], 1.0e-14,
+                     "orbital_1e bias ekfac_diag_ema reset to bias-scaled refreshed kfac_diag");
+      }
+      for (std::size_t j = wf.off_o1e_w; j < wf.off_o1e_w + 4 * 12; ++j) {
+        REQUIRE_NEAR(ek_post[j] / expected_bias, kd_ref[j], 1.0e-14,
+                     "orbital_1e weight ekfac_diag_ema reset to bias-scaled refreshed kfac_diag");
+      }
+      // Affected `orbital_lr/0` & `envelope/0/sigma` reset:
+      for (std::size_t j = wf.off_olr_w; j < wf.off_olr_w + 4 * 8; ++j) {
+        REQUIRE_NEAR(ek_post[j] / expected_bias, kd_ref[j], 1.0e-14,
+                     "orbital_lr ekfac_diag_ema reset to bias-scaled refreshed kfac_diag");
+      }
+      for (std::size_t j = wf.off_env_sig; j < wf.off_env_sig + 3 * 3 * 2 * 12; ++j) {
+        REQUIRE_NEAR(ek_post[j] / expected_bias, kd_ref[j], 1.0e-14,
+                     "QmcBlockedDense env_sigma ekfac_diag_ema reset to bias-scaled refreshed kfac_diag");
+      }
+      if (lv_kron) {
+        // Child `lowrank_v/3` reset, while parent `lowrank_v/0` & uninvolved `1,2` preserved!
+        for (std::size_t k = 0; k < 4; ++k) {
+          for (std::size_t j = wf.off_lv + k * 6; j < wf.off_lv + (k + 1) * 6; ++j) {
+            if (k == kd) {
+              REQUIRE_NEAR(ek_post[j] / expected_bias, kd_ref[j], 1.0e-14,
+                           "child lowrank_v_kron[kd] ekfac_diag_ema reset");
+            } else {
+              REQUIRE_TRUE(ek_post[j] == ek_ema_pre[j], "non-child lowrank_v_kron[k != kd] ekfac_diag_ema preserved");
+            }
+          }
+        }
+      }
+
+      // 6. Post-mitosis EkSpring step (with eig_update_every=25 so it relies on our synchronous refresh!) is finite:
+      const auto st_post = opt.step_wavefunction(wf, walkers.matrix_view(), el.data(), nullptr, 999ULL, 1);
+      REQUIRE_TRUE(std::isfinite(st_post.step_norm) && st_post.step_norm > 0.0,
+                   "Post-mitosis EkSpring step is finite and non-zero");
+    }
+
+    // Also verify `KSpringOptimizer` and `KfacOptimizer` curvature mitosis & synchronous inverse refresh:
+    {
+      MitosisMockWavefunction wf_ks(lv_kron);
+      KSpringConfig ksc;
+      ksc.subsample_size = 8;
+      ksc.cov_update_every = 5;
+      ksc.invert_every = 5;
+      KSpringOptimizer ksopt(ksc, wf_ks.param_blocks(), wf_ks.num_params());
+      ksopt.step_wavefunction(wf_ks, walkers.matrix_view(), el.data(), nullptr, 1);
+      const auto G_pre = ksopt.estimator().factor_G(wf_ks.blk_o1e);
+      const auto D_pre = ksopt.estimator().factor_diag(wf_ks.blk_det_w);
+      wf_ks.apply_param_mitosis(kp, kd);
+      ksopt.sync_after_det_mitosis(wf_ks.make_mitosis_spec(kp, kd));
+      REQUIRE_TRUE(ksopt.estimator().inverses_ready(), "KSpring inverses refreshed synchronously on mitosis");
+      REQUIRE_NEAR(ksopt.estimator().factor_diag(wf_ks.blk_det_w).data()[kd], D_pre.data()[kp], 1.0e-15,
+                   "KSpring det_log_weights ema_diag[kd] == ema_diag[kp]");
+      check_g_mitosis_and_psd(G_pre, ksopt.estimator().factor_G(wf_ks.blk_o1e), 4, 3, kp, kd, "KSpring orbital_1e G");
+      const auto st_ks = ksopt.step_wavefunction(wf_ks, walkers.matrix_view(), el.data(), nullptr, 1);
+      REQUIRE_TRUE(std::isfinite(st_ks.step_norm) && st_ks.step_norm > 0.0, "Post-mitosis KSpring step finite");
+    }
+    {
+      MitosisMockWavefunction wf_kf(lv_kron);
+      KfacConfig kfc;
+      kfc.cov_update_every = 5;
+      kfc.invert_every = 5;
+      KfacOptimizer kfopt(kfc, wf_kf.param_blocks(), wf_kf.num_params());
+      kfopt.step_wavefunction(wf_kf, walkers.matrix_view(), el.data(), nullptr, 5.0, false, true, 1);
+      const auto G_pre = kfopt.estimator().factor_G(wf_kf.blk_o1e);
+      const auto D_pre = kfopt.estimator().factor_diag(wf_kf.blk_det_w);
+      wf_kf.apply_param_mitosis(kp, kd);
+      kfopt.sync_after_det_mitosis(wf_kf.make_mitosis_spec(kp, kd));
+      REQUIRE_TRUE(kfopt.estimator().inverses_ready(), "KFAC inverses refreshed synchronously on mitosis");
+      REQUIRE_NEAR(kfopt.estimator().factor_diag(wf_kf.blk_det_w).data()[kd], D_pre.data()[kp], 1.0e-15,
+                   "KFAC det_log_weights ema_diag[kd] == ema_diag[kp]");
+      check_g_mitosis_and_psd(G_pre, kfopt.estimator().factor_G(wf_kf.blk_o1e), 4, 3, kp, kd, "KFAC orbital_1e G");
+      const auto st_kf = kfopt.step_wavefunction(wf_kf, walkers.matrix_view(), el.data(), nullptr, 5.0, false, true, 1);
+      REQUIRE_TRUE(std::isfinite(st_kf.step_norm) && st_kf.step_norm > 0.0, "Post-mitosis KFAC step finite");
+    }
+  }
+
+  // Also verify `ekfac_step == 0` (warmed KFAC stats before first EKFAC step) seeds `0.0` (no un-bias-corrected spike):
+  {
+    MitosisMockWavefunction wf0(false);
+    EkSpringConfig ekc0;
+    ekc0.subsample_size = 8;
+    ekc0.use_geodesic = false;
+    EkSpringOptimizer opt0(ekc0, wf0.param_blocks(), wf0.num_params());
+    core::Arena arena(1 << 20);
+    opt0.estimator().begin_batch();
+    for (std::size_t b = 0; b < B; ++b) {
+      std::vector<double> g_tmp(wf0.num_params(), 0.0);
+      wf0.eval_param_grad(core::ConstMatrixView(walkers.matrix_view().row_ptr(b), 3, 3), g_tmp.data(), nullptr, arena,
+                          &opt0.estimator());
+    }
+    opt0.warmup_curvature(B, true);
+    REQUIRE_TRUE(opt0.state().ekfac_step == 0 && opt0.estimator().eigenbases_ready(), "warmed at ekfac_step == 0");
+    std::fill(opt0.state().ekfac_diag_ema.begin(), opt0.state().ekfac_diag_ema.end(), 1.23);
+    wf0.apply_param_mitosis(kp, kd);
+    opt0.sync_after_det_mitosis(wf0.make_mitosis_spec(kp, kd));
+    for (std::size_t j = wf0.off_o1e_b; j < wf0.off_o1e_w + 4 * 12; ++j) {
+      REQUIRE_NEAR(opt0.state().ekfac_diag_ema[j], 0.0, 1.0e-15, "ekfac_step == 0 seeds 0.0 on affected Kronecker");
+    }
+    for (std::size_t j = wf0.off_embed; j < wf0.off_embed + 3 * 4; ++j) {
+      REQUIRE_NEAR(opt0.state().ekfac_diag_ema[j], 1.23, 1.0e-15, "ekfac_step == 0 preserves unaffected backbone");
+    }
+    const auto st0 = opt0.step_wavefunction(wf0, walkers.matrix_view(), el.data(), nullptr, 17ULL, 1);
+    REQUIRE_TRUE(std::isfinite(st0.step_norm) && st0.step_norm > 0.0, "Post-mitosis step from ekfac_step==0 finite");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4726,6 +5444,10 @@ int main() {
 
   test_audit_remediation_regressions();
   std::printf("[PASS] 11. Audit Remediation 1B Regressions (P0.3, P0.5c, P1.1a/b/c/e/f, Stage 3.2a/b)\n");
+
+  test_det_mitosis_curvature_sync();
+  std::printf(
+      "[PASS] 12. Determinant Mitosis Curvature Sync (EkSpring/CK-EKFAC/KSpring/KFAC, PSD G, bias-aware EKFAC)\n");
 
   bench_optimizers();
   std::printf("=== ALL ferminet_opt TESTS PASSED (100%%) ===\n");
