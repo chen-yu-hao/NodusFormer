@@ -23,8 +23,8 @@ jobs:
 
       - name: Install system C++ & BLAS/LAPACK dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             cmake ninja-build g++ libopenblas-dev liblapack-dev
 
       - name: Install Python build & test dependencies
@@ -63,8 +63,8 @@ jobs:
 
       - name: Install system C++ & BLAS/LAPACK dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             cmake ninja-build g++ libopenblas-dev liblapack-dev
 
       - name: Configure & build ferminet_cpp (ASan/UBSan -O2)
@@ -89,8 +89,8 @@ jobs:
 
       - name: Install system C++ & BLAS/LAPACK dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             cmake ninja-build g++ libopenblas-dev liblapack-dev curl ca-certificates
 
       - name: Set up CUDA Toolkit 12.6
@@ -99,8 +99,8 @@ jobs:
             https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           rm -f cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
             cuda-nvcc-12-6 \
             cuda-cudart-dev-12-6 \
             cuda-cccl-12-6 \
