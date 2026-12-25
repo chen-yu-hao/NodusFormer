@@ -10,7 +10,7 @@ jobs:
   cpu-build-and-test:
     runs-on: ubuntu-24.04
     env:
-      OMP_NUM_THREADS: "2"
+      OMP_NUM_THREADS: "4"
       OPENBLAS_NUM_THREADS: "1"
     steps:
       - name: Checkout repository
@@ -53,7 +53,7 @@ jobs:
   cpu-asan-ubsan:
     runs-on: ubuntu-24.04
     env:
-      OMP_NUM_THREADS: "2"
+      OMP_NUM_THREADS: "4"
       OPENBLAS_NUM_THREADS: "1"
       ASAN_OPTIONS: "detect_leaks=1:allocator_may_return_null=1"
       UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
@@ -67,14 +67,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ libopenblas-dev liblapack-dev
 
-      - name: Configure & build ferminet_cpp (ASan/UBSan -O1)
+      - name: Configure & build ferminet_cpp (ASan/UBSan -O2)
         run: |
           cmake -S . -B build-asan -GNinja \
             -DCMAKE_BUILD_TYPE=None \
             -DFERMINET_ENABLE_CUDA=OFF \
             -DFERMINET_BUILD_PYTHON=OFF \
             -DFERMINET_ENABLE_NATIVE_ARCH=OFF \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g"
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O2 -g"
           cmake --build build-asan -j"$(nproc)"
 
       - name: Run CTest under ASan + UBSan

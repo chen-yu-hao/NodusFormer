@@ -596,7 +596,7 @@ void verify_multiref_variant(const std::string& label,
   // Sample parameters from EVERY block and check 4th-order FD < 1e-11!
   double err_dp = 0.0;
   std::vector<double> p_work = params;
-  const double h_p = cfg.normalize_lowrank_heads ? std::min(h_fd, 2e-4) : std::min(h_fd, 5e-4);
+  const double h_p = cfg.normalize_lowrank_heads ? 2e-4 : 5e-4;
   for (const auto& bm : wf.param_blocks()) {
     std::vector<std::size_t> idxs;
     const std::size_t n_w =
